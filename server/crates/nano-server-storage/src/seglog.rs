@@ -38,7 +38,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nanobpmn_engine_core::{
-    Engine, EngineSnapshot, Event, EventDecodeError, SNAPSHOT_FORMAT_VERSION, decode_record_json,
+    Engine, EngineSnapshot, Event, EventDecodeError,
+    PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION, decode_record_json,
     may_be_loss_lifecycle_json, partition_of,
 };
 
@@ -1104,6 +1105,11 @@ pub struct ActiveSegment {
     shared: Arc<SegShared>,
     file: File,
     bytes: u64,
+    /// Whether the directory sync of an earlier seal failed. The next seal
+    /// repeats it even when it has no records to seal (#4537).
+    names_unsynced: bool,
+    /// Syncs the journal directory; a test replaces it to make it fail or stall.
+    pub(crate) sync_dir: fn(&Path) -> io::Result<()>,
     #[cfg(test)]
     pub(crate) fsyncs: Arc<AtomicU64>,
 }
@@ -1142,6 +1148,8 @@ impl ActiveSegment {
             shared,
             file,
             bytes,
+            names_unsynced: false,
+            sync_dir: fsync_dir,
             #[cfg(test)]
             fsyncs: Arc::default(),
         })
@@ -1213,7 +1221,9 @@ impl ActiveSegment {
 
     /// Seals the active segment: fsync, rename it to its sealed name (keyed by
     /// its start index), record the boundary, persist the new active start, and
-    /// open a fresh empty active segment. Returns the sealed boundary.
+    /// open a fresh empty active segment. Returns the sealed boundary, once
+    /// the sealed names are durable. An error means they may not be; the next
+    /// seal syncs them again.
     pub fn seal(&mut self) -> io::Result<SealInfo> {
         // Flush everything we are about to make immutable.
         sync_file(&self.file)?;
@@ -1226,6 +1236,9 @@ impl ActiveSegment {
 
         // An empty active segment has nothing to seal; just report the boundary.
         if end == start {
+            if self.names_unsynced {
+                self.sync_names()?;
+            }
             return Ok(SealInfo {
                 end,
                 per_partition_end,
@@ -1244,13 +1257,15 @@ impl ActiveSegment {
         }
         fs::rename(&self.shared.active_path, &sealed_path)?;
 
+        self.names_unsynced = true;
+
         // Open a fresh active segment and make the rename durable.
         self.file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.shared.active_path)?;
         self.bytes = 0;
-        fsync_dir(&self.shared.dir)?;
+        let synced = self.sync_names();
 
         // Persist the new active start (per partition too, so `base_p` survives
         // even once every sealed segment is compacted) before the segment is
@@ -1262,7 +1277,9 @@ impl ActiveSegment {
 
         // Publish the boundary and the segment as one step (#4489): a seal
         // stalled in the I/O above has published neither, so no reader takes
-        // its events for compacted ones.
+        // its events for compacted ones. Also when the sync failed: the state
+        // must match the renamed file, or a later seal would seal the same
+        // range again (#4537).
         let mut sealed = self.shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.active_start.store(end, Ordering::Release);
         for (slot, v) in self
@@ -1281,10 +1298,19 @@ impl ActiveSegment {
         });
         drop(sealed);
 
+        synced?;
+
         Ok(SealInfo {
             end,
             per_partition_end,
         })
+    }
+
+    /// Makes the names of the sealed segments durable.
+    fn sync_names(&mut self) -> io::Result<()> {
+        (self.sync_dir)(&self.shared.dir)?;
+        self.names_unsynced = false;
+        Ok(())
     }
 }
 
@@ -2375,7 +2401,7 @@ pub(crate) fn is_snap_file(name: &str) -> Option<u64> {
 /// Lists sealed segment files in `dir`, ascending by start index, pairing each
 /// with the absolute event count it contains (by reading it). The active
 /// segment is excluded.
-fn list_sealed(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+pub(crate) fn list_sealed(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     let mut segs: Vec<(u64, PathBuf)> = Vec::new();
     if dir.exists() {
         for entry in fs::read_dir(dir)? {
@@ -2918,6 +2944,18 @@ pub fn recover(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
     Ok((engine, recovery))
 }
 
+/// Whether the build that wrote the snapshot at `covered` folded loss-episode
+/// settlements (#1608), so the snapshot needs no backfill. Every such build
+/// writes at least [`PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION`]. A
+/// snapshot with a Raft position may hold an older peer's state under a newer
+/// version, so it never counts.
+fn snapshot_folds_settlements(dir: &Path, covered: u64, engine: &Engine) -> io::Result<bool> {
+    let path = dir.join(format!("{SNAP_PREFIX}{covered:020}{SNAP_SUFFIX}"));
+    Ok(engine.raft_applied().is_none()
+        && peek_snapshot_format_version(&path)?
+            .is_some_and(|v| v >= PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION))
+}
+
 /// [`recover`] without the post-replay legacy-race refusal.
 fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
     fs::create_dir_all(dir)?;
@@ -3038,7 +3076,13 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
             // Never fold history below the backfill floor: it is a diverged
             // journal's pre-recovery prefix the leader never committed.
             let floor = read_backfill_floor(dir, None);
-            let cold = read_cold_retained(dir, None, floor);
+            // The cold archive takes about 20 s per GB to decode, so skip it
+            // when the snapshot's writer already folded settlements (#4537).
+            let cold = if snapshot_folds_settlements(dir, covered, &engine)? {
+                Vec::new()
+            } else {
+                read_cold_retained(dir, None, floor)
+            };
             let hot = &events[..skip.min(events.len())];
             engine.backfill_settled_orphan_episodes(
                 cold.iter()
@@ -3632,7 +3676,7 @@ fn parse_cold_file_tagged_by<T: From<Event>>(
 /// record-count mismatch — or an undecodable frame — is a hard `Err`
 /// (fail-closed): the journal is not trustworthy. An empty (or non-zero-starting)
 /// archive yields `(vec![], 0)`.
-pub(crate) fn read_cold_prefix(dir: &Path) -> io::Result<(Vec<Event>, u64)> {
+pub fn read_cold_prefix(dir: &Path) -> io::Result<(Vec<Event>, u64)> {
     let mut events = Vec::new();
     let mut expected = 0u64;
     for (start, end, path) in list_cold(dir)? {
@@ -6641,8 +6685,7 @@ pub(crate) mod tests {
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
         PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
-        PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
+        PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
     };
 
     use super::*;
@@ -6698,6 +6741,53 @@ pub(crate) mod tests {
         assert_eq!(reopened.state().processes.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An active segment that holds one batch, past its size limit.
+    fn full_segment(dir: &Path) -> ActiveSegment {
+        fs::create_dir_all(dir).unwrap();
+        let shared = Arc::new(SegShared {
+            dir: dir.to_path_buf(),
+            active_path: dir.join(ACTIVE_NAME),
+            total_events: AtomicU64::new(0),
+            active_start: AtomicU64::new(0),
+            sealed: Mutex::new(Vec::new()),
+            segment_bytes: 1,
+            per_partition_total: Vec::new(),
+            per_partition_active_start: Vec::new(),
+            compress: false,
+            checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
+            write_gate: WriteGate::default(),
+        });
+        let mut seg = ActiveSegment::open(shared).unwrap();
+        seg.write_all(b"{}\n", 1).unwrap();
+        seg
+    }
+
+    /// #4537: a failed directory sync fails the seal and every later one until
+    /// it succeeds. The segment it sealed stays intact and is not sealed again.
+    #[test]
+    fn a_seal_fails_until_its_directory_is_synced() {
+        for by_size in [true, false] {
+            let dir = temp_dir("head-dir-sync");
+            let mut seg = full_segment(&dir);
+            seg.sync_dir = |_| Err(io::Error::other("no sync"));
+            let first = if by_size {
+                seg.maybe_seal().map(|_| ())
+            } else {
+                seg.seal().map(|_| ())
+            };
+            assert!(first.is_err(), "by size: {by_size}");
+            assert!(seg.seal().is_err(), "the retry");
+            seg.sync_dir = fsync_dir;
+            assert_eq!(seg.seal().unwrap().end, 1);
+            assert_eq!(read_head(&dir.join(HEAD_NAME)).unwrap(), Some(1));
+            let sealed = list_sealed(&dir).unwrap();
+            assert_eq!(sealed.len(), 1);
+            assert_eq!(fs::read(&sealed[0].1).unwrap(), b"{}\n");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// Forcing a snapshot+rotate seals the active segment, persists a snapshot
@@ -7788,10 +7878,33 @@ pub(crate) mod tests {
         (dir, key)
     }
 
+    /// Restamps the snapshot in `dir` with format 3, the one a pre-#1608 build
+    /// wrote. A fixture that strips the settlement map needs it: recovery
+    /// trusts a newer format to have folded the settlements (#4537).
+    pub(crate) fn stamp_pre_settlement_format(dir: &Path) {
+        let path = snapshot_file(dir);
+        let raw = fs::read_to_string(&path).unwrap();
+        let (header, body) = raw.split_once('\n').unwrap();
+        let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+        header["format_version"] = STREAMING_SNAPSHOT_FORMAT_VERSION.into();
+        fs::write(&path, format!("{header}\n{body}")).unwrap();
+    }
+
     /// [`legacy_resolved_orphan_dir`], optionally preceded by an OLDER
     /// archived generation (unrelated history, compacted cold before the loss
     /// episode); returns that generation's end so a test can prune it.
     fn legacy_resolved_orphan_dir_with(
+        tag: &str,
+        older_generation: bool,
+    ) -> (PathBuf, u64, Option<u64>) {
+        let built = stripped_resolved_orphan_dir(tag, older_generation);
+        stamp_pre_settlement_format(&built.0);
+        built
+    }
+
+    /// [`legacy_resolved_orphan_dir_with`], but the snapshot without the
+    /// settlement map keeps the format this build writes.
+    fn stripped_resolved_orphan_dir(
         tag: &str,
         older_generation: bool,
     ) -> (PathBuf, u64, Option<u64>) {
@@ -8040,6 +8153,20 @@ pub(crate) mod tests {
             "the retained generation settles the resolved episode"
         );
         assert!(state.settled_orphan_episodes.contains_key(&key));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4537: a start under a snapshot whose writer folded the loss lifecycle
+    /// must not decode the cold archive, which takes about 20 s per GB. The
+    /// missing map would come back if it did.
+    #[test]
+    fn recover_leaves_the_cold_archive_alone_under_a_folded_snapshot() {
+        let (dir, key, _) = stripped_resolved_orphan_dir("folded-snapshot-no-cold", false);
+        let (engine, _) = recover(&dir).expect("recover");
+        assert!(
+            !engine.state().settled_orphan_episodes.contains_key(&key),
+            "the cold archive was decoded"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

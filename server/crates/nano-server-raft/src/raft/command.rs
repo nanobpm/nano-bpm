@@ -611,7 +611,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`ClusterVersionLatches::stamp`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CAPABILITY_ACTIVATION;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -756,6 +756,65 @@ pub const CLUSTER_VERSION_CAPABILITY_ACTIVATION: u32 = 23;
 pub(super) const CAPABILITY_ACTIVATION_FIELD_BYTES: u64 = 48;
 /// Quotes and separator around one activated capability name (#4237).
 pub(super) const CAPABILITY_NAME_OVERHEAD_BYTES: u64 = 3;
+/// The cluster version of an entry carrying a definition whose ad-hoc
+/// sub-process takes part in compensation (#633, #4730). A binary supporting
+/// at most [`CLUSTER_VERSION_CAPABILITY_ACTIVATION`] would otherwise run the
+/// container without compensating. That binary checks the version before it
+/// decodes the command, so it refuses the entry on log reload with the
+/// operator-readable cluster-version error. Content-derived through
+/// [`model_capability_cluster_version`], so it cannot drift from what the
+/// entry carries.
+pub const CLUSTER_VERSION_ADHOC_COMPENSATION: u32 = 24;
+/// The cluster version of an entry carrying a definition with an embedded
+/// sub-process tool in a nested ad-hoc container (#4729, #4730). A binary
+/// supporting at most [`CLUSTER_VERSION_ADHOC_COMPENSATION`] would otherwise
+/// decode it and resolve the tool's flow scope to the outer container.
+/// Content-derived like that version.
+pub const CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS: u32 = 25;
+/// The cluster version of an entry carrying a definition with an event
+/// sub-process directly inside an ad-hoc sub-process (#4717). A binary
+/// supporting at most [`CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS`] would
+/// otherwise decode it, never arm the event sub-process and complete the
+/// container around it. Content-derived like that version.
+pub const CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS: u32 = 26;
+/// Serialized size of `,"cluster_version":26` (#4730): charged whenever an
+/// entry carries a stamped model shape, an upper bound whatever other latch is
+/// set.
+pub(super) const MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
+
+/// The cluster version that introduced each
+/// [`MODEL_CAPABILITIES`](nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES)
+/// entry (#4730): the single table an entry's model-shape stamp is derived
+/// from. A new capability takes a NEW version here (one a released binary
+/// already supports would not make that binary refuse it) and becomes
+/// [`SUPPORTED_CLUSTER_VERSION`]; a test fails until it is listed. `None` for a
+/// name this build does not know.
+pub fn model_capability_cluster_version(capability: &str) -> Option<u32> {
+    use nanobpmn_engine_core::model_capability::{
+        ADHOC_COMPENSATION_CAPABILITY, ADHOC_EVENT_SUBPROCESS_CAPABILITY,
+        NESTED_ADHOC_SUBPROCESS_CAPABILITY, RECEIVE_TASK_CAPABILITY,
+    };
+    match capability {
+        RECEIVE_TASK_CAPABILITY => Some(CLUSTER_VERSION_RECEIVE_TASK),
+        ADHOC_COMPENSATION_CAPABILITY => Some(CLUSTER_VERSION_ADHOC_COMPENSATION),
+        NESTED_ADHOC_SUBPROCESS_CAPABILITY => Some(CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS),
+        ADHOC_EVENT_SUBPROCESS_CAPABILITY => Some(CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS),
+        _ => None,
+    }
+}
+
+/// The newest cluster version among `capabilities`, or
+/// [`CLUSTER_VERSION_BASE`] when none stamps the entry. Receive tasks are left
+/// to their own latch (`receive_task`): released builds write their install
+/// fragments unstamped, and those entries must still reload.
+pub(super) fn model_shape_cluster_version(capabilities: &[&str]) -> u32 {
+    capabilities
+        .iter()
+        .filter(|cap| **cap != nanobpmn_engine_core::model_capability::RECEIVE_TASK_CAPABILITY)
+        .filter_map(|cap| model_capability_cluster_version(cap))
+        .max()
+        .unwrap_or(CLUSTER_VERSION_BASE)
+}
 /// Serialized size of `,"deployment_reused_definition":true,"cluster_version":13`
 /// (#3080): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -885,6 +944,10 @@ pub struct ClusterVersionLatches {
     pub signal_output_staging: bool,
     pub adhoc_container_outputs: bool,
     pub capability_activation: bool,
+    /// The newest cluster version among the model shapes the entry carries
+    /// (#4730, [`model_capability_cluster_version`]); the base version when
+    /// it carries none.
+    pub model_shape_version: u32,
 }
 
 impl ClusterVersionLatches {
@@ -892,6 +955,13 @@ impl ClusterVersionLatches {
     /// single derivation used when encoding an entry and when validating a
     /// decoded one, so the stamp cannot drift from the flags.
     pub fn stamp(&self) -> u32 {
+        // #4730: a model shape raises the stamp to the version that introduced
+        // it, whatever else the entry carries.
+        self.latch_stamp().max(self.model_shape_version)
+    }
+
+    /// The stamp of everything but the entry's model shapes.
+    fn latch_stamp(&self) -> u32 {
         if self.capability_activation {
             // #4237: newer than every latch, so a release that predates the
             // generic activation latch refuses an activating entry whatever
@@ -943,7 +1013,8 @@ impl ClusterVersionLatches {
             && !self.scope_teardown_stages
             && !self.signal_output_staging
             && !self.adhoc_container_outputs
-            && !self.capability_activation)
+            && !self.capability_activation
+            && self.model_shape_version == CLUSTER_VERSION_BASE)
             .then(|| self.pre_enforcement_stamp())
     }
 
@@ -957,14 +1028,33 @@ impl ClusterVersionLatches {
             && !self.scope_teardown_stages
             && !self.signal_output_staging
             && !self.adhoc_container_outputs
-            && !self.capability_activation)
+            && !self.capability_activation
+            && self.model_shape_version == CLUSTER_VERSION_BASE)
             .then_some(CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2)
     }
 
     /// Whether a decoded entry's `found` stamp is legal for these latches:
     /// [`Self::stamp`], [`Self::legacy_stamp`] or [`Self::fenced_stamp`].
     /// The single validation rule.
+    ///
+    /// An entry with ad-hoc compensation (#633) or a nested ad-hoc sub-process
+    /// tool (#4729) is also legal under the stamp it had before #4730: `main`
+    /// builds between those changes and #4730 (never a release) wrote it
+    /// without the model-shape version, and this build applies it the same.
+    /// A later shape is stamped from its first build, so do not extend this.
     pub fn accepts(&self, found: u32) -> bool {
+        self.accepts_exactly(found)
+            || (matches!(
+                self.model_shape_version,
+                CLUSTER_VERSION_ADHOC_COMPENSATION | CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS
+            ) && Self {
+                model_shape_version: CLUSTER_VERSION_BASE,
+                ..*self
+            }
+            .accepts_exactly(found))
+    }
+
+    fn accepts_exactly(&self, found: u32) -> bool {
         found == self.stamp()
             || self.legacy_stamp() == Some(found)
             || self.fenced_stamp() == Some(found)
@@ -1098,6 +1188,11 @@ impl ClusterVersionLatches {
             signal_output_staging,
             adhoc_container_outputs,
             capability_activation,
+            model_shape_version: model_shape_cluster_version(
+                &command.required_model_capabilities_with(
+                    nanobpmn_engine_core::model_capability::element_kind_capability,
+                ),
+            ),
         }
     }
 }
@@ -1243,7 +1338,13 @@ impl ReplicatedCommand {
         } else {
             0
         };
-        let distribution = if self.cluster_version_latches().distribution_revision {
+        let latches = self.cluster_version_latches();
+        let model_shape = if latches.model_shape_version == CLUSTER_VERSION_BASE {
+            0
+        } else {
+            MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
+        };
+        let distribution = if latches.distribution_revision {
             CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES
         } else {
             0
@@ -1323,6 +1424,7 @@ impl ReplicatedCommand {
             + identity_revision
             + byte_bounds
             + receive_task
+            + model_shape
             + adhoc_boundaries
             + caller
             + policy

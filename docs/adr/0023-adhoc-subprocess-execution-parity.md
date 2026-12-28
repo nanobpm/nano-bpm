@@ -159,7 +159,8 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
   container is pruned from the graph, so the tool's `Element::parent` is the
   nearest retained ancestor. Its real flow scope is the catalog container; read
   it through `ProcessDefinition::flow_scope_of`, never `parent`. Gated by the
-  `adhoc-nested-subprocess-v1` model capability.
+  `adhoc-nested-subprocess-v1` model capability; its log entries carry cluster
+  version 25 (#4730).
 - **Compensation inside ad-hoc** (#633): each `#innerInstance` path and the
   container are compensation scopes. Tool subscriptions are recorded in the inner
   instance that started the path (`AdHocToolActivated.path_root`), and the paths'
@@ -168,7 +169,9 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
   unfinished, so cancelling the container drops its subscriptions. A compensation throw is a tool
   kind (`AdHocToolKind::CompensationThrow`) whose handlers run in its own inner
   instance. Gated per definition by `AdHocSubProcessDef::compensation` and the
-  `adhoc-compensation-v1` model capability.
+  `adhoc-compensation-v1` model capability. An older binary refuses storage that
+  holds such a definition: its log entries carry cluster version 24 and its stored
+  form an `impl_type` that binary does not know (#4730).
 - **Event sub-processes inside ad-hoc** (#4717): one directly in the container is
   kept in the executable graph with its body, outside the tool catalog, and armed
   on the container's scope. A running one is a child of the container that is not
@@ -177,7 +180,8 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
   armed trigger was evaluated, so an eligible one fires before the container
   disarms it. An interrupting one empties the `active` set, cancels the container's
   job and sets a durable marker (`AdHocInterrupted`): the container takes no more
-  tools until it closes. Gated by the `adhoc-event-subprocess-v1` model capability.
+  tools until it closes. Gated by the `adhoc-event-subprocess-v1` model
+  capability; its log entries carry cluster version 26.
 
 ## Phased plan
 

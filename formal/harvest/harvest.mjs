@@ -1789,6 +1789,11 @@ function curlDownload(url, out) {
   ], { stdio: 'inherit' });
 }
 
+/** Where the pinned model jars and the compiled extractor are cached. */
+export function defaultCacheRoot() {
+  return join(process.env.XDG_CACHE_HOME ?? join(process.env.HOME, '.cache'), 'nanobpm-harvest');
+}
+
 /** Ensure the pinned model jars are present (download + sha256-verify) and
  * return their absolute paths. Cached under ~/.cache/nanobpm-harvest/lib.
  * `opts.download(url, out)` and `opts.artifacts` are injection seams for the
@@ -1857,7 +1862,7 @@ export function serialiseThroughZeebe(programs, cacheRoot) {
 // ---------------------------------------------------------------------------
 
 export function harvest(checkoutRoot, { serialise = true, cacheRoot } = {}) {
-  const root = cacheRoot ?? join(process.env.XDG_CACHE_HOME ?? join(process.env.HOME, '.cache'), 'nanobpm-harvest');
+  const root = cacheRoot ?? defaultCacheRoot();
   const harvested = [];
   const unparseable = [];
   let scannedFiles = 0;
