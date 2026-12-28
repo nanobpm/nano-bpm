@@ -54,6 +54,7 @@ use std::path::{Path, PathBuf};
 use nanobpmn_read_model::ArchivedInstance;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
+use crate::durable_fs::sync_dir;
 use crate::history_archive::MAX_RECORD_BYTES;
 
 /// The sidecar schema version. Bump when the schema changes; a sidecar of any
@@ -265,16 +266,6 @@ fn write_sidecar(
         .open(tmp)?
         .sync_all()?;
     Ok(n)
-}
-
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> io::Result<()> {
-    Ok(())
 }
 
 /// Upper bound on a sidecar read's wait for a lock (SQLite's default).

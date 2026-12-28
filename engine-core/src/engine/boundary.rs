@@ -558,7 +558,10 @@ impl Engine {
         element_id: &str,
         scope: Key,
     ) -> Option<Event> {
-        if !self.is_subprocess(instance_key, element_id) {
+        let adhoc = self
+            .adhoc_def_ref(instance_key, element_id)
+            .is_some_and(|d| d.compensation);
+        if !adhoc && !self.is_subprocess(instance_key, element_id) {
             return None;
         }
         // A sub-process with its OWN compensation handler (an explicit
@@ -576,7 +579,14 @@ impl Engine {
         let instance = self.state.instances.get(&instance_key)?;
         // O(1) via the derived per-scope index: every completing sub-process
         // and multi-instance child asks this, so a scan would be quadratic.
-        if instance.compensable.has_scope(element_instance_key) {
+        // An ad-hoc container's paths record their scope subscriptions in the
+        // same batch as its completion (#633), so they may still be pending.
+        if instance.compensable.has_scope(element_instance_key)
+            || (adhoc
+                && !self
+                    .adhoc_path_seal_events(instance_key, element_instance_key)
+                    .is_empty())
+        {
             Some(Event::CompensationSubscriptionCreated {
                 instance_key,
                 element_instance_key,
@@ -1029,7 +1039,7 @@ impl Engine {
         let mut events =
             self.disarm_event_subprocess_events_with(instance_key, scope_eik, teardown_idx);
         events.extend(self.element_teardown_events(instance_key, &descendants, teardown_idx));
-        self.push_scoped_compensation_cleared(&mut events, instance_key, scope_eik);
+        self.push_scoped_compensation_cleared(&mut events, instance_key, scope_eik, &descendants);
         events
     }
 
@@ -1073,23 +1083,36 @@ impl Engine {
                 Some(&fallback_index)
             }
         };
-        let mut events = Vec::new();
+        // One pass groups the members by flow scope, so a container's children
+        // are looked up instead of every member being rescanned for every
+        // member (#4058: O(members²) for a scope of sibling containers).
+        // Grouping keeps the order of `members`.
+        let mut nested: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
+        let mut roots: Vec<Key> = Vec::new();
         for &eik in members {
-            if !member_set.contains(&self.scope_of(instance_key, eik)) {
-                self.push_member_teardown(&mut events, instance_key, eik, members, teardown_idx);
+            let scope = self.scope_of(instance_key, eik);
+            if member_set.contains(&scope) {
+                nested.entry(scope).or_default().push(eik);
+            } else {
+                roots.push(eik);
             }
+        }
+        let mut events = Vec::new();
+        for eik in roots {
+            self.push_member_teardown(&mut events, instance_key, eik, &nested, teardown_idx);
         }
         events
     }
 
     /// One member of [`Self::element_teardown_events`] and, nested between its
-    /// TERMINATING and TERMINATED, the members inside it.
+    /// TERMINATING and TERMINATED, the members inside it (`nested`: the
+    /// members grouped by the member they are directly inside).
     fn push_member_teardown(
         &self,
         events: &mut Vec<Event>,
         instance_key: Key,
         eik: Key,
-        members: &[Key],
+        nested: &BTreeMap<Key, Vec<Key>>,
         teardown_idx: Option<&TeardownIndex<'_>>,
     ) {
         {
@@ -1177,9 +1200,9 @@ impl Engine {
             if let Some(child) = self.call_activity_child_with(eik, teardown_idx) {
                 events.extend(self.discard_instance_events_with(child, teardown_idx));
             }
-            for &child in members {
-                if child != eik && self.scope_of(instance_key, child) == eik {
-                    self.push_member_teardown(events, instance_key, child, members, teardown_idx);
+            for &child in nested.get(&eik).into_iter().flatten() {
+                if child != eik {
+                    self.push_member_teardown(events, instance_key, child, nested, teardown_idx);
                 }
             }
             events.push(terminated);
@@ -1187,12 +1210,16 @@ impl Engine {
     }
 
     /// Appends the [`Event::ScopedCompensationCleared`] for a scope teardown
-    /// of `scope_eik` (see [`Self::scope_teardown_events`]).
+    /// of `scope_eik` (see [`Self::scope_teardown_events`]). `descendants` is
+    /// its [`Self::scope_descendants`], which every caller already knows:
+    /// enumerating it here again cost a teardown chunk one pass over the
+    /// whole scope tree per member taken (#4058).
     pub(crate) fn push_scoped_compensation_cleared(
         &self,
         events: &mut Vec<Event>,
         instance_key: Key,
         scope_eik: Key,
+        descendants: &[Key],
     ) {
         // Scoped compensation cleanup. A completed compensable activity and an
         // in-flight compensation throw both record the `scope` (element instance
@@ -1208,22 +1235,38 @@ impl Engine {
         // event so replay reproduces the removal without recomputing the (by then
         // torn-down) scope tree.
         if let Some(instance) = self.state.instances.get(&instance_key) {
-            let mut scopes: Vec<Key> = self.scope_descendants(instance_key, scope_eik);
-            scopes.push(scope_eik);
-            let scope_set: std::collections::BTreeSet<Key> = scopes.iter().copied().collect();
-            let clears_any = scopes.iter().any(|s| instance.compensable.has_scope(*s))
-                || instance
-                    .compensation_waits
-                    .values()
-                    .any(|w| scope_set.contains(&w.scope));
-            if clears_any {
-                scopes.sort_unstable();
-                events.push(Event::ScopedCompensationCleared {
-                    instance_key,
-                    scopes,
-                });
-            }
+            let mut scopes: BTreeSet<Key> = descendants.iter().copied().collect();
+            scopes.insert(scope_eik);
+            events.extend(Self::compensation_cleared_event(instance, scopes));
         }
+    }
+
+    /// The [`Event::ScopedCompensationCleared`] dropping all compensation state
+    /// of `scopes`, or `None` when they hold none. The live scope tree does not
+    /// reach the scopes nested in `scopes` that already completed (an embedded
+    /// sub-process, an ad-hoc container and its execution paths, #633), so the
+    /// set is closed over them here, for every teardown.
+    pub(super) fn compensation_cleared_event(
+        instance: &state::ProcessInstance,
+        mut scopes: std::collections::BTreeSet<Key>,
+    ) -> Option<Event> {
+        // A running container has recorded no subscription for its paths yet.
+        let paths: Vec<Key> = scopes
+            .iter()
+            .filter_map(|s| instance.adhoc_instances.get(s))
+            .flat_map(|a| a.path_roots.values().chain(&a.path_ends).copied())
+            .collect();
+        scopes.extend(paths);
+        instance.compensable.close_scopes(&mut scopes);
+        let clears_any = scopes.iter().any(|s| instance.compensable.has_scope(*s))
+            || instance
+                .compensation_waits
+                .values()
+                .any(|w| scopes.contains(&w.scope));
+        clears_any.then(|| Event::ScopedCompensationCleared {
+            instance_key: instance.key,
+            scopes: scopes.into_iter().collect(),
+        })
     }
 
     /// Root-record teardown events for an activity interrupted at its boundary —
@@ -2785,6 +2828,9 @@ impl Engine {
             || self.is_adhoc_container(instance_key, element_instance_key)
         {
             self.terminate_subprocess_scope(log, instance_key, element_instance_key);
+        }
+        for event in self.adhoc_inner_scope_teardown(instance_key, element_instance_key) {
+            self.emit(log, event);
         }
         if let Some(child) = self.call_activity_child_of(element_instance_key) {
             for event in self.discard_instance_events(child) {

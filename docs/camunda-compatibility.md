@@ -112,11 +112,38 @@ event) — are rejected at deploy.
 | `callActivity` | **executed (native child instance)** | A token reaching a call activity spawns a distinct **child process instance** of its `calledElement` / `zeebe:calledElement processId`, linked back via `parentProcessInstanceKey` / `parentElementInstanceKey`, and completes when the child finishes (`engine/call_activity.rs`, #808/#868). Variables cross the boundary per Zeebe parity (#1057): `propagateAllParentVariables` / `propagateAllChildVariables` both default to `true` (child wins on collision); `="false"` narrows each direction, and `zeebe:ioMapping` input/output mappings apply on top. A missing/misdeployed callee raises a recoverable `CalledElementError` incident. Legacy inline expansion (`ProcessDefinition::inline_call_activities`) is kept only for external replay tooling. |
 | `adHocSubProcess` | **executed** (see the gaps below) | Container parsed by the `walk.rs` `adHocSubProcess` arm; runtime in `engine/adhoc.rs` ([ADR 0023](adr/0023-adhoc-subprocess-execution-parity.md)). Two modes, as in Camunda: **declarative** — `zeebe:adHoc activeElementsCollection` selects the tools to activate (`eval_adhoc_active_elements`); and **job-worker / AI Agent** — the container carries a `zeebe:taskDefinition`, and its worker completes the container job with `activateElements`, `completionConditionFulfilled` and `cancelRemainingInstances`, so the loop runs turn by turn (`enqueue_adhoc_turn`, `activate_adhoc_tool`, `adhoc_completion_after_tool`). Tools can also be activated over REST with `POST /v2/element-instances/ad-hoc-activities/{adHocSubProcessInstanceKey}/activation` (`activateAdHocSubProcessActivities`). `completionCondition` and `cancelRemainingInstances` (default `true`) are honoured; `outputCollection` / `outputElement` collect each tool's result; on completion the container propagates its `outputCollection` and then applies its own `zeebe:output` mappings, as Camunda does (#4222; a failing mapping raises `IO_MAPPING_ERROR` on the container); tools may be tasks, embedded sub-processes (run by token flow), call activities or **nested ad-hoc sub-processes**. Boundary events on tools (service/user task, call activity and embedded sub-process tools; timer, message, signal, conditional and error, interrupting or not) arm on tool activation; an interrupting boundary releases the tool with no output and continues its execution path through the boundary's inner flows, a non-interrupting one spawns its targets as additional tools (#632; an escalation boundary, or one carrying listeners, on a tool is still rejected at deploy; script, send and business-rule task tools are classified as job-based service-task tools, so their boundaries are armed too; a boundary on any other leaf tool, such as a manual task, is a gap: it is not armed and is dropped at deploy). **Deviation:** a script or business-rule task tool always runs as a job (its job type is the `zeebe:taskDefinition` type, or the element id), so an inline `zeebe:script` or a `zeebe:calledDecision` on a tool is not evaluated in-engine. Pinned by `adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept` (`bpmn/tests.rs`). Deploy rules: at least one activity, no start/end events, `outputCollection` and `outputElement` set together. |
 
-Ad-hoc sub-process gaps (real, still open):
+An embedded sub-process is a tool of a nested ad-hoc sub-process as it is of a
+top-level one: its body runs by token flow
+(https://github.com/nanobpm/nano-bpm/issues/4729). During a rolling upgrade, a
+definition with such a tool is refused with a retryable `503` until every member
+advertises `adhoc-nested-subprocess-v1`; do not downgrade once one is deployed
+([cluster version 25](upgrading/cluster-version-25.md)). Pinned by
+`engine/tests/adhoc_nested_subprocess.rs`.
 
-- **Compensation inside an ad-hoc sub-process** —
-  https://github.com/nanobpm/nano-bpm/issues/633. A compensation throw inside an
-  ad-hoc sub-process is rejected at deploy (`build.rs`).
+A process instance modification cannot create a tool in a running ad-hoc
+sub-process that takes part in compensation, or in a nested one, neither directly
+nor by activating an element inside a tool that is not running: it is rejected,
+because only the ad-hoc activation path registers the tool with its container.
+Activating an element inside a running tool works. **Gap:** in any other
+top-level ad-hoc sub-process the modification is still accepted, as in earlier
+releases, and the tool runs without the container's inner flows and output
+collection. Rejecting it there needs a replicated marker, so that replicas of
+different versions decide the same.
+
+Compensation inside an ad-hoc sub-process is **executed**
+(https://github.com/nanobpm/nano-bpm/issues/633). As in Camunda, a completed tool
+records its compensation subscription in its own inner instance, and the inner
+instance and the container each record a scope subscription. A throw inside the
+container therefore compensates only its own execution path, and a throw in the
+enclosing scope reaches every tool once the container has completed. Cancelled
+paths, and an interrupted container, drop their subscriptions. An
+`isForCompensation` activity wired to a compensation boundary is a handler, not a
+tool: it cannot be activated by id. A compensation throw nested in an event
+sub-process directly inside the container is rejected at deploy. During a rolling
+upgrade, a definition using any of this is refused with a retryable `503` until
+every member advertises `adhoc-compensation-v1`, and a downgraded binary refuses
+storage that holds one ([cluster version 24](upgrading/cluster-version-24.md)). Pinned by
+`engine/tests/adhoc_compensation.rs`.
 
 | Element | Status | Evidence |
 |---|---|---|

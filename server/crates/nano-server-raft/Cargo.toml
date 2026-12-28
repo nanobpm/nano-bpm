@@ -39,9 +39,9 @@ anyhow = "1.0.102"
 flate2 = "1.1.9"
 base64 = "0.22.1"
 
-# Windows file identity (#4059): volume serial + file index read from open
-# handles via `GetFileInformationByHandle`, never a size/mtime fallback.
-[target.'cfg(windows)'.dependencies]
+# Windows open flags used by the snapshot tests (#4059). The production
+# directory flush and file identity are in `nano-server-storage::durable_fs`.
+[target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]

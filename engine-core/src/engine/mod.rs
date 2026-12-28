@@ -130,6 +130,7 @@ pub use memory::{
     PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
     PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
+pub use modify::ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY;
 use resolve::rearm_repetitions;
 pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
 pub(crate) use timers_catch::{event_gateway_race_index, is_intermediate_catch};
@@ -541,6 +542,12 @@ pub struct Engine {
     /// replicated host turns it off, so its replicas switch only on the
     /// generic latch. Host-set, never persisted.
     scope_teardown_stage_cleanup: bool,
+    /// Whether a modification releases the ad-hoc tools it terminates (#4761)
+    /// although the partition did not activate
+    /// [`ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    adhoc_terminated_tool_release: bool,
     /// Whether a byte-bounded broadcast may stage an oversized signal
     /// recipient's output across commands (#3611) instead of delivering it
     /// whole in one command (the previous release's emission). On by
@@ -919,6 +926,19 @@ enum Step {
         container_key: Key,
         element_id: String,
         variables: BTreeMap<String, Value>,
+        /// The execution path the tool continues (#633); `None` starts one.
+        path_root: Option<Key>,
+    },
+    /// Trigger the compensation of an activated ad-hoc compensation throw tool
+    /// (#633). Queued behind its activation, so its `#innerInstance` (where
+    /// the handlers run) is live and holds the path's variables.
+    AdHocCompensationThrow {
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: String,
+        activity_ref: Option<String>,
+        inner_key: Key,
+        path_root: Key,
     },
     /// Drop an interrupted ad-hoc tool from its container's active set (#632).
     /// Queued by an interrupting tool boundary whose inner flows continue the

@@ -15,7 +15,14 @@
 //! until you classify it. A variant that is not yet in a released build
 //! must return a new capability string (`"model-<element>-v1"`) that is
 //! also listed in [`MODEL_CAPABILITIES`]; the server advertises every
-//! entry of that list, and a test there pins that it does.
+//! entry of that list, and a test there pins that it does. It also needs a
+//! cluster version (`model_capability_cluster_version` in `nano-server-raft`,
+//! #4730), so an older binary refuses the log entry on reload.
+//!
+//! **Adding a gated FIELD** instead of a variant: older releases ignore an
+//! unknown field, so also persist it where they fail to decode, as
+//! `AdHocSubProcessDef::compensation` is (#4730). The journal and snapshots
+//! carry no cluster version.
 //!
 //! **Audit of the pre-registry additions (#3014).** Error end events
 //! (`ErrorEndEvent`) and event sub-processes (`EventSubProcess`) shipped in
@@ -25,11 +32,15 @@
 //! tasks (#2751) are the first gated shape; their per-element predicates
 //! (`carries_receive_task`) are derived from this table, not hand-matched.
 
-use crate::model::{ElementKind, ProcessDefinition};
+use crate::model::{AdHocSubProcessDef, AdHocToolKind, ElementKind, ProcessDefinition};
 
 /// Every capability [`element_kind_capability`] can return: the single
 /// source of truth the cluster handshake advertises for model shapes.
-pub const MODEL_CAPABILITIES: &[&str] = &[RECEIVE_TASK_CAPABILITY];
+pub const MODEL_CAPABILITIES: &[&str] = &[
+    RECEIVE_TASK_CAPABILITY,
+    ADHOC_COMPENSATION_CAPABILITY,
+    NESTED_ADHOC_SUBPROCESS_CAPABILITY,
+];
 
 /// The capability a peer must advertise to decode `ElementKind::ReceiveTask`
 /// (#2751). The cluster handshake's `FEATURE_RECEIVE_TASK` is defined as this
@@ -37,6 +48,16 @@ pub const MODEL_CAPABILITIES: &[&str] = &[RECEIVE_TASK_CAPABILITY];
 /// name: install fragments are stamped with it like any model shape, and the
 /// sticky fragment latch keeps it required after a fragment-only recovery.
 pub const RECEIVE_TASK_CAPABILITY: &str = "receive-task-v1";
+
+/// An ad-hoc sub-process that takes part in compensation (#633,
+/// [`crate::model::AdHocSubProcessDef::compensation`]): an older peer can
+/// neither decode its compensation-throw tool nor replay its execution paths.
+pub const ADHOC_COMPENSATION_CAPABILITY: &str = "adhoc-compensation-v1";
+
+/// An embedded sub-process tool of a *nested* ad-hoc container (#4729): an
+/// older peer decodes the shape but takes the tool's flow scope to be the outer
+/// container, so it would plan a modification or migration of it differently.
+pub const NESTED_ADHOC_SUBPROCESS_CAPABILITY: &str = "adhoc-nested-subprocess-v1";
 
 /// The requirement a model capability this build does not know resolves to
 /// ([`resolve_model_capability`]). No peer ever advertises it, so a record
@@ -128,6 +149,32 @@ pub fn collect_definition_capabilities(
             push_unique(out, cap);
         }
     }
+    for container in &def.adhoc {
+        for cap in adhoc_container_capabilities(def, container) {
+            push_unique(out, cap);
+        }
+    }
+}
+
+/// The capabilities the shape of one ad-hoc `container` of `def` needs. Empty =
+/// released baseline: an older peer may hold it, so a command on it must be
+/// decided as that peer decides it, or behind a replicated marker.
+pub(crate) fn adhoc_container_capabilities(
+    def: &ProcessDefinition,
+    container: &AdHocSubProcessDef,
+) -> impl Iterator<Item = &'static str> {
+    // A nested container is pruned from the graph and lives in the catalog only.
+    let nested_subprocess_tool = !def.elements.contains_key(&container.container_id)
+        && container
+            .tools
+            .iter()
+            .any(|t| matches!(t.kind, AdHocToolKind::SubProcess { .. }));
+    [
+        (container.compensation, ADHOC_COMPENSATION_CAPABILITY),
+        (nested_subprocess_tool, NESTED_ADHOC_SUBPROCESS_CAPABILITY),
+    ]
+    .into_iter()
+    .filter_map(|(needed, cap)| needed.then_some(cap))
 }
 
 /// The capabilities every definition in `defs` needs, in first-seen order.
@@ -355,7 +402,14 @@ mod tests {
 
     #[test]
     fn every_released_shape_needs_no_capability() {
-        assert_eq!(MODEL_CAPABILITIES, &[RECEIVE_TASK_CAPABILITY]);
+        assert_eq!(
+            MODEL_CAPABILITIES,
+            &[
+                RECEIVE_TASK_CAPABILITY,
+                ADHOC_COMPENSATION_CAPABILITY,
+                NESTED_ADHOC_SUBPROCESS_CAPABILITY
+            ]
+        );
         assert!(def(true).required_model_capabilities().is_empty());
         assert!(def(false).required_model_capabilities().is_empty());
     }
