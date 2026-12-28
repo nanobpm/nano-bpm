@@ -31,13 +31,12 @@ fn io_error(what: &str, path: &Path, e: &std::io::Error) -> HistoryError {
     HistoryError::Database(format!("{what} {}: {e}", path.display()))
 }
 
-/// Turns the terminal archive beside `base` into the incomplete records. Every
-/// step can be repeated, and the archive keeps its name until the last one.
-pub(super) fn take_over_archive(base: &Path, split: &Split) -> Result<(), HistoryError> {
+/// The terminal archive beside `base` that is still to be taken over, if any.
+pub(super) fn archive_beside(base: &Path) -> Result<Option<PathBuf>, HistoryError> {
     let archive = ReadStore::terminal_archive_path(base);
     let target = path_beside(base);
     if !archive_present(&archive)? {
-        return Ok(());
+        return Ok(None);
     }
     if archive_present(&target)? {
         return Err(HistoryError::Blocked(format!(
@@ -46,9 +45,20 @@ pub(super) fn take_over_archive(base: &Path, split: &Split) -> Result<(), Histor
             target.display()
         )));
     }
+    Ok(Some(archive))
+}
+
+/// The first half of the takeover of `archive`, before the store at `base` is
+/// split. It removes no copy of anything. Every step of both halves can be
+/// repeated, and the archive keeps its name until the last one.
+pub(super) fn settle_archive(
+    base: &Path,
+    archive: &Path,
+    split: &Split,
+) -> Result<(), HistoryError> {
     // That format wipes a schema it cannot migrate. Here the archive is the only
     // copy of what it holds, and the log may no longer rebuild the hot store.
-    ReadStore::migrate_schema(&archive, None, &|_| {
+    ReadStore::migrate_schema(archive, None, &|_| {
         if split.config.accept_loss {
             return Ok(());
         }
@@ -58,16 +68,31 @@ pub(super) fn take_over_archive(base: &Path, split: &Split) -> Result<(), Histor
             archive.display()
         )))
     })?;
-    ReadStore::migrate_schema(base, Some(&archive), &|conn| {
+    if recovery::is_split_file(base)? || sqlite::SqliteHistory::left_beside(base)?.is_some() {
+        // Stopped between the two halves, and the hot store may be lost since.
+        return Ok(());
+    }
+    ReadStore::migrate_schema(base, Some(archive), &|conn| {
         recovery::check_schema_wipe(split, conn)
     })?;
     // The previous format's own opening finishes what that format had pending:
     // queued captures and queued retractions.
     drop(ReadStore::open(Some(base))?);
-    split.step("archive settled")?;
+    split.step("archive settled")
+}
+
+/// The second half: turns `archive` into the incomplete records. The ownership
+/// records must be durable: from here on they are what stops a recovery that
+/// lost the hot store, because the archive gives up its copies of what is there.
+pub(super) fn set_archive_apart(
+    base: &Path,
+    archive: &Path,
+    split: &Split,
+) -> Result<(), HistoryError> {
+    let target = path_beside(base);
     {
         let conn = Connection::open(base)?;
-        attach_archive(&conn, &archive)?;
+        attach_archive(&conn, archive)?;
         // What the hot store holds is complete, or was restored and searchable
         // before: it moves like any other instance.
         let held = (|| -> rusqlite::Result<()> {
@@ -90,7 +115,7 @@ pub(super) fn take_over_archive(base: &Path, split: &Split) -> Result<(), Histor
     }
     split.step("archive reduced")?;
     // One file, without a log beside it that a rename would leave behind.
-    let conn = Connection::open(&archive)?;
+    let conn = Connection::open(archive)?;
     let mode: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
     drop(conn);
     if mode != "delete" {
@@ -99,9 +124,9 @@ pub(super) fn take_over_archive(base: &Path, split: &Split) -> Result<(), Histor
             archive.display()
         )));
     }
-    sqlite::sync_file(&archive).map_err(|e| io_error("sync", &archive, &e))?;
+    sqlite::sync_file(archive).map_err(|e| io_error("sync", archive, &e))?;
     split.step("archive closed")?;
-    std::fs::rename(&archive, &target).map_err(|e| io_error("rename", &archive, &e))?;
+    std::fs::rename(archive, &target).map_err(|e| io_error("rename", archive, &e))?;
     sqlite::sync_parent(&target)?;
     split.step("archive renamed")?;
     let count = count(&target)?;
@@ -126,9 +151,11 @@ pub(super) fn open(path: &Path) -> Result<Option<Connection>, HistoryError> {
     Ok(Some(conn))
 }
 
-/// The parent links of the incomplete records beside the store at `base`.
+/// The parent links of the incomplete records beside the store at `base`, also
+/// while they are still in the archive.
 pub(super) fn parents(base: &Path) -> Result<HashMap<Key, Key>, HistoryError> {
-    let Some(conn) = open(&path_beside(base))? else {
+    let file = archive_beside(base)?.unwrap_or_else(|| path_beside(base));
+    let Some(conn) = open(&file)? else {
         return Ok(HashMap::new());
     };
     let links = conn

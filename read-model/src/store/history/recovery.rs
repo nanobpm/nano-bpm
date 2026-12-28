@@ -30,7 +30,7 @@ fn new_store_id() -> i64 {
 }
 
 /// Whether the file at `path` is a store the split owns.
-fn is_split_file(path: &Path) -> Result<bool, HistoryError> {
+pub(super) fn is_split_file(path: &Path) -> Result<bool, HistoryError> {
     if !crate::store::archive_present(path)? {
         return Ok(false);
     }
@@ -68,14 +68,24 @@ impl ReadStore {
     ) -> Result<Self, HistoryError> {
         // Before anything changes: every hand-off relies on it.
         sqlite::sync_parent(path)?;
-        let split = Split::new(history, config, log);
-        if !is_split_file(path)? {
-            incomplete::take_over_archive(path, &split)?;
+        Self::open_with_split(path, Split::new(history, config, log))
+    }
+
+    pub(super) fn open_with_split(path: &Path, split: Split) -> Result<Self, HistoryError> {
+        let archive = incomplete::archive_beside(path)?;
+        if let Some(archive) = &archive {
+            incomplete::settle_archive(path, archive, &split)?;
         }
         // Attached first: opening may have to wipe the store, and then the split
         // decides whether that loses anything.
         let store = Self::open_for_split(path, split)?;
-        store.join_history(store.split_on()?.0)?;
+        let (split, _) = store.split_on()?;
+        store.join_history(split)?;
+        // Only now: the copies it gives up are the only ones left if the hot
+        // store is lost while no ownership record says that it was there.
+        if let Some(archive) = &archive {
+            incomplete::set_archive_apart(path, archive, split)?;
+        }
         Ok(store)
     }
 

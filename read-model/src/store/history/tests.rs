@@ -81,8 +81,14 @@ impl Rig {
 
     /// A copy of the closed pair, to start many cases from one state.
     fn fork(&self) -> Self {
+        let mut to = self.fork_closed();
+        to.open().unwrap();
+        to
+    }
+
+    fn fork_closed(&self) -> Self {
         assert!(self.store.is_none());
-        let mut to = Self {
+        let to = Self {
             dir: self
                 .dir
                 .with_extension(format!("{}", NEXT.fetch_add(1, Ordering::Relaxed))),
@@ -96,7 +102,6 @@ impl Rig {
             let f = f.unwrap().path();
             std::fs::copy(&f, to.dir.join(f.file_name().unwrap())).unwrap();
         }
-        to.open().unwrap();
         to
     }
 
@@ -1282,6 +1287,64 @@ fn incomplete(rig: &Rig) -> u64 {
     rig.store().incomplete_records().unwrap().0
 }
 
+/// The store of `start` after a takeover that stopped at its `n`th step, and
+/// whether it finished before that.
+fn stopped_takeover(start: &Rig, n: usize) -> (Rig, bool) {
+    let mut rig = Rig::with(start.config.clone());
+    rig.lose_hot();
+    for f in rig.files("ledger") {
+        std::fs::remove_file(f).unwrap();
+    }
+    for f in std::fs::read_dir(&start.dir).unwrap() {
+        let f = f.unwrap().path();
+        std::fs::copy(&f, rig.dir.join(f.file_name().unwrap())).unwrap();
+    }
+    rig.log = start.log.clone();
+    rig.floor = start.floor;
+    let history = sqlite::SqliteHistory::beside(&rig.path(), 0, Box::new(|| None));
+    let split = Split::new(Box::new(history), rig.config.clone(), rig.range());
+    let mut left = n;
+    *split.on_step.lock().unwrap() = Some(Box::new(move |name| {
+        if left == 0 {
+            return Err(HistoryError::Database(format!("crash: {name}")));
+        }
+        left -= 1;
+        Ok(())
+    }));
+    let finished = ReadStore::open_with_split(&rig.path(), split).is_ok();
+    (rig, finished)
+}
+
+/// Until an ownership record is durable, the archive keeps its copies; after
+/// that, the recovery stops.
+#[test]
+fn a_hot_store_lost_during_the_takeover_is_never_lost_in_silence() {
+    let mut start = with_archive(SplitConfig::default());
+    // The log cannot bring anything back.
+    start.floor = start.log.len() as u64;
+    let (mut kept, mut refused) = (0, 0);
+    for n in 0.. {
+        let (mut rig, finished) = stopped_takeover(&start, n);
+        rig.lose_hot();
+        let mut whole_log = rig.fork_closed();
+        whole_log.floor = 0;
+        whole_log.open().unwrap();
+        whole_log.check(&format!("step {n}, with the whole log"));
+        match rig.open() {
+            Ok(()) => {
+                assert_eq!(incomplete(&rig), 3, "step {n}");
+                kept += 1;
+            }
+            Err(HistoryError::OwnershipUnproven(_)) => refused += 1,
+            Err(e) => panic!("step {n}: {e}"),
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(kept >= 2 && refused >= 4, "{kept} {refused}");
+}
+
 #[test]
 fn what_only_the_archive_holds_is_kept_apart_until_a_user_deletes_it() {
     let start = with_archive(SplitConfig::default());
@@ -1289,41 +1352,16 @@ fn what_only_the_archive_holds_is_kept_apart_until_a_user_deletes_it() {
     let mut renamed = 0;
     // A restart at every step of the takeover.
     for n in 0.. {
-        let mut rig = Rig::new();
-        rig.lose_hot();
-        for f in rig.files("ledger") {
-            std::fs::remove_file(f).unwrap();
-        }
-        for f in std::fs::read_dir(&start.dir).unwrap() {
-            let f = f.unwrap().path();
-            std::fs::copy(&f, rig.dir.join(f.file_name().unwrap())).unwrap();
-        }
-        rig.log = start.log.clone();
-        let split = Split::new(
-            Box::new(sqlite::SqliteHistory::beside(
-                &rig.path(),
-                0,
-                Box::new(|| None),
-            )),
-            rig.config.clone(),
-            rig.range(),
-        );
-        let mut left = n;
-        *split.on_step.lock().unwrap() = Some(Box::new(move |name| {
-            if left == 0 {
-                return Err(HistoryError::Database(format!("crash: {name}")));
-            }
-            left -= 1;
-            Ok(())
-        }));
-        let finished = super::incomplete::take_over_archive(&rig.path(), &split).is_ok();
-        drop(split);
+        let (mut rig, finished) = stopped_takeover(&start, n);
         if !archive(&rig).exists() {
             // Without the split these records would be ignored in silence, also
             // when nothing else says that there was one.
             renamed += 1;
             let err = ReadStore::open(Some(&rig.path())).err().unwrap();
-            assert!(err.to_string().contains("holds history"), "{n}: {err}");
+            assert!(
+                err.to_string().contains("switch the split on again"),
+                "{n}: {err}"
+            );
         }
         rig.open().unwrap();
         assert!(!archive(&rig).exists());
