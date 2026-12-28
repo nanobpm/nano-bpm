@@ -533,7 +533,7 @@ fn activated_job_carries_custom_headers_and_process_identity() {
     // Instance metadata.
     assert_eq!(job.tags, vec!["vip".to_string(), "eu".to_string()]);
     assert_eq!(job.business_id, Some("order-42".to_string()));
-    // Priority defaults to the standard 50 when undeclared.
+    // Priority defaults to 0 when undeclared.
     assert_eq!(job.priority, 0);
 
     // The read-back projection (activated_job) must agree with activate_jobs.
