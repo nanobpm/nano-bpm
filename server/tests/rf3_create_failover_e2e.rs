@@ -18,8 +18,10 @@
 //!
 //! Every create must succeed on its first attempt except for the product's
 //! explicit Tier-1 backpressure (disabled here, see `start`), and every
-//! instance must be readable from every member at the end. Reads by key while
-//! a member is down are tracked separately in #4165.
+//! instance must be readable from every member at the end.
+//!
+//! A second harness covers reads by key while a member is down (#4616): every
+//! survivor answers for an instance that ended while its owner was down.
 
 #![allow(
     clippy::unwrap_used,
@@ -169,4 +171,105 @@ fn rf3_rest_creates_cover_every_partition_after_failover_and_restart() {
     survivor_leads_owned(&after_coverage, "during restart coverage");
 
     assert_visible_everywhere(&c, "restart", &keys);
+}
+
+/// #4616: while a partition's projecting owner is down, both survivors must
+/// answer `GET /v2/process-instances/{key}` for an instance that ended
+/// meanwhile, from their own replica (kept until projected, #4517) or by
+/// asking the other. A key neither holds is a retryable 503, never a 404.
+#[test]
+fn rf3_completed_instances_are_readable_on_every_survivor_while_the_owner_is_down() {
+    const OWNER: usize = 0;
+    const COMPLETED: usize = 3;
+    let mut c = Cluster::new::<NODES>(PARTITIONS, &[]);
+    for id in 0..NODES {
+        c.start(id);
+    }
+    c.wait_converged("the initial cluster to elect leaders");
+    c.deploy(0, "demo", &service_task_bpmn("demo"));
+    c.stop(OWNER);
+    c.wait_converged("failover after stopping the owner");
+    wait_creates_accepted(&c, "failover", &mut Vec::new());
+
+    // Complete jobs until enough of them ended an instance of the partition
+    // the stopped member owns.
+    let via = c.running()[0];
+    let mut ended: Vec<u64> = Vec::new();
+    wait_for(
+        "instances of the lost owner's partition to complete",
+        Duration::from_secs(90),
+        || {
+            let _ = c.try_create(via, "demo");
+            let Some((200, body)) = request(
+                c.port(via),
+                "POST",
+                "/v2/jobs/activation",
+                Some(
+                    r#"{"type":"demo-work","worker":"e2e","maxJobsToActivate":32,"timeout":60000,"requestTimeout":250}"#,
+                ),
+            ) else {
+                return false;
+            };
+            let json: serde_json::Value = serde_json::from_str(&body).expect("activation JSON");
+            for job in json["jobs"].as_array().into_iter().flatten() {
+                let path = format!("/v2/jobs/{}/completion", job["jobKey"].as_str().unwrap());
+                let done = request(c.port(via), "POST", &path, Some(r#"{"variables":{}}"#));
+                let key: u64 = job["processInstanceKey"].as_str().unwrap().parse().unwrap();
+                if matches!(done, Some((204, _))) && partition_of(key) == OWNER {
+                    ended.push(key);
+                }
+            }
+            ended.len() >= COMPLETED
+        },
+    );
+
+    for id in c.running() {
+        for key in &ended {
+            let path = format!("/v2/process-instances/{key}");
+            let mut last = None;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let answer = request(c.port(id), "GET", &path, None);
+                // The completion was acknowledged, so the only answer other
+                // than COMPLETED a client may see is a retryable 503.
+                match &answer {
+                    None | Some((503, _)) => {}
+                    Some((200, body)) => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(body).expect("instance JSON");
+                        assert_eq!(
+                            v["state"], "COMPLETED",
+                            "survivor {id} served a stale row for completed instance {key}: {v}"
+                        );
+                        break;
+                    }
+                    Some(other) => {
+                        panic!("survivor {id} answered {other:?} for completed instance {key}")
+                    }
+                }
+                last = answer.or(last);
+                assert!(
+                    Instant::now() < deadline,
+                    "completed instance {key} is not readable on survivor {id} while its owner \
+                     is down (last answer {last:?}, leaders {:?})",
+                    c.leaders(id)
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        // A key no survivor holds may exist on the lost owner: retryable,
+        // never a 404.
+        let absent = nanobpmn_engine_core::compose_key(OWNER as u64, 1 << 40);
+        let answer = request(
+            c.port(id),
+            "GET",
+            &format!("/v2/process-instances/{absent}"),
+            None,
+        );
+        assert!(
+            matches!(answer, Some((503, _))),
+            "survivor {id} answered {answer:?} for a key no survivor holds"
+        );
+    }
+    c.assert_running();
 }
