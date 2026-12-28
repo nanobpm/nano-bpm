@@ -67,13 +67,8 @@ impl ServerImpl {
         p: u64,
         engine: DeepthiHandle,
         transport: Arc<dyn crate::raft_net::RaftTransport>,
-        require_seeded: bool,
+        log_dir: Option<PathBuf>,
     ) -> anyhow::Result<crate::raft::RaftPartition> {
-        let log_dir = if require_seeded {
-            self.raft_member_dir(p)
-        } else {
-            None
-        };
         match log_dir {
             Some(dir) => {
                 crate::raft::RaftPartition::bootstrap_fresh_durable_member(
@@ -1209,6 +1204,7 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(p, (Arc::downgrade(part), incumbent, epoch));
+        self.stamp_handoff_receiver(p, epoch);
     }
 
     /// The incumbent node and offered lineage epoch the registered durable

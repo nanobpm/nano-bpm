@@ -1083,6 +1083,18 @@ pub fn durable_log_has_purge_hole(log_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// The last log id the member directory `log_dir` holds on disk, in its log or
+/// its published snapshot (#4684); `None` when it holds nothing. Read before
+/// the member is hosted, so a node can tell its peers what it has.
+pub fn durable_log_tip(log_dir: &Path) -> std::io::Result<Option<LogId<NodeId>>> {
+    if !log_dir.try_exists()? {
+        return Ok(None);
+    }
+    let snapshot = read_snapshot_ptr(&snapshot_dir_of(log_dir)).and_then(|s| s.meta.last_log_id);
+    let log = crate::raft_logstore::RaftLogStore::open(log_dir)?.last_log_id();
+    Ok(snapshot.max(log))
+}
+
 /// The replication state journaled in each [`Event::RaftEntryApplied`] record
 /// (#1405): the applied log id and the membership in effect after it. Opaque to
 /// engine-core (carried as a JSON string), decoded only here.

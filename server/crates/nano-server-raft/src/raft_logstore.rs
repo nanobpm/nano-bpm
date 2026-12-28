@@ -1294,6 +1294,17 @@ impl RaftLogStore {
         Self::persist_state(inner)
     }
 
+    /// The last log id this store holds: its last entry, else its purge point.
+    pub fn last_log_id(&self) -> Option<LogId<NodeId>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .log
+            .values()
+            .next_back()
+            .map(|s| s.log_id)
+            .or(inner.last_purged)
+    }
+
     /// Opens (creating if absent) a durable log store rooted at `dir`, replaying
     /// any existing `seg-*.ndjson` segments (or a legacy `log.ndjson`), `vote.json`
     /// and `state.json` to reconstruct the in-memory index, the persisted vote and
@@ -1710,13 +1721,8 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, StorageError<NodeId>> {
+        let last_log_id = self.last_log_id();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let last_log_id = inner
-            .log
-            .values()
-            .next_back()
-            .map(|s| s.log_id)
-            .or(inner.last_purged);
         Ok(LogState {
             last_purged_log_id: inner.last_purged,
             last_log_id,

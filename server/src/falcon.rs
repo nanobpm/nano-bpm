@@ -1817,6 +1817,7 @@ async fn handle_client_frame_body(
         ClientFrame::AwaitPendingOpens { .. } => "await_pending_opens",
         ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
         ClientFrame::RaftReadIndex { .. } => "raft_read_index",
+        ClientFrame::ReplicaLineage { .. } => "replica_lineage",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
         ClientFrame::UpdateJob { .. } => "update_job",
@@ -3225,6 +3226,14 @@ async fn handle_client_frame_body(
                     status: if confirmed { 200 } else { 503 },
                     body: None,
                 });
+            });
+        }
+        // How much of each partition this node holds (#4684): in-memory reads.
+        ClientFrame::ReplicaLineage { corr } => {
+            conn.send(ServerFrame::CommandResult {
+                corr,
+                status: 200,
+                body: Some(server.replica_lineage_report()),
             });
         }
         ClientFrame::RaftReadIndex {

@@ -351,11 +351,7 @@ impl ServerImpl {
 /// durable receiver can be built on it: the removal is fsynced on the parent
 /// before the new log is created, so a crash never resumes a mix of both.
 pub(crate) fn discard_member_dir(dir: &Path) -> std::io::Result<()> {
-    crate::promoted_lineage::remove_dir_if_present(dir)?;
-    match dir.parent() {
-        Some(parent) => crate::promoted_lineage::sync_dir_if_present(parent),
-        None => Ok(()),
-    }
+    crate::self_promotion::discard(dir)
 }
 
 /// Whether the requester of an accepted hand-off must rebuild its receiver

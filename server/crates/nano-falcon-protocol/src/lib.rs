@@ -246,6 +246,16 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #4684: the replica-lineage request round-trips on the wire.
+    #[test]
+    fn replica_lineage_round_trips_on_the_wire() {
+        let wire = serde_json::json!({ "type": "replicaLineage", "corr": 9 });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(frame, ClientFrame::ReplicaLineage { corr: 9 }));
+        assert_eq!(frame.corr(), 9);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #2925: the leader-quorum probe round-trips on the wire in its camelCase
     /// spelling.
     #[test]
@@ -1861,6 +1871,15 @@ pub enum ClientFrame {
         partition: u64,
         deadline_ms: u64,
     },
+    /// **Intra-cluster only.** Asks the peer how much of each partition it
+    /// replicates it holds (#4684), so a leader-durable node never leads from
+    /// an empty or older history. Local-only. Answered by a `CommandResult`
+    /// 200 with a JSON report. Sent only to peers advertising
+    /// [`cluster_join::FEATURE_REPLICA_LINEAGE`].
+    #[serde(rename_all = "camelCase")]
+    ReplicaLineage {
+        corr: u64,
+    },
     /// **Intra-cluster only.** Leader-quorum probe (#2863, #2925 review): asks
     /// the peer whether it currently leads Raft partition `partition` AND a
     /// quorum round-trip confirms a live majority, bounded by `deadlineMs`.
@@ -2478,6 +2497,7 @@ impl ClientFrame {
             Self::AwaitPendingOpens { corr, .. } => *corr,
             Self::ConfirmLeaderQuorum { corr, .. } => *corr,
             Self::RaftReadIndex { corr, .. } => *corr,
+            Self::ReplicaLineage { corr } => *corr,
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
             Self::UpdateJob { corr, .. } => *corr,

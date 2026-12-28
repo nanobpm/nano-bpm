@@ -273,3 +273,28 @@ release binary). Two dimensions to report against the `quorum` baseline:
   tier). Proposed env: `NANOBPMN_REPLICATION=quorum|leader-durable`.
 - Related: ADR 0002 (lease digest — shares the async transport), ADR 0001 (peer
   piggyback channel), `docs/distributed-scaling-design.md`.
+
+## Amendment: the leader-durable lineage gate (#4684)
+
+A leader-durable group has one voter, so no election compares logs. Before this
+amendment a returning owner led from whatever it had, even an empty log, and a
+promoted survivor's log was in memory only. Both lost replicated work.
+
+- **Order.** What a node holds of a partition is `(promotion epoch, term, entries)`,
+  compared in that order. An empty log ranks below everything.
+- **Gate.** Before a node leads at boot, or takes over a leaderless partition, it
+  asks the other replicas what they hold (`ReplicaLineage`, a cluster-only frame).
+  It yields to a peer that leads or holds more, waits for one that is still reading
+  its disk, and, if it holds nothing itself, refuses while a replica is silent.
+  The decision is the pure kernel `server/src/lineage_gate.rs`.
+- **Durable promotion.** A promoted lineage forms on the member's own `raft/p<N>`.
+  It accepts writes only once its seed snapshot and its epoch stamp are on disk.
+  The directory it replaces is kept until then.
+- **Refusal is visible.** `/debug/raft` prints a `lineage_gate=` line with the reason.
+  `NANOBPMN_LEAD_FROM_EMPTY=1` is the operator's override for a peer that is gone.
+
+**Not covered.** A silent peer blocks only an *empty* node: one with older data
+still leads when every node that holds more is off, because refusing would make each
+single-node outage an outage of the partition. Writes accepted on both sides of a
+network split still lose one side. Both are the availability this tier chooses;
+`quorum` does not have them.

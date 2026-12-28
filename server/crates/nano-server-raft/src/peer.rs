@@ -1910,6 +1910,19 @@ impl PeerLink {
         .await
     }
 
+    /// Asks this peer how much of each partition it holds (#4684), within
+    /// `budget`. On the Raft lane, which never queues behind app requests.
+    pub async fn replica_lineage(&self, budget: Duration) -> Result<PeerResult, PeerError> {
+        self.request_on(
+            &self.out_raft,
+            &self.pending_raft,
+            &self.raft_connected,
+            budget,
+            |corr| ClientFrame::ReplicaLineage { corr },
+        )
+        .await
+    }
+
     /// Forwards a job-retries update to the peer that owns the job's partition.
     pub async fn update_job_retries(
         &self,
