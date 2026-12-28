@@ -1344,15 +1344,7 @@ impl Engine {
             }
             // New target event sub-processes (no source counterpart) arm only
             // in a steady, not-yet-interrupted scope.
-            let interrupted = active.iter().any(|(eik, id)| {
-                matches!(
-                    source.element(id).map(|e| &e.kind),
-                    Some(ElementKind::EventSubProcess {
-                        interrupting: true,
-                        ..
-                    })
-                ) && self.scope_of(instance_key, *eik) == scope_eik
-            });
+            let interrupted = self.scope_interrupted_by_event_subprocess(instance_key, scope_eik);
             if !interrupted
                 && !not_armable.contains(&scope_eik)
                 && !self.root_pending(instance_key, scope_eik, source, active)
@@ -1558,8 +1550,9 @@ impl Engine {
     /// activation body has run (boundaries armed) and it has not begun
     /// completing (boundaries cancelled). False while any execution-listener
     /// job (start chain not drained, end chain running — including a `Failed`
-    /// listener job parked on an incident) is outstanding, or while an active
-    /// ioMapping-style incident will re-drive its activation or completion.
+    /// listener job parked on an incident) is outstanding, while the uncaught
+    /// error of one parks the host, or while an active ioMapping-style incident
+    /// will re-drive its activation or completion.
     ///
     /// Every host is an element instance of `instance_key`, so each scan reads
     /// only that instance's live records (#4159): the work is bounded by the
@@ -1602,6 +1595,23 @@ impl Engine {
                         }
                 })
                 .map(|inc| inc.element_instance_key),
+        );
+        // An execution listener threw an error nothing caught (#4717): its job is
+        // over, but the host is still where that listener ran, before its
+        // activation body or after its triggers were cancelled. The incident
+        // names no job, so it is the host's newest one.
+        blocked.extend(
+            self.state
+                .live_incidents_of(instance_key)
+                .filter(|inc| inc.kind == state::IncidentKind::UnhandledError)
+                .map(|inc| inc.element_instance_key)
+                .filter(|host| hosts.contains_key(host))
+                .filter(|&host| {
+                    self.state.jobs_on(host).last().is_some_and(|j| {
+                        j.state == state::JobState::Errored
+                            && matches!(j.kind, state::JobKind::ExecutionListener { .. })
+                    })
+                }),
         );
         // An interrupting timer boundary deferred behind `canceling` task
         // listeners (#3464) disarmed its element and everything nested in it:

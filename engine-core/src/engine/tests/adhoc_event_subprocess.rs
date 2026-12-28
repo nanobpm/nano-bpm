@@ -48,6 +48,12 @@ fn declarative(tools: &str) -> String {
 const AGENT: &str =
     r#"<bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>"#;
 
+/// An `end` listener with job type `bye`.
+const END_LISTENER: &str = r#"<zeebe:executionListeners><zeebe:executionListener eventType="end" type="bye" /></zeebe:executionListeners>"#;
+
+/// An output mapping that raises an incident.
+const FAILING_OUTPUT: &str = r#"<zeebe:ioMapping><zeebe:output source="=assert(missing, missing != null)" target="out" /></zeebe:ioMapping>"#;
+
 /// `s -> <host> -> next -> e`; `host` is the whole element with id `host`.
 fn xml(host: &str) -> String {
     format!(
@@ -161,6 +167,25 @@ impl Run {
             signal_name: "sig".into(),
             variables: BTreeMap::new(),
         });
+    }
+
+    /// Migrates to the process around `host`, each of `ids` onto itself.
+    fn migrate(&mut self, host: &str, ids: &[&str]) {
+        let mut target = parse(host);
+        target.id = "q".into();
+        let target = self
+            .apply(Command::DeployProcess(target))
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        let ids = ids.iter().map(|id| (id.to_string(), id.to_string()));
+        self.apply(Command::migrate_instance(self.inst, target, ids.collect()));
     }
 
     fn armed_signals(&self) -> usize {
@@ -810,27 +835,7 @@ fn migration_carries_the_trigger_along() {
         ("", with.as_str(), 1),
     ] {
         let mut run = Run::start(parse(&host(from)));
-        let mut target = parse(&host(to));
-        target.id = "q".into();
-        let target = run
-            .apply(Command::DeployProcess(target))
-            .iter()
-            .find_map(|e| match e {
-                Event::ProcessDeployed {
-                    process_definition_key,
-                    ..
-                } => Some(*process_definition_key),
-                _ => None,
-            })
-            .unwrap();
-        run.apply(Command::migrate_instance(
-            run.inst,
-            target,
-            vec![
-                ("host".to_string(), "host".to_string()),
-                ("A".to_string(), "A".to_string()),
-            ],
-        ));
+        run.migrate(&host(to), &["host", "A"]);
         assert_eq!(run.armed_signals(), armed);
         run.signal();
         assert_eq!(run.open("H").len(), armed);
@@ -840,6 +845,91 @@ fn migration_carries_the_trigger_along() {
         }
         run.finish();
     }
+}
+
+/// Migrates a container without open work to a definition with one more signal
+/// event sub-process: it is not armed, and the signal starts nothing.
+fn assert_migration_arms_nothing(run: &mut Run, host: &str) {
+    let more = esp("more", false, NON_INTERRUPTING_SIGNAL, "M", &job_task("M"));
+    let (open, close) = host.split_at(host.find("</bpmn:adHocSubProcess>").unwrap());
+    run.migrate(&format!("{open}{more}{close}"), &["host"]);
+    assert_eq!(run.armed_signals(), 0, "nothing is armed");
+    run.signal();
+    assert!(run.open("M").is_empty(), "no handler starts");
+}
+
+/// An interrupted container stays interrupted across a migration, also when its
+/// handler has ended and the uncaught error of an `end` listener or a failed
+/// output mapping keeps it open.
+#[test]
+fn migration_arms_nothing_in_an_interrupted_container() {
+    let inner = job_task("A") + &handler_esp(true, NON_INTERRUPTING_SIGNAL);
+    for (keeps_open, throws) in [
+        (END_LISTENER, true),
+        (END_LISTENER, false),
+        (FAILING_OUTPUT, false),
+    ] {
+        let host = adhoc(
+            &declarative(r#"["A"]"#).replace(
+                "</bpmn:extensionElements>",
+                &format!("{keeps_open}</bpmn:extensionElements>"),
+            ),
+            &inner,
+        );
+        let mut run = Run::start(parse(&host));
+        run.signal();
+        run.complete("H");
+        if throws {
+            throw_e1(&mut run, "bye");
+        }
+        assert_migration_arms_nothing(&mut run, &host);
+    }
+}
+
+/// A container whose listener threw an uncaught error is not in its steady
+/// phase: before its `start` listeners are done it has no state for a handler
+/// to interrupt, and from its `end` listeners on its triggers are gone.
+#[test]
+fn migration_arms_nothing_in_a_container_whose_listener_threw() {
+    let start = END_LISTENER.replace("\"end\"", "\"start\"");
+    for (listener, work) in [(start.as_str(), None), (END_LISTENER, Some("A"))] {
+        let host = adhoc(
+            &declarative(r#"["A"]"#).replace(
+                "</bpmn:extensionElements>",
+                &format!("{listener}</bpmn:extensionElements>"),
+            ),
+            &job_task("A"),
+        );
+        let mut run = Run::start(parse(&host));
+        if let Some(work) = work {
+            run.complete(work);
+        }
+        throw_e1(&mut run, "bye");
+        assert_migration_arms_nothing(&mut run, &host);
+    }
+}
+
+/// The uncaught error of the agent's own job leaves the container active, also
+/// after its `start` listener ran: the migration arms the new trigger.
+#[test]
+fn migration_arms_a_container_whose_agent_job_threw() {
+    let start = END_LISTENER.replace("\"end\"", "\"start\"");
+    let ext = AGENT.replace(
+        "</bpmn:extensionElements>",
+        &format!("{start}</bpmn:extensionElements>"),
+    );
+    let host = |inner: &str| adhoc(&ext, &(job_task("A") + inner));
+    let mut run = Run::start(parse(&host("")));
+    run.complete("bye");
+    throw_e1(&mut run, "agent");
+    run.migrate(
+        &host(&handler_esp(true, NON_INTERRUPTING_SIGNAL)),
+        &["host"],
+    );
+    assert_eq!(run.armed_signals(), 1);
+    run.signal();
+    run.complete("H");
+    run.finish();
 }
 
 /// Terminating the last tool by modification leaves the running event
@@ -1069,9 +1159,7 @@ fn cancelling_a_running_one_tears_down_everything_inside_it() {
 /// handler has ended and only a listener or an incident keeps it open.
 #[test]
 fn an_interrupted_container_admits_no_tool_until_it_closes() {
-    let listener = r#"<zeebe:executionListeners><zeebe:executionListener eventType="end" type="bye" /></zeebe:executionListeners>"#;
-    let failing = r#"<zeebe:ioMapping><zeebe:output source="=assert(missing, missing != null)" target="out" /></zeebe:ioMapping>"#;
-    for keeps_open in [listener, failing] {
+    for keeps_open in [END_LISTENER, FAILING_OUTPUT] {
         let ext = format!(
             r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["A"]' />{keeps_open}</bpmn:extensionElements>"#
         );
@@ -1093,7 +1181,7 @@ fn an_interrupted_container_admits_no_tool_until_it_closes() {
             "{keeps_open}: {refused:?}"
         );
         assert!(run.open("A").is_empty());
-        if keeps_open == listener {
+        if keeps_open == END_LISTENER {
             run.complete("bye");
             run.finish();
         } else {
