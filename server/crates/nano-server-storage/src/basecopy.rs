@@ -1320,7 +1320,7 @@ pub fn remove_base_copy(dir: &Path) -> io::Result<()> {
     let dir = dir.components().as_path();
     if fs::symlink_metadata(dir)?.is_symlink() {
         fs::remove_dir_all(dir)?;
-        return strict_sync_dir(parent_dir_of(dir));
+        return seglog::fsync_dir(parent_dir_of(dir));
     }
     let marker = dir.join(IN_PROGRESS_NAME);
     fs::OpenOptions::new()
@@ -1329,7 +1329,7 @@ pub fn remove_base_copy(dir: &Path) -> io::Result<()> {
         .truncate(false)
         .open(&marker)?
         .sync_all()?;
-    strict_sync_dir(dir)?;
+    seglog::fsync_dir(dir)?;
     persisted("stale copy marked")?;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -1343,13 +1343,13 @@ pub fn remove_base_copy(dir: &Path) -> io::Result<()> {
         }
         persisted("stale entry removed")?;
     }
-    strict_sync_dir(dir)?;
+    seglog::fsync_dir(dir)?;
     persisted("stale copy emptied")?;
     fs::remove_file(&marker)?;
-    strict_sync_dir(dir)?;
+    seglog::fsync_dir(dir)?;
     persisted("stale copy unmarked")?;
     fs::remove_dir(dir)?;
-    strict_sync_dir(parent_dir_of(dir))
+    seglog::fsync_dir(parent_dir_of(dir))
 }
 
 /// Makes `dest` private to its owner before any copied data is written: the
