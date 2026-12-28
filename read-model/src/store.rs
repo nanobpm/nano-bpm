@@ -338,7 +338,7 @@ fn fnv1a_64(bytes: &[u8]) -> i64 {
 /// descendant walk reads it. `history_deletion_covers_every_instance_scoped_table`
 /// pins this list to [`SCHEMA`] so a new instance-scoped table cannot be left
 /// behind.
-const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
+pub(crate) const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
     ("element_instances", "instance_key"),
     ("variables", "instance_key"),
     ("jobs", "instance_key"),
@@ -6342,7 +6342,7 @@ const TERMINAL_INSTANCE_STATE_CODES: [i64; 2] = [
 /// Builds a `<column> IN (<terminal codes>)` SQL predicate from
 /// [`TERMINAL_INSTANCE_STATE_CODES`]. Use this instead of writing a literal
 /// `state IN (1, 2)`, so the terminal-state code set has one source of truth.
-fn terminal_state_predicate(column: &str) -> String {
+pub(crate) fn terminal_state_predicate(column: &str) -> String {
     let [completed, terminated] = TERMINAL_INSTANCE_STATE_CODES;
     format!("{column} IN ({completed}, {terminated})")
 }
@@ -8483,6 +8483,10 @@ pub struct ReadStore {
     /// sees a chunk half done, with rows in the history archive that the read
     /// model still holds, or deleted from the read model and not archived yet.
     prune_gate: std::sync::RwLock<()>,
+    /// The history hold in place, 0 for none (#4542): while it is set,
+    /// nothing outside the projection deletes history. Changed only under
+    /// [`Self::copy_barrier`]; read under the write lock or the prune gate.
+    pub(crate) history_hold: std::sync::atomic::AtomicU64,
     /// Engine deletions whose reconcile boot catch-up deferred (#3448): the
     /// boot tail was handed to the exporting-phase gate, so the suffix the
     /// engine state reflects has not replayed yet. Applied by
@@ -8681,6 +8685,7 @@ impl ReadStore {
             conn: HeldMutex::new("shared connection", conn),
             write_lock: HeldMutex::new("write lock", ()),
             prune_gate: std::sync::RwLock::new(()),
+            history_hold: std::sync::atomic::AtomicU64::new(0),
             deferred_deletions: Mutex::new(None),
             coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
@@ -8719,6 +8724,7 @@ impl ReadStore {
         {
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             crate::query::resources::apply_indexes(&conn)?;
+            audit::adopt_journaled_at_open(&conn)?;
         }
         // One-time capture of any terminal history that predates the archive, so
         // it is durable from the first boot of this fix (issue #831).
@@ -11135,6 +11141,9 @@ impl ReadStore {
         // Main-connection writers serialize through `write_lock` before
         // `conn` (#2921 review), so they never contend with the pruner.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.retention_held() {
+            return Ok(EvictionSummary::default());
+        }
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let del_limit: i64 = if max_delete == 0 {
             -1
@@ -11229,6 +11238,11 @@ impl ReadStore {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Whether a history hold keeps retention from deleting (#4542).
+    fn retention_held(&self) -> bool {
+        self.history_hold.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
     /// The shard's database file (`None` for an in-memory store).
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -11307,6 +11321,9 @@ impl ReadStore {
             // runs outside it so it never blocks the exporter (#1781).
             let evicted = {
                 let _gate = self.prune_gate.read().unwrap_or_else(|e| e.into_inner());
+                if self.retention_held() {
+                    break;
+                }
                 match prune_oldest_terminal_gated(
                     conn,
                     want,
@@ -12143,6 +12160,11 @@ impl ReadStore {
             CorrelationGcStore::Archive => "terminal_archive",
         };
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(store, CorrelationGcStore::Live) && self.retention_held() {
+            // Collected by a later cycle; the live copy vetoes the archived
+            // delete until then.
+            return Ok((0, 0, after));
+        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // #4467 review: attaching the archive turns automatic checkpoints off
         // on the whole connection, so attach it only for the archive pass; the
@@ -12452,6 +12474,9 @@ impl ReadStore {
             // Lock order: write_lock -> conn -> SQLite, like every other
             // main-connection writer (#2921).
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.retention_held() {
+                break;
+            }
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
             for key in chunk {
