@@ -6549,10 +6549,7 @@ impl Engine {
         let window_from = self.sweep_from.max(self.drain_watch.swept_to());
         let window = log.get(window_from..).unwrap_or_default();
         self.count_entries_examined(window.len());
-        let touched: BTreeSet<Key> = window
-            .iter()
-            .filter_map(|e| e.instance_key())
-            .collect();
+        let touched: BTreeSet<Key> = window.iter().filter_map(|e| e.instance_key()).collect();
         let mut drained: Vec<(Key, Key, ElementId)> = Vec::new();
         for instance_key in &touched {
             let Some(instance) = self.state.instances.get(instance_key) else {
