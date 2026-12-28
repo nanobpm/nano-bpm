@@ -331,6 +331,31 @@ export function cfgPredicates(source) {
   return cfgSites(source).sites.map((s) => s.pred);
 }
 
+/**
+ * Every feature named in a real cfg condition in `source`: `#[cfg(…)]`,
+ * `#[cfg_attr(…)]` (payload included) and `cfg!(…)`. Structure is read with
+ * comments and string literals blanked, so cfg text quoted inside a literal or
+ * a comment never counts.
+ */
+export function cfgFeatures(source) {
+  const text = stripComments(source);
+  const code = stripComments(source, { strings: true }); // same offsets as `text`
+  const out = new Set();
+  for (const m of code.matchAll(/\bcfg(?:_attr|\s*!)?\s*\(/g)) {
+    const from = m.index + m[0].length;
+    let end = from;
+    for (let d = 1; end < code.length && d > 0; end++) {
+      if (code[end] === '(') d++;
+      else if (code[end] === ')') d--;
+    }
+    for (const k of code.slice(from, end).matchAll(/\bfeature\s*=/g)) {
+      const v = text.slice(from + k.index, end).match(/^feature\s*=\s*"([^"]+)"/);
+      if (v) out.add(v[1]);
+    }
+  }
+  return out;
+}
+
 /** Split `src` at top-level commas (outside `(…)`, `[…]` and `"…"`). */
 function splitTop(src) {
   const out = [];
@@ -775,11 +800,12 @@ export function coverageGaps({ root = ROOT, matrix = loadMatrix(root), crates, w
     const exempt = matrix.exemptFeatures?.[crate.dir] ?? {};
     const texts = crate.sources.map((p) => [p, readFileSync(join(root, p), 'utf8')]);
     const gated = fileGates(texts);
+    const featureGates = texts.map(([p, t]) => [p, cfgFeatures(t)]);
     const uncovered = new Set();
     for (const f of Object.keys(crate.features)) {
       if (f === 'default') continue;
       if (f in exempt) {
-        const used = texts.find(([, t]) => t.includes(`feature = "${f}"`));
+        const used = featureGates.find(([, g]) => g.has(f));
         if (used) gaps.push(`crate ${crate.dir}: feature ${f} is exempt but ${used[0]} gates code on it`);
         continue;
       }
@@ -788,8 +814,7 @@ export function coverageGaps({ root = ROOT, matrix = loadMatrix(root), crates, w
       // compiled OUT (a `return;` that becomes the last statement), which no
       // `#[cfg]` site shows. So a feature that gates code must also be off in
       // some entry, after Cargo's feature unification.
-      const gatesCode = texts.some(([, t]) => [...stripComments(t).matchAll(/\bfeature\s*=\s*"([^"]+)"/g)].some((m) => m[1] === f));
-      if (gatesCode && mine.every((c) => c.features.has(f))) {
+      if (featureGates.some(([, g]) => g.has(f)) && mine.every((c) => c.features.has(f))) {
         gaps.push(
           `crate ${crate.dir}: feature "${f}" gates code but is on in every clippy-matrix entry that lints the crate ` +
             '(feature unification counts) — add an entry that compiles it off',

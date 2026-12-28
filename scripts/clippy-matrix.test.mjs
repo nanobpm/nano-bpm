@@ -317,6 +317,34 @@ test('RED→GREEN: a feature that gates code must also be linted OFF, after dev-
   assert.deepEqual(mk(gated, [ws, { dir: 'demo/crates/b' }]), []);
   // A feature no code is gated on (a pure dependency forward) has no off variant to lint.
   assert.deepEqual(mk('// feature = "hooks"\npub fn f() {}\n', [ws]), []);
+  // Nor does cfg text in a literal, or a plain binding named `feature`, gate anything.
+  for (const lib of [
+    'pub const S: &str = r#"#[cfg(feature = "hooks")]"#;\n',
+    'pub const S: &str = "#[cfg(feature = \\"hooks\\")]";\n',
+    '#[cfg_attr(test, doc = r#"cfg(feature = "hooks")"#)]\npub fn f() {}\n',
+    'pub fn f() { let feature = "hooks"; g(feature); }\n',
+  ]) {
+    assert.deepEqual(mk(lib, [ws]), [], lib);
+  }
+  // Every real cfg form does: the macro, and a cfg nested in a cfg_attr payload.
+  for (const lib of [
+    'pub fn f() -> bool { cfg!(feature = "hooks") }\n',
+    '#[cfg_attr(all(), cfg(any(test, feature="hooks")))]\npub fn f() {}\n',
+    'pub const S: &str = r#"x"#;\n#[cfg(any(test, feature = "hooks"))]\npub fn f() {}\n',
+  ]) {
+    assert.match(mk(lib, [ws]).join('\n'), /feature "hooks" gates code but is on in every/, lib);
+  }
+});
+
+test('RED→GREEN: an exempt feature is rejected only when real cfg code gates on it', () => {
+  const mk = (lib) => {
+    const root = fixture({ cargo: '[features]\nfwd = []\n', lib, entries: [{}] });
+    const matrix = { ...loadMatrix(root), exemptFeatures: { demo: { fwd: 'pure forward' } } };
+    return coverageGaps({ root, matrix }).filter((g) => g.includes('is exempt'));
+  };
+  assert.deepEqual(mk('// feature = "fwd"\npub const S: &str = r#"#[cfg(feature = "fwd")]"#;\n'), []);
+  assert.equal(mk('#[cfg(feature = "fwd")]\npub fn f() {}\n').length, 1);
+  assert.equal(mk('#[cfg(feature="fwd")]\npub fn f() {}\n').length, 1);
 });
 
 test('RED: an inactive target-specific dependency cannot satisfy feature coverage', () => {
