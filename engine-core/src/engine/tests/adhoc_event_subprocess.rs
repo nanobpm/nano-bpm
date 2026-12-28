@@ -649,6 +649,39 @@ fn a_compensation_throw_in_it_runs() {
     run.finish();
 }
 
+/// Zeebe parity: a throw in it naming a completed tool reaches no handler. Such
+/// a throw looks in the event sub-process and in the container, but a tool's own
+/// subscription is in its inner instance, and the container's is recorded for
+/// that instance, not for the tool.
+#[test]
+fn a_targeted_compensation_throw_in_it_passes_a_completed_tool() {
+    let sub_process_tool = format!(
+        r#"<bpmn:subProcess id="A"><bpmn:startEvent id="a-s" />{}<bpmn:endEvent id="a-e" />
+             <bpmn:sequenceFlow id="a1" sourceRef="a-s" targetRef="A1" />
+             <bpmn:sequenceFlow id="a2" sourceRef="A1" targetRef="a-e" /></bpmn:subProcess>"#,
+        compensable("A1")
+    );
+    for (tool, job) in [(compensable("A"), "A"), (sub_process_tool, "A1")] {
+        let throw = r#"<bpmn:intermediateThrowEvent id="undo"><bpmn:compensateEventDefinition activityRef="A" /></bpmn:intermediateThrowEvent>"#;
+        let handler = esp("esp", false, NON_INTERRUPTING_SIGNAL, "undo", throw);
+        let inner = tool + &job_task("B") + &handler;
+        let mut run = Run::start(parse(&adhoc(&declarative(r#"["A","B"]"#), &inner)));
+        run.complete(job);
+        run.signal();
+        assert!(run.open(&format!("undo-{job}")).is_empty(), "{job}");
+        assert!(
+            run.engine
+                .instance(run.inst)
+                .unwrap()
+                .compensation_waits
+                .is_empty(),
+            "{job}: the throw waits for nothing"
+        );
+        run.complete("B");
+        run.finish();
+    }
+}
+
 #[test]
 fn it_takes_no_sequence_flow() {
     for (from, to) in [("A", "esp"), ("esp", "A")] {
@@ -1142,4 +1175,62 @@ fn an_end_listener_error_reaches_the_interrupted_containers_boundary() {
     assert!(run.engine.instance(run.inst).unwrap().incidents.is_empty());
     run.complete("caught");
     assert!(run.engine.is_completed(run.inst));
+}
+
+/// A container with a `start` listener `hi`, tool `A` and an error handler `X`,
+/// as the whole content of a process; `ext` is the container's implementation.
+fn start_listener_host(ext: &str) -> String {
+    let listener = r#"<zeebe:executionListeners><zeebe:executionListener eventType="start" type="hi" /></zeebe:executionListeners></bpmn:extensionElements>"#;
+    adhoc(
+        &ext.replace("</bpmn:extensionElements>", listener),
+        &(job_task("A") + &esp("err", true, ERROR, "X", &job_task("X"))),
+    )
+}
+
+/// An error from a container's `start` listener comes before the container is
+/// active, so none of its event sub-processes catch it. It raises an incident,
+/// as in a container without a handler.
+#[test]
+fn a_start_listener_error_starts_no_handler_of_the_container() {
+    let multi_instance = AGENT.to_string()
+        + r#"<bpmn:multiInstanceLoopCharacteristics><bpmn:extensionElements><zeebe:loopCharacteristics inputCollection="=[1]" /></bpmn:extensionElements></bpmn:multiInstanceLoopCharacteristics>"#;
+    for ext in [declarative(r#"["A"]"#), AGENT.to_string(), multi_instance] {
+        let mut run = Run::start(parse(&start_listener_host(&ext)));
+        throw_e1(&mut run, "hi");
+        assert_unhandled(&run);
+    }
+}
+
+/// Once the container is active, its handler catches.
+#[test]
+fn a_finished_start_listener_leaves_the_handler_armed() {
+    for (ext, work) in [(declarative(r#"["A"]"#), "A"), (AGENT.to_string(), "agent")] {
+        let mut run = Run::start(parse(&start_listener_host(&ext)));
+        run.complete("hi");
+        throw_e1(&mut run, work);
+        run.complete("X");
+        run.finish();
+    }
+}
+
+/// The catches outside the container still get that error.
+#[test]
+fn a_start_listener_error_reaches_the_catches_around_the_container() {
+    let host = start_listener_host(&declarative(r#"["A"]"#));
+    let boundary = format!(
+        r#"{host}<bpmn:boundaryEvent id="b" attachedToRef="host">{ERROR}</bpmn:boundaryEvent>
+           {}<bpmn:endEvent id="b-e" />
+           <bpmn:sequenceFlow id="b1" sourceRef="b" targetRef="caught" />
+           <bpmn:sequenceFlow id="b2" sourceRef="caught" targetRef="b-e" />"#,
+        job_task("caught")
+    );
+    let outer = host + &esp("outer", true, ERROR, "caught", &job_task("caught"));
+    for around in [boundary, outer] {
+        let mut run = Run::start(parse(&around));
+        throw_e1(&mut run, "hi");
+        assert!(run.open("X").is_empty());
+        assert!(run.engine.instance(run.inst).unwrap().incidents.is_empty());
+        run.complete("caught");
+        assert!(run.engine.is_completed(run.inst));
+    }
 }

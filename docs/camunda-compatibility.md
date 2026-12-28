@@ -161,6 +161,8 @@ incidents, and the container completes when it ends. Errors and escalations of
 the tools reach it before the container's own boundary events. Cancelling the
 remaining instances (the default when the completion condition is met) cancels a
 running one too. Compensation and escalation throws are allowed inside it.
+As in Camunda, a compensation throw in it whose `activityRef` names a completed
+tool runs no handler: the tool's subscription is in its own inner instance.
 **Deviation:** as in any event sub-process, a compensation throw without an
 `activityRef` does not reach the activities completed in the enclosing scope, here
 the finished tools (https://github.com/nanobpm/nano-bpm/issues/4798). During a

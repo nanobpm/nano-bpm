@@ -808,6 +808,19 @@ impl Engine {
         if scope_eik != 0 && self.is_multi_instance_body(instance_key, scope_eik) {
             return Vec::new();
         }
+        // An ad-hoc container opens its scope, and arms its event sub-processes,
+        // only once its `start` listeners are done. An error from one of those
+        // finds no container state a handler could run in (#4717).
+        if scope_element.is_some_and(|id| {
+            self.adhoc_def_ref(instance_key, id).is_some()
+                && !self
+                    .state
+                    .instances
+                    .get(&instance_key)
+                    .is_some_and(|i| i.adhoc_instances.contains_key(&scope_eik))
+        }) {
+            return Vec::new();
+        }
         // An interrupting event sub-process already running in the scope has
         // disabled the scope's other triggers (Zeebe: the flow scope is
         // *interrupted*), so none of the scope's event sub-processes can catch
