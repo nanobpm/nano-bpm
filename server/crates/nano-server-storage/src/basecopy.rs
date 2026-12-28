@@ -1203,7 +1203,7 @@ fn pin_partitions(
         None => active.clone(),
         Some(seg) => {
             let name = seglog::pp_meta_name(seg.start);
-            seglog::read_pp_meta(&shared.dir.join(&name))
+            seglog::read_pp_meta(&shared.dir.join(&name))?
                 .filter(|v| v.len() == cursors.len() && v.iter().sum::<u64>() == seg.start)
                 .ok_or_else(|| {
                     invalid(format!(
@@ -1885,7 +1885,9 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
     } else {
         // The copied journal knows how many partitions it has, so a manifest
         // that lists fewer (even one that stood at 0) is caught here.
-        let counts = seglog::read_pphead(&dir.join(PPHEAD_NAME)).map(|c| c.len());
+        let counts = seglog::read_pphead(&dir.join(PPHEAD_NAME))
+            .map_err(BaseCopyError::Io)?
+            .map(|c| c.len());
         if counts != Some(manifest.partitions.len()) {
             return Err(BaseCopyError::Corrupt(format!(
                 "the manifest lists {} partitions, {PPHEAD_NAME} holds the counts of {}",

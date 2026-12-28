@@ -396,13 +396,14 @@ fn a_checkpoint_fails_when_a_covered_segment_cannot_be_archived() {
 fn a_checkpoint_does_not_compact_without_a_durable_head() {
     let (dir, engine, mut seg) = deployed("head-fails");
     let position = seg.shared().total_events.load(Ordering::Acquire);
-    let blocker = dir.join(format!("{}.tmp", seglog::HEAD_NAME));
+    // A directory in the way of the head file fails its rename.
+    let blocker = dir.join(seglog::HEAD_NAME);
     std::fs::create_dir(&blocker).unwrap();
 
     for _ in 0..2 {
-        checkpoint(&mut seg, &engine, position).unwrap_err();
-        let recovery = seglog::recover(&dir).unwrap().1;
-        assert_eq!((recovery.first_index, recovery.total_events), (0, position));
+        let err = checkpoint(&mut seg, &engine, position).unwrap_err();
+        assert!(err.to_string().contains("not compacted"), "{err}");
+        assert_eq!(seglog::list_sealed(&dir).unwrap().len(), 1);
     }
 
     std::fs::remove_dir(&blocker).unwrap();
@@ -544,18 +545,13 @@ fn log_of(name: &str, n: u64) -> (std::path::PathBuf, Arc<SegShared>, ActiveSegm
 
 /// #4489: a seal stalled at any of its writes, for however long, never makes
 /// the prefix look compacted: a tail read past its wait says "ask again", and
-/// one that is still waiting when the seal ends gets the records. The seal
-/// stalls in the directory sync before it writes its head files, until the
-/// test lets go of a lock.
+/// one that is still waiting when the seal ends gets the records. The stall is
+/// at the head file's write ([`seglog::boundary_stall`]).
 #[test]
 fn a_stalled_seal_never_reads_as_a_lost_prefix() {
-    static STALL: Mutex<()> = Mutex::new(());
     let (dir, shared, mut seg) = log_of("standby-tail-stalled-seal", 4);
-    seg.sync_dir = |dir| {
-        let _stalled = STALL.lock().unwrap_or_else(|e| e.into_inner());
-        seglog::fsync_dir(dir)
-    };
-    let stall = STALL.lock().unwrap();
+    let head = dir.join(seglog::HEAD_NAME);
+    let release = seglog::boundary_stall::arm(&head);
     let sealing = std::thread::spawn(move || seg.seal().map(|info| info.end));
     // The active file is renamed and reopened empty before the head write.
     while std::fs::metadata(&shared.active_path).map_or(true, |m| m.len() > 0) {
@@ -566,9 +562,15 @@ fn a_stalled_seal_never_reads_as_a_lost_prefix() {
         let shared = Arc::clone(&shared);
         std::thread::spawn(move || read_tail_records(&shared, 1, 4, Duration::from_secs(60)))
     };
+    let head_while_stalled = head.exists();
     // Lets the seal finish, before any assertion can leave it blocked.
-    drop(stall);
+    drop(release);
     assert_eq!(sealing.join().unwrap().unwrap(), 4);
+    assert!(
+        !head_while_stalled,
+        "the seal was stalled at the head write"
+    );
+    assert_eq!(std::fs::read_to_string(&head).unwrap(), "4");
     assert_eq!(stalled.unwrap_err().kind(), io::ErrorKind::Interrupted);
     let want: Vec<Record> = (2..=4).map(record).collect();
     assert_eq!(reader.join().unwrap().unwrap(), want);
