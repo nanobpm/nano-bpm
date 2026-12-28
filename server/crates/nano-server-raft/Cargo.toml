@@ -46,6 +46,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 proptest = "1"
+tempfile = "3"
 # Server side of the `wss://` mutual-TLS peer-link test (issue #2302).
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 # The #1405 fail-closed apply tests corrupt a replica's cold-spill row directly
