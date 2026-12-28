@@ -301,6 +301,12 @@ process-instance search still loads every instance before filtering
   than its instance keeps its element id when the instance migrates: a caller
   limited to certain processes sees such a row only if the instance's current
   process declares that element.
+- **Message wait states across partitions.** The wait-state search and
+  statistics take the process and element of a message wait from the partition
+  that holds its instance. If that partition holds no such element instance,
+  the rule above applies. A wait whose instance no partition on the answering
+  node holds is hidden from a caller limited to certain processes, and not
+  counted.
 - **Gets** of a row the caller cannot read answer `403` with Camunda's
   `Unauthorized to perform operation '<PERMISSION>' on resource '<TYPE>'`
   detail, as Camunda does (`ResourceAccessDeniedException`). A row forwarded

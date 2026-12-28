@@ -1798,6 +1798,7 @@ impl ReadModel {
         q: &OpenWaitQuery<'_>,
     ) -> Result<(Vec<OpenWait>, usize), nanobpmn_read_model::query::ReadModelError> {
         let mut pages = Vec::with_capacity(self.topo().shards.len());
+        let mut foreign = std::collections::BTreeSet::new();
         let mut read = 0usize;
         for shard in &self.topo().shards {
             // The row budget is shared across the shards (#3835): each shard
@@ -1817,9 +1818,84 @@ impl ReadModel {
                     e => e,
                 })?;
             read = read.saturating_add(n);
+            foreign.extend(self.foreign_waits(shard, &page));
             pages.push(page);
         }
-        Ok((merge_open_wait_pages(pages, q.limit), read))
+        let waits = merge_open_wait_pages(pages, q.limit);
+        Ok((self.identify_foreign_waits(waits, &foreign)?, read))
+    }
+
+    /// The order keys of the waits in `page`, read on `shard`, whose instance
+    /// another shard of this node owns: a MESSAGE wait is held on the message
+    /// partition. An instance `shard` itself owns but did not project is not
+    /// one: re-reading it would pair the row with a later snapshot.
+    fn foreign_waits(&self, shard: &Arc<ReadStore>, page: &[OpenWait]) -> Vec<(Key, Key)> {
+        page.iter()
+            .filter(|w| w.process_id.is_none())
+            .filter(|w| {
+                self.shard_for(w.instance_key())
+                    .is_some_and(|owner| !Arc::ptr_eq(&owner, shard))
+            })
+            .map(OpenWait::order_key)
+            .collect()
+    }
+
+    /// `waits` with the process and element of the `foreign` ones (#4136
+    /// review), both read in one snapshot of the instance's owning shard, so
+    /// a migration cannot pair the ids of two processes. A foreign wait whose
+    /// element that shard does not hold reports its own element id, which a
+    /// migration does not rewrite: it is attributed only if the instance's
+    /// definition declares that id.
+    fn identify_foreign_waits(
+        &self,
+        waits: Vec<OpenWait>,
+        foreign: &std::collections::BTreeSet<(Key, Key)>,
+    ) -> Result<Vec<OpenWait>, nanobpmn_read_model::query::ReadModelError> {
+        if foreign.is_empty() {
+            return Ok(waits);
+        }
+        let mut out = Vec::with_capacity(waits.len());
+        let mut by_partition: BTreeMap<u64, Vec<OpenWait>> = BTreeMap::new();
+        for w in waits {
+            if foreign.contains(&w.order_key()) {
+                by_partition
+                    .entry(partition_of(w.instance_key()))
+                    .or_default()
+                    .push(w);
+            } else {
+                out.push(w);
+            }
+        }
+        // Waits to check against their definition's elements.
+        let mut undeclared: BTreeMap<(Key, Key), (Key, String)> = BTreeMap::new();
+        for (partition, mut waits) in by_partition {
+            if let Some(owner) = self.shard_for_partition(partition) {
+                let definitions = owner.identify_open_waits(&mut waits)?;
+                for (w, definition) in waits.iter_mut().zip(definitions) {
+                    if w.element.is_some() {
+                        continue;
+                    }
+                    w.unattributed = true;
+                    if let (Some(definition), OpenWaitSource::Message(sub)) =
+                        (definition, &w.source)
+                    {
+                        undeclared.insert(w.order_key(), (definition, sub.element_id.clone()));
+                    }
+                }
+            }
+            out.extend(waits);
+        }
+        let declared = self.declared_elements(undeclared.values().cloned().collect())?;
+        for w in &mut out {
+            if undeclared
+                .get(&w.order_key())
+                .is_some_and(|d| declared.contains(d))
+            {
+                w.unattributed = false;
+            }
+        }
+        out.sort_by_key(OpenWait::order_key);
+        Ok(out)
     }
 
     /// Every open wait state of `kinds` (of one `instance`, or all) across
@@ -1830,13 +1906,16 @@ impl ReadModel {
         instance: Option<Key>,
     ) -> Result<(Vec<OpenWait>, usize), nanobpmn_read_model::query::ReadModelError> {
         let mut pages = Vec::new();
+        let mut foreign = std::collections::BTreeSet::new();
         let mut read = 0usize;
         for shard in &self.topo().shards {
             let (page, n) = shard.all_open_waits_counted(kinds, instance)?;
             read = read.saturating_add(n);
+            foreign.extend(self.foreign_waits(shard, &page));
             pages.push(page);
         }
-        Ok((merge_open_wait_pages(pages, usize::MAX), read))
+        let waits = merge_open_wait_pages(pages, usize::MAX);
+        Ok((self.identify_foreign_waits(waits, &foreign)?, read))
     }
 
     /// How many per-source reads one page of `q` fans out to across every

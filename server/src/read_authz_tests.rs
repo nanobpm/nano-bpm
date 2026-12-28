@@ -2732,3 +2732,229 @@ async fn a_migrated_subscription_on_the_message_partition_hides_its_source_eleme
         );
     }
 }
+
+/// `(bpmnProcessId, elementId, elementType)` of each MESSAGE wait a
+/// search with `sort` answers, checked against its `totalItems`.
+async fn message_waits(s: &ServerImpl, sorted: bool) -> Vec<(String, String, String)> {
+    use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+    let mut body = serde_json::json!({ "filter": { "waitStateType": "MESSAGE" } });
+    if sorted {
+        body["sort"] = serde_json::json!([{ "field": "elementInstanceKey" }]);
+    }
+    let q = Some(serde_json::from_value(body).expect("a query"));
+    let r = ok!(
+        s.search_element_instance_wait_states_impl(&q),
+        Resp::Status200_TheElementInstanceWaitStateSearchResult
+    );
+    let r = serde_json::to_value(r).expect("json");
+    let mut rows: Vec<_> = r["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|i| {
+            let text = |k: &str| i[k].as_str().unwrap_or_default().to_string();
+            (
+                text("bpmnProcessId"),
+                text("elementId"),
+                text("elementType"),
+            )
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(r["page"]["totalItems"], rows.len(), "sorted: {sorted}");
+    rows
+}
+
+/// The wait-state statistics of `instance` as `(elementId, count)` rows, or
+/// the refusal's status.
+async fn wait_statistics(s: &ServerImpl, instance: u64) -> Result<Vec<(String, i64)>, u16> {
+    use apis::process_instance::GetProcessInstanceWaitStateStatisticsResponse as Resp;
+    let path = models::GetProcessInstanceWaitStateStatisticsPathParams {
+        process_instance_key: instance.to_string(),
+    };
+    match s
+        .get_process_instance_wait_state_statistics_impl(&path)
+        .await
+        .expect("a response")
+    {
+        Resp::Status200_TheProcessInstanceWaitStateStatisticsResult(r) => {
+            let r = serde_json::to_value(r).expect("json");
+            Ok(r["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|i| {
+                    let count = i
+                        .as_object()
+                        .expect("an object")
+                        .values()
+                        .find_map(serde_json::Value::as_i64)
+                        .expect("a count");
+                    (i["elementId"].as_str().expect("an id").to_string(), count)
+                })
+                .collect())
+        }
+        Resp::Status403_Forbidden(_) => Err(403),
+        _ => Err(0),
+    }
+}
+
+/// #4136 review: a MESSAGE wait on the message partition takes its process
+/// and element from its instance's shard, in the paged and the sorted search
+/// and in the statistics. A wait on an element that shard does not hold is
+/// attributed only if the instance's process declares the element: otherwise
+/// only a caller who may read every process sees it.
+#[tokio::test]
+async fn cross_partition_message_waits_follow_their_instance() {
+    use nanobpmn_engine_core::Event;
+
+    let server = crate::subscription_placement_tests::single_node_multi_partition();
+    let names = ["pa", "pb"]
+        .map(|id| (id.to_string(), format!("{id}.bpmn")))
+        .into_iter()
+        .collect();
+    server
+        .deploy_resources_locally(
+            vec![service("pa"), service("pb")],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let mut instances = Vec::new();
+    for id in ["pa", "pb"] {
+        let (key, _) = server
+            .create_for_stream(Some(id.into()), None, Default::default())
+            .await
+            .expect("instance starts");
+        instances.push(key);
+    }
+    let work_of = |instance: u64| {
+        server
+            .store
+            .element_instances_of_instance(instance)
+            .into_iter()
+            .find(|e| e.element_id == "work")
+    };
+    let mut work = Vec::new();
+    for _ in 0..500 {
+        work = instances.iter().filter_map(|k| work_of(*k)).collect();
+        if work.len() == instances.len() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(work.len(), 2, "the read model projects the elements");
+    let seed = |subscription_key: u64, instance: u64, host: u64, element: &str| {
+        let owner = server.store.shard_for(instance).expect("an owner");
+        let (_, message_shard) = server
+            .store
+            .shards()
+            .into_iter()
+            .find(|(_, s)| !Arc::ptr_eq(s, &owner))
+            .expect("another shard");
+        message_shard
+            .export(&[&Event::MessageSubscriptionCreated {
+                subscription_key,
+                instance_key: instance,
+                element_instance_key: host,
+                element_id: element.to_string(),
+                message_name: "m".to_string(),
+                correlation_key: "k".to_string(),
+                kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+                start_message_key: None,
+                process_id: None,
+            }])
+            .expect("subscription projects");
+    };
+    // The subscription keeps the id its element had before a migration.
+    seed(9_300_001, instances[0], work[0].element_instance_key, "old");
+    seed(
+        9_300_002,
+        instances[1],
+        work[1].element_instance_key,
+        "work",
+    );
+    // Hosted on the process scope, which has no element instance row.
+    seed(9_300_003, instances[0], instances[0], "s");
+    seed(9_300_004, instances[0], instances[0], "undeclared");
+    // This in-memory cluster projects a deployment on the deploying shard only,
+    // so the other shards cannot type their elements themselves.
+    let work_type = "SERVICE_TASK".to_string();
+    for instance in &instances {
+        server
+            .store
+            .shard_for(*instance)
+            .expect("an owner")
+            .with_read_conn(|c| {
+                c.execute(
+                    "UPDATE element_instances SET element_type = 'SERVICE_TASK' \
+                     WHERE element_id = 'work'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("element types");
+    }
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    let f = Fixture {
+        server,
+        instances: Default::default(),
+    };
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    let s = &f.server;
+    let elements = |rows: &[(String, String, String)]| -> Vec<(String, String)> {
+        rows.iter().map(|r| (r.0.clone(), r.1.clone())).collect()
+    };
+    let row = |p: &str, e: &str| (p.to_string(), e.to_string());
+    let count = |e: &str, n: i64| (e.to_string(), n);
+
+    for sorted in [false, true] {
+        let rows = as_alice(message_waits(s, sorted)).await;
+        assert_eq!(elements(&rows), [row("pa", "s"), row("pa", "work")]);
+        assert_eq!(rows[1].2, work_type);
+    }
+    // The job and the message wait park on the one element instance.
+    assert_eq!(
+        as_alice(wait_statistics(s, instances[0])).await,
+        Ok(vec![count("s", 1), count("work", 1)])
+    );
+    assert_eq!(as_alice(wait_statistics(s, instances[1])).await, Err(403));
+
+    process_grant(
+        &f,
+        ResourceMatcher::Any,
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    for sorted in [false, true] {
+        let rows = as_alice(message_waits(s, sorted)).await;
+        assert_eq!(
+            elements(&rows),
+            [
+                row("pa", "s"),
+                row("pa", "undeclared"),
+                row("pa", "work"),
+                row("pb", "work"),
+            ]
+        );
+        assert_eq!((&rows[2].2, &rows[3].2), (&work_type, &work_type));
+    }
+    let all = as_alice(wait_statistics(s, instances[0]))
+        .await
+        .expect("readable");
+    assert!(all.contains(&count("work", 1)), "{all:?}");
+}

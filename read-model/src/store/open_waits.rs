@@ -107,6 +107,11 @@ pub struct OpenWait {
     pub process_id: Option<String>,
     /// The parked element instance (`None`: not projected here).
     pub element: Option<OpenWaitElement>,
+    /// The row's own element id is not known to belong to
+    /// [`process_id`](Self::process_id), so only a caller who may read every
+    /// process may see it. Set only for a wait held on another shard than its
+    /// instance, whose id a migration does not rewrite.
+    pub unattributed: bool,
 }
 
 impl OpenWait {
@@ -119,6 +124,12 @@ impl OpenWait {
             OpenWaitSource::UserTask(r) => (r.element_instance_key, r.key),
             OpenWaitSource::Event(r) => (r.element_instance_key, r.wait_key),
         }
+    }
+
+    /// The process an authorization judges the row by (`None`: hidden from
+    /// a caller limited to certain processes).
+    pub fn attributed_process_id(&self) -> Option<&str> {
+        self.process_id.as_deref().filter(|_| !self.unattributed)
     }
 
     /// The process instance the row belongs to.
@@ -400,14 +411,17 @@ fn by_keys<T>(
     Ok(out)
 }
 
-/// Fills in the process and element of `waits` from `conn`'s snapshot. A wait
-/// is projected in its instance's own shard, so no other shard is asked.
-fn identify(conn: &Connection, waits: &mut [OpenWait]) -> rusqlite::Result<()> {
+/// Fills in the process and element of `waits` from `conn`'s snapshot, and
+/// returns each wait's process definition key. A MESSAGE wait held on the
+/// message partition has its instance on another shard and stays unidentified
+/// here; the sharded read model asks that shard
+/// ([`ReadStore::identify_open_waits`]).
+fn identify(conn: &Connection, waits: &mut [OpenWait]) -> rusqlite::Result<Vec<Option<Key>>> {
     let processes = by_keys(
         conn,
-        "SELECT key, process_id FROM process_instances WHERE key IN ",
+        "SELECT key, process_id, process_definition_key FROM process_instances WHERE key IN ",
         waits.iter().map(OpenWait::instance_key),
-        |r| r.get::<_, String>(1),
+        |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
     )?;
     let elements = by_keys(
         conn,
@@ -422,11 +436,15 @@ fn identify(conn: &Connection, waits: &mut [OpenWait]) -> rusqlite::Result<()> {
             })
         },
     )?;
-    for w in waits {
-        w.process_id = processes.get(&w.instance_key()).cloned();
-        w.element = elements.get(&w.order_key().0).cloned();
-    }
-    Ok(())
+    Ok(waits
+        .iter_mut()
+        .map(|w| {
+            let process = processes.get(&w.instance_key());
+            w.process_id = process.map(|(id, _)| id.clone());
+            w.element = elements.get(&w.order_key().0).cloned();
+            process.and_then(|(_, key)| key.parse().ok())
+        })
+        .collect())
 }
 
 /// Merges pages (each in ascending unsigned [`OpenWait::order_key`] order —
@@ -467,6 +485,7 @@ fn read_page(
                         source,
                         process_id: None,
                         element: None,
+                        unattributed: false,
                     })
                     .collect(),
             );
@@ -478,6 +497,16 @@ fn read_page(
 }
 
 impl ReadStore {
+    /// Fills in the process and element of `waits`, whose instances this
+    /// store owns, from one snapshot of it, and returns each wait's process
+    /// definition key: for waits read on another shard (#4136 review).
+    pub fn identify_open_waits(
+        &self,
+        waits: &mut [OpenWait],
+    ) -> Result<Vec<Option<Key>>, ReadModelError> {
+        self.with_read_conn(|conn| identify(conn, waits).map_err(ReadModelError::Sqlite))
+    }
+
     /// The first `q.limit` open wait-state rows after `q.after`, in
     /// ascending unsigned `(element_instance_key, source key)` order (see the
     /// module docs). One read transaction on a pooled read connection.

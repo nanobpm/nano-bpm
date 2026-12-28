@@ -218,6 +218,7 @@ pub(crate) fn wait_state_of(
         source,
         process_id,
         element,
+        unattributed,
     } = row;
     let resolve = |fallback_element_id: &str| -> (String, String, String) {
         match element {
@@ -259,6 +260,7 @@ pub(crate) fn wait_state_of(
                 source_key: job.key,
                 process_instance_key: job.instance_key,
                 process_id,
+                unattributed,
                 element_id,
                 element_type,
                 tenant_id,
@@ -290,6 +292,7 @@ pub(crate) fn wait_state_of(
                 source_key: sub.subscription_key,
                 process_instance_key: sub.instance_key,
                 process_id,
+                unattributed,
                 element_id,
                 element_type,
                 tenant_id,
@@ -335,6 +338,7 @@ pub(crate) fn wait_state_of(
                 source_key: task.key,
                 process_instance_key: task.instance_key,
                 process_id,
+                unattributed,
                 element_id,
                 element_type,
                 tenant_id,
@@ -372,6 +376,7 @@ pub(crate) fn wait_state_of(
                 source_key: wait.wait_key,
                 process_instance_key: wait.instance_key,
                 process_id,
+                unattributed,
                 element_id,
                 element_type,
                 tenant_id,
@@ -700,7 +705,9 @@ impl ServerImpl {
                 |row| {
                     !scan_admitted
                         || visible.is_all()
-                        || row.process_id.as_deref().is_some_and(|p| visible.admits(p))
+                        || row
+                            .attributed_process_id()
+                            .is_some_and(|p| visible.admits(p))
                 },
                 |row| wait_state_of(row, kinds).filter(|ws| matches(ws)),
             );

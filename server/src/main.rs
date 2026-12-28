@@ -17675,9 +17675,13 @@ impl ServerImpl {
         // filter below is a belt-and-braces guard on the scoped read.
         let states = self.collect_wait_states(&|_| true, Some(key))?;
         // #2704: re-authorize after the read, on the process each wait was
-        // read under: the instance may have migrated since the preflight.
+        // read under: the instance may have migrated since the preflight. A
+        // wait no process is known for refuses nothing; it is not counted.
         let visible = self.read_scope(ReadFamily::ProcessInstance).await;
-        if !states.iter().all(|w| w.visible_in(&visible)) {
+        if states
+            .iter()
+            .any(|w| w.process_id.as_deref().is_some_and(|p| !visible.admits(p)))
+        {
             return Ok(Resp::Status403_Forbidden(
                 ReadFamily::ProcessInstance.forbidden(),
             ));
@@ -17685,7 +17689,7 @@ impl ServerImpl {
         let items = wait_state_statistics(
             states
                 .iter()
-                .filter(|w| w.process_instance_key == key)
+                .filter(|w| w.process_instance_key == key && w.visible_in(&visible))
                 .map(|w| (w.element_instance_key, w.element_id.as_str())),
         );
         Ok(Resp::Status200_TheProcessInstanceWaitStateStatisticsResult(
@@ -47404,6 +47408,9 @@ struct WaitState {
     /// `element_id`: authorize and report this one, never a later re-read
     /// (#4136 review). `None` (unresolved) is hidden from a restricted caller.
     process_id: Option<String>,
+    /// `element_id` is not known to belong to `process_id`: hidden from a
+    /// restricted caller ([`readstore::OpenWait::unattributed`]).
+    unattributed: bool,
     element_id: String,
     element_type: String,
     tenant_id: String,
@@ -47415,7 +47422,8 @@ struct WaitState {
 impl WaitState {
     /// Whether `scope` admits the wait's process.
     fn visible_in(&self, scope: &nanobpmn_engine_core::identity::read_scope::ReadScope) -> bool {
-        scope.is_all() || self.process_id.as_deref().is_some_and(|p| scope.admits(p))
+        scope.is_all()
+            || (!self.unattributed && self.process_id.as_deref().is_some_and(|p| scope.admits(p)))
     }
 }
 
