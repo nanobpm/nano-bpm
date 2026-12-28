@@ -709,7 +709,7 @@ fn a_modification_that_ends_the_last_tool_leaves_it_running() {
 #[test]
 fn a_modification_cannot_activate_a_tool_directly_in_its_container() {
     let sub = format!(
-        r#"<bpmn:subProcess id="sub">{}</bpmn:subProcess>"#,
+        r#"<bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />{}<bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="S" /></bpmn:subProcess>"#,
         job_task("S")
     );
     let inner = job_task("A") + &sub + &handler_esp(false, NON_INTERRUPTING_SIGNAL);
