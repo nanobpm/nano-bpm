@@ -3815,6 +3815,11 @@ fn a_suspended_teardown_still_clears_its_spent_stages() {
                 "boundary {boundary}: a suspended chunk only clears stages"
             );
             clearing += 1;
+            assert!(
+                clearing <= stages.len(),
+                "boundary {boundary}: stage cleanup stalled, {clearing} chunks for {} stages",
+                stages.len()
+            );
             assert_eq!(members(&engine).as_ref(), Some(&reserved));
         }
         assert!(clearing > 1, "the stages were cleared across chunks");
@@ -3835,6 +3840,64 @@ fn a_suspended_teardown_still_clears_its_spent_stages() {
         assert_eq!(
             engine.state().instances[&instance_key].state,
             ProcessInstanceState::Completed
+        );
+    }
+}
+
+/// #4058 review: spent stages pile up while a running teardown still has
+/// members to terminate, so a chunk that starts with one must not read the
+/// stages at all. Reading them first would rescan every stage on each chunk.
+#[test]
+fn a_running_teardown_with_members_left_does_not_read_its_stages() {
+    use crate::engine::fanout::STAGES_EXAMINED;
+    const BUDGET: u64 = 1024;
+    for boundary in [true, false] {
+        let mut engine = Engine::new();
+        configure_sibling_engine(&mut engine, BUDGET, true);
+        engine.set_scope_teardown_stage_cleanup(true);
+        engine
+            .apply_command(Command::DeployProcess(sibling_containers(boundary)))
+            .unwrap();
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap();
+        engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
+        let key = scope_teardown_keys(&engine)[0];
+        let (mut chunks, mut with_spent_stages) = (0usize, 0usize);
+        while let Some((instance_key, _, members, _)) = engine.signal_recipient_scope(key) {
+            if engine
+                .chunkable_scope_members(instance_key, &members)
+                .is_empty()
+            {
+                break;
+            }
+            // Checked before the final reset: it reads the stages itself.
+            STAGES_EXAMINED.with(|c| c.set(0));
+            if engine.has_spent_stages(key) {
+                assert!(
+                    STAGES_EXAMINED.with(std::cell::Cell::get) > 0,
+                    "boundary {boundary}: a stage read is counted"
+                );
+                with_spent_stages += 1;
+            }
+            STAGES_EXAMINED.with(|c| c.set(0));
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            assert_eq!(
+                STAGES_EXAMINED.with(std::cell::Cell::get),
+                0,
+                "boundary {boundary}, chunk {chunks}: members are left, so no stage is read"
+            );
+            chunks += 1;
+            assert!(chunks < 1_000, "the members are torn down");
+        }
+        assert!(
+            with_spent_stages > 0,
+            "boundary {boundary}: no chunk ran while spent stages were pending"
         );
     }
 }

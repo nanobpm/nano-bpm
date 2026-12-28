@@ -84,6 +84,11 @@ thread_local! {
     /// cleanup chunk stops sizing at the first one that does not fit.
     pub(crate) static STAGE_CLEARS_SIZED: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// Announcement stages of the queried teardown examined by this thread
+    /// (#4058): pins that a running teardown with a member left to terminate
+    /// does not reread its stages.
+    pub(crate) static STAGES_EXAMINED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 const _: () = assert!(
@@ -1417,7 +1422,7 @@ impl Engine {
     /// the innermost ones (no other member nested inside them) that do not
     /// park a live called instance (that one is torn down by its own
     /// chunked cancel first), newest first.
-    fn chunkable_scope_members(&self, instance_key: Key, members: &[Key]) -> Vec<Key> {
+    pub(super) fn chunkable_scope_members(&self, instance_key: Key, members: &[Key]) -> Vec<Key> {
         let parents: BTreeSet<Key> = members
             .iter()
             .map(|m| self.scope_of(instance_key, *m))
@@ -2407,6 +2412,8 @@ impl Engine {
                     announced,
                     ..
                 } if *sub == subscription_key && **key != subscription_key => {
+                    #[cfg(test)]
+                    STAGES_EXAMINED.with(|c| c.set(c.get().saturating_add(1)));
                     !spent_only
                         || self.state.instances.get(instance_key).is_none_or(|i| {
                             !announced
