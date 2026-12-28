@@ -318,23 +318,13 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
     // Nothing is paused yet: the standby follows on and asks again.
     let documents = documents::store().tail().map(|t| t.head());
     req.check_lag(events(), documents)?;
-    // From here on it belongs to this drain and ends with it.
-    let comparison = history_check::take_ready(&req.comparison)?;
     let attempt = uuid::Uuid::new_v4().simple().to_string();
-    let commit = {
+    let (commit, comparison) = {
         let mut state = DRAIN.lock().await;
-        if state.in_doubt {
-            return Err(unavailable(
-                "an earlier fence write is in doubt; restart the source",
-            ));
-        }
-        if state.phase == SourcePhase::Draining {
-            resume(&mut state).await;
-        }
+        // From here on it belongs to this drain and ends with it.
+        let comparison = history_check::take_ready(&req.comparison)?;
+        supersede(&mut state).await?;
         state.phase = source_step(state.phase, SourceAction::BeginDrain);
-        if state.phase != SourcePhase::Draining {
-            return Err(conflict("this source is already fenced"));
-        }
         state.attempt = attempt.clone();
         state.ready = None;
         state.since = Some(Instant::now());
@@ -367,7 +357,7 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
                 tracing::warn!("the go-live was not fenced in time; this source serves again");
             }
         });
-        commit
+        (commit, comparison)
     };
     // Without the lock, so the timer can end this drain while the journal's
     // writer stalls.
@@ -437,6 +427,31 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
     });
     tracing::info!(position, "drained for a go-live; writes are paused");
     Ok(Drained { ticket, locks_at })
+}
+
+/// Ends an unfinished drain in favour of a newer go-live. Refuses once a fence
+/// is or may be on disk.
+async fn supersede(state: &mut Drain) -> Result<(), Refusal> {
+    if state.in_doubt {
+        return Err(unavailable(
+            "an earlier fence write is in doubt; restart the source",
+        ));
+    }
+    match state.phase {
+        SourcePhase::Serving => {}
+        SourcePhase::Draining => resume(state).await,
+        SourcePhase::Fenced => return Err(conflict("this source is already fenced")),
+    }
+    Ok(())
+}
+
+/// Ends an unfinished drain, and lets none start, fence or end while the
+/// result lives. A new history comparison takes the retention hold, and the
+/// drain's totals count only while the hold is its own.
+pub(super) async fn without_drain() -> Result<impl Send, Refusal> {
+    let mut state = DRAIN.lock().await;
+    supersede(&mut state).await?;
+    Ok(state)
 }
 
 /// Ends the drain `attempt` before its fence. `false` when there is nothing
@@ -534,6 +549,10 @@ async fn fence(req: FenceRequest) -> Result<FenceAnswer, Refusal> {
         return not_fenced(&dir, ticket, aborted);
     }
     crash_point("source-before-fence");
+    if handover::hooked("source-fence-stalls") {
+        eprintln!("nanobpm: the fence stalls");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
     let fenced_for = ticket.clone();
     state.in_doubt = true;
     let record = tokio::task::spawn_blocking(move || handover::fence(&dir, fenced_for, new_leader))

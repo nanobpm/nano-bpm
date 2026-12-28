@@ -12,7 +12,9 @@
 //!    both have read their history.
 //!
 //! The drain names the comparison and keeps it until it is fenced or ends, so
-//! retention waits as long. The standby sends its totals at `F` with the fence
+//! retention waits as long. A new comparison takes over the retention hold, so
+//! it first ends an unfinished drain, and none begins once the source is
+//! fenced. The standby sends its totals at `F` with the fence
 //! request; the source reads its own then, and fences only when they are equal.
 //! A comparison the standby no longer asks for ends by itself after [`LEASE`],
 //! so retention never waits for a standby that is gone.
@@ -28,7 +30,7 @@ use nanobpmn_read_model::history_tracker::{
     self, Evictable, HistoryHold, HistoryTracker, live_plan,
 };
 
-use super::handover::{Refusal, conflict, detached, internal, parse, post};
+use super::handover::{Refusal, conflict, detached, internal, parse, post, without_drain};
 use super::*;
 
 const HISTORY_PATH: &str = "/standby/v1/handover/history";
@@ -229,13 +231,19 @@ pub(super) fn source_router() -> axum::Router {
 async fn history_route(headers: HeaderMap, body: axum::body::Bytes) -> Response {
     detached(&headers, async move {
         let request: Request = parse(&body)?;
-        let begins = matches!(request, Request::Begin { .. });
-        let reply = tokio::task::spawn_blocking(move || step(request))
+        let Request::Begin { journal } = request else {
+            return tokio::task::spawn_blocking(move || step(request))
+                .await
+                .map_err(internal)?;
+        };
+        // Before it ends another go-live's drain.
+        check_journal(Some(&journal)).map_err(conflict)?;
+        let no_drain = without_drain().await?;
+        let (id, reply) = tokio::task::spawn_blocking(begin)
             .await
             .map_err(internal)??;
-        if begins && let Reply::Begun { id, .. } = &reply {
-            tokio::spawn(expire(id.clone()));
-        }
+        drop(no_drain);
+        tokio::spawn(expire(id));
         Ok(reply)
     })
     .await
@@ -286,33 +294,39 @@ fn end(id: &str) {
     }
 }
 
-fn step(request: Request) -> Result<Reply, Refusal> {
+/// Starts a comparison, which replaces an earlier one. Only while there is no
+/// drain ([`without_drain`]).
+fn begin() -> Result<(String, Reply), Refusal> {
     let (source, shard) = crate::base_copy_trigger::registered()?;
+    let schema = Schema::of(&shard).map_err(internal)?;
+    let hold = HistoryHold::take(shard);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    // Read after the hold: what retention took ended before this.
+    let position = source
+        .shared
+        .total_events
+        .load(std::sync::atomic::Ordering::Acquire);
+    *comparison() = Some(Comparison {
+        id: id.clone(),
+        stage: Some(Stage::Held {
+            hold,
+            evicted: HashSet::new(),
+        }),
+        until: Instant::now() + LEASE,
+    });
+    let reply = Reply::Begun {
+        id: id.clone(),
+        position,
+        schema,
+    };
+    Ok((id, reply))
+}
+
+/// Takes the running comparison one step further, or ends it.
+fn step(request: Request) -> Result<Reply, Refusal> {
+    let (_, shard) = crate::base_copy_trigger::registered()?;
     let id = match &request {
-        Request::Begin { journal } => {
-            check_journal(Some(journal)).map_err(conflict)?;
-            let schema = Schema::of(&shard).map_err(internal)?;
-            let hold = HistoryHold::take(shard);
-            let id = uuid::Uuid::new_v4().simple().to_string();
-            // Read after the hold: what retention took ended before this.
-            let position = source
-                .shared
-                .total_events
-                .load(std::sync::atomic::Ordering::Acquire);
-            *comparison() = Some(Comparison {
-                id: id.clone(),
-                stage: Some(Stage::Held {
-                    hold,
-                    evicted: HashSet::new(),
-                }),
-                until: Instant::now() + LEASE,
-            });
-            return Ok(Reply::Begun {
-                id,
-                position,
-                schema,
-            });
-        }
+        Request::Begin { .. } => return Err(internal("a comparison begins elsewhere")),
         Request::End { id } => {
             end(id);
             return Ok(Reply::Ended);

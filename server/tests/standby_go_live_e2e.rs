@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nano_server_net::cluster_tls::{AutoTls, upgrade_plaintext_url};
+use nano_server_net::secret::CLUSTER_SECRET_HEADER;
 use nano_server_storage::handover::{self, Record};
 use nano_server_storage::{basecopy_transfer, seglog};
 use nanobpmn_engine_core::Event;
@@ -1822,6 +1824,79 @@ fn retention_waits_through_the_write_pause() {
     assert!(err.contains("restarted before the fence"), "{err}");
     until("retention runs again", || count() == 0);
     assert_eq!(pair.leaders(), (true, false));
+}
+
+/// Asks the source for a new history comparison, as another go-live would.
+fn begin_comparison(pair: &Pair) -> Result<(u16, String), reqwest::Error> {
+    let attached = std::fs::read(pair.standby_dir().join("standby-attached.json")).unwrap();
+    let attached: serde_json::Value = serde_json::from_slice(&attached).unwrap();
+    let body = serde_json::json!({"step": "begin", "journal": attached["journal_id"]}).to_string();
+    let url = format!(
+        "http://127.0.0.1:{}/standby/v1/handover/history",
+        pair.internal
+    );
+    let tls = AutoTls::from_secret(SECRET.as_bytes(), "test").unwrap();
+    let tls = tls.client_config(nano_tls::mode()).unwrap();
+    let client = nano_tls::reqwest_client_builder().use_preconfigured_tls((*tls).clone());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let answer = client
+            .timeout(BUDGET)
+            .build()?
+            .post(upgrade_plaintext_url(&url).unwrap())
+            .header(CLUSTER_SECRET_HEADER, SECRET)
+            .body(body)
+            .send()
+            .await?;
+        Ok((answer.status().as_u16(), answer.text().await?))
+    })
+}
+
+/// A new comparison takes over the retention hold, so it ends the go-live that
+/// is drained rather than leave it paused with totals that no longer count.
+#[test]
+fn a_new_comparison_ends_an_unfinished_drain() {
+    let pair = Pair::new("superseded");
+    let source = pair.source(&[]);
+    create_n(source.port, 1);
+    pair.attach();
+    // The source stays paused: its standby dies before it asks for the fence.
+    let (code, _, err) = pair.go_live(&[(CRASH, "standby-applied")]);
+    assert_eq!(code, -1, "killed, {err}");
+    assert!(create(source.port).is_none(), "the source is paused");
+
+    let (status, raw) = begin_comparison(&pair).unwrap();
+    assert_eq!(status, 200, "{raw}");
+    assert!(create(source.port).is_some(), "the source is still paused");
+
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("was aborted"), "{err}");
+    assert_eq!(pair.leaders(), (true, false));
+}
+
+/// Once the source has compared the histories, no new comparison can take the
+/// retention hold away before the fence is durable.
+#[test]
+fn no_comparison_begins_while_the_source_fences_itself() {
+    let pair = Pair::new("fencing");
+    let mut source = pair.source(&[(CRASH, "source-fence-stalls")]);
+    create_n(source.port, 1);
+    pair.attach();
+    std::thread::scope(|s| {
+        let go_live = s.spawn(|| pair.go_live(&[]));
+        until("the histories are compared", || {
+            source.stderr.lock().unwrap().contains("the fence stalls")
+        });
+        // Refused, or cut off by the restart of the fenced source.
+        let begun = begin_comparison(&pair);
+        assert!(!matches!(begun, Ok((200, _))), "{begun:?}");
+        let (code, _, err) = go_live.join().unwrap();
+        assert_eq!(code, 0, "{err}");
+    });
+    source.restarted();
+    is_fenced(source.port);
+    assert_eq!(pair.leaders(), (false, true));
 }
 
 /// A journal writer that never acknowledges the drain's barrier does not keep
