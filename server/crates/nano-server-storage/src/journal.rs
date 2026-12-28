@@ -905,6 +905,9 @@ pub struct Journal {
     /// The armed Raft entry's latest command instant (#4603); see
     /// [`Self::note_raft_entry_instant`].
     raft_entry_at_ms: u64,
+    /// Where every applied Raft entry goes for this voter's own projection
+    /// (#4603); `None` on a member that does not project the partition.
+    voter_tap: Option<Arc<crate::voter_tap::VoterTap>>,
     /// Set by [`abort_raft_entry`](Self::abort_raft_entry) (#1405): the live
     /// engine may hold a refused entry's partial, NON-durable effects, so this
     /// journal is FENCED until the process rebuilds it from disk — no further
@@ -2150,6 +2153,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             activation_noted: false,
@@ -2209,6 +2213,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             activation_noted: false,
@@ -2336,6 +2341,10 @@ impl Journal {
         }
         self.engine = Engine::from_snapshot(snapshot);
         self.projection_ledger = None;
+        if let Some(tap) = &self.voter_tap {
+            // #4603: the entries the snapshot covers never pass through here.
+            tap.push_adopted(self.engine.raft_applied().map(|(i, _)| *i));
+        }
         self.engine.set_legacy_lenient_completion(legacy);
         self.engine
             .set_enforcement_policy_fence_inline(self.enforcement_policy_fence_inline);
@@ -2714,6 +2723,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             activation_noted: false,
@@ -2782,6 +2792,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             activation_noted: false,
@@ -2858,6 +2869,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             activation_noted: false,
@@ -2928,6 +2940,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             activation_noted: false,
@@ -2973,6 +2986,7 @@ impl Journal {
         events: &[Event],
     ) -> Result<InstallReceipt, EngineError> {
         self.admit_write()?;
+        self.tap_definitions(events);
         Ok(self.engine.install_deployment_receipt(events))
     }
 
@@ -2987,6 +3001,7 @@ impl Journal {
     /// Refused on a fenced journal (#2447): the partition is out of service.
     pub fn install_deployment_if_newer(&mut self, events: &[Event]) -> Result<(), EngineError> {
         self.admit_write()?;
+        self.tap_definitions(events);
         self.engine.install_deployment_if_newer(events);
         Ok(())
     }
@@ -3042,6 +3057,7 @@ impl Journal {
         operation_reference: Option<i64>,
     ) -> Result<(Commit, InstallReceipt), EngineError> {
         self.admit_write()?;
+        self.tap_definitions(events);
         let receipt = self.engine.install_deployment_receipt(events);
         let deployed: Vec<Event> = events
             .iter()
@@ -5771,6 +5787,31 @@ impl Journal {
         Ok((events, commit))
     }
 
+    /// Sends this partition's applied Raft entries to `tap` from now on
+    /// (#4603), and returns the last entry applied before: a store whose
+    /// cursor is behind it misses entries the tap never carried.
+    pub fn set_voter_tap(&mut self, tap: Arc<crate::voter_tap::VoterTap>) -> Option<u64> {
+        self.voter_tap = Some(tap);
+        self.engine.raft_applied().map(|(index, _)| *index)
+    }
+
+    /// Whether applied entries go to `tap` (a rebuilt journal has none).
+    pub fn feeds_voter_tap(&self, tap: &Arc<crate::voter_tap::VoterTap>) -> bool {
+        self.voter_tap.as_ref().is_some_and(|t| Arc::ptr_eq(t, tap))
+    }
+
+    pub fn clear_voter_tap(&mut self) {
+        self.voter_tap = None;
+    }
+
+    /// Definitions installed outside the partition's log (#2224) reach the
+    /// voter's projection too: its rows join to them.
+    fn tap_definitions(&self, events: &[Event]) {
+        if let Some(tap) = &self.voter_tap {
+            tap.push_definitions(Arc::new(events.to_vec()));
+        }
+    }
+
     /// Arms entry-level atomicity for one committed Raft entry (#1405): until
     /// [`commit_raft_entry`](Self::commit_raft_entry) or
     /// [`abort_raft_entry`](Self::abort_raft_entry), applied commands buffer
@@ -5838,6 +5879,10 @@ impl Journal {
             self.persist(&events)
                 .map_err(|e| io::Error::other(e.to_string()))?
         };
+        if let Some(tap) = &self.voter_tap {
+            let prev = self.engine.raft_applied().map(|(i, _)| *i);
+            tap.push_entry(prev, index, Arc::clone(&events));
+        }
         self.engine.set_raft_applied(index, raft_state);
         let ledger = self.projection_ledger_at(index);
         ledger.record(

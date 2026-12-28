@@ -8,6 +8,78 @@
 //! often each one projects.
 
 use nanobpmn_engine_core::Event;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use super::ReadStore;
+
+/// `meta` key: the last Raft entry the store holds (#4603).
+const RAFT_CURSOR_KEY: &str = "raft_cursor";
+
+/// Moves the Raft cursor to `index`, never back.
+pub(super) fn advance_raft_cursor(conn: &Connection, index: u64) -> rusqlite::Result<()> {
+    let index = i64::try_from(index).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2) \
+         ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)",
+        params![RAFT_CURSOR_KEY, index],
+    )
+    .map(|_| ())
+}
+
+impl ReadStore {
+    /// The last Raft entry this store holds, `None` before the first one. It
+    /// moves in the transaction that projects the entry.
+    pub fn raft_cursor(&self) -> rusqlite::Result<Option<u64>> {
+        Ok(self
+            .voter_meta(RAFT_CURSOR_KEY)?
+            .and_then(|v| u64::try_from(v).ok()))
+    }
+
+    /// Records that the store also covers every entry up to `index`, because
+    /// the ones after its cursor carry no events.
+    pub fn cover_raft_index(&self, index: u64) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        advance_raft_cursor(&conn, index)
+    }
+
+    /// An integer this store keeps about itself.
+    pub fn voter_meta(&self, key: &str) -> rusqlite::Result<Option<i64>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row("SELECT v FROM meta WHERE k = ?1", params![key], |r| {
+            r.get(0)
+        })
+        .optional()
+    }
+
+    /// Sets [`Self::voter_meta`] values, all or none.
+    pub fn set_voter_meta(&self, pairs: &[(&str, i64)]) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        for (key, value) in pairs {
+            tx.execute(
+                "INSERT INTO meta (k, v) VALUES (?1, ?2) \
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![key, value],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Writes the committed content of this file-backed store to `dst`, a new
+    /// file, on a connection of its own: neither readers nor the projection
+    /// wait for it. `false` when the store has no file.
+    pub fn copy_to(&self, dst: &std::path::Path) -> rusqlite::Result<bool> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(false);
+        };
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute("VACUUM INTO ?1", params![dst.to_string_lossy()])?;
+        Ok(true)
+    }
+}
 
 /// The instant of each event in `events`: that of the Raft entry that closes
 /// after it, or `fallback` when no entry does (a single node, a leader-local

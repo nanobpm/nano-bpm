@@ -10247,6 +10247,14 @@ impl ReadStore {
             "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position'",
             params![events.len() as i64],
         )?;
+        // #4603: the last Raft entry this store holds, in the transaction that
+        // projects it: the position a voter's copy and its gap check rely on.
+        if let Some(index) = events.iter().rev().find_map(|e| match e {
+            Event::RaftEntryApplied { index, .. } => Some(*index),
+            _ => None,
+        }) {
+            entry_instant::advance_raft_cursor(&tx, index)?;
+        }
         // #4331: the batch's projection time at the cursor it ends at, for a
         // standby tail. An overlap that moved no cursor keeps the first time.
         if !events.is_empty() {
