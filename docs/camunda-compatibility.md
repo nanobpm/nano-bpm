@@ -120,9 +120,14 @@ advertises `adhoc-nested-subprocess-v1`. Pinned by
 `engine/tests/adhoc_nested_subprocess.rs`.
 
 A process instance modification cannot create a tool in a running ad-hoc
-sub-process, neither directly nor by activating an element inside a tool that is
-not running: it is rejected, because only the ad-hoc activation path registers the
-tool with its container. Activating an element inside a running tool works.
+sub-process that takes part in compensation, or in a nested one, neither directly
+nor by activating an element inside a tool that is not running: it is rejected,
+because only the ad-hoc activation path registers the tool with its container.
+Activating an element inside a running tool works. **Gap:** in any other
+top-level ad-hoc sub-process the modification is still accepted, as in earlier
+releases, and the tool runs without the container's inner flows and output
+collection. Rejecting it there needs a replicated marker, so that replicas of
+different versions decide the same.
 
 Compensation inside an ad-hoc sub-process is **executed**
 (https://github.com/nanobpm/nano-bpm/issues/633). As in Camunda, a completed tool

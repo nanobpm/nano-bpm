@@ -25,6 +25,7 @@ use super::flow_scope::{element_flow_scope_chain, FlowScopeResolution};
 use super::migration::is_adhoc_container;
 use super::*;
 use crate::command::{ActivateElementInstruction, MoveInstruction, VariableInstruction};
+use crate::model_capability::adhoc_container_capabilities;
 
 /// One validated activation: where it lands and which variables go where.
 struct PlannedActivation {
@@ -496,12 +497,20 @@ impl Engine {
             // `activate_adhoc_tool` gives it an inner instance and registers it,
             // and without that its completion skips the container's inner flows
             // and output collection (#4729). Inside a running tool is fine.
+            // Only for a container whose shape fences off older peers: they
+            // accept this for every other one, and a replica that rejected the
+            // same Raft entry would diverge from them.
             if let Some((tool, container)) = resolution
                 .to_create
                 .iter()
                 .chain([&a.element_id])
                 .filter_map(|id| Some((id, def.flow_scope_of(id)?)))
-                .find(|(_, scope)| is_adhoc_container(def, scope))
+                .find(|(_, scope)| {
+                    def.adhoc.iter().any(|ad| {
+                        ad.container_id == *scope
+                            && adhoc_container_capabilities(def, ad).next().is_some()
+                    })
+                })
             {
                 return Err(not_activatable(format!(
                     "The activation of '{tool}' directly inside the ad-hoc sub-process \

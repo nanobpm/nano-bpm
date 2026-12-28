@@ -165,7 +165,8 @@ fn activate(inst: Key, element_id: &str, scoped: &[(&str, &str)]) -> Command {
 }
 
 /// A modification cannot register a tool with its container, so it refuses to
-/// create one, as the target or on the way to its body, at any nesting level.
+/// create one, as the target or on the way to its body, in every container
+/// whose shape no older replica can hold.
 #[test]
 fn a_modification_cannot_create_a_tool_in_an_active_container() {
     let inner = task("B", "")
@@ -179,6 +180,7 @@ fn a_modification_cannot_create_a_tool_in_an_active_container() {
         (model("p", &activating(r#"["in1"]"#), &in1, ""), "in1"),
         (model("p", &tools, &inner, ""), "host"),
     ] {
+        assert!(!def.required_model_capabilities().is_empty(), "{scope}");
         let mut run = Run::start(def);
         assert_eq!(active(&run, scope).len(), 1);
         for target in ["sub", "A", "undo-D"] {
@@ -193,6 +195,24 @@ fn a_modification_cannot_create_a_tool_in_an_active_container() {
         run.complete("B");
         run.complete("next");
         assert!(run.done());
+    }
+}
+
+/// A definition that needs no capability may run on an older replica, or be
+/// modified by a retained Raft entry. Those accept the modification, so this
+/// build must too: rejecting it would make the replicas diverge.
+#[test]
+fn a_modification_of_a_released_container_shape_is_decided_as_before() {
+    let inner = task("B", "") + &sub_process("sub", "A", &task("A", ""));
+    for target in ["sub", "A"] {
+        let def = model("p", &activating(r#"["B"]"#), &inner, "");
+        assert!(def.required_model_capabilities().is_empty());
+        let mut run = Run::start(def);
+        run.apply(activate(run.inst, target, &[]));
+        let (host, sub) = (active(&run, "host"), active(&run, "sub"));
+        assert_eq!(sub.len(), 1, "{target}");
+        assert_eq!(run.engine.scope_of(run.inst, sub[0]), host[0], "{target}");
+        assert_eq!(run.open("A").len(), 1, "{target}");
     }
 }
 

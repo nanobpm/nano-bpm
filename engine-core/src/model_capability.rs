@@ -25,7 +25,7 @@
 //! tasks (#2751) are the first gated shape; their per-element predicates
 //! (`carries_receive_task`) are derived from this table, not hand-matched.
 
-use crate::model::{AdHocToolKind, ElementKind, ProcessDefinition};
+use crate::model::{AdHocSubProcessDef, AdHocToolKind, ElementKind, ProcessDefinition};
 
 /// Every capability [`element_kind_capability`] can return: the single
 /// source of truth the cluster handshake advertises for model shapes.
@@ -142,18 +142,32 @@ pub fn collect_definition_capabilities(
             push_unique(out, cap);
         }
     }
-    if def.adhoc.iter().any(|d| d.compensation) {
-        push_unique(out, ADHOC_COMPENSATION_CAPABILITY);
+    for container in &def.adhoc {
+        for cap in adhoc_container_capabilities(def, container) {
+            push_unique(out, cap);
+        }
     }
+}
+
+/// The capabilities the shape of one ad-hoc `container` of `def` needs. Empty =
+/// released baseline: an older peer may hold it, so a command on it must be
+/// decided as that peer decides it, or behind a replicated marker.
+pub(crate) fn adhoc_container_capabilities(
+    def: &ProcessDefinition,
+    container: &AdHocSubProcessDef,
+) -> impl Iterator<Item = &'static str> {
     // A nested container is pruned from the graph and lives in the catalog only.
-    if def.adhoc.iter().any(|d| {
-        !def.elements.contains_key(&d.container_id)
-            && d.tools
-                .iter()
-                .any(|t| matches!(t.kind, AdHocToolKind::SubProcess { .. }))
-    }) {
-        push_unique(out, NESTED_ADHOC_SUBPROCESS_CAPABILITY);
-    }
+    let nested_subprocess_tool = !def.elements.contains_key(&container.container_id)
+        && container
+            .tools
+            .iter()
+            .any(|t| matches!(t.kind, AdHocToolKind::SubProcess { .. }));
+    [
+        (container.compensation, ADHOC_COMPENSATION_CAPABILITY),
+        (nested_subprocess_tool, NESTED_ADHOC_SUBPROCESS_CAPABILITY),
+    ]
+    .into_iter()
+    .filter_map(|(needed, cap)| needed.then_some(cap))
 }
 
 /// The capabilities every definition in `defs` needs, in first-seen order.
