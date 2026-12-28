@@ -695,7 +695,16 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                         adhoc.path_roots.insert(inner, *root);
                     }
                 }
-                instance.scope_parents.insert(*child_key, *container_key);
+                // A compensation throw's inner instance is a variable scope of
+                // its own (#633): the throw reads the path's values through it,
+                // so it sees what its handlers wrote.
+                let parent = instance
+                    .scopes
+                    .get(child_key)
+                    .copied()
+                    .filter(|inner| instance.scope_parents.contains_key(inner))
+                    .unwrap_or(*container_key);
+                instance.scope_parents.insert(*child_key, parent);
                 instance
                     .scope_variables
                     .insert(*child_key, local_variables.clone());

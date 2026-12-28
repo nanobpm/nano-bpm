@@ -1087,18 +1087,18 @@ impl ProcessAcc {
                 })
                 .map(|n| n.id.clone())
                 .collect();
-            // Is `id` the subProcess tool itself or one of its body descendants?
-            // Walk ancestor-or-self: a subProcess-tool ancestor means retained; an
-            // ad-hoc ancestor reached first (e.g. a nested ad-hoc container's own
-            // tool) means it is pruned by the ad-hoc rule, not retained.
+            // Is `id` a retained element: a subProcess tool or a wired
+            // compensation handler (#633), or part of the body of one? The
+            // nearest enclosing ad-hoc container decides first: its content is
+            // its tool catalog, also when the container is itself a handler.
             let in_subprocess_tool = |id: &str| -> bool {
                 let mut cur = Some(id);
                 while let Some(c) = cur {
+                    if c != id && adhoc_ids.contains(c) {
+                        return false;
+                    }
                     if subprocess_tool_ids.contains(c) || wired_handler_ids.contains(c) {
                         return true;
-                    }
-                    if adhoc_ids.contains(c) {
-                        return false;
                     }
                     cur = parent_of.get(c).copied();
                 }

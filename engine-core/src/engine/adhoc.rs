@@ -1736,6 +1736,8 @@ impl Engine {
             // `#innerInstance`, which becomes a variable scope holding the
             // path's seed so they read what the path sees. Registered ahead of
             // `AdHocToolActivated`, which starts folding writes into the seed.
+            // The throw's own scope holds only its input mappings: a copy of
+            // the seed there would hide what the handlers write.
             Some(crate::model::AdHocToolKind::CompensationThrow { activity_ref })
                 if compensation_root.is_some() =>
             {
@@ -1743,6 +1745,12 @@ impl Engine {
                     .iter()
                     .position(|e| matches!(e, Event::AdHocToolActivated { .. }))
                     .unwrap_or(events.len());
+                if let Some(Event::AdHocToolActivated {
+                    local_variables, ..
+                }) = events.get_mut(at)
+                {
+                    *local_variables = applied_inputs;
+                }
                 let mut scope_events = vec![Event::VariableScopeCreated {
                     instance_key,
                     scope_key: inner_key,
@@ -3747,11 +3755,23 @@ impl Engine {
             .iter()
             .filter(|(inner, _)| instance.active.contains_key(inner))
             .flat_map(|(inner, root)| [*inner, *root]);
-        let parked = instance
+        running
+            .chain(self.adhoc_parked_path_roots(instance, container_key))
+            .collect()
+    }
+
+    /// The paths whose next tool's activation is parked on an active incident
+    /// of the container (#633).
+    fn adhoc_parked_path_roots<'a>(
+        &'a self,
+        instance: &'a state::ProcessInstance,
+        container_key: Key,
+    ) -> impl Iterator<Item = Key> + 'a {
+        instance
             .incidents
             .iter()
             .filter_map(|k| self.state.incidents.get(k))
-            .filter(|i| {
+            .filter(move |i| {
                 i.state == state::IncidentState::Active && i.element_instance_key == container_key
             })
             .filter_map(|i| match &i.redrive {
@@ -3760,8 +3780,7 @@ impl Engine {
                     | state::IoMappingRedrive::AdHocToolJobType { path_root, .. },
                 ) => *path_root,
                 _ => None,
-            });
-        running.chain(parked).collect()
+            })
     }
 
     /// The scope subscriptions of a completing container's finished execution
@@ -3816,6 +3835,33 @@ impl Engine {
                 multi_instance_body: Some(false),
             })
             .collect()
+    }
+
+    /// Drops the compensation state of an execution path whose last running
+    /// inner instance `inner_key` is being terminated by a modification (#633):
+    /// Zeebe terminates the path's inner instance then, which deletes its
+    /// subscriptions. `None` while the path has other work, because it can
+    /// still finish, and for any other element instance.
+    pub(super) fn adhoc_terminated_path_compensation_cleared(
+        &self,
+        instance_key: Key,
+        inner_key: Key,
+    ) -> Option<Event> {
+        let instance = self.state.instances.get(&instance_key)?;
+        let container_key = *instance.scopes.get(&inner_key)?;
+        let adhoc = instance.adhoc_instances.get(&container_key)?;
+        let root = *adhoc.path_roots.get(&inner_key)?;
+        let running_elsewhere = adhoc.path_roots.iter().any(|(inner, r)| {
+            *r == root && *inner != inner_key && instance.active.contains_key(inner)
+        });
+        if running_elsewhere
+            || self
+                .adhoc_parked_path_roots(instance, container_key)
+                .any(|r| r == root)
+        {
+            return None;
+        }
+        Self::compensation_cleared_event(instance, BTreeSet::from([root, inner_key]))
     }
 
     /// Drops the compensation state of the paths a cancelling container cuts

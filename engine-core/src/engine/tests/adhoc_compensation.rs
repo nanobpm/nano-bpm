@@ -529,3 +529,142 @@ fn interrupting_an_enclosing_scope_drops_completed_nested_scopes() {
         assert_eq!(run.compensable(), 0, "nothing is left to compensate");
     }
 }
+
+/// A modification terminating the last running tool of a path terminates the
+/// path: its completed tools are not compensated later. A path that still has a
+/// parallel tool running carries on and stays compensable.
+#[test]
+fn a_path_terminated_by_a_modification_is_not_compensated() {
+    for forked in [false, true] {
+        let fork = if forked {
+            task("D", "") + r#"<bpmn:sequenceFlow id="i2" sourceRef="A" targetRef="D" />"#
+        } else {
+            String::new()
+        };
+        let inner = format!(
+            r#"{}{}{}{fork}<bpmn:sequenceFlow id="i1" sourceRef="A" targetRef="C" />
+               <bpmn:completionCondition>=stop = true</bpmn:completionCondition>"#,
+            compensable_task("A"),
+            compensable_task("B"),
+            task("C", ""),
+        );
+        let mut run = Run::start(model("p", &activating(r#"["A","B"]"#), &inner, ""));
+        run.complete("A");
+        run.apply(Command::ModifyInstance {
+            instance_key: run.inst,
+            activate_instructions: vec![],
+            terminate_instructions: vec![],
+            terminate_element_ids: vec!["C".into()],
+            move_instructions: vec![],
+        });
+        assert_eq!(run.compensable(), usize::from(forked));
+        if forked {
+            run.complete("D");
+        }
+        run.apply(Command::SetVariables {
+            scope_key: run.inst,
+            variables: vars(&[("stop", Value::Bool(true))]),
+            local: false,
+        });
+        run.complete("B");
+        run.complete("next");
+        assert_eq!(run.open("undo-A").len(), usize::from(forked));
+        if forked {
+            run.complete("undo-A");
+        }
+        run.complete("undo-B");
+        assert!(run.done());
+    }
+}
+
+/// An ad-hoc container keeps its own tools, whether it is a compensation handler
+/// itself or sits in the body of a handler or of a sub-process tool.
+#[test]
+fn an_adhoc_container_inside_retained_content_runs_its_own_tools() {
+    let container = |attrs: &str| {
+        format!(
+            r#"<bpmn:adHocSubProcess id="H" {attrs}>{}{}</bpmn:adHocSubProcess>"#,
+            activating(r#"["UndoStep"]"#),
+            task("UndoStep", ""),
+        )
+    };
+    let sub = |id: &str, attrs: &str| {
+        format!(
+            r#"<bpmn:subProcess id="{id}" {attrs}><bpmn:startEvent id="hs" />{}<bpmn:endEvent id="he" />
+                 <bpmn:sequenceFlow id="h1" sourceRef="hs" targetRef="H" />
+                 <bpmn:sequenceFlow id="h2" sourceRef="H" targetRef="he" /></bpmn:subProcess>"#,
+            container("")
+        )
+    };
+    let for_compensation = r#"isForCompensation="true""#;
+    let handled_by = |handler: &str, id: &str| {
+        format!(
+            r#"{}<bpmn:boundaryEvent id="ac" attachedToRef="A"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+               {handler}<bpmn:association id="aa" sourceRef="ac" targetRef="{id}" />"#,
+            task("A", "")
+        )
+    };
+    for inner in [
+        handled_by(&container(for_compensation), "H"),
+        handled_by(&sub("S", for_compensation), "S"),
+    ] {
+        let mut run = Run::start(model("p", &activating(r#"["A"]"#), &inner, ""));
+        run.complete("A");
+        run.complete("next");
+        run.complete("UndoStep");
+        assert!(run.done());
+    }
+    let mut run = Run::start(model("p", &activating(r#"["S"]"#), &sub("S", ""), ""));
+    run.complete("UndoStep");
+    run.complete("next");
+    assert!(run.done());
+}
+
+/// What a handler writes to a seeded path variable is what the throw's flow
+/// guards and output mappings read; an input mapping of the throw stays local
+/// to it and shadows the path's value.
+#[test]
+fn a_throw_tool_reads_what_its_handlers_wrote_to_the_seeded_path() {
+    let agent =
+        r#"<bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>"#;
+    let output = r#"<zeebe:output source="=result" target="seen" />"#;
+    let input = r#"<zeebe:input source="=7" target="result" />"#;
+    for (io, guard, seen) in [
+        ("", "=result = 1", None),
+        (output, "=result = 1", Some(1)),
+        (&format!("{input}{output}"), "=result = 7", Some(7)),
+    ] {
+        let inner = format!(
+            r#"{}{}<bpmn:intermediateThrowEvent id="T"><bpmn:extensionElements><zeebe:ioMapping>{io}</zeebe:ioMapping></bpmn:extensionElements><bpmn:compensateEventDefinition /></bpmn:intermediateThrowEvent>
+               <bpmn:sequenceFlow id="i1" sourceRef="A" targetRef="T" />
+               <bpmn:sequenceFlow id="i2" sourceRef="T" targetRef="C"><bpmn:conditionExpression>{guard}</bpmn:conditionExpression></bpmn:sequenceFlow>"#,
+            compensable_task("A"),
+            task("C", ""),
+        );
+        let mut run = Run::start(model("p", agent, &inner, ""));
+        let jobs = run.engine.activate_jobs("agent", "w", 1, 60_000, 0);
+        run.apply(Command::complete_job_with_result(
+            jobs[0].key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with("A", &[("result", Value::Int(0))])],
+                ..Default::default()
+            },
+        ));
+        run.complete("A");
+        let undo = run.engine.activate_jobs("undo-A", "w", 1, 60_000, 0);
+        assert_eq!(undo.len(), 1);
+        run.apply(Command::complete_job_with(
+            undo[0].key,
+            vars(&[("result", Value::Int(1))]),
+        ));
+        assert_eq!(run.open("C").len(), 1, "guard {guard} with io [{io}]");
+        let host = run.engine.instance(run.inst).unwrap();
+        let written = host
+            .scope_variables
+            .values()
+            .chain([&*host.variables])
+            .find_map(|m| m.get("seen"));
+        assert_eq!(written, seen.map(Value::Int).as_ref());
+    }
+}

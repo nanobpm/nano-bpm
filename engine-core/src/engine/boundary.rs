@@ -2875,6 +2875,11 @@ impl Engine {
             );
         }
 
+        if let Some(event) =
+            self.adhoc_terminated_path_compensation_cleared(instance_key, element_instance_key)
+        {
+            self.emit(log, event);
+        }
         self.emit(log, terminated);
     }
 }
