@@ -241,15 +241,24 @@ impl Hosts {
         let lost = lost_writes(&self.source_dir(), &acked);
         assert!(lost.is_empty(), "{at}: the source lost {lost:?}");
         let mut source = self.source(&[]);
+        let mut others = Others::None;
         if on_a {
-            holds_all_and_serves(source.port, &mut acked);
+            others = holds_all_and_serves(source.port, &mut acked);
         } else {
             is_fenced(source.port);
         }
         if !on_b {
             self.standby_refuses_to_serve();
         }
-        finish_go_live(self, &mut source, &[], acked, &Known::new(), at, on_a);
+        finish_go_live(
+            self,
+            &mut source,
+            &[],
+            (acked, others),
+            &Known::new(),
+            at,
+            on_a,
+        );
     }
 
     fn standby_refuses_to_serve(&self) {
@@ -573,6 +582,7 @@ fn cut_journal(lost: Lost, inherited: bool, step: &str, appended: bool, sealed: 
     } else {
         // The source still knows the standby, which goes on from its journal.
         hosts.standby_refuses_to_serve();
+        let acked = (acked, Others::None);
         finish_go_live(&hosts, &mut source, &[], acked, &Known::new(), &at, false);
     }
 }

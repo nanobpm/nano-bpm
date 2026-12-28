@@ -670,15 +670,30 @@ fn recover_copy(dir: &Path) -> (Engine, seglog::SegRecovery) {
 /// asks for. The API alone does not show that: a server may answer from memory
 /// what it never wrote, and an activation leaves out a job that is still locked,
 /// so it would miss a second, locked one.
-fn holds_one_job_each(dir: &Path, acked: &BTreeSet<String>) {
-    audit(recover_copy(dir).0.state(), acked, &[]);
+fn holds_one_job_each(dir: &Path, acked: &BTreeSet<String>, others: Others) {
+    audit(recover_copy(dir).0.state(), acked, &[], others);
+}
+
+/// Whether instances other than the acknowledged ones may exist.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Others {
+    /// Every create was acknowledged, so another instance is a duplicate.
+    None,
+    /// A create got no key back, yet it may have been committed.
+    Unacknowledged,
 }
 
 /// Each instance in `acked` waits for work: it is active and has one job, which
 /// a worker can still do. A row alone does not show that, as a canceled job and
 /// an ended instance keep theirs for a while. Each of `done`, a completed job
 /// and its instance, has ended, so the job is not handed out again.
-fn audit(state: &State, acked: &BTreeSet<String>, done: &[(String, String)]) {
+fn audit(state: &State, acked: &BTreeSet<String>, done: &[(String, String)], others: Others) {
+    if others == Others::None {
+        for instance in state.instances.keys() {
+            let known = acked.contains(&instance.to_string());
+            assert!(known, "nobody created instance {instance}");
+        }
+    }
     let mut jobs = Vec::new();
     for job in state.jobs.values() {
         let instance = job.instance_key;
@@ -687,11 +702,16 @@ fn audit(state: &State, acked: &BTreeSet<String>, done: &[(String, String)]) {
         };
         let (key, instance) = (job.key.to_string(), instance.to_string());
         if acked.contains(&instance) {
-            let (at, of) = (job.state, owner.state);
+            let (at, until, of) = (job.state, job.deadline, owner.state);
+            // A lock without a deadline never ends, so no worker gets the job.
+            let usable = match at {
+                JobState::Created => true,
+                JobState::Activated => until.is_some(),
+                _ => false,
+            };
             assert!(
-                matches!(at, JobState::Created | JobState::Activated)
-                    && of == ProcessInstanceState::Active,
-                "job {key} is {at:?} and its instance {instance} {of:?}"
+                usable && of == ProcessInstanceState::Active,
+                "job {key} is {at:?} until {until:?} and its instance {instance} {of:?}"
             );
         }
         jobs.push((key, instance));
@@ -718,7 +738,7 @@ fn hands_out_one_job_each(node: Node, dir: &Path, acked: &BTreeSet<String>) {
     one_each("job", &jobs, acked);
     assert_eq!(jobs.len(), acked.len(), "a job of an unknown instance");
     drop(node);
-    holds_one_job_each(dir, acked);
+    holds_one_job_each(dir, acked, Others::None);
 }
 
 fn complete(port: u16, job: &str) -> u16 {
@@ -765,17 +785,21 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
 
 /// The node on `port` holds every write in `acked`, then takes a new one. In
 /// this order: a node that lost writes may give their keys out again, and
-/// would then seem to hold them.
-fn holds_all_and_serves(port: u16, acked: &mut BTreeSet<String>) {
+/// would then seem to hold them. Returns what a create it had to repeat may
+/// have left.
+fn holds_all_and_serves(port: u16, acked: &mut BTreeSet<String>) -> Others {
     holds_all(port, acked);
+    let mut others = Others::None;
     until("it takes a new write", || {
         let Some(key) = create(port) else {
+            others = Others::Unacknowledged;
             return false;
         };
         assert!(acked.insert(key), "a key was given out twice");
         true
     });
     holds_all(port, acked);
+    others
 }
 
 /// The fenced source answers 503 and names the new leader.
@@ -933,22 +957,37 @@ fn a_job_must_be_in_the_state_its_client_left_it_in() {
     drop(node);
     let state = recover_copy(&dir).0.state().clone();
     let (job_key, instance_key) = (job.parse().unwrap(), instance.parse().unwrap());
-    let with = |job: JobState, instance: ProcessInstanceState| {
+    let with = |at: JobState, instance: ProcessInstanceState| {
         let mut state = state.clone();
-        state.jobs.get_mut(&job_key).unwrap().state = job;
+        let job = state.jobs.get_mut(&job_key).unwrap();
+        job.state = at;
+        job.deadline = (at == JobState::Activated).then_some(u64::MAX);
         state.instances.get_mut(&instance_key).unwrap().state = instance;
         state
     };
-    let passes = |state: &State, acked: &BTreeSet<String>, done: &[(String, String)]| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| audit(state, acked, done))).is_ok()
+    let passes_with = |state: &State, acked: &BTreeSet<String>, done: &[_], others| {
+        let audit = || audit(state, acked, done, others);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(audit)).is_ok()
+    };
+    let passes = |state: &State, acked: &BTreeSet<String>, done: &[_]| {
+        passes_with(state, acked, done, Others::Unacknowledged)
     };
     use ProcessInstanceState::{Active, Completed, Terminated};
     assert!(passes(&with(JobState::Created, Active), &acked, &[]));
     assert!(passes(&with(JobState::Activated, Active), &acked, &[]));
+    let mut endless = with(JobState::Activated, Active);
+    endless.jobs.get_mut(&job_key).unwrap().deadline = None;
+    assert!(!passes(&endless, &acked, &[]), "its lock never ends");
     assert!(!passes(&with(JobState::Canceled, Active), &acked, &[]));
     assert!(!passes(&with(JobState::Created, Terminated), &acked, &[]));
 
+    let locked = with(JobState::Activated, Active);
+    assert!(passes_with(&locked, &acked, &[], Others::None));
     acked.remove(&instance);
+    // An instance nobody created, whose job is locked: a copy of another one,
+    // unless a create went without a reply.
+    assert!(passes(&locked, &acked, &[]));
+    assert!(!passes_with(&locked, &acked, &[], Others::None));
     let done = [(job, instance)];
     assert!(passes(&with(JobState::Completed, Completed), &acked, &done));
     // The completion was answered with 204, then lost.
@@ -1173,7 +1212,9 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
         }
     }
 
-    holds_one_job_each(&pair.standby_dir(), &acked);
+    // The writers' last creates may have gone without a reply.
+    let others = Others::Unacknowledged;
+    holds_one_job_each(&pair.standby_dir(), &acked, others);
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
     jobs.extend(activate_all(leader.port));
@@ -1202,7 +1243,7 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
         acked.remove(instance);
     }
     let (engine, end) = recover_copy(&pair.standby_dir());
-    audit(engine.state(), &acked, &jobs);
+    audit(engine.state(), &acked, &jobs, others);
     // In the journals: one creation per instance, one completion per job.
     let (mut created, mut completed) = (BTreeSet::new(), BTreeSet::new());
     for e in &end.events {
@@ -1443,9 +1484,10 @@ fn crash_on(pair: &Pair, point: &str, on_source: bool, fenced: bool) {
     if !on_b {
         refuses_to_serve(&pair.standby_dir(), &theirs);
     }
+    let mut others = Others::None;
     if on_a {
         // Before the fence the source returns to service by itself.
-        holds_all_and_serves(source.port, &mut acked);
+        others = holds_all_and_serves(source.port, &mut acked);
         if documents {
             until("the source takes documents again", || {
                 upload(source.port, "later", "after the crash").is_some_and(|(s, _)| s == 201)
@@ -1458,7 +1500,7 @@ fn crash_on(pair: &Pair, point: &str, on_source: bool, fenced: bool) {
         pair,
         &mut source,
         &theirs,
-        acked,
+        (acked, others),
         &known,
         point,
         on_source && on_a,
@@ -1473,7 +1515,7 @@ fn finish_go_live(
     pair: &Pair,
     source: &mut Node,
     theirs: &[(&str, &str)],
-    mut acked: BTreeSet<String>,
+    (mut acked, mut others): (BTreeSet<String>, Others),
     known: &Known,
     point: &str,
     may_reattach: bool,
@@ -1521,15 +1563,17 @@ fn finish_go_live(
     is_fenced(source.port);
     let mut env: Vec<_> = pair.shared_env().collect();
     env.extend_from_slice(theirs);
-    holds_one_job_each(&pair.standby_dir(), &acked);
+    holds_one_job_each(&pair.standby_dir(), &acked, others);
     let leader = Node::boot(&pair.standby_dir(), &env);
     serves_documents(leader.port, known);
-    holds_all_and_serves(leader.port, &mut acked);
+    if holds_all_and_serves(leader.port, &mut acked) != Others::None {
+        others = Others::Unacknowledged;
+    }
     // Not `hands_out_one_job_each`: `holds_all_and_serves` retries a create
     // without a reply, and that one may have left an instance with a job.
     one_each("job", &activate_all(leader.port), &acked);
     drop(leader);
-    holds_one_job_each(&pair.standby_dir(), &acked);
+    holds_one_job_each(&pair.standby_dir(), &acked, others);
 }
 
 #[test]
