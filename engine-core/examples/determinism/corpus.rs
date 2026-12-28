@@ -654,9 +654,13 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         .unwrap_or(0);
     g.push(Command::update_job_retries(j(2), 3));
     g.push(Command::update_job_timeout(j(2), 60_000));
-    g.push_json(
-        json!({"UpdateJob": {"job_key": j(2), "retries": 2, "timeout": 45_000, "priority": 9}}),
-    );
+    // #4663: a previous release ignores `priority`, so the cross-release gate
+    // would drop this entry; only the post-latch corpus sets it.
+    let mut update = json!({"job_key": j(2), "retries": 2, "timeout": 45_000});
+    if g.runtime == Runtime::PostLatch {
+        update["priority"] = json!(9);
+    }
+    g.push_json(json!({"UpdateJob": update}));
     let failed = g.push(Command::fail_job(j(2), 0, "boom"));
     let incident = find(&failed, "IncidentRaised", "incident_key").unwrap_or(0);
     g.push(Command::update_job_retries(j(2), 1));

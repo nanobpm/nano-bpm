@@ -3665,3 +3665,44 @@ fn undeclared_job_priority_follows_the_runtime_envelope() {
         assert_eq!(first, Some(expected), "post-latch: {event_gateway_runtime}");
     }
 }
+
+/// #4663 (review): a previous release ignores `UpdateJob.priority`, so the
+/// cross-release gate drops an entry that sets it. Only the post-latch corpus
+/// sets it; both still update retries and timeout in one command.
+#[test]
+fn job_priority_update_is_post_latch_only() {
+    for (runtime, priority) in [
+        (corpus::Runtime::PreLatch, None),
+        (corpus::Runtime::PostLatch, Some(9)),
+    ] {
+        let (entries, labels) = corpus::build_labeled_with(RANDOM, runtime);
+        let updates: Vec<_> = entries
+            .iter()
+            .filter_map(|(_, c)| match c {
+                Command::UpdateJob {
+                    retries,
+                    timeout,
+                    priority,
+                    ..
+                } => Some((*retries, *timeout, *priority)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(updates, [(Some(2), Some(45_000), priority)], "{runtime:?}");
+
+        let opts = runner::RunOptions {
+            event_gateway_runtime: runtime.event_gateway_runtime(),
+            ..Default::default()
+        };
+        let replay = run(
+            &corpus::to_jsonl(&entries, &labels),
+            &opts,
+            &mut Engine::new(),
+        );
+        assert_eq!(
+            replay.contains("\"JobPriorityUpdated\""),
+            priority.is_some(),
+            "{runtime:?}"
+        );
+    }
+}
