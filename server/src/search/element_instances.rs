@@ -225,23 +225,39 @@ impl ServerImpl {
     > {
         let mut spec = plan.spec;
         if let Some((key, field, direction)) = plan.cursor {
-            // The cursor row must still exist and match the filter, exactly
-            // as the in-memory paginator requires its position to exist.
-            let row = self
-                .store
-                .element_instance(key)
-                .filter(|row| filter.is_none_or(|f| match_element_instance_filter(row, f)));
-            let Some(row) = row else {
-                return Ok(Err(query::InvalidCursor { field }));
-            };
-            let sort_field = spec
-                .sort
-                .first()
-                .map_or("elementInstanceKey", |s| s.field.as_str());
-            spec.cursor = Some(rq::Cursor {
-                sort_values: vec![ei_q::field_value(&row, sort_field)],
-                key: key as i64,
+            // Resume where the previous page ended, wherever the cursor row is
+            // now.
+            let pinned = plan.pinned.and_then(|sort_values| {
+                let cursor = rq::Cursor {
+                    sort_values,
+                    key: key as i64,
+                };
+                query::seekable(&ei_q::ELEMENT_INSTANCES, &spec.sort, cursor)
             });
+            let cursor = match pinned {
+                Some(cursor) => cursor,
+                // The row of a cursor with no usable position must still
+                // exist and match the filter, exactly as the in-memory
+                // paginator requires.
+                None => {
+                    let row = self
+                        .store
+                        .element_instance(key)
+                        .filter(|row| filter.is_none_or(|f| match_element_instance_filter(row, f)));
+                    let Some(row) = row else {
+                        return Ok(Err(query::InvalidCursor { field }));
+                    };
+                    let sort_field = spec
+                        .sort
+                        .first()
+                        .map_or("elementInstanceKey", |s| s.field.as_str());
+                    rq::Cursor {
+                        sort_values: vec![ei_q::field_value(&row, sort_field)],
+                        key: key as i64,
+                    }
+                }
+            };
+            spec.cursor = Some(cursor);
             spec.direction = direction;
         }
         let started = std::time::Instant::now();
@@ -285,12 +301,13 @@ impl ServerImpl {
             rows = page.items;
         }
         super::observe_query("searchElementInstances", &cost, started.elapsed());
-        let mut response = query::page_response(
+        let mut response = query::pinned_page_response(
             total,
-            rows.first()
-                .map(|r: &readstore::ElementInstanceRow| r.element_instance_key),
-            rows.last()
-                .map(|r: &readstore::ElementInstanceRow| r.element_instance_key),
+            &plan.sort,
+            "elementInstanceKey",
+            &rows,
+            |r| r.element_instance_key,
+            element_instance_sort_val,
         );
         response.has_more_total_items = !complete;
         Ok(Ok(query::Page {
@@ -416,25 +433,7 @@ impl ServerImpl {
         query::sort_items(
             &mut matched,
             &sort,
-            |ei, field| match field {
-                "processInstanceKey" => query::SortVal::Num(ei.instance_key as i128),
-                "processDefinitionKey" => query::key_sort_val(&ei.process_definition_key),
-                "processDefinitionId" => query::SortVal::Str(ei.process_definition_id.clone()),
-                "elementId" => query::SortVal::Str(ei.element_id.clone()),
-                "elementName" => query::SortVal::Str(
-                    ei.element_name
-                        .clone()
-                        .unwrap_or_else(|| ei.element_id.clone()),
-                ),
-                "type" => query::SortVal::Str(ei.element_type.clone()),
-                "state" => query::SortVal::Str(element_instance_state_enum(ei.state).to_string()),
-                "startDate" => query::SortVal::Num(ei.start_date_ms as i128),
-                "endDate" => query::opt_num_sort_val(ei.end_date_ms.map(|v| v as i128)),
-                "incidentKey" => query::opt_num_sort_val(ei.incident_key.map(|k| k as i128)),
-                "elementInstanceKey" => query::SortVal::Num(ei.element_instance_key as i128),
-                "tenantId" => query::SortVal::Str(ei.tenant_id.clone()),
-                _ => query::SortVal::Num(ei.element_instance_key as i128),
-            },
+            |ei, field| element_instance_sort_val(ei, field),
             |ei| ei.element_instance_key,
         );
 
@@ -442,7 +441,13 @@ impl ServerImpl {
             .into_iter()
             .map(|ei| (ei.element_instance_key, ei))
             .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        let page = query::paginate_pinned(
+            sorted,
+            body.as_ref().and_then(|q| q.page.as_ref()),
+            &sort,
+            "elementInstanceKey",
+            |ei, field| element_instance_sort_val(ei, field),
+        );
         stats.rows_returned = page.as_ref().map_or(0, |p| p.items.len() as u64);
         super::observe_query("searchElementInstances", &stats, started.elapsed());
         let page = page_or_400!(page, Resp);
@@ -666,6 +671,34 @@ struct LayerPlan {
     spec: rq::QuerySpec,
     residual: bool,
     cursor: Option<(u64, &'static str, rq::PageDirection)>,
+    /// The sort values the cursor pins (#4718), if any.
+    pinned: Option<Vec<rq::Value>>,
+    /// The request's sort list.
+    sort: Vec<query::SortKey>,
+}
+
+/// The [`query::SortVal`] of `ei` on a REST sort field: the in-memory order,
+/// and the values both read paths pin in their cursors.
+fn element_instance_sort_val(ei: &readstore::ElementInstanceRow, field: &str) -> query::SortVal {
+    match field {
+        "processInstanceKey" => query::SortVal::Num(ei.instance_key as i128),
+        "processDefinitionKey" => query::key_sort_val(&ei.process_definition_key),
+        "processDefinitionId" => query::SortVal::Str(ei.process_definition_id.clone()),
+        "elementId" => query::SortVal::Str(ei.element_id.clone()),
+        "elementName" => query::SortVal::Str(
+            ei.element_name
+                .clone()
+                .unwrap_or_else(|| ei.element_id.clone()),
+        ),
+        "type" => query::SortVal::Str(ei.element_type.clone()),
+        "state" => query::SortVal::Str(element_instance_state_enum(ei.state).to_string()),
+        "startDate" => query::SortVal::Num(ei.start_date_ms as i128),
+        "endDate" => query::opt_num_sort_val(ei.end_date_ms.map(|v| v as i128)),
+        "incidentKey" => query::opt_num_sort_val(ei.incident_key.map(|k| k as i128)),
+        "elementInstanceKey" => query::SortVal::Num(ei.element_instance_key as i128),
+        "tenantId" => query::SortVal::Str(ei.tenant_id.clone()),
+        _ => query::SortVal::Num(ei.element_instance_key as i128),
+    }
 }
 
 /// The layer plan of a request, `None` when the layer cannot serve it, or an
@@ -675,6 +708,7 @@ fn layer_plan(
     sort: &[query::SortKey],
     page: Option<&models::SearchQueryPageRequest>,
 ) -> Option<Result<LayerPlan, query::InvalidCursor>> {
+    let keys = sort;
     let sort = match sort {
         [] => None,
         [one] if LAYER_SORT_FIELDS.contains(&one.field.as_str()) => Some(rq::Sort {
@@ -734,6 +768,8 @@ fn layer_plan(
         },
         residual,
         cursor,
+        pinned: query::pinned_values(page, keys),
+        sort: keys.to_vec(),
     }))
 }
 

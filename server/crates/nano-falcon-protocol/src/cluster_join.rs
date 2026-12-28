@@ -286,6 +286,18 @@ pub const FEATURE_FANOUT_TEARDOWN_CONTINUATIONS: &str = "fanout-teardown-continu
 /// teardown also requires it of every peer (its snapshot and journal carry
 /// announcement-stage records an older reader would misread).
 pub const FEATURE_SCOPE_TEARDOWN_STAGES: &str = "scope-teardown-stages-v1";
+/// Incremental scope-teardown stage cleanup (#4055): a staged scope
+/// teardown clears its spent announcement stages a byte-admitted batch per
+/// `ContinueFanout` chunk, before its trigger is delivered, where a previous release clears them all in
+/// the command that clears the teardown, so replicas would journal different
+/// commands. A replicated partition activates it only through the generic one-way latch
+/// ([`FEATURE_CAPABILITY_ACTIVATION_LATCH`], #4237): once every member
+/// advertises this, the leader names it in an entry's `activate_capabilities`
+/// and every replica journals `CapabilitiesActivated`, which a release that
+/// does not know the name refuses (the replay fence). It runs the previous
+/// semantics until then; a non-replicated journal always runs the cleanup.
+pub const FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP: &str =
+    nanobpmn_engine_core::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY;
 /// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast
 /// stages an oversized recipient's output-mapping writes across commands as
 /// `SignalOutputStaged` / `SignalOutputCommitted` /
@@ -798,6 +810,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_INSTANCE_LESS_CREATE_FORWARD,
     FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
     FEATURE_SCOPE_TEARDOWN_STAGES,
+    FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_USAGE_METRICS,
