@@ -12099,6 +12099,188 @@ fn usage_assigned_at_marked_entry_is_rejected_by_previous_release_decoder() {
     }
 }
 
+/// A container whose tool has a compensation boundary but which holds no
+/// compensation throw (#4730): before the stamp and the definition's fence, a
+/// previous release decoded it and dropped the compensation.
+fn adhoc_process(compensating: bool) -> nanobpmn_engine_core::ProcessDefinition {
+    let compensation = if compensating {
+        r#"<bpmn:boundaryEvent id="c" attachedToRef="t"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+        <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo" /></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:association id="a" sourceRef="c" targetRef="undo" />"#
+    } else {
+        ""
+    };
+    nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
+        {compensation}</bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
+    ))
+    .unwrap()
+    .remove(0)
+}
+
+fn deployed(process: nanobpmn_engine_core::ProcessDefinition) -> Event {
+    Event::ProcessDeployed {
+        deployment_key: 1,
+        process_definition_key: 2,
+        version: 1,
+        process,
+    }
+}
+
+/// Every command that carries `process`: a deploy, and an install of its
+/// record, whole and as fragments.
+fn commands_carrying(process: nanobpmn_engine_core::ProcessDefinition) -> Vec<Command> {
+    let record = deployed(process.clone());
+    let mut commands = vec![
+        Command::DeployProcess(process.clone()),
+        Command::DeployResources(vec![process]),
+        Command::InstallDeployment {
+            events: vec![record.clone()],
+            stage: Default::default(),
+            fragment: None,
+        },
+    ];
+    let fragments = install_fragments(&record, 700).expect("the record fits in fragments");
+    assert!(fragments.len() > 1);
+    commands.extend(
+        fragments
+            .into_iter()
+            .map(|fragment| Command::InstallDeployment {
+                events: Vec::new(),
+                stage: nanobpmn_engine_core::InstallStage::Continue { unit: 1, seq: 1 },
+                fragment: Some(fragment),
+            }),
+    );
+    commands
+}
+
+/// A nested ad-hoc container with an embedded sub-process tool (#4729), whose
+/// body carries a compensation boundary when `compensating`.
+fn nested_adhoc_process(compensating: bool) -> nanobpmn_engine_core::ProcessDefinition {
+    let compensation = if compensating {
+        r#"<bpmn:boundaryEvent id="c" attachedToRef="t"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+        <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo" /></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:association id="a" sourceRef="c" targetRef="undo" />"#
+    } else {
+        ""
+    };
+    nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host"><bpmn:adHocSubProcess id="in1">
+        <bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
+        {compensation}<bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="t" /></bpmn:subProcess>
+        </bpmn:adHocSubProcess></bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
+    ))
+    .unwrap()
+    .remove(0)
+}
+
+/// #4730: every entry carrying a gated ad-hoc definition is stamped with the
+/// newest version its shapes need, past v0.30.1 (which supports 23 and checks
+/// the stamp before decoding), and reloads here; only the stamp a build before
+/// #4730 wrote is accepted beside it. A container without such a shape stays
+/// unstamped, so the previous release still reads it.
+#[test]
+fn gated_adhoc_entries_are_stamped_past_the_previous_release() {
+    const V0_30_1_SUPPORTED_CLUSTER_VERSION: u32 = 23;
+    assert_eq!(
+        nested_adhoc_process(true)
+            .required_model_capabilities()
+            .len(),
+        2,
+        "the last case needs both shapes"
+    );
+    for (process, version) in [
+        (adhoc_process(true), CLUSTER_VERSION_ADHOC_COMPENSATION),
+        (
+            nested_adhoc_process(false),
+            CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,
+        ),
+        (
+            nested_adhoc_process(true),
+            CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,
+        ),
+    ] {
+        assert!(version > V0_30_1_SUPPORTED_CLUSTER_VERSION);
+        let current = format!(r#","cluster_version":{version}"#);
+        assert_eq!(
+            current.len() as u64,
+            MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
+        );
+        for command in commands_carrying(process) {
+            let entry = ReplicatedCommand::new(command.clone(), 1);
+            let json = serde_json::to_string(&entry).unwrap();
+            assert_eq!(json.matches(&current).count(), 1, "{json}");
+            let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.command, command);
+
+            // Written before #4730: no stamp.
+            let unstamped = json.replace(&current, "");
+            let back: ReplicatedCommand = serde_json::from_str(&unstamped).unwrap();
+            assert_eq!(back.command, command);
+            for other in (1..=SUPPORTED_CLUSTER_VERSION + 1).filter(|v| *v != version) {
+                let forged = json.replace(&current, &format!(r#","cluster_version":{other}"#));
+                assert!(
+                    serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                    "{forged}"
+                );
+            }
+
+            // The model shape outranks the older latches.
+            let mut activating = entry.clone();
+            activating.activate_capabilities = vec!["terminal-deadlines-v1".into()];
+            assert_eq!(activating.cluster_version_latches().stamp(), version);
+        }
+    }
+    for command in commands_carrying(adhoc_process(false)) {
+        let json = serde_json::to_string(&ReplicatedCommand::new(command, 1)).unwrap();
+        assert!(!json.contains("cluster_version"), "{json}");
+    }
+}
+
+/// #4730: the chunker charges the model-shape stamp to the record, in both
+/// admission measures, as an upper bound of the batch it writes.
+#[test]
+fn install_record_bytes_cover_the_model_shape_stamp() {
+    let record = deployed(adhoc_process(true));
+    let stage = nanobpmn_engine_core::InstallStage::Publish;
+    let (env_exact, env_approx) = install_envelope_bytes(stage);
+    let (exact, approx) = install_record_bytes(&record);
+    let batch = ReplicatedCommand::new(
+        Command::InstallDeployment {
+            events: vec![record],
+            stage,
+            fragment: None,
+        },
+        u64::MAX,
+    );
+    assert!(serialized_len(&batch) <= env_exact + exact);
+    assert!(batch.approx_bytes() <= env_approx + approx);
+}
+
+/// #4730, the defect class: every model capability is stamped with a cluster
+/// version of its own, no newer than this build supports, so a definition with
+/// a gated shape can never enter the log in a form an older binary accepts.
+#[test]
+fn every_model_capability_has_its_own_cluster_version() {
+    let versions: Vec<u32> = nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES
+        .iter()
+        .map(|cap| {
+            model_capability_cluster_version(cap)
+                .unwrap_or_else(|| panic!("`{cap}` needs a cluster version (#4730)"))
+        })
+        .collect();
+    for (i, v) in versions.iter().enumerate() {
+        assert!(*v > CLUSTER_VERSION_BASE && *v <= SUPPORTED_CLUSTER_VERSION);
+        assert!(!versions[..i].contains(v), "cluster version {v} is shared");
+    }
+}
+
 /// #2578: the fan-out latch's cluster version is single-sourced. It is
 /// the next version after every earlier latch (none shares it), it is
 /// the newest version this build supports, and the design doc quotes
@@ -12120,7 +12302,15 @@ fn fanout_cluster_version_is_single_sourced() {
     );
     assert_eq!(
         SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_CAPABILITY_ACTIVATION
+        CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS
+    );
+    assert_eq!(
+        CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,
+        CLUSTER_VERSION_ADHOC_COMPENSATION + 1
+    );
+    assert_eq!(
+        CLUSTER_VERSION_ADHOC_COMPENSATION,
+        CLUSTER_VERSION_CAPABILITY_ACTIVATION + 1
     );
     assert_eq!(
         CLUSTER_VERSION_CAPABILITY_ACTIVATION,

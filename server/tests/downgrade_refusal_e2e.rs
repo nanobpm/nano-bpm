@@ -28,7 +28,12 @@
 //! (`NANO_ADOPTION_OLD_BIN`) must refuse it the same way, and this build must
 //! then finish the adoption.
 //!
-//! Both binaries are built from their tags by
+//! A third scenario (#4730) deploys an ad-hoc sub-process with a compensation
+//! boundary and no compensation throw. The newest release before in-container
+//! compensation (`NANO_ADHOC_OLD_BIN`) must refuse it rather than run it without compensating, and
+//! must serve the same container without the boundary.
+//!
+//! The old binaries are built from their tags by
 //! `scripts/upgrade-harness.sh downgrade-run`, which CI runs nightly
 //! (`.github/workflows/upgrade-harness.yml`); the tests that need one are
 //! ignored without it.
@@ -897,6 +902,99 @@ fn write_storage(root: &Path, enforce: bool) -> PathBuf {
     drop(new);
     snapshot_and_compact(&journal_dir(&data), enforce);
     data
+}
+
+/// An ad-hoc sub-process holding one tool, with a compensation boundary and
+/// its handler when `compensating` (#4730). It has no compensation throw, whose
+/// tool kind the previous release already refuses.
+fn adhoc_bpmn(compensating: bool) -> String {
+    let compensation = if compensating {
+        r#"<bpmn:boundaryEvent id="c" attachedToRef="t"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+<bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo" /></bpmn:extensionElements></bpmn:serviceTask>
+<bpmn:association id="a" sourceRef="c" targetRef="undo" />"#
+    } else {
+        ""
+    };
+    format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" targetNamespace="http://example.com">
+<bpmn:process id="p" isExecutable="true"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+<bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
+{compensation}</bpmn:adHocSubProcess>
+<bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
+    )
+}
+
+/// Runs this build over the fresh directory `root/data`, deploys
+/// [`adhoc_bpmn`] and stops it. With `snapshot`, the storage is then
+/// snapshotted and compacted. Returns the data directory.
+fn write_adhoc_storage(root: &Path, compensating: bool, snapshot: bool) -> PathBuf {
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let log = root.join("new.log");
+    let mut new = Guard::new(spawn(common::server_command(), &data, &log, false));
+    let port = ready(&mut new, &log);
+    let body = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"p.bpmn\"\r\n\
+         Content-Type: application/octet-stream\r\n\r\n{}\r\n--b--\r\n",
+        adhoc_bpmn(compensating)
+    );
+    let answer = exchange(
+        port,
+        &format!(
+            "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(
+        matches!(answer, Some((200, _))),
+        "deployment failed: {answer:?}"
+    );
+    new.kill();
+    drop(new);
+    if snapshot {
+        snapshot_and_compact(&journal_dir(&data), false);
+    }
+    data
+}
+
+/// #4730: the previous release refuses the storage of an ad-hoc sub-process
+/// with compensation, from the journal and past a snapshot, instead of
+/// dropping the compensation; it serves the same container without it.
+#[test]
+#[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_adhoc_compensation() {
+    let old_bin = PathBuf::from(
+        std::env::var("NANO_ADHOC_OLD_BIN")
+            .expect("NANO_ADHOC_OLD_BIN must name the previous release's server binary"),
+    );
+    let old_tag = std::env::var("NANO_ADHOC_OLD_TAG").unwrap_or_else(|_| "previous".into());
+    let root = scratch();
+    for snapshot in [false, true] {
+        for compensating in [true, false] {
+            let case = format!("snapshot: {snapshot}, compensating: {compensating}");
+            let dir = root.join(format!("{snapshot}-{compensating}"));
+            let data = write_adhoc_storage(&dir, compensating, snapshot);
+            let before = inventory(&data);
+            let old_log = dir.join("old.log");
+            let (exit, served) =
+                run_to_refusal(common::server_command_for(&old_bin), &data, &old_log, false);
+            let log = fs::read_to_string(&old_log).unwrap_or_default();
+            if compensating {
+                let named = "unknown variant `Compensating`";
+                if let Err(why) =
+                    fail_closed_verdict(exit, served, &log, named, &before, &inventory(&data))
+                {
+                    panic!("{old_tag} did not refuse fail closed ({case}): {why}\n{log}");
+                }
+            } else {
+                assert!(served, "{old_tag} did not serve ({case}): {exit:?}\n{log}");
+            }
+            eprintln!("[downgrade] {old_tag} behaved as expected ({case})");
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

@@ -201,6 +201,8 @@ fn a_modification_cannot_create_a_tool_in_an_active_container() {
 /// A definition that needs no capability may run on an older replica, or be
 /// modified by a retained Raft entry. Those accept the modification, so this
 /// build must too: rejecting it would make the replicas diverge.
+/// A replicated host registers the tool only once the partition activated
+/// `ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY` (#4761, see `adhoc_modify`).
 #[test]
 fn a_modification_of_a_released_container_shape_is_decided_as_before() {
     let inner = task("B", "") + &sub_process("sub", "A", &task("A", ""));
@@ -208,6 +210,7 @@ fn a_modification_of_a_released_container_shape_is_decided_as_before() {
         let def = model("p", &activating(r#"["B"]"#), &inner, "");
         assert!(def.required_model_capabilities().is_empty());
         let mut run = Run::start(def);
+        run.engine.set_adhoc_terminated_tool_release(false);
         run.apply(activate(run.inst, target, &[]));
         let (host, sub) = (active(&run, "host"), active(&run, "sub"));
         assert_eq!(sub.len(), 1, "{target}");

@@ -22,7 +22,7 @@ Set the mode with `NANOBPMN_HISTORY_RETENTION`.
 | `off` | **The default when no archive directory is set** | Kept. Disk use is bounded by disk-pressure degradation (see below). |
 | `archive` | **The default when `NANOBPMN_HISTORY_ARCHIVE_DIR`, `NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET` or `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT` is set** | Written to the archive and acknowledged (`fsync`ed, acked by every object-storage PUT and read back intact, or acked by nano-exporter), then deleted. If the archive fails, nothing is deleted. |
 | `drop` (`adaptive`, `auto` and `dynamic` are legacy aliases) | Opt-in | Deleted without an archive. Each batch is logged at WARN and counted. |
-| fixed cap (`NANOBPMN_HISTORY_MAX_INSTANCES=<n>`) | Opt-in, legacy | The newest `n` terminal instances are kept and the rest are deleted without an archive. Each batch is logged and counted. |
+| fixed cap (`NANOBPMN_HISTORY_MAX_INSTANCES=<n>`) | Opt-in, legacy | The newest `n` terminal instances are kept and the rest are deleted without an archive, in chunks of at most 128 instances with projection between them, so a sweep does not hold back new search results for longer than one chunk. Each batch is logged and counted. |
 
 `NANOBPMN_HISTORY_RETENTION=archive` without an archive target resolves to
 `off`. The node never falls back to deleting.
