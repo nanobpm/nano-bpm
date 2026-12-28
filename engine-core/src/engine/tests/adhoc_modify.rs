@@ -298,6 +298,191 @@ fn a_container_waits_for_a_tool_a_modification_activated() {
     }
 }
 
+/// `sub`, running `work` once per item of `[1,2]`, collecting `r` into `rs`.
+fn multi_instance_sub(extra: &str) -> String {
+    SUB.replace(
+        r#"<bpmn:startEvent id="ss" />"#,
+        &format!(
+            r#"<bpmn:multiInstanceLoopCharacteristics>
+                 <bpmn:extensionElements><zeebe:loopCharacteristics inputCollection="=[1,2]" inputElement="item" outputCollection="rs" outputElement="=item * 10" /></bpmn:extensionElements>{extra}
+               </bpmn:multiInstanceLoopCharacteristics><bpmn:startEvent id="ss" />"#
+        ),
+    )
+}
+
+/// Completes one of the open jobs of `job_type`.
+fn complete_one(run: &mut Run, job_type: &str) {
+    let job = run.open(job_type)[0];
+    run.engine.activate_jobs(job_type, "w", 1, 60_000, 0);
+    run.apply(Command::complete_job(job));
+}
+
+/// Activating a multi-instance sub-process tool runs it once per item, and the
+/// container waits for the whole loop, whether it is kept alive by the tool or
+/// a sibling finishes first.
+#[test]
+fn a_multi_instance_tool_a_modification_activates_runs_once_per_item() {
+    let inner = task("C", "") + &multi_instance_sub("");
+    for agentic in [false, true] {
+        for terminate in [&["C"][..], &[]] {
+            let mut run = if agentic {
+                agent(&["C"], &inner)
+            } else {
+                declarative(r#"["C"]"#, &inner)
+            };
+            modify(&mut run, &["sub"], &[], terminate);
+            if terminate.is_empty() {
+                run.complete("C");
+            }
+            assert_only_live_members(&run);
+            let instance = run.engine.instance(run.inst).unwrap();
+            let items: Vec<_> = run
+                .open("work")
+                .iter()
+                .map(|j| {
+                    let work = run.engine.state().jobs[j].element_instance_key;
+                    instance.scope_variables[&scope(&run, work)]["item"].clone()
+                })
+                .collect();
+            assert_eq!(items, [Value::Int(1), Value::Int(2)]);
+            complete_one(&mut run, "work");
+            assert!(run.open("next").is_empty() && run.open("agent").is_empty());
+            complete_one(&mut run, "work");
+            if agentic {
+                assert_eq!(run.open("agent").len(), 1, "the next turn");
+                agent_turn(&mut run, &[]);
+            }
+            assert_container_completed(&run);
+            let instance = run.engine.instance(run.inst).unwrap();
+            assert!(instance.multi_instances.is_empty());
+            assert_eq!(
+                instance.variables["rs"],
+                Value::List(vec![Value::Int(10), Value::Int(20)])
+            );
+        }
+    }
+}
+
+/// A variable instruction on the multi-instance tool lands on its body.
+#[test]
+fn a_multi_instance_tool_sees_the_variables_of_its_activation() {
+    let sub = multi_instance_sub("").replace("=[1,2]", "=xs");
+    let mut run = declarative(r#"["C"]"#, &(task("C", "") + &sub));
+    run.apply(Command::ModifyInstance {
+        instance_key: run.inst,
+        activate_instructions: vec![crate::ActivateElementInstruction {
+            element_id: "sub".into(),
+            variable_instructions: vec![crate::command::VariableInstruction {
+                variables: BTreeMap::from([(
+                    "xs".into(),
+                    Value::List(vec![Value::Int(7), Value::Int(8)]),
+                )]),
+                scope_id: Some("sub".into()),
+            }],
+            ..Default::default()
+        }],
+        terminate_instructions: Vec::new(),
+        terminate_element_ids: vec!["C".into()],
+        move_instructions: Vec::new(),
+    });
+    assert_eq!(run.open("work").len(), 2);
+    complete_one(&mut run, "work");
+    complete_one(&mut run, "work");
+    assert_container_completed(&run);
+}
+
+/// The other ways the loop ends release the tool too: an empty collection, an
+/// early completion condition, and a termination of one or all of its children.
+#[test]
+fn a_multi_instance_tool_leaves_its_container_however_its_loop_ends() {
+    let early = r#"<bpmn:completionCondition>=true</bpmn:completionCondition>"#;
+    for how in ["empty", "early", "child", "children", "body", "inner"] {
+        let mut sub = multi_instance_sub(if how == "early" { early } else { "" });
+        if how == "empty" {
+            sub = sub.replace("=[1,2]", "=[]");
+        }
+        let mut run = declarative(r#"["B"]"#, &(task("B", "") + &sub));
+        modify(&mut run, &["sub"], &[], &[]);
+        if how == "early" {
+            complete_one(&mut run, "work");
+        } else if how != "empty" {
+            let work = run.engine.state().jobs[&run.open("work")[0]].element_instance_key;
+            let child = scope(&run, work);
+            let body = scope(&run, child);
+            let inner = scope(&run, body);
+            match how {
+                "child" => modify(&mut run, &[], &[child], &[]),
+                "children" => modify(&mut run, &[], &[], &["work"]),
+                "body" => modify(&mut run, &[], &[body], &[]),
+                _ => modify(&mut run, &[], &[inner], &[]),
+            };
+            if how == "child" {
+                run.complete("work");
+            }
+        }
+        assert!(run.open("work").is_empty(), "{how}");
+        assert_only_live_members(&run);
+        let instance = run.engine.instance(run.inst).unwrap();
+        assert!(instance.multi_instances.is_empty(), "{how}");
+        assert_eq!(instance.active.len(), 3, "{how}: host, its inner, B");
+        run.complete("B");
+        assert_container_completed(&run);
+    }
+}
+
+/// A boundary on the multi-instance tool is armed on its body, for the loop.
+#[test]
+fn a_boundary_of_a_multi_instance_tool_runs_in_its_path() {
+    for interrupting in [false, true] {
+        let boundary = signal_boundary("sub").replace(
+            r#"cancelActivity="false""#,
+            &format!(r#"cancelActivity="{interrupting}""#),
+        );
+        let inner = task("C", "") + &multi_instance_sub("") + &task("late", "") + &boundary;
+        let mut run = Run::start(signal_model(&inner));
+        agent_turn(&mut run, &["C"]);
+        modify(&mut run, &["sub"], &[], &["C"]);
+        broadcast(&mut run);
+        assert_eq!(run.open("work").len(), if interrupting { 0 } else { 2 });
+        if !interrupting {
+            complete_one(&mut run, "work");
+            complete_one(&mut run, "work");
+        }
+        assert_only_live_members(&run);
+        assert!(run.open("agent").is_empty(), "late still runs");
+        run.complete("late");
+        assert_eq!(run.open("agent").len(), 1);
+    }
+}
+
+/// A completing multi-instance tool whose result cannot be collected parks on
+/// an incident; resolving it completes the tool.
+#[test]
+fn a_multi_instance_tool_resumes_from_its_completion_incident() {
+    let adhoc = r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["C"]' outputCollection="out" outputElement="=rs[1] + 1" /></bpmn:extensionElements>"#;
+    let inner = task("C", "") + &multi_instance_sub("");
+    let mut run = Run::start(model("p", adhoc, &inner, ""));
+    let host = eik(&run, "host");
+    modify(&mut run, &["sub"], &[], &["C"]);
+    let write = |run: &mut Run, value| {
+        run.apply(Command::SetVariables {
+            scope_key: host,
+            variables: BTreeMap::from([("out".to_string(), value)]),
+            local: true,
+        });
+    };
+    write(&mut run, Value::Int(1));
+    complete_one(&mut run, "work");
+    complete_one(&mut run, "work");
+    let incident_key = run.engine.active_incidents()[0].key;
+    write(&mut run, Value::List(Vec::new()));
+    run.apply(Command::ResolveIncident { incident_key });
+    assert_container_completed(&run);
+    let instance = run.engine.instance(run.inst).unwrap();
+    assert!(instance.multi_instances.is_empty());
+    assert_eq!(instance.variables["out"], Value::List(vec![Value::Int(11)]));
+}
+
 /// An agent container in a model that declares the signal `sig`.
 fn signal_model(inner: &str) -> ProcessDefinition {
     crate::bpmn::parse_bpmn(&format!(

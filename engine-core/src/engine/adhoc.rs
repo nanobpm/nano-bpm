@@ -1070,7 +1070,9 @@ impl Engine {
 
     /// Opens the embedded sub-process tool `element_id` of `container_key` as
     /// `child_key` without running its body: a modification activates an
-    /// element inside it (#4761). It starts an execution path like any tool.
+    /// element inside it, or the tool is multi-instance and fans out next
+    /// (#4761). It starts an execution path like any tool. A multi-instance
+    /// body stays ACTIVATING until its fan-out ([`Self::run_mi_body_activation`]).
     pub(super) fn adhoc_tool_scope_events(
         &mut self,
         instance_key: Key,
@@ -1086,7 +1088,7 @@ impl Engine {
             .adhoc_def_ref(instance_key, &container_id)
             .is_some_and(|d| d.compensation)
             .then_some(inner_key);
-        adhoc_tool_activation_events(
+        let mut events = adhoc_tool_activation_events(
             instance_key,
             (inner_key, adhoc_inner_instance_id(&container_id)),
             element_id,
@@ -1098,7 +1100,43 @@ impl Engine {
                 path_seed: BTreeMap::new(),
                 path_root,
             },
-        )
+        );
+        if self.multi_instance_of(instance_key, element_id).is_some() {
+            events.retain(|e| {
+                !matches!(e, Event::ElementActivated { element_instance_key, .. }
+                    if *element_instance_key == child_key)
+            });
+        }
+        events
+    }
+
+    /// The records completing the tool `child_eik` itself. A multi-instance
+    /// tool (#4761) is its body, whose loop record goes with it.
+    fn adhoc_tool_completed_events(
+        &self,
+        instance_key: Key,
+        child_eik: Key,
+        tool_element_id: &str,
+    ) -> Vec<Event> {
+        let mut events = vec![
+            Event::ElementCompleting {
+                instance_key,
+                element_instance_key: child_eik,
+                element_id: tool_element_id.to_string(),
+            },
+            Event::ElementCompleted {
+                instance_key,
+                element_instance_key: child_eik,
+                element_id: tool_element_id.to_string(),
+            },
+        ];
+        if self.is_multi_instance_body(instance_key, child_eik) {
+            events.push(Event::MultiInstanceCompleted {
+                instance_key,
+                body_key: child_eik,
+            });
+        }
+        events
     }
 
     /// Activates one ad-hoc "tool" child (ADR 0023 seam 2): instantiates
@@ -2579,18 +2617,8 @@ impl Engine {
         // dangling once the tool drains. This teardown is emitted here — after the
         // type guard — not at the top, so a deferred (incident-parked) tool keeps
         // its inner wrapper alive for the retry-on-resolve re-drive.
-        let mut events = vec![
-            Event::ElementCompleting {
-                instance_key,
-                element_instance_key: child_eik,
-                element_id: tool_element_id.clone(),
-            },
-            Event::ElementCompleted {
-                instance_key,
-                element_instance_key: child_eik,
-                element_id: tool_element_id.clone(),
-            },
-        ];
+        let mut events =
+            self.adhoc_tool_completed_events(instance_key, child_eik, &tool_element_id);
         events.extend(self.adhoc_tool_compensation_subscriptions(
             instance_key,
             child_eik,
@@ -2816,18 +2844,8 @@ impl Engine {
             Some(a) => (a.element_id.clone(), a.active.len()),
             None => return (Vec::new(), Vec::new()),
         };
-        let mut events = vec![
-            Event::ElementCompleting {
-                instance_key,
-                element_instance_key: child_eik,
-                element_id: tool_element_id.clone(),
-            },
-            Event::ElementCompleted {
-                instance_key,
-                element_instance_key: child_eik,
-                element_id: tool_element_id.clone(),
-            },
-        ];
+        let mut events =
+            self.adhoc_tool_completed_events(instance_key, child_eik, &tool_element_id);
         events.extend(self.adhoc_tool_compensation_subscriptions(
             instance_key,
             child_eik,

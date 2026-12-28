@@ -916,7 +916,21 @@ impl Engine {
                 }
             }
 
-            if self.activates_as_adhoc_tool(instance_key, scope, &planned.element_id) {
+            let as_tool = self.activates_as_adhoc_tool(instance_key, scope, &planned.element_id);
+            if as_tool
+                && self
+                    .multi_instance_of(instance_key, &planned.element_id)
+                    .is_some()
+            {
+                self.open_multi_instance_adhoc_tool(
+                    log,
+                    queue,
+                    instance_key,
+                    planned.element_id,
+                    scope,
+                    on_element,
+                );
+            } else if as_tool {
                 queue.push_back(Step::ActivateAdHocTool {
                     instance_key,
                     container_key: scope,
@@ -1200,6 +1214,32 @@ impl Engine {
                 element_id,
             });
         }
+    }
+
+    /// Activates the multi-instance sub-process tool `element_id` of the ad-hoc
+    /// container `container_key` (#4761): its body is the tool the container
+    /// waits for, seeded with `locals`, and then fans out one child per item.
+    fn open_multi_instance_adhoc_tool(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &mut VecDeque<Step>,
+        instance_key: Key,
+        element_id: ElementId,
+        container_key: Key,
+        locals: Vec<BTreeMap<String, Value>>,
+    ) {
+        let body_key = self.open_flow_scope(log, instance_key, &element_id, container_key);
+        for variables in locals {
+            for event in self.propagated_updates(instance_key, body_key, variables, true, &[]) {
+                self.emit(log, event);
+            }
+        }
+        queue.push_back(Step::RetryMiBodyActivation {
+            instance_key,
+            element_id,
+            body_key,
+            scope: self.scope_of(instance_key, body_key),
+        });
     }
 
     /// [`Step::ActivateSeededJoin`]: seed the join instance a modification's
