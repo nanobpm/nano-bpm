@@ -3,11 +3,14 @@
 
 use std::sync::atomic::Ordering::SeqCst;
 
+use apis::process_instance::GetProcessInstanceResponse;
+
 use super::*;
 use crate::replica_read::LegacyLeader;
 
-/// Red without the peer probe in `forward_instance_get_with`: the gateway's own
-/// fence fails, so only the other voter can answer.
+/// Red without the peer probe in `forward_instance_get_with`, or when either
+/// REST handler bypasses it: the gateway's own fence fails, so only the other
+/// voter can answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_gateway_serves_a_completed_instance_from_the_other_survivor() {
     let (n0, n1, n2, serve) =
@@ -47,15 +50,43 @@ async fn a_gateway_serves_a_completed_instance_from_the_other_survivor() {
             .is_none(),
         "the gateway cannot answer from its own replica"
     );
-    let (status, body) = rf3_harness::settle(
-        async || n1.forward_instance_get(0, key).await,
-        |(status, _)| *status == 503,
+    // Through the REST handlers (#4706 review), so that a handler which stops
+    // asking the other survivor fails here.
+    match rf3_harness::settled_instance_read(&n1, key).await {
+        GetProcessInstanceResponse::Status200_TheProcessInstanceIsSuccessfullyReturned(r) => {
+            assert_eq!(r.process_instance_key.0, key.to_string());
+            assert_eq!(r.state, models::ProcessInstanceStateEnum::Completed);
+        }
+        other => panic!("the other survivor answers the instance read, got {other:?}"),
+    }
+    use apis::process_instance::GetProcessInstanceCallHierarchyResponse as Hierarchy;
+    let params = models::GetProcessInstanceCallHierarchyPathParams {
+        process_instance_key: key.to_string(),
+    };
+    let hierarchy = rf3_harness::settle(
+        async || {
+            n1.get_process_instance_call_hierarchy_impl(&params)
+                .await
+                .expect("the call hierarchy answers")
+        },
+        |answer| {
+            matches!(
+                answer,
+                Hierarchy::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+            )
+        },
     )
     .await;
-    assert_eq!(status, 200, "the other survivor answers: {body:?}");
-    let body = body.expect("an instance");
-    assert_eq!(body["state"], "COMPLETED", "{body}");
-    assert_eq!(body["processInstanceKey"], key.to_string(), "{body}");
+    match hierarchy {
+        Hierarchy::Status200_TheCallHierarchyIsSuccessfullyReturned(chain) => {
+            let keys: Vec<_> = chain
+                .iter()
+                .map(|e| e.process_instance_key.0.clone())
+                .collect();
+            assert_eq!(keys, [key.to_string()]);
+        }
+        other => panic!("the other survivor answers the call hierarchy, got {other:?}"),
+    }
     n1.owned_partitions_raft_fence_fault.store(false, SeqCst);
     parity_shutdown(nodes, serve).await;
 }
