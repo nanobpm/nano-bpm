@@ -65,6 +65,9 @@ struct Pair {
     root: PathBuf,
     /// The source's internal listener, fixed so a restart is found again.
     internal: u16,
+    /// The source's public listener, fixed for its clients: while a source
+    /// restarts they reach nothing, and never another test's server.
+    public: u16,
     /// The binary that runs the source, `None` for this build. The standby is
     /// always this build.
     source_bin: Option<PathBuf>,
@@ -85,10 +88,11 @@ impl Pair {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(root.join("source")).unwrap();
-        let [internal] = ports::reserve_ports::<1>();
+        let [internal, public] = ports::reserve_ports::<2>();
         Self {
             root,
             internal,
+            public,
             source_bin,
             env: Vec::new(),
         }
@@ -125,8 +129,10 @@ impl Pair {
         run: impl FnOnce(&[(&str, &str)]) -> T,
     ) -> T {
         let internal = format!("127.0.0.1:{}", self.internal);
+        let public = self.public.to_string();
         let outbox = self.root.join("outbox");
         let mut all = vec![
+            ("PORT", public.as_str()),
             ("NANOBPMN_STANDBY_SOURCE", "1"),
             ("NANOBPMN_STANDBY_OUTBOX", outbox.to_str().unwrap()),
             ("NANOBPMN_INTERNAL_ADDR", internal.as_str()),
@@ -419,11 +425,13 @@ impl Node {
         format!("{what}: last saw: {last}; the server: {state}; its stderr:\n{stderr}")
     }
 
-    /// Waits for the restart after the fence.
+    /// Waits for the restart after the fence. It keeps its port: the clients of
+    /// the source still use it, and must not reach another test's server there.
     fn restarted(&mut self) {
-        self.port = self
+        let port = self
             .next_port("it restarts fenced")
             .unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(port, self.port, "the source moved to another port");
     }
 
     fn kill(&mut self) {
