@@ -360,18 +360,12 @@ fn log_of(name: &str, n: u64) -> (std::path::PathBuf, Arc<SegShared>, ActiveSegm
 /// #4489: a seal stalled at any of its writes, for however long, never makes
 /// the prefix look compacted: a tail read past its wait says "ask again", and
 /// one that is still waiting when the seal ends gets the records. The stall is
-/// a FIFO in place of the head file's staging path: the seal blocks there
-/// until the test reads it.
-#[cfg(unix)]
+/// at the head file's write ([`seglog::boundary_stall`]).
 #[test]
 fn a_stalled_seal_never_reads_as_a_lost_prefix() {
     let (dir, shared, mut seg) = log_of("standby-tail-stalled-seal", 4);
-    let fifo = dir.join(seglog::HEAD_NAME).with_extension("head.tmp");
-    let made = std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .unwrap();
-    assert!(made.success());
+    let head = dir.join(seglog::HEAD_NAME);
+    let release = seglog::boundary_stall::arm(&head);
     let sealing = std::thread::spawn(move || seg.seal().map(|info| info.end));
     // The active file is renamed and reopened empty before the head write.
     while std::fs::metadata(&shared.active_path).map_or(true, |m| m.len() > 0) {
@@ -382,9 +376,15 @@ fn a_stalled_seal_never_reads_as_a_lost_prefix() {
         let shared = Arc::clone(&shared);
         std::thread::spawn(move || read_tail_records(&shared, 1, 4, Duration::from_secs(60)))
     };
+    let head_while_stalled = head.exists();
     // Lets the seal finish, before any assertion can leave it blocked.
-    assert_eq!(std::fs::read_to_string(&fifo).unwrap(), "4");
+    drop(release);
     assert_eq!(sealing.join().unwrap().unwrap(), 4);
+    assert!(
+        !head_while_stalled,
+        "the seal was stalled at the head write"
+    );
+    assert_eq!(std::fs::read_to_string(&head).unwrap(), "4");
     assert_eq!(stalled.unwrap_err().kind(), io::ErrorKind::Interrupted);
     let want: Vec<Record> = (2..=4).map(record).collect();
     assert_eq!(reader.join().unwrap().unwrap(), want);
