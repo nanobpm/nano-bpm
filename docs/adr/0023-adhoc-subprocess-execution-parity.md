@@ -163,7 +163,9 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
   unfinished, so cancelling the container drops its subscriptions. A compensation throw is a tool
   kind (`AdHocToolKind::CompensationThrow`) whose handlers run in its own inner
   instance. Gated per definition by `AdHocSubProcessDef::compensation` and the
-  `adhoc-compensation-v1` model capability.
+  `adhoc-compensation-v1` model capability. An older binary refuses storage that
+  holds such a definition: its log entries carry cluster version 24 and its stored
+  form an `impl_type` that binary does not know (#4730).
 
 ## Phased plan
 

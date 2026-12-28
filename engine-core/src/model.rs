@@ -1797,52 +1797,180 @@ pub struct AdHocTool {
 /// activate-element execution) is honoured without re-parsing.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(from = "adhoc_wire::Def", into = "adhoc_wire::Def")
+)]
 pub struct AdHocSubProcessDef {
     /// Id of the `adHocSubProcess` element these tools belong to.
     pub container_id: ElementId,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub impl_type: AdHocImplementationType,
     /// Raw (un-evaluated) `<completionCondition>` FEEL text, if declared.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub completion_condition: Option<String>,
     /// Raw `zeebe:adHoc activeElementsCollection` FEEL expression (declarative
     /// `BpmnTask` variant), if declared.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub active_elements_collection: Option<String>,
     /// Raw `zeebe:adHoc outputCollection` result-variable name, if declared.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub output_collection: Option<String>,
     /// Raw `zeebe:adHoc outputElement` FEEL expression mapping each tool result
     /// into the output collection, if declared.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub output_element: Option<String>,
     /// The BPMN `cancelRemainingInstances` attribute (default `true`). When the
     /// declared `<completionCondition>` is fulfilled: `true` cancels any tools
     /// still running and completes the container immediately; `false` defers
     /// completion until no active children/flows remain (Zeebe
     /// `BpmnAdHocSubProcessBehavior#completionConditionFulfilled`).
-    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
     pub cancel_remaining_instances: bool,
     /// The inner activatable elements, in document order.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub tools: Vec<AdHocTool>,
     /// The `bpmn:sequenceFlow`s between the container's DIRECT children (issue
     /// #1154), in document order. Captured before the inner elements are pruned
     /// so the runtime can drive a "structured sequence" (Camunda) — take a
     /// completed tool's outgoing flow and run its follow-up — instead of
     /// silently dropping it. Empty when the container's tools are unconnected.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub inner_flows: Vec<AdHocInnerFlow>,
     /// Whether the container takes part in compensation (#633): it holds, at
     /// any depth, a compensation boundary, throw or handler, or carries a
     /// compensation boundary itself. Gates the ad-hoc compensation semantics
     /// and the `adhoc-compensation-v1` model capability, so a definition
-    /// persisted before the field existed keeps its behaviour.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "std::ops::Not::not")
-    )]
+    /// persisted before the field existed keeps its behaviour. Persisted
+    /// inside `impl_type`, where a release that would ignore it refuses the
+    /// definition instead (#4730, `adhoc_wire`).
     pub compensation: bool,
+}
+
+/// The persisted form of [`AdHocSubProcessDef`] (#4730).
+///
+/// A release that predates in-container compensation ignores an unknown
+/// field, so a plain `compensation: true` would let a downgraded binary reload
+/// the definition and run the container without compensating. The flag is
+/// therefore written as a variant of `impl_type`, an enum every release
+/// decodes and none extends: such a binary refuses the record with an
+/// unknown-variant error. The fence is part of the definition, so it holds in
+/// every store that carries one (journal, Raft log, snapshot, staged install)
+/// and no writer can forget it. A container without compensation keeps the
+/// previous form byte for byte.
+#[cfg(feature = "serde")]
+mod adhoc_wire {
+    use super::{
+        AdHocImplementationType, AdHocInnerFlow, AdHocSubProcessDef, AdHocTool, ElementId,
+    };
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    pub enum ImplType {
+        JobWorker,
+        BpmnTask,
+        /// The container takes part in compensation.
+        Compensating(AdHocImplementationType),
+    }
+
+    impl Default for ImplType {
+        fn default() -> Self {
+            Self::plain(AdHocImplementationType::default())
+        }
+    }
+
+    impl ImplType {
+        fn plain(impl_type: AdHocImplementationType) -> Self {
+            match impl_type {
+                AdHocImplementationType::JobWorker => Self::JobWorker,
+                AdHocImplementationType::BpmnTask => Self::BpmnTask,
+            }
+        }
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    pub struct Def {
+        pub container_id: ElementId,
+        #[serde(default)]
+        pub impl_type: ImplType,
+        #[serde(default)]
+        pub completion_condition: Option<String>,
+        #[serde(default)]
+        pub active_elements_collection: Option<String>,
+        #[serde(default)]
+        pub output_collection: Option<String>,
+        #[serde(default)]
+        pub output_element: Option<String>,
+        #[serde(default = "super::default_true")]
+        pub cancel_remaining_instances: bool,
+        #[serde(default)]
+        pub tools: Vec<AdHocTool>,
+        #[serde(default)]
+        pub inner_flows: Vec<AdHocInnerFlow>,
+        /// How `main` builds wrote the flag before #4730, never in a release:
+        /// read, so such a definition keeps compensating, but never written.
+        #[serde(default, skip_serializing)]
+        pub compensation: bool,
+    }
+
+    impl From<AdHocSubProcessDef> for Def {
+        fn from(def: AdHocSubProcessDef) -> Self {
+            let AdHocSubProcessDef {
+                container_id,
+                impl_type,
+                completion_condition,
+                active_elements_collection,
+                output_collection,
+                output_element,
+                cancel_remaining_instances,
+                tools,
+                inner_flows,
+                compensation,
+            } = def;
+            let impl_type = if compensation {
+                ImplType::Compensating(impl_type)
+            } else {
+                ImplType::plain(impl_type)
+            };
+            Self {
+                container_id,
+                impl_type,
+                completion_condition,
+                active_elements_collection,
+                output_collection,
+                output_element,
+                cancel_remaining_instances,
+                tools,
+                inner_flows,
+                compensation,
+            }
+        }
+    }
+
+    impl From<Def> for AdHocSubProcessDef {
+        fn from(def: Def) -> Self {
+            let Def {
+                container_id,
+                impl_type,
+                completion_condition,
+                active_elements_collection,
+                output_collection,
+                output_element,
+                cancel_remaining_instances,
+                tools,
+                inner_flows,
+                compensation,
+            } = def;
+            let (impl_type, compensation) = match impl_type {
+                ImplType::JobWorker => (AdHocImplementationType::JobWorker, compensation),
+                ImplType::BpmnTask => (AdHocImplementationType::BpmnTask, compensation),
+                ImplType::Compensating(inner) => (inner, true),
+            };
+            Self {
+                container_id,
+                impl_type,
+                completion_condition,
+                active_elements_collection,
+                output_collection,
+                output_element,
+                cancel_remaining_instances,
+                tools,
+                inner_flows,
+                compensation,
+            }
+        }
+    }
 }
 
 /// The result a JOB_WORKER ad-hoc sub-process agent returns when it completes

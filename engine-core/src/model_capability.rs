@@ -15,7 +15,14 @@
 //! until you classify it. A variant that is not yet in a released build
 //! must return a new capability string (`"model-<element>-v1"`) that is
 //! also listed in [`MODEL_CAPABILITIES`]; the server advertises every
-//! entry of that list, and a test there pins that it does.
+//! entry of that list, and a test there pins that it does. It also needs a
+//! cluster version (`model_capability_cluster_version` in `nano-server-raft`,
+//! #4730), so an older binary refuses the log entry on reload.
+//!
+//! **Adding a gated FIELD** instead of a variant: older releases ignore an
+//! unknown field, so also persist it where they fail to decode, as
+//! `AdHocSubProcessDef::compensation` is (#4730). The journal and snapshots
+//! carry no cluster version.
 //!
 //! **Audit of the pre-registry additions (#3014).** Error end events
 //! (`ErrorEndEvent`) and event sub-processes (`EventSubProcess`) shipped in

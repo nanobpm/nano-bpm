@@ -123,7 +123,8 @@ paths, and an interrupted container, drop their subscriptions. An
 tool: it cannot be activated by id. A compensation throw nested in an event
 sub-process directly inside the container is rejected at deploy. During a rolling
 upgrade, a definition using any of this is refused with a retryable `503` until
-every member advertises `adhoc-compensation-v1`. Pinned by
+every member advertises `adhoc-compensation-v1`, and a downgraded binary refuses
+storage that holds one ([cluster version 24](upgrading/cluster-version-24.md)). Pinned by
 `engine/tests/adhoc_compensation.rs`.
 
 | Element | Status | Evidence |

@@ -224,6 +224,9 @@ jobs:
   # A second scenario (#4563) interrupts a Raft snapshot adoption after its
   # rebase floor: the newest release without staged bases must refuse it the
   # same way, and this build must then finish it.
+  # A third scenario (#4730) deploys an ad-hoc sub-process with compensation:
+  # the newest release that does not know its fence must refuse it, and must
+  # serve the same container without compensation.
   downgrade-refusal:
     name: downgrade-refusal (previous release binary over HEAD's fenced storage)
     runs-on: ubuntu-24.04
@@ -248,12 +251,13 @@ jobs:
         run: |
           tag=$(scripts/upgrade-harness.sh downgrade-ref)
           adoption=$(scripts/upgrade-harness.sh adoption-ref)
-          { echo "tag=$tag"; echo "adoption=$adoption"; } >> "$GITHUB_OUTPUT"
+          adhoc=$(scripts/upgrade-harness.sh adhoc-ref)
+          { echo "tag=$tag"; echo "adoption=$adoption"; echo "adhoc=$adhoc"; } >> "$GITHUB_OUTPUT"
       - name: Cache the previous release binaries
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/upgrade/bin
-          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}-${{ steps.old.outputs.adoption }}
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}-${{ steps.old.outputs.adoption }}-${{ steps.old.outputs.adhoc }}
       - name: Restore the cached openapi-generator JAR (#1684)
         uses: ./.github/actions/openapi-generator-cache
       - name: Generate HEAD's codegen and stub the console
@@ -266,7 +270,8 @@ jobs:
           NANO_UPGRADE_SCRATCH: ${{ runner.temp }}/upgrade/runs
           OLD_TAG: ${{ steps.old.outputs.tag }}
           ADOPTION_TAG: ${{ steps.old.outputs.adoption }}
-        run: scripts/upgrade-harness.sh downgrade-run "$RUNNER_TEMP/upgrade" "$OLD_TAG" "$ADOPTION_TAG"
+          ADHOC_TAG: ${{ steps.old.outputs.adhoc }}
+        run: scripts/upgrade-harness.sh downgrade-run "$RUNNER_TEMP/upgrade" "$OLD_TAG" "$ADOPTION_TAG" "$ADHOC_TAG"
       - name: Upload server logs on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
