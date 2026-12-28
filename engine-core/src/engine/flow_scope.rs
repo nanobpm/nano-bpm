@@ -51,6 +51,8 @@ impl Engine {
     /// (an embedded sub-process, MI body, ad-hoc inner instance, …), or `0` if
     /// it lives in the process-level scope.
     pub(crate) fn scope_of(&self, instance_key: Key, element_instance_key: Key) -> Key {
+        #[cfg(test)]
+        count_scope_entries(1);
         self.state
             .instances
             .get(&instance_key)
@@ -350,6 +352,8 @@ impl Engine {
         let Some(instance) = self.state.instances.get(&instance_key) else {
             return Vec::new();
         };
+        #[cfg(test)]
+        count_scope_entries(instance.scopes.len());
         scope_tree_descendants(&instance.scopes, scope_eik)
     }
 
@@ -464,6 +468,20 @@ impl Engine {
         }
         Ok(plan(chain.len(), 0))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scope-tree entries read by [`Engine::scope_of`] (one each) and
+    /// [`Engine::scope_descendants`] (the whole map), so a test can bound
+    /// how often one command walks a wide scope (#4058).
+    pub(crate) static SCOPE_ENTRIES_READ: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_scope_entries(n: usize) {
+    SCOPE_ENTRIES_READ.with(|c| c.set(c.get().saturating_add(n)));
 }
 
 /// Every key nested (transitively) under `root` in the child → parent map

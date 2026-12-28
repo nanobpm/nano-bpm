@@ -3515,3 +3515,127 @@ fn a_gate_closed_mid_teardown_still_clears_the_teardown_before_delivery() {
         assert_eq!(replayed.state().instances, engine.state().instances);
     }
 }
+
+/// #4058: `n` parallel multi-instance sub-processes in `outer`, each parking
+/// a user task, torn down by an interrupting signal.
+fn wide_multi_instance_scope(boundary: bool) -> ProcessDefinition {
+    let b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .sub_process("outer", "outer_start")
+        .start_event("outer_start")
+        .sub_process("each", "s_start")
+        .start_event("s_start")
+        .user_task("work")
+        .end_event("s_end")
+        .end_event("outer_end")
+        .end_event("end")
+        .contained_in("outer_start", "outer")
+        .contained_in("each", "outer")
+        .contained_in("outer_end", "outer")
+        .contained_in("s_start", "each")
+        .contained_in("work", "each")
+        .contained_in("s_end", "each")
+        .connect("start", "outer")
+        .connect("outer", "end")
+        .connect("outer_start", "each")
+        .connect("each", "outer_end")
+        .connect("s_start", "work")
+        .connect("work", "s_end")
+        .with_multi_instance(
+            "each",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: None,
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        );
+    if boundary {
+        b.end_event("after")
+            .signal_boundary_event("sig", "outer", "all-clear")
+            .connect("sig", "after")
+    } else {
+        b.event_sub_process(
+            "esp",
+            "esp_start",
+            crate::model::EventSubProcessTrigger::Signal {
+                signal_name: "all-clear".into(),
+            },
+            true,
+        )
+        .start_event("esp_start")
+        .end_event("esp_end")
+        .connect("esp_start", "esp_end")
+        .contained_in("esp_start", "esp")
+        .contained_in("esp_end", "esp")
+    }
+    .build()
+    .unwrap()
+}
+
+/// Red/green for #4058: every command of a wide scope's teardown reads the
+/// scope tree a constant number of times, whether the teardown is staged
+/// over many chunks or fits one command. Before, each container rescanned
+/// every member, and each leaf of a boundary's chunk re-enumerated the
+/// whole scope, on the partition's apply thread.
+#[test]
+fn a_wide_teardown_reads_the_scope_a_constant_number_of_times_per_command() {
+    use crate::engine::flow_scope::SCOPE_ENTRIES_READ;
+    const N: usize = 300;
+    /// Reads per scope entry one command may make.
+    const PASSES: usize = 16;
+    for boundary in [true, false] {
+        for (budget, staged) in [
+            (8 * 1024, true),
+            (48 * 1024, true),
+            (64 * 1024 * 1024, false),
+        ] {
+            let mut engine = Engine::new();
+            engine.set_fanout_byte_budget(budget);
+            engine.set_fanout_teardown_continuations(true);
+            engine
+                .apply_command(Command::DeployProcess(wide_multi_instance_scope(boundary)))
+                .unwrap();
+            let items = (0..N as i64).map(Value::Int).collect();
+            engine
+                .apply_command(Command::create_instance_with(
+                    "await-signal",
+                    BTreeMap::from([("items".to_string(), Value::List(items))]),
+                ))
+                .unwrap();
+            // The outer scope, the loop body, and a container and a task each.
+            let entries = 2 * N + 2;
+            let mut pending = vec![broadcast(&BTreeMap::new())];
+            let (mut commands, mut canceled, mut worst) = (0usize, 0usize, 0usize);
+            while !pending.is_empty() {
+                for command in std::mem::take(&mut pending) {
+                    SCOPE_ENTRIES_READ.with(|c| c.set(0));
+                    let out = engine.apply_command(command).unwrap();
+                    worst = worst.max(SCOPE_ENTRIES_READ.with(std::cell::Cell::get));
+                    commands += 1;
+                    canceled += out
+                        .iter()
+                        .filter(|e| matches!(e, Event::UserTaskCanceled { .. }))
+                        .count();
+                }
+                assert!(commands < 2_000, "the chain terminates");
+                pending.extend(
+                    engine
+                        .pending_fanout_keys()
+                        .into_iter()
+                        .map(|key| Command::ContinueFanout { key }),
+                );
+            }
+            assert_eq!(canceled, N);
+            assert_eq!(commands > 1, staged, "{commands} commands");
+            assert!(
+                worst <= PASSES * entries,
+                "boundary {boundary}, budget {budget}: one command read {worst} scope \
+                 entries of a {entries}-entry scope"
+            );
+        }
+    }
+}
