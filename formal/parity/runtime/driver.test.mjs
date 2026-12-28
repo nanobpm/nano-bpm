@@ -1258,9 +1258,10 @@ test("CamundaBackend message start: publishes as given, observes the root instan
       seen.includes('POST /variables/search {"filter":{"processInstanceKey":"11","scopeKey":"11"},"page":{"limit":1000}}'),
     );
     assert.ok(!seen.some((l) => l.includes('"processInstanceKey":"12"')));
-    // The child is still ACTIVE, so the handle stays cancellable by reset().
+    // The root is finished, so nothing is left to cancel; the child's exported
+    // state only lags. A child could not be cancelled anyway (HTTP 409).
     await backend.reset();
-    assert.ok(seen.some((l) => l.startsWith("POST /process-instances/12/cancellation")));
+    assert.ok(!seen.some((l) => l.includes("/cancellation")));
   } finally {
     server.closeAllConnections();
     server.close();
@@ -1774,3 +1775,96 @@ for (const [what, routes, bad, keys = []] of [
     assert.deepEqual(cancelled, keys);
   });
 }
+
+/**
+ * Observe and then reset a run on a fake Camunda holding `instances`
+ * (`{ key: { state, processDefinitionId, rootProcessInstanceKey? } }`). Like
+ * Camunda, it cancels only a running root: 404 if finished, 409 for a child.
+ */
+async function observeAndReset(instances, learned, byMessage) {
+  const cancelled = [];
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      const reply = (status, body) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(body));
+      };
+      const path = req.url.replace(/^\/v2/, "");
+      if (path === "/process-instances") return reply(504, { title: "DEADLINE_EXCEEDED", status: 504 });
+      if (path === "/variables/search") return reply(200, { items: [], page: {} });
+      const [, key, cancel] = /^\/process-instances\/(\d+)(\/cancellation)?$/.exec(path) ?? [];
+      if (key == null) return reply(200, {});
+      const instance = instances[key];
+      if (!cancel) return instance ? reply(200, instance) : reply(404, {});
+      if (instance?.state !== "ACTIVE") return reply(404, {});
+      if (instance.rootProcessInstanceKey) return reply(409, {});
+      cancelled.push(key);
+      return reply(200, {});
+    });
+  });
+  server.listen(0);
+  await once(server, "listening");
+  try {
+    const camunda = new CamundaBackend({
+      address: `http://127.0.0.1:${server.address().port}`,
+      querySettleTimeoutMs: 300,
+    });
+    const handle = byMessage
+      ? await camunda.startByMessage("P", { name: "M", correlationKey: "k" })
+      : await camunda.start("P", {});
+    for (const key of learned) handle.instanceKeys.add(key);
+    const settle = (promise) => promise.then((value) => ({ value }), (error) => ({ error }));
+    const observed = await settle(camunda.observe(handle));
+    const reset = await settle(camunda.reset());
+    return { observed, reset, cancelled };
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, "close");
+  }
+}
+
+const root = (state) => ({ state, processDefinitionId: "P" });
+const child = (rootProcessInstanceKey, state = "COMPLETED") => ({
+  state,
+  processDefinitionId: "Child",
+  rootProcessInstanceKey,
+});
+
+// A learned key can belong to a finished called child, which says nothing about
+// its root: both the observation and the cleanup must look at the root.
+for (const [what, instances, learned, byMessage, completed, cancelled] of [
+  ["a timed-out create, root still running", { 10: root("ACTIVE"), 11: child("10") }, ["11"], false, false, ["10"]],
+  ["a timed-out create, child still running", { 10: root("ACTIVE"), 11: child("10", "ACTIVE") }, ["11"], false, false, ["10"]],
+  ["a timed-out create, root finished", { 10: root("COMPLETED"), 11: child("10") }, ["11"], false, true, []],
+  [
+    "a message start whose second instance still runs",
+    { 10: root("COMPLETED"), 20: root("ACTIVE"), 21: child("20") },
+    ["10", "21"],
+    true,
+    true,
+    ["20"],
+  ],
+  [
+    "a message start still running after its second instance finished",
+    { 10: root("ACTIVE"), 20: root("COMPLETED"), 21: child("20") },
+    ["10", "21"],
+    true,
+    false,
+    ["10"],
+  ],
+]) {
+  test(`a called child does not hide its root: ${what} (#4815)`, async () => {
+    const run = await observeAndReset(instances, learned, byMessage);
+    assert.equal(run.observed.value?.completed, completed, String(run.observed.error));
+    assert.equal(run.reset.error, undefined);
+    assert.deepEqual(run.cancelled, cancelled);
+  });
+}
+
+test("a finished child whose root cannot be read fails the observation and the cleanup (#4815)", async () => {
+  const run = await observeAndReset({ 11: child("10") }, ["11"], false);
+  assert.match(String(run.observed.error), /inconclusive/);
+  assert.ok(run.reset.error instanceof BackendCleanupError);
+});
