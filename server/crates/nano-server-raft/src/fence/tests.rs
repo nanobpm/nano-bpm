@@ -409,3 +409,33 @@ fn recovery_generation_fails_closed() {
     .to_string();
     assert!(msg.contains("at least 4"), "{msg}");
 }
+
+/// #4231 review: a recovery below the retained formed-epoch watermark is
+/// refused, naming the lowest generation whose epoch reaches it; a retry at
+/// the watermark, or anything above, is admitted.
+#[test]
+fn a_recovery_below_the_formed_watermark_is_refused() {
+    use super::{RECOVERY_EPOCH_STRIDE, RecoveryGenerationError, admit_over_formed};
+    let g = |n: u64| n * RECOVERY_EPOCH_STRIDE;
+    assert_eq!(admit_over_formed(g(3), None), Ok(()));
+    assert_eq!(admit_over_formed(g(3), Some(g(2))), Ok(()));
+    assert_eq!(admit_over_formed(g(3), Some(g(3))), Ok(()), "a retry");
+    assert_eq!(
+        admit_over_formed(g(3), Some(g(5))),
+        Err(RecoveryGenerationError::BelowFormed {
+            formed_epoch: g(5),
+            min: 5
+        })
+    );
+    // A watermark between two generations needs the next one up.
+    let between = g(5) + 1;
+    assert_eq!(
+        admit_over_formed(g(5), Some(between)),
+        Err(RecoveryGenerationError::BelowFormed {
+            formed_epoch: between,
+            min: 6
+        })
+    );
+    assert_eq!(admit_over_formed(g(6), Some(between)), Ok(()));
+    assert!(admit_over_formed(g(1), Some(u64::MAX)).is_err(), "total");
+}

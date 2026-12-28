@@ -895,38 +895,22 @@ async fn tail(
                 documents = Some(standby_tail::DocumentBatch { head, changes });
             }
             let end = batches.last().map_or(after, |(e, _)| *e);
-            let mut records = Vec::new();
-            let mut from = after;
-            let mut retries = 0;
-            while from < end {
-                match nano_server_storage::seglog::read_records_chunk(&shared, from, end) {
-                    Ok(chunk) => {
-                        from += chunk.len() as u64;
-                        records.extend(chunk);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        release_hold(generation);
-                        return Err(recopy_reply(e));
-                    }
-                    // A seal raced the read: read again.
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted && retries < 8 => {
-                        retries += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    // Still no segment holds a position below the active
-                    // segment once a seal had every chance to register: it was
-                    // compacted (e.g. after a source restart, with no sealed
-                    // segment left), which cannot come back (#4455 review).
-                    Err(e)
-                        if e.kind() == io::ErrorKind::Interrupted
-                            && from < shared.active_start.load(Ordering::Acquire) =>
-                    {
-                        release_hold(generation);
-                        return Err(recopy_reply(e));
-                    }
-                    Err(e) => return Err(internal(&e)),
-                }
-            }
+            let records =
+                standby_tail::read_tail_records(&shared, after, end, standby_tail::SEAL_WAIT)
+                    .map_err(|e| match e.kind() {
+                        // Compacted (e.g. after a source restart): it cannot
+                        // come back (#4455 review).
+                        io::ErrorKind::NotFound => {
+                            release_hold(generation);
+                            recopy_reply(e)
+                        }
+                        // A seal outlasted the wait: nothing is lost, so the
+                        // hold stays and the standby may ask again (#4489).
+                        io::ErrorKind::Interrupted => {
+                            (StatusCode::SERVICE_UNAVAILABLE, format!("{e}\n"))
+                        }
+                        _ => internal(&e),
+                    })?;
             // Before the records leave: see [`note_served`].
             note_served(end).map_err(served_unrecorded)?;
             Ok(standby_tail::TailBatch {

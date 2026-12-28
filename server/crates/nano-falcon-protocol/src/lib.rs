@@ -1110,6 +1110,34 @@ impl CreateInstanceRestFields {
     }
 }
 
+/// How far a partition's projecting member has projected it (#4517), in
+/// [`ClientFrame::RetirementWatermark`]: every instance ended by the Raft entry
+/// at `index` or an earlier one is in the read model. The other fields name the
+/// log the sender's member follows, so a receiver on another log can tell that
+/// `index` does not count its own entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedThrough {
+    pub index: u64,
+    pub term: u64,
+    pub leader: u64,
+    /// The promotion that formed the log. A repeated self-promotion restarts
+    /// terms and indices under the same leader, so `term` and `leader` alone do
+    /// not name a log. A mark without it covers nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<PromotionLineage>,
+}
+
+/// The leader-durable promotion a partition's Raft log belongs to: the
+/// [`ClientFrame::Promote`] `epoch` and the node promoted at it. Both are 0 for
+/// a partition that was never promoted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PromotionLineage {
+    pub epoch: u64,
+    pub promoter: u64,
+}
+
 /// Client → server frames.
 ///
 /// `Serialize` is derived so a node can act as a falcon *client* to its
@@ -2118,6 +2146,12 @@ pub enum ClientFrame {
     RetirementWatermark {
         partition: u64,
         low_water: u64,
+        /// Up to where the sender projected the partition into the read model
+        /// (#4517). A follower keeps an ended instance until this covers it.
+        /// Additive: absent from an older node, whose mark then reaps no
+        /// instance the follower still holds for projection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        projected: Option<ProjectedThrough>,
     },
     /// Leader-durable auto-recovery announcement (ADR 0003): the sender has
     /// app-promoted itself leader of `partition` at `epoch` after detecting the
