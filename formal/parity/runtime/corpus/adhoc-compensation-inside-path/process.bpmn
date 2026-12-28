@@ -22,7 +22,6 @@
           <zeebe:taskDefinition type="undoA" />
         </bpmn:extensionElements>
       </bpmn:serviceTask>
-      <bpmn:association id="Assoc_A" associationDirection="One" sourceRef="A_Comp" targetRef="UndoA" />
       <bpmn:intermediateThrowEvent id="Undo_Path" name="Undo path">
         <bpmn:compensateEventDefinition id="Undo_Path_Def" />
       </bpmn:intermediateThrowEvent>
@@ -42,8 +41,9 @@
           <zeebe:taskDefinition type="undoB" />
         </bpmn:extensionElements>
       </bpmn:serviceTask>
-      <bpmn:association id="Assoc_B" associationDirection="One" sourceRef="B_Comp" targetRef="UndoB" />
       <bpmn:sequenceFlow id="Flow_A_Undo_Path" sourceRef="A" targetRef="Undo_Path" />
+      <bpmn:association id="Assoc_A" associationDirection="One" sourceRef="A_Comp" targetRef="UndoA" />
+      <bpmn:association id="Assoc_B" associationDirection="One" sourceRef="B_Comp" targetRef="UndoB" />
     </bpmn:adHocSubProcess>
     <bpmn:intermediateThrowEvent id="Undo" name="Undo all">
       <bpmn:compensateEventDefinition id="Undo_Def" />
