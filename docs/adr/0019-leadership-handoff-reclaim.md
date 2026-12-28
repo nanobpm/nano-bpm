@@ -405,7 +405,7 @@ degraded RF + a peer AppendEntries storm).
 no segment replay) plus the current-snapshot pointer, and flags the hole iff
 `committed` is beyond the snapshot AND the reapply range is purged. When the
 replica-hosting loop (`raft_bootstrap`) sees a hole for a partition this node
-**replicates but does not own** (`evict_terminal` — such a partition always has a
+**replicates but does not own** (`follows` — such a partition always has a
 leader elsewhere to install a snapshot), it hosts a **fresh receiver**
 (`log_dir = None`) so the leader installs a snapshot, instead of resuming the
 unusable on-disk log. An **owned** partition reaching that loop (only when the
