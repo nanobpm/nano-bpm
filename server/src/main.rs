@@ -48,6 +48,7 @@ mod keep_alive;
 mod owner_incident_lookup;
 #[cfg(test)]
 mod owner_incident_lookup_tests;
+mod raft_debug;
 mod read_authz;
 mod standby;
 #[cfg(test)]
@@ -39798,54 +39799,6 @@ const REST_LOG_BODY_PREVIEW: usize = 4096;
 /// Whether `DEBUG_REST` requests verbose REST request/response logging. Accepts
 /// the usual truthy spellings (`1`, `true`, `yes`, `on`); unset or anything
 /// else leaves it off.
-/// `GET /metrics` — Prometheus text exposition of the durability hot-path
-/// metrics (commit batch size, fsync/commit-wait latency, pipeline depth). Served
-/// unauthenticated alongside the REST API; scrape it while benchmarking to see
-/// how many writes share each fsync.
-/// Read-on-demand diagnostic dump of every hosted Raft partition's replication
-/// indices, for root-causing load-induced commit stalls. Deliberately reads the
-/// live openraft metrics watch (no sampler) so it's accurate even when the
-/// engine actor is wedged. Compare across nodes to classify a stall:
-///   - leader `last_log` flat            → propose/append stall (nothing enters the log)
-///   - follower `last_log` lags leader's → replication stall (followers not appending)
-///   - `applied` lags `last_log`         → state-machine/apply (engine-actor) stall
-#[allow(
-    clippy::expect_used,
-    reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
-)]
-fn raft_debug_body(reg: &crate::raft::RaftRegistry, held: &str) -> Response {
-    use std::fmt::Write as _;
-    let mut body = String::new();
-    for part in reg.all() {
-        let m = part.raft.metrics().borrow().clone();
-        let last_log = m.last_log_index.map(|i| i as i128).unwrap_or(-1);
-        let applied = m.last_applied.map(|l| l.index as i128).unwrap_or(-1);
-        let snapshot = m.snapshot.map(|l| l.index as i128).unwrap_or(-1);
-        let purged = m.purged.map(|l| l.index as i128).unwrap_or(-1);
-        let leader = m.current_leader.map(|n| n as i128).unwrap_or(-1);
-        let _ = writeln!(
-            body,
-            "partition={} node={} state={:?} term={} leader={} last_log={} applied={} apply_lag={} snapshot={} purged={}",
-            part.partition_id,
-            part.node_id,
-            m.state,
-            m.current_term,
-            leader,
-            last_log,
-            applied,
-            last_log - applied,
-            snapshot,
-            purged,
-        );
-    }
-    body.push_str(held);
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from(body))
-        .expect("raft debug response builds")
-}
-
 /// Diagnostic dump of this node's gossiped peer-pressure (create-load) view, plus
 /// its own locally-computed create-load index. Read-only. Answers "is a rejoining
 /// healthy peer being pinned out of create placement by a stale/expired SHED
@@ -41428,6 +41381,10 @@ fn apply_snapshot_health_tick(
     log_health_alert_transitions(health, thresholds);
 }
 
+/// `GET /metrics` — Prometheus text exposition of the durability hot-path
+/// metrics (commit batch size, fsync/commit-wait latency, pipeline depth). Served
+/// unauthenticated alongside the REST API; scrape it while benchmarking to see
+/// how many writes share each fsync.
 #[allow(
     clippy::expect_used,
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
@@ -44014,7 +43971,7 @@ async fn main() {
                 axum::routing::get(move || {
                     let reg = raft_reg_dbg.clone();
                     let held = raft_held_dbg.held_lineage_debug();
-                    async move { raft_debug_body(&reg, &held) }
+                    async move { raft_debug::raft_debug_body(&reg, &held) }
                 }),
             )
             .route(
