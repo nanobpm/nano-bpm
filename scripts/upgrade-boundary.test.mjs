@@ -337,7 +337,7 @@ test("go-live-ref takes the newest release with go-live, else the commit that ad
   const f = harnessFixture();
   try {
     const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
-    const src = resolve(f.dir, "server/src/standby/retention.rs");
+    const src = resolve(f.dir, "server/src/standby/history_check.rs");
     const commit = (text) => {
       writeFileSync(src, text);
       git("add", "-A");
@@ -365,7 +365,7 @@ test("go-live-ref takes the newest release with go-live, else the commit that ad
     assert.equal(ref(), "v0.2.10");
 
     // A newer release cut without go-live does not hide an older one with it.
-    git("rm", "-q", "server/src/standby/retention.rs");
+    git("rm", "-q", "server/src/standby/history_check.rs");
     git("commit", "-qm", "removed");
     git("tag", "v0.2.11");
     mkdirSync(dirname(src), { recursive: true });
@@ -390,7 +390,7 @@ test("go-live-ref never resolves to HEAD itself (#4568)", () => {
   const f = harnessFixture();
   try {
     const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
-    const src = resolve(f.dir, "server/src/standby/retention.rs");
+    const src = resolve(f.dir, "server/src/standby/history_check.rs");
     mkdirSync(dirname(src), { recursive: true });
     writeFileSync(src, "added");
     git("add", "-A");
@@ -430,11 +430,11 @@ test("go-live-ref skips builds that speak the older go-live messages, also after
       git("commit", "-qm", text);
       return git("rev-parse", "HEAD");
     };
-    // Has go-live, but HEAD cannot read its drain reply (#4629).
+    // Has go-live, but it lacks the history comparison (#4608).
     const older = commit("server/src/standby/handover.rs", "first go-live");
     git("tag", "v0.2.1");
     git("branch", "feature");
-    const added = commit("server/src/standby/retention.rs", "new messages");
+    const added = commit("server/src/standby/history_check.rs", "new messages");
     git("checkout", "-q", "feature");
     commit("server/marker", "a change");
     git("merge", "-q", "--no-edit", added);
@@ -479,7 +479,7 @@ test("no older build is chosen when Git cannot list or place the candidates (#45
     git("tag", "v0.2.1");
     write(seglog, "const STAGED_BASE_PREFIX: &str = \"\";\n");
     write(event, "pub enum Event {\n    EnforcementPolicyFenced,\n}\n");
-    write("server/src/standby/retention.rs", "added");
+    write("server/src/standby/history_check.rs", "added");
     git("add", "-A");
     git("commit", "-qm", "all features");
     write("server/marker", "HEAD");
@@ -526,7 +526,7 @@ test("no scenario accepts an explicit REF that is HEAD itself (#4568)", () => {
   const f = harnessFixture();
   try {
     const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
-    const src = resolve(f.dir, "server/src/standby/retention.rs");
+    const src = resolve(f.dir, "server/src/standby/history_check.rs");
     mkdirSync(dirname(src), { recursive: true });
     writeFileSync(src, "added");
     writeFileSync(resolve(f.dir, "server/Cargo.toml"), '[package]\nversion = "0.2.1"\n');

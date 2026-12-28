@@ -483,11 +483,12 @@ cmd_downgrade_run() {
 # events and never mixes into a cluster, so the upgrade-boundary ledger does
 # not apply (ADR 0074 section 1).
 #
-# The marker is the file that came with the current drain and fence messages
-# (#4629, unreleased until then): HEAD cannot read the replies of an older
-# build. If the messages change again, these scenarios fail: keep a released
-# build's messages readable, or name a newer file here if none was released.
-GO_LIVE_SRC=server/src/standby/retention.rs
+# The marker is the file that came with the current handover messages (the
+# history comparison, #4608, unreleased until then): HEAD cannot go live from
+# an older build, which answers 404 to it. If the messages change again, these
+# scenarios fail: keep a released build's messages readable, or name a newer
+# file here if none was released.
+GO_LIVE_SRC=server/src/standby/history_check.rs
 # Prints `yes` when REF has that go-live, else `no`. A tree that cannot be listed is
 # an error, never proof of absence.
 ref_has_go_live() {
