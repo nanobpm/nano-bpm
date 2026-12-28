@@ -50,8 +50,8 @@ use nanobpmn_engine_core::{Engine, Event, JobState, ProcessInstanceState, State}
 use server_guard::ServerGuard;
 
 const BUDGET: Duration = Duration::from_secs(60);
-/// How long one command may run. A go-live under load drains and copies.
-/// Less than the 180 s after which nextest kills the test.
+/// How long one command of a test may run. Less than the 180 s after which
+/// nextest kills the test.
 const COMMAND_BUDGET: Duration = Duration::from_secs(90);
 const SECRET: &str = "go-live-e2e-secret-0123456789abcdef";
 /// How much one search or activation asks for. Small, so that a go-live under
@@ -61,6 +61,8 @@ const LEADER: &str = "http://new.example.com";
 /// How long a drained source waits for its fence before it serves again, and
 /// a standby for the drain.
 const DRAIN_TIMEOUT: &str = "NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS";
+/// The [`DRAIN_TIMEOUT`] of a pair [`Pair::under_load`].
+const LOAD_DRAIN_BUDGET: Duration = Duration::from_secs(600);
 const CRASH: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
 /// No periodic snapshot, so only the go-live's checkpoints move events out of
 /// the hot journal, and [`whole_journal`] finds them all, however slowly a test
@@ -111,7 +113,8 @@ impl Pair {
     /// backlog, and may not give up after its default 30 s.
     fn under_load(tag: &str, source_bin: Option<PathBuf>) -> Self {
         let mut pair = Self::with_source(tag, source_bin);
-        pair.env = vec![(DRAIN_TIMEOUT.into(), "600000".into())];
+        let drain = LOAD_DRAIN_BUDGET.as_millis().to_string();
+        pair.env = vec![(DRAIN_TIMEOUT.into(), drain)];
         pair
     }
 
@@ -124,6 +127,21 @@ impl Pair {
         let mut args = vec!["--new-leader", LEADER, "--ready-ms", "50"];
         args.extend(["--max-lag-events", "100000000"]);
         self.command("go-live", &args, &[])
+    }
+
+    /// Runs [`Pair::go_live_under_load`] to its end. On a busy machine the
+    /// writers outrun the standby, and it works off all they wrote. With an
+    /// older source, which no nextest run has, it may take as long as the
+    /// source waits for that, and what comes before.
+    fn run_go_live_under_load(&self) -> (i32, String, String) {
+        run_within(self.go_live_under_load(), self.load_budget())
+    }
+
+    fn load_budget(&self) -> Duration {
+        match self.source_bin {
+            Some(_) => LOAD_DRAIN_BUDGET + COMMAND_BUDGET,
+            None => COMMAND_BUDGET,
+        }
     }
 
     fn source_dir(&self) -> PathBuf {
@@ -301,7 +319,7 @@ fn finish(mut child: ServerGuard, budget: Duration) -> (i32, String, String) {
     drop(child);
     let (out, err) = (out.join().unwrap(), err.join().unwrap());
     let Some(status) = status else {
-        panic!("the command did not end within {budget:?}: {err}");
+        panic!("the command did not end within {budget:?}: {err}; its stdout:\n{out}");
     };
     (status.code().unwrap_or(-1), out, err)
 }
@@ -1412,7 +1430,7 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     until("a background create is acknowledged", || {
         writers.created.load(Ordering::Relaxed) > 0
     });
-    let (code, out, err) = run(pair.go_live_under_load());
+    let (code, out, err) = pair.run_go_live_under_load();
     add_new(&mut acked, writers.stop());
     assert_eq!(code, 0, "go-live: {err}");
     assert!(out.contains("STANDBY_LEADING"), "{out}");
@@ -3599,7 +3617,7 @@ fn move_a_loaded_node(tag: &str, source_bin: Option<PathBuf>) {
 
     pair.attach();
     // The load keeps running through the catch-up and the go-live.
-    let (code, out, err) = run(pair.go_live_under_load());
+    let (code, out, err) = pair.run_go_live_under_load();
     assert_eq!(code, 0, "go-live: {err}");
     assert!(out.contains("STANDBY_LEADING"), "{out}");
     source.restarted();
@@ -3801,6 +3819,17 @@ impl ManualBudget {
                 .unwrap_or_else(|e| panic!("{} must be a number of seconds: {e}", self.0))
         }))
     }
+}
+
+/// The source may wait out its whole drain budget: the go-live it waits for is
+/// not killed before that.
+#[test]
+fn a_cross_release_go_live_under_load_outlasts_the_drain_budget() {
+    let pair = Pair::under_load("load-budget", Some(PathBuf::from("older")));
+    assert!(pair.load_budget() > LOAD_DRAIN_BUDGET);
+    // Under nextest, which ends a test after 180 s, it ends first.
+    let same = Pair::under_load("load-budget", None);
+    assert!(same.load_budget() < Duration::from_secs(180));
 }
 
 #[test]
