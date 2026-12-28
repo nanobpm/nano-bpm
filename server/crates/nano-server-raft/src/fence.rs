@@ -17,6 +17,8 @@
 //!   re-asserts the SAME epoch if it already holds the register (idempotent
 //!   reclaim re-entry — an unconditional `+1` there is the unbounded epoch
 //!   climb / `leader_reject` storm), else overtakes a peer at `cur_epoch + 1`.
+//!   [`next_self_promotion_epoch`] also skips the epoch an operator hand-back
+//!   assigns when the peer is a manually promoted observer.
 //!
 //! The register's safety and reclaim-liveness properties are model-checked in
 //! `formal/tla/raft/RaftHandoff.tla` (the `RaftHandoff` TLA+ spec). This module
@@ -74,6 +76,40 @@ pub fn next_epoch(cur_epoch: u64, cur_leader: u64, me: u64) -> u64 {
             "fence epoch space exhausted at u64::MAX; refusing to wrap and regress the fence",
         )
     }
+}
+
+/// The epoch an operator hand-back (#4104) assigns to the new voter of a
+/// promoted observer's lineage at `epoch`: the superseding one. It names the
+/// INHERITED log. `None` when the epoch space is exhausted.
+#[inline]
+#[must_use]
+pub fn hand_back_epoch(epoch: u64) -> Option<u64> {
+    epoch.checked_add(1)
+}
+
+/// The epoch node `me` claims when it self-promotes with a FRESH log over the
+/// register `(cur_epoch, cur_leader)`: [`next_epoch`], except over a manually
+/// promoted observer (`leader_is_observer`), whose [`hand_back_epoch`] it
+/// skips. An operator hand-back to `me` may be committing at the same time,
+/// and every node that applies it derives `(hand_back_epoch, me)` for the
+/// inherited log, so a fresh log at that epoch would give two logs one
+/// identity (#4104). It stays far below the next recovery generation
+/// ([`RECOVERY_EPOCH_STRIDE`]).
+#[inline]
+#[must_use]
+pub fn next_self_promotion_epoch(
+    cur_epoch: u64,
+    cur_leader: u64,
+    me: u64,
+    leader_is_observer: bool,
+) -> u64 {
+    let superseded = if leader_is_observer && cur_leader != me {
+        // On exhaustion `next_epoch` fails closed.
+        hand_back_epoch(cur_epoch).unwrap_or(cur_epoch)
+    } else {
+        cur_epoch
+    };
+    next_epoch(superseded, cur_leader, me)
 }
 
 /// The epoch stride of one manual-recovery GENERATION (ADR 0072, #3590):

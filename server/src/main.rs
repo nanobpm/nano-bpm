@@ -26585,8 +26585,9 @@ impl ServerImpl {
         pick_successor(&replicas, &reachable, topo.num_nodes(), p)
     }
 
-    /// Reserves the next promotion epoch for partition `p` (current max + 1) and
-    /// records this node as the leader at that epoch. Monotonic per partition.
+    /// Reserves the next promotion epoch for partition `p` (current max + 1;
+    /// one more over a promoted observer) and records this node as the leader at
+    /// that epoch. Monotonic per partition.
     fn next_promotion_epoch(&self, p: u64) -> u64 {
         let me = self.engine.topology().node_id as u64;
         let mut map = self
@@ -26604,7 +26605,13 @@ impl ServerImpl {
         // climb, the load-sensitive `leader_reject` storm. Tying the increment to
         // "overtake a peer", not "promote again", makes the reclaim epoch
         // deterministic (`incumbent + 1`) regardless of scheduling jitter.
-        let next = crate::fence::next_epoch(cur_epoch, cur_leader, me);
+        // Over a manually promoted observer the claim also skips the epoch its
+        // operator hand-back assigns: the hand-back may still commit through our
+        // old core, and that epoch then names the inherited log (#4104).
+        let leader_is_observer =
+            u32::try_from(cur_leader).is_ok_and(|n| self.engine.topology().is_observer(n));
+        let next =
+            crate::fence::next_self_promotion_epoch(cur_epoch, cur_leader, me, leader_is_observer);
         map.insert(p, (next, me));
         next
     }

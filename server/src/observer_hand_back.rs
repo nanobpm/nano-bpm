@@ -170,9 +170,11 @@ pub(crate) fn admit_returning_voter(
 /// `sole_voter` is the [`vote_holder`] of the local member of THAT lineage
 /// (`sole_is_observer`: a configured observer).
 ///
-/// The identity goes to the new voter at the superseding epoch `epoch + 1`,
-/// as an automatic hand-off does. Every node derives the same value, since
-/// only the operator hand-back moves a promoted observer's vote. Total.
+/// The identity goes to the new voter at [`crate::fence::hand_back_epoch`],
+/// the superseding epoch, as an automatic hand-off does. Every node derives
+/// the same value, since only the operator hand-back moves a promoted
+/// observer's vote. It always names the INHERITED log: a fresh self-promoted
+/// log skips it ([`crate::fence::next_self_promotion_epoch`]). Total.
 pub(crate) fn moved_vote_register(
     register: (u64, u64),
     leader_is_observer: bool,
@@ -184,7 +186,7 @@ pub(crate) fn moved_vote_register(
     if !leader_is_observer || sole_is_observer || voter == leader {
         return None;
     }
-    Some((epoch.checked_add(1)?, voter))
+    Some((crate::fence::hand_back_epoch(epoch)?, voter))
 }
 
 /// The sole voter node `me` may act on, from the only voter (if exactly one)
@@ -195,13 +197,15 @@ pub(crate) fn moved_vote_register(
 /// voter of that configuration, so its log holds the entry. Every other node
 /// decides from the committed membership alone, in both directions. An
 /// appended lone new voter only proves the joint configuration committed, not
-/// that the new voter holds the final entry: it may still self-promote a
-/// FRESH log at the same next epoch, and a bystander that had moved early
-/// would take that announcement for a duplicate and keep the abandoned log.
+/// that the new voter holds the final entry: the hand-back may never commit,
+/// and a bystander that had moved early would name a leader that never
+/// inherited the log.
 /// Conversely, a later uncommitted membership (say, a learner addition) does
 /// not undo a committed hand-back. A bystander that never learns of the commit
-/// keeps its old register, so the new voter's announcement wins and rebuilds
-/// it as a receiver. Total.
+/// keeps its old register. Either way a FRESH log the new voter self-promotes
+/// while the hand-back commits is announced past both registers
+/// ([`crate::fence::next_self_promotion_epoch`]), so it wins and rebuilds the
+/// bystander as a receiver. Total.
 pub(crate) fn vote_holder(
     me: u64,
     effective_sole: Option<u64>,

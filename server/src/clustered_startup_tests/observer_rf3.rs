@@ -3108,9 +3108,9 @@ async fn append_as(
 /// final membership of a hand-back is committed. Voter 2 holds the final
 /// `[0]` entry appended but not committed, voter 0 only the joint
 /// configuration, and the promoted observer is lost. Voter 2 keeps its
-/// register, so voter 0's self-promotion of a fresh log of p0 at the next
-/// epoch rebuilds it. Red before the fix: voter 2 moved early to the same
-/// `(epoch, leader)` and took the announcement for a duplicate.
+/// register, so voter 0's self-promotion of a fresh log of p0 rebuilds it. Red
+/// before the fix: voter 2 moved early to the same `(epoch, leader)` and took
+/// the announcement for a duplicate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bystander_waits_for_the_hand_back_to_commit() {
     let mode = ReplicationMode::LeaderDurable;
@@ -3173,10 +3173,11 @@ async fn a_bystander_waits_for_the_hand_back_to_commit() {
     let mut state = RecoveryState::default();
     // Partition 0, which voter 0 owns, is the one it recovers.
     let p0 = |n: &ServerImpl| registers_of(n)[0];
-    let moved = promoted[0].map(|(epoch, _)| (epoch + 1, 0));
+    // A fresh log skips the hand-back's epoch.
+    let moved = promoted[0].map(|(epoch, _)| (epoch + 2, 0));
     assert!(moved.is_some());
     // Drive the recovery by hand: the observer is dead and voter 0 is joint
-    // only, so it self-promotes a fresh log at the next epoch.
+    // only, so it self-promotes a fresh log.
     for _ in 0..10 {
         if p0(&nodes[0]) == moved {
             break;
@@ -3195,6 +3196,100 @@ async fn a_bystander_waits_for_the_hand_back_to_commit() {
         "voter 2 rebuilds and applies voter 0's fresh log: {:?}",
         registers_of(&nodes[2])
     );
+    assert_replica_state_matches(&nodes[0], &nodes[2], 0).await;
+    for h in loops {
+        h.abort();
+    }
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4104 closer look: a fresh self-promoted log never carries the identity a
+/// hand-back assigns. Voter 0 cannot dial the promoted observer (whose appends
+/// still reach it) and is paused between reserving its self-promotion epoch of
+/// p0 and retiring its old core. That old core acknowledges a real operator
+/// hand-back, which commits, and bystander voter 2 applies it: its register
+/// moves in place to `(e + 1, 0)`, naming the handed-back log it holds. Then
+/// voter 0 resumes and forms a FRESH log. Voter 2 must rebuild as its receiver.
+/// Red before the fix: the fresh log was `(e + 1, 0)` too, so voter 2 took the
+/// announcement for a duplicate and confirmed on the abandoned log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_self_promotion_racing_a_hand_back_forms_a_distinct_lineage() {
+    let mode = ReplicationMode::LeaderDurable;
+    let (nodes, _peers, handles) = boot_observer_cluster(mode).await;
+    lose_every_voter(&nodes).await;
+    let observer = &nodes[OBSERVER as usize];
+    let report = observer.promote_observer(1).await.expect("promoted");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    let p0 = |n: &ServerImpl| registers_of(n)[0];
+    let (epoch, _) = p0(observer).expect("promoted p0");
+    for v in [0, 2] {
+        set_link(&nodes, v, OBSERVER, true).await;
+    }
+    set_link(&nodes, 0, 2, true).await;
+    for v in [0usize, 2] {
+        assert!(
+            applies_every_log(&nodes[v], observer).await,
+            "voter {v} rejoins"
+        );
+    }
+    // One way only: the observer still dials voter 0.
+    nodes[0].peers.fail_node(OBSERVER).await;
+
+    // The pause: `promote_partition_local` takes this lock after the epoch is
+    // reserved and before the old core is retired.
+    let paused = nodes[0].partition_rebuild_lock(0).lock_owned().await;
+    let voter = nodes[0].clone();
+    let recovery = tokio::spawn(async move {
+        let mut state = RecoveryState::default();
+        voter.leader_durable_recovery_tick(1, &mut state).await;
+    });
+    assert!(
+        eventually(|| p0(&nodes[0]).is_some_and(|(_, leader)| leader == 0)).await,
+        "voter 0 reserves its self-promotion of p0: {:?}",
+        p0(&nodes[0])
+    );
+
+    hand_back_to_voter_0(&nodes).await;
+    let bystander = p0_part(&nodes[2]);
+    assert!(
+        eventually(|| {
+            nodes[2].follow_moved_votes();
+            p0(&nodes[2]) == Some((epoch + 1, 0))
+        })
+        .await,
+        "voter 2 applies the committed hand-back: {:?}",
+        p0(&nodes[2])
+    );
+    assert!(
+        Arc::ptr_eq(&bystander, &p0_part(&nodes[2])) && nodes[2].adopted_receiver_live(0),
+        "voter 2 moved in place, on the receiver of the observer's log"
+    );
+    let handed_back = p0_part(&nodes[0]);
+
+    drop(paused);
+    recovery.await.expect("the recovery tick completes");
+    assert!(
+        !Arc::ptr_eq(&handed_back, &p0_part(&nodes[0])),
+        "voter 0 formed a fresh log"
+    );
+    let loops = spawn_scheduled_reconcile(&nodes[..1], mode);
+    assert!(
+        eventually(|| {
+            let last = p0_part(&nodes[0]).raft.metrics().borrow().last_applied;
+            let part = p0_part(&nodes[2]);
+            !Arc::ptr_eq(&bystander, &part)
+                && last.is_some()
+                && part.raft.metrics().borrow().last_applied == last
+        })
+        .await,
+        "voter 2 rebuilds as a receiver of voter 0's fresh log: voter 0 {:?}, voter 2 {:?}",
+        p0(&nodes[0]),
+        p0(&nodes[2])
+    );
+    // `e + 1` names the handed-back log, so the fresh one is past it.
+    assert_eq!(p0(&nodes[0]), Some((epoch + 2, 0)));
+    assert_eq!(p0(&nodes[2]), Some((epoch + 2, 0)));
+    assert!(nodes[0].i_lead_raft(0), "voter 0 leads the fresh log");
     assert_replica_state_matches(&nodes[0], &nodes[2], 0).await;
     for h in loops {
         h.abort();

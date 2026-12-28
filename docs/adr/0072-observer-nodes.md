@@ -181,9 +181,13 @@ never promotes itself.
   that configuration); every other node decides from its committed (applied) membership alone, so
   it waits until the final membership is committed, and a later uncommitted change (say, a learner
   addition) does not hide a hand-back that did commit. A final
-  entry that is only appended does not prove the new voter holds it: it may still self-promote a
-  fresh log at the same epoch, and a bystander that never learns of the commit keeps its old
-  register, so that announcement rebuilds it as a receiver. So, if the new voter is lost as well, another observer can be promoted while
+  entry that is only appended does not prove the new voter holds it, and the hand-back may never
+  commit. The next epoch (`e + 1`) always names the **inherited** log. The new voter may
+  self-promote a **fresh** log while the hand-back commits through its old one (it cannot dial the
+  observer, whose appends still reach it), so a self-promotion over a promoted observer's register
+  claims `e + 2` (`next_self_promotion_epoch`). That announcement supersedes the register of every
+  bystander, whether or not it applied the hand-back, and rebuilds it as a receiver. Recovery
+  generations are 2^32 epochs apart, so the next generation still supersedes both. So, if the new voter is lost as well, another observer can be promoted while
   the first one, now a learner, is still reachable. The new voter also takes over the step-down
   fence: a replica that missed the promotion or the hand-back steps down to its lineage when it
   returns, in both replication modes.
