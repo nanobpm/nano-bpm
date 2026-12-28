@@ -1,5 +1,7 @@
 //! `impl Engine` methods: memory concern (extracted from the monolithic engine module).
 
+use std::ops::Bound;
+
 use super::*;
 use crate::shared_map::SharedMap;
 
@@ -221,6 +223,7 @@ impl Engine {
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
+            scope_teardown_stage_cleanup: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
@@ -473,7 +476,7 @@ impl Engine {
     /// fail-stops the follower (#1908). So the digest is a pure garbage
     /// collector of state no command can address any more — it never changes
     /// what a later log entry does. An instance still live here is reaped by
-    /// the apply-time terminal eviction once its terminating entry applies.
+    /// a later retirement mark once its terminating entry applied (#4517).
     pub fn retire_instances(&mut self, keys: &[Key]) -> Vec<Key> {
         self.retire_instances_with(keys, &|_| false)
     }
@@ -493,6 +496,85 @@ impl Engine {
         self.remove_instance_set(&terminal, parent_is_cold)
             .into_iter()
             .collect()
+    }
+
+    /// Bounded, leaf-first [`Engine::retire_instances_with`] (#4517): removes at
+    /// most `max_remove` terminal instances from the trees rooted at `keys`,
+    /// only ones with no resident child, so a wide ended call-activity tree
+    /// drains across calls (like [`Engine::retire_below_with`]) instead of
+    /// being purged whole for one selected parent. Returns the removed keys and
+    /// the terminal `keys` still resident, which a later call retires once
+    /// their descendants are gone.
+    pub fn retire_instances_leaf_first_with(
+        &mut self,
+        keys: &[Key],
+        max_remove: usize,
+        parent_is_cold: &dyn Fn(Key) -> bool,
+    ) -> (Vec<Key>, Vec<Key>) {
+        // The floor admits one full root-to-leaf descent of the deepest call
+        // chain the engine creates, so even `max_remove == 1` always reaches a
+        // leaf and makes progress instead of restarting at the same root.
+        let visit_budget = max_remove
+            .saturating_mul(RETIRE_BELOW_SCAN_FACTOR)
+            .max(RETIRE_BELOW_MIN_SCAN)
+            .max(super::call_activity::MAX_CALL_ACTIVITY_DEPTH.saturating_add(2));
+        let mut victims: BTreeSet<Key> = BTreeSet::new();
+        let mut visited = 0usize;
+        // Lazy depth-first frames: (instance, last child visited). Children are
+        // read one at a time through a range cursor, so a wide tree costs one
+        // visit per child actually examined, never a copy of its child set.
+        let mut stack: Vec<(Key, Option<Key>)> = Vec::new();
+        'roots: for &root in keys {
+            if victims.len() >= max_remove || visited >= visit_budget {
+                break;
+            }
+            if !self.is_terminal_instance(root, parent_is_cold) {
+                continue;
+            }
+            stack.clear();
+            stack.push((root, None));
+            visited = visited.saturating_add(1);
+            while let Some(&(k, cursor)) = stack.last() {
+                if victims.len() >= max_remove || visited >= visit_budget {
+                    break 'roots;
+                }
+                let children = self.state.children_by_parent.get(&k);
+                let next = children.and_then(|c| match cursor {
+                    None => c.iter().next().copied(),
+                    Some(last) => c
+                        .range((Bound::Excluded(last), Bound::Unbounded))
+                        .next()
+                        .copied(),
+                });
+                match next {
+                    Some(child) => {
+                        if let Some(top) = stack.last_mut() {
+                            top.1 = Some(child);
+                        }
+                        visited = visited.saturating_add(1);
+                        if self.is_terminal_instance(child, parent_is_cold) {
+                            stack.push((child, None));
+                        }
+                    }
+                    None => {
+                        stack.pop();
+                        if cursor.is_none() {
+                            victims.insert(k);
+                        }
+                    }
+                }
+            }
+        }
+        let removed: Vec<Key> = self
+            .remove_instance_set(&victims, parent_is_cold)
+            .into_iter()
+            .collect();
+        let deferred = keys
+            .iter()
+            .copied()
+            .filter(|&k| self.is_terminal_instance(k, parent_is_cold))
+            .collect();
+        (removed, deferred)
     }
 
     /// Whether `key` is a resident instance that is terminal (completed or
@@ -521,6 +603,19 @@ impl Engine {
             ProcessInstanceState::Completed | ProcessInstanceState::Terminated
         ) && !self.child_awaits_release(key)
             && !cold_parent
+    }
+
+    /// Every resident instance an out-of-band reap may remove (see
+    /// [`Engine::retire_instances_with`]).
+    pub fn reapable_instances_with<'a>(
+        &'a self,
+        parent_is_cold: &'a dyn Fn(Key) -> bool,
+    ) -> impl Iterator<Item = Key> + 'a {
+        self.state
+            .instances
+            .keys()
+            .copied()
+            .filter(move |&k| self.is_terminal_instance(k, parent_is_cold))
     }
 
     /// The retirement low-water mark this partition's **owner** broadcasts to its
@@ -701,13 +796,7 @@ impl Engine {
     /// cold (legacy-spilled) instance is retained, because the post-adoption
     /// sweep runs BEFORE the recovery scan can rehydrate that parent (#2145).
     pub fn evict_completed_with(&mut self, parent_is_cold: &dyn Fn(Key) -> bool) -> usize {
-        let done: BTreeSet<Key> = self
-            .state
-            .instances
-            .keys()
-            .copied()
-            .filter(|k| self.is_terminal_instance(*k, parent_is_cold))
-            .collect();
+        let done: BTreeSet<Key> = self.reapable_instances_with(parent_is_cold).collect();
         let done = self.remove_instance_set(&done, parent_is_cold);
         if !done.is_empty() {
             self.shrink();
