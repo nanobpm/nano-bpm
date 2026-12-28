@@ -2512,7 +2512,7 @@ impl ClientFrame {
         )
     }
 
-    /// Whether this frame type carries a client's command (its own, or one a
+    /// Whether this frame carries a client's command (its own, or one a
     /// gateway forwards for it), as opposed to work the cluster generates
     /// itself (#4043). Only a client's command is subject to the bounded
     /// command admission on the receiving node: shedding internal work would
@@ -2554,7 +2554,9 @@ impl ClientFrame {
             | F::ForwardUserTask { .. }
             | F::ForwardAdHocActivation { .. }
             | F::ApplyClusterVariable { .. }
-            | F::ApplyIdentityCommand { .. } => true,
+            | F::ApplyIdentityCommand { .. }
+            // A pause or resume.
+            | F::ExportingPhase { phase: Some(_), .. } => true,
             // Copies and follow-ups of committed commands.
             F::InstallDeployment { .. }
             | F::InstallDeploymentIntoPartition { .. }
@@ -2587,7 +2589,8 @@ impl ClientFrame {
             | F::HandoffReserved { .. }
             | F::HandoffComplete { .. }
             | F::HandoffFailed { .. }
-            | F::ExportingPhase { .. }
+            // Without a phase it only reads the current one.
+            | F::ExportingPhase { phase: None, .. }
             | F::ExportingReplicaPhase { .. }
             | F::PromotionLineages { .. } => false,
         }
@@ -2991,6 +2994,22 @@ mod caller_member_tests {
                 .unwrap()
                 .internal
         );
+        // A pause/resume is a client's command; the same frame as a read is not.
+        let exporting = |phase| ClientFrame::ExportingPhase {
+            corr: 1,
+            partition: 1,
+            phase,
+            revision: 1,
+        };
+        let pause = exporting(Some(nanobpmn_engine_core::ExportingPhase::Paused));
+        assert!(FrameOrigin::default().is_client_command(&pause));
+        let marked = encode_forwarded_frame(&pause, None, false, true).unwrap();
+        assert!(
+            !decode_frame_origin(&marked)
+                .unwrap()
+                .is_client_command(&pause)
+        );
+        assert!(!FrameOrigin::default().is_client_command(&exporting(None)));
         let solicit = ClientFrame::SolicitPromotions { from_node: 1 };
         assert!(!solicit.is_client_command());
         assert_eq!(

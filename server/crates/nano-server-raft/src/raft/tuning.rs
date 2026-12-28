@@ -461,7 +461,11 @@ pub(super) fn admit_submission(mut s: Submission, limit: u64, subs: &mut Vec<Sub
         s.reject(ProposeError::Overloaded);
         return 0;
     }
-    let bytes = submission_bytes(s.item());
+    let Some(bytes) = s.bytes() else {
+        // Its waiter withdrew it at the deadline (#4043).
+        s.reject(ProposeError::Overloaded);
+        return 0;
+    };
     if bytes > limit {
         s.reject(ProposeError::Other(format!(
             "command of ~{bytes} bytes exceeds the replicated command limit of {limit} bytes \

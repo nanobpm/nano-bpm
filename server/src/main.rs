@@ -7307,9 +7307,9 @@ type DirectJobOutcome = Result<(Arc<Vec<Event>>, Commit), nanobpmn_engine_core::
 ///
 /// A round trip that yields `Admitted::Overloaded` never applied the command:
 /// bounded command admission refused or shed it (#4020), so the caller gets
-/// the retryable overload `503` at once. `Admitted::Dead` (the actor died,
-/// possibly mid-apply) promises nothing about application, so it answers the
-/// same round-trip failure as an owner that died.
+/// the retryable overload `503` at once. A dead actor (`Admitted::Dead`, or
+/// `Admitted::DiedRunning` mid-apply) answers the same round-trip failure as
+/// an owner that died.
 async fn bound_direct_job_round_trip(
     round_trip: impl std::future::Future<
         Output = nano_server_runtime::deepthi::Admitted<DirectJobOutcome>,
@@ -7338,9 +7338,13 @@ async fn bound_direct_job_round_trip(
         Ok(Ok(nano_server_runtime::deepthi::Admitted::Overloaded)) => {
             Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
         }
-        Ok(Ok(nano_server_runtime::deepthi::Admitted::Dead) | Err(_)) => {
-            Err(JOB_COMMAND_ROUND_TRIP_FAILED)
-        }
+        Ok(
+            Ok(
+                nano_server_runtime::deepthi::Admitted::Dead
+                | nano_server_runtime::deepthi::Admitted::DiedRunning,
+            )
+            | Err(_),
+        ) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
         Err(_) => {
             // Close first so a racing send fails back to the owner (which then
             // settles it); an outcome that landed before the close is used.
@@ -7350,9 +7354,10 @@ async fn bound_direct_job_round_trip(
                 Ok(nano_server_runtime::deepthi::Admitted::Overloaded) => {
                     Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
                 }
-                Ok(nano_server_runtime::deepthi::Admitted::Dead) => {
-                    Err(JOB_COMMAND_ROUND_TRIP_FAILED)
-                }
+                Ok(
+                    nano_server_runtime::deepthi::Admitted::Dead
+                    | nano_server_runtime::deepthi::Admitted::DiedRunning,
+                ) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
                 Err(_) => Err(crate::falcon::note_job_ack_timeout(
                     crate::falcon::JobAckStage::ActorRoundTrip,
                     limit,
@@ -15375,7 +15380,7 @@ impl ServerImpl {
                 Admitted::Ran(outcome) => outcome,
                 Admitted::Overloaded => Err(E::from((503, OVERLOADED_DETAIL.to_string()))),
                 // Dropping `tx` tells the observer the actor died.
-                Admitted::Dead => return,
+                Admitted::Dead | Admitted::DiedRunning => return,
             };
             // The actor has finished with the create (applied or rejected), so
             // its payload is no longer resident in the creation mailbox: the
@@ -19261,7 +19266,7 @@ impl ServerImpl {
         let rt = tokio::runtime::Handle::current();
         // #4020: bounded admission. `Overloaded` when the command was refused
         // or shed before it ran (the caller answers the retryable overload);
-        // `Dead` when the actor died, possibly mid-apply (no promise either way).
+        // `Dead` when the actor died before it, `DiedRunning` mid-apply (unknown).
         self.engine
             .by_key(job_key)
             .try_with_admitted(move |journal| {
@@ -19318,6 +19323,9 @@ impl ServerImpl {
                 }
                 nano_server_runtime::deepthi::Admitted::Dead => {
                     nano_server_runtime::deepthi::Admitted::Dead
+                }
+                nano_server_runtime::deepthi::Admitted::DiedRunning => {
+                    nano_server_runtime::deepthi::Admitted::DiedRunning
                 }
             }
         };
@@ -21996,11 +22004,13 @@ impl ServerImpl {
             let (evs, commit) = match applied {
                 Admitted::Ran(applied) => applied?,
                 Admitted::Overloaded => return Err((503, OVERLOADED_DETAIL.to_string(), None)),
-                // The actor may have died mid-apply: an unknown outcome.
                 Admitted::Dead => {
+                    return Err((503, PARTITION_ENGINE_UNAVAILABLE.to_string(), None));
+                }
+                Admitted::DiedRunning => {
                     return Err((
                         ambiguous_status,
-                        PARTITION_ENGINE_UNAVAILABLE.to_string(),
+                        PARTITION_OUTCOME_UNKNOWN.to_string(),
                         None,
                     ));
                 }
@@ -46567,9 +46577,13 @@ async fn continue_if_accepted<F: std::future::Future>(accepted: bool, fut: F) ->
 /// The detail of a command whose partition engine actor is gone.
 const PARTITION_ENGINE_UNAVAILABLE: &str = "the partition engine is unavailable; retry the request";
 
+/// The detail of a command its partition engine actor died running.
+const PARTITION_OUTCOME_UNKNOWN: &str = "the partition engine died while applying the command; \
+     its outcome is unknown, so check whether it applied before sending it again";
+
 /// The one HTTP mapping of a direct apply that did not run to an answer
-/// (#4043): the retryable `503`, naming an overload only when the command
-/// provably never ran.
+/// (#4043): the retryable `503` only when the command provably never ran, else
+/// a `500` naming the unknown outcome, since a retry could apply it twice.
 trait AdmittedExt<R> {
     fn ran_or_unavailable(self) -> Result<R, (u16, String)>;
 }
@@ -46580,6 +46594,7 @@ impl<R> AdmittedExt<R> for Admitted<R> {
             Admitted::Ran(outcome) => Ok(outcome),
             Admitted::Overloaded => Err((503, OVERLOADED_DETAIL.to_string())),
             Admitted::Dead => Err((503, PARTITION_ENGINE_UNAVAILABLE.to_string())),
+            Admitted::DiedRunning => Err((500, PARTITION_OUTCOME_UNKNOWN.to_string())),
         }
     }
 }

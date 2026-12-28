@@ -174,6 +174,35 @@ fn claim_for_proposal_keeps_commands_and_responders_paired() {
     }
 }
 
+/// #4043: withdrawing a queued command frees it while its lane entry is still
+/// stuck behind a stalled write, and the batcher then answers and skips the
+/// entry at either step before the gates.
+#[test]
+fn a_withdrawn_submission_holds_no_command_and_is_never_batched() {
+    let submission = || {
+        let item = ReplicatedCommand::new(deploy_command(), 0);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Submission::new(item, tx), rx)
+    };
+    let (sub, mut rx) = submission();
+    assert!(sub.claim().try_cancel());
+    assert_eq!(sub.bytes(), None, "the command is gone from the lane");
+    let mut subs = Vec::new();
+    assert_eq!(admit_submission(sub, u64::MAX, &mut subs), 0);
+    assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Overloaded))));
+
+    // Withdrawn between its admission and the copy the gates stamp.
+    let (kept, _kept_rx) = submission();
+    let (sub, mut rx) = submission();
+    let claim = sub.claim();
+    assert!(admit_submission(sub, u64::MAX, &mut subs) > 0);
+    assert!(admit_submission(kept, u64::MAX, &mut subs) > 0);
+    assert!(claim.try_cancel());
+    let (items, subs) = batch_items(subs);
+    assert_eq!((items.len(), subs.len()), (1, 1));
+    assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Overloaded))));
+}
+
 /// #4043: stamping waits on the engine actor, so it is bounded by the queue
 /// deadline that started before it, and refuses the command unapplied.
 #[tokio::test]
@@ -13884,8 +13913,11 @@ fn submission_reject_delivers_the_error_to_the_caller() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     let sub = Submission::new(ReplicatedCommand::new(deploy_command(), 1), tx);
     assert_eq!(
-        submission_bytes(sub.item()),
-        submission_bytes(&ReplicatedCommand::new(deploy_command(), 1))
+        sub.bytes(),
+        Some(submission_bytes(&ReplicatedCommand::new(
+            deploy_command(),
+            1
+        )))
     );
     sub.reject(ProposeError::Other("too big".to_string()));
     match rx.try_recv() {

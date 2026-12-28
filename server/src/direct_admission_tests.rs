@@ -39,6 +39,9 @@ async fn a_stalled_partition_sheds_by_key_mutations_and_creates() {
     let release = stall(&engine);
     let ran = Arc::new(AtomicBool::new(false));
     let create_ran = Arc::clone(&ran);
+    // Stands for the create's payload, which its closure owns.
+    let payload = Arc::new(());
+    let create_payload = Arc::clone(&payload);
     let mutation = server.apply_partition_command(
         1,
         Command::CancelInstance {
@@ -51,6 +54,7 @@ async fn a_stalled_partition_sheds_by_key_mutations_and_creates() {
             CreateAccounting::enter(&server, 1),
             engine.clone(),
             move |_| {
+                let _payload = create_payload;
                 create_ran.store(true, Ordering::SeqCst);
                 Err::<CreatedInstanceDirect, _>((400, "ran".to_string()))
             },
@@ -62,6 +66,10 @@ async fn a_stalled_partition_sheds_by_key_mutations_and_creates() {
     let (mutation, create) = as_client(async { tokio::join!(mutation, create) }).await;
     assert_eq!(mutation.err(), Some(overloaded()));
     assert_eq!(create.err(), Some(overloaded()));
+    // The byte charge is released with the payload it stands for, while the
+    // actor is still stalled: retries never pile up uncharged payloads.
+    assert_eq!(server.pipeline_bytes.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&payload), 1, "the shed payload is freed");
     drop((release, stalled_mutation));
     engine.with_low(|_| ()).await;
     assert!(!ran.load(Ordering::SeqCst), "a shed create never runs");
@@ -108,4 +116,23 @@ async fn internal_work_on_a_stalled_partition_is_never_shed() {
     assert!(waited.await.is_err(), "still queued past the client budget");
     drop(release);
     assert_eq!(work.await.err().map(|e| e.0), Some(404), "it still ran");
+}
+
+/// An actor that dies while it runs a command may have persisted it, so the
+/// answer is an unknown outcome (500), never the retry-safe 503. A command the
+/// dead actor never started was not applied and stays retryable.
+#[tokio::test]
+async fn a_command_the_actor_died_running_is_never_reported_retryable() {
+    let server = ServerImpl::default();
+    let engine = server.engine.for_create();
+    let died = engine
+        .try_with_admitted(|_| -> () { panic!("boom: dies mid-apply") })
+        .await
+        .ran_or_unavailable();
+    assert_eq!(died, Err((500, PARTITION_OUTCOME_UNKNOWN.to_string())));
+    let never_started = engine.try_with_admitted(|_| ()).await.ran_or_unavailable();
+    assert_eq!(
+        never_started,
+        Err((503, PARTITION_ENGINE_UNAVAILABLE.to_string()))
+    );
 }

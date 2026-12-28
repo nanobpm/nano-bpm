@@ -135,8 +135,12 @@ pub enum Admitted<R> {
     /// Rejected by bounded admission or shed past its queue deadline: never
     /// ran, safe to retry.
     Overloaded,
-    /// The engine actor is dead and can never answer.
+    /// The engine actor is dead and never started the command: it was not
+    /// applied.
     Dead,
+    /// The engine actor died running the command, which may have been applied
+    /// and persisted: an unknown outcome, never safe to retry blindly.
+    DiedRunning,
 }
 
 /// Scheduling priority for a queued [`Job`].
@@ -648,13 +652,13 @@ impl DeepthiHandle {
     {
         use crate::command_admission::{QueueClaim, await_or_cancel};
         /// Cancels a still-queued job when the awaiting future is dropped.
-        struct CancelOnDrop(Arc<QueueClaim>);
-        impl Drop for CancelOnDrop {
+        struct CancelOnDrop<F>(Arc<QueueClaim<F>>);
+        impl<F> Drop for CancelOnDrop<F> {
             fn drop(&mut self) {
                 let _ = self.0.try_cancel();
             }
         }
-        let claim = Arc::new(QueueClaim::default());
+        let claim = Arc::new(QueueClaim::new(f));
         let job_claim = Arc::clone(&claim);
         let job_lease = Arc::downgrade(lease);
         let cancel = CancelOnDrop(claim);
@@ -662,7 +666,7 @@ impl DeepthiHandle {
             // Upgrade BEFORE claiming the job: if the caller is gone the lease
             // may be gone too, and the job must not run unfenced.
             let job_lease = job_lease.upgrade()?;
-            let r = job_claim.try_start().then(|| f(journal));
+            let r = job_claim.try_start().map(|f| f(journal));
             drop(job_lease);
             r
         }));
@@ -838,7 +842,7 @@ impl DeepthiHandle {
         // existing: a zero wait budget disables shedding but must keep the
         // independently configured hard depth cap (#4020 review).
         let client = nano_server_storage::caller_scope::is_client_command();
-        let claim = Arc::new(QueueClaim::default());
+        let claim = Arc::new(QueueClaim::new(f));
         let job_claim = Arc::clone(&claim);
         let reply = Box::pin(self.try_with_priority_gated(
             priority,
@@ -846,12 +850,14 @@ impl DeepthiHandle {
             move |journal| {
                 job_claim
                     .try_start_before(deadline, Instant::now())
-                    .then(|| f(journal))
+                    .map(|f| f(journal))
             },
         ));
         match await_or_cancel(deadline, &claim, reply).await {
             Some(Ok(Some(Some(r)))) => Admitted::Ran(r),
-            Some(Ok(None)) => Admitted::Dead,
+            // No answer can come any more: a command still unclaimed never ran.
+            Some(Ok(None)) if claim.try_cancel() => Admitted::Dead,
+            Some(Ok(None)) => Admitted::DiedRunning,
             // Refused at the enqueue, shed on dequeue, or withdrawn by the timer.
             Some(Err(()) | Ok(Some(None))) | None => Admitted::Overloaded,
         }
@@ -1136,7 +1142,7 @@ mod tests {
             match w.await.expect("waiter") {
                 Admitted::Ran(()) => ran += 1,
                 Admitted::Overloaded => {}
-                Admitted::Dead => panic!("actor died"),
+                Admitted::Dead | Admitted::DiedRunning => panic!("actor died"),
             }
         }
         assert_eq!(ran, 1, "exactly the one admitted command ran");
@@ -1155,6 +1161,8 @@ mod tests {
         let ran = Arc::new(AtomicBool::new(false));
         for priority in [Priority::High, Priority::Low] {
             let ran = Arc::clone(&ran);
+            let payload = Arc::new(());
+            let queued_payload = Arc::clone(&payload);
             let answer = tokio::time::timeout(
                 Duration::from_secs(5),
                 h.try_with_admitted_by(
@@ -1164,16 +1172,41 @@ mod tests {
                         max_depth: 0,
                     },
                     Some(Instant::now() + Duration::from_millis(30)),
-                    move |_| ran.store(true, Ordering::SeqCst),
+                    move |_| {
+                        let _payload = queued_payload;
+                        ran.store(true, Ordering::SeqCst);
+                    },
                 ),
             )
             .await
             .expect("answered at the deadline while the actor is still stalled");
             assert_eq!(answer, Admitted::Overloaded);
+            assert_eq!(
+                Arc::strong_count(&payload),
+                1,
+                "the withdrawn command's payload is freed before the answer"
+            );
         }
         gate_tx.send(()).expect("release");
         h.with_low(|_| ()).await;
         assert!(!ran.load(Ordering::SeqCst), "withdrawn work never runs");
+    }
+
+    /// #4043: a dead actor's answer says whether the command had started. One
+    /// it died running may have been persisted; one still queued never ran.
+    #[tokio::test]
+    async fn a_dead_actor_tells_started_work_from_queued_work() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(1), 1, None);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_| {
+            let _ = gate_rx.recv();
+        });
+        let running = h.try_with_admitted(|_| -> () { panic!("boom") });
+        let queued = h.try_with_admitted(|_| ());
+        let release = async { gate_tx.send(()).expect("release") };
+        let (running, queued, ()) = tokio::join!(running, queued, release);
+        assert_eq!(running, Admitted::DiedRunning);
+        assert_eq!(queued, Admitted::Dead);
     }
 
     /// #4043: work already running at its deadline is waited for, never

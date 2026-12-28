@@ -12,7 +12,6 @@ use super::*;
 /// one-shot the batcher fulfils with that command's [`ReplicatedItem`] (or a
 /// propose error) once the entry commits and applies.
 pub(super) struct Submission {
-    item: ReplicatedCommand,
     resp: tokio::sync::oneshot::Sender<Result<ReplicatedItem, ProposeError>>,
     /// When the submission entered its lane (#4020).
     queued: std::time::Instant,
@@ -21,9 +20,10 @@ pub(super) struct Submission {
     /// [`ProposeError::Overloaded`] instead of proposing it. `None` for
     /// engine-generated work, which is never shed.
     deadline: Option<std::time::Instant>,
-    /// Settles, exactly once, whether the batcher proposes the command or its
-    /// waiter withdraws it at the deadline (#4043).
-    claim: Arc<QueueClaim>,
+    /// Holds the queued command and settles, exactly once, whether the batcher
+    /// proposes it or its waiter withdraws (and frees) it at the deadline
+    /// (#4043).
+    claim: Arc<QueueClaim<ReplicatedCommand>>,
     /// The submission's slot on its lane, whose depth and observed wait the
     /// batcher keeps current for the admission gate.
     lane: Option<LaneReservation>,
@@ -90,18 +90,17 @@ impl Submission {
         lane: Option<Arc<LaneStats>>,
     ) -> Self {
         Self {
-            item,
             resp,
             queued,
             deadline,
-            claim: Arc::default(),
+            claim: Arc::new(QueueClaim::new(item)),
             lane: lane.map(LaneReservation),
         }
     }
 
     /// The claim the submission's waiter withdraws it through.
     #[cfg(test)]
-    pub(crate) fn claim(&self) -> Arc<QueueClaim> {
+    pub(crate) fn claim(&self) -> Arc<QueueClaim<ReplicatedCommand>> {
         Arc::clone(&self.claim)
     }
 
@@ -118,9 +117,16 @@ impl Submission {
         deadline_passed(self.deadline, std::time::Instant::now())
     }
 
-    /// The queued command (read-only: sizing never mutates it).
-    pub(crate) fn item(&self) -> &ReplicatedCommand {
-        &self.item
+    /// The command's size for entry accounting ([`submission_bytes`]), or
+    /// `None` once its waiter withdrew it.
+    pub(crate) fn bytes(&self) -> Option<u64> {
+        self.claim.peek(submission_bytes)
+    }
+
+    /// Whether the command must be alone in its entry ([`needs_own_entry`]);
+    /// a withdrawn one takes no place in any.
+    fn needs_own_entry(&self) -> bool {
+        self.claim.peek(needs_own_entry).unwrap_or(false)
     }
 
     /// Rejects the submission to its caller, consuming it so a rejected
@@ -303,6 +309,24 @@ fn refuse_unbound(subs: Vec<Submission>) {
     }
 }
 
+/// Copies each submission's command for the batch's gates to stamp, answering
+/// [`ProposeError::Overloaded`] to one withdrawn since it was admitted.
+/// `items` and `subs` are paired by index.
+pub(super) fn batch_items(subs: Vec<Submission>) -> (Vec<ReplicatedCommand>, Vec<Submission>) {
+    let mut items = Vec::with_capacity(subs.len());
+    let mut kept = Vec::with_capacity(subs.len());
+    for s in subs {
+        match s.claim.peek(ReplicatedCommand::clone) {
+            Some(item) => {
+                items.push(item);
+                kept.push(s);
+            }
+            None => s.reject(ProposeError::Overloaded),
+        }
+    }
+    (items, kept)
+}
+
 /// The final proposal boundary (#4043): claims every command for the entry
 /// about to be written. A client command that outlived its queue deadline
 /// while the batch was being gated, or that its waiter already withdrew, is
@@ -316,7 +340,7 @@ pub(super) fn claim_for_proposal(
     let mut claimed_items = Vec::with_capacity(items.len());
     let mut claimed_subs = Vec::with_capacity(subs.len());
     for (item, s) in items.into_iter().zip(subs) {
-        if s.claim.try_start_before(s.deadline, now) {
+        if s.claim.try_start_before(s.deadline, now).is_some() {
             claimed_items.push(item);
             claimed_subs.push(s);
         } else {
@@ -606,7 +630,7 @@ impl Batcher {
                 // (e.g. a large `Publish` under enlarged batching limits) could
                 // push the entry's output past that frame's `u32` cap after
                 // Raft already committed it.
-                let solo = needs_own_entry(&first.item);
+                let solo = first.needs_own_entry();
                 // Track the coalesced entry's payload size so a batch of large
                 // (e.g. 50 KB-variable) commands stays within `max_bytes` and the
                 // entry remains shippable in one AppendEntries within the RPC
@@ -624,7 +648,7 @@ impl Batcher {
                 // entry.
                 while open && subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
                     match hi_rx.try_recv() {
-                        Ok(s) if needs_own_entry(&s.item) => {
+                        Ok(s) if s.needs_own_entry() => {
                             carried = Some(s);
                             open = false;
                         }
@@ -641,7 +665,7 @@ impl Batcher {
                 // does not permanently starve admission.
                 while open && subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
                     match lo_rx.try_recv() {
-                        Ok(s) if needs_own_entry(&s.item) => {
+                        Ok(s) if s.needs_own_entry() => {
                             carried = Some(s);
                             open = false;
                         }
@@ -651,8 +675,10 @@ impl Batcher {
                         Err(_) => break,
                     }
                 }
-                let mut items: Vec<ReplicatedCommand> =
-                    subs.iter().map(|s| s.item.clone()).collect();
+                let (mut items, mut subs) = batch_items(subs);
+                if subs.is_empty() {
+                    continue;
+                }
                 // #4237: the latchable gates, open for good once the
                 // partition activated the capability, so a member that
                 // restarts or is down no longer switches it back off.
@@ -1282,59 +1308,58 @@ impl Batcher {
             return Err(ProposeError::Leader);
         }
         let (resp, rx) = tokio::sync::oneshot::channel();
-        let claim = Arc::new(QueueClaim::default());
+        let claim = Arc::new(QueueClaim::new(ReplicatedCommand {
+            entry_version: entry_version_for(&command),
+            command,
+            now,
+            operation_reference,
+            caller,
+            terminal_deadlines,
+            // Decided by the batcher at proposal time (#1949, #2037).
+            remote_buffered_delivery: false,
+            // Decided by the batcher at proposal time (#2004).
+            event_gateway_runtime: false,
+            // Decided by the batcher at proposal time (#3464).
+            boundary_canceling_listeners: false,
+            message_correlation_ack_v2: false,
+            start_dispatch_ack: false,
+            // Decided by the batcher at proposal time (#2390, #2608).
+            stored_value_bounds: false,
+            stored_value_bounds_v2: false,
+            // Decided by the batcher at proposal time (#2578).
+            fanout_bounds: false,
+            // Decided by the batcher at proposal time (#2277).
+            start_admission_shed: false,
+            // Decided by the batcher at proposal time (#632).
+            adhoc_tool_boundaries: false,
+            // Decided by the batcher at proposal time (#2906).
+            adhoc_script_tools: false,
+            // Decided by the batcher at proposal time (#2584).
+            fanout_byte_bounds: false,
+            // Decided by the batcher at proposal time (#3049).
+            fanout_teardown_continuations: false,
+            // Decided by the batcher at proposal time (#3080).
+            deployment_reused_definition: false,
+            config_distribution: false,
+            subscription_process_id: false,
+            // Decided by the batcher at proposal time (#3278).
+            usage_assigned_at: false,
+            // Decided by the batcher at proposal time (#3698).
+            scope_teardown_stages: false,
+            // Decided by the batcher at proposal time (#4052).
+            signal_output_staging: false,
+            // Decided by the batcher at proposal time (#4222).
+            adhoc_container_outputs: false,
+            activate_capabilities: Vec::new(),
+            // Decided by the batcher at proposal time (#3597).
+            enforcement_policy_fenced: false,
+            budget_semantics: BUDGET_SEMANTICS_CURRENT,
+        }));
         tx.send(Submission {
             queued,
             deadline,
             claim: Arc::clone(&claim),
             lane: Some(reservation),
-            item: ReplicatedCommand {
-                entry_version: entry_version_for(&command),
-                command,
-                now,
-                operation_reference,
-                caller,
-                terminal_deadlines,
-                // Decided by the batcher at proposal time (#1949, #2037).
-                remote_buffered_delivery: false,
-                // Decided by the batcher at proposal time (#2004).
-                event_gateway_runtime: false,
-                // Decided by the batcher at proposal time (#3464).
-                boundary_canceling_listeners: false,
-                message_correlation_ack_v2: false,
-                start_dispatch_ack: false,
-                // Decided by the batcher at proposal time (#2390, #2608).
-                stored_value_bounds: false,
-                stored_value_bounds_v2: false,
-                // Decided by the batcher at proposal time (#2578).
-                fanout_bounds: false,
-                // Decided by the batcher at proposal time (#2277).
-                start_admission_shed: false,
-                // Decided by the batcher at proposal time (#632).
-                adhoc_tool_boundaries: false,
-                // Decided by the batcher at proposal time (#2906).
-                adhoc_script_tools: false,
-                // Decided by the batcher at proposal time (#2584).
-                fanout_byte_bounds: false,
-                // Decided by the batcher at proposal time (#3049).
-                fanout_teardown_continuations: false,
-                // Decided by the batcher at proposal time (#3080).
-                deployment_reused_definition: false,
-                config_distribution: false,
-                subscription_process_id: false,
-                // Decided by the batcher at proposal time (#3278).
-                usage_assigned_at: false,
-                // Decided by the batcher at proposal time (#3698).
-                scope_teardown_stages: false,
-                // Decided by the batcher at proposal time (#4052).
-                signal_output_staging: false,
-                // Decided by the batcher at proposal time (#4222).
-                adhoc_container_outputs: false,
-                activate_capabilities: Vec::new(),
-                // Decided by the batcher at proposal time (#3597).
-                enforcement_policy_fenced: false,
-                budget_semantics: BUDGET_SEMANTICS_CURRENT,
-            },
             resp,
         })
         .map_err(|_| ProposeError::Other("raft propose batcher stopped".to_string()))?;
@@ -1485,6 +1510,7 @@ pub(super) async fn stamp_for_proposal(
     match stamped {
         Admitted::Ran(stamped) => Ok(stamped),
         Admitted::Overloaded => Err(ProposeError::Overloaded),
-        Admitted::Dead => Err(ProposeError::Leader),
+        // The stamp only reads, so even a started one applied nothing.
+        Admitted::Dead | Admitted::DiedRunning => Err(ProposeError::Leader),
     }
 }
