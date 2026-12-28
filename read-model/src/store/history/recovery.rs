@@ -554,7 +554,7 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
     }
     for (k, v) in &own.tombstones {
         tx.execute(
-            "INSERT OR REPLACE INTO split_tombstones VALUES (?1, ?2)",
+            "INSERT INTO split_tombstones VALUES (?1, ?2)",
             params![*k as i64, *v as i64],
         )?;
         tx.execute(
@@ -638,10 +638,15 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
 fn adopt_existing(tx: &Connection, split: &Split) -> Result<(), HistoryError> {
     complete_lineage(tx, None)?;
     tx.execute_batch(
-        "INSERT OR IGNORE INTO split_tombstones
-             SELECT key, 1 FROM deleted_process_instances;",
+        "INSERT INTO split_tombstones
+             SELECT key, ROW_NUMBER() OVER (ORDER BY key) FROM deleted_process_instances;",
     )?;
-    hot::set(tx, "version", 1)?;
+    let version: i64 = tx.query_row(
+        "SELECT MAX(1, COALESCE(MAX(version), 0)) FROM split_tombstones",
+        [],
+        |r| r.get(0),
+    )?;
+    hot::set(tx, "version", version)?;
     tx.execute(
         &format!(
             "INSERT OR IGNORE INTO split_answers_out \

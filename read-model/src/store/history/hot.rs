@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS split_ancestors (
 );
 CREATE INDEX IF NOT EXISTS idx_split_ancestors ON split_ancestors(ancestor);
 CREATE TABLE IF NOT EXISTS split_tombstones (key INTEGER PRIMARY KEY, version INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_split_tombstones ON split_tombstones(version);
+-- Unique: a reader that takes the deletions in pages goes on after a version.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_split_tombstones ON split_tombstones(version);
 -- One row per unit retention dropped. Never pruned: only this tells an expired
 -- instance from a lost one.
 CREATE TABLE IF NOT EXISTS split_expired (

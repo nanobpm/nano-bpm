@@ -96,6 +96,15 @@ pub struct SqliteHistory {
 /// and the exhaustive ones would take an hour with it.
 pub(super) const DURABLE: &str = if cfg!(test) { "OFF" } else { "FULL" };
 
+/// Makes the content of the file at `path` durable. The handle may write:
+/// Windows refuses to flush through one that only reads.
+pub(super) fn sync_file(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
+}
+
 /// Makes a file created, renamed or deleted at `path` durable.
 pub(super) fn sync_parent(path: &Path) -> Result<(), HistoryError> {
     let dir = match path.parent() {
@@ -429,8 +438,7 @@ impl HistoryStore for SqliteHistory {
         put(&conn, "split_meta", "store_id", store_id)?;
         put(&conn, "split_meta", "opened_ms", now_ms)?;
         drop(conn);
-        std::fs::File::open(&tmp)
-            .and_then(|f| f.sync_all())
+        sync_file(&tmp)
             .and_then(|()| std::fs::rename(&tmp, &path))
             .map_err(|e| HistoryError::Database(format!("create {}: {e}", path.display())))?;
         self.sync_dir()?;

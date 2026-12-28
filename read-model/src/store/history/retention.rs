@@ -177,8 +177,10 @@ impl ReadStore {
             }
             // The old copy of a recalled instance is what recovery needs: the
             // mover hands the instance off again first. A copy that could not
-            // be removed yet makes the counts too high.
-            if busy || oldest.last_seq == 0 {
+            // be removed yet makes the counts too high. A segment without a
+            // committed batch goes like any other: what a crash left staged in
+            // it is still owned by the hot store.
+            if busy {
                 return Ok(out);
             }
             if !oldest.sealed {

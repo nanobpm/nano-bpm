@@ -99,9 +99,7 @@ pub(super) fn take_over_archive(base: &Path, split: &Split) -> Result<(), Histor
             archive.display()
         )));
     }
-    std::fs::File::open(&archive)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| io_error("sync", &archive, &e))?;
+    sqlite::sync_file(&archive).map_err(|e| io_error("sync", &archive, &e))?;
     split.step("archive closed")?;
     std::fs::rename(&archive, &target).map_err(|e| io_error("rename", &archive, &e))?;
     sqlite::sync_parent(&target)?;

@@ -925,7 +925,7 @@ fn remote(instance: Key, message: Key) -> (Event, Event) {
 
 fn exchange(from: &Rig, to: &Rig, times: usize) {
     let peer = to.config.partition;
-    while let Some(u) = from.store().split_update_for(peer, 10).unwrap() {
+    while let Some(u) = from.store().split_update_for(peer, 10, 1 << 20).unwrap() {
         for _ in 0..times {
             to.store().split_receive(&u).unwrap();
         }
@@ -1793,7 +1793,11 @@ fn an_unacknowledged_answer_survives_the_loss_of_the_hot_store() {
     let key = compose_key(1, 10);
     let (_, consumed) = remote(key, compose_key(0, 500));
     rig.push([created(key, None), consumed]);
-    let update = rig.store().split_update_for(0, 10).unwrap().unwrap();
+    let update = rig
+        .store()
+        .split_update_for(0, 10, 1 << 20)
+        .unwrap()
+        .unwrap();
     assert_eq!(update.answers.len(), 1);
     let store = rig.store().clone();
     store.confirm_split(store.split.as_ref().unwrap()).unwrap();
@@ -1802,7 +1806,11 @@ fn an_unacknowledged_answer_survives_the_loss_of_the_hot_store() {
     assert_eq!(rig.floor, 2, "nothing holds the log");
     rig.lose_hot();
     rig.open().unwrap();
-    let again = rig.store().split_update_for(0, 10).unwrap().unwrap();
+    let again = rig
+        .store()
+        .split_update_for(0, 10, 1 << 20)
+        .unwrap()
+        .unwrap();
     assert_eq!(again.answers, update.answers);
 }
 
@@ -2164,7 +2172,11 @@ fn a_hot_store_from_before_an_unsent_answer_is_refused() {
     // The mirror was not overwritten: without the old copy it recovers.
     rig.lose_hot();
     rig.open().unwrap();
-    let update = rig.store().split_update_for(0, 10).unwrap().unwrap();
+    let update = rig
+        .store()
+        .split_update_for(0, 10, 1 << 20)
+        .unwrap()
+        .unwrap();
     assert_eq!(update.answers.len(), 1);
 }
 
@@ -2308,4 +2320,136 @@ fn the_byte_budget_covers_the_hot_store_and_the_history() {
     assert_eq!(limit(used), 0);
     // The history alone is far below this.
     assert_eq!(limit(used - 1), 1);
+}
+
+/// Partition 1 of a store from before the split that deleted `n` instances.
+fn taken_over_with_deletions(n: u64) -> Rig {
+    let mut rig = Rig::with(SplitConfig {
+        partition: 1,
+        ..SplitConfig::default()
+    });
+    rig.lose_hot();
+    for f in rig.files("ledger").into_iter().chain(rig.files("segment")) {
+        std::fs::remove_file(f).unwrap();
+    }
+    let plain = ReadStore::open(Some(&rig.path())).unwrap();
+    for i in 1..=n {
+        let key = compose_key(1, i);
+        rig.log
+            .extend([created(key, None), completed(key), deleted(key)]);
+    }
+    let all: Vec<&Event> = rig.log.iter().collect();
+    plain.export_at_time(None, &all, 1_000).unwrap();
+    drop(plain);
+    rig.open().unwrap();
+    rig
+}
+
+/// A takeover brings any number of deletions at once. They still go out in
+/// pages, and an acknowledged page skips none that was not sent.
+#[test]
+fn the_deletions_of_a_taken_over_store_go_out_in_pages() {
+    let mut rig = taken_over_with_deletions(25);
+    let mut sent = Vec::new();
+    let mut pages = 0;
+    while let Some(u) = rig.store().split_update_for(0, 10, 1 << 20).unwrap() {
+        assert!(u.deleted.len() <= 10, "a page of {}", u.deleted.len());
+        rig.store().split_acknowledged(0, &u).unwrap();
+        sent.extend(u.deleted);
+        pages += 1;
+        rig.crash();
+    }
+    sent.sort_unstable();
+    let all: Vec<Key> = (1..=25).map(|i| compose_key(1, i)).collect();
+    assert_eq!((sent, pages), (all, 3));
+    // A later deletion has a later number than all of them.
+    let key = compose_key(1, 90);
+    rig.push([created(key, None), completed(key), deleted(key)]);
+    let next = rig.store().split_update_for(0, 10, 1 << 20).unwrap();
+    assert_eq!(next.unwrap().deleted, [key]);
+}
+
+/// An update stays below its size in bytes, whatever its rows hold, and the
+/// answers do not keep the deletions waiting.
+#[test]
+fn an_update_for_another_partition_has_a_size_limit() {
+    const MAX: usize = 2_000;
+    let mut rig = taken_over_with_deletions(200);
+    let mut parent = None;
+    for i in 1..=30 {
+        let key = compose_key(1, 1_000 + 10 * i);
+        let (_, consumed) = remote(key, compose_key(0, 500 + i));
+        rig.push([created(key, parent), consumed]);
+        parent = Some(key);
+    }
+    let (mut answers, mut deletions) = (0, 0);
+    while let Some(u) = rig.store().split_update_for(0, 500, MAX).unwrap() {
+        let size = serde_json::to_vec(&u).unwrap().len();
+        assert!(size <= MAX, "{size} bytes");
+        assert!(deletions == 200 || !u.deleted.is_empty());
+        answers += u.answers.len();
+        deletions += u.deleted.len();
+        rig.store().split_acknowledged(0, &u).unwrap();
+    }
+    assert_eq!((answers, deletions), (30, 200));
+    // One row above the limit goes alone; it must not stop the exchange.
+    let key = compose_key(1, 5_000);
+    rig.push([created(key, None), remote(key, compose_key(0, 900)).1]);
+    let one = rig.store().split_update_for(0, 500, 1).unwrap().unwrap();
+    assert_eq!(one.answers.len(), 1);
+}
+
+/// A crash can leave a file that only holds a batch nobody released. When it
+/// is full the next batch starts another one, and retention must get past it.
+#[test]
+fn an_empty_file_left_by_a_crash_does_not_stop_retention() {
+    for by_bytes in [false, true] {
+        let mut rig = Rig::with(SplitConfig {
+            batch_units: 1,
+            segment_bytes: 1,
+            max_instances: u64::from(!by_bytes),
+            ..SplitConfig::default()
+        });
+        run(&mut rig, 1..=3);
+        *rig.store().split.as_ref().unwrap().on_step.lock().unwrap() = Some(Box::new(|name| {
+            if name == "copy synced, hot still owns" {
+                return Err(HistoryError::Database("crash".into()));
+            }
+            Ok(())
+        }));
+        assert!(rig.store().move_completed().is_err());
+        rig.crash();
+        rig.drain();
+        assert_eq!(rig.files("segment").len(), 4);
+        rig.check("before retention");
+        if by_bytes {
+            rig.store().set_split_limits(super::split::RetentionLimits {
+                mode: RetentionMode::Drop,
+                max_bytes: 0,
+                max_instances: 0,
+            });
+        }
+        let done = rig.store().enforce_retention(None).unwrap();
+        let (instances, left) = if by_bytes { (3, 0) } else { (2, 1) };
+        assert_eq!(done.instances, instances);
+        assert_eq!(rig.files("segment").len(), left);
+        assert_eq!(rig.places().len(), left);
+        // The mover does not look for the batch in the file that is gone.
+        run(&mut rig, 4..=4);
+        rig.drain();
+        assert_eq!(rig.places()[&4], Place::History);
+    }
+}
+
+/// Windows flushes a file only through a handle that may write. Here a file
+/// that may only be written stands for it: a handle opened for reading fails.
+#[cfg(unix)]
+#[test]
+fn a_file_is_synced_through_a_handle_that_may_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let file = rig.dir.join("write-only");
+    std::fs::write(&file, "x").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200)).unwrap();
+    sqlite::sync_file(&file).unwrap();
 }

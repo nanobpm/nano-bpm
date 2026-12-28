@@ -810,7 +810,7 @@ merges it:
     { "workflow": "publish-c8ctl-binaries.yml", "name": "security-gate", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
     { "workflow": "publish-c8ctl-binaries.yml", "name": "Release build legs all succeeded", "reason": "Tag-only release job (if: always() && ref_type == tag); never runs on a PR." },
     { "workflow": "publish-c8ctl-binaries.yml", "name": "Upload binaries + trigger plugin release", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
-    { "workflow": "raft-windows.yml", "name": "nano-server-raft snapshot durability (native Windows)", "reason": "Path-gated native NTFS evidence for the snapshot install path (#4059); skipped on drafts, so it could never satisfy a required check on a Mergify batch." },
+    { "workflow": "raft-windows.yml", "name": "nano-server-raft snapshot durability (native Windows)", "reason": "Path-gated native NTFS evidence for the snapshot install path (#4059) and the read model's history files (#4593); skipped on drafts, so it could never satisfy a required check on a Mergify batch." },
     { "workflow": "security-gate-check.yml", "name": "resolve", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
     { "workflow": "security-gate-check.yml", "name": "security-gate", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
     { "workflow": "zeebe-conformance-nightly.yml", "name": "warm", "reason": "Path-gated PR smoke of a nightly/daily lane; cache warm-up plumbing for the conformance leg." },

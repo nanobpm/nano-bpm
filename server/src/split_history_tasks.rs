@@ -24,6 +24,9 @@ const MIRROR: Duration = Duration::from_secs(5);
 const MAX_PAUSE: Duration = Duration::from_secs(30);
 /// Correlations and deletions per exchange.
 const EXCHANGE_LIMIT: usize = 500;
+/// The size of an exchange as JSON. Half of the smallest frame a peer may be
+/// configured to accept, which leaves room for the frame around it.
+const EXCHANGE_BYTES: usize = nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES / 2;
 
 /// The limits of one shard's history for the resolved retention policy.
 pub(crate) fn limits(retention: crate::ShardRetention, archive: bool) -> RetentionLimits {
@@ -196,11 +199,12 @@ async fn exchange_once(server: &ServerImpl) -> Result<bool, String> {
         }
         for to in (0..topology.num_partitions).filter(|p| *p != from) {
             let reader = Arc::clone(&shard);
-            let update =
-                tokio::task::spawn_blocking(move || reader.split_update_for(to, EXCHANGE_LIMIT))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
+            let update = tokio::task::spawn_blocking(move || {
+                reader.split_update_for(to, EXCHANGE_LIMIT, EXCHANGE_BYTES)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
             let Some(update) = update else { continue };
             let json = serde_json::to_value(&update).map_err(|e| e.to_string())?;
             let delivered = if topology.is_local(to) {

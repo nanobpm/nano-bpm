@@ -23,23 +23,53 @@ pub struct PeerUpdate {
     pub version: u64,
 }
 
+/// More than a [`PeerUpdate`] without rows takes as JSON.
+const ENVELOPE_BYTES: usize = 100;
+
+/// The first of `rows` that take at most `max_bytes` as JSON, but at least one:
+/// a row that is larger must not stop the exchange.
+fn page<T: serde::Serialize>(
+    rows: impl Iterator<Item = rusqlite::Result<T>>,
+    max_bytes: usize,
+) -> Result<Vec<T>, HistoryError> {
+    let mut out = Vec::new();
+    let mut bytes = 0;
+    for row in rows {
+        let row = row?;
+        let json = serde_json::to_vec(&row)
+            .map_err(|e| HistoryError::Database(format!("an update for a partition: {e}")))?;
+        bytes += json.len() + 1;
+        if bytes > max_bytes && !out.is_empty() {
+            break;
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
 impl ReadStore {
     /// The next update for partition `peer`; `None` when it has everything.
+    /// It has at most `limit` rows of each kind and, unless a single row is
+    /// larger, at most `max_bytes` as JSON. Each kind gets half of that, so
+    /// neither keeps the other waiting.
     pub fn split_update_for(
         &self,
         peer: u64,
         limit: usize,
+        max_bytes: usize,
     ) -> Result<Option<PeerUpdate>, HistoryError> {
         self.split_on()?;
+        let half = max_bytes.saturating_sub(ENVELOPE_BYTES) / 2;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // `foreign(.., peer)` is "not the peer's".
-        let answers: Vec<CorrelationAnswer> = conn
-            .prepare_cached(&format!(
+        let answers: Vec<CorrelationAnswer> = page(
+            conn.prepare_cached(&format!(
                 "SELECT * FROM split_answers_out WHERE NOT ({}) LIMIT ?1",
                 hot::foreign("message_key", peer)
             ))?
-            .query_map([limit as i64], answer_row)?
-            .collect::<rusqlite::Result<_>>()?;
+            .query_map([limit as i64], answer_row)?,
+            half,
+        )?;
         let since: i64 = conn
             .query_row(
                 "SELECT version FROM split_peers WHERE partition = ?1",
@@ -48,29 +78,27 @@ impl ReadStore {
             )
             .optional()?
             .unwrap_or(0);
-        // A store taken over gives many deletions one version: a page never
-        // ends inside one.
-        let last: Option<i64> = conn
-            .prepare_cached(
-                "SELECT MAX(version) FROM (SELECT version FROM split_tombstones \
-                 WHERE version > ?1 ORDER BY version LIMIT ?2)",
+        // No two deletions share a version, so a page may end after any.
+        let deleted: Vec<(Key, u64)> = page(
+            conn.prepare_cached(
+                "SELECT key, version FROM split_tombstones WHERE version > ?1 \
+                 ORDER BY version LIMIT ?2",
             )?
-            .query_row(params![since, limit as i64], |r| r.get(0))?;
-        let version = last.unwrap_or(since);
-        let deleted: Vec<Key> = conn
-            .prepare_cached(
-                "SELECT key FROM split_tombstones WHERE version > ?1 AND version <= ?2",
-            )?
-            .query_map([since, version], |r| r.get::<_, i64>(0).map(|k| k as Key))?
-            .collect::<rusqlite::Result<_>>()?;
+            .query_map(params![since, limit as i64], |r| {
+                Ok((r.get::<_, i64>(0)? as Key, r.get::<_, i64>(1)? as u64))
+            })?,
+            half,
+        )?;
+        let version = deleted.last().map_or(since as u64, |d| d.1);
         Ok(
-            (!answers.is_empty() || version > since).then_some(PeerUpdate {
+            (!answers.is_empty() || !deleted.is_empty()).then_some(PeerUpdate {
                 answers,
                 deleted: deleted
                     .into_iter()
+                    .map(|d| d.0)
                     .filter(|k| partition_of(*k) != peer)
                     .collect(),
-                version: version as u64,
+                version,
             }),
         )
     }
