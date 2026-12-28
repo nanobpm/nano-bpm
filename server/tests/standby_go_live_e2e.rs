@@ -484,8 +484,8 @@ fn one_each(what: &str, found: &[(String, String)], acked: &BTreeSet<String>) {
     }
 }
 
-/// Without load every create was acknowledged: the node on `port` hands out
-/// one job for each instance in `acked`, and no other.
+/// For a test whose every create was acknowledged (`create_n`): the node on
+/// `port` hands out one job for each instance in `acked`, and no other.
 fn hands_out_one_job_each(port: u16, acked: &BTreeSet<String>) {
     let jobs = activate(port, 5000, 600_000);
     one_each("job", &jobs, acked);
@@ -790,6 +790,10 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     }
     add_new(&mut acked, create_n(leader.port, 5));
     holds_all(leader.port, &acked);
+    // The jobs handed out above stay locked or are completed, so this adds
+    // only those of the new leader's own creates, or a job handed out twice.
+    jobs.extend(activate(leader.port, 5000, 600_000));
+    one_each("job", &jobs, &acked);
 
     // The fence outlives a restart of the source.
     source.kill();
@@ -1065,7 +1069,9 @@ fn finish_go_live(
     let env: Vec<_> = pair.shared_env().collect();
     let leader = Node::boot(&pair.standby_dir(), &env);
     holds_all_and_serves(leader.port, &mut acked);
-    hands_out_one_job_each(leader.port, &acked);
+    // Not `hands_out_one_job_each`: `holds_all_and_serves` retries a create
+    // without a reply, and that one may have left an instance with a job.
+    one_each("job", &activate(leader.port, 5000, 600_000), &acked);
 }
 
 #[test]
