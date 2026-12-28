@@ -102,6 +102,7 @@ mod capability_activation;
 mod command;
 mod digest_ledger;
 mod halt;
+mod inbound;
 mod install;
 mod mem_log;
 mod orphan;
@@ -123,6 +124,7 @@ pub use digest_ledger::*;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use halt::InstallBarrier;
 pub use halt::{DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV};
+pub use inbound::MAX_OUTSTANDING_INBOUND_RPCS;
 pub use install::*;
 pub use mem_log::*;
 use orphan::*;

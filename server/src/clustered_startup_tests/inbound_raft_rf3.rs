@@ -1,0 +1,84 @@
+//! #4706 review: inbound Raft RPCs of a stalled follower are capped.
+
+use std::time::Duration;
+
+use super::*;
+use crate::raft::MAX_OUTSTANDING_INBOUND_RPCS;
+use crate::raft_net::RaftRpcRequest;
+
+/// A heartbeat, as a leadership check sends it. Its vote is old, so a core that
+/// handles it changes nothing.
+fn heartbeat() -> RaftRpcRequest {
+    RaftRpcRequest::AppendEntries(openraft::raft::AppendEntriesRequest {
+        vote: openraft::Vote::new_committed(0, 1),
+        prev_log_id: None,
+        entries: Vec::new(),
+        leader_commit: None,
+    })
+}
+
+async fn eventually(cond: impl Fn() -> bool) -> bool {
+    for _ in 0..1500 {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Heartbeats keep their slot until the stalled core has answered them, though
+/// their senders gave up, so the next one is refused instead of growing the
+/// core's queue. Other RPCs have their own lane, and a drained core admits
+/// heartbeats again. Red before the fix: the extra heartbeat queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heartbeats_to_a_stalled_follower_are_bounded() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_inner(false, false, None, None, vec![], None, Node2Binary::Current)
+            .await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    let part = n0.raft_registry().get(0).expect("node 0 hosts partition 0");
+    let (rpc, zip) = crate::raft_net::encode_request_offloaded(heartbeat())
+        .await
+        .expect("encode");
+
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
+    part.raft.external_request(move |_| {
+        let _ = in_tx.send(());
+        let _ = gate_rx.recv();
+    });
+    in_rx.await.expect("the core is stalled");
+    // Detached, as the peer socket's reader spawns them. The leader's own
+    // heartbeats share the lane, so a few of these may already be refused.
+    let sent: Vec<_> = (0..MAX_OUTSTANDING_INBOUND_RPCS)
+        .map(|_| {
+            let (node, rpc) = (n0.clone(), rpc.clone());
+            tokio::spawn(async move { node.dispatch_raft_rpc(0, &rpc, zip).await })
+        })
+        .collect();
+    let full = eventually(|| part.admit_inbound(&heartbeat()).is_err()).await;
+    let refused =
+        tokio::time::timeout(Duration::from_secs(5), n0.dispatch_raft_rpc(0, &rpc, zip)).await;
+    let vote = part.admit_inbound(&RaftRpcRequest::Vote(openraft::raft::VoteRequest::new(
+        openraft::Vote::new(0, 1),
+        None,
+    )));
+    gate_tx.send(()).expect("release the core");
+    assert!(full, "the queued heartbeats hold every slot");
+    assert!(
+        matches!(refused, Ok(Err((503, _)))),
+        "refused at once: {refused:?}"
+    );
+    assert!(vote.is_ok(), "heartbeats never refuse a vote");
+
+    for task in sent {
+        let _ = task.await.expect("the drained core answers");
+    }
+    assert!(
+        eventually(|| part.admit_inbound(&heartbeat()).is_ok()).await,
+        "a drained core admits heartbeats again"
+    );
+    parity_shutdown(nodes, serve).await;
+}

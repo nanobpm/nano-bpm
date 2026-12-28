@@ -5009,6 +5009,8 @@ impl ServerImpl {
                 format!("no raft group for partition {partition} on this node"),
             )
         })?;
+        // #4706 review: before anything queues on the core, and until it answers.
+        let _slot = part.admit_inbound(&req).map_err(|e| (503u16, e))?;
         // #1661: lenient state can reach this node over the wire, and a later
         // leadership change could ship it onward (AppendEntries or, once the
         // enabling entry is compacted, InstallSnapshot) before the periodic
@@ -35461,7 +35463,9 @@ impl ServerImpl {
 
     /// One call-hierarchy hop (#3206 review): `key`'s instance from this
     /// node's read model, or from its owner's ([`Self::read_route`]) over the
-    /// existing `GetByKey { ProcessInstance }` read. `Ok(None)` = unknown
+    /// existing `GetByKey { ProcessInstance }` read, or a survivor's fenced
+    /// answer: a lagging row could name the process the instance migrated
+    /// away from, and so expose the chain (#4706 review). `Ok(None)` = unknown
     /// instance; `Err` = the owner could not answer (never shown as absent).
     /// Definitions are replicated to every node, so the gateway resolves the
     /// definition name itself.
@@ -35482,7 +35486,7 @@ impl ServerImpl {
                 }));
         };
         let (status, body) = self
-            .forward_instance_get_with(owner, key, owners_down)
+            .forward_instance_get_with(owner, key, owners_down, replica_read::LegacyLeader::Refused)
             .await;
         call_hierarchy_node_from_owner(owner, status, body)
     }

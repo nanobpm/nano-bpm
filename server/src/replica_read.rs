@@ -32,10 +32,12 @@ async fn within_replica_read_bound<T>(answer: impl Future<Output = Option<T>>) -
 /// give one (a rolling upgrade).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LegacyLeader {
-    /// An ACTIVE row of this node's own replica, for its own caller.
+    /// An ACTIVE row of this node's own replica, for its own caller's direct
+    /// instance get.
     Excused,
     /// An answer to a peer (#4706 review): `fenced-instance-read-v1` promises
-    /// it is leader-confirmed, so an unconfirmed ACTIVE row is refused.
+    /// it is leader-confirmed, so an unconfirmed ACTIVE row is refused. Also a
+    /// call-hierarchy hop, whose row authorizes more than itself.
     Refused,
 }
 
@@ -231,20 +233,27 @@ impl ServerImpl {
         owner: u32,
         key: u64,
     ) -> (u16, Option<serde_json::Value>) {
-        self.forward_instance_get_with(owner, key, &mut std::collections::BTreeSet::new())
-            .await
+        self.forward_instance_get_with(
+            owner,
+            key,
+            &mut std::collections::BTreeSet::new(),
+            LegacyLeader::Excused,
+        )
+        .await
     }
 
     /// [`forward_instance_get`](Self::forward_instance_get) for one hop of a
     /// multi-read request (#4706 review): an owner in `owners_down` already
     /// failed earlier in the request, so it is not waited on again, and an
     /// owner that fails now is added. A walk over one partition then pays the
-    /// owner's timeout once, not once per hop.
+    /// owner's timeout once, not once per hop. `legacy_leader` says whether
+    /// this node's own replica may answer without a leader-confirmed position.
     pub(crate) async fn forward_instance_get_with(
         &self,
         owner: u32,
         key: u64,
         owners_down: &mut std::collections::BTreeSet<u32>,
+        legacy_leader: LegacyLeader,
     ) -> (u16, Option<serde_json::Value>) {
         use crate::falcon::ReadKind;
         let (status, body) = if owners_down.contains(&owner) {
@@ -288,7 +297,7 @@ impl ServerImpl {
         use futures_util::future::Either;
         use nano_falcon_protocol::cluster_join::FEATURE_FENCED_INSTANCE_READ;
         let mut probes: futures_util::stream::FuturesUnordered<_> = std::iter::once(Either::Left(
-            within_replica_read_bound(self.replica_instance_body(key, LegacyLeader::Excused)),
+            within_replica_read_bound(self.replica_instance_body(key, legacy_leader)),
         ))
         .chain(nodes.into_iter().map(|node| {
             Either::Right(async move {

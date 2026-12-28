@@ -97,12 +97,25 @@ pub struct RaftPartition {
     sm_halt: Arc<super::halt::SmHalt>,
     /// The capped read-index checks of this group (#4706 review).
     read_index: super::read_index::ReadIndexGate,
+    /// The capped inbound RPCs of this member (#4706 review).
+    inbound: super::inbound::InboundRpcGate,
     /// Stop-and-join handle of the durable log store's background flusher
     /// (#4497); `None` for an in-memory log.
     log_flusher: Option<Arc<crate::raft_logstore::FlusherStop>>,
 }
 
 impl RaftPartition {
+    /// A slot for the inbound `req`, taken before anything is asked of the
+    /// Raft core and held until the core has answered it; refused at once while
+    /// [`MAX_OUTSTANDING_INBOUND_RPCS`](super::MAX_OUTSTANDING_INBOUND_RPCS)
+    /// such RPCs are outstanding (#4706 review).
+    pub fn admit_inbound(
+        &self,
+        req: &crate::raft_net::RaftRpcRequest,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+        self.inbound.admit(req)
+    }
+
     /// This leader's quorum-confirmed `(read_log_id, applied)`, refused at once
     /// while [`MAX_OUTSTANDING_READ_INDEX_CHECKS`](super::MAX_OUTSTANDING_READ_INDEX_CHECKS)
     /// checks are outstanding (#4706 review).
@@ -243,6 +256,7 @@ impl RaftPartition {
             published_builds,
             sm_halt,
             read_index,
+            inbound: super::inbound::InboundRpcGate::default(),
         })
     }
 
@@ -344,6 +358,7 @@ impl RaftPartition {
             published_builds,
             sm_halt,
             read_index,
+            inbound: super::inbound::InboundRpcGate::default(),
         };
         // The durable log append runs on the blocking pool (#4590), so the
         // sole voter's self-election may still be in flight here. Wait for it
@@ -650,6 +665,7 @@ impl RaftPartition {
             published_builds,
             sm_halt,
             read_index,
+            inbound: super::inbound::InboundRpcGate::default(),
         })
     }
 

@@ -8,7 +8,7 @@
 
 use std::sync::atomic::Ordering::SeqCst;
 
-use nano_falcon_protocol::cluster_join::FEATURE_RAFT_READ_INDEX;
+use nano_falcon_protocol::cluster_join::{FEATURE_FENCED_INSTANCE_READ, FEATURE_RAFT_READ_INDEX};
 
 use super::*;
 use crate::falcon::ReadKind;
@@ -135,6 +135,47 @@ async fn active_reads_skip_the_fence_only_for_a_leader_without_read_index() {
             .0,
         503
     );
+
+    // #4706 review: node 0 is down for survivor 1, and the old leader 2 cannot
+    // answer in its place. The direct get keeps the exception. A hierarchy hop
+    // does not, since the row's process authorizes the whole chain. The
+    // authorization of the projection-backed reads asks only the owner.
+    *n2.withheld_cluster_features
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) =
+        vec![FEATURE_RAFT_READ_INDEX, FEATURE_FENCED_INSTANCE_READ];
+    n1.peers.drop_link(2).await;
+    n1.peers.fail_node(0).await;
+    let forward = async |legacy| {
+        n1.forward_instance_get_with(0, old_led, &mut Default::default(), legacy)
+            .await
+            .0
+    };
+    assert_eq!(n1.forward_instance_get(0, old_led).await.0, 200);
+    assert_eq!(forward(LegacyLeader::Refused).await, 503);
+    let hierarchy = n1
+        .get_process_instance_call_hierarchy_impl(
+            &models::GetProcessInstanceCallHierarchyPathParams {
+                process_instance_key: old_led.to_string(),
+            },
+        )
+        .await;
+    use apis::process_instance::GetProcessInstanceCallHierarchyResponse as Hierarchy;
+    assert!(
+        matches!(
+            hierarchy,
+            Ok(Hierarchy::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_))
+        ),
+        "no chain from an unconfirmed row: {hierarchy:?}"
+    );
+    let only =
+        nanobpmn_engine_core::identity::read_scope::ReadScope::Only(["waiting".to_string()].into());
+    assert!(
+        n1.instance_readable(&only, old_led).await.is_err(),
+        "an outage is an error, never an empty projection-backed answer"
+    );
+    n1.peers.heal_node(0).await;
+
     // Any other fence failure is not excused by the old leader.
     n0.owned_partitions_raft_fence_fault.store(true, SeqCst);
     assert_eq!(served(&n0, old_led).await, (false, false));
