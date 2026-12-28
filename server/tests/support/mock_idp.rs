@@ -140,6 +140,7 @@ impl MockIdp {
     /// Starts an IdP that issues tokens with `aud = audience` to the given
     /// `(client_id, client_secret)` pairs.
     pub fn start(audience: &str, clients: &[(&str, &str)]) -> Self {
+        // port-owner: the server thread, until the IdP is dropped.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
