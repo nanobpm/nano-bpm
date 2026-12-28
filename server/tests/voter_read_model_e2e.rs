@@ -1,0 +1,352 @@
+//! Every voter keeps the searchable data of its partitions (#4603), on a real
+//! RF=3 cluster of three server processes with
+//! `NANOBPMN_READ_MODEL_REPLICAS=voters`:
+//!
+//! 1. each node in turn is killed under load, and the survivors still find
+//!    every running and finished instance by key, by search and by filter;
+//! 2. all three nodes then answer from their own stores, identically;
+//! 3. a node away longer than the Raft log is kept never answers with missing
+//!    rows and comes back complete;
+//! 4. an owner-only cluster restarted with the setting fills every voter.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test target: clippy.toml allow-unwrap-in-tests does not cover \
+non-#[test] helper fns in tests/*.rs"
+)]
+
+mod common;
+#[path = "support/ports.rs"]
+mod ports;
+#[path = "support/raft_cluster.rs"]
+mod raft_cluster;
+mod server_guard;
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use raft_cluster::{Cluster, partition_of, request, service_task_bpmn, wait_for};
+use serde_json::{Value, json};
+
+const NODES: usize = 3;
+const PARTITIONS: u64 = 3;
+const SETTING: &str = "NANOBPMN_READ_MODEL_REPLICAS";
+/// How long the survivors may refuse reads around an election.
+const RECOVERY: Duration = Duration::from_secs(60);
+
+/// The instances the cluster acknowledged.
+#[derive(Default)]
+struct Expected {
+    created: BTreeSet<u64>,
+    finished: BTreeSet<u64>,
+    /// Completions that got no `204`: the instance may or may not be done.
+    unsure: BTreeSet<u64>,
+}
+
+fn post(port: u16, path: &str, body: &Value) -> Option<(u16, Value)> {
+    let (status, body) = request(port, "POST", path, Some(&body.to_string()))?;
+    Some((status, serde_json::from_str(&body).unwrap_or(Value::Null)))
+}
+
+fn ports(c: &Cluster) -> Vec<u16> {
+    c.running().into_iter().map(|id| c.port(id)).collect()
+}
+
+/// [`load_ports`] on the running nodes.
+fn load(c: &Cluster, n: usize, e: &mut Expected) {
+    load_ports(&ports(c), n, e, &AtomicUsize::new(0));
+}
+
+/// Creates `n` instances through `nodes` in turn and finishes about half of
+/// them, counting creates in `progress`. Only acknowledged work is expected
+/// later.
+fn load_ports(nodes: &[u16], n: usize, e: &mut Expected, progress: &AtomicUsize) {
+    let from = e.created.len();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut turn = 0;
+    while e.created.len() < from + n {
+        assert!(Instant::now() < deadline, "creates did not go through");
+        let create = json!({"processDefinitionId": "demo"});
+        if let Some((200, made)) = post(
+            nodes[turn % nodes.len()],
+            "/v2/process-instances",
+            &create,
+        ) {
+            e.created.insert(key_of(&made["processInstanceKey"]));
+            progress.fetch_add(1, Ordering::Relaxed);
+        }
+        turn += 1;
+    }
+    let goal = e.finished.len() + n / 2;
+    while e.finished.len() < goal {
+        assert!(Instant::now() < deadline, "jobs did not complete");
+        let via = nodes[turn % nodes.len()];
+        turn += 1;
+        let ask = json!({
+            "type": "demo-work", "worker": "e2e", "timeout": 5000,
+            "maxJobsToActivate": goal - e.finished.len(), "requestTimeout": -1,
+        });
+        let Some((200, answer)) = post(via, "/v2/jobs/activation", &ask) else {
+            continue;
+        };
+        for job in answer["jobs"].as_array().into_iter().flatten() {
+            let path = format!("/v2/jobs/{}/completion", job["jobKey"].as_str().unwrap());
+            let done = post(via, &path, &json!({"variables": {"answer": 42}}));
+            let key = key_of(&job["processInstanceKey"]);
+            // A create whose answer was lost in a kill has jobs too.
+            if matches!(done, Some((204, _))) {
+                e.unsure.remove(&key);
+                e.finished.insert(key);
+            } else {
+                e.unsure.insert(key);
+            }
+        }
+    }
+}
+
+fn key_of(v: &Value) -> u64 {
+    v.as_str().unwrap().parse().unwrap()
+}
+
+/// Every row of a search on one node, or why it did not answer.
+fn search(c: &Cluster, id: usize, what: &str, filter: &Value) -> Result<Vec<Value>, String> {
+    let body = json!({"filter": filter, "page": {"limit": 10_000}});
+    match post(c.port(id), &format!("/v2/{what}/search"), &body) {
+        Some((200, answer)) => Ok(answer["items"].as_array().unwrap().clone()),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+fn keys(rows: &[Value]) -> BTreeSet<u64> {
+    rows.iter()
+        .map(|r| key_of(&r["processInstanceKey"]))
+        .collect()
+}
+
+/// A `200` search must hold every expected instance; `503` is an honest
+/// refusal, tolerated until `deadline`.
+fn assert_finds(c: &Cluster, id: usize, filter: &Value, want: &BTreeSet<u64>, deadline: Instant) {
+    loop {
+        match search(c, id, "process-instances", filter) {
+            Ok(rows) => {
+                let lost: Vec<_> = want.difference(&keys(&rows)).copied().collect();
+                assert!(
+                    lost.is_empty(),
+                    "node {id} answered {filter} without {} of {} instances: {lost:?}",
+                    lost.len(),
+                    want.len()
+                );
+                return;
+            }
+            Err(e) => {
+                assert!(e.contains("503"), "node {id} failed {filter}: {e}");
+                assert!(Instant::now() < deadline, "node {id} never answered: {e}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+/// Every running node finds everything by search, by filter and by key.
+fn assert_all_found(c: &Cluster, step: &str, e: &Expected) {
+    let deadline = Instant::now() + RECOVERY;
+    let running = e
+        .created
+        .iter()
+        .filter(|k| !e.finished.contains(k) && !e.unsure.contains(k))
+        .copied()
+        .collect();
+    for id in c.running() {
+        eprintln!("{step}: reading everything through node {id}");
+        assert_finds(c, id, &json!({}), &e.created, deadline);
+        assert_finds(c, id, &json!({"processDefinitionId": "demo"}), &e.created, deadline);
+        assert_finds(c, id, &json!({"state": "COMPLETED"}), &e.finished, deadline);
+        assert_finds(c, id, &json!({"state": "ACTIVE"}), &running, deadline);
+        for key in &e.created {
+            let path = format!("/v2/process-instances/{key}");
+            let body = loop {
+                match request(c.port(id), "GET", &path, None) {
+                    Some((200, body)) => break body,
+                    Some((503, body)) if Instant::now() < deadline => {
+                        let _ = body;
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    other => panic!("{step}: node {id} does not find {key}: {other:?}"),
+                }
+            };
+            let row: Value = serde_json::from_str(&body).unwrap();
+            if e.unsure.contains(key) {
+                continue;
+            }
+            let state = if e.finished.contains(key) {
+                "COMPLETED"
+            } else {
+                "ACTIVE"
+            };
+            assert_eq!(row["state"], state, "{step}: node {id}, {key}");
+        }
+    }
+}
+
+/// One of node `id`'s voter read-model metrics, per partition.
+fn metric(c: &Cluster, id: usize, name: &str) -> Vec<u64> {
+    let Some((200, body)) = request(c.port(id), "GET", "/metrics", None) else {
+        return Vec::new();
+    };
+    let prefix = format!("nanobpm_read_model_voter_{name}{{");
+    body.lines()
+        .filter(|l| l.starts_with(&prefix))
+        .map(|l| l.rsplit(' ').next().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// Waits until node `id` answers every read from its own stores.
+fn wait_complete(c: &Cluster, id: usize, what: &str) {
+    wait_for(what, Duration::from_secs(120), || {
+        let current = metric(c, id, "current");
+        current.len() == PARTITIONS as usize && current.iter().all(|&v| v == 1)
+    });
+}
+
+/// Workers take `n` jobs on different nodes and hold them: the lease itself is
+/// searchable too.
+fn hold_jobs(c: &Cluster, n: usize) {
+    for (turn, port) in ports(c).into_iter().enumerate() {
+        let ask = json!({
+            "type": "demo-work", "worker": format!("holder-{turn}"),
+            "timeout": 600_000, "maxJobsToActivate": n, "requestTimeout": -1,
+        });
+        let (status, _) = post(port, "/v2/jobs/activation", &ask).unwrap();
+        assert_eq!(status, 200);
+    }
+}
+
+/// With no load, all nodes answer from their own stores, identically.
+fn assert_identical(c: &Cluster, step: &str) {
+    for id in c.running() {
+        wait_complete(c, id, &format!("{step}: node {id} to be complete"));
+    }
+    for what in [
+        "process-instances",
+        "element-instances",
+        "variables",
+        "jobs",
+        "process-definitions",
+    ] {
+        let answers: Vec<BTreeSet<String>> = c
+            .running()
+            .into_iter()
+            .map(|id| {
+                let mut rows = None;
+                wait_for(&format!("{step}: {what} on node {id}"), RECOVERY, || {
+                    rows = search(c, id, what, &json!({})).ok();
+                    rows.is_some()
+                });
+                rows.unwrap().iter().map(Value::to_string).collect()
+            })
+            .collect();
+        assert!(!answers[0].is_empty(), "{step}: {what} finds nothing");
+        for other in &answers[1..] {
+            let diff: Vec<_> = answers[0].symmetric_difference(other).take(4).collect();
+            assert!(diff.is_empty(), "{step}: {what} differ between voters: {diff:#?}");
+        }
+    }
+}
+
+fn boot(env: &[(&str, String)]) -> Cluster {
+    let mut c = Cluster::new::<NODES>(PARTITIONS, env);
+    for id in 0..NODES {
+        c.start(id);
+    }
+    c.wait_converged("the initial cluster to elect leaders");
+    c.deploy(0, "demo", &service_task_bpmn("demo"));
+    c
+}
+
+#[test]
+fn any_node_can_be_killed_and_every_instance_is_still_found() {
+    let mut c = boot(&[(SETTING, "voters".to_string())]);
+    let mut e = Expected::default();
+    load(&c, 40, &mut e);
+    assert_all_found(&c, "boot", &e);
+    for victim in 0..NODES {
+        // Under load: the kill lands while the survivors take creates.
+        let nodes = ports(&c);
+        let progress = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let busy = s.spawn(|| load_ports(&nodes, 60, &mut e, &progress));
+            wait_for("load before the kill", Duration::from_secs(60), || {
+                progress.load(Ordering::Relaxed) >= 15
+            });
+            c.stop(victim);
+            busy.join().unwrap();
+        });
+        c.wait_converged(&format!("failover after killing node {victim}"));
+        load(&c, 20, &mut e);
+        assert_all_found(&c, &format!("without node {victim}"), &e);
+        c.start(victim);
+        c.wait_converged(&format!("node {victim} to return"));
+        assert_all_found(&c, &format!("node {victim} is back"), &e);
+        c.assert_running();
+    }
+    let hit: BTreeSet<_> = e.created.iter().map(|&k| partition_of(k)).collect();
+    assert_eq!(hit.len(), PARTITIONS as usize, "every partition took work");
+    hold_jobs(&c, 3);
+    assert_identical(&c, "after every node was killed");
+}
+
+#[test]
+fn a_voter_away_longer_than_the_log_comes_back_complete() {
+    let mut c = boot(&[
+        (SETTING, "voters".to_string()),
+        ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "20".to_string()),
+        ("NANOBPMN_RAFT_KEEP_LOGS", "0".to_string()),
+        ("NANOBPMN_RAFT_LAGGING_RETAIN", "0".to_string()),
+    ]);
+    let mut e = Expected::default();
+    load(&c, 20, &mut e);
+    let away = 1;
+    c.stop(away);
+    c.wait_converged("failover");
+    load(&c, 200, &mut e);
+    c.start(away);
+    c.wait_converged("the node to return");
+    // From its first answer on it is either complete or refuses.
+    assert_all_found(&c, "after a long absence", &e);
+    assert_identical(&c, "after a long absence");
+    let log = std::fs::read_to_string(c.members[away].log_path()).unwrap();
+    assert!(
+        log.contains("voter read model filled from node"),
+        "the absence was not longer than the log: nothing was copied"
+    );
+    // The copy survives a restart of the node that received it.
+    c.stop(away);
+    c.start(away);
+    c.wait_converged("the filled node to restart");
+    load(&c, 10, &mut e);
+    assert_all_found(&c, "after the filled node restarted", &e);
+    assert_identical(&c, "after the filled node restarted");
+}
+
+#[test]
+fn an_owner_only_cluster_fills_its_other_voters_in_the_background() {
+    let mut c = boot(&[
+        ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "20".to_string()),
+        ("NANOBPMN_RAFT_KEEP_LOGS", "0".to_string()),
+    ]);
+    let mut e = Expected::default();
+    load(&c, 100, &mut e);
+    assert!(metric(&c, 0, "current").is_empty(), "owner-only by default");
+    c.set_env(SETTING, "voters");
+    for id in 0..NODES {
+        c.stop(id);
+        c.wait_converged("the others to go on");
+        c.start(id);
+        c.wait_converged(&format!("upgraded node {id}"));
+        load(&c, 5, &mut e);
+    }
+    assert_all_found(&c, "after the upgrade", &e);
+    assert_identical(&c, "after the upgrade");
+}

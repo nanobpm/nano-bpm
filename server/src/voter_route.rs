@@ -26,7 +26,7 @@ const FORWARD: Duration = Duration::from_secs(10);
 /// Largest request or response body forwarded between nodes.
 const MAX_BODY: usize = 32 * 1024 * 1024;
 /// Request headers a forwarded read keeps.
-const FORWARDED_HEADERS: [&str; 2] = ["content-type", "accept"];
+const FORWARDED_HEADERS: [&str; 3] = ["accept", "content-type", "host"];
 
 tokio::task_local! {
     /// Set while a read is answered from this node's voter read models.
@@ -151,6 +151,9 @@ struct ReadRequest {
     uri: String,
     headers: Vec<(String, String)>,
     body: String,
+    /// The admitted caller: the answering node filters rows by its rights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller: RestCaller,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -238,6 +241,7 @@ impl ServerImpl {
             uri: parts.uri.to_string(),
             headers,
             body: BASE64.encode(&body),
+            caller: nano_server_raft::caller::current(),
         }});
         let mut reasons: Vec<String> = reason.into_iter().collect();
         for node in self.voter_peers() {
@@ -304,7 +308,9 @@ impl ServerImpl {
             return Err("not a read of projected data".to_string());
         }
         req.extensions_mut().insert(Forwarded);
-        let response = router.oneshot(req).await.into_response();
+        let response = nano_server_raft::caller::ingress(read.caller, router.oneshot(req))
+            .await
+            .into_response();
         let status = response.status().as_u16();
         let content_type = response
             .headers()
@@ -341,6 +347,21 @@ fn read_answer(answer: serde_json::Value) -> Result<Response, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without its caller a forwarded read would run unfiltered (#4603).
+    #[test]
+    fn a_forwarded_read_carries_the_caller() {
+        let read = ReadRequest {
+            method: "GET".into(),
+            uri: "/v2/jobs/1".into(),
+            headers: Vec::new(),
+            body: String::new(),
+            caller: Some(nanobpmn_engine_core::CallerClaims::user("ann")),
+        };
+        let wire = serde_json::to_value(&read).expect("encodes");
+        let back: ReadRequest = serde_json::from_value(wire).expect("decodes");
+        assert_eq!(back.caller, read.caller);
+    }
 
     #[test]
     fn only_a_current_store_answers_and_a_forward_stops_at_one_hop() {

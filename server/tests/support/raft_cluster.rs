@@ -110,6 +110,12 @@ impl Cluster {
         }
     }
 
+    /// Sets `key` for every member started from now on.
+    pub fn set_env(&mut self, key: &str, value: &str) {
+        self.env.retain(|(k, _)| k != key);
+        self.env.push((key.to_string(), value.to_string()));
+    }
+
     pub fn size(&self) -> usize {
         self.members.len()
     }
