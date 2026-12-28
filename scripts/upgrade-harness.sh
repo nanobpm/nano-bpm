@@ -126,11 +126,40 @@ ref_has_feature() {
   grep -qF "\"$feature\"" <<<"$src"
 }
 
+# Which older build a scenario gets depends on these answers, so an error from
+# Git is never read as "none" or "no": that would test the wrong build and pass.
+
+# Gets releases published since the checkout. Without them (offline, or no
+# `origin`) the tags of the checkout count, and the log says so.
+fetch_tags() {
+  git -C "$ROOT" fetch --quiet --tags origin >&2 ||
+    echo "::warning::could not fetch release tags; using those of this checkout" >&2
+}
+
+# The release tags, newest first. Assign it before looping over it: `for` over
+# a command substitution ignores its failure.
+release_tags() {
+  git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname
+}
+
+# Whether HEAD's history has REF. Only exit 1 of `merge-base` means that it
+# has not.
+in_history() {
+  local rc=0
+  git -C "$ROOT" merge-base --is-ancestor "$1" HEAD || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) echo "::error::could not tell whether $1 is in HEAD's history (git exit $rc)" >&2; exit 1 ;;
+  esac
+}
+
 cmd_old_ref() {
-  local feature="$1" tag
-  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
-  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
-    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+  local feature="$1" tag tags
+  fetch_tags
+  tags=$(release_tags) || return 1
+  for tag in $tags; do
+    in_history "$tag" || continue
     if ! ref_has_feature "$tag" "$feature"; then
       # Older tags lie further below every boundary this one straddles, so the
       # newest feature-lacking tag is the only candidate.
@@ -181,10 +210,11 @@ ref_version() {
 # commits may carry a half-built protocol under no feature name. Prints nothing
 # when there is none.
 unreleased_old_ref() {
-  local feature="$1" commit version rc base="${NANO_UPGRADE_BASE_REF:-origin/main}"
+  local feature="$1" commit commits version rc base="${NANO_UPGRADE_BASE_REF:-origin/main}"
   git -C "$ROOT" rev-parse --verify --quiet "$base^{commit}" >/dev/null || base=HEAD
-  for commit in $(git -C "$ROOT" rev-list --first-parent --max-count=2000 "$base"); do
-    git -C "$ROOT" merge-base --is-ancestor "$commit" HEAD 2>/dev/null || continue
+  commits=$(git -C "$ROOT" rev-list --first-parent --max-count=2000 "$base") || return 1
+  for commit in $commits; do
+    in_history "$commit" || continue
     if ! ref_has_feature "$commit" "$feature"; then
       version=$(ref_version "$commit") || return 1
       rc=0
@@ -312,7 +342,7 @@ is_head() {
 # Whether TAG is a release older than this build: in HEAD's history, but not
 # HEAD itself. A tag on HEAD would pair the build with itself.
 is_older_release() {
-  git -C "$ROOT" merge-base --is-ancestor "$1" HEAD 2>/dev/null || return 1
+  in_history "$1" || return 1
   ! is_head "$1"
 }
 
@@ -322,9 +352,10 @@ is_older_release() {
 # "the release operators run today links with this build". Prints nothing
 # (with a notice) when the newest release cannot roll onto HEAD.
 cmd_tls_ref() {
-  local tag boundary rc
-  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
-  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
+  local tag tags boundary rc
+  fetch_tags
+  tags=$(release_tags) || return 1
+  for tag in $tags; do
     is_older_release "$tag" || continue
     rc=0
     boundary=$(check_straddle "$tag") || rc=$?
@@ -381,16 +412,17 @@ event_has_variant() {
   if grep -qxF "$variant" <<<"$names"; then echo yes; else echo no; fi
 }
 cmd_downgrade_ref() {
-  local variant="${1:-$DOWNGRADE_VARIANT}" tag
-  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  local variant="${1:-$DOWNGRADE_VARIANT}" tag tags
+  fetch_tags
   local has
   has=$(event_has_variant HEAD "$variant") || return 1
   if [ "$has" != yes ]; then
     echo "::error::HEAD's Event enum has no '$variant' variant" >&2
     return 1
   fi
-  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
-    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+  tags=$(release_tags) || return 1
+  for tag in $tags; do
+    in_history "$tag" || continue
     has=$(event_has_variant "$tag" "$variant") || return 1
     if [ "$has" = no ]; then
       echo "$tag"
@@ -407,16 +439,17 @@ cmd_downgrade_ref() {
 STAGED_BASE_SRC=server/crates/nano-server-storage/src/seglog.rs
 STAGED_BASE_MARK='const STAGED_BASE_PREFIX'
 cmd_adoption_ref() {
-  local tag src
-  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  local tag tags src
+  fetch_tags
   # The mark must exist at HEAD, else its absence in a release proves nothing.
   src=$(git -C "$ROOT" show "HEAD:$STAGED_BASE_SRC") || return 1
   if ! grep -qF "$STAGED_BASE_MARK" <<<"$src"; then
     echo "::error::no '$STAGED_BASE_MARK' in $STAGED_BASE_SRC at HEAD" >&2
     return 1
   fi
-  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
-    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+  tags=$(release_tags) || return 1
+  for tag in $tags; do
+    in_history "$tag" || continue
     if ! src=$(git -C "$ROOT" show "$tag:$STAGED_BASE_SRC" 2>/dev/null); then
       echo "::error::cannot read $STAGED_BASE_SRC at $tag" >&2
       return 1
@@ -466,7 +499,7 @@ ref_has_go_live() {
   if [ -n "$listing" ]; then echo yes; else echo no; fi
 }
 cmd_go_live_ref() {
-  local tag has shallow commits added
+  local tag tags has shallow commits added
   # A shallow checkout hides releases, and makes its oldest commit look like
   # the one that added go-live.
   shallow=$(git -C "$ROOT" rev-parse --is-shallow-repository) || return 1
@@ -474,13 +507,14 @@ cmd_go_live_ref() {
     echo "::error::this checkout is shallow, so the older source cannot be derived; fetch the full history (git fetch --unshallow) or pass REF" >&2
     return 1
   fi
-  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  fetch_tags
   has=$(ref_has_go_live HEAD) || return 1
   if [ "$has" != yes ]; then
     echo "::error::HEAD has no $GO_LIVE_SRC; update GO_LIVE_SRC if it moved" >&2
     return 1
   fi
-  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
+  tags=$(release_tags) || return 1
+  for tag in $tags; do
     is_older_release "$tag" || continue
     has=$(ref_has_go_live "$tag") || return 1
     if [ "$has" = yes ]; then
@@ -492,7 +526,7 @@ cmd_go_live_ref() {
   done
   commits=$(git -C "$ROOT" rev-list HEAD -- "$GO_LIVE_SRC") || return 1
   added=$(tail -n1 <<<"$commits")
-  if [ "$added" = "$(git -C "$ROOT" rev-parse HEAD)" ]; then
+  if is_head "$added"; then
     echo "::error::no build older than HEAD has \`standby go-live\`" >&2
     return 1
   fi

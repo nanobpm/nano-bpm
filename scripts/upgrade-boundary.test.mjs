@@ -461,6 +461,67 @@ test("tls-ref skips a release tag on HEAD itself (#4568)", () => {
   } finally { f.cleanup(); }
 });
 
+test("no older build is chosen when Git cannot list or place the candidates (#4568)", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" }).trim();
+    const write = (file, text) => {
+      mkdirSync(dirname(resolve(f.dir, file)), { recursive: true });
+      writeFileSync(resolve(f.dir, file), text);
+    };
+    const seglog = "server/crates/nano-server-storage/src/seglog.rs";
+    const event = "engine-core/src/event.rs";
+    write(seglog, "// none\n");
+    write(event, "pub enum Event {\n    Other,\n}\n");
+    write("server/Cargo.toml", '[package]\nversion = "0.2.1"\n');
+    git("add", "-A");
+    git("commit", "-qm", "a release without the features");
+    git("tag", "v0.2.1");
+    write(seglog, "const STAGED_BASE_PREFIX: &str = \"\";\n");
+    write(event, "pub enum Event {\n    EnforcementPolicyFenced,\n}\n");
+    write("server/src/standby/retention.rs", "added");
+    git("add", "-A");
+    git("commit", "-qm", "all features");
+    write("server/marker", "HEAD");
+    git("add", "-A");
+    git("commit", "-qm", "head");
+
+    // A git that fails, as on a damaged repository, for one subcommand.
+    const tools = resolve(f.dir, "tools");
+    mkdirSync(tools);
+    const real = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    writeFileSync(resolve(tools, "git"), `#!/usr/bin/env bash
+for arg in "$@"; do
+  if [ "$arg" = "$FAILING" ]; then echo "fatal: $FAILING is broken" >&2; exit 128; fi
+done
+exec "${real}" "$@"
+`, { mode: 0o755 });
+    const run = (cmd, failing, newVersion = "0.2.5") =>
+      spawnSync("bash", [resolve(f.dir, "scripts/upgrade-harness.sh"), cmd], {
+        env: {
+          ...process.env, PATH: `${tools}:${process.env.PATH}`, FAILING: failing,
+          NANO_UPGRADE_NEW_VERSION: newVersion, NANO_UPGRADE_FEATURE: "feat-x",
+          NANO_UPGRADE_ALLOW_UNRELEASED: "1", NANO_UPGRADE_BASE_REF: "HEAD",
+        },
+        encoding: "utf8",
+      });
+    const refused = (cmd, failing, r) => {
+      assert.notEqual(r.status, 0, `${cmd} resolved to '${r.stdout}' without ${failing}`);
+      assert.equal(r.stdout, "", `${cmd} without ${failing}`);
+      assert.ok(r.stderr.includes(`fatal: ${failing} is broken`), `${cmd}: ${r.stderr}`);
+    };
+    for (const cmd of ["old-ref", "tls-ref", "downgrade-ref", "adoption-ref", "go-live-ref"]) {
+      // The control: it resolves with a git that works. v0.1.0 lacks feat-x.
+      const ok = run(cmd, "none", cmd === "old-ref" ? "0.1.5" : "0.2.5");
+      assert.equal(ok.status, 0, `${cmd}: ${ok.stderr}`);
+      assert.notEqual(ok.stdout, "", cmd);
+      for (const failing of ["tag", "merge-base"]) refused(cmd, failing, run(cmd, failing));
+    }
+    // The unreleased fallback of `old-ref` lists commits instead of tags.
+    refused("old-ref", "rev-list", run("old-ref", "rev-list"));
+  } finally { f.cleanup(); }
+});
+
 test("no scenario accepts an explicit REF that is HEAD itself (#4568)", () => {
   const f = harnessFixture();
   try {
