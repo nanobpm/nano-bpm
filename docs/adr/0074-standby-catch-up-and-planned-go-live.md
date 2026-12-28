@@ -264,9 +264,11 @@ fence, or a release, that a power loss can take back proves nothing. Windows has
 so go-live and rollback refuse to run there.
 
 Evidence: `server/tests/power_loss/` (Linux) cuts the power around the syncs of each handover record
-and of the standby's journal append and seal, in the real server and commands. It simulates the loss
-above the file system: it keeps only the file contents and names that were synced, the least that
-POSIX promises. It does not test a kernel, a file system or a disk that breaks that promise.
+and of the standby's journal append and seal, in the real server and commands. It also cuts it after
+every sync of `standby attach`, and around the marker and manifest writes of the source's outbox as
+it replaces a stale copy (#4438). It simulates the loss above the file system: it keeps only the file
+contents and names that were synced, the least that POSIX promises. It does not test a kernel, a file
+system or a disk that breaks that promise.
 
 A journal can already be fenced in memory: a fenced journal's partition is out of service and the
 tick skips it (`server/src/main.rs:32229-32232`, #2447). The handover fence should reuse that flag at
