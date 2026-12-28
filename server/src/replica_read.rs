@@ -5,6 +5,28 @@
 
 use crate::*;
 
+/// How long a member may take to answer an instance read for a partition whose
+/// projecting owner is unreachable, over ALL its steps: leader fence, engine
+/// lookup and promoted history (#4706 review). The asking node waits longer
+/// than this ([`survivor_probe_timeout`]), so it never gives up on an answer
+/// the member is still allowed to produce.
+pub(crate) const REPLICA_READ_BOUND: std::time::Duration = ENGINE_HEALTH_PROBE_BOUND;
+
+/// How long this node waits for another member's answer to an instance read:
+/// that member's whole budget plus the usual allowance for one peer round trip.
+fn survivor_probe_timeout() -> std::time::Duration {
+    REPLICA_READ_BOUND.saturating_add(crate::peer::fast_forward_timeout())
+}
+
+/// `answer` bounded by [`REPLICA_READ_BOUND`]; `None` once it is spent. Boxed,
+/// so the fence's debug-build poll frames stay off the caller's stack.
+async fn within_replica_read_bound<T>(answer: impl Future<Output = Option<T>>) -> Option<T> {
+    tokio::time::timeout(REPLICA_READ_BOUND, Box::pin(answer))
+        .await
+        .ok()
+        .flatten()
+}
+
 impl ServerImpl {
     /// Instance `key` read straight from the engine of the Raft member this
     /// node hosts for its partition (owned or replica), for a by-key read whose
@@ -211,7 +233,12 @@ impl ServerImpl {
             (503, None)
         } else {
             let (status, body, reached) = self
-                .forward_get_reached(owner, ReadKind::ProcessInstance, key)
+                .forward_get_reached(
+                    owner,
+                    ReadKind::ProcessInstance,
+                    key,
+                    crate::peer::fast_forward_timeout(),
+                )
                 .await;
             if owner_down_after(reached) {
                 owners_down.insert(owner);
@@ -234,20 +261,31 @@ impl ServerImpl {
         // asked concurrently, so neither a slow local fence nor a stalled
         // peer can spend the client's deadline before the member that holds
         // the instance answers; every probe is bounded, so the fallback
-        // costs one timeout, not one each. A release before #4616 answers
+        // costs one timeout, not one each. A member proves its row fresh
+        // before it answers, so it is given its whole read budget rather
+        // than the shorter fast-forward timeout. A release before #4616 answers
         // 404 for a partition it does not project, so only a 200 counts.
         use futures_util::future::Either;
-        let mut probes: futures_util::stream::FuturesUnordered<_> =
-            std::iter::once(Either::Left(self.replica_instance_body(key)))
-                .chain(nodes.into_iter().map(|node| {
-                    Either::Right(async move {
-                        match self.forward_get(node, ReadKind::ProcessInstance, key).await {
-                            (200, Some(found)) => Some(found),
-                            _ => None,
-                        }
-                    })
-                }))
-                .collect();
+        let mut probes: futures_util::stream::FuturesUnordered<_> = std::iter::once(Either::Left(
+            within_replica_read_bound(self.replica_instance_body(key)),
+        ))
+        .chain(nodes.into_iter().map(|node| {
+            Either::Right(async move {
+                match self
+                    .forward_get_reached(
+                        node,
+                        ReadKind::ProcessInstance,
+                        key,
+                        survivor_probe_timeout(),
+                    )
+                    .await
+                {
+                    (200, Some(found), _) => Some(found),
+                    _ => None,
+                }
+            })
+        }))
+        .collect();
         while let Some(answer) = futures_util::StreamExt::next(&mut probes).await {
             if let Some(found) = answer {
                 return (200, Some(found));
@@ -256,16 +294,18 @@ impl ServerImpl {
         (status, body)
     }
 
-    /// [`forward_get`](Self::forward_get) that also tells whether `node`
-    /// was reached (it answered a status) or the transport failed.
+    /// [`forward_get`](Self::forward_get), waiting at most `timeout` for the
+    /// answer, that also tells whether `node` was reached (it answered a
+    /// status) or the transport failed.
     async fn forward_get_reached(
         &self,
         node: u32,
         kind: crate::falcon::ReadKind,
         key: u64,
+        timeout: std::time::Duration,
     ) -> (u16, Option<serde_json::Value>, bool) {
         match self.peer_link(node).await {
-            Ok(link) => match link.get_by_key(kind, key).await {
+            Ok(link) => match link.get_by_key_within(kind, key, timeout).await {
                 Ok(r) => (r.status, r.body, true),
                 Err(e) => (e.http_status(), None, false),
             },
@@ -422,10 +462,13 @@ impl ServerImpl {
         // engine, or the shard may be a former leader's. The fenced engine
         // answers, then proven promoted history for an evicted instance.
         if kind == ReadKind::ProcessInstance && self.remote_owner_of(key).is_some() {
-            let found = match self.replica_instance_body(key).await {
-                Some(found) => Some(found),
-                None => self.promoted_history_body(key).await,
-            };
+            let found = within_replica_read_bound(async {
+                match self.replica_instance_body(key).await {
+                    Some(found) => Some(found),
+                    None => self.promoted_history_body(key).await,
+                }
+            })
+            .await;
             return found.map_or((503, None), |b| (200, Some(b)));
         }
         let (status, body) = self.read_by_key_local(kind, key);

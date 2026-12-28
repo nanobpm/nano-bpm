@@ -4990,9 +4990,16 @@ impl Journal {
     ///
     /// `None` when no exporter is wired (nothing to wait for). A receiver whose
     /// sender is dropped (writer or exporter gone) reports an error: callers
-    /// must treat that as "not projected", never as settled.
+    /// must treat that as "not projected", never as settled. So does a fence
+    /// taken while exporting is hard-paused (#4706 review): the exporter would
+    /// hold it in memory until resume, so it is refused here, in the same
+    /// actor turn that reads the phase, instead of being enqueued.
     pub fn projection_fence(&self) -> Option<oneshot::Receiver<()>> {
         let (fence, rx) = oneshot::channel();
+        if self.engine.exporting_phase() == nanobpmn_engine_core::ExportingPhase::Paused {
+            let wired = self.shared_exporter.is_some() || self.exporter.is_some();
+            return wired.then_some(rx);
+        }
         self.enqueue_export_marker(ExportBatch::fence(fence))
             .then_some(rx)
     }
@@ -15533,6 +15540,32 @@ mod tests {
             Ok(()),
             "the exporter released the fence"
         );
+    }
+
+    /// #4706 review: a hard-paused exporter holds every marker until resume,
+    /// so a fence taken during the pause is refused, never enqueued: repeated
+    /// callers would otherwise grow the held suffix without any new write.
+    #[test]
+    fn projection_fence_is_refused_and_not_enqueued_while_hard_paused() {
+        use nanobpmn_engine_core::ExportingPhase;
+        let mut j = Journal::in_memory();
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        j.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        for (revision, phase, enqueued) in [
+            (1, ExportingPhase::Paused, false),
+            (2, ExportingPhase::SoftPaused, true),
+            (3, ExportingPhase::Paused, false),
+            (4, ExportingPhase::Exporting, true),
+        ] {
+            j.apply_synced(Command::SetExportingPhase { phase, revision })
+                .unwrap();
+            while rx.try_recv().is_ok() {}
+            let fence = j.projection_fence().expect("an exporter is wired");
+            assert_eq!(rx.try_recv().is_ok(), enqueued, "{phase:?}");
+            if !enqueued {
+                assert!(fence_outcome(fence).is_err(), "never 'projected'");
+            }
+        }
     }
 
     /// #2395: on the shared multi-partition writer the fence rides the

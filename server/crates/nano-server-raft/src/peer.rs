@@ -1209,12 +1209,20 @@ impl PeerLink {
     /// Forwards a GET-by-key read to the peer that owns the key's partition
     /// (query forwarding). The peer answers from its local read model.
     pub async fn get_by_key(&self, kind: ReadKind, key: u64) -> Result<PeerResult, PeerError> {
-        self.request_within(fast_forward_timeout(), |corr| ClientFrame::GetByKey {
-            corr,
-            kind,
-            key,
-        })
-        .await
+        self.get_by_key_within(kind, key, fast_forward_timeout())
+            .await
+    }
+
+    /// [`get_by_key`](Self::get_by_key) with an explicit deadline, for a read
+    /// the peer may take longer to answer than a fast forward.
+    pub async fn get_by_key_within(
+        &self,
+        kind: ReadKind,
+        key: u64,
+        timeout: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(timeout, |corr| ClientFrame::GetByKey { corr, kind, key })
+            .await
     }
 
     /// Carries one Raft RPC (AppendEntries/Vote/InstallSnapshot, serialized to

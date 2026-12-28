@@ -278,37 +278,32 @@ impl ServerImpl {
     /// evicts an ended instance once its shard has projected it, so the
     /// shard's history is then the only copy here. `None` unless the shard is
     /// proven to have projected through a leader-confirmed position taken
-    /// after the call and is still the current one; the whole proof is
-    /// bounded by [`ENGINE_HEALTH_PROBE_BOUND`].
+    /// after the call and is still the current one. The caller bounds the
+    /// whole answer ([`REPLICA_READ_BOUND`](crate::replica_read::REPLICA_READ_BOUND)).
     pub(crate) async fn promoted_history_body(&self, key: u64) -> Option<serde_json::Value> {
         let p = partition_of(key);
         if !self.projects_promoted_partition(p) {
             return None;
         }
         let part = self.raft.get(p)?;
-        let projected = async {
-            Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND))
-                .await
-                .ok()?;
-            // Under the projection lock the captured shard is the one the
-            // engine's exporter feeds: a rebind swaps both while holding it.
-            let (shard, fence) = {
-                let _guard = self.promoted.projecting().lock().await;
-                let shard = self.store.shard_for_partition(p)?;
-                let fence = crate::replica_read::bounded_engine_turn(part.sm_engine(), |j| {
-                    (!j.is_fenced()).then(|| j.projection_fence()).flatten()
-                })
-                .await
-                .ok()??;
-                (shard, fence)
-            };
-            // A dropped fence means the exporter is gone: not projected.
-            fence.await.ok()?;
-            Some(shard)
-        };
-        let shard = tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, projected)
+        Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND))
+            .await
+            .ok()?;
+        // Under the projection lock the captured shard is the one the
+        // engine's exporter feeds: a rebind swaps both while holding it.
+        let (shard, fence) = {
+            let _guard = self.promoted.projecting().lock().await;
+            let shard = self.store.shard_for_partition(p)?;
+            let fence = crate::replica_read::bounded_engine_turn(part.sm_engine(), |j| {
+                (!j.is_fenced()).then(|| j.projection_fence()).flatten()
+            })
             .await
             .ok()??;
+            (shard, fence)
+        };
+        // A dropped fence means the exporter is gone or hard-paused: not
+        // projected.
+        fence.await.ok()?;
         self.projected_history_row(p, &part, &shard, key)
     }
 

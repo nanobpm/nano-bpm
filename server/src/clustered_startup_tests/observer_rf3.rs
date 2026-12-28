@@ -5351,6 +5351,51 @@ async fn promoted_observer_never_answers_a_peer_from_a_stale_projection() {
         .await;
     assert_eq!(read(ended).await, (200, Some("TERMINATED".to_string())));
 
+    // A survivor asks over the peer link while the exporter is slower than
+    // the fast-forward timeout but within the answering member's budget.
+    let survivor = &nodes[1];
+    survivor.peers.heal_node(OBSERVER).await;
+    let delay = crate::peer::fast_forward_timeout() + std::time::Duration::from_millis(500);
+    assert!(delay < crate::replica_read::REPLICA_READ_BOUND);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wired = part
+        .sm_engine()
+        .with(move |j| {
+            let wired = j.exporter_sender();
+            j.set_exporter(tx, Arc::default());
+            wired
+        })
+        .await
+        .expect("an exporter is wired");
+    let slow = wired.0.clone();
+    std::thread::spawn(move || {
+        for batch in rx {
+            std::thread::sleep(delay);
+            if slow.send(batch).is_err() {
+                break;
+            }
+        }
+    });
+    let (status, body) = survivor.forward_instance_get(0, ended).await;
+    assert_eq!(status, 200, "a delayed exporter still answers a peer");
+    assert_eq!(body.expect("a body")["state"], "TERMINATED");
+    part.sm_engine()
+        .with(move |j| j.set_exporter(wired.0, wired.1))
+        .await;
+
+    // A hard-paused exporter holds every fence until it resumes, so a read
+    // enqueues none and answers at once.
+    let set_phase = async |phase, revision| {
+        part.propose_result(Command::SetExportingPhase { phase, revision }, now_millis())
+            .await
+            .expect("the phase commits");
+    };
+    set_phase(nanobpmn_engine_core::ExportingPhase::Paused, 1).await;
+    let paused = tokio::time::timeout(std::time::Duration::from_secs(2), read(ended)).await;
+    assert_eq!(paused, Ok((503, None)), "no fence waits behind the pause");
+    set_phase(nanobpmn_engine_core::ExportingPhase::Exporting, 2).await;
+    assert_eq!(read(ended).await, (200, Some("TERMINATED".to_string())));
+
     // A shard replaced or retired after it was fenced serves nothing.
     let fresh = Arc::new(ReadStore::open(None).expect("a fresh shard"));
     observer.store.replace_shard(0, fresh).expect("replaced");
