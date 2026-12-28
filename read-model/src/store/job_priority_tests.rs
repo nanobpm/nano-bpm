@@ -166,14 +166,14 @@ fn an_upgraded_store_fills_live_jobs_and_leaves_ended_ones_unknown() {
     store
         .export(&[&created(1, 5), &created(2, 5), &completed(2)])
         .unwrap();
-    // Wind it back to v56: the column did not exist.
+    // Wind it back to v57: the column did not exist.
     store
         .conn
         .lock()
         .unwrap()
         .execute_batch(
             "UPDATE jobs SET priority = NULL; \
-             UPDATE meta SET v = 56 WHERE k = 'schema_version';",
+             UPDATE meta SET v = 57 WHERE k = 'schema_version';",
         )
         .unwrap();
     drop(store);

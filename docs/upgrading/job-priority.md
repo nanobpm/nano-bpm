@@ -18,7 +18,7 @@ The full behaviour is in
 - **`zeebe:priorityDefinition` on a job-based element is deprecated.** It still
   works and logs a warning at deploy. Replace it with
   `zeebe:jobPriorityDefinition`; Camunda reads the old one on user tasks only.
-- **The read model gains a `priority` column** (schema version 57). Live jobs are
+- **The read model gains a `priority` column** (schema version 58). Live jobs are
   filled in at the first start. Jobs that already ended have no stored priority:
   search returns 0 for them, sorts them last by `priority` in both directions,
   and a `priority` filter does not match them.
