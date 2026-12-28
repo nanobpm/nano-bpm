@@ -224,6 +224,7 @@ impl Engine {
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
             scope_teardown_stage_cleanup: true,
+            adhoc_terminated_tool_release: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,

@@ -24,6 +24,8 @@ Each change that needs operator action has its own page under
 [`docs/upgrading/`](upgrading/), so parallel changes do not collide in one
 file. Add a new page there and link it here, newest first.
 
+- [Cluster version 25: embedded sub-process tools in a nested ad-hoc sub-process (#4729)](upgrading/cluster-version-25.md)
+- [Cluster version 24: compensation inside an ad-hoc sub-process (#4730)](upgrading/cluster-version-24.md)
 - [Moving a single node to a new host or release with a standby (#4333)](upgrading/standby-go-live.md)
 - [Cold-job backlog move after upgrading a large job history (#4322)](upgrading/cold-job-backlog.md)
 - [Cluster version 22: ad-hoc sub-process output mappings (#4222)](upgrading/cluster-version-22.md)

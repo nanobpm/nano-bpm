@@ -126,12 +126,20 @@ function harnessFixture({ bigFeatureFile = false } = {}) {
   writeFileSync(feat, 'const F: &[&str] = &["feat-x"];\n' + pad);
   git("commit", "-qam", "new");
   git("tag", "v0.2.0");
+  // The published releases: the harness refreshes its tags from here.
+  const origin = mkdtempSync(resolve(tmpdir(), "ub-origin-"));
+  execFileSync("git", ["init", "-q", "--bare", origin]);
+  git("remote", "add", "origin", origin);
+  git("push", "-q", "--tags", "origin");
   const sh = resolve(dir, "scripts/upgrade-harness.sh");
   const run = (args, newVersion) => spawnSync("bash", [sh, ...args], {
     env: { ...process.env, NANO_UPGRADE_NEW_VERSION: newVersion, NANO_UPGRADE_FEATURE: "feat-x" },
     encoding: "utf8",
   });
-  return { dir, run, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  const cleanup = () => {
+    for (const d of [dir, origin]) rmSync(d, { recursive: true, force: true });
+  };
+  return { dir, origin, run, cleanup };
 }
 
 test("old-ref returns a compatible feature-lacking tag", () => {
@@ -211,6 +219,148 @@ test("NANO_UPGRADE_ALLOW_UNRELEASED falls back to the newest base commit lacking
   } finally { f.cleanup(); }
 });
 
+test("standby-ref follows the published release, not HEAD's version (#4335)", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+    const src = resolve(f.dir, "server/src/standby/handover.rs");
+    const missing = f.run(["standby-ref"], "0.2.0");
+    assert.notEqual(missing.status, 0, "a HEAD without the marker fails closed");
+    assert.match(missing.stderr, /update the standby source marker/);
+
+    mkdirSync(dirname(src), { recursive: true });
+    writeFileSync(src, 'const DRAIN_PATH: &str = "/standby/v1/handover/drain";\n' + "// pad\n".repeat(100_000));
+    git("add", "-A");
+    git("commit", "-qm", "the source side");
+    // The release PR bumps HEAD to 0.3.0 while v0.2.0 is still the newest
+    // published release: skip and say why, before building anything.
+    for (const args of [["standby-ref"], ["standby-run", resolve(f.dir, "out")]]) {
+      const r = f.run(args, "0.3.0");
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, "");
+      assert.match(r.stderr, /newest release v0\.2\.0 has no standby source side yet/);
+    }
+    assert.ok(!existsSync(resolve(f.dir, "out")));
+
+    // Tagged in this clone only: not a release, so HEAD is never its own source.
+    git("tag", "v0.3.0");
+    const local = f.run(["standby-ref"], "0.3.0");
+    assert.equal(local.status, 0, local.stderr);
+    assert.equal(local.stdout, "");
+    assert.match(local.stderr, /newest release v0\.2\.0 has no standby source side yet/);
+
+    // Published, but still HEAD itself: not an older build, so not a source.
+    git("push", "-q", "origin", "v0.3.0");
+    const same = f.run(["standby-ref"], "0.3.0");
+    assert.equal(same.status, 0, same.stderr);
+    assert.equal(same.stdout, "");
+
+    // The next commit has a source, across a boundary too.
+    git("commit", "-q", "--allow-empty", "-m", "after the release");
+    const r = f.run(["standby-ref"], "0.3.0");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "v0.3.0");
+
+    // No release tags (a shallow clone) is an error, never a skip.
+    git("tag", "-d", "v0.1.0", "v0.2.0", "v0.3.0");
+    git("push", "-q", "origin", ":v0.1.0", ":v0.2.0", ":v0.3.0");
+    const none = f.run(["standby-ref"], "0.3.0");
+    assert.notEqual(none.status, 0);
+    assert.match(none.stderr, /no release tag older than HEAD in its history/);
+  } finally { f.cleanup(); }
+});
+
+test("a failed tag refresh is an error, never a skip or a stale release", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+    // Everything each command looks for in HEAD, and not in the newest tag.
+    const add = (path, text) => {
+      mkdirSync(dirname(resolve(f.dir, path)), { recursive: true });
+      writeFileSync(resolve(f.dir, path), text);
+    };
+    add("engine-core/src/event.rs", "pub enum Event {\n    Old,\n}\n");
+    git("add", "-A");
+    git("commit", "-qm", "events");
+    git("tag", "v0.2.1");
+    add("engine-core/src/event.rs", "pub enum Event {\n    Old,\n    EnforcementPolicyFenced,\n}\n");
+    add("server/src/standby/handover.rs", 'const DRAIN_PATH: &str = "/standby/v1/handover/drain";\n');
+    git("add", "-A");
+    git("commit", "-qm", "the source side");
+    // Published, but this clone has not seen the tag yet.
+    git("tag", "v0.3.0");
+    git("push", "-q", "--tags", "origin");
+    git("tag", "-d", "v0.3.0");
+    git("commit", "-q", "--allow-empty", "-m", "after the release");
+
+    const refs = [["old-ref", "feat-y"], ["tls-ref"], ["downgrade-ref"], ["standby-ref"]];
+    git("remote", "set-url", "origin", resolve(f.dir, "no-such-origin"));
+    for (const args of [...refs, ["standby-run", resolve(f.dir, "out")]]) {
+      const r = f.run(args, "0.3.0");
+      assert.notEqual(r.status, 0, `${args[0]} trusted stale tags: ${r.stdout}${r.stderr}`);
+      assert.equal(r.stdout, "", args[0]);
+      assert.match(r.stderr, /could not refresh the release tags/, args[0]);
+      assert.doesNotMatch(r.stderr, /::notice::/, args[0]);
+    }
+    assert.ok(!existsSync(resolve(f.dir, "out")));
+
+    // The same clone, once it can refresh, finds the published release.
+    git("remote", "set-url", "origin", f.origin);
+    const r = f.run(["standby-ref"], "0.3.0");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "v0.3.0");
+    for (const args of refs) {
+      const ok = f.run(args, "0.3.0");
+      assert.equal(ok.status, 0, `${args[0]}: ${ok.stderr}`);
+    }
+  } finally { f.cleanup(); }
+});
+
+test("no command chooses a tag that origin does not have", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+    const add = (path, text) => {
+      mkdirSync(dirname(resolve(f.dir, path)), { recursive: true });
+      writeFileSync(resolve(f.dir, path), text);
+    };
+    add("engine-core/src/event.rs", "pub enum Event {\n    Old,\n}\n");
+    add("server/src/standby/handover.rs", 'const DRAIN_PATH: &str = "/standby/v1/handover/drain";\n');
+    git("add", "-A");
+    git("commit", "-qm", "a release every command accepts");
+    git("tag", "v0.2.1");
+    git("push", "-q", "origin", "v0.2.1");
+    // The same content under a newer tag that was never pushed.
+    git("commit", "-q", "--allow-empty", "-m", "unpublished");
+    git("tag", "v0.2.2");
+    add("engine-core/src/event.rs", "pub enum Event {\n    Old,\n    EnforcementPolicyFenced,\n}\n");
+    git("commit", "-qam", "HEAD");
+
+    const refs = [["old-ref", "feat-y"], ["tls-ref"], ["downgrade-ref"], ["standby-ref"]];
+    for (const [when, want] of [["before", "v0.2.1"], ["after", "v0.2.2"]]) {
+      if (when === "after") git("push", "-q", "origin", "v0.2.2");
+      for (const args of refs) {
+        const r = f.run(args, "0.2.5");
+        assert.equal(r.status, 0, `${args[0]}: ${r.stderr}`);
+        assert.equal(r.stdout.trim(), want, `${args[0]} ${when} v0.2.2 is published`);
+      }
+    }
+  } finally { f.cleanup(); }
+});
+
+test("the harness lists release tags from origin only, in one place", () => {
+  const sh = readFileSync(resolve(root, "scripts/upgrade-harness.sh"), "utf8");
+  assert.doesNotMatch(sh, /\btag (--list|-l)\b/);
+  assert.equal(sh.match(/ls-remote --/g)?.length, 1);
+});
+
+test("the marker standby-ref looks for is in this tree", () => {
+  const sh = readFileSync(resolve(root, "scripts/upgrade-harness.sh"), "utf8");
+  const path = /^STANDBY_SRC=(.+)$/m.exec(sh)[1];
+  const mark = /^STANDBY_MARK='(.+)'$/m.exec(sh)[1];
+  assert.ok(readFileSync(resolve(root, path), "utf8").includes(mark));
+});
+
 test("a crashing boundary helper fails closed (never reads as 'no boundary')", () => {
   const f = harnessFixture();
   try {
@@ -280,6 +430,7 @@ test("a tag carrying the feature is never misread as lacking it (SIGPIPE under p
     writeFileSync(feat, 'const F: &[&str] = &["feat-x"];\n' + "// filler\n".repeat(400_000));
     git("commit", "-qam", "big");
     git("tag", "v0.2.1");
+    git("push", "-q", "origin", "v0.2.1");
     for (let i = 0; i < 5; i++) {
       const r = f.run(["old-ref"], "0.2.5");
       assert.equal(r.status, 0, r.stderr);
@@ -299,6 +450,7 @@ for (const what of ["blob", "tree"]) {
       writeFileSync(resolve(f.dir, featRel), 'const F: &[&str] = &["feat-x"]; // unique\n');
       git("commit", "-qam", "unique");
       git("tag", "v0.2.1");
+      git("push", "-q", "origin", "v0.2.1");
       const oid = what === "blob"
         ? git("rev-parse", `v0.2.1:${featRel}`).trim()
         : git("rev-parse", `v0.2.1:${dirname(featRel)}`).trim();
@@ -344,7 +496,10 @@ test("go-live-ref takes the newest release with go-live, else the commit that ad
       git("commit", "-qm", text);
       return git("rev-parse", "HEAD").trim();
     };
+    // Only a tag that origin has is a release.
+    const publish = () => git("push", "-q", "--tags", "origin");
     const ref = () => {
+      publish();
       const r = f.run(["go-live-ref"], "0.3.0");
       assert.equal(r.status, 0, r.stderr);
       return r.stdout.trim();
@@ -397,7 +552,10 @@ test("go-live-ref never resolves to HEAD itself (#4568)", () => {
     git("commit", "-qm", "added");
     // HEAD is the commit that added go-live, tagged or not: no older build has it.
     for (const tag of [null, "v0.2.1"]) {
-      if (tag) git("tag", tag);
+      if (tag) {
+        git("tag", tag);
+        git("push", "-q", "origin", tag);
+      }
       const r = f.run(["go-live-ref"], "0.3.0");
       assert.notEqual(r.status, 0, `resolved to ${r.stdout}`);
       assert.equal(r.stdout, "");
@@ -433,6 +591,7 @@ test("go-live-ref skips builds that speak the older go-live messages, also after
     // Has go-live, but it lacks the history comparison (#4608).
     const older = commit("server/src/standby/handover.rs", "first go-live");
     git("tag", "v0.2.1");
+    git("push", "-q", "origin", "v0.2.1");
     git("branch", "feature");
     const added = commit("server/src/standby/history_check.rs", "new messages");
     git("checkout", "-q", "feature");
@@ -473,12 +632,15 @@ test("no older build is chosen when Git cannot list or place the candidates (#45
     const event = "engine-core/src/event.rs";
     write(seglog, "// none\n");
     write(event, "pub enum Event {\n    Other,\n}\n");
+    write("engine-core/src/model.rs", "// none\n");
     write("server/Cargo.toml", '[package]\nversion = "0.2.1"\n');
     git("add", "-A");
     git("commit", "-qm", "a release without the features");
     git("tag", "v0.2.1");
+    git("push", "-q", "origin", "v0.2.1");
     write(seglog, "const STAGED_BASE_PREFIX: &str = \"\";\n");
     write(event, "pub enum Event {\n    EnforcementPolicyFenced,\n}\n");
+    write("engine-core/src/model.rs", "Compensating(\n");
     write("server/src/standby/history_check.rs", "added");
     git("add", "-A");
     git("commit", "-qm", "all features");
@@ -510,12 +672,12 @@ exec "${real}" "$@"
       assert.equal(r.stdout, "", `${cmd} without ${failing}`);
       assert.ok(r.stderr.includes(`fatal: ${failing} is broken`), `${cmd}: ${r.stderr}`);
     };
-    for (const cmd of ["old-ref", "tls-ref", "downgrade-ref", "adoption-ref", "go-live-ref"]) {
+    for (const cmd of ["old-ref", "tls-ref", "downgrade-ref", "adoption-ref", "adhoc-ref", "go-live-ref"]) {
       // The control: it resolves with a git that works. v0.1.0 lacks feat-x.
       const ok = run(cmd, "none", cmd === "old-ref" ? "0.1.5" : "0.2.5");
       assert.equal(ok.status, 0, `${cmd}: ${ok.stderr}`);
       assert.notEqual(ok.stdout, "", cmd);
-      for (const failing of ["tag", "merge-base"]) refused(cmd, failing, run(cmd, failing));
+      for (const failing of ["ls-remote", "fetch", "merge-base"]) refused(cmd, failing, run(cmd, failing));
     }
     // The unreleased fallback of `old-ref` lists commits instead of tags.
     refused("old-ref", "rev-list", run("old-ref", "rev-list"));
@@ -537,8 +699,8 @@ test("no scenario accepts an explicit REF that is HEAD itself (#4568)", () => {
     const out = resolve(f.dir, "out");
     for (const cmd of ["go-live-run", "downgrade-run", "tls-run", "run", "build-old"]) {
       for (const ref of ["HEAD", git("rev-parse", "HEAD").trim(), "v0.2.1", "v0.2.2"]) {
-        // The adoption release of `downgrade-run`: the fixture has no source to derive it from.
-        const more = cmd === "downgrade-run" ? ["v0.1.0"] : [];
+        // The other releases of `downgrade-run`: the fixture has no source to derive them from.
+        const more = cmd === "downgrade-run" ? ["v0.1.0", "v0.1.0"] : [];
         const r = f.run([cmd, out, ref, ...more], "0.2.5");
         assert.notEqual(r.status, 0, `${cmd} ${ref}`);
         assert.match(r.stderr, /is HEAD itself/, `${cmd} ${ref}`);
@@ -602,8 +764,8 @@ test("CI caches the old binary by commit, not by a tag that can move (#4568)", (
   assert.ok(keys?.length >= 4);
   for (const key of keys) {
     assert.match(key, /steps\.old\.outputs\.commit \}\}$/);
-    // The downgrade job caches a second binary: its part is a commit too.
-    for (const [, part] of key.matchAll(/steps\.old\.outputs\.(\w+)/g)) assert.match(part, /^(adoption_)?commit$/);
+    // The downgrade job caches three binaries: each part is a commit.
+    for (const [, part] of key.matchAll(/steps\.old\.outputs\.(\w+)/g)) assert.match(part, /^((adoption|adhoc)_)?commit$/);
   }
   assert.equal(yml.match(/echo "commit=\$commit" >> "\$GITHUB_OUTPUT"/g)?.length, keys.length, "each job sets it");
 });

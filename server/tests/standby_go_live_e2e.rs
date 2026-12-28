@@ -31,7 +31,7 @@ mod power_loss;
 mod server_guard;
 mod standby_write_pause;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -58,7 +58,14 @@ const SECRET: &str = "go-live-e2e-secret-0123456789abcdef";
 /// load needs many: no request then limits how much load a test may take.
 const PAGE: usize = 100;
 const LEADER: &str = "http://new.example.com";
+/// How long a drained source waits for its fence before it serves again, and
+/// a standby for the drain.
+const DRAIN_TIMEOUT: &str = "NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS";
 const CRASH: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
+/// No periodic snapshot, so only the go-live's checkpoints move events out of
+/// the hot journal, and [`whole_journal`] finds them all, however slowly a test
+/// ran.
+const WHOLE_JOURNAL: (&str, &str) = ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "0");
 
 /// A source's and a standby's directories, removed at the end.
 struct Pair {
@@ -98,6 +105,27 @@ impl Pair {
         }
     }
 
+    /// A pair whose source is written to throughout the go-live. A busy source
+    /// can outrun the standby on a slow machine, so [`Pair::go_live_under_load`]
+    /// lets no lag delay the drain. The paused source then waits for the whole
+    /// backlog, and may not give up after its default 30 s.
+    fn under_load(tag: &str, source_bin: Option<PathBuf>) -> Self {
+        let mut pair = Self::with_source(tag, source_bin);
+        pair.env = vec![(DRAIN_TIMEOUT.into(), "600000".into())];
+        pair
+    }
+
+    /// The go-live of a pair [`Pair::under_load`].
+    fn go_live_under_load(&self) -> Command {
+        assert!(
+            self.shared_env().any(|(k, _)| k == DRAIN_TIMEOUT),
+            "an unbounded lag needs a source that waits for it: use Pair::under_load"
+        );
+        let mut args = vec!["--new-leader", LEADER, "--ready-ms", "50"];
+        args.extend(["--max-lag-events", "100000000"]);
+        self.command("go-live", &args, &[])
+    }
+
     fn source_dir(&self) -> PathBuf {
         self.root.join("source")
     }
@@ -117,9 +145,18 @@ impl Pair {
     }
 
     fn try_source_on(&self, dir: &Path, env: &[(&str, &str)]) -> Result<Node, String> {
-        self.with_source_env(env, |all| {
-            Node::try_boot(self.source_bin.as_deref(), dir, all)
-        })
+        self.try_source_within(dir, env, BUDGET)
+    }
+
+    /// [`Pair::try_source_on`] that may take `budget` to start.
+    fn try_source_within(
+        &self,
+        dir: &Path,
+        env: &[(&str, &str)],
+        budget: Duration,
+    ) -> Result<Node, String> {
+        let bin = self.source_bin.as_deref();
+        self.with_source_env(env, |all| Node::try_boot(bin, dir, all, budget))
     }
 
     /// Calls `run` with the settings of a source, and `env`.
@@ -275,6 +312,8 @@ struct Node {
     child: Option<ServerGuard>,
     ports: std::sync::mpsc::Receiver<u16>,
     port: u16,
+    /// How long one start may take.
+    budget: Duration,
     /// What the server printed to stdout so far.
     log: Log,
     /// What the server wrote to stderr so far.
@@ -332,35 +371,43 @@ impl Node {
     }
 
     fn boot(data: &Path, env: &[(&str, &str)]) -> Self {
-        Self::boot_with(None, data, env)
+        Self::boot_with(None, data, env, BUDGET)
     }
 
-    fn boot_with(bin: Option<&Path>, data: &Path, env: &[(&str, &str)]) -> Self {
-        Self::try_boot(bin, data, env).unwrap_or_else(|why| panic!("{why}"))
+    /// [`Node::boot`] with the server binary `bin`, or this build for `None`,
+    /// which may take `budget` to start.
+    fn boot_with(bin: Option<&Path>, data: &Path, env: &[(&str, &str)], budget: Duration) -> Self {
+        Self::try_boot(bin, data, env, budget).unwrap_or_else(|why| panic!("{why}"))
     }
 
     /// Starts a server and waits until it answers. The error says what the
     /// wait last saw, whether the server still runs, and what it wrote.
-    fn try_boot(bin: Option<&Path>, data: &Path, env: &[(&str, &str)]) -> Result<Self, String> {
-        let mut node = Self::start(Self::command(bin, data, env));
+    fn try_boot(
+        bin: Option<&Path>,
+        data: &Path,
+        env: &[(&str, &str)],
+        budget: Duration,
+    ) -> Result<Self, String> {
+        let mut node = Self::start(Self::command(bin, data, env), budget);
         node.port = node.next_port("the server listens")?;
         let started = Instant::now();
         loop {
-            let last = match ask(node.port, "GET", "/v2/topology", "", BUDGET) {
+            let last = match ask(node.port, "GET", "/v2/topology", "", budget) {
                 Ok((status, _)) if status != 404 => return Ok(node),
                 Ok((status, _)) => format!("status {status}"),
                 Err(e) => e.to_string(),
             };
             // A server that is gone never answers: do not wait for it.
-            if node.has_exited() || started.elapsed() >= BUDGET {
+            if node.has_exited() || started.elapsed() >= budget {
                 return Err(node.report("the server answers", &last));
             }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
-    /// Spawns `command` and collects what it writes.
-    fn start(mut command: Command) -> Self {
+    /// Spawns `command`, which may take `budget` per start, and collects what
+    /// it writes.
+    fn start(mut command: Command, budget: Duration) -> Self {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = ServerGuard::new(command.spawn().expect("spawn the server"));
         let stderr = Arc::new(Mutex::new(String::new()));
@@ -382,6 +429,7 @@ impl Node {
             child: Some(child),
             ports,
             port: 0,
+            budget,
             log,
             stderr,
             stderr_end,
@@ -390,7 +438,7 @@ impl Node {
 
     fn next_port(&mut self, what: &str) -> Result<u16, String> {
         self.ports
-            .recv_timeout(BUDGET)
+            .recv_timeout(self.budget)
             .map_err(|e| self.report(what, &format!("no port reported ({e})")))
     }
 
@@ -444,12 +492,67 @@ impl Node {
     }
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+fn until(what: &str, done: impl FnMut() -> bool) {
+    until_within(BUDGET, what, done);
+}
+
+fn until_within(budget: Duration, what: &str, mut done: impl FnMut() -> bool) {
     let started = Instant::now();
     while !done() {
-        assert!(started.elapsed() < BUDGET, "{what}");
+        assert!(started.elapsed() < budget, "{what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A background thread that never outlives its test: it is told to stop and
+/// joined when this is dropped, so also when an assertion of the test fails.
+struct Background<T> {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<T>>,
+}
+
+impl<T: Send + 'static> Background<T> {
+    /// Runs `work`, which returns soon after the flag it is given is set.
+    fn start(work: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        Self {
+            stop,
+            thread: Some(std::thread::spawn(move || work(&flag))),
+        }
+    }
+
+    /// Stops the thread and returns its result; its panic fails the test.
+    fn finish(mut self) -> T {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+impl<T> Drop for Background<T> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn a_failed_test_leaves_no_background_thread() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&ended);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _load = Background::start(move |stop| {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            seen.store(true, Ordering::Relaxed);
+        });
+        panic!("expected: an assertion of the test fails");
+    }));
+    assert!(failed.is_err());
+    assert!(ended.load(Ordering::Relaxed), "the thread was detached");
 }
 
 /// Why a request got no usable answer.
@@ -478,6 +581,7 @@ impl std::fmt::Display for NoAnswer {
     }
 }
 
+/// The status and the raw answer; `None` when no whole answer arrived.
 fn request(port: u16, method: &str, path: &str, body: &str) -> Option<(u16, String)> {
     ask(port, method, path, body, BUDGET).ok()
 }
@@ -520,19 +624,67 @@ fn ask(
     }
 }
 
-/// What `raw` lacks to be a whole answer: the end of its headers, or some of
-/// the body its `Content-Length` announces.
+/// What `raw` lacks to be a whole answer, by the framing it declares: the end
+/// of its headers, its last chunk, or some of the body its `Content-Length`
+/// announces.
 fn missing_part(raw: &[u8]) -> Option<String> {
     let Some(head) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Some("no end of the headers".to_string());
     };
-    let got = raw.len() - (head + 4);
-    let length: usize = String::from_utf8_lossy(&raw[..head])
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse().ok())?;
+    let body = &raw[head + 4..];
+    let headers = String::from_utf8_lossy(&raw[..head]);
+    let header = |name: &str| {
+        headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    };
+    if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        let ended = body.ends_with(b"0\r\n\r\n");
+        return (!ended).then(|| "no last chunk".to_string());
+    }
+    let length: usize = header("content-length")?.parse().ok()?;
+    let got = body.len();
     (got < length).then(|| format!("{got} of {length} body bytes"))
+}
+
+/// A server that restarts under a request acknowledged nothing: no answer,
+/// or part of one, is `None`, never a panic of the worker that asked.
+#[test]
+fn a_cut_off_answer_acknowledges_nothing() {
+    for (answer, acknowledged) in [
+        ("", None),
+        ("HTTP/1.1 204 No Con", None),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"a\"", None),
+        (
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"a\"",
+            None,
+        ),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", Some(200)),
+        ("HTTP/1.1 204 No Content\r\n\r\n", Some(204)),
+    ] {
+        let [port] = ports::reserve_ports();
+        // port-owner: the `served` thread, until it answered. The port is leased,
+        // so no other test answers on it afterwards.
+        let server = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            // The whole request, so the close is not a reset.
+            let mut got = Vec::new();
+            let mut buf = [0; 1024];
+            while !got.ends_with(b"\r\n\r\n{}") {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "the request was cut off");
+                got.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(answer.as_bytes()).unwrap();
+        });
+        assert_eq!(complete(port, "1"), acknowledged, "{answer:?}");
+        served.join().unwrap();
+        // Nothing listens any more.
+        assert_eq!(complete(port, "1"), None);
+    }
 }
 
 fn json(raw: &str) -> serde_json::Value {
@@ -579,22 +731,19 @@ fn add_new(acked: &mut BTreeSet<String>, keys: impl IntoIterator<Item = String>)
     }
 }
 
-/// Background threads that create instances until they are stopped. A test that
-/// fails before it stops them does so on unwind, so none outlives its test.
+/// [`Background`] threads that create instances until they are stopped.
 struct Writers {
-    stop: Arc<AtomicBool>,
     created: Arc<AtomicU64>,
-    threads: Vec<JoinHandle<BTreeSet<String>>>,
+    threads: Vec<Background<BTreeSet<String>>>,
 }
 
 impl Writers {
     fn start(n: usize, port: u16, process: &'static str, pause: Duration) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
         let created = Arc::new(AtomicU64::new(0));
         let threads = (0..n)
             .map(|_| {
-                let (stop, created) = (Arc::clone(&stop), Arc::clone(&created));
-                std::thread::spawn(move || {
+                let created = Arc::clone(&created);
+                Background::start(move |stop| {
                     let mut keys = BTreeSet::new();
                     while !stop.load(Ordering::Relaxed) {
                         // No answer or a 503 is the pause, or the fence.
@@ -608,31 +757,17 @@ impl Writers {
                 })
             })
             .collect();
-        Self {
-            stop,
-            created,
-            threads,
-        }
+        Self { created, threads }
     }
 
     /// Stops them, and returns the keys of every acknowledged create.
-    fn stop(mut self) -> BTreeSet<String> {
-        self.stop.store(true, Ordering::Relaxed);
+    fn stop(self) -> BTreeSet<String> {
         let mut acked = BTreeSet::new();
-        // One at a time: if a writer failed, `drop` still joins the others.
-        while let Some(thread) = self.threads.pop() {
-            add_new(&mut acked, thread.join().unwrap());
+        // If a writer failed, dropping the others still joins them.
+        for thread in self.threads {
+            add_new(&mut acked, thread.finish());
         }
         acked
-    }
-}
-
-impl Drop for Writers {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
     }
 }
 
@@ -782,34 +917,73 @@ fn hands_out_one_job_each(node: Node, dir: &Path, acked: &BTreeSet<String>) {
     holds_one_job_each(dir, acked, Others::None);
 }
 
-fn complete(port: u16, job: &str) -> u16 {
+/// The answer to a job completion; `None` when there was none, for example
+/// because the server restarted.
+fn complete(port: u16, job: &str) -> Option<u16> {
     let path = format!("/v2/jobs/{job}/completion");
-    request(port, "POST", &path, "{}").unwrap().0
+    request(port, "POST", &path, "{}").map(|(status, _)| status)
+}
+
+/// What a search lists over all its pages, and the count it reports.
+struct Found {
+    keys: Vec<String>,
+    total: u64,
+    /// The count is capped: more match than it says.
+    more: bool,
+}
+
+/// Every instance the search API lists for `filter`, `limit` per page.
+fn search_instances(port: u16, filter: &serde_json::Value, limit: usize) -> Found {
+    let mut found = Found {
+        keys: Vec::new(),
+        total: 0,
+        more: false,
+    };
+    let mut page = serde_json::json!({ "limit": limit });
+    for first in std::iter::once(true).chain(std::iter::repeat(false)) {
+        let body = serde_json::json!({ "filter": filter, "page": page }).to_string();
+        let path = "/v2/process-instances/search";
+        let (status, raw) = request(port, "POST", path, &body).unwrap();
+        assert_eq!(status, 200, "{raw}");
+        let v = json(&raw);
+        if first {
+            found.total = v["page"]["totalItems"].as_u64().unwrap();
+            found.more = v["page"]["hasMoreTotalItems"].as_bool().unwrap_or(false);
+        }
+        let items = v["items"].as_array().unwrap();
+        let keys = items.iter().map(|i| &i["processInstanceKey"]);
+        found
+            .keys
+            .extend(keys.map(|k| k.as_str().unwrap().to_string()));
+        let Some(end) = v["page"]["endCursor"].as_str() else {
+            break;
+        };
+        if items.is_empty() {
+            break;
+        }
+        assert_ne!(page["after"], *end, "the same page again: {raw}");
+        page = serde_json::json!({ "limit": limit, "after": end });
+    }
+    found
 }
 
 /// The instances the search API lists, one entry per listed item.
 fn searched(port: u16) -> Vec<String> {
-    search(port, "{}")
+    search_instances(port, &serde_json::json!({}), PAGE).keys
 }
 
-/// Every instance that matches `filter`, page by page in key order.
-fn search(port: u16, filter: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut after = serde_json::Value::Null;
-    loop {
-        let body = format!(r#"{{"filter":{filter},"page":{{"limit":{PAGE},"after":{after}}}}}"#);
-        let (status, raw) = request(port, "POST", "/v2/process-instances/search", &body).unwrap();
-        assert_eq!(status, 200, "{raw}");
-        let page = json(&raw);
-        let items = page["items"].as_array().unwrap();
-        if items.is_empty() {
-            return found;
-        }
-        let key = |i: &serde_json::Value| i["processInstanceKey"].as_str().unwrap().to_string();
-        found.extend(items.iter().map(key));
-        let next = page["page"]["endCursor"].clone();
-        assert!(next.is_string() && next != after, "no next page: {raw}");
-        after = next;
+/// A search helper that stopped at its first page would miss instances.
+#[test]
+fn the_search_helper_reads_every_page() {
+    let pair = Pair::new("pages");
+    let source = pair.source(&[]);
+    let acked = create_n(source.port, 7);
+    holds_all(source.port, &acked);
+    for limit in [1, 3, 7, 8] {
+        let found = search_instances(source.port, &serde_json::json!({}), limit);
+        assert_eq!(found.keys.len(), 7, "limit {limit}: each listed once");
+        assert_eq!(found.keys.into_iter().collect::<BTreeSet<_>>(), acked);
+        assert_eq!((found.total, found.more), (7, false));
     }
 }
 
@@ -911,23 +1085,24 @@ fn writers_end_with_a_failing_test() {
     // A closed port: every create fails at once.
     let [port] = ports::reserve_ports::<1>();
     let writers = Writers::start(3, port, "demo", Duration::from_millis(5));
-    let stop = Arc::clone(&writers.stop);
+    let created = Arc::clone(&writers.created);
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _writers = writers;
         panic!("the test fails");
     }));
     assert!(failed.is_err());
-    assert_eq!(Arc::strong_count(&stop), 1, "a writer still runs");
+    assert_eq!(Arc::strong_count(&created), 1, "a writer still runs");
 }
 
 /// A writer that failed fails the test, and the others are still joined.
 #[test]
 fn a_failed_writer_does_not_leave_the_others_running() {
-    let stop = Arc::new(AtomicBool::new(false));
-    let failing = || std::thread::spawn(|| panic!("a writer fails"));
+    let running = Arc::new(());
+    let failing = || Background::start(|_| panic!("a writer fails"));
     let slow = {
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
+        let running = Arc::clone(&running);
+        Background::start(move |stop| {
+            let _running = running;
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -937,22 +1112,20 @@ fn a_failed_writer_does_not_leave_the_others_running() {
         })
     };
     let writers = Writers {
-        stop: Arc::clone(&stop),
         created: Arc::default(),
         // Whichever end is joined first, a failed one comes before the slow one.
         threads: vec![failing(), slow, failing()],
     };
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writers.stop()));
     assert!(failed.is_err());
-    assert_eq!(Arc::strong_count(&stop), 1, "a writer still runs");
+    assert_eq!(Arc::strong_count(&running), 1, "a writer still runs");
 }
 
 /// Two writers that were given one key fail the test: one create is lost.
 #[test]
 fn a_key_given_to_two_writers_is_not_counted_once() {
-    let writer = || std::thread::spawn(|| BTreeSet::from(["1".to_string()]));
+    let writer = || Background::start(|_| BTreeSet::from(["1".to_string()]));
     let writers = Writers {
-        stop: Arc::default(),
         created: Arc::default(),
         threads: vec![writer(), writer()],
     };
@@ -1101,7 +1274,7 @@ fn a_report_waits_for_the_stderr_of_a_dead_server() {
     command
         .args(["-c", "(sleep 1; echo the reason >&2) & exit 2"])
         .process_group(0);
-    let mut node = Node::start(command);
+    let mut node = Node::start(command, BUDGET);
     until("it ends", || node.has_exited());
     let why = node.report("it answers", "nothing");
     assert!(why.contains("ended with exit status: 2"), "{why}");
@@ -1209,14 +1382,14 @@ fn a_request_without_an_answer_says_why() {
 /// collide, search results match, and the old source stays fenced.
 #[test]
 fn a_go_live_under_load_moves_everything_once() {
-    let pair = Pair::new("load");
+    let pair = Pair::under_load("load", None);
     go_live_under_load(&pair, true);
 }
 
 /// `same_schema`: both sides are one build, so their read models are equal
 /// row for row. A newer standby may have migrated its own.
 fn go_live_under_load(pair: &Pair, same_schema: bool) {
-    let mut source = pair.source(&[]);
+    let mut source = pair.source(&[WHOLE_JOURNAL]);
     let mut acked = create_n(source.port, 30);
     pair.attach();
     let mut jobs = activate(source.port, 10, 600_000);
@@ -1229,17 +1402,7 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     until("a background create is acknowledged", || {
         writers.created.load(Ordering::Relaxed) > 0
     });
-    // The writers never let up, and on a slow machine they outrun the standby.
-    // So the lag may not decide when the drain starts, only how long it takes.
-    let args = [
-        "--new-leader",
-        LEADER,
-        "--ready-ms",
-        "50",
-        "--max-lag-events",
-        "100000000",
-    ];
-    let (code, out, err) = run(pair.command("go-live", &args, &[]));
+    let (code, out, err) = run(pair.go_live_under_load());
     add_new(&mut acked, writers.stop());
     assert_eq!(code, 0, "go-live: {err}");
     assert!(out.contains("STANDBY_LEADING"), "{out}");
@@ -1259,13 +1422,14 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     // The writers' last creates may have gone without a reply.
     let others = Others::Unacknowledged;
     holds_one_job_each(&pair.standby_dir(), &acked, others);
-    let leader = Node::boot(&pair.standby_dir(), &[]);
+    let leader = Node::boot(&pair.standby_dir(), &[WHOLE_JOURNAL]);
     holds_all(leader.port, &acked);
     jobs.extend(activate_all(leader.port));
     one_each("job", &jobs, &acked);
     for job in &locked {
-        assert_eq!(complete(leader.port, job), 204);
-        assert_ne!(complete(leader.port, job), 204, "completed twice");
+        assert_eq!(complete(leader.port, job), Some(204));
+        let again = complete(leader.port, job).expect("an answer");
+        assert_ne!(again, 204, "completed twice");
     }
     add_new(&mut acked, create_n(leader.port, 5));
     holds_all(leader.port, &acked);
@@ -1276,7 +1440,7 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
 
     // The fence outlives a restart of the source.
     source.kill();
-    let source = pair.source(&[]);
+    let source = pair.source(&[WHOLE_JOURNAL]);
     is_fenced(source.port);
 
     // On disk: every instance waits with one job, but the completed ones, which
@@ -1395,7 +1559,7 @@ fn whole_journal(dir: &Path) -> Vec<Event> {
 #[test]
 fn timers_around_a_go_live_fire_once() {
     let pair = Pair::new("timers");
-    let source = pair.source(&[]);
+    let source = pair.source(&[WHOLE_JOURNAL]);
     deploy(source.port, "waits.bpmn", TIMER_BPMN);
     pair.attach();
 
@@ -1406,12 +1570,13 @@ fn timers_around_a_go_live_fire_once() {
     let acked = writers.stop();
     assert_eq!(code, 0, "{err}");
 
-    let leader = Node::boot(&pair.standby_dir(), &[]);
+    let leader = Node::boot(&pair.standby_dir(), &[WHOLE_JOURNAL]);
     until(
         "every acknowledged instance completes on the new leader",
         || {
-            let filter = r#"{"state":"COMPLETED"}"#;
-            let completed = BTreeSet::from_iter(search(leader.port, filter));
+            let completed = serde_json::json!({ "state": "COMPLETED" });
+            let completed = search_instances(leader.port, &completed, PAGE).keys;
+            let completed = BTreeSet::from_iter(completed);
             acked.is_subset(&completed)
         },
     );
@@ -1474,7 +1639,7 @@ fn crash_on(pair: &Pair, point: &str, on_source: bool, fenced: bool) {
         (Vec::new(), Vec::new())
     };
     let mut env = ours.clone();
-    env.push(("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "3000"));
+    env.push((DRAIN_TIMEOUT, "3000"));
     if on_source {
         env.push((CRASH, point));
     }
@@ -1768,7 +1933,7 @@ fn another_directory_at_the_sources_address_ends_no_go_live() {
 #[test]
 fn an_abort_outlives_the_source_process() {
     let pair = Pair::new("aborted");
-    let mut source = pair.source(&[("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "3000")]);
+    let mut source = pair.source(&[(DRAIN_TIMEOUT, "3000")]);
     create_n(source.port, 5);
     pair.attach();
     pair.go_live(&[(CRASH, "standby-applied")]);
@@ -2307,7 +2472,7 @@ fn history_the_source_evicted_does_not_stop_the_go_live() {
     let work = |n: usize| {
         create_n(source.port, n);
         for (job, _) in activate(source.port, n, 600_000) {
-            assert_eq!(complete(source.port, &job), 204);
+            assert_eq!(complete(source.port, &job), Some(204));
         }
     };
     work(4);
@@ -2338,7 +2503,7 @@ fn retention_waits_through_the_write_pause() {
     let source = pair.source(&keep);
     create_n(source.port, 5);
     for (job, _) in activate(source.port, 5, 600_000) {
-        assert_eq!(complete(source.port, &job), 204);
+        assert_eq!(complete(source.port, &job), Some(204));
     }
     pair.attach();
     // The source stays paused: its standby dies before it asks for the fence.
@@ -2464,16 +2629,27 @@ fn no_comparison_begins_while_the_source_fences_itself() {
 #[test]
 fn a_stalled_journal_does_not_outlast_the_drain_timeout() {
     let pair = Pair::new("stalled");
-    let source = pair.source(&[
-        (CRASH, "source-journal-stalls"),
-        ("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "1000"),
-    ]);
+    let source = pair.source(&[(CRASH, "source-journal-stalls"), (DRAIN_TIMEOUT, "1000")]);
     create_n(source.port, 1);
     pair.attach();
     let (code, _, err) = pair.go_live(&[]);
     assert_eq!(code, 1, "{err}");
     until("the source serves again", || create(source.port).is_some());
     assert_eq!(pair.leaders(), (true, false));
+}
+
+/// A drain longer than the default 30 s, within the budget both sides are
+/// given: the standby waits for its answer as long as the source may take.
+#[test]
+fn a_slow_drain_within_its_budget_goes_live() {
+    let pair = Pair::under_load("slow-drain", None);
+    let mut source = pair.source(&[(CRASH, "source-journal-slow")]);
+    create_n(source.port, 1);
+    pair.attach();
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    assert_eq!(pair.leaders(), (false, true));
 }
 
 /// Where a rename cannot be made durable (Windows), a power loss could take a
@@ -2670,7 +2846,7 @@ fn an_aborted_go_live_takes_documents_again() {
     let pair = Pair::new("documents-abort");
     let (ours, theirs) = stores(&pair);
     let mut env = local(&ours).to_vec();
-    env.push(("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "4000"));
+    env.push((DRAIN_TIMEOUT, "4000"));
     let source = pair.source(&env);
     let mut known = Known::new();
     put(source.port, &mut known, "kept", "kept content");
@@ -2904,7 +3080,7 @@ fn old_bin() -> PathBuf {
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN (scripts/upgrade-harness.sh go-live-run)"]
 fn cross_release_go_live_under_load_moves_everything_once() {
-    go_live_under_load(&Pair::with_source("cross-load", Some(old_bin())), false);
+    go_live_under_load(&Pair::under_load("cross-load", Some(old_bin())), false);
 }
 
 /// The older source dies right before its fence is on disk, and right after.
@@ -3001,7 +3177,7 @@ fn cross_release_fences_hold_for_the_other_build() {
         let written = std::fs::read(pair.source_dir().join(handover::HANDOVER_NAME)).unwrap();
         for strip in [false, true] {
             restore_record(&pair.source_dir(), &written, strip);
-            let fenced = Node::boot_with(reader.as_deref(), &pair.source_dir(), &[]);
+            let fenced = Node::boot_with(reader.as_deref(), &pair.source_dir(), &[], BUDGET);
             is_fenced(fenced.port);
             drop(fenced);
             assert_eq!(pair.leaders(), (false, true));
@@ -3025,6 +3201,691 @@ fn restore_record(dir: &Path, raw: &[u8], strip: bool) {
     let mut record: serde_json::Value = serde_json::from_slice(raw).unwrap();
     record.as_object_mut().unwrap().remove("took_over");
     std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Move and upgrade of a loaded single node through a standby (#4335, ADR 0074
+// sections 1 to 6): a source with history and live job workers, user tasks,
+// timers and searches is attached, caught up and taken over, and the load
+// keeps running against the new node.
+// ---------------------------------------------------------------------------
+
+/// Each instance waits on a user task, then a timer, then a service task.
+const MOVE_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="m" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="moves" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="review" />
+    <bpmn:userTask id="review"><bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:userTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="review" targetRef="wait" />
+    <bpmn:intermediateCatchEvent id="wait"><bpmn:incoming>f2</bpmn:incoming><bpmn:outgoing>f3</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="t"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f3" sourceRef="wait" targetRef="work" />
+    <bpmn:serviceTask id="work"><bpmn:extensionElements><zeebe:taskDefinition type="move-work" /></bpmn:extensionElements><bpmn:incoming>f3</bpmn:incoming><bpmn:outgoing>f4</bpmn:outgoing></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f4" sourceRef="work" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:incoming>f4</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="dg"><bpmndi:BPMNPlane id="pl" bpmnElement="moves">
+    <bpmndi:BPMNShape id="s1" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s2" bpmnElement="review"><dc:Bounds x="180" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s3" bpmnElement="wait"><dc:Bounds x="330" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s4" bpmnElement="work"><dc:Bounds x="410" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s5" bpmnElement="end"><dc:Bounds x="560" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNEdge id="e1" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="180" y="118" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="e2" bpmnElement="f2"><di:waypoint x="280" y="118" /><di:waypoint x="330" y="118" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="e3" bpmnElement="f3"><di:waypoint x="366" y="118" /><di:waypoint x="410" y="118" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="e4" bpmnElement="f4"><di:waypoint x="510" y="118" /><di:waypoint x="560" y="118" /></bpmndi:BPMNEdge>
+  </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
+</bpmn:definitions>"#;
+
+/// The previous release's server binary for the cross-release move.
+const PREVIOUS_RELEASE_BIN: &str = "NANOBPMN_PREVIOUS_RELEASE_BIN";
+
+/// The instances the search API lists for `moves` in `state` (any when
+/// `None`), each once, with the count it reports.
+fn moves_found(port: u16, state: Option<&str>) -> (BTreeSet<String>, Found) {
+    let mut filter = serde_json::json!({ "processDefinitionId": "moves" });
+    if let Some(state) = state {
+        filter["state"] = state.into();
+    }
+    let found = search_instances(port, &filter, 5000);
+    let distinct: BTreeSet<String> = found.keys.iter().cloned().collect();
+    assert_eq!(
+        found.keys.len(),
+        distinct.len(),
+        "an instance is listed twice"
+    );
+    (distinct, found)
+}
+
+fn moves_searched(port: u16, state: Option<&str>) -> BTreeSet<String> {
+    moves_found(port, state).0
+}
+
+/// The keys of the open user tasks of `moves`, when the node answers.
+fn open_user_tasks(port: u16) -> Option<Vec<String>> {
+    let body =
+        r#"{"filter":{"processDefinitionId":"moves","state":"CREATED"},"page":{"limit":100}}"#;
+    let (status, raw) = request(port, "POST", "/v2/user-tasks/search", body)?;
+    (status == 200).then(|| {
+        json(&raw)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["userTaskKey"].as_str().unwrap().to_string())
+            .collect()
+    })
+}
+
+/// The live load: who acknowledged what, against whichever node `target`
+/// names.
+#[derive(Default)]
+struct Acked {
+    instances: BTreeSet<String>,
+    user_tasks: BTreeSet<String>,
+    jobs: BTreeSet<String>,
+    /// Each acknowledged create, as time since the load started.
+    writes: Vec<Duration>,
+}
+
+struct Load {
+    target: Arc<std::sync::atomic::AtomicU16>,
+    /// How many creates the node on each port acknowledged so far.
+    created: Arc<Mutex<BTreeMap<u16, u64>>>,
+    writer: Option<Background<Acked>>,
+    workers: Vec<Background<Acked>>,
+}
+
+impl Load {
+    /// One writer creating instances, one user-task worker and one job
+    /// worker. Each asserts it never had one key acknowledged twice.
+    fn start(port: u16) -> Self {
+        let target = Arc::new(std::sync::atomic::AtomicU16::new(port));
+        let created = Arc::new(Mutex::new(BTreeMap::new()));
+        let began = Instant::now();
+        let writer = {
+            let (target, created) = (Arc::clone(&target), Arc::clone(&created));
+            Background::start(move |stop| {
+                let mut acked = Acked::default();
+                while !stop.load(Ordering::Relaxed) {
+                    let port = target.load(Ordering::Relaxed);
+                    let body = r#"{"processDefinitionId":"moves"}"#;
+                    if let Some((200, raw)) = request(port, "POST", "/v2/process-instances", body) {
+                        let key = json(&raw)["processInstanceKey"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        assert!(
+                            acked.instances.insert(key),
+                            "a create was acknowledged twice"
+                        );
+                        acked.writes.push(began.elapsed());
+                        // Counted for the node that answered: the target can
+                        // have changed since the request was sent.
+                        *created.lock().unwrap().entry(port).or_insert(0) += 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                acked
+            })
+        };
+        let users = {
+            let target = Arc::clone(&target);
+            Background::start(move |stop| {
+                let mut acked = Acked::default();
+                while !stop.load(Ordering::Relaxed) {
+                    let port = target.load(Ordering::Relaxed);
+                    for task in open_user_tasks(port).unwrap_or_default() {
+                        if acked.user_tasks.contains(&task) {
+                            continue; // not projected as completed yet
+                        }
+                        let path = format!("/v2/user-tasks/{task}/completion");
+                        if request(port, "POST", &path, "{}").is_some_and(|(s, _)| s == 204) {
+                            acked.user_tasks.insert(task);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                acked
+            })
+        };
+        let jobs = {
+            let target = Arc::clone(&target);
+            Background::start(move |stop| {
+                let mut acked = Acked::default();
+                while !stop.load(Ordering::Relaxed) {
+                    let port = target.load(Ordering::Relaxed);
+                    // A short lock: a job handed out just before the switch
+                    // whose completion met the fence is handed out again.
+                    let body = r#"{"type":"move-work","maxJobsToActivate":20,"timeout":2000,"requestTimeout":-1}"#;
+                    let Some((200, raw)) = request(port, "POST", "/v2/jobs/activation", body)
+                    else {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    };
+                    for job in json(&raw)["jobs"].as_array().unwrap() {
+                        let key = job["jobKey"].as_str().unwrap().to_string();
+                        assert!(
+                            !acked.jobs.contains(&key),
+                            "a completed job was handed out again"
+                        );
+                        if complete(port, &key) == Some(204) {
+                            acked.jobs.insert(key);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                acked
+            })
+        };
+        Self {
+            target,
+            created,
+            writer: Some(writer),
+            workers: vec![users, jobs],
+        }
+    }
+
+    /// Points the load at the node on `port` and waits until that node
+    /// acknowledged more than `creates` instances: the old node is fenced by
+    /// now, but an answer it gave before can still arrive.
+    fn moves_to(&self, port: u16, creates: u64, budget: Duration) {
+        self.target.store(port, Ordering::Relaxed);
+        self.acknowledged_by(port, creates, budget, "the new node acknowledges creates");
+    }
+
+    /// Waits until the node on `port` acknowledged more than `creates`
+    /// instances, or fails with `what` after `budget`.
+    fn acknowledged_by(&self, port: u16, creates: u64, budget: Duration, what: &str) {
+        until_within(budget, what, || {
+            let created = self.created.lock().unwrap();
+            created.get(&port).is_some_and(|n| *n > creates)
+        });
+    }
+
+    /// Stops creating instances and returns what was acknowledged; the
+    /// workers go on.
+    fn stop_writes(&mut self) -> Acked {
+        self.writer
+            .take()
+            .map(Background::finish)
+            .unwrap_or_default()
+    }
+
+    fn finish(mut self) -> Acked {
+        let mut all = self.stop_writes();
+        for w in self.workers {
+            let a = w.finish();
+            all.instances.extend(a.instances);
+            all.user_tasks.extend(a.user_tasks);
+            all.jobs.extend(a.jobs);
+            all.writes.extend(a.writes);
+        }
+        all
+    }
+}
+
+/// Answers each request with what `answer` returns for its path (nothing for
+/// `None`), one thread per connection, until dropped.
+fn stub_node(answer: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> StubNode {
+    // port-owner: the accept thread, until the `StubNode` is dropped.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let accepting = Background::start(move |stop| {
+        std::thread::scope(|scope| {
+            while !stop.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = server.accept() else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                let answer = &answer;
+                scope.spawn(move || {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut got = Vec::new();
+                    let mut buf = [0; 1024];
+                    // Every request of the load has a JSON body.
+                    while !got.ends_with(b"}") {
+                        match stream.read(&mut buf) {
+                            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let got = String::from_utf8_lossy(&got);
+                    let path = got.split_whitespace().nth(1).unwrap_or_default();
+                    if let Some(body) = answer(path) {
+                        let len = body.len();
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                        let _ = stream.write_all((head + &body).as_bytes());
+                    }
+                });
+            }
+        });
+    });
+    StubNode {
+        port,
+        _accepting: accepting,
+    }
+}
+
+struct StubNode {
+    port: u16,
+    _accepting: Background<()>,
+}
+
+/// A create the old node answers only after the switch says nothing about the
+/// new node: `moves_to` waits for an answer from the new one.
+#[test]
+fn a_late_answer_of_the_old_node_is_not_progress_on_the_new_one() {
+    const CREATE: &str = "/v2/process-instances";
+    let (asked, switched) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let old = {
+        let (asked, switched) = (Arc::clone(&asked), Arc::clone(&switched));
+        stub_node(move |path| {
+            if path != CREATE {
+                return None;
+            }
+            asked.store(true, Ordering::Relaxed);
+            until("the load moves on", || switched.load(Ordering::Relaxed));
+            Some(r#"{"processInstanceKey":"1"}"#.to_string())
+        })
+    };
+    let answered = Arc::new(AtomicBool::new(false));
+    let new = {
+        let (answered, switched) = (Arc::clone(&answered), Arc::clone(&switched));
+        let next = AtomicU64::new(2);
+        stub_node(move |path| {
+            // Any request here means the load has switched.
+            switched.store(true, Ordering::Relaxed);
+            if path != CREATE {
+                return None;
+            }
+            // Long enough for a wait satisfied by the old answer to return.
+            std::thread::sleep(Duration::from_millis(500));
+            answered.store(true, Ordering::Relaxed);
+            let key = next.fetch_add(1, Ordering::Relaxed);
+            Some(format!(r#"{{"processInstanceKey":"{key}"}}"#))
+        })
+    };
+    let load = Load::start(old.port);
+    until("a create is under way on the old node", || {
+        asked.load(Ordering::Relaxed)
+    });
+    load.moves_to(new.port, 0, BUDGET);
+    assert!(
+        answered.load(Ordering::Relaxed),
+        "the old node's answer counted for the new node"
+    );
+    let acked = load.finish();
+    assert!(
+        acked.instances.contains("1"),
+        "the late answer still counts"
+    );
+}
+
+/// Removes the archive-capture progress from a read model's [`rows`]: the
+/// `terminal_capture` table and the `terminal_capture_*` rows of `meta` (epoch,
+/// rotor, position). Each node captures into its own archive file at its own
+/// pace, so these rows differ between two nodes with the same history.
+fn drop_capture_progress(side: &mut BTreeMap<String, Vec<String>>) {
+    side.remove("terminal_capture");
+    if let Some(meta) = side.get_mut("meta") {
+        meta.retain(|r| !r.starts_with("Text(\"terminal_capture_"));
+    }
+}
+
+/// Two nodes with the same history but different archive-capture progress
+/// compare equal; any other difference still shows.
+#[test]
+fn capture_progress_is_not_part_of_the_compared_history() {
+    let side = |capture: &str, epoch: &str, rotor: &str, instance: &str, exported: &str| {
+        let mut side = BTreeMap::from([
+            ("process_instances".to_string(), vec![instance.to_string()]),
+            ("terminal_capture".to_string(), vec![capture.to_string()]),
+            (
+                "meta".to_string(),
+                vec![
+                    format!("Text(\"exported_position\")|{exported}"),
+                    format!("Text(\"terminal_capture_epoch\")|{epoch}"),
+                    format!("Text(\"terminal_capture_rotor\")|{rotor}"),
+                ],
+            ),
+        ]);
+        drop_capture_progress(&mut side);
+        side
+    };
+    let (done, queued) = (
+        "Integer(1)|Integer(2)|Integer(9)|Integer(111)",
+        "Integer(1)|Integer(0)|Integer(3)|Integer(222)",
+    );
+    let (active, completed) = (
+        "Integer(1)|Text(\"ACTIVE\")",
+        "Integer(1)|Text(\"COMPLETED\")",
+    );
+    let (seven, eight) = ("Integer(7)", "Integer(8)");
+    let source = side(done, "Integer(111)", "Integer(1)", completed, seven);
+    let standby =
+        |instance, exported| side(queued, "Integer(222)", "Integer(2)", instance, exported);
+    assert_eq!(source, standby(completed, seven), "capture progress only");
+    assert_ne!(source, standby(active, seven), "an instance differs");
+    assert_ne!(source, standby(completed, eight), "the position differs");
+}
+
+/// Moves a loaded node, served by `source_bin` (`None` for this build), to a
+/// standby on this build.
+fn move_a_loaded_node(tag: &str, source_bin: Option<PathBuf>) {
+    let pair = Pair::under_load(tag, source_bin);
+    let mut source = pair.source(&[WHOLE_JOURNAL]);
+    deploy(source.port, "moves.bpmn", MOVE_BPMN);
+    // History: instances that ran to the end before the standby exists.
+    let mut load = Load::start(source.port);
+    until("some instances complete on the source", || {
+        moves_searched(source.port, Some("COMPLETED")).len() >= 5
+    });
+
+    pair.attach();
+    // The load keeps running through the catch-up and the go-live.
+    let (code, out, err) = run(pair.go_live_under_load());
+    assert_eq!(code, 0, "go-live: {err}");
+    assert!(out.contains("STANDBY_LEADING"), "{out}");
+    source.restarted();
+    is_fenced(source.port);
+    assert_eq!(pair.leaders(), (false, true));
+    // The history both sides hold at the fence is the same, row for row.
+    let history = |dir: &Path| rows(&dir.join("read-model.sqlite"));
+    let (mut old, mut new) = (history(&pair.source_dir()), history(&pair.standby_dir()));
+    for side in [&mut old, &mut new] {
+        drop_capture_progress(side);
+    }
+    // Attaching migrates the standby's store to its own release's schema, so
+    // across releases the schema stamps differ by design: compare them apart,
+    // and the history row for row only when the schemas match.
+    let schema = |side: &mut BTreeMap<String, Vec<String>>| {
+        let meta = side.entry("meta".to_string()).or_default();
+        let (stamps, rest): (Vec<String>, Vec<String>) = meta.drain(..).partition(|r| {
+            r.starts_with("Text(\"schema_version\")|")
+                || r.starts_with("Text(\"schema_fingerprint\")|")
+        });
+        *meta = rest;
+        stamps
+    };
+    let (old_schema, new_schema) = (schema(&mut old), schema(&mut new));
+    for (table, rows) in &old {
+        if old_schema == new_schema {
+            assert_eq!(Some(rows), new.get(table), "table {table}");
+        } else {
+            // A migration may reshape a table's columns, never drop its history.
+            let moved = new.get(table).map(Vec::len);
+            assert_eq!(Some(rows.len()), moved, "table {table} across schemas");
+        }
+    }
+
+    // The load moves to the new node and keeps running there.
+    let leader = Node::boot(&pair.standby_dir(), &[WHOLE_JOURNAL]);
+    load.moves_to(leader.port, 5, BUDGET);
+    let written = load.stop_writes();
+    // The load's whole backlog, not one step: a slow machine works it off slowly.
+    until_within(
+        BUDGET * 5,
+        "every instance completes on the new node",
+        || {
+            let all = moves_searched(leader.port, None);
+            written.instances.is_subset(&all)
+                && moves_searched(leader.port, Some("COMPLETED")).len() >= all.len()
+        },
+    );
+    let mut acked = load.finish();
+    acked.instances.extend(written.instances);
+
+    // Search results and counts match the journal, and each other.
+    let (listed, all) = moves_found(leader.port, None);
+    let (completed, done) = moves_found(leader.port, Some("COMPLETED"));
+    assert_eq!(listed, completed);
+    for found in [all, done] {
+        let (total, listed) = (found.total, listed.len() as u64);
+        // A capped count says so, and is then only a lower bound.
+        assert!(
+            total == listed || (found.more && total < listed),
+            "the count {total} does not match the {listed} results"
+        );
+    }
+    let after = create_n(leader.port, 1);
+    assert!(
+        after.is_disjoint(&acked.instances),
+        "a key was given out twice"
+    );
+    drop(leader);
+    drop(source);
+
+    // In the new node's journal: every instance once, and every user task,
+    // timer and job settled once.
+    let events = whole_journal(&pair.standby_dir());
+    let (mut created, mut finished) = (BTreeSet::new(), BTreeSet::new());
+    // Each settlement, keyed by its own key, to the instance that owns it.
+    let (mut fired, mut jobs, mut tasks) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    for e in &events {
+        match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => {
+                assert!(created.insert(instance_key.to_string()), "created twice");
+            }
+            Event::ProcessInstanceCompleted { instance_key } => {
+                assert!(finished.insert(instance_key.to_string()), "completed twice");
+            }
+            Event::TimerTriggered {
+                timer_key,
+                instance_key,
+                ..
+            } => {
+                let owner = instance_key.to_string();
+                assert!(
+                    fired.insert(timer_key.to_string(), owner).is_none(),
+                    "a timer fired twice"
+                );
+            }
+            Event::JobCompleted {
+                job_key,
+                instance_key,
+                ..
+            } => {
+                let owner = instance_key.to_string();
+                assert!(
+                    jobs.insert(job_key.to_string(), owner).is_none(),
+                    "a job completed twice"
+                );
+            }
+            Event::UserTaskCompleted {
+                user_task_key,
+                instance_key,
+                ..
+            } => {
+                let owner = instance_key.to_string();
+                assert!(
+                    tasks.insert(user_task_key.to_string(), owner).is_none(),
+                    "a task completed twice"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        acked.instances.is_subset(&created),
+        "an acknowledged create was lost"
+    );
+    assert!(
+        acked.jobs.iter().all(|j| jobs.contains_key(j)),
+        "an acknowledged job completion was lost"
+    );
+    assert!(
+        acked.user_tasks.iter().all(|t| tasks.contains_key(t)),
+        "an acknowledged task completion was lost"
+    );
+    // Every instance the journal created is listed and completed, even one
+    // whose create response was lost; only the final `after` instance is not.
+    let created: BTreeSet<String> = created.difference(&after).cloned().collect();
+    let finished: BTreeSet<String> = finished.difference(&after).cloned().collect();
+    assert_eq!(
+        created, listed,
+        "the journal's instances are the listed ones"
+    );
+    assert_eq!(finished, listed, "every listed instance completed");
+    // Each listed instance settled exactly one timer, job and user task.
+    for (kind, settled) in [("timer", &fired), ("job", &jobs), ("user task", &tasks)] {
+        let mut per: BTreeMap<&String, usize> = listed.iter().map(|k| (k, 0)).collect();
+        for owner in settled.values() {
+            let count = per.get_mut(owner);
+            assert!(count.is_some(), "a {kind} settled for unlisted {owner}");
+            if let Some(count) = count {
+                *count += 1;
+            }
+        }
+        for (instance, count) in per {
+            assert_eq!(count, 1, "{kind} settlements of {instance}");
+        }
+    }
+}
+
+/// The same release on both sides.
+#[test]
+fn a_loaded_node_moves_through_a_standby() {
+    move_a_loaded_node("move", None);
+}
+
+/// The source on the previous release, the standby on this one: an upgrade.
+/// `scripts/upgrade-harness.sh standby-run` (nightly) derives the newest
+/// published release from the release tags. It skips, with the reason, while
+/// that release has no standby source side; from the first one that has it on,
+/// it builds that release's server and runs this test, with no edit here.
+#[test]
+#[ignore = "needs NANOBPMN_PREVIOUS_RELEASE_BIN; run via scripts/upgrade-harness.sh standby-run"]
+fn a_loaded_node_upgrades_through_a_standby() {
+    let bin = std::env::var_os(PREVIOUS_RELEASE_BIN)
+        .expect("NANOBPMN_PREVIOUS_RELEASE_BIN must name the previous release's server binary");
+    move_a_loaded_node("upgrade", Some(PathBuf::from(bin)));
+}
+
+/// How long one start of a node may take in the rehearsal, in seconds.
+const REHEARSAL_START_SECS: &str = "NANOBPMN_REHEARSAL_START_SECS";
+
+/// The start budget `value` names, or an hour: a large directory can recover
+/// for many minutes (ADR 0074 measured 562 s for one first start).
+fn rehearsal_budget(value: Option<&str>) -> Duration {
+    Duration::from_secs(value.map_or(3600, |v| {
+        v.trim()
+            .parse()
+            .expect("NANOBPMN_REHEARSAL_START_SECS must be a number of seconds")
+    }))
+}
+
+#[test]
+fn a_rehearsal_may_start_for_longer_than_a_test() {
+    assert!(rehearsal_budget(None) > Duration::from_secs(562));
+    assert_eq!(rehearsal_budget(Some("7200")), Duration::from_secs(7200));
+}
+
+/// Manual large-data mode: rehearses a move on a copy of a real data
+/// directory. Run with
+/// `NANOBPMN_REHEARSAL_DATA_DIR=<dir> cargo test --test standby_go_live_e2e
+/// rehearse_a_move -- --ignored --nocapture`. The directory itself is never
+/// written: the source serves a copy. Reports the copy time, the catch-up
+/// time, the source's latency during the copy, and the write pause. Each start
+/// may take an hour, or `NANOBPMN_REHEARSAL_START_SECS`.
+#[test]
+#[ignore = "manual: needs NANOBPMN_REHEARSAL_DATA_DIR"]
+fn rehearse_a_move_on_a_copy_of_real_data() {
+    let from = PathBuf::from(
+        std::env::var_os("NANOBPMN_REHEARSAL_DATA_DIR")
+            .expect("set NANOBPMN_REHEARSAL_DATA_DIR to the data directory to rehearse on"),
+    );
+    let budget = rehearsal_budget(std::env::var(REHEARSAL_START_SECS).ok().as_deref());
+    let pair = Pair::under_load("rehearsal", None);
+    copy_dir(&from, &pair.source_dir());
+    let mut source = pair
+        .try_source_within(&pair.source_dir(), &[], budget)
+        .unwrap_or_else(|why| panic!("{why}"));
+    deploy(source.port, "moves.bpmn", MOVE_BPMN);
+    let load = Load::start(source.port);
+    // The write gap across the switch is measured from a create on the source.
+    load.acknowledged_by(
+        source.port,
+        0,
+        budget,
+        "the source acknowledged no create before the go-live",
+    );
+
+    // Source latency while the standby copies its base.
+    let probe = {
+        let port = source.port;
+        Background::start(move |stop| {
+            let mut took = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let at = Instant::now();
+                let body = r#"{"page":{"limit":10}}"#;
+                if request(port, "POST", "/v2/process-instances/search", body).is_some() {
+                    took.push(at.elapsed());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            took
+        })
+    };
+    let began = Instant::now();
+    pair.attach();
+    let copy_time = began.elapsed();
+    let mut latency = probe.finish();
+    latency.sort();
+
+    // Catch-up until the drain, then the paused handover.
+    let mut go = pair.go_live_under_load();
+    go.stdout(Stdio::piped());
+    let began = Instant::now();
+    let mut child = go.spawn().unwrap();
+    let (mut drained, mut leading) = (None, None);
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if line.starts_with("STANDBY_DRAINED") {
+            drained = Some(began.elapsed());
+        } else if line.starts_with("STANDBY_LEADING") {
+            leading = Some(began.elapsed());
+        }
+    }
+    assert!(child.wait().unwrap().success(), "go-live failed");
+    source.restarted();
+    let (drained, leading) = (drained.unwrap(), leading.unwrap());
+    // The writer moves on to the new node, so the pause it sees ends there.
+    let leader = Node::boot_with(None, &pair.standby_dir(), &[], budget);
+    load.moves_to(leader.port, 0, budget);
+    let acked = load.finish();
+    // Only this load's instances: the copied history can be any size.
+    until_within(budget, "the search lists every acknowledged create", || {
+        acked
+            .instances
+            .is_subset(&moves_searched(leader.port, None))
+    });
+
+    let pct = |p: usize| latency.get(latency.len().saturating_sub(1) * p / 100);
+    let pause = acked
+        .writes
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0]))
+        .max()
+        .unwrap_or_default();
+    println!("REHEARSAL copy_time={copy_time:?}");
+    println!("REHEARSAL catch_up_time={drained:?}");
+    println!(
+        "REHEARSAL source_latency_during_copy p50={:?} p99={:?} max={:?} samples={}",
+        pct(50),
+        pct(99),
+        latency.last(),
+        latency.len()
+    );
+    println!(
+        "REHEARSAL write_pause drain_to_lead={:?} longest_gap_between_acked_writes={pause:?}",
+        leading.saturating_sub(drained)
+    );
 }
 
 /// Runs a go-live that must be refused with `why`, then shows that the source
@@ -3052,9 +3913,10 @@ fn a_standby_whose_key_allocator_is_behind_is_refused() {
     let mut source = pair.source(&[]);
     create_n(source.port, 2);
     let job = activate(source.port, 1, 600_000).remove(0).0;
-    assert_eq!(complete(source.port, &job), 204);
+    assert_eq!(complete(source.port, &job), Some(204));
     pair.attach();
-    assert_ne!(complete(source.port, &job), 204, "completed already");
+    let again = complete(source.port, &job).unwrap();
+    assert_ne!(again, 204, "completed already");
     let unknown = r#"{"processDefinitionId":"unknown"}"#;
     let (status, body) = request(source.port, "POST", "/v2/process-instances", unknown).unwrap();
     assert!((400..500).contains(&status), "{status} {body}");

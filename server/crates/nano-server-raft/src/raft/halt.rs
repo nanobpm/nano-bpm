@@ -113,8 +113,16 @@ impl SmHalt {
                  unpublished ({DEBUG_PARK_INSTALL_ENV} is set); parked until the member is halted"
             );
             self.halted().await;
-            return;
+        } else {
+            self.await_install_barrier().await;
         }
+    }
+
+    /// Parks on the test-only install barrier, if one is armed. A no-op in
+    /// builds without the hook. Kept apart from
+    /// [`install_checkpoint`](Self::install_checkpoint) so that no statement
+    /// there is last only in some feature configurations (#4807).
+    async fn await_install_barrier(&self) {
         #[cfg(any(test, feature = "test-hooks"))]
         {
             let armed = self
