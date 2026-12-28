@@ -989,7 +989,8 @@ jobs:
         # Clippy -D warnings permutation (the #1357 unwrap/expect denies). This
         # guard fails when a production crate, cargo feature or #[cfg]
         # predicate (feature x target_arch x target_os, incl. not(...)) is
-        # compiled by no entry, when an entry's job is not a required check,
+        # compiled by no entry, when a feature that gates code is off in no
+        # entry (#4807), when an entry's job is not a required check,
         # or when ci.yml runs `cargo clippy` outside the matrix runner.
         run: make clippy-matrix-guard
       - name: Clippy (scripts/clippy-matrix.json, job engine-wasm-ffi-dist)
