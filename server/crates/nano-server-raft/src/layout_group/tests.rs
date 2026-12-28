@@ -350,6 +350,58 @@ async fn the_group_forms_when_the_first_candidate_dies_after_its_votes() {
         .await;
 }
 
+/// The leader loses its quorum before version 1 commits. However often it tries,
+/// also with a stalled Raft node and after a restart, its log keeps one version 1,
+/// which commits when the quorum is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_without_quorum_proposes_the_first_layout_once() {
+    let mut c = Cluster::new(3, &[]);
+    let r = record(3);
+    for m in 0..3 {
+        let group = c.open(settings(3, &[], m));
+        group.store.agree(r.clone()).await.unwrap();
+    }
+    c.group(0).raft(&r).await.unwrap();
+    c.wait("0 leads", |c| c.has_quorum(0)).await;
+    c.stop(1).await;
+    c.stop(2).await;
+
+    // While the Raft node is stalled, a proposal would only wait in its queue.
+    let (resume, stalled) = std::sync::mpsc::channel::<()>();
+    let raft = c.group(0).raft.get().unwrap().clone();
+    let stall = tokio::spawn(async move { raft.with_raft_state(move |_| stalled.recv()).await });
+    for _ in 0..2 {
+        c.group(0).step().await.unwrap_err();
+    }
+    resume.send(()).unwrap();
+    stall.await.unwrap().unwrap().unwrap();
+
+    c.group(0).step().await.unwrap_err();
+    let log = c.group(0).store.log_len();
+    for _ in 0..2 {
+        c.group(0).step().await.unwrap_err();
+    }
+    assert_eq!(c.group(0).store.genesis_entries(), 1);
+    assert_eq!(c.group(0).store.log_len(), log);
+
+    c.stop(0).await;
+    c.open(settings(3, &[], 0));
+    c.group(0).raft(&r).await.unwrap();
+    c.wait("0 leads again", |c| c.group(0).status()["leader"] == 0)
+        .await;
+    c.group(0).step().await.unwrap_err();
+    assert_eq!(c.group(0).store.genesis_entries(), 1);
+    assert_eq!(c.group(0).store.log_len(), log);
+
+    c.stop(0).await;
+    for m in 0..3 {
+        c.start(m);
+    }
+    c.wait("all store the layout", |c| c.stored(&[0, 1, 2]))
+        .await;
+    assert_eq!(c.group(0).store.genesis_entries(), 1);
+}
+
 /// A member accepts exactly the voters that some agreeing majority gives, for
 /// every set of agreeing members of an 8-member cluster with one observer.
 #[test]

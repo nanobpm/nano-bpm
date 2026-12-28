@@ -651,19 +651,29 @@ impl LayoutGroup {
     }
 
     /// If this member leads: commits version 1, then adds the learners.
+    ///
+    /// Each proposal is made once. One that timed out is still in the Raft log and
+    /// commits when the quorum is back, so repeating it would only grow the log.
     async fn lead(&self, raft: &LayoutRaft, record: &ClusterLayout) -> Result<(), String> {
-        let (leader, present) = {
-            let metrics = raft.metrics();
-            let m = metrics.borrow();
-            let present: BTreeSet<NodeId> =
-                m.membership_config.nodes().map(|(id, _)| *id).collect();
-            (m.current_leader, present)
-        };
-        if leader != Some(NodeId::from(self.member())) {
+        let me = NodeId::from(self.member());
+        if raft.metrics().borrow().current_leader != Some(me) {
             return Ok(());
         }
         let late = |_| "the layout group has no quorum".to_string();
+        // The Raft node answers in order. So its answer covers every earlier
+        // proposal, and a stalled node gets no new ones.
+        let members = raft.with_raft_state(|state| {
+            let members = state.membership_state.effective().nodes();
+            members.map(|(id, _)| *id).collect::<BTreeSet<_>>()
+        });
+        let present = tokio::time::timeout(PROPOSE_TIMEOUT, members)
+            .await
+            .map_err(late)?
+            .map_err(|e| e.to_string())?;
         if self.store.layout().is_none() {
+            if self.store.has_genesis() {
+                return Err("version 1 is not committed yet".into());
+            }
             let entry = LayoutEntry::Genesis(record.clone());
             tokio::time::timeout(PROPOSE_TIMEOUT, raft.client_write(entry))
                 .await

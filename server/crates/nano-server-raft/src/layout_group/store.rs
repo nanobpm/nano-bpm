@@ -87,6 +87,10 @@ fn write_doc(dir: &Path, doc: &Doc) -> std::io::Result<()> {
     write_atomic_proven(dir, LAYOUT_FILE, &bytes)
 }
 
+fn is_genesis(entry: &Entry<LayoutConfig>) -> bool {
+    matches!(entry.payload, EntryPayload::Normal(LayoutEntry::Genesis(_)))
+}
+
 impl LayoutStore {
     /// Creates the empty layout file in `dir`, unless there is one. It marks a
     /// data directory that takes part in forming a layout group.
@@ -226,6 +230,21 @@ impl LayoutStore {
             true
         })
         .await
+    }
+
+    /// Whether version 1 is in the log, committed or not.
+    pub fn has_genesis(&self) -> bool {
+        self.doc().log.iter().any(is_genesis)
+    }
+
+    #[cfg(test)]
+    pub(super) fn genesis_entries(&self) -> usize {
+        self.doc().log.iter().filter(|e| is_genesis(e)).count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn log_len(&self) -> usize {
+        self.doc().log.len()
     }
 
     /// The committed layout, as far as this member has applied the log.
