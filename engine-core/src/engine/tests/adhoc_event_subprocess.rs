@@ -909,6 +909,51 @@ fn migration_arms_nothing_in_a_container_whose_listener_threw() {
     }
 }
 
+/// Without an event sub-process in the container a migration keeps the released
+/// behaviour: no model capability holds such a command back in a rolling
+/// upgrade, so every replica must journal the same events for it.
+#[test]
+fn migration_of_other_hosts_whose_listener_threw_arms_as_released() {
+    let listener = END_LISTENER.replace("\"end\"", "\"start\"");
+    let task = job_task("host").replace(
+        "</bpmn:extensionElements>",
+        &format!("{listener}</bpmn:extensionElements>"),
+    );
+    let container = adhoc(
+        &declarative(r#"["A"]"#).replace(
+            "</bpmn:extensionElements>",
+            &format!("{listener}</bpmn:extensionElements>"),
+        ),
+        &job_task("A"),
+    );
+    let sub_process = format!(
+        r#"<bpmn:subProcess id="host"><bpmn:extensionElements>{listener}</bpmn:extensionElements>
+             <bpmn:startEvent id="i" /><bpmn:sequenceFlow id="i1" sourceRef="i" targetRef="A" />{}
+           </bpmn:subProcess>"#,
+        job_task("A")
+    );
+    let boundary = format!(
+        r#"<bpmn:boundaryEvent id="b" attachedToRef="host">{NON_INTERRUPTING_SIGNAL}</bpmn:boundaryEvent>
+           <bpmn:sequenceFlow id="b1" sourceRef="b" targetRef="next" />"#
+    );
+    let handler = handler_esp(true, NON_INTERRUPTING_SIGNAL);
+    let with_handler = sub_process.replace(
+        "</bpmn:subProcess>",
+        &format!("{handler}</bpmn:subProcess>"),
+    );
+    for (from, to) in [
+        (&task, format!("{task}{boundary}")),
+        (&container, format!("{container}{boundary}")),
+        (&sub_process, format!("{sub_process}{boundary}")),
+        (&sub_process, with_handler),
+    ] {
+        let mut run = Run::start(parse(from));
+        throw_e1(&mut run, "bye");
+        run.migrate(&to, &["host"]);
+        assert_eq!(run.armed_signals(), 1, "{to}");
+    }
+}
+
 /// The uncaught error of the agent's own job leaves the container active, also
 /// after its `start` listener ran: the migration arms the new trigger.
 #[test]
