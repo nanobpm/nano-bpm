@@ -21,7 +21,7 @@ use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::sync::{
     Arc, LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -30,6 +30,16 @@ use crate::query::QueryStats;
 /// Holding a shared read-model connection or lock longer than this logs a WARN
 /// naming the holder.
 pub const LONG_HOLD: Duration = Duration::from_secs(1);
+
+/// The longest [`HeldMutex::lock_yielding`] waits for other callers before it
+/// queues like them, so maintenance is delayed but never starved. Longer in
+/// tests, where a loaded machine must not change who goes first.
+#[cfg(feature = "native")]
+const YIELD_MAX: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 1 });
+
+/// How often a yielding caller looks whether the others are gone.
+#[cfg(feature = "native")]
+const YIELD_POLL: Duration = Duration::from_micros(200);
 
 /// A start time, or nothing on a target without a clock.
 #[derive(Clone, Copy)]
@@ -213,9 +223,12 @@ pub struct HeldMutex<T> {
     what: &'static str,
     holder: Mutex<Option<&'static Location<'static>>>,
     inner: Mutex<T>,
+    /// Callers of [`Self::lock`] waiting right now, which
+    /// [`Self::lock_yielding`] lets go first.
+    waiting: AtomicUsize,
     /// Callers that found the lock busy, so a test can wait for one.
     #[cfg(test)]
-    blocked: std::sync::atomic::AtomicUsize,
+    blocked: AtomicUsize,
 }
 
 impl<T> HeldMutex<T> {
@@ -224,8 +237,9 @@ impl<T> HeldMutex<T> {
             what,
             holder: Mutex::new(None),
             inner: Mutex::new(value),
+            waiting: AtomicUsize::new(0),
             #[cfg(test)]
-            blocked: std::sync::atomic::AtomicUsize::new(0),
+            blocked: AtomicUsize::new(0),
         }
     }
 
@@ -250,7 +264,32 @@ impl<T> HeldMutex<T> {
     /// `Mutex::lock`, recording the wait and the holder.
     #[track_caller]
     pub fn lock(&self) -> LockResult<HeldGuard<'_, T>> {
+        self.lock_at(Location::caller(), true)
+    }
+
+    /// [`Self::lock`] for background maintenance that takes the lock many
+    /// times in a row (#4571): callers already waiting in [`Self::lock`] go
+    /// first. `Mutex` is not fair, so a loop that releases and re-takes it
+    /// usually wins against a caller it has just woken, and the short holds of
+    /// a long pass add up to one long wait. Yields for at most [`YIELD_MAX`].
+    #[cfg(feature = "native")]
+    #[track_caller]
+    pub fn lock_yielding(&self) -> LockResult<HeldGuard<'_, T>> {
         let at = Location::caller();
+        let started = Timer::start();
+        while self.waiting.load(Ordering::SeqCst) > 0 && started.elapsed() < YIELD_MAX {
+            std::thread::sleep(YIELD_POLL);
+        }
+        self.lock_at(at, false)
+    }
+
+    /// Takes the lock for the caller at `at`; `priority` callers are the ones
+    /// [`Self::lock_yielding`] lets go first.
+    fn lock_at(
+        &self,
+        at: &'static Location<'static>,
+        priority: bool,
+    ) -> LockResult<HeldGuard<'_, T>> {
         match self.inner.try_lock() {
             Ok(g) => return Ok(self.guard(g, at)),
             Err(TryLockError::Poisoned(p)) => {
@@ -260,9 +299,15 @@ impl<T> HeldMutex<T> {
         }
         let holder = *self.holder.lock().unwrap_or_else(|e| e.into_inner());
         let started = Timer::start();
+        if priority {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+        }
         #[cfg(test)]
         self.blocked.fetch_add(1, Ordering::SeqCst);
         let locked = self.inner.lock();
+        if priority {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
         if let Some(r) = current() {
             let holder = holder.map_or_else(|| "<released>".to_owned(), site);
             r.add_wait(
@@ -274,6 +319,12 @@ impl<T> HeldMutex<T> {
             Ok(g) => Ok(self.guard(g, at)),
             Err(p) => Err(PoisonError::new(self.guard(p.into_inner(), at))),
         }
+    }
+
+    /// How many callers have found the lock busy so far.
+    #[cfg(test)]
+    pub(crate) fn blocked(&self) -> usize {
+        self.blocked.load(Ordering::SeqCst)
     }
 
     /// `Mutex::try_lock`, recording the holder.

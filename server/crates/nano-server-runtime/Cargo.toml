@@ -11,7 +11,7 @@ nano-server-storage = { path = "../nano-server-storage" }
 nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
 # The single-writer `deepthi` actor's oneshot reply channels need `sync`; `rt`
 # runs usage aggregation on a blocking worker, off the engine actor (#3357).
-tokio = { version = "1", features = ["sync", "rt"] }
+tokio = { version = "1", features = ["sync", "rt", "time"] }
 tracing = "0.1"
 # `join_all` for the concurrent activation fan-out (`activation.rs`, #4585).
 futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc", "std"] }

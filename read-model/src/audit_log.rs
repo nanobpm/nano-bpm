@@ -469,10 +469,12 @@ impl AuditFacts {
 /// (bit 50 of the 51 local key bits), counting up from there.
 pub const AUDIT_FAIL_KEY_BASE: u64 = 1 << 50;
 
-/// The most audit entries one read-model shard keeps. Entries of a process
-/// instance are also deleted with the instance's history (retention and
-/// explicit deletion); this cap bounds the rest (deployments, standalone
-/// decisions) and is the hard ceiling for all of them. The oldest go first.
+/// For how many of the latest audited commands one read-model shard keeps the
+/// entry, counted separately for journaled and for rejected commands: only the
+/// node that rejected a command has its entry, so these must not decide which
+/// journaled entries stay (#4542). Entries of a process instance are also
+/// deleted with the instance's history (retention and explicit deletion); this
+/// cap bounds the rest (deployments, standalone decisions).
 pub const AUDIT_LOG_MAX_ROWS: i64 = 100_000;
 
 #[cfg(test)]

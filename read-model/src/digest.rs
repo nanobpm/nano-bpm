@@ -33,7 +33,7 @@
 //! read-only connection inside one read transaction: in WAL mode that is a
 //! consistent snapshot which never blocks the writer or other readers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use nanobpmn_engine_core::digest::{ConsistencyHasher, DIGEST_FORMAT};
@@ -299,7 +299,7 @@ pub fn schema_info(conn: &Connection) -> rusqlite::Result<SchemaInfo> {
     })
 }
 
-fn meta_value(conn: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
+pub(crate) fn meta_value(conn: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
     let has_meta: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
         [],
@@ -525,7 +525,7 @@ impl HistoryDigest {
     }
 }
 
-fn quote(ident: &str) -> String {
+pub(crate) fn quote(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
@@ -551,68 +551,238 @@ fn hash_value(h: &mut ConsistencyHasher, v: ValueRef<'_>) {
     }
 }
 
-/// Digests one table over `columns`, streaming its rows.
-/// `sources` are the physical tables folded into the logical table `name`
-/// (see [`MERGED_TABLES`]); the sum is order-independent, so a row hashes
-/// the same whichever of them holds it.
-fn digest_table(
-    conn: &Connection,
-    name: &str,
-    sources: &[&str],
-    columns: &BTreeSet<String>,
-    as_text: &BTreeSet<(String, String)>,
-) -> rusqlite::Result<TableDigest> {
-    let width = columns.len();
-    let mut count: u64 = 0;
-    let mut sum: u128 = 0;
-    for source in sources {
-        // The repair's floor is a column of the stored table, whether or
-        // not this plan hashes it.
-        let stored: BTreeSet<String> = {
-            let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", quote(source)))?;
-            let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            names.collect::<rusqlite::Result<_>>()?
-        };
-        let select = columns
-            .iter()
-            .map(|c| {
-                if as_text.contains(&(name.to_string(), c.clone())) {
-                    format!("CAST({} AS TEXT)", quote(c))
-                } else if let Some(repair) = UngatedRepair::of(name, c) {
-                    repair.repaired_sql(|f| stored.contains(f))
-                } else {
-                    quote(c)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut stmt = conn.prepare(&format!("SELECT {select} FROM {}", quote(source)))?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let mut h = ConsistencyHasher::new();
-            for i in 0..width {
-                hash_value(&mut h, row.get_ref(i)?);
-            }
-            // Re-hash the row hash so the order-independent sum mixes well.
-            let mut mixed = ConsistencyHasher::new();
-            mixed.update(&h.finish().to_le_bytes());
-            sum = sum.wrapping_add(mixed.finish());
-            count = count.saturating_add(1);
+/// The order-independent sum of a table's row hashes, and their count. Rows
+/// can be taken out again, so a sum can follow a table's changes
+/// ([`crate::history_tracker`]); a difference of two sums wraps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RowSum {
+    count: u64,
+    sum: u128,
+}
+
+impl RowSum {
+    pub(crate) fn add(self, row: u128) -> Self {
+        self.merge(Self { count: 1, sum: row })
+    }
+
+    pub(crate) fn merge(self, other: Self) -> Self {
+        Self {
+            count: self.count.wrapping_add(other.count),
+            sum: self.sum.wrapping_add(other.sum),
         }
     }
+}
+
+/// What only the history tracker needs.
+#[cfg(feature = "native")]
+impl RowSum {
+    pub(crate) fn remove(self, row: u128) -> Self {
+        Self {
+            count: self.count.wrapping_sub(1),
+            sum: self.sum.wrapping_sub(row),
+        }
+    }
+
+    pub(crate) fn to_bytes(self) -> Vec<u8> {
+        let mut raw = self.count.to_le_bytes().to_vec();
+        raw.extend(self.sum.to_le_bytes());
+        raw
+    }
+
+    pub(crate) fn from_bytes(raw: &[u8]) -> Option<Self> {
+        let (count, sum) = raw.split_first_chunk::<8>()?;
+        Some(Self {
+            count: u64::from_le_bytes(*count),
+            sum: u128::from_le_bytes(sum.try_into().ok()?),
+        })
+    }
+}
+
+/// One row's hash, from the values its [`select_list`] yields.
+pub(crate) fn hash_row<'a>(
+    values: impl Iterator<Item = rusqlite::Result<ValueRef<'a>>>,
+) -> rusqlite::Result<u128> {
+    let mut h = ConsistencyHasher::new();
+    for v in values {
+        hash_value(&mut h, v?);
+    }
+    // Re-hash the row hash so the order-independent sum mixes well.
+    let mut mixed = ConsistencyHasher::new();
+    mixed.update(&h.finish().to_le_bytes());
+    Ok(mixed.finish())
+}
+
+/// The digest of the logical table `name` whose rows sum to `rows`.
+pub(crate) fn finish_table(name: &str, columns: &BTreeSet<String>, rows: RowSum) -> TableDigest {
     let mut table_hash = ConsistencyHasher::new();
     table_hash.update(&u64::from(DIGEST_FORMAT).to_le_bytes());
     table_hash.update_field(name.as_bytes());
     for c in columns {
         table_hash.update_field(c.as_bytes());
     }
-    table_hash.update(&count.to_le_bytes());
-    table_hash.update(&sum.to_le_bytes());
-    Ok(TableDigest {
+    table_hash.update(&rows.count.to_le_bytes());
+    table_hash.update(&rows.sum.to_le_bytes());
+    TableDigest {
         table: name.to_string(),
-        rows: count,
+        rows: rows.count,
         digest: table_hash.finish(),
-    })
+    }
+}
+
+/// The columns the stored table `table` has.
+pub(crate) fn stored_columns(conn: &Connection, table: &str) -> rusqlite::Result<BTreeSet<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", quote(table)))?;
+    let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    names.collect()
+}
+
+/// A logical table of a plan: the physical tables folded into it (see
+/// [`MERGED_TABLES`]) and the columns hashed.
+pub(crate) struct PlannedTable<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) sources: Vec<&'a str>,
+    pub(crate) columns: &'a BTreeSet<String>,
+}
+
+impl PlannedTable<'_> {
+    /// The SQL expressions hashed for one row of a stored table with the
+    /// columns `stored`. The repair's floor is a column of the stored table,
+    /// whether or not the plan hashes it.
+    pub(crate) fn select_list(&self, plan: &DigestPlan, stored: &BTreeSet<String>) -> String {
+        self.columns
+            .iter()
+            .map(|c| {
+                if plan.as_text.contains(&(self.name.to_string(), c.clone())) {
+                    format!("CAST({} AS TEXT)", quote(c))
+                } else if let Some(repair) = UngatedRepair::of(self.name, c) {
+                    repair.repaired_sql(|f| stored.contains(f))
+                } else {
+                    quote(c)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Sums the rows of this table, streaming them. The sum is
+    /// order-independent, so a row counts the same whichever source holds it.
+    /// `excluded` is for two live nodes: rows of those instances and the
+    /// [`node_local_from`] rows do not count. `None` counts every row.
+    pub(crate) fn sum(
+        &self,
+        conn: &Connection,
+        plan: &DigestPlan,
+        excluded: Option<&HashSet<i64>>,
+    ) -> rusqlite::Result<RowSum> {
+        let width = self.columns.len();
+        let mut sum = RowSum::default();
+        for source in &self.sources {
+            let select = self.select_list(plan, &stored_columns(conn, source)?);
+            let instance = instance_column(source).map_or("NULL".into(), quote);
+            let counted = excluded
+                .and_then(|_| node_local_from(source))
+                .map_or(String::new(), |(c, from)| {
+                    format!(" WHERE {} < {from}", quote(c))
+                });
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {select}, {instance} FROM {}{counted}",
+                quote(source)
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let instance = row.get_ref(width)?;
+                if !excluded.is_some_and(|e| is_excluded(instance, e)) {
+                    sum = sum.add(hash_row((0..width).map(|i| row.get_ref(i)))?);
+                }
+            }
+        }
+        Ok(sum)
+    }
+}
+
+/// The column of `table` that names the process instance a row belongs to.
+pub(crate) fn instance_column(table: &str) -> Option<&'static str> {
+    crate::store::PROCESS_INSTANCE_HISTORY_TABLES
+        .iter()
+        .chain(&[("deleted_process_instances", "key")])
+        .find(|(t, _)| *t == table)
+        .map(|(_, c)| *c)
+}
+
+/// The rows of `table` only the serving node has: those whose column is at or
+/// above the bound. A rejected command journals nothing, so its `FAIL` audit
+/// entry never reaches a standby that follows the journal.
+pub(crate) fn node_local_from(table: &str) -> Option<(&'static str, u64)> {
+    (table == "audit_logs").then_some(("key", crate::audit_log::AUDIT_FAIL_KEY_BASE))
+}
+
+pub(crate) fn is_excluded(instance: ValueRef<'_>, excluded: &HashSet<i64>) -> bool {
+    matches!(instance, ValueRef::Integer(k) if excluded.contains(&k))
+}
+
+/// Resolves the logical tables of `plan` on `conn`.
+pub(crate) fn planned_tables<'a>(
+    conn: &Connection,
+    plan: &'a DigestPlan,
+) -> rusqlite::Result<Vec<PlannedTable<'a>>> {
+    let mut tables = Vec::with_capacity(plan.tables.len());
+    for (name, columns) in &plan.tables {
+        // A part table is always digested under its whole when the whole is
+        // planned; resolved per connection, so a peer that predates the part
+        // (a pre-cold-storage source) still compares the logical table.
+        if MERGED_TABLES
+            .iter()
+            .any(|(whole, part)| *part == name && plan.tables.contains_key(*whole))
+        {
+            continue;
+        }
+        let mut sources: Vec<&str> = vec![name.as_str()];
+        for (whole, part) in MERGED_TABLES {
+            if *whole == name && table_has_columns(conn, name, part, columns, &plan.not_compared)? {
+                sources.push(part);
+            }
+        }
+        tables.push(PlannedTable {
+            name,
+            sources,
+            columns,
+        });
+    }
+    Ok(tables)
+}
+
+/// How many SQLite VM steps run between two polls of an [`interruptible`]
+/// scan's `stop`.
+const STOP_CHECK_STEPS: std::os::raw::c_int = 1_000;
+
+/// Runs `work` on `conn`, polling `stop` as it scans. Once `stop` gives a
+/// reason the scan is interrupted and that reason returned, so a snapshot
+/// that `conn` pins is not held for longer.
+pub fn interruptible<T>(
+    conn: &mut Connection,
+    stop: impl Fn() -> Option<String> + Send + 'static,
+    work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> Result<T, String> {
+    let stopped = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let flag = std::sync::Arc::clone(&stopped);
+    conn.progress_handler(
+        STOP_CHECK_STEPS,
+        Some(move || match stop() {
+            Some(why) => {
+                *flag.lock().unwrap_or_else(|p| p.into_inner()) = Some(why);
+                true
+            }
+            None => false,
+        }),
+    )
+    .map_err(|e| e.to_string())?;
+    let result = work(conn);
+    let cleared = conn.progress_handler(0, None::<fn() -> bool>);
+    if let Some(why) = stopped.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        return Err(why);
+    }
+    cleared.map_err(|e| e.to_string())?;
+    result.map_err(|e| e.to_string())
 }
 
 /// Digests the history on `conn` under `plan`, inside one read transaction
@@ -641,23 +811,9 @@ pub fn digest_in_snapshot(conn: &Connection, plan: &DigestPlan) -> rusqlite::Res
 fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
     let exported_position = meta_value(conn, "exported_position")?.unwrap_or(0);
     let mut tables = Vec::with_capacity(plan.tables.len());
-    for (name, cols) in &plan.tables {
-        // A part table is always digested under its whole when the whole is
-        // planned; resolved per connection, so a peer that predates the part
-        // (a pre-cold-storage source) still compares the logical table.
-        if MERGED_TABLES
-            .iter()
-            .any(|(whole, part)| *part == name && plan.tables.contains_key(*whole))
-        {
-            continue;
-        }
-        let mut sources: Vec<&str> = vec![name.as_str()];
-        for (whole, part) in MERGED_TABLES {
-            if *whole == name && table_has_columns(conn, name, part, cols, &plan.not_compared)? {
-                sources.push(part);
-            }
-        }
-        tables.push(digest_table(conn, name, &sources, cols, &plan.as_text)?);
+    for t in planned_tables(conn, plan)? {
+        let rows = t.sum(conn, plan, None)?;
+        tables.push(finish_table(t.name, t.columns, rows));
     }
     Ok(HistoryDigest {
         exported_position,

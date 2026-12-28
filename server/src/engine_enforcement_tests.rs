@@ -221,8 +221,8 @@ fn assert_forwarded_operator_exemption(server: &ServerImpl, holding: bool) {
     }))
     .expect("a cancel frame");
     let alice = CallerClaims::user("alice");
-    let client = encode_forwarded_frame(&cancel, Some(&alice), false).expect("encodes");
-    let operator = encode_forwarded_frame(&cancel, None, true).expect("encodes");
+    let client = encode_forwarded_frame(&cancel, Some(&alice), false, false).expect("encodes");
+    let operator = encode_forwarded_frame(&cancel, None, true, false).expect("encodes");
     let admits =
         |channel, text: &str| crate::falcon::strict_admits_on(server, channel, text, &cancel);
     assert_eq!(
