@@ -88,8 +88,10 @@ struct Queue {
     dropped: u64,
     closed: bool,
     watch: Option<Watch>,
-    /// The last entry the projector's store holds.
-    projected: Option<u64>,
+    /// What the projector's store holds even after a power loss.
+    durable: Durable,
+    /// Log cleanup waits for the store to hold this entry durably.
+    log_wanted: Option<u64>,
     /// The projector stopped at missing entries: only a copy helps it.
     stalled: bool,
     /// Times log cleanup went ahead of this projection.
@@ -101,6 +103,16 @@ struct Queue {
     /// Exporting was last not hard-paused after this entry: an earlier pause
     /// no longer holds the entries up to it.
     released: Option<u64>,
+}
+
+/// What a projector's store still holds after a power loss. The store commits
+/// without a sync, so its cursor can be ahead of this.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Durable {
+    /// The last entry it holds.
+    pub cursor: Option<u64>,
+    /// The hard pause it recorded: revision and boundary.
+    pub pause: Option<(u64, u64)>,
 }
 
 /// A hard exporting pause.
@@ -170,25 +182,48 @@ impl VoterTap {
         self.lock().watch.is_some()
     }
 
-    /// The projector's progress: the last entry its store holds, and whether
-    /// it stopped at missing entries.
-    pub fn note_projected(&self, cursor: Option<u64>, stalled: bool) {
+    /// The projector's progress: what its store holds durably, and whether it
+    /// stopped at missing entries.
+    pub fn note_projected(&self, durable: Durable, stalled: bool) {
         let mut q = self.lock();
-        q.projected = cursor;
+        q.durable = durable;
         q.stalled = stalled;
     }
 
+    /// Whether log cleanup waits for a store that ends at `cursor` to be
+    /// synced. Asked once per request: [`Self::holds_log`] asks again.
+    pub(crate) fn take_sync_request(&self, cursor: Option<u64>) -> bool {
+        let mut q = self.lock();
+        let due = q.log_wanted.is_some_and(|wanted| cursor >= Some(wanted));
+        if due {
+            q.log_wanted = None;
+        }
+        due
+    }
+
     /// Whether removing the log up to `index` would take entries the
-    /// projection still needs after a restart. A projection that already
+    /// projection still needs after a restart, also one after a power loss. If
+    /// so, asks the projector to sync its store. A projection that already
     /// stopped at a gap needs a copy, not the log.
     pub fn holds_log(&self, index: u64) -> bool {
-        let q = self.lock();
+        let mut q = self.lock();
         // A pause can last for days: the entries it holds are not waited for.
-        let wanted = match q.pause {
-            Some(pause) => pause.index.min(Some(index)),
-            None => Some(index),
+        // The log then no longer tells where the pause began, so the store
+        // must. Revision 0 is an older release's pause, which is not recorded.
+        let (wanted, pause) = match q.pause {
+            Some(Pause {
+                revision,
+                index: Some(start),
+            }) if start < index => (Some(start), (revision > 0).then_some((revision, start))),
+            Some(Pause { index: None, .. }) => (None, None),
+            _ => (Some(index), None),
         };
-        q.watch.is_none() && !q.closed && !q.stalled && q.projected < wanted
+        let held = q.watch.is_none()
+            && !q.closed
+            && !q.stalled
+            && (q.durable.cursor < wanted || (pause.is_some() && q.durable.pause != pause));
+        q.log_wanted = wanted.filter(|_| held);
+        held
     }
 
     /// Records the partition's exporting phase as of its applied entry
@@ -443,10 +478,18 @@ mod tests {
     fn the_log_is_held_until_the_projection_covers_it_or_needs_a_copy() {
         let tap = VoterTap::new(100);
         assert!(tap.holds_log(5));
-        tap.note_projected(Some(4), false);
-        assert!(tap.holds_log(5));
+        let synced = Durable {
+            cursor: Some(4),
+            pause: None,
+        };
+        tap.note_projected(synced, false);
         assert!(!tap.holds_log(4));
-        tap.note_projected(Some(4), true);
+        assert!(!tap.take_sync_request(Some(9)), "nothing waits");
+        assert!(tap.holds_log(5));
+        assert!(!tap.take_sync_request(Some(4)), "a sync would not help yet");
+        assert!(tap.take_sync_request(Some(5)));
+        assert!(!tap.take_sync_request(Some(5)), "one sync per request");
+        tap.note_projected(synced, true);
         assert!(!tap.holds_log(5));
     }
 
@@ -475,13 +518,23 @@ mod tests {
         assert_eq!(tap.pause_reached(Some(4)), None);
         assert_eq!(tap.pause_reached(Some(5)), Some(7));
         assert!(tap.holds_log(9), "up to the pause the log is needed");
-        tap.note_projected(Some(5), false);
+        let synced = |pause| Durable {
+            cursor: Some(5),
+            pause,
+        };
+        tap.note_projected(synced(None), false);
+        assert!(!tap.holds_log(5), "the log still has the pause");
+        assert!(tap.holds_log(9), "nothing else tells where the pause began");
+        tap.note_projected(synced(Some((7, 5))), false);
         assert!(!tap.holds_log(9), "the log does not wait for a resume");
 
         // Pausing again does not move the boundary.
         tap.push_entry(Some(5), 6, set(ExportingPhase::Paused, 8));
         assert!(tap.is_held(6));
         assert_eq!(tap.pause_reached(Some(5)), Some(8));
+        assert!(tap.holds_log(9), "the store names the earlier request");
+        tap.note_projected(synced(Some((8, 5))), false);
+        assert!(!tap.holds_log(9));
 
         // A rebuilt replica applies its log again: older changes are ignored.
         tap.sync_phase(Some(3), ExportingPhase::Exporting, 2);

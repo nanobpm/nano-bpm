@@ -163,8 +163,12 @@ impl VoterShard {
         {
             self.ack_paused(revision);
         }
-        self.tap
-            .note_projected(projector.cursor(), projector.missing().is_some());
+        if let Err(e) = projector.report(&self.tap) {
+            tracing::warn!(
+                partition = self.partition,
+                "syncing the voter read model failed, so log cleanup keeps waiting for it: {e}"
+            );
+        }
         self.moved.notify_all();
     }
 

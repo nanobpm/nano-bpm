@@ -19,7 +19,7 @@ use std::time::Duration;
 use nanobpmn_engine_core::Event;
 use nanobpmn_read_model::ReadStore;
 
-use crate::voter_tap::{Follows, TapItem, VoterTap, follows};
+use crate::voter_tap::{Durable, Follows, TapItem, VoterTap, follows};
 
 /// Store values: the newest hard pause the store stopped at (the request's
 /// revision) and the last entry before it. A snapshot taken during the pause
@@ -47,6 +47,9 @@ pub struct VoterProjector {
     held: Option<u64>,
     /// The pause last recorded in the store: revision and boundary.
     recorded_pause: Option<(u64, u64)>,
+    /// What the store holds since its last sync. Nothing is assumed of a
+    /// store that was just opened.
+    durable: Durable,
 }
 
 impl VoterProjector {
@@ -59,6 +62,7 @@ impl VoterProjector {
             missing: None,
             held: None,
             recorded_pause: None,
+            durable: Durable::default(),
         })
     }
 
@@ -97,6 +101,24 @@ impl VoterProjector {
         Ok(())
     }
 
+    /// Reports the progress to `tap`. When log cleanup waits for this store,
+    /// syncs it first: the log is the only place to get entries from that a
+    /// power loss takes out of the store. After an error the log stays held.
+    pub fn report(&mut self, tap: &VoterTap) -> std::io::Result<()> {
+        let synced = if tap.take_sync_request(self.cursor) {
+            self.store.sync_exported_position().map(|_| {
+                self.durable = Durable {
+                    cursor: self.cursor,
+                    pause: self.recorded_pause,
+                };
+            })
+        } else {
+            Ok(())
+        };
+        tap.note_projected(self.durable, self.missing.is_some());
+        synced
+    }
+
     pub fn store(&self) -> &Arc<ReadStore> {
         &self.store
     }
@@ -132,6 +154,7 @@ impl VoterProjector {
         self.missing = None;
         self.held = None;
         self.recorded_pause = None;
+        self.durable = Durable::default();
         Ok(())
     }
 
@@ -265,6 +288,53 @@ mod tests {
         assert_eq!(step(&mut p, &tap), 1);
         assert_eq!((p.cursor(), p.missing()), (Some(5), None));
         assert_eq!(store.exported_position(), 3, "entry 4 is projected once");
+    }
+
+    /// The store commits without a sync, so only a synced cursor may release
+    /// the log: a power loss can take back everything after it.
+    #[test]
+    fn the_log_is_released_only_by_a_synced_store() {
+        let dir = crate::basecopy::tests::temp_dir("voter-sync");
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let open = |name: &str| {
+            let path = dir.join(name);
+            let store = Arc::new(ReadStore::open(Some(&path)).expect("opens"));
+            (store, dir.join(format!("{name}-wal")))
+        };
+        let tap = VoterTap::new(100);
+        let (first, wal) = open("first.sqlite");
+        let mut p = VoterProjector::new(first).expect("opens");
+        tap.push_entry(None, 1, entry(1));
+        assert_eq!(step(&mut p, &tap), 1);
+        p.report(&tap).expect("no sync is asked for");
+        assert!(tap.holds_log(1), "entry 1 is projected but not synced");
+        p.report(&tap).expect("syncs");
+        assert!(!tap.holds_log(1));
+
+        // A failed sync keeps the log.
+        tap.push_entry(Some(1), 2, entry(2));
+        assert_eq!(step(&mut p, &tap), 1);
+        assert!(tap.holds_log(2));
+        std::fs::remove_file(wal).expect("removes the write-ahead log");
+        assert!(p.report(&tap).is_err());
+        assert!(tap.holds_log(2) && !tap.holds_log(1));
+
+        // Neither a copy nor a reopened store counts as synced.
+        let (copy, _) = open("copy.sqlite");
+        copy.export(&entry(2).iter().collect::<Vec<_>>())
+            .expect("exports");
+        p.replace_store(Arc::clone(&copy)).expect("replaces");
+        p.report(&tap).expect("reports");
+        assert!(tap.holds_log(1), "the copy is another file");
+        p.report(&tap).expect("syncs");
+        assert!(!tap.holds_log(2));
+        let mut p = VoterProjector::new(copy).expect("opens");
+        p.report(&tap).expect("reports");
+        assert!(tap.holds_log(2));
+        p.report(&tap).expect("syncs");
+        assert!(!tap.holds_log(2));
+        drop(p);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -1246,7 +1246,7 @@ fn log_hold() -> std::time::Duration {
     )
 }
 
-/// Waits until `tap`'s store covers `index`, at most `limit`; `false` when
+/// Waits until `tap`'s store covers `index` on disk, at most `limit`; `false` when
 /// the limit ran out, which is recorded and logged.
 pub(crate) async fn await_log_release(
     tap: &nano_server_storage::voter_tap::VoterTap,
@@ -1282,9 +1282,9 @@ impl PartitionStateMachine {
         if !await_log_release(&tap, index, limit).await {
             tracing::warn!(
                 index,
-                "ALERT: this voter's read-model projection is behind by more than {LOG_HOLD_ENV}={} \
-                 ms; its log is cleaned up without it. If the node restarts before the \
-                 projection catches up, the read model is filled from another voter",
+                "ALERT: this voter's read-model projection is behind, or not synced to disk, for \
+                 more than {LOG_HOLD_ENV}={} ms; its log is cleaned up without it. If the node \
+                 restarts before the projection catches up, the read model is filled from another voter",
                 limit.as_millis()
             );
         }

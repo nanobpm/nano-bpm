@@ -253,7 +253,7 @@ async fn entries_above_an_unpublished_install_never_reach_the_disk() {
 /// only up to the limit; going ahead of it is counted for the alert.
 #[tokio::test]
 async fn log_cleanup_waits_for_a_slow_projection_up_to_the_limit() {
-    use nano_server_storage::voter_tap::VoterTap;
+    use nano_server_storage::voter_tap::{Durable, VoterTap};
 
     use crate::raft::state_machine::await_log_release;
 
@@ -265,7 +265,11 @@ async fn log_cleanup_waits_for_a_slow_projection_up_to_the_limit() {
     });
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(!waiting.is_finished(), "cleanup did not wait");
-    tap.note_projected(Some(5), false);
+    let synced = Durable {
+        cursor: Some(5),
+        pause: None,
+    };
+    tap.note_projected(synced, false);
     assert!(waiting.await.expect("waits"));
     assert_eq!(tap.overruns(), 0);
 

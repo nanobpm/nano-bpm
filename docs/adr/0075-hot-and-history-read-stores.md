@@ -249,6 +249,8 @@ turns it on. How it works:
   the last entry before it, because a snapshot taken during the pause does not say when it began.
 - The projection has its own bounded queue and thread, so it never delays a commit. Log cleanup waits for it up to
   `NANOBPMN_READ_MODEL_LOG_HOLD_MS`, and then goes ahead and raises an alert.
+  "It" means a store synced to disk: SQLite commits without a sync, and a power loss must not take back entries whose
+  log is gone. The projector syncs only when log cleanup asks.
 
 The leader replicates `acked`, and a follower deletes only up to it. A voter that rejoins through a snapshot copies a
 peer's stores (L3) before it may export (S6). Observers keep no history and never export. The cost is roughly RF times
