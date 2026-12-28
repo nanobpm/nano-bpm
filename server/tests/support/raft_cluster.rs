@@ -88,9 +88,19 @@ impl Cluster {
     }
 
     pub fn start(&mut self, id: usize) {
+        assert!(
+            self.members[id].guard.is_none(),
+            "node {id} already running"
+        );
+        let mut cmd = self.command(id);
+        self.members[id].guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
+    }
+
+    /// The command [`start`](Self::start) runs for member `id`, for harnesses
+    /// that start one with a changed setting.
+    pub fn command(&self, id: usize) -> std::process::Command {
         let size = self.size();
-        let m = &mut self.members[id];
-        assert!(m.guard.is_none(), "node {id} already running");
+        let m = &self.members[id];
         let mut cmd = server_command();
         cmd.stdout(Stdio::null())
             .env("NANOBPMN_DATA_DIR", &m.data)
@@ -120,7 +130,21 @@ impl Cluster {
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
-        m.guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
+        cmd
+    }
+
+    /// The identity file in member `id`'s data directory.
+    pub fn identity(&self, id: usize) -> serde_json::Value {
+        let path = self.members[id].data.join("node-identity.json");
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Stops member `id` and deletes everything in its data directory.
+    pub fn empty_data_dir(&mut self, id: usize) {
+        self.stop(id);
+        let data = &self.members[id].data;
+        std::fs::remove_dir_all(data).unwrap();
+        std::fs::create_dir_all(data).unwrap();
     }
 
     pub fn stop(&mut self, id: usize) {

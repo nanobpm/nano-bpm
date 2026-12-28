@@ -90,6 +90,7 @@ mod falcon_rest_field_guard;
 #[cfg(test)]
 mod free_text_input_tests;
 mod mcp;
+mod node_identity;
 #[cfg(test)]
 mod optional_body_guard;
 mod promoted_lineage;
@@ -42613,6 +42614,14 @@ async fn main() {
     // Validated under the lock, so a concurrent `standby attach` cannot
     // start a pull here between the check and the lock (#4455 review).
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
+    // Another member's directory (ADR 0076) is refused before anything below
+    // opens or changes a file in it.
+    if let Some(root) = journal_path.as_deref().and_then(Path::parent) {
+        let topology = topology_from_env_or_refuse(partition_count_from_env() as u64);
+        let node_id = std::env::var("NANOBPMN_NODE_ID").ok();
+        node_identity::check_or_record(root, &topology, node_id.as_deref())
+            .unwrap_or_else(|e| refuse_to_start(&e));
+    }
     // Not before those checks: they refuse a node whose documents are gone.
     if let Err(e) = documents::store().create_dir() {
         tracing::error!("{e}");
