@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use nano_server_storage::handover::{self, Record};
 use nano_server_storage::{basecopy_transfer, seglog};
-use nanobpmn_engine_core::{Engine, Event};
+use nanobpmn_engine_core::{Engine, Event, JobState, ProcessInstanceState, State};
 use server_guard::ServerGuard;
 
 const BUDGET: Duration = Duration::from_secs(60);
@@ -51,6 +51,9 @@ const BUDGET: Duration = Duration::from_secs(60);
 /// Less than the 180 s after which nextest kills the test.
 const COMMAND_BUDGET: Duration = Duration::from_secs(90);
 const SECRET: &str = "go-live-e2e-secret-0123456789abcdef";
+/// How much one search or activation asks for. Small, so that a go-live under
+/// load needs many: no request then limits how much load a test may take.
+const PAGE: usize = 100;
 const LEADER: &str = "http://new.example.com";
 const CRASH: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
 
@@ -623,6 +626,19 @@ fn activate(port: u16, max: usize, lock_ms: u64) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Activates every job, page by page, until none is left.
+fn activate_all(port: u16) -> Vec<(String, String)> {
+    let mut jobs = Vec::new();
+    loop {
+        // Locked for longer than any test runs, so none is handed out again.
+        let page = activate(port, PAGE, 600_000);
+        if page.is_empty() {
+            return jobs;
+        }
+        jobs.extend(page);
+    }
+}
+
 /// Every acknowledged instance has one of `found` (the key of a `what`, and its
 /// instance), and no key or instance is there twice. An instance that is not
 /// in `acked` is fine: its create was committed, but the reply was lost with
@@ -650,31 +666,55 @@ fn recover_copy(dir: &Path) -> (Engine, seglog::SegRecovery) {
     seglog::recover(&copy).unwrap()
 }
 
-/// The durable state in `dir`, on which no server runs, has a live instance
-/// and one job for each instance in `acked`. The API alone does not show that:
-/// a server may answer from memory what it never wrote, and an activation
-/// leaves out a job that is still locked, so it would miss a second, locked one.
+/// The durable state in `dir`, on which no server runs, is what [`audit`]
+/// asks for. The API alone does not show that: a server may answer from memory
+/// what it never wrote, and an activation leaves out a job that is still locked,
+/// so it would miss a second, locked one.
 fn holds_one_job_each(dir: &Path, acked: &BTreeSet<String>) {
-    let (engine, _) = recover_copy(dir);
-    let state = engine.state();
+    audit(recover_copy(dir).0.state(), acked, &[]);
+}
+
+/// Each instance in `acked` waits for work: it is active and has one job, which
+/// a worker can still do. A row alone does not show that, as a canceled job and
+/// an ended instance keep theirs for a while. Each of `done`, a completed job
+/// and its instance, has ended, so the job is not handed out again.
+fn audit(state: &State, acked: &BTreeSet<String>, done: &[(String, String)]) {
     let mut jobs = Vec::new();
     for job in state.jobs.values() {
         let instance = job.instance_key;
-        assert!(
-            state.instances.contains_key(&instance),
-            "job {} has no live instance {instance}",
-            job.key
-        );
-        jobs.push((job.key.to_string(), instance.to_string()));
+        let Some(owner) = state.instances.get(&instance) else {
+            panic!("job {} has no instance {instance}", job.key);
+        };
+        let (key, instance) = (job.key.to_string(), instance.to_string());
+        if acked.contains(&instance) {
+            let (at, of) = (job.state, owner.state);
+            assert!(
+                matches!(at, JobState::Created | JobState::Activated)
+                    && of == ProcessInstanceState::Active,
+                "job {key} is {at:?} and its instance {instance} {of:?}"
+            );
+        }
+        jobs.push((key, instance));
     }
     one_each("job", &jobs, acked);
+    for (job, instance) in done {
+        let at = state.jobs.get(&job.parse().unwrap()).map(|j| j.state);
+        let of = state.instances.get(&instance.parse().unwrap());
+        let of = of.map(|i| i.state);
+        // An ended instance is removed after a while, and its jobs with it.
+        assert!(
+            matches!(at, None | Some(JobState::Completed))
+                && matches!(of, None | Some(ProcessInstanceState::Completed)),
+            "completed job {job} is {at:?} and its instance {instance} {of:?}"
+        );
+    }
 }
 
 /// For a test whose every create was acknowledged (`create_n`): `node` hands
 /// out one job for each instance in `acked`, and no other. It is then stopped,
 /// and `dir`, which it served, holds the same.
 fn hands_out_one_job_each(node: Node, dir: &Path, acked: &BTreeSet<String>) {
-    let jobs = activate(node.port, 5000, 600_000);
+    let jobs = activate_all(node.port);
     one_each("job", &jobs, acked);
     assert_eq!(jobs.len(), acked.len(), "a job of an unknown instance");
     drop(node);
@@ -688,18 +728,28 @@ fn complete(port: u16, job: &str) -> u16 {
 
 /// The instances the search API lists, one entry per listed item.
 fn searched(port: u16) -> Vec<String> {
-    search(port, r#"{"page":{"limit":5000}}"#)
+    search(port, "{}")
 }
 
-fn search(port: u16, body: &str) -> Vec<String> {
-    let (status, raw) = request(port, "POST", "/v2/process-instances/search", body).unwrap();
-    assert_eq!(status, 200, "{raw}");
-    json(&raw)["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| i["processInstanceKey"].as_str().unwrap().to_string())
-        .collect()
+/// Every instance that matches `filter`, page by page in key order.
+fn search(port: u16, filter: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut after = serde_json::Value::Null;
+    loop {
+        let body = format!(r#"{{"filter":{filter},"page":{{"limit":{PAGE},"after":{after}}}}}"#);
+        let (status, raw) = request(port, "POST", "/v2/process-instances/search", &body).unwrap();
+        assert_eq!(status, 200, "{raw}");
+        let page = json(&raw);
+        let items = page["items"].as_array().unwrap();
+        if items.is_empty() {
+            return found;
+        }
+        let key = |i: &serde_json::Value| i["processInstanceKey"].as_str().unwrap().to_string();
+        found.extend(items.iter().map(key));
+        let next = page["page"]["endCursor"].clone();
+        assert!(next.is_string() && next != after, "no next page: {raw}");
+        after = next;
+    }
 }
 
 /// Every acknowledged instance is found, and nothing is listed twice.
@@ -869,6 +919,40 @@ fn only_acknowledged_creates_must_have_a_job() {
     ] {
         assert_eq!(check(&jobs), Err(why.to_string()));
     }
+}
+
+/// A row for a job is not enough: one that no worker can do any more is a lost
+/// job, and a completed one that is live again would be done twice.
+#[test]
+fn a_job_must_be_in_the_state_its_client_left_it_in() {
+    let pair = Pair::new("job-states");
+    let dir = pair.source_dir();
+    let node = Node::boot(&dir, &[]);
+    let mut acked = create_n(node.port, 2);
+    let (job, instance) = activate(node.port, 1, 600_000).remove(0);
+    drop(node);
+    let state = recover_copy(&dir).0.state().clone();
+    let (job_key, instance_key) = (job.parse().unwrap(), instance.parse().unwrap());
+    let with = |job: JobState, instance: ProcessInstanceState| {
+        let mut state = state.clone();
+        state.jobs.get_mut(&job_key).unwrap().state = job;
+        state.instances.get_mut(&instance_key).unwrap().state = instance;
+        state
+    };
+    let passes = |state: &State, acked: &BTreeSet<String>, done: &[(String, String)]| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| audit(state, acked, done))).is_ok()
+    };
+    use ProcessInstanceState::{Active, Completed, Terminated};
+    assert!(passes(&with(JobState::Created, Active), &acked, &[]));
+    assert!(passes(&with(JobState::Activated, Active), &acked, &[]));
+    assert!(!passes(&with(JobState::Canceled, Active), &acked, &[]));
+    assert!(!passes(&with(JobState::Created, Terminated), &acked, &[]));
+
+    acked.remove(&instance);
+    let done = [(job, instance)];
+    assert!(passes(&with(JobState::Completed, Completed), &acked, &done));
+    // The completion was answered with 204, then lost.
+    assert!(!passes(&with(JobState::Created, Active), &acked, &done));
 }
 
 /// A rollback command dies with the test that runs it, also when the runner
@@ -1092,7 +1176,7 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     holds_one_job_each(&pair.standby_dir(), &acked);
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
-    jobs.extend(activate(leader.port, 5000, 600_000));
+    jobs.extend(activate_all(leader.port));
     one_each("job", &jobs, &acked);
     for job in &locked {
         assert_eq!(complete(leader.port, job), 204);
@@ -1102,7 +1186,7 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     holds_all(leader.port, &acked);
     // The jobs handed out above stay locked or are completed, so this adds
     // only those of the new leader's own creates, or a job handed out twice.
-    jobs.extend(activate(leader.port, 5000, 600_000));
+    jobs.extend(activate_all(leader.port));
     one_each("job", &jobs, &acked);
 
     // The fence outlives a restart of the source.
@@ -1110,14 +1194,16 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     let source = pair.source(&[]);
     is_fenced(source.port);
 
-    // On disk: every instance but the completed ones, with one job.
+    // On disk: every instance waits with one job, but the completed ones, which
+    // have ended.
     drop((source, leader));
-    for (_, instance) in jobs.iter().filter(|(job, _)| locked.contains(job)) {
+    jobs.retain(|(job, _)| locked.contains(job));
+    for (_, instance) in &jobs {
         acked.remove(instance);
     }
-    holds_one_job_each(&pair.standby_dir(), &acked);
+    let (engine, end) = recover_copy(&pair.standby_dir());
+    audit(engine.state(), &acked, &jobs);
     // In the journals: one creation per instance, one completion per job.
-    let (_, end) = recover_copy(&pair.standby_dir());
     let (mut created, mut completed) = (BTreeSet::new(), BTreeSet::new());
     for e in &end.events {
         match e {
@@ -1126,6 +1212,12 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
             }
             Event::JobCompleted { job_key, .. } => assert!(completed.insert(*job_key)),
             _ => {}
+        }
+    }
+    // A compacted journal may have dropped the completions.
+    if end.events.len() as u64 == end.total_events {
+        for job in &locked {
+            assert!(completed.contains(&job.parse().unwrap()), "{job} is lost");
         }
     }
 }
@@ -1217,8 +1309,8 @@ fn timers_around_a_go_live_fire_once() {
     until(
         "every acknowledged instance completes on the new leader",
         || {
-            let body = r#"{"filter":{"state":"COMPLETED"},"page":{"limit":5000}}"#;
-            let completed = BTreeSet::from_iter(search(leader.port, body));
+            let filter = r#"{"state":"COMPLETED"}"#;
+            let completed = BTreeSet::from_iter(search(leader.port, filter));
             acked.is_subset(&completed)
         },
     );
@@ -1435,7 +1527,7 @@ fn finish_go_live(
     holds_all_and_serves(leader.port, &mut acked);
     // Not `hands_out_one_job_each`: `holds_all_and_serves` retries a create
     // without a reply, and that one may have left an instance with a job.
-    one_each("job", &activate(leader.port, 5000, 600_000), &acked);
+    one_each("job", &activate_all(leader.port), &acked);
     drop(leader);
     holds_one_job_each(&pair.standby_dir(), &acked);
 }
