@@ -178,9 +178,7 @@ fn write_pause_of_a_go_live() {
         })
         .collect();
 
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = free.local_addr().unwrap().port();
-    drop(free);
+    let [port] = ports::reserve_ports::<1>();
     let port_env = port.to_string();
     let args = ["--new-leader", LEADER, "--serve"];
     let env = [
