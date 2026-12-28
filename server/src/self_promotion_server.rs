@@ -760,23 +760,18 @@ impl ServerImpl {
             return false;
         };
         let transport = self.raft_transport_for_start().await;
-        if let Some(entry) = adopted {
+        let receiver = if let Some(entry) = adopted {
             self.host_adopted_receiver_locked(p, entry, engine, transport)
-                .await;
+                .await
         } else {
             let me = u64::from(self.engine.topology().node_id);
-            match RaftPartition::bootstrap_receiver_healing(me, p, engine, transport).await {
-                Ok(part) => self.raft.insert(Arc::new(part)),
-                Err(e) => tracing::error!(
-                    partition = p,
-                    "leader-durable: cannot host this partition as a receiver: {e:#}"
-                ),
-            }
-        }
-        if hosted() {
-            self.unhold_lineage(p);
-        } else {
-            self.hold_lineage(p, "it cannot be hosted as a receiver".to_string());
+            RaftPartition::bootstrap_receiver_healing(me, p, engine, transport)
+                .await
+                .map(|part| self.raft.insert(Arc::new(part)))
+        };
+        match receiver {
+            Ok(()) => self.unhold_lineage(p),
+            Err(e) => self.hold_lineage(p, format!("it cannot be hosted as a receiver: {e:#}")),
         }
         false
     }
@@ -800,8 +795,12 @@ impl ServerImpl {
         // The register still names the lineage the hand-off came from.
         locked(&self.lineage.followed).insert(p, epoch);
         let transport = self.raft_transport_for_start().await;
-        self.host_adopted_receiver_locked(p, entry, engine, transport)
-            .await;
+        if let Err(e) = self
+            .host_adopted_receiver_locked(p, entry, engine, transport)
+            .await
+        {
+            return self.hold_lineage(p, format!("its hand-off cannot be resumed: {e:#}"));
+        }
         // `read_lineage` ranks the copy at the offer or above only when the
         // directory proves that the vote moved here.
         if local.kind == LocalKind::Stamped && epoch >= entry.offered_handoff_epoch() {

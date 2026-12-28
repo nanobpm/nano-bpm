@@ -883,3 +883,75 @@ async fn a_followed_copy_unreadable_at_boot_ends_as_a_receiver() {
         shutdown_cluster(&nodes, handles).await;
     }
 }
+
+/// Runs the recovery tick's decision on `p` while its receiver cannot be set
+/// up, then again once it can. The node survives the failure and keeps `p`
+/// held, so the next tick hosts it.
+async fn a_failed_receiver_setup_is_retried(node: &ServerImpl, p: u64, view: &LineageView) {
+    let fault = node.fail_receiver_rebuild_for_test.clone();
+    fault.store(true, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..2 {
+        node.resolve_lineage(p, view).await;
+        assert!(node.lineage_held(p), "held for the next tick");
+        assert!(node.raft_registry().get(p).is_none(), "nothing installed");
+        let why = node.held_lineage_debug();
+        assert!(why.contains("injected receiver setup failure"), "{why}");
+    }
+    fault.store(false, std::sync::atomic::Ordering::SeqCst);
+    node.resolve_lineage(p, view).await;
+    assert!(!node.lineage_held(p), "{}", node.held_lineage_debug());
+}
+
+/// #4773 review: the adoption record is readable again, but setting up its
+/// receiver fails. That ends neither the running node nor the retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_adopted_receiver_that_cannot_be_set_up_is_retried_by_the_next_tick() {
+    let (nodes, handles, p, root) = owned_with_root().await;
+    let node = &nodes[1];
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    restart_member(node, p).await;
+    let record = crate::adopted_lineage::record_path(root.path());
+    let aside = root.path().join("aside");
+    std::fs::rename(&record, &aside).expect("on record");
+    std::fs::create_dir(&record).expect("block the read");
+    node.read_lineages_at_boot(|_| false).await;
+    node.settle_lineage_peers();
+    assert!(node.lineage_held(p), "unread");
+    std::fs::remove_dir(&record).expect("unblock");
+    std::fs::rename(&aside, &record).expect("restore");
+
+    a_failed_receiver_setup_is_retried(node, p, &both_peers_empty(p)).await;
+    let core = node.raft_registry().get(p).expect("hosted");
+    assert!(!core.has_durable_log(), "a blank receiver");
+    assert_eq!(node.receiver_adopted_for(p), Some((99, observer)));
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4773 review: the same for the durable receiver of a reserved hand-off,
+/// which may hold the partition's vote: its copy leads once it can be set up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reserved_handoff_that_cannot_be_resumed_is_retried_by_the_next_tick() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    move_the_vote_at_501(node, p).await;
+    crash_seeded(node, p).await;
+    node.promotion_epoch.lock().expect("register").remove(&p);
+    let topology = node.engine.topology().clone();
+    node.recover_adopted_lineages_at_boot(&topology);
+    node.read_lineages_at_boot(|_| false).await;
+    node.settle_lineage_peers();
+    let (_, entries) = node.known_disk_copy(p).expect("its own copy");
+
+    a_failed_receiver_setup_is_retried(node, p, &both_peers_empty(p)).await;
+    let core = node.raft_registry().get(p).expect("hosted");
+    assert!(core.has_durable_log(), "from its own data");
+    let applied = || core.raft.metrics().borrow().last_applied.map(|l| l.index);
+    assert!(
+        eventually(|| applied().is_some_and(|index| index + 1 >= entries)).await,
+        "all {entries} entries are back: {:?}",
+        applied()
+    );
+    assert_eq!(node.promotion_register(p), Some((501, ME)));
+    shutdown_cluster(&nodes, handles).await;
+}
