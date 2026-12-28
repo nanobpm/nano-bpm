@@ -223,6 +223,7 @@ impl Engine {
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
+            scope_teardown_stage_cleanup: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
