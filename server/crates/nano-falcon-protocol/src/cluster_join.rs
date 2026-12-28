@@ -698,6 +698,12 @@ pub const FEATURE_JOB_PRIORITY: &str =
 pub const FEATURE_ADHOC_COMPENSATION: &str =
     nanobpmn_engine_core::model_capability::ADHOC_COMPENSATION_CAPABILITY;
 
+/// Embedded sub-process tools of a nested ad-hoc container (#4729): this binary
+/// resolves such a tool's flow scope to the nested container. Gated like
+/// [`FEATURE_ADHOC_COMPENSATION`].
+pub const FEATURE_NESTED_ADHOC_SUBPROCESS: &str =
+    nanobpmn_engine_core::model_capability::NESTED_ADHOC_SUBPROCESS_CAPABILITY;
+
 /// Paged collection frames (#3374): this binary answers a
 /// `ListDefinitionInstances`, `ListDecisionRequirementsEvaluations` or
 /// `ListDecisionEvaluations` frame carrying a `page` request with one
@@ -833,6 +839,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_SUBSCRIPTION_PROCESS_ID,
     FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
     FEATURE_ADHOC_COMPENSATION,
+    FEATURE_NESTED_ADHOC_SUBPROCESS,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
