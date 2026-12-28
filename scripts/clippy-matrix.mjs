@@ -784,6 +784,17 @@ export function coverageGaps({ root = ROOT, matrix = loadMatrix(root), crates, w
         continue;
       }
       if (!mine.some((c) => c.features.has(f))) gaps.push(`crate ${crate.dir}: feature "${f}" is enabled by no clippy-matrix entry`);
+      // The other direction (#4807): a lint can fire only when gated code is
+      // compiled OUT (a `return;` that becomes the last statement), which no
+      // `#[cfg]` site shows. So a feature that gates code must also be off in
+      // some entry, after Cargo's feature unification.
+      const gatesCode = texts.some(([, t]) => [...stripComments(t).matchAll(/\bfeature\s*=\s*"([^"]+)"/g)].some((m) => m[1] === f));
+      if (gatesCode && mine.every((c) => c.features.has(f))) {
+        gaps.push(
+          `crate ${crate.dir}: feature "${f}" gates code but is on in every clippy-matrix entry that lints the crate ` +
+            '(feature unification counts) — add an entry that compiles it off',
+        );
+      }
     }
     for (const [path, text] of texts) {
       // Keyed by the site's own predicate (the allowlist's unit); a pred is

@@ -3,7 +3,8 @@
 // scripts/clippy-matrix.json is the single source of truth for the
 // permutations; this test fails when a production crate, a declared cargo
 // feature, or a #[cfg]/#[cfg_attr] predicate (feature x target_arch x target_os,
-// including not(...)) is compiled by no matrix entry — or when ci.yml drifts
+// including not(...)) is compiled by no matrix entry, when a feature that gates
+// code is off in no entry (#4807) — or when ci.yml drifts
 // from the matrix (raw `cargo clippy`, an entry whose job is not a required
 // check, or a job that never invokes its entries).
 import { execFileSync } from 'node:child_process';
@@ -118,7 +119,7 @@ test('RED→GREEN: a feature x target_arch combination (all(feature, wasm32))', 
   const host = { features: ['rm'] };
   const wasmOff = { target: 'wasm32-unknown-unknown' };
   assert.match(gaps(fixture({ cargo, lib, entries: [host, wasmOff] })).join('\n'), /target_arch = "wasm32"/);
-  assert.deepEqual(gaps(fixture({ cargo, lib, entries: [host, { ...wasmOff, features: ['rm'] }] })), []);
+  assert.deepEqual(gaps(fixture({ cargo, lib, entries: [host, wasmOff, { ...wasmOff, features: ['rm'] }] })), []);
 });
 
 test('RED: platform-only code (target_os / windows) the Linux runner never compiles', () => {
@@ -290,6 +291,32 @@ test('RED→GREEN: a dependency-forced feature is on in every run that links it'
   assert.match(withEntries([ws]), /crates\/b\/src\/lib\.rs: #\[cfg\(not\(feature = "x"\)\)\]/);
   const isolated = { ...ws, id: 'b', dir: 'demo/crates/b', workspace: false };
   assert.equal(withEntries([ws, isolated]), '');
+});
+
+test('RED→GREEN: a feature that gates code must also be linted OFF, after dev-dependency unification (#4807)', () => {
+  // The nano-server-raft shape: only `any(test, feature)` sites, so every #[cfg]
+  // site is compiled, yet the feature-off (production) build is never linted.
+  const mk = (lib, entries) => {
+    const root = fixture({ cargo: '', lib: '', entries });
+    const put = (p, t) => {
+      mkdirSync(dirname(join(root, p)), { recursive: true });
+      writeFileSync(join(root, p), t);
+    };
+    put('demo/Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n');
+    put('demo/crates/a/Cargo.toml', `[package]\nname = "a"\n\n[dev-dependencies]\nb = { path = "../b", features = ["hooks"] }\n\n${LINTS}`);
+    put('demo/crates/a/src/lib.rs', '');
+    put('demo/crates/b/Cargo.toml', `[package]\nname = "b"\n\n[features]\nhooks = []\n\n${LINTS}`);
+    put('demo/crates/b/src/lib.rs', lib);
+    return gaps(root);
+  };
+  const gated = 'pub fn f(x: bool) {\n    if x {\n        return;\n    }\n    #[cfg(any(test, feature = "hooks"))]\n    { g(); }\n}\n';
+  const ws = { workspace: true };
+  const red = mk(gated, [ws]);
+  assert.equal(red.length, 1);
+  assert.match(red[0], /crates\/b: feature "hooks" gates code but is on in every clippy-matrix entry/);
+  assert.deepEqual(mk(gated, [ws, { dir: 'demo/crates/b' }]), []);
+  // A feature no code is gated on (a pure dependency forward) has no off variant to lint.
+  assert.deepEqual(mk('// feature = "hooks"\npub fn f() {}\n', [ws]), []);
 });
 
 test('RED: an inactive target-specific dependency cannot satisfy feature coverage', () => {
