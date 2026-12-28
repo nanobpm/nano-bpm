@@ -36,3 +36,16 @@ A partition switches to the new rules once every member supports
 After the switch a member that is down does not turn the rules off, and a member
 on a previous release cannot rejoin. Finish the upgrade before you deploy models
 that rely on the new rules.
+
+**Ad-hoc sub-process tools with a priority (cluster version 26)**
+
+The release bumps the supported cluster version to **26**
+(`CLUSTER_VERSION_JOB_PRIORITY`). Only definitions with an ad-hoc sub-process
+tool that declares a job priority are affected.
+
+- While any member runs the previous release, such a deployment is refused with a
+  retryable `503`.
+- Do not downgrade once such a definition is deployed. Its Raft log entry carries
+  cluster version 26, which the previous release refuses when it reloads its log.
+  The definition in the journal and in snapshots carries no such mark, so a
+  downgraded node that reads it there drops the priority.

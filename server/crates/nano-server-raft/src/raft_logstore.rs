@@ -778,6 +778,10 @@ pub struct RaftLogStore {
     /// Test-only: offloaded appends and reads whose blocking task has started.
     #[cfg(test)]
     offloaded_started: Arc<AtomicU64>,
+    /// Test-only: the log directory, readable without the store mutex, which the
+    /// read under test may be waiting for.
+    #[cfg(test)]
+    log_dir: Arc<Path>,
 }
 
 /// The stop-and-join handshake of a store's background flusher (#4497).
@@ -1391,6 +1395,8 @@ impl RaftLogStore {
         let mode = durability_mode_from_env();
         let entries = log.len() as i64;
         let fence = Arc::new(FlusherStop::default());
+        #[cfg(test)]
+        let log_dir = Arc::from(dir.as_path());
         let store = Self {
             inner: Arc::new(Mutex::new(Inner {
                 fence: Arc::clone(&fence),
@@ -1423,6 +1429,8 @@ impl RaftLogStore {
             io_order: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             offloaded_started: Arc::default(),
+            #[cfg(test)]
+            log_dir,
         };
         crate::metrics::raft_log_delta(entries, log_bytes as i64);
         crate::metrics::raft_log_ram_delta(ram_total as i64);
@@ -2023,6 +2031,14 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_cancelled_slow_read_does_not_block_the_async_worker_on_a_vote() {
         assert_slow_read_leaves_the_async_worker_free("cancelled-read-vote", true).await;
+    }
+
+    /// The read hold is process-wide: one test holding its own store's reads must
+    /// not stall another store's read, even while that store's mutex is taken.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_read_hold_on_another_store_does_not_stall_a_read() {
+        let _held = append_gate::hold_reads(Path::new("another-store"));
+        assert_slow_read_leaves_the_async_worker_free("unrelated-hold", true).await;
     }
 
     /// #2302 review: a restart with a reduced RPC cap must see the exact
@@ -3231,13 +3247,7 @@ pub(crate) mod append_gate {
     }
 
     pub(super) async fn wait_to_read(store: &super::RaftLogStore) {
-        // Usually nothing is held: do not touch the store mutex then.
-        while !reads_held().is_empty() {
-            // Never block an async worker on the store mutex; ask again if it is taken.
-            let dir = store.inner.try_lock().ok().map(|inner| inner.dir.clone());
-            if dir.is_some_and(|dir| !reads_held().contains(&dir)) {
-                return;
-            }
+        while reads_held().iter().any(|dir| **dir == *store.log_dir) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }

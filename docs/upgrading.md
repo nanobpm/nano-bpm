@@ -28,7 +28,7 @@ file. Add a new page there and link it here, newest first.
 - [Cluster version 24: compensation inside an ad-hoc sub-process (#4730)](upgrading/cluster-version-24.md)
 - [Moving a single node to a new host or release with a standby (#4333)](upgrading/standby-go-live.md)
 - [Cold-job backlog move after upgrading a large job history (#4322)](upgrading/cold-job-backlog.md)
-- [Job priority follows Camunda (#4663)](upgrading/job-priority.md)
+- [Cluster version 26: job priority follows Camunda (#4663)](upgrading/job-priority.md)
 - [Cluster version 22: ad-hoc sub-process output mappings (#4222)](upgrading/cluster-version-22.md)
 - [Cluster version 23: capability gates stay on when a member is down (#4237)](upgrading/cluster-version-23.md)
 - [Process id on canonical message subscriptions (#3927)](upgrading/subscription-process-id.md)
