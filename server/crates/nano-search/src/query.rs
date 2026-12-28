@@ -2195,22 +2195,51 @@ pub struct PinnedCursor<K = u64> {
     pub pins: Vec<(String, SortVal)>,
 }
 
+/// The least a pin takes in an encoded cursor: the field's length prefix and
+/// text, the value's tag, and its text.
+fn pin_size_floor(field: &str, value: &SortVal) -> usize {
+    let text = match value {
+        SortVal::Str(s) => s.len(),
+        SortVal::Null | SortVal::Num(_) => 0,
+    };
+    field.len().saturating_add(text).saturating_add(5)
+}
+
 impl<K: CursorKey> PinnedCursor<K> {
+    /// The cursor pinning `project`'s value of every one of `keys`, or the
+    /// key-only one if they cannot fit [`MAX_PINNED_CURSOR_BYTES`]. It stops
+    /// projecting as soon as that is known: a request may sort by any number
+    /// of criteria and a value has no length bound, so projecting them all
+    /// first could exhaust memory.
+    fn pinning(key: K, keys: &[SortKey], project: impl Fn(&str) -> SortVal) -> Self {
+        let mut pins = Vec::new();
+        let mut size = 0usize;
+        for k in keys {
+            let value = project(&k.field);
+            size = size.saturating_add(pin_size_floor(&k.field, &value));
+            if size > MAX_PINNED_CURSOR_BYTES {
+                return Self {
+                    key,
+                    pins: Vec::new(),
+                };
+            }
+            pins.push((k.field.clone(), value));
+        }
+        Self { key, pins }
+    }
+
     /// The cursor's text form: key-only with nothing pinned; version 3 (key,
     /// field, `i64`-wide value) for one such value on a `u64` key; else
     /// version 4 (key width, key, count, then `(field, value)` pairs). Over
     /// [`MAX_PINNED_CURSOR_BYTES`] it degrades to the key-only form.
     pub fn encode(&self) -> String {
-        // A lower bound (the text alone), so an oversized value is never
-        // copied; the encoded size is checked below.
-        let text = self.pins.iter().fold(0usize, |n, (f, v)| {
-            let v = match v {
-                SortVal::Str(s) => s.len(),
-                SortVal::Null | SortVal::Num(_) => 0,
-            };
-            n.saturating_add(f.len()).saturating_add(v)
-        });
-        if self.pins.is_empty() || text > MAX_PINNED_CURSOR_BYTES {
+        // A lower bound, so an oversized value is never copied; the encoded
+        // size is checked below.
+        let floor = self
+            .pins
+            .iter()
+            .fold(0usize, |n, (f, v)| n.saturating_add(pin_size_floor(f, v)));
+        if self.pins.is_empty() || floor > MAX_PINNED_CURSOR_BYTES {
             return self.key.encode();
         }
         let words = self.key.words();
@@ -2337,19 +2366,15 @@ pub fn pinned_page_response<T, K: CursorKey>(
     key: impl Fn(&T) -> K,
     project: impl Fn(&T, &str) -> SortVal,
 ) -> models::SearchQueryPageResponse {
-    let pins = pins_sort(keys, key_field);
+    let pinned_keys = if pins_sort(keys, key_field) {
+        keys
+    } else {
+        &[]
+    };
     let cursor = |row: Option<&T>| match row {
         None => types::Nullable::Null,
         Some(t) => types::Nullable::Present(
-            PinnedCursor {
-                key: key(t),
-                pins: keys
-                    .iter()
-                    .filter(|_| pins)
-                    .map(|k| (k.field.clone(), project(t, &k.field)))
-                    .collect(),
-            }
-            .encode(),
+            PinnedCursor::pinning(key(t), pinned_keys, |f| project(t, f)).encode(),
         ),
     };
     models::SearchQueryPageResponse {
@@ -2742,6 +2767,45 @@ mod tests {
             pins: vec![(String::new(), SortVal::Num(1)); MAX_PINNED_CURSOR_BYTES / 16],
         };
         assert!(!check(numbers.encode(), encode_cursor(7)));
+    }
+
+    /// #4750: the cap bounds what issuing a cursor projects, not only what it
+    /// encodes. A sort may have any number of criteria over an unbounded
+    /// value, so collecting every pin first could exhaust memory.
+    #[test]
+    fn oversized_pins_stop_projecting_at_the_cap() {
+        let keys = |n: usize| -> Vec<SortKey> {
+            (0..n)
+                .map(|i| SortKey {
+                    field: format!("f{i}"),
+                    descending: false,
+                })
+                .collect()
+        };
+        // (criteria, value length, most values projected per cursor)
+        for (criteria, len, most) in [
+            (10_000, MAX_PINNED_CURSOR_BYTES + 1, 1),
+            (10_000, MAX_PINNED_CURSOR_BYTES / 4, 4),
+            (100_000, 0, MAX_PINNED_CURSOR_BYTES / 5),
+        ] {
+            let projected = std::cell::Cell::new(0usize);
+            let r = pinned_page_response(
+                1,
+                &keys(criteria),
+                "key",
+                &[7u64],
+                |k| *k,
+                |_, _| {
+                    projected.set(projected.get() + 1);
+                    SortVal::Str("x".repeat(len))
+                },
+            );
+            let key_only = types::Nullable::Present(encode_cursor(7));
+            assert_eq!(r.start_cursor, key_only);
+            assert_eq!(r.end_cursor, key_only);
+            // The first and the last row each get a cursor.
+            assert!(projected.get() <= 2 * most, "{} values", projected.get());
+        }
     }
 
     /// Key columns hold a `u64` as its `i64` bits, so a pinned key above
