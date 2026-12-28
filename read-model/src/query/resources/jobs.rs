@@ -7,7 +7,7 @@
 //! [`job_on`], and fetches the wide rows of the returned page only.
 //!
 //! Every filterable field is served by an index below (or by the rowid /
-//! `idx_jobs_instance`); every sortable field is a `NOT NULL` column whose
+//! an open-jobs partial index); every sortable field is a `NOT NULL` column whose
 //! SQLite order is the reference `sort_items` order.
 
 use nanobpmn_engine_core::JobState;
@@ -324,7 +324,7 @@ pub const INDEXES: &[IndexDecl] = &[
     },
     // Open jobs only (#3978): an open-state search walks these, O(open jobs)
     // whatever the completed history. Partial, so the open-wait readers'
-    // instance-keyed scans keep `idx_jobs_open`.
+    // instance-keyed scans keep `qx_jobs_open_instance`.
     IndexDecl {
         name: "qx_jobs_open_key_order",
         table: "jobs",
@@ -338,6 +338,16 @@ pub const INDEXES: &[IndexDecl] = &[
         table: "jobs",
         columns: &["job_type", "(key < 0)", "key", "state"],
         where_clause: Some(OPEN_WHERE),
+    },
+    // One instance's jobs in a closed state (#4182): what an SLA check reads
+    // next to its open lookup (FAILED, ERROR_THROWN). A job is written here
+    // once, when it closes. It took the slot of `idx_jobs_instance`, a prefix
+    // of `qx_jobs_instance`.
+    IndexDecl {
+        name: "qx_jobs_closed_instance",
+        table: "jobs",
+        columns: &["instance_key", "state", "(key < 0)", "key"],
+        where_clause: Some(CLOSED_WHERE),
     },
     // Closed jobs only, state-leading (#3880): `state = <closed>` seeks its
     // rows in key order.
@@ -397,6 +407,18 @@ pub const INDEXES: &[IndexDecl] = &[
         table: "jobs",
         columns: &["instance_key", "(key < 0)", "key"],
         where_clause: None,
+    },
+    // One instance's open jobs (#4182), what a watchdog polls (REST `CREATED`
+    // is both open states): its closed jobs are never walked, and the cold
+    // twin, always empty, answers without reading the instance's archived
+    // jobs. It replaced the schema's `idx_jobs_open`. The trailing
+    // columns make it covering, also with the `elementId` an SLA check adds:
+    // that is why the planner prefers it over the full `qx_jobs_instance`.
+    IndexDecl {
+        name: "qx_jobs_open_instance",
+        table: "jobs",
+        columns: &["instance_key", "(key < 0)", "key", "state", "element_id"],
+        where_clause: Some(OPEN_WHERE),
     },
     IndexDecl {
         name: "qx_jobs_element_instance",
@@ -1128,10 +1150,25 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
 /// #4577 raised it from 87 to 88: the guard now also measures a guarded
 /// field's other side, and `hasFailedWithRetriesLeft = 0` with `creationTime`
 /// cannot use the retries-left partial index (it grew before, unmeasured).
-///
 /// #4657 lowered it to 86 with the `$eq` x time composite indexes.
 ///
 /// #4663 added 14 with the `priority` filter, a full residual scan before.
+///
+/// #4182 serves the job searches clients send: `type` or
+/// `processInstanceKey` with the open states (REST `CREATED`), and
+/// `processInstanceKey` with a closed state, each also with more filters.
+/// `processInstanceKey` + `state` still counts here: the guard also measures
+/// one open code against the other, which REST cannot ask for (`CREATED` is
+/// both), and a code that does not exist. The `*_do_not_scale_with_*` tests
+/// in `jobs_tests.rs` measure the real shapes. Accepted as residual cost:
+/// - `type` + a closed `state`: no client sends it, and its index would be
+///   written for every job that ever closes.
+/// - any other filter beside `processInstanceKey` or `elementInstanceKey`:
+///   costs that instance's jobs.
+/// - `processDefinitionKey`, `processDefinitionId`, `type` or `elementId`
+///   with each other or with an error, retry or time field: ad-hoc
+///   questions, bounded by the search's row budget.
+/// - pairs of times, deadlines and errors: nobody filters on two of them.
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
     100,

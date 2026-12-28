@@ -108,7 +108,7 @@ fn fill(port: u16, dir: &Path, bytes: u64) {
                     }
                     if !n.is_multiple_of(ACTIVE_EVERY) {
                         for job in activate_of(port, JOB_TYPE, 1, 600_000) {
-                            assert_eq!(complete(port, &job), 204);
+                            assert_eq!(complete(port, &job), Some(204));
                         }
                     }
                     if n.is_multiple_of(2000) {

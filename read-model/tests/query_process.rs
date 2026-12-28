@@ -225,11 +225,7 @@ const INSTANCE_FILTER_INDEX: &[(&str, &[&str])] = &[
     ),
     (
         "processDefinitionKey",
-        // `$in` may seek the single-column schema index per value.
-        &[
-            "qx_process_instances_definition_key_unsigned_key",
-            "idx_process_instances_definition",
-        ],
+        &["qx_process_instances_definition_key_unsigned_key"],
     ),
     (
         "state",
