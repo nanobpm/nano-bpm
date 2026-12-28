@@ -58,6 +58,21 @@ CREATE TABLE IF NOT EXISTS split_answers_out (
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX IF NOT EXISTS idx_split_answers_out ON split_answers_out(instance_key);
+-- Only during a rebuild: consumptions of messages of other partitions by
+-- instances that started below the log's floor. The engine brings those only at
+-- the end, with the definition they have then. `definition`: the one a
+-- migration before the consumption set. `migrated`: one followed it.
+CREATE TABLE IF NOT EXISTS split_unresolved (
+    message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL,
+    instance_key INTEGER NOT NULL, position INTEGER NOT NULL,
+    definition TEXT, migrated INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (message_key, subscription_key)
+);
+CREATE INDEX IF NOT EXISTS idx_split_unresolved ON split_unresolved(instance_key);
+-- Only during a rebuild: the definition such an instance last migrated to.
+CREATE TABLE IF NOT EXISTS split_unresolved_definitions (
+    instance_key INTEGER PRIMARY KEY, definition TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS split_answers_in (
     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL,
     instance_key INTEGER NOT NULL, definition TEXT, ancestors TEXT NOT NULL,
@@ -73,6 +88,10 @@ CREATE TABLE IF NOT EXISTS split_correlation_pins (
 CREATE INDEX IF NOT EXISTS idx_split_correlation_pins ON split_correlation_pins(pin);
 CREATE TABLE IF NOT EXISTS split_peers (partition INTEGER PRIMARY KEY, version INTEGER NOT NULL);
 ";
+
+/// Control: every consumption the log has up to here was answered, or its answer
+/// is in `split_answers_out`. Kept from before a rebuild until its end.
+pub(super) const ANSWERED: &str = "answered_position";
 
 /// What lives on read-model tables, which every rebuild drops.
 fn triggers() -> String {
@@ -181,6 +200,49 @@ pub(super) fn queue_answer(
     Ok(())
 }
 
+/// Records the consumption at `position` when the instance is not here to say
+/// which definition it has. [`super::recovery`] answers it.
+pub(super) fn note_unresolved(
+    conn: &Connection,
+    message_key: Key,
+    subscription_key: Key,
+    instance_key: Key,
+    position: u64,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO split_unresolved \
+         SELECT ?1, ?2, ?3, ?4, \
+         (SELECT definition FROM split_unresolved_definitions WHERE instance_key = ?3), 0 \
+         WHERE NOT EXISTS (SELECT 1 FROM message_correlation_definitions \
+                           WHERE message_key = ?1 AND subscription_key = ?2) \
+         AND NOT EXISTS (SELECT 1 FROM split_answers_out \
+                         WHERE message_key = ?1 AND subscription_key = ?2)",
+    )?
+    .execute([message_key, subscription_key, instance_key, position].map(|v| v as i64))?;
+    Ok(())
+}
+
+/// Follows a migration to `definition` of an instance that is not here.
+pub(super) fn note_unresolved_migration(
+    conn: &Connection,
+    instance_key: Key,
+    definition: Key,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached("UPDATE split_unresolved SET migrated = 1 WHERE instance_key = ?1")?
+        .execute([instance_key as i64])?;
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO split_unresolved_definitions \
+         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM process_instances WHERE key = ?1)",
+    )?
+    .execute(params![instance_key as i64, definition.to_string()])?;
+    Ok(())
+}
+
+/// Empties what only a rebuild uses.
+pub(super) fn forget_unresolved(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("DELETE FROM split_unresolved; DELETE FROM split_unresolved_definitions;")
+}
+
 /// Queues the definitions of every consumption from before the split. The log
 /// has them somewhere up to the cursor.
 pub(super) fn queue_existing_answers(conn: &Connection, partition: u64) -> rusqlite::Result<()> {
@@ -201,6 +263,9 @@ pub(in crate::store) fn is_split(conn: &Connection) -> rusqlite::Result<bool> {
 /// newer rows go. The replay brings the late change once more.
 pub(in crate::store) fn before_wipe(conn: &Connection) -> rusqlite::Result<()> {
     if is_split(conn)? && crate::store::table_exists(conn, "process_instances")? {
+        if control(conn, "rebuilding")? == 0 {
+            set(conn, ANSWERED, exported(conn)? as i64)?;
+        }
         conn.execute(
             "DELETE FROM split_purges WHERE recalled = 1 AND kind = 0 \
              AND key IN (SELECT key FROM process_instances)",
@@ -221,6 +286,7 @@ pub(in crate::store) fn after_wipe(conn: &Connection) -> rusqlite::Result<()> {
          DELETE FROM split_correlation_pins;",
     )?;
     ensure(conn)?;
+    forget_unresolved(conn)?;
     // Readers must not take the empty store for a complete one.
     set(conn, "rebuilding", 1)?;
     conn.execute(
@@ -331,6 +397,37 @@ pub(super) const CORRELATION_PINS: &str = "SELECT \
      EXISTS (SELECT 1 FROM split_correlation_pins WHERE pin IS NULL), \
      (SELECT pin FROM split_correlation_pins WHERE pin IS NOT NULL ORDER BY pin LIMIT 1)";
 
+/// Whether something only this store has needs the log from an unknown position,
+/// and the position after which the rest of it does, at most `cursor`.
+fn log_needs(conn: &Connection, cursor: u64) -> rusqlite::Result<(bool, u64)> {
+    // Rows only this store has. Unknown pins cannot hold the log.
+    let (unknown, pinned) = terminal_pins(conn)?;
+    let queued: Option<i64> = conn
+        .prepare_cached("SELECT MIN(position) - 1 FROM split_changes")?
+        .query_row([], |r| r.get(0))?;
+    let (unknown_correlation, correlations): (bool, Option<i64>) = conn
+        .prepare_cached(CORRELATION_PINS)?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let needed = [pinned, queued, correlations]
+        .into_iter()
+        .flatten()
+        .map(|p| p.max(0) as u64)
+        .fold(cursor, u64::min);
+    Ok((unknown || unknown_correlation, needed))
+}
+
+/// How many batches were released, and [`Ownership::log_bound`], as of now.
+pub(super) fn log_bound(conn: &Connection) -> rusqlite::Result<(u64, u64)> {
+    #[cfg(debug_assertions)]
+    check_terminal_pins(conn)?;
+    let incomplete = control(conn, "recovering")? != 0 || control(conn, "rebuilding")? != 0;
+    let needed = log_needs(conn, exported(conn)?)?.1;
+    Ok((
+        control(conn, "committed_seq")? as u64,
+        if incomplete { 0 } else { needed },
+    ))
+}
+
 /// The ownership record, with the tombstones and expiries newer than `since`;
 /// `None` for none at all.
 pub(super) fn ownership(conn: &Connection, since: Option<u64>) -> rusqlite::Result<Ownership> {
@@ -347,19 +444,7 @@ pub(super) fn ownership_in_batch(
 ) -> rusqlite::Result<Ownership> {
     let n = |k: &str| control(conn, k).map(|v| v as u64);
     let cursor = exported(conn)?;
-    // Rows only this store has. Unknown pins cannot hold the log.
-    let (unknown, pinned) = terminal_pins(conn)?;
-    let queued: Option<i64> = conn
-        .prepare_cached("SELECT MIN(position) - 1 FROM split_changes")?
-        .query_row([], |r| r.get(0))?;
-    let (unknown_correlation, correlations): (bool, Option<i64>) = conn
-        .prepare_cached(CORRELATION_PINS)?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let log_bound = [pinned, queued, correlations]
-        .into_iter()
-        .flatten()
-        .map(|p| p.max(0) as u64)
-        .fold(cursor, u64::min);
+    let (unknown, needed) = log_needs(conn, cursor)?;
     let recovering = n("recovering")? != 0;
     let rebuilding = n("rebuilding")? != 0;
     Ok(Ownership {
@@ -370,18 +455,14 @@ pub(super) fn ownership_in_batch(
         committed_seq: n("committed_seq")?,
         next_seq: n("next_seq")?,
         next_segment: n("next_segment")?,
-        cursor,
+        cursor: if rebuilding {
+            cursor.min(n(ANSWERED)?)
+        } else {
+            cursor
+        },
         high_position: n("high_position")?.max(cursor),
-        safe_position: if unknown || unknown_correlation || recovering {
-            0
-        } else {
-            log_bound
-        },
-        log_bound: if recovering || rebuilding {
-            0
-        } else {
-            log_bound
-        },
+        safe_position: if unknown || recovering { 0 } else { needed },
+        log_bound: if recovering || rebuilding { 0 } else { needed },
         segments: segments(conn)?,
         purges: conn
             .prepare_cached("SELECT * FROM split_purges")?

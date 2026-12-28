@@ -172,6 +172,11 @@ leaves the search results once it has moved.
   only knows that this was before the takeover: if the journal lost events from
   before it and was also compacted, the node refuses to start. Accept the loss
   to withdraw those definitions.
+- If the read model's file is lost, the node answers the message consumptions
+  since the last ownership record from the journal and the engine. If the journal
+  was compacted and an instance migrated after such a consumption, the definition
+  it had then may be unknown: the node refuses to start. Accept the loss to go on
+  without it.
 - If an upgrade cannot migrate the read model's schema, the node refuses to
   start when the journal cannot rebuild completed instances that did not move
   yet. Start the previous version until they moved, or accept the loss.

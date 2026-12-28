@@ -12,7 +12,7 @@ use super::projection::{Route, SplitBatch, next_queued};
 use super::split::{LogRange, Split, SplitConfig, is_owned, is_visible};
 use super::{
     CorrelationAnswer, HistoryError, HistoryStore, HistoryView, Ownership, Purge, PurgeReason,
-    Scope, UnitId, codec, hot, incomplete, sqlite,
+    Scope, UnitId, UnsentAnswer, codec, hot, incomplete, sqlite,
 };
 use crate::audit_log::AUDIT_FAIL_KEY_BASE;
 use crate::store::{ReadStore, now_ms, partition_of, terminal_state_predicate};
@@ -318,6 +318,9 @@ impl ReadStore {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             hot::durably(&mut conn, |tx| {
                 hot::set(tx, "rebuilding", 1)?;
+                // Consumptions of another lineage need answers of their own.
+                let answered = hot::control(tx, hot::ANSWERED)?;
+                hot::set(tx, hot::ANSWERED, answered.min(log.end as i64))?;
                 let high = hot::control(tx, "high_position")? as u64;
                 if log.end < high {
                     // The log lost events (H6): what follows is another
@@ -355,6 +358,7 @@ impl ReadStore {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             hot::durably(&mut conn, |tx| {
                 settle_seeded(tx, split)?;
+                settle_consumptions(tx, split)?;
                 settle_replayed_audit(tx, split)?;
                 hot::set(tx, "rebuilding", 0)?;
                 hot::set(tx, "recovering", 0)?;
@@ -563,6 +567,7 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
         ("next_seq", next_seq as i64),
         ("next_segment", next_segment as i64),
         ("high_position", own.high_position as i64),
+        (hot::ANSWERED, own.cursor as i64),
         // Reads fail, and the log is kept, until the replay is complete.
         ("rebuilding", 1),
         ("recovering", 1),
@@ -829,6 +834,75 @@ pub(in crate::store) fn settle_seeded(tx: &Connection, split: &Split) -> Result<
         if doomed {
             codec::delete_rows(tx, id)?;
             hot::forget(tx, k as Key)?;
+        }
+    }
+    Ok(())
+}
+
+/// Answers the consumptions the replay could not, because the engine brought
+/// their instance only now, and completes the ancestors of every queued answer:
+/// some of those started below the log's floor as well. After the loss of the
+/// hot store, a consumption that cannot be answered stops the recovery (H5):
+/// its message's partition would wait for the definition forever.
+fn settle_consumptions(tx: &Connection, split: &Split) -> Result<(), HistoryError> {
+    let unresolved: Vec<(Key, Key, Key, u64)> = tx
+        .prepare(
+            "SELECT message_key, subscription_key, instance_key, position FROM split_unresolved",
+        )?
+        .query_map([], |r| {
+            let key = |i| r.get::<_, i64>(i).map(|k| k as Key);
+            Ok((key(0)?, key(1)?, key(2)?, key(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut lost = 0u64;
+    for (message, subscription, instance, position) in unresolved {
+        if hot::tombstoned(tx, instance, &hot::ancestors(tx, instance)?)?
+            || hot::expired(tx, UnitId::Instance(instance))?
+        {
+            continue;
+        }
+        // Without a migration after it, the instance still has the definition
+        // it consumed the message under.
+        let known = tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO message_correlation_definitions \
+                 (message_key, subscription_key, instance_key, process_definition_key) \
+                 SELECT u.message_key, u.subscription_key, u.instance_key, \
+                 COALESCE(u.definition, p.process_definition_key) \
+                 FROM split_unresolved u JOIN process_instances p ON p.key = u.instance_key \
+                 WHERE u.message_key = ?1 AND u.subscription_key = ?2 \
+                 AND (u.definition IS NOT NULL OR u.migrated = 0)",
+            )?
+            .execute([message as i64, subscription as i64])?;
+        if known == 0 {
+            lost += 1;
+        } else {
+            hot::queue_answer(tx, message, subscription, position)?;
+        }
+    }
+    if lost > 0 {
+        if hot::control(tx, "recovering")? != 0 && !split.config.accept_loss {
+            return Err(unproven(format!(
+                "{lost} messages of other partitions were consumed after the last mirrored \
+                 ownership record, and the log no longer tells under which process definition"
+            )));
+        }
+        tracing::error!(
+            lost,
+            "messages of other partitions were consumed under a process definition the log no \
+             longer tells: their correlations cannot be found by it"
+        );
+    }
+    hot::forget_unresolved(tx)?;
+    for u in sqlite::unsent(tx, "split_answers_out")? {
+        let mut ancestors: BTreeSet<Key> = u.answer.ancestors.iter().copied().collect();
+        ancestors.extend(hot::ancestors(tx, u.answer.instance_key)?);
+        if ancestors.len() > u.answer.ancestors.len() {
+            let answer = CorrelationAnswer {
+                ancestors: ancestors.into_iter().collect(),
+                ..u.answer
+            };
+            sqlite::put_unsent(tx, "split_answers_out", &UnsentAnswer { answer, ..u })?;
         }
     }
     Ok(())

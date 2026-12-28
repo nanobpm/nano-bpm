@@ -37,6 +37,9 @@ pub(in crate::store) struct SplitBatch<'a> {
     /// Positions up to here may be a replay.
     high: u64,
     queued: bool,
+    /// During a rebuild: consumptions after this position need an answer, also
+    /// when their instance is not here yet.
+    unanswered_after: Option<u64>,
     /// Instances known to be hot.
     hot: HashMap<Key, Track>,
     /// Opened by the first lookup; the write lock keeps it current.
@@ -60,6 +63,11 @@ impl<'a> SplitBatch<'a> {
             queued: conn
                 .prepare_cached("SELECT 1 FROM split_changes")?
                 .exists([])?,
+            unanswered_after: if hot::control(conn, "rebuilding")? != 0 {
+                Some(hot::control(conn, hot::ANSWERED)? as u64)
+            } else {
+                None
+            },
             hot: HashMap::new(),
             view: None,
         })
@@ -242,6 +250,20 @@ impl<'a> SplitBatch<'a> {
             && partition_of(message) != self.split.config.partition
         {
             hot::queue_answer(conn, message, subscription, position)?;
+            if let Some(instance) = event.instance_key()
+                && self.unanswered_after.is_some_and(|after| position > after)
+            {
+                hot::note_unresolved(conn, message, subscription, instance, position)?;
+            }
+        }
+        if let Event::ProcessInstanceMigrated {
+            instance_key,
+            target_process_definition_key,
+            ..
+        } = event
+            && self.unanswered_after.is_some()
+        {
+            hot::note_unresolved_migration(conn, *instance_key, *target_process_definition_key)?;
         }
         if let Event::ProcessInstanceHistoryDeleted { instance_key } = event {
             conn.execute(

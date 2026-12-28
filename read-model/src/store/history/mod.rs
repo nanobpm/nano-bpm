@@ -383,8 +383,9 @@ pub trait HistoryStore: Send + Sync {
     /// to `committed_seq`: its own, and those of its remote correlations.
     fn instance_keys(&self, id: u64, committed_seq: u64) -> Result<Vec<Key>, HistoryError>;
 
-    /// [`Ownership::log_bound`] of the mirrored record, `0` if there is none.
-    fn confirmed_log_bound(&self) -> Result<u64, HistoryError>;
+    /// [`Ownership::committed_seq`] and [`Ownership::log_bound`] of the mirrored
+    /// record, `0` if there is none.
+    fn confirmed_log_bound(&self) -> Result<(u64, u64), HistoryError>;
 
     /// Mirrors a durable ownership record.
     fn confirm(&self, own: &Ownership) -> Result<(), HistoryError>;

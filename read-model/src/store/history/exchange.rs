@@ -51,7 +51,8 @@ impl ReadStore {
     /// The next update for partition `peer`; `None` when it has everything.
     /// It has at most `limit` rows of each kind and, unless a single row is
     /// larger, at most `max_bytes` as JSON. Each kind gets half of that, so
-    /// neither keeps the other waiting.
+    /// neither keeps the other waiting. Also `None` during a rebuild: only its
+    /// end completes the ancestors of what the replay queued.
     pub fn split_update_for(
         &self,
         peer: u64,
@@ -61,6 +62,9 @@ impl ReadStore {
         self.split_on()?;
         let half = max_bytes.saturating_sub(ENVELOPE_BYTES) / 2;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if hot::control(&conn, "rebuilding")? != 0 {
+            return Ok(None);
+        }
         // `foreign(.., peer)` is "not the peer's".
         let answers: Vec<CorrelationAnswer> = page(
             conn.prepare_cached(&format!(

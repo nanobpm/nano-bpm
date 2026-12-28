@@ -2961,3 +2961,281 @@ fn failed_creations_leave_at_most_one_unfinished_file() {
     store.create_segment(903, 0).unwrap();
     assert_eq!(unfinished(), 0);
 }
+
+/// #4680 review: an instance that was active when the record was mirrored needs
+/// its creation again once it completed, and one that was handed off since does
+/// until the mirror knows that. At every step of the hand-off the log may go
+/// only as far as the loss of the hot store allows.
+#[test]
+fn a_completion_after_the_last_mirror_holds_the_log() {
+    let after_mirror = || {
+        let mut rig = Rig::with(SplitConfig {
+            batch_units: 1,
+            ..SplitConfig::default()
+        });
+        rig.push([created(1, None), created(2, None)]);
+        rig.store().refresh_split_log_bound().unwrap();
+        assert_eq!(rig.store().split_log_bound().unwrap(), Some(2));
+        rig.push([completed(1), completed(2)]);
+        rig
+    };
+    let rig = after_mirror();
+    assert_eq!(rig.store().split_log_bound().unwrap(), Some(0));
+    assert_eq!(rig.store().sync_exported_position().unwrap(), 0);
+    assert_eq!(rig.store().sync_compaction_watermark().unwrap(), 0);
+    for n in 0.. {
+        let mut rig = after_mirror();
+        let seen = rig.crash_at(n);
+        while matches!(rig.store().move_completed(), Ok(m) if m.moved > 0) {}
+        let finished = seen.load(Ordering::Relaxed) <= n;
+        rig.no_hook();
+        rig.floor = rig.store().split_log_bound().unwrap().unwrap();
+        rig.lose_hot();
+        rig.open()
+            .unwrap_or_else(|e| panic!("step {n}, floor {}: {e}", rig.floor));
+        rig.check(&format!("stopped at step {n}, compacted, hot store lost"));
+        if finished {
+            assert!(n > 5, "only {n} steps");
+            assert_eq!(rig.floor, 4);
+            return;
+        }
+    }
+}
+
+fn deployed(key: Key, version: i32) -> Event {
+    let process = nanobpmn_engine_core::ProcessBuilder::new("p")
+        .start_event("s")
+        .end_event("e")
+        .connect("s", "e")
+        .build()
+        .unwrap();
+    Event::ProcessDeployed {
+        deployment_key: 1,
+        process_definition_key: key,
+        version,
+        process,
+    }
+}
+
+fn migrated(key: Key, to: Key) -> Event {
+    Event::ProcessInstanceMigrated {
+        instance_key: key,
+        target_process_id: "p".to_string(),
+        target_process_definition_key: to,
+        element_mappings: Vec::new(),
+        migrated_flow_scopes: Vec::new(),
+        subscriptions: Vec::new(),
+        child_instances: Vec::new(),
+        join_scoped: true,
+        compensation_subscriptions: Vec::new(),
+        compensation_migrated: true,
+    }
+}
+
+impl Rig {
+    /// Starts to rebuild the lost hot store as the server does, with the
+    /// engine's state; the replay ends in [`Self::end_with_engine`].
+    fn begin_with_engine(&mut self) -> Result<nanobpmn_engine_core::State, HistoryError> {
+        let engine = nanobpmn_engine_core::Engine::replay(self.log.iter().cloned());
+        self.store = None;
+        let store = ReadStore::open_split(
+            &self.path(),
+            self.config.clone(),
+            self.range(),
+            0,
+            Box::new(|| None),
+        )?;
+        self.store = Some(Arc::new(store));
+        assert!(self.store().split_rebuilding()?);
+        if self.query("SELECT v FROM meta WHERE k = 'exported_position'") > 0 {
+            self.store().reset()?;
+        }
+        self.store().begin_split_rebuild()?;
+        self.store()
+            .seed_definitions_from_engine_state(engine.state())?;
+        self.catch_up();
+        Ok(engine.state().clone())
+    }
+
+    fn end_with_engine(&self, state: nanobpmn_engine_core::State) -> rusqlite::Result<()> {
+        let tail = self.log.iter().skip(self.floor as usize);
+        self.store().end_split_replay(&super::recovery::ReplayEnd {
+            state: Some(state),
+            completed: tail.filter_map(Event::terminal_instance_key).collect(),
+        })
+    }
+
+    fn open_with_engine(&mut self) -> rusqlite::Result<()> {
+        let state = self.begin_with_engine()?;
+        self.end_with_engine(state)
+    }
+}
+
+/// An instance and its parent, active and compacted away, and then `tail`.
+fn below_the_floor(accept_loss: bool, tail: impl IntoIterator<Item = Event>) -> (Rig, Key, Key) {
+    let (parent, key) = (compose_key(1, 9), compose_key(1, 10));
+    let mut rig = Rig::with(SplitConfig {
+        partition: 1,
+        accept_loss,
+        ..SplitConfig::default()
+    });
+    rig.push([
+        deployed(42, 1),
+        deployed(43, 2),
+        deployed(44, 3),
+        created(parent, None),
+        created(key, Some(parent)),
+    ]);
+    rig.store().refresh_split_log_bound().unwrap();
+    rig.floor = rig.store().split_log_bound().unwrap().unwrap();
+    assert_eq!(rig.floor, 5);
+    rig.push(tail);
+    (rig, parent, key)
+}
+
+fn answers_to_send(rig: &Rig) -> Vec<(Key, Option<String>, Vec<Key>)> {
+    rig.store()
+        .split_update_for(0, 10, 1 << 20)
+        .unwrap()
+        .map_or_else(Vec::new, |u| u.answers)
+        .into_iter()
+        .map(|a| (a.message_key, a.definition, a.ancestors))
+        .collect()
+}
+
+/// #4680 review: the replay has a consumption, but not the instance: that
+/// started below the floor and comes from the engine afterwards.
+#[test]
+fn a_consumption_of_an_instance_from_below_the_floor_is_answered_after_a_loss() {
+    let key = compose_key(1, 10);
+    let message = compose_key(0, 500);
+    let consumed = || remote(key, message).1;
+    // Definition at the consumption, or none if the log cannot tell.
+    for (tail, want) in [
+        (vec![consumed()], Some("42")),
+        (vec![consumed(), updated(key, 3)], Some("42")),
+        (vec![migrated(key, 43), consumed()], Some("43")),
+        (
+            vec![migrated(key, 43), consumed(), migrated(key, 44)],
+            Some("43"),
+        ),
+        (vec![consumed(), migrated(key, 43)], None),
+    ] {
+        for accept_loss in [false, true] {
+            let context = format!("{tail:?}, accept_loss {accept_loss}");
+            let (mut rig, parent, _) = below_the_floor(accept_loss, tail.clone());
+            let before = answers_to_send(&rig);
+            assert_eq!(before.len(), 1, "{context}");
+            rig.lose_hot();
+            match (rig.open_with_engine(), want) {
+                (Ok(()), Some(d)) => {
+                    let answer = (message, Some(d.to_string()), vec![parent]);
+                    assert_eq!(answers_to_send(&rig), [answer], "{context}");
+                    assert_eq!(answers_to_send(&rig), before, "{context}");
+                }
+                (Ok(()), None) if accept_loss => {
+                    assert!(answers_to_send(&rig).is_empty(), "{context}");
+                }
+                (Err(e), None) if !accept_loss => {
+                    assert!(e.to_string().contains("consumed"), "{context}: {e}");
+                    // It stays closed, also after another start.
+                    assert!(rig.open_with_engine().is_err(), "{context}");
+                }
+                (got, _) => panic!("{context}: {got:?}"),
+            }
+        }
+    }
+}
+
+/// What the lost store had answered needs no second answer, so that a later
+/// migration does not stop the recovery.
+#[test]
+fn an_answer_the_mirror_accounts_for_is_not_asked_for_again() {
+    let key = compose_key(1, 10);
+    let consumed = remote(key, compose_key(0, 500)).1;
+    for sent in [false, true] {
+        let (mut rig, ..) = below_the_floor(false, [consumed.clone()]);
+        let before = answers_to_send(&rig);
+        if sent {
+            let update = rig.store().split_update_for(0, 10, 1 << 20).unwrap();
+            rig.store().split_acknowledged(0, &update.unwrap()).unwrap();
+        }
+        rig.store().refresh_split_log_bound().unwrap();
+        rig.push([migrated(key, 43)]);
+        rig.lose_hot();
+        rig.open_with_engine().unwrap();
+        let want = if sent { Vec::new() } else { before };
+        assert_eq!(answers_to_send(&rig), want, "sent {sent}");
+    }
+}
+
+/// A rebuild that stopped before its end still finds the consumption, although
+/// the mirror was written while the rebuild was under way. If the hot store is
+/// lost again meanwhile, what it had is unknown: that needs the loss accepted,
+/// and then finds the consumption as well.
+#[test]
+fn an_interrupted_rebuild_does_not_forget_a_consumption() {
+    let key = compose_key(1, 10);
+    let consumed = remote(key, compose_key(0, 500)).1;
+    for (lose_again, accept_loss) in [(false, false), (true, false), (true, true)] {
+        let context = format!("lost again {lose_again}, accept_loss {accept_loss}");
+        let (mut rig, ..) = below_the_floor(accept_loss, [consumed.clone(), updated(key, 3)]);
+        let before = answers_to_send(&rig);
+        rig.lose_hot();
+        drop(rig.begin_with_engine().unwrap());
+        assert!(answers_to_send(&rig).is_empty(), "{context}");
+        rig.store().refresh_split_log_bound().unwrap();
+        if lose_again {
+            rig.lose_hot();
+        }
+        if lose_again && !accept_loss {
+            let refused = ReadStore::open_split(
+                &rig.path(),
+                rig.config.clone(),
+                rig.range(),
+                0,
+                Box::new(|| None),
+            );
+            assert!(refused.is_err(), "{context}");
+            continue;
+        }
+        rig.open_with_engine().unwrap();
+        assert_eq!(answers_to_send(&rig), before, "{context}");
+    }
+}
+
+/// The replay has the instance and queues the answer, but knows only the parent:
+/// the ancestors above that started below the floor.
+#[test]
+fn an_answer_queued_by_the_replay_gets_the_ancestors_from_below_the_floor() {
+    let (parent, key, child) = (compose_key(1, 9), compose_key(1, 10), compose_key(1, 11));
+    let message = compose_key(0, 500);
+    let (mut rig, ..) =
+        below_the_floor(false, [created(child, Some(key)), remote(child, message).1]);
+    let before = answers_to_send(&rig);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].2, [parent, key]);
+    rig.lose_hot();
+    rig.open_with_engine().unwrap();
+    assert_eq!(answers_to_send(&rig), before);
+}
+
+/// A deleted instance needs no answer, and its deletion is no loss.
+#[test]
+fn a_consumption_of_a_deleted_instance_does_not_stop_the_recovery() {
+    let (parent, key) = (compose_key(1, 9), compose_key(1, 10));
+    let consumed = remote(key, compose_key(0, 500)).1;
+    let (mut rig, ..) = below_the_floor(
+        false,
+        [
+            consumed,
+            completed(key),
+            completed(parent),
+            deleted(key),
+            deleted(parent),
+        ],
+    );
+    rig.lose_hot();
+    rig.open_with_engine().unwrap();
+    assert!(answers_to_send(&rig).is_empty());
+}

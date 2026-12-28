@@ -544,12 +544,28 @@ impl ReadStore {
     }
 
     /// The log may be compacted up to here; `None` when the split is off.
-    /// Taken from the mirrored record, which is what recovery works from.
+    ///
+    /// Recovery works from the mirrored record and the log, so both that record
+    /// and what the hot store has now hold the log: an instance the mirror saw
+    /// active may have completed since. One handed off since holds it no more
+    /// in the hot store, but the mirror does not know the copy yet, and nothing
+    /// says any longer what it needs: then the whole log is kept.
     pub fn split_log_bound(&self) -> Result<Option<u64>, HistoryError> {
-        match &self.split {
-            None => Ok(None),
-            Some(split) => Ok(Some(split.store.confirmed_log_bound()?)),
-        }
+        let Some(split) = &self.split else {
+            return Ok(None);
+        };
+        // The hot store first: a hand-off in between is then in the mirror or
+        // still among what the hot store needs.
+        let (committed, needed) = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::log_bound(&conn)?
+        };
+        let (confirmed, mirrored) = split.store.confirmed_log_bound()?;
+        Ok(Some(if confirmed < committed {
+            0
+        } else {
+            needed.min(mirrored)
+        }))
     }
 
     /// Mirrors the ownership record. The hot commit it reads must be durable.

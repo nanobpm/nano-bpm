@@ -513,12 +513,13 @@ impl HistoryStore for SqliteHistory {
         Ok(keys)
     }
 
-    fn confirmed_log_bound(&self) -> Result<u64, HistoryError> {
+    fn confirmed_log_bound(&self) -> Result<(u64, u64), HistoryError> {
         let _w = self.lock();
-        Ok(match self.open_ledger(false)? {
-            Some(conn) => get(&conn, "ledger", "log_bound")? as u64,
-            None => 0,
-        })
+        let Some(conn) = self.open_ledger(false)? else {
+            return Ok((0, 0));
+        };
+        let num = |k: &str| get(&conn, "ledger", k).map(|v| v as u64);
+        Ok((num("committed_seq")?, num("log_bound")?))
     }
 
     fn confirm(&self, own: &Ownership) -> Result<(), HistoryError> {
