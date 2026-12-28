@@ -298,6 +298,15 @@ pub const FEATURE_SCOPE_TEARDOWN_STAGES: &str = "scope-teardown-stages-v1";
 /// semantics until then; a non-replicated journal always runs the cleanup.
 pub const FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP: &str =
     nanobpmn_engine_core::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY;
+/// Ad-hoc completion wait (#4779): an ad-hoc container that takes no part in
+/// compensation waits for a tool activated while its completion was pending,
+/// where a previous release completes around it, so replicas would journal
+/// different commands. Activated only through the generic one-way latch
+/// ([`FEATURE_CAPABILITY_ACTIVATION_LATCH`]), like
+/// [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]; a non-replicated journal always
+/// waits.
+pub const FEATURE_ADHOC_COMPLETION_WAIT: &str =
+    nanobpmn_engine_core::ADHOC_COMPLETION_WAIT_CAPABILITY;
 /// A modification releases the ad-hoc tools it terminates from their container
 /// and registers the ones it activates (#4761), where a previous release
 /// leaves the container waiting for the former and unaware of the latter, so
@@ -768,6 +777,14 @@ pub const FEATURE_SUBSCRIPTION_PROCESS_ID: &str = "subscription-process-id-v1";
 /// it, and every replica keeps the committed entry byte-identical.
 pub const FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE: &str = "subscription-process-id-envelope-v1";
 
+/// Fenced survivor instance reads (#4706 review): asked for a process instance
+/// of a partition it does not own, this binary answers only from state it
+/// proved current (its fenced replica engine, or proven promoted history). An
+/// older promoted observer answers from its projection as it stands, which may
+/// lag a committed resume, so a peer that does not advertise this is never
+/// asked in the owner's place. Forwards to the owner itself do not need it.
+pub const FEATURE_FENCED_INSTANCE_READ: &str = "fenced-instance-read-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -838,6 +855,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
     FEATURE_SCOPE_TEARDOWN_STAGES,
     FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
+    FEATURE_ADHOC_COMPLETION_WAIT,
     FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
@@ -847,6 +865,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
     FEATURE_SUBSCRIPTION_PROCESS_ID,
     FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
+    FEATURE_FENCED_INSTANCE_READ,
     FEATURE_ADHOC_COMPENSATION,
     FEATURE_NESTED_ADHOC_SUBPROCESS,
 ];

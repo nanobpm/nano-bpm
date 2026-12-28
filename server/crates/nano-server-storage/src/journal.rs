@@ -78,6 +78,12 @@ type LeanCheckpoint = (
 /// (see `ExporterBackpressure`).
 type ExporterCell = Arc<Mutex<BTreeMap<u64, (Sender<ExportBatch>, Arc<AtomicU64>)>>>;
 
+/// How many projection fences one journal may have queued towards its
+/// exporter (#4706 review). An exporter that retries a failing export stops
+/// draining its unbounded channel, and a waiter that gave up leaves its marker
+/// behind, so repeated reads would otherwise grow the queue without any write.
+pub const MAX_OUTSTANDING_PROJECTION_FENCES: usize = 1024;
+
 /// A read-model export item handed to an exporter thread: a command's events
 /// plus `bytes`, an estimate of their resident cost (the serialized journal
 /// bytes for those events) used to account the exporter queue's size for
@@ -92,6 +98,10 @@ pub struct ExportBatch {
     /// projected, so the waiter knows the read model reflects every event this
     /// partition committed before the fence. `None` on every event batch.
     pub fence: Option<oneshot::Sender<()>>,
+    /// The fence's share of [`MAX_OUTSTANDING_PROJECTION_FENCES`], released
+    /// when the marker is dropped, wherever that happens (#4706 review).
+    /// `None` on every other batch.
+    pub fence_permit: Option<Arc<()>>,
     /// `true` only on the empty marker batch a runtime snapshot adoption
     /// enqueues (#2291 review): the adopted engine state holds instances that
     /// were never projected into this shard, so the shard can no longer prove
@@ -132,6 +142,7 @@ impl ExportBatch {
             events,
             bytes,
             fence: None,
+            fence_permit: None,
             disable_correlation_gc: false,
             adopted_state: None,
             reseed_pending: None,
@@ -141,11 +152,12 @@ impl ExportBatch {
     }
 
     /// The empty marker batch of a projection fence (#2395).
-    fn fence(fence: oneshot::Sender<()>) -> Self {
+    fn fence(fence: oneshot::Sender<()>, permit: Arc<()>) -> Self {
         Self {
             events: Arc::new(Vec::new()),
             bytes: 0,
             fence: Some(fence),
+            fence_permit: Some(permit),
             disable_correlation_gc: false,
             adopted_state: None,
             reseed_pending: None,
@@ -165,6 +177,7 @@ impl ExportBatch {
             events: Arc::new(Vec::new()),
             bytes: 0,
             fence: None,
+            fence_permit: None,
             disable_correlation_gc: true,
             adopted_state: Some(state),
             reseed_pending,
@@ -910,6 +923,9 @@ pub struct Journal {
     /// a fenced journal's, but the live state equals the log, so barriers still
     /// settle and an aborted handover lifts the hold.
     held: bool,
+    /// One clone per projection fence still queued towards the exporter
+    /// ([`MAX_OUTSTANDING_PROJECTION_FENCES`]).
+    fence_permits: Arc<()>,
     /// Whether a handover record in this directory already knows that this
     /// node hands out jobs under soft locks (#4333).
     activation_noted: bool,
@@ -2144,6 +2160,7 @@ impl Journal {
             raft_entry: None,
             fenced: false,
             held: false,
+            fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
             job_lock_expirations: 0,
@@ -2201,6 +2218,7 @@ impl Journal {
             raft_entry: None,
             fenced: false,
             held: false,
+            fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
             job_lock_expirations: 0,
@@ -2704,6 +2722,7 @@ impl Journal {
             raft_entry: None,
             fenced: false,
             held: false,
+            fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
             job_lock_expirations: 0,
@@ -2770,6 +2789,7 @@ impl Journal {
             raft_entry: None,
             fenced: false,
             held: false,
+            fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
             job_lock_expirations: 0,
@@ -2844,6 +2864,7 @@ impl Journal {
             raft_entry: None,
             fenced: false,
             held: false,
+            fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
             job_lock_expirations: 0,
@@ -2912,6 +2933,7 @@ impl Journal {
             raft_entry: None,
             fenced: false,
             held: false,
+            fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
             job_lock_expirations: 0,
@@ -5197,10 +5219,21 @@ impl Journal {
     ///
     /// `None` when no exporter is wired (nothing to wait for). A receiver whose
     /// sender is dropped (writer or exporter gone) reports an error: callers
-    /// must treat that as "not projected", never as settled.
+    /// must treat that as "not projected", never as settled. So does a fence
+    /// taken while exporting is hard-paused (#4706 review): the exporter would
+    /// hold it in memory until resume, so it is refused here, in the same
+    /// actor turn that reads the phase, instead of being enqueued. The same
+    /// goes for a fence past [`MAX_OUTSTANDING_PROJECTION_FENCES`].
     pub fn projection_fence(&self) -> Option<oneshot::Receiver<()>> {
         let (fence, rx) = oneshot::channel();
-        self.enqueue_export_marker(ExportBatch::fence(fence))
+        // Only this actor thread takes permits, so the count cannot rise
+        // between the check and the clone. The journal holds one itself.
+        let full = Arc::strong_count(&self.fence_permits) > MAX_OUTSTANDING_PROJECTION_FENCES;
+        if full || self.engine.exporting_phase() == nanobpmn_engine_core::ExportingPhase::Paused {
+            let wired = self.shared_exporter.is_some() || self.exporter.is_some();
+            return wired.then_some(rx);
+        }
+        self.enqueue_export_marker(ExportBatch::fence(fence, Arc::clone(&self.fence_permits)))
             .then_some(rx)
     }
 
@@ -7387,12 +7420,14 @@ impl Journal {
     /// replicated, before every apply, so a restored or replaced engine and a
     /// journal turned replicated never keep a stale one.
     fn arm_apply_semantics(&mut self, command: &Command) {
-        // The latch-only capabilities (#4055 incremental stage cleanup, #4761
-        // terminated ad-hoc tools): a local journal has no leader to activate
-        // them through the log and no peer to agree with, so it always runs
-        // them; a replicated one only once the latch is applied.
+        // The latch-only capabilities (#4055 incremental stage cleanup, #4779
+        // ad-hoc completion wait, #4761 terminated ad-hoc tools): a local
+        // journal has no leader to activate them through the log and no peer
+        // to agree with, so it always runs them; a replicated one only once
+        // the latch is applied.
         let local = !(self.replicated_apply || self.raft_entry.is_some());
         self.engine.set_scope_teardown_stage_cleanup(local);
+        self.engine.set_adhoc_completion_waits(local);
         self.engine.set_adhoc_terminated_tool_release(local);
         self.arm_local_start_admission(command);
     }
@@ -9233,6 +9268,80 @@ mod tests {
             clears.iter().any(|n| *n > 10),
             "unactivated, a replicated journal clears in bulk: {clears:?}"
         );
+    }
+
+    /// #4779: a local journal makes a container wait for a tool activated
+    /// while its `end` listeners run. A replicated one keeps the previous
+    /// release's completion until the partition activated the capability.
+    #[test]
+    fn local_journals_make_adhoc_containers_wait_for_running_tools() {
+        const XML: &str = r#"
+          <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                            xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:process id="p">
+              <bpmn:startEvent id="s" />
+              <bpmn:adHocSubProcess id="host">
+                <bpmn:extensionElements>
+                  <zeebe:adHoc activeElementsCollection='=["A"]' />
+                  <zeebe:executionListeners><zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners>
+                </bpmn:extensionElements>
+                <bpmn:serviceTask id="A"><bpmn:extensionElements><zeebe:taskDefinition type="A" /></bpmn:extensionElements></bpmn:serviceTask>
+                <bpmn:serviceTask id="B"><bpmn:extensionElements><zeebe:taskDefinition type="B" /></bpmn:extensionElements></bpmn:serviceTask>
+              </bpmn:adHocSubProcess>
+              <bpmn:endEvent id="e" />
+              <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="host" />
+              <bpmn:sequenceFlow id="f2" sourceRef="host" targetRef="e" />
+            </bpmn:process>
+          </bpmn:definitions>"#;
+        fn apply(journal: &mut Journal, command: Command) {
+            let (_, commit) = journal.apply_command_at(command, 1).expect("applies");
+            commit.detach();
+        }
+        fn complete(journal: &mut Journal, job_type: &str) {
+            let key = journal
+                .activate_jobs(job_type, "w", 1, 60_000, 1)
+                .first()
+                .expect("an open job")
+                .key;
+            apply(journal, Command::complete_job(key));
+        }
+        for replicated in [false, true] {
+            let mut journal = Journal::in_memory();
+            journal.set_replicated_apply(replicated);
+            let def = nanobpmn_engine_core::bpmn::parse_bpmn(XML)
+                .expect("valid model")
+                .remove(0);
+            apply(&mut journal, Command::DeployProcess(def));
+            apply(&mut journal, Command::create_instance("p"));
+            complete(&mut journal, "A");
+            let container = *journal
+                .engine()
+                .state()
+                .instances
+                .values()
+                .flat_map(|i| i.adhoc_instances.keys())
+                .next()
+                .expect("a live container");
+            apply(
+                &mut journal,
+                Command::ActivateAdHocActivities {
+                    ad_hoc_instance_key: container,
+                    activate_elements: vec![nanobpmn_engine_core::AdHocActivateElement {
+                        element_id: "B".into(),
+                        variables: BTreeMap::new(),
+                    }],
+                    cancel_remaining: false,
+                },
+            );
+            complete(&mut journal, "audit");
+            let running = journal
+                .engine()
+                .state()
+                .instances
+                .values()
+                .any(|i| i.adhoc_instances.contains_key(&container));
+            assert_eq!(running, !replicated);
+        }
     }
 
     /// #4761: a local journal releases an ad-hoc tool a modification
@@ -16155,6 +16264,90 @@ mod tests {
             Ok(()),
             "the exporter released the fence"
         );
+    }
+
+    /// #4706 review: a hard-paused exporter holds every marker until resume,
+    /// so a fence taken during the pause is refused, never enqueued: repeated
+    /// callers would otherwise grow the held suffix without any new write.
+    #[test]
+    fn projection_fence_is_refused_and_not_enqueued_while_hard_paused() {
+        use nanobpmn_engine_core::ExportingPhase;
+        let mut j = Journal::in_memory();
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        j.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        for (revision, phase, enqueued) in [
+            (1, ExportingPhase::Paused, false),
+            (2, ExportingPhase::SoftPaused, true),
+            (3, ExportingPhase::Paused, false),
+            (4, ExportingPhase::Exporting, true),
+        ] {
+            j.apply_synced(Command::SetExportingPhase { phase, revision })
+                .unwrap();
+            while rx.try_recv().is_ok() {}
+            let fence = j.projection_fence().expect("an exporter is wired");
+            assert_eq!(rx.try_recv().is_ok(), enqueued, "{phase:?}");
+            if !enqueued {
+                assert!(fence_outcome(fence).is_err(), "never 'projected'");
+            }
+        }
+    }
+
+    /// Takes `MAX + 10` fences whose waiters give up at once, while the
+    /// exporter behind `rx` drains nothing: only `MAX` markers may be queued,
+    /// the rest are refused as "not projected", and draining re-admits fences.
+    fn assert_fences_are_bounded(j: &Journal, rx: &Receiver<ExportBatch>) {
+        const MAX: usize = MAX_OUTSTANDING_PROJECTION_FENCES;
+        for _ in 0..MAX {
+            drop(j.projection_fence().expect("an exporter is wired"));
+        }
+        for _ in 0..10 {
+            let refused = j.projection_fence().expect("an exporter is wired");
+            assert!(fence_outcome(refused).is_err(), "never 'projected'");
+        }
+        for _ in 0..MAX {
+            let batch = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("every admitted fence reaches the exporter");
+            assert!(batch.fence.is_some());
+        }
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "no fence past the cap is queued"
+        );
+        let fence = j.projection_fence().expect("an exporter is wired");
+        assert_eq!(events_ahead_of_fence(rx), 0);
+        assert_eq!(fence_outcome(fence), Ok(()), "a drained queue admits again");
+    }
+
+    /// #4706 review: an exporter stuck retrying a failing export drains
+    /// nothing, so fences whose waiters timed out must not pile up.
+    #[test]
+    fn projection_fences_are_bounded_while_the_exporter_drains_nothing() {
+        let mut j = Journal::in_memory();
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        j.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        assert_fences_are_bounded(&j, &rx);
+    }
+
+    /// The same bound where markers ride the shared writer's queue.
+    #[test]
+    fn projection_fences_are_bounded_on_the_shared_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-journal-4706-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let (writer, recovery) = SharedWriter::open_segmented(&dir, &[0], 1, None).unwrap();
+            let mut engines: BTreeMap<u64, nanobpmn_engine_core::Engine> =
+                recovery.engines.into_iter().collect();
+            let mut j = Journal::from_engine_shared(0, engines.remove(&0).unwrap(), true, &writer);
+            let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+            j.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+            assert_fences_are_bounded(&j, &rx);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #2395: on the shared multi-partition writer the fence rides the

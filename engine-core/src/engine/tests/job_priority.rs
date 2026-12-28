@@ -369,3 +369,35 @@ fn an_active_job_keeps_its_updated_priority_and_a_settled_one_is_not_found() {
         Err(EngineError::JobNotFound { .. })
     ));
 }
+
+/// A definition whose ad-hoc tool declares a job priority.
+#[cfg(feature = "serde")]
+pub(super) fn prioritized_tool() -> crate::model::ProcessDefinition {
+    let xml = model("adHocSubProcess", "", "").replace(
+        "</bpmn:adHocSubProcess>",
+        &format!(
+            r#"<bpmn:serviceTask id="tool"><bpmn:extensionElements>
+               <zeebe:taskDefinition type="w" />{}
+               </bpmn:extensionElements></bpmn:serviceTask></bpmn:adHocSubProcess>"#,
+            definition("70")
+        ),
+    );
+    parse_bpmn(&xml).unwrap().remove(0)
+}
+
+/// The fence on a prioritized tool round-trips, and the form this branch wrote
+/// without it is still read as the same definition.
+#[cfg(feature = "serde")]
+#[test]
+fn the_prioritized_tool_fence_round_trips() {
+    let def = prioritized_tool();
+    let stored = serde_json::to_string(&def).unwrap();
+    let unfenced = stored.replace(r#"{"PrioritizedTool":"JobWorker"}"#, r#""JobWorker""#);
+    assert_ne!(unfenced, stored);
+    for form in [stored, unfenced] {
+        assert_eq!(
+            serde_json::from_str::<crate::model::ProcessDefinition>(&form).unwrap(),
+            def
+        );
+    }
+}

@@ -33,6 +33,15 @@
 //! compensation (`NANO_ADHOC_OLD_BIN`) must refuse it rather than run it without compensating, and
 //! must serve the same container without the boundary.
 //!
+//! A fourth scenario (#4814) does the same with an embedded sub-process as a
+//! tool of a nested ad-hoc sub-process. That release does not know this shape
+//! either, and must refuse it rather than resolve the tool's scope to the outer
+//! container. It must serve the released shapes next to it: such a tool in a
+//! top-level container, and a leaf tool in a nested one.
+//!
+//! A fifth (#4663) does the same with an ad-hoc tool that declares a job
+//! priority, which that release would drop.
+//!
 //! The old binaries are built from their tags by
 //! `scripts/upgrade-harness.sh downgrade-run`, which CI runs nightly
 //! (`.github/workflows/upgrade-harness.yml`); the tests that need one are
@@ -907,7 +916,7 @@ fn write_storage(root: &Path, enforce: bool) -> PathBuf {
 /// An ad-hoc sub-process holding one tool, with a compensation boundary and
 /// its handler when `compensating` (#4730). It has no compensation throw, whose
 /// tool kind the previous release already refuses.
-fn adhoc_bpmn(compensating: bool) -> String {
+fn compensation_bpmn(compensating: bool) -> String {
     let compensation = if compensating {
         r#"<bpmn:boundaryEvent id="c" attachedToRef="t"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
 <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo" /></bpmn:extensionElements></bpmn:serviceTask>
@@ -915,19 +924,62 @@ fn adhoc_bpmn(compensating: bool) -> String {
     } else {
         ""
     };
+    adhoc_bpmn(&format!("{}{compensation}", service_task("t")))
+}
+
+/// An embedded sub-process tool and a nested ad-hoc sub-process holding a leaf
+/// tool. The embedded sub-process is a tool of the nested container when
+/// `nested`, else of the outer one, which every release knows (#4814).
+fn subprocess_tool_bpmn(nested: bool) -> String {
+    let tool = format!(
+        r#"<bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />{}<bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="t" /></bpmn:subProcess>"#,
+        service_task("t")
+    );
+    let (inner, outer) = if nested {
+        (tool, String::new())
+    } else {
+        (String::new(), tool)
+    };
+    adhoc_bpmn(&format!(
+        r#"{outer}<bpmn:adHocSubProcess id="in1">{}{inner}</bpmn:adHocSubProcess>"#,
+        service_task("leaf")
+    ))
+}
+
+/// An ad-hoc sub-process holding one tool, which declares a job priority when
+/// `prioritized` (#4663).
+fn tool_priority_bpmn(prioritized: bool) -> String {
+    let priority = if prioritized {
+        r#"<zeebe:jobPriorityDefinition priority="70" />"#
+    } else {
+        ""
+    };
+    adhoc_bpmn(&service_task("t").replace(
+        "</bpmn:extensionElements>",
+        &format!("{priority}</bpmn:extensionElements>"),
+    ))
+}
+
+fn service_task(id: &str) -> String {
+    format!(
+        r#"<bpmn:serviceTask id="{id}"><bpmn:extensionElements><zeebe:taskDefinition type="{id}" /></bpmn:extensionElements></bpmn:serviceTask>"#
+    )
+}
+
+/// The process `p`, whose ad-hoc sub-process `host` holds `content`.
+fn adhoc_bpmn(content: &str) -> String {
     format!(
         r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" targetNamespace="http://example.com">
 <bpmn:process id="p" isExecutable="true"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
-<bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
-{compensation}</bpmn:adHocSubProcess>
+{content}</bpmn:adHocSubProcess>
 <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
     )
 }
 
-/// Runs this build over the fresh directory `root/data`, deploys
-/// [`adhoc_bpmn`] and stops it. With `snapshot`, the storage is then
-/// snapshotted and compacted. Returns the data directory.
-fn write_adhoc_storage(root: &Path, compensating: bool, snapshot: bool) -> PathBuf {
+/// Runs this build over the fresh directory `root/data`, deploys `bpmn` and
+/// stops it. With `snapshot`, the storage is then snapshotted and compacted.
+/// Returns the data directory.
+fn write_adhoc_storage(root: &Path, bpmn: &str, snapshot: bool) -> PathBuf {
     let data = root.join("data");
     fs::create_dir_all(&data).unwrap();
     let log = root.join("new.log");
@@ -935,8 +987,7 @@ fn write_adhoc_storage(root: &Path, compensating: bool, snapshot: bool) -> PathB
     let port = ready(&mut new, &log);
     let body = format!(
         "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"p.bpmn\"\r\n\
-         Content-Type: application/octet-stream\r\n\r\n{}\r\n--b--\r\n",
-        adhoc_bpmn(compensating)
+         Content-Type: application/octet-stream\r\n\r\n{bpmn}\r\n--b--\r\n"
     );
     let answer = exchange(
         port,
@@ -965,6 +1016,31 @@ fn write_adhoc_storage(root: &Path, compensating: bool, snapshot: bool) -> PathB
 #[test]
 #[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
 fn previous_release_binary_refuses_adhoc_compensation() {
+    assert_adhoc_shape_refused(compensation_bpmn, "Compensating");
+}
+
+/// #4814: the previous release refuses the storage of a nested ad-hoc
+/// sub-process with an embedded sub-process tool, from the journal and past a
+/// snapshot; it serves the same elements in released shapes.
+#[test]
+#[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_a_nested_adhoc_subprocess_tool() {
+    assert_adhoc_shape_refused(subprocess_tool_bpmn, "NestedSubProcessTool");
+}
+
+/// #4663: the previous release refuses the storage of an ad-hoc tool with a job
+/// priority, from the journal and past a snapshot, rather than drop it; it
+/// serves the same tool without one.
+#[test]
+#[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_an_adhoc_tool_priority() {
+    assert_adhoc_shape_refused(tool_priority_bpmn, "PrioritizedTool");
+}
+
+/// Runs `NANO_ADHOC_OLD_BIN` over this build's storage of `bpmn(true)`, which
+/// it must refuse naming the variant `fence`, and of `bpmn(false)`, which it
+/// must serve; each from the journal and past a snapshot.
+fn assert_adhoc_shape_refused(bpmn: fn(bool) -> String, fence: &str) {
     let old_bin = PathBuf::from(
         std::env::var("NANO_ADHOC_OLD_BIN")
             .expect("NANO_ADHOC_OLD_BIN must name the previous release's server binary"),
@@ -972,19 +1048,19 @@ fn previous_release_binary_refuses_adhoc_compensation() {
     let old_tag = std::env::var("NANO_ADHOC_OLD_TAG").unwrap_or_else(|_| "previous".into());
     let root = scratch();
     for snapshot in [false, true] {
-        for compensating in [true, false] {
-            let case = format!("snapshot: {snapshot}, compensating: {compensating}");
-            let dir = root.join(format!("{snapshot}-{compensating}"));
-            let data = write_adhoc_storage(&dir, compensating, snapshot);
+        for gated in [true, false] {
+            let case = format!("snapshot: {snapshot}, {fence}: {gated}");
+            let dir = root.join(format!("{snapshot}-{gated}"));
+            let data = write_adhoc_storage(&dir, &bpmn(gated), snapshot);
             let before = inventory(&data);
             let old_log = dir.join("old.log");
             let (exit, served) =
                 run_to_refusal(common::server_command_for(&old_bin), &data, &old_log, false);
             let log = fs::read_to_string(&old_log).unwrap_or_default();
-            if compensating {
-                let named = "unknown variant `Compensating`";
+            if gated {
+                let named = format!("unknown variant `{fence}`");
                 if let Err(why) =
-                    fail_closed_verdict(exit, served, &log, named, &before, &inventory(&data))
+                    fail_closed_verdict(exit, served, &log, &named, &before, &inventory(&data))
                 {
                     panic!("{old_tag} did not refuse fail closed ({case}): {why}\n{log}");
                 }

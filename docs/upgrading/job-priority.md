@@ -45,7 +45,10 @@ tool that declares a job priority are affected.
 
 - While any member runs the previous release, such a deployment is refused with a
   retryable `503`.
-- Do not downgrade once such a definition is deployed. Its Raft log entry carries
-  cluster version 26, which the previous release refuses when it reloads its log.
-  The definition in the journal and in snapshots carries no such mark, so a
-  downgraded node that reads it there drops the priority.
+- Downgrade stops being possible once such a definition is deployed. The previous
+  release would drop the priority, so it refuses the storage instead. The Raft
+  log entry carries cluster version 26. The journal, snapshots and staged
+  installs hold the container with an `impl_type` value the previous release does
+  not know, so a load fails with ``unknown variant `PrioritizedTool` ``. If the
+  container also needs the fence of [cluster version 24](cluster-version-24.md)
+  or [25](cluster-version-25.md), the error names that one.

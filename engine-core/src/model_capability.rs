@@ -21,8 +21,9 @@
 //!
 //! **Adding a gated FIELD** instead of a variant: older releases ignore an
 //! unknown field, so also persist it where they fail to decode, as
-//! `AdHocSubProcessDef::compensation` is (#4730). The journal and snapshots
-//! carry no cluster version.
+//! `AdHocSubProcessDef::compensation` is (#4730). The same holds for a gated
+//! SHAPE made of released variants, as [`NESTED_ADHOC_SUBPROCESS_CAPABILITY`]
+//! is (#4814). The journal and snapshots carry no cluster version.
 //!
 //! **Audit of the pre-registry additions (#3014).** Error end events
 //! (`ErrorEndEvent`) and event sub-processes (`EventSubProcess`) shipped in
@@ -32,7 +33,7 @@
 //! tasks (#2751) are the first gated shape; their per-element predicates
 //! (`carries_receive_task`) are derived from this table, not hand-matched.
 
-use crate::model::{AdHocSubProcessDef, AdHocToolKind, ElementKind, ProcessDefinition};
+use crate::model::{AdHocSubProcessDef, ElementKind, ProcessDefinition};
 
 /// Every capability [`element_kind_capability`] can return: the single
 /// source of truth the cluster handshake advertises for model shapes.
@@ -170,26 +171,13 @@ pub(crate) fn adhoc_container_capabilities(
     def: &ProcessDefinition,
     container: &AdHocSubProcessDef,
 ) -> impl Iterator<Item = &'static str> {
-    // A nested container is pruned from the graph and lives in the catalog only.
-    let nested_subprocess_tool = !def.elements.contains_key(&container.container_id)
-        && container
-            .tools
-            .iter()
-            .any(|t| matches!(t.kind, AdHocToolKind::SubProcess { .. }));
-    // Not an element kind: a field an older peer would silently drop.
-    let tool_priority = container.tools.iter().any(|t| {
-        matches!(
-            t.kind,
-            AdHocToolKind::ServiceTask {
-                priority: Some(_),
-                ..
-            }
-        )
-    });
     [
-        (tool_priority, JOB_PRIORITY_CAPABILITY),
+        (container.has_prioritized_tool(), JOB_PRIORITY_CAPABILITY),
         (container.compensation, ADHOC_COMPENSATION_CAPABILITY),
-        (nested_subprocess_tool, NESTED_ADHOC_SUBPROCESS_CAPABILITY),
+        (
+            def.has_nested_subprocess_tool(container),
+            NESTED_ADHOC_SUBPROCESS_CAPABILITY,
+        ),
     ]
     .into_iter()
     .filter_map(|(needed, cap)| needed.then_some(cap))
