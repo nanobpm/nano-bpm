@@ -134,8 +134,11 @@ interrupting one cancels the container's job and tools and resolves their
 incidents, and the container completes when it ends. Errors and escalations of
 the tools reach it before the container's own boundary events. Cancelling the
 remaining instances (the default when the completion condition is met) cancels a
-running one too. Compensation and escalation throws are allowed inside it. During
-a rolling upgrade, such a definition needs every member to advertise
+running one too. Compensation and escalation throws are allowed inside it.
+**Deviation:** as in any event sub-process, a compensation throw without an
+`activityRef` does not reach the activities completed in the enclosing scope, here
+the finished tools (https://github.com/nanobpm/nano-bpm/issues/4798). During a
+rolling upgrade, such a definition needs every member to advertise
 `adhoc-event-subprocess-v1`. Pinned by `engine/tests/adhoc_event_subprocess.rs`.
 
 | Element | Status | Evidence |

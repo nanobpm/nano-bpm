@@ -532,8 +532,12 @@ fn a_nested_container_arms_its_own() {
 }
 
 /// The placement #633 rejected: the event sub-process now runs, so a
-/// compensation throw in it deploys. It compensates what completed in the event
-/// sub-process; a tool's handler belongs to the tool's own execution path.
+/// compensation throw in it deploys and compensates what completed in the event
+/// sub-process.
+///
+/// KNOWN GAP, not Zeebe parity: without an `activityRef` Zeebe also compensates
+/// the enclosing scope, here the finished path of `A`. Nano does so for no event
+/// sub-process yet (https://github.com/nanobpm/nano-bpm/issues/4798).
 #[test]
 fn a_compensation_throw_in_it_runs() {
     let throw = r#"<bpmn:intermediateThrowEvent id="undo"><bpmn:compensateEventDefinition /></bpmn:intermediateThrowEvent>"#;
