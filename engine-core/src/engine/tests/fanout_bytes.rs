@@ -3639,3 +3639,87 @@ fn a_wide_teardown_reads_the_scope_a_constant_number_of_times_per_command() {
         }
     }
 }
+
+/// #4058 review: a chunk does not list the scope's innermost members when
+/// that list cannot matter. A retry on a suspended instance with no spent
+/// stage only resolves the scope, and with incremental stage cleanup off an
+/// announcement-only chunk skips the pass the cleanup check needs.
+#[test]
+fn a_chunk_that_terminates_nothing_does_not_list_the_leaves() {
+    use crate::engine::flow_scope::SCOPE_ENTRIES_READ;
+    const N: usize = 300;
+    let reads = |engine: &mut Engine, command: Command| {
+        SCOPE_ENTRIES_READ.with(|c| c.set(0));
+        let out = engine.apply_command(command).unwrap();
+        (out, SCOPE_ENTRIES_READ.with(std::cell::Cell::get))
+    };
+    // A teardown with containers left to announce, and its record's key.
+    let pending_teardown = |boundary: bool, cleanup: bool| {
+        let mut engine = Engine::new();
+        engine.set_fanout_byte_budget(8 * 1024);
+        engine.set_fanout_teardown_continuations(true);
+        engine.set_scope_teardown_stages(true);
+        engine.set_scope_teardown_stage_cleanup(cleanup);
+        engine
+            .apply_command(Command::DeployProcess(wide_multi_instance_scope(boundary)))
+            .unwrap();
+        let items = (0..N as i64).map(Value::Int).collect();
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::from([("items".to_string(), Value::List(items))]),
+            ))
+            .unwrap();
+        engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
+        let key = engine
+            .state()
+            .pending_fanouts
+            .iter()
+            .find_map(|(k, c)| {
+                matches!(c, crate::state::FanoutContinuation::ScopeTeardown {
+                    subscription_key, ..
+                } if k == subscription_key)
+                .then_some(*k)
+            })
+            .expect("the teardown is pending");
+        (engine, key)
+    };
+    for boundary in [true, false] {
+        for cleanup in [true, false] {
+            let (mut engine, key) = pending_teardown(boundary, cleanup);
+            assert!(!engine.has_spent_stages(key));
+            let instance_key = *engine.state().instances.keys().next().unwrap();
+            engine
+                .apply_command(Command::SuspendInstance { instance_key })
+                .unwrap();
+            SCOPE_ENTRIES_READ.with(|c| c.set(0));
+            assert!(engine.signal_recipient_scope(key).is_some());
+            let resolve = SCOPE_ENTRIES_READ.with(std::cell::Cell::get);
+            let (out, read) = reads(&mut engine, Command::ContinueFanout { key });
+            assert!(out.is_empty(), "a suspended teardown waits");
+            assert_eq!(
+                read, resolve,
+                "boundary {boundary}, cleanup {cleanup}: the retry only resolves the scope"
+            );
+        }
+
+        let (mut with, key) = pending_teardown(boundary, true);
+        let (mut without, twin) = pending_teardown(boundary, false);
+        assert_eq!(key, twin);
+        let (out, eager) = reads(&mut with, Command::ContinueFanout { key });
+        let (same, lazy) = reads(&mut without, Command::ContinueFanout { key });
+        assert_eq!(out, same);
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, Event::ElementTerminating { .. }))
+                && !out
+                    .iter()
+                    .any(|e| matches!(e, Event::ElementTerminated { .. })),
+            "the chunk only announces"
+        );
+        assert!(
+            lazy + 2 * N <= eager,
+            "boundary {boundary}: {lazy} reads without cleanup, {eager} with it"
+        );
+    }
+}

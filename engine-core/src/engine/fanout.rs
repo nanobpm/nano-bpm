@@ -1383,7 +1383,10 @@ impl Engine {
     /// root), and `members` are the element instances inside it, sorted.
     /// `None` for a non-interrupting recipient, a closed subscription, or a
     /// scope with nothing inside it.
-    fn signal_recipient_scope(&self, subscription_key: Key) -> Option<(Key, Key, Vec<Key>, bool)> {
+    pub(super) fn signal_recipient_scope(
+        &self,
+        subscription_key: Key,
+    ) -> Option<(Key, Key, Vec<Key>, bool)> {
         let s = self
             .state
             .signal_subscriptions
@@ -1693,18 +1696,29 @@ impl Engine {
             }
             return;
         };
+        // Suspended or cancelling. With no spent stage to clear, a waiting
+        // retry has nothing to do, so it does not list the leaves (#4058).
+        let halted = self.instance_is_halted(instance_key);
+        if halted && !self.has_spent_stages(subscription_key) {
+            return;
+        }
         // #4055: bookkeeping only, so a halted instance does not hold it
-        // back (its trigger waits for it). The stages are read last: spent
-        // ones pile up while members remain, and a chunk that still has one
-        // to terminate must not reread them all (#4058).
-        let leaves = self.chunkable_scope_members(instance_key, &members);
-        if leaves.is_empty() && self.has_spent_stages(subscription_key) {
+        // back (its trigger waits for it). Unless halted, the stages are
+        // read last: spent ones pile up while members remain, and a chunk
+        // that still has one to terminate must not reread them all (#4058).
+        // Without incremental cleanup there are none to clear, so the
+        // leaves wait until a member is about to be terminated.
+        let listed = self
+            .incremental_stage_cleanup()
+            .then(|| self.chunkable_scope_members(instance_key, &members));
+        if listed.as_ref().is_some_and(Vec::is_empty)
+            && (halted || self.has_spent_stages(subscription_key))
+        {
             self.clear_teardown_stages(log, subscription_key, true);
             return;
         }
-        if self.instance_is_halted(instance_key) {
-            // Suspended or cancelling: the instance makes no progress, and
-            // a cancel tears the scope down itself.
+        if halted {
+            // The instance makes no progress, and a cancel tears the scope down itself.
             return;
         }
         // Parent before child (#3698): containers the starting command had
@@ -1717,7 +1731,7 @@ impl Engine {
         } else {
             Vec::new()
         };
-        let (instance_key, _, _, clears_compensation) = scope;
+        let (instance_key, _, members, clears_compensation) = scope;
         if staged && !outstanding.is_empty() {
             let Some(template) = self.state.pending_fanouts.get(&key).cloned() else {
                 return;
@@ -1726,6 +1740,7 @@ impl Engine {
             self.stage_scope_announcements(log, stage, template, &outstanding, 0, true);
             return;
         }
+        let leaves = listed.unwrap_or_else(|| self.chunkable_scope_members(instance_key, &members));
         let teardowns = self.scope_teardown_prefix(instance_key, &leaves, clears_compensation);
         // Charge what `emit` actually journals (#3559 review): it stamps
         // terminal deadlines and settles a canceled job's agent history, so
