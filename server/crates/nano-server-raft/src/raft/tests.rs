@@ -13959,7 +13959,7 @@ async fn install_fails_when_the_snapshot_dir_sync_fails() {
         .map(|s| s.path().to_path_buf());
     let ptr_before = std::fs::read(dir.join("current-snapshot.json")).ok();
     let result = {
-        let _fault = super::snapshot_files::sync_fault::arm(&dir);
+        let _fault = nano_server_storage::durable_fs::sync_fault::arm(&dir);
         sm.install_snapshot_skip_adoption_for_test(&donor_meta, received)
             .await
     };
@@ -13976,6 +13976,58 @@ async fn install_fails_when_the_snapshot_dir_sync_fails() {
         std::fs::read(dir.join("current-snapshot.json")).ok(),
         "the on-disk pointer is unchanged"
     );
+}
+
+/// #4610, #4065: an install or a build whose pointer barrier fails (the
+/// promotion barrier before it passes) reports the error and reaps nothing:
+/// whichever pointer survives a crash, the body it names is still on disk.
+#[tokio::test]
+async fn a_failed_pointer_barrier_keeps_the_old_and_the_new_snapshot_body() {
+    for build in [false, true] {
+        let (sm, dir, donor_meta, mut build_member, received) = publication_race_fixture().await;
+        let named = || {
+            let stored = read_snapshot_ptr(&dir).expect("a readable pointer");
+            stored.path().to_path_buf()
+        };
+        let old = named();
+        let failed = {
+            let _fault = nano_server_storage::durable_fs::sync_fault::arm_after(&dir, 1);
+            if build {
+                let mut builder = build_member.get_snapshot_builder().await;
+                builder.build_snapshot().await.is_err()
+            } else {
+                sm.install_snapshot_skip_adoption_for_test(&donor_meta, received)
+                    .await
+                    .is_err()
+            }
+        };
+        assert!(failed, "build={build}: the failed barrier is reported");
+        let new = named();
+        assert_ne!(old, new, "build={build}: the pointer rename happened");
+        assert!(old.exists(), "build={build}: the old body was reaped");
+        assert!(new.exists(), "build={build}: the new body was reaped");
+    }
+}
+
+/// #4610: a build whose own promotion barrier fails leaves no body behind, so
+/// failed builds cannot fill the disk, and the published snapshot stays.
+#[tokio::test]
+async fn a_build_whose_promotion_barrier_fails_leaves_no_snapshot_body() {
+    let (_sm, dir, _meta, mut build_member, _received) = publication_race_fixture().await;
+    let bodies = || {
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .filter(|n| n.to_string_lossy().starts_with("snap-"))
+            .collect();
+        names.sort();
+        names
+    };
+    let before = bodies();
+    let _fault = nano_server_storage::durable_fs::sync_fault::arm(&dir);
+    let mut builder = build_member.get_snapshot_builder().await;
+    assert!(builder.build_snapshot().await.is_err());
+    assert_eq!(before, bodies());
 }
 
 /// #4303 review: the member-directory barrier syncs the directory and its
