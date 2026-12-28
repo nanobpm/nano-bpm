@@ -8527,6 +8527,9 @@ pub struct ReadStore {
     /// no path), which SQLite reports with an empty file name. Captured once
     /// so opening the search connection never takes the shared `conn` mutex.
     search_file: Option<String>,
+    /// The `-wal` file SQLite keeps for the shared connection ([`wal_file_for`]).
+    #[cfg(feature = "native")]
+    wal_file: Option<PathBuf>,
 }
 
 /// [`ReadStore::export_clock_tail`]'s snapshot (#4331).
@@ -8636,6 +8639,28 @@ fn search_file_for(path: Option<&Path>, resolved: Option<&str>) -> Option<String
     resolved.filter(|file| !file.is_empty()).map(str::to_owned)
 }
 
+/// The `-wal` file of a store opened at `path`, or `None` when it is in
+/// memory. It lies beside the file SQLite `resolved`, which a `file:` URI only
+/// names (#4537). SQLite's name is absent when it is not UTF-8; `path` is then
+/// the name itself, unless it is a URI.
+#[cfg(feature = "native")]
+fn wal_file_for(path: Option<&Path>, resolved: Option<&str>) -> rusqlite::Result<Option<PathBuf>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let file = match resolved {
+        Some("") => return Ok(None),
+        Some(file) => Path::new(file),
+        None if path.to_string_lossy().starts_with("file:") => {
+            return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
+        }
+        None => path,
+    };
+    let mut wal = file.as_os_str().to_owned();
+    wal.push("-wal");
+    Ok(Some(wal.into()))
+}
+
 impl ReadStore {
     /// Opens the read store at `path`, or an in-memory database when `path` is
     /// `None`. A persistent database whose schema version lags is brought current
@@ -8672,6 +8697,8 @@ impl ReadStore {
             backend::size_projection_cache(&conn)?;
         }
         let search_file = search_file_for(path, conn.path());
+        #[cfg(feature = "native")]
+        let wal_file = wal_file_for(path, conn.path())?;
         let archive_path = match (with_archive, path) {
             (true, Some(p)) => {
                 let ap = Self::terminal_archive_path(p);
@@ -8710,6 +8737,8 @@ impl ReadStore {
                 )
             }),
             search_file,
+            #[cfg(feature = "native")]
+            wal_file,
         };
         store.ensure_schema()?;
         // A persistent store whose schema already matched is opened without any
@@ -9301,6 +9330,39 @@ impl ReadStore {
             )
             .unwrap_or(0);
         v.max(0) as usize
+    }
+
+    /// [`Self::exported_position`], once everything projected up to it would
+    /// survive a power loss. The store commits without a sync
+    /// (`synchronous=NORMAL`), because a rewound projection is rebuilt from the
+    /// journal. Before the journal is compacted, use this position: the events
+    /// before it are gone afterwards (#4537).
+    #[cfg(feature = "native")]
+    pub fn sync_exported_position(&self) -> std::io::Result<usize> {
+        // The position first: the sync covers every commit before it.
+        let position = self.exported_position();
+        let Some(wal) = &self.wal_file else {
+            return Ok(position);
+        };
+        // A commit is in the WAL until a checkpoint, which syncs both files,
+        // has copied it. Only the WAL is opened here: closing a descriptor of
+        // the database file would drop this process's locks on it. The open
+        // connection keeps the WAL in place, so a missing one is an error.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(wal)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", wal.display())))?;
+        #[cfg(unix)]
+        if let Some(dir) = wal.parent() {
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(position)
     }
 
     /// The recorded export batches ending after journal position `after`, in
@@ -11362,14 +11424,10 @@ impl ReadStore {
     /// An O(1) `stat`; cheap enough for the pruner's per-wake gate.
     #[cfg(feature = "native")]
     fn wal_len_bytes(&self) -> u64 {
-        let Some(path) = self.path.as_ref() else {
+        let Some(wal) = &self.wal_file else {
             return 0;
         };
-        let mut wal = path.clone().into_os_string();
-        wal.push("-wal");
-        std::fs::metadata(std::path::PathBuf::from(wal))
-            .map(|m| m.len())
-            .unwrap_or(0)
+        std::fs::metadata(wal).map_or(0, |m| m.len())
     }
 
     /// Size-gated WAL checkpoint, run once per pruner wake on the pruner's own
@@ -46888,6 +46946,53 @@ mod exporting_state_tests {
                 .unwrap()
                 .as_nanos()
         )))
+    }
+
+    /// #4537: the position that compaction may rely on is the projected one,
+    /// with or without a WAL file, and in memory.
+    #[cfg(feature = "native")]
+    #[test]
+    fn sync_exported_position_reports_the_projected_position() {
+        let memory = ReadStore::open(None).unwrap();
+        memory.advance_exported(2).unwrap();
+        assert_eq!(memory.sync_exported_position().unwrap(), 2);
+
+        let db = tmp_db("sync");
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        s.advance_exported(5).unwrap();
+        assert_eq!(s.sync_exported_position().unwrap(), 5);
+        drop(s);
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(s.sync_exported_position().unwrap(), 5);
+    }
+
+    /// #4537: the WAL is found beside the database file, not beside the
+    /// configured URI, and a missing one is an error, never a durable position.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn sync_exported_position_syncs_the_wal_of_a_uri_path() {
+        for uri in [false, true] {
+            let db = tmp_db(if uri { "sync-uri" } else { "sync-path" });
+            let path = if uri {
+                format!("file:{}?mode=rwc", db.0.display()).into()
+            } else {
+                db.0.clone()
+            };
+            let s = ReadStore::open(Some(&path)).unwrap();
+            s.advance_exported(5).unwrap();
+            assert_eq!(s.sync_exported_position().unwrap(), 5, "uri: {uri}");
+            assert!(s.wal_len_bytes() > 0, "uri: {uri}");
+
+            let mut wal = db.0.clone().into_os_string();
+            wal.push("-wal");
+            std::fs::remove_file(wal).unwrap();
+            assert!(s.sync_exported_position().is_err(), "uri: {uri}");
+        }
+        let wal_file = |path: &str, resolved| super::wal_file_for(Some(path.as_ref()), resolved);
+        assert_eq!(wal_file("file::memory:", Some("")).unwrap(), None);
+        // SQLite's name is not UTF-8.
+        assert_eq!(wal_file("a.db", None).unwrap(), Some("a.db-wal".into()));
+        assert!(wal_file("file:a.db", None).is_err());
     }
 
     /// A pause and its compaction hold survive a reopen; a resume is durably
