@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use super::adhoc_completion::{drained_step, waits_for_tools, DrainedStep};
 use super::resolve::{JobProps, ResolvedUserTask};
 use super::{boundary, expression, Engine, EngineError, IoMappingFailure, Step};
 use crate::event::Event;
@@ -2760,7 +2761,9 @@ impl Engine {
         // A container already completing (its `end` listeners are open, or
         // finished while a late tool ran) asks its agent for no further turn:
         // the drain completes it again (#633, #4779).
-        if declarative || self.adhoc_completion_due(instance_key, container_key) {
+        if self.adhoc_drained_step(instance_key, container_key, declarative)
+            == DrainedStep::Complete
+        {
             return (
                 events,
                 vec![Step::CompleteAdHoc {
@@ -3299,30 +3302,39 @@ impl Engine {
                 .contains(ADHOC_COMPLETION_WAIT_CAPABILITY)
     }
 
-    /// Whether the container was already due to complete when its last tool
-    /// drained, so an agent that ended its loop gets no further turn (#633,
-    /// #4779). Besides the recorded mark, an open `end` listener job says so:
-    /// it needs no mark, so a completion that began before the partition
-    /// activated the wait counts too, on every replica alike.
-    fn adhoc_completion_due(&self, instance_key: Key, container_key: Key) -> bool {
+    /// Gathers the inputs of [`drained_step`]. An agent that ended its loop
+    /// gets no further turn when a late tool drains (#633, #4779). Besides the
+    /// recorded mark, an open `end` listener job says so: it needs no mark, so
+    /// a completion that began before the partition activated the wait counts
+    /// too, on every replica alike.
+    fn adhoc_drained_step(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        declarative: bool,
+    ) -> DrainedStep {
         let marked = self
             .state
             .instances
             .get(&instance_key)
             .and_then(|i| i.adhoc_instances.get(&container_key))
             .is_some_and(|a| a.completing);
-        marked
-            || (self.adhoc_completion_wait_active()
-                && self.state.jobs_on(container_key).any(|j| {
-                    j.state.is_live()
-                        && matches!(
-                            j.kind,
-                            state::JobKind::ExecutionListener {
-                                event_type: crate::model::ListenerEventType::End,
-                                ..
-                            }
-                        )
-                }))
+        let end_listener_open = self.state.jobs_on(container_key).any(|j| {
+            j.state.is_live()
+                && matches!(
+                    j.kind,
+                    state::JobKind::ExecutionListener {
+                        event_type: crate::model::ListenerEventType::End,
+                        ..
+                    }
+                )
+        });
+        drained_step(
+            declarative,
+            marked,
+            self.adhoc_completion_wait_active(),
+            end_listener_open,
+        )
     }
 
     /// Records that a natural completion of the container was due but has to
@@ -3883,10 +3895,13 @@ impl Engine {
         };
         // A tool that failed to activate is in neither record, only on the
         // container's incident.
-        !adhoc.path_roots.is_empty()
-            || (self.adhoc_completion_wait_active() && !adhoc.active.is_empty())
-            || (self.adhoc_tracks_completion(instance_key, container_key)
-                && self.adhoc_container_blocked_by_incident(instance_key, container_key))
+        waits_for_tools(
+            !adhoc.path_roots.is_empty(),
+            self.adhoc_completion_wait_active(),
+            !adhoc.active.is_empty(),
+            self.adhoc_tracks_completion(instance_key, container_key),
+            self.adhoc_container_blocked_by_incident(instance_key, container_key),
+        )
     }
 
     /// The compensation subscriptions a completing tool records (#633), in the
