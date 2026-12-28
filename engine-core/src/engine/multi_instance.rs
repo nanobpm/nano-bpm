@@ -1650,6 +1650,23 @@ impl Engine {
         }
         drop(teardown_idx);
         self.torn_down_scopes.extend(torn_down);
+        // The body is an ad-hoc tool (#4761): it completes back to its container,
+        // not along outgoing flows. Its output is the loop's collection; the
+        // element's output mappings already ran per child (#1999).
+        if let Some((container_key, inner_key)) =
+            self.adhoc_tool_container_of(instance_key, body_key)
+        {
+            let (more, followups) = self.complete_adhoc_tool(
+                instance_key,
+                body_key,
+                element_id,
+                container_key,
+                inner_key,
+                Some(collection_map.unwrap_or_default()),
+            );
+            events.extend(more);
+            return (events, followups);
+        }
         // Disarm every boundary event armed on the BODY as the loop enters
         // completion (before end listeners, mirroring the sub-process/ad-hoc
         // completion paths). An interrupting boundary on an MI activity is armed
