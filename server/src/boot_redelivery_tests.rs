@@ -636,7 +636,7 @@ async fn a_fixed_count_sweep_projects_between_its_chunks() {
     assert_eq!(seen.recv_timeout(deadline).unwrap(), 0);
     let left = seen.recv_timeout(deadline).unwrap();
     assert!(
-        left >= INSTANCES - 2 * CHUNK,
+        left >= INSTANCES - CHUNK,
         "the arriving batch waited until only {left} of {INSTANCES} were left"
     );
     // The sweep goes on after the batch, down to the cap plus the new instance.

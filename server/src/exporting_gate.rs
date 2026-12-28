@@ -672,7 +672,6 @@ impl ExportingGate {
     ) -> EvictionSummary {
         let mut total = EvictionSummary::default();
         while let Some(running) = sweep.as_mut() {
-            let behind = carried || self.has_waiting(rx, sink);
             let over = match sink.prune_terminal_step(max_keep, running) {
                 Ok(Some(evicted)) => {
                     total.merge(evicted);
@@ -687,7 +686,9 @@ impl ExportingGate {
             if over {
                 *sweep = None;
             }
-            if behind {
+            // Looked at after the step, so a batch that arrived during it is
+            // next, as one that waited before it is.
+            if carried || self.has_waiting(rx, sink) {
                 break;
             }
         }
@@ -857,6 +858,37 @@ mod tests {
             *self.idle.lock().unwrap() += 1;
             self.step()
         }
+        fn prune_terminal_step(
+            &self,
+            _max_keep: usize,
+            _sweep: &mut RetentionSweep,
+        ) -> anyhow::Result<Option<EvictionSummary>> {
+            Ok(self.step().then(EvictionSummary::default))
+        }
+    }
+
+    /// #4618: a batch waits for at most one retention step, whether it was
+    /// there before the step or arrived during it, and the sweep stays open.
+    /// With nothing waiting the sweep runs to its end.
+    #[test]
+    fn a_retention_sweep_yields_after_the_step_a_batch_arrives_in() {
+        let sink = Archiving::default();
+        *sink.left.lock().unwrap() = 9;
+        let mut gate = ExportingGate::new(&sink);
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        let mut sweep = Some(RetentionSweep::new(100));
+        gate.pace_prune(&rx, &sink, true, 1, &mut sweep);
+        assert_eq!(*sink.left.lock().unwrap(), 8, "a carried batch waits");
+        *sink.arrives.lock().unwrap() = Some((tx, plain(1)));
+        gate.pace_prune(&rx, &sink, false, 1, &mut sweep);
+        assert_eq!(*sink.left.lock().unwrap(), 7, "a batch arrived meanwhile");
+        gate.pace_prune(&rx, &sink, false, 1, &mut sweep);
+        assert_eq!(*sink.left.lock().unwrap(), 6, "that batch still waits");
+        assert!(sweep.is_some());
+        assert_eq!(gate.recv(&rx, &sink).map(label).as_deref(), Some("e1"));
+        gate.pace_prune(&rx, &sink, false, 1, &mut sweep);
+        assert_eq!(*sink.left.lock().unwrap(), 0);
+        assert!(sweep.is_none());
     }
 
     /// #4534: after an export, archiving steps run only while nothing waits;
