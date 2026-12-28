@@ -19,7 +19,6 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const live = (name) => readFileSync(join(here, "live", name), "utf8");
 const scenario = JSON.parse(live("job-priority.json"));
-const template = live("job-priority.bpmn");
 
 const RUNTIMES = {
   camunda: process.env.CAMUNDA_REST_ADDRESS,
@@ -35,8 +34,8 @@ const JOB_TIMEOUT_MS = 600_000;
 
 const definition = (priority) =>
   priority == null ? "" : `<zeebe:jobPriorityDefinition priority="${priority}" />`;
-const model = (id, jobType, { process, task }) =>
-  template
+const model = (id, jobType, { template = "job-priority.bpmn", process, task }) =>
+  live(template)
     .replaceAll("PROCESS_ID", id)
     .replace("JOB_TYPE", jobType)
     .replace("<!--PROCESS_PRIORITY-->", definition(process))

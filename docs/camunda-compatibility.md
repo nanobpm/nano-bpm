@@ -110,8 +110,10 @@ event) — are rejected at deploy.
 - **Resolution.** The element's own priority wins, then the process default, then
   `0`. A value is a literal or a FEEL expression evaluated when the job is
   created. Any 32-bit integer is valid: another literal is rejected at deploy,
-  another expression result raises an incident. Listener jobs, message throw and
-  end event jobs, and an ad-hoc sub-process's own jobs have priority 0.
+  another expression result raises an incident. This covers service, send, script
+  and business rule tasks, and message throw and end events with a
+  `zeebe:taskDefinition`. Listener jobs and an ad-hoc sub-process's own jobs have
+  priority 0.
 - **Order.** Jobs of a type are served highest priority first, then oldest first.
   This holds for polls, long polls, the push stream and jobs moved out of memory.
 - **Update and search.** `updateJob` and `updateJobsBatchOperation` set `priority`;
@@ -120,7 +122,7 @@ event) — are rejected at deploy.
 
 **Deviations:**
 
-- `zeebe:priorityDefinition` on a job-based element still sets its job priority
+- `zeebe:priorityDefinition` on a job-based task still sets its job priority
   (Camunda reads it on user tasks only). It is deprecated: deploying it logs a
   warning, and `zeebe:jobPriorityDefinition` wins when both are present.
 - A job created before the upgrade without a declared priority keeps the old

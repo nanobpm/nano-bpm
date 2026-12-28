@@ -1143,13 +1143,13 @@ pub(crate) fn parse_with_captures(
                                 }
                             }
                             "jobPriorityDefinition" if extension_depth > 0 => {
-                                // zeebe:jobPriorityDefinition on a job task (its
-                                // own priority) or on the process (the default),
+                                // zeebe:jobPriorityDefinition on a job-based
+                                // element (its own priority) or on the process (the default),
                                 // #4663. Bound to the element that directly owns
                                 // this extensionElements.
                                 if let [.., (owner_tag, owner_id), _] = attr_owner_stack.as_slice()
                                 {
-                                    let applies = super::build::takes_job_priority(owner_tag);
+                                    let applies = super::build::can_take_job_priority(owner_tag);
                                     acc.job_priorities
                                         .push(crate::validate::JobPriorityCapture {
                                             owner_tag: std::sync::Arc::clone(owner_tag),

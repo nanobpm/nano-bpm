@@ -31,19 +31,33 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
 const SCENARIO: &str = include_str!("../../formal/parity/runtime/live/job-priority.json");
-const TEMPLATE: &str = include_str!("../../formal/parity/runtime/live/job-priority.bpmn");
 const JOB_TYPE: &str = "priority-work";
 
 fn scenario() -> Value {
     serde_json::from_str(SCENARIO).unwrap()
 }
 
-fn model(id: &str, process: Option<&str>, task: Option<&str>) -> String {
+/// The model a scenario process is built from: a service task unless it names
+/// another template.
+fn template(name: Option<&str>) -> &'static str {
+    match name {
+        None => include_str!("../../formal/parity/runtime/live/job-priority.bpmn"),
+        Some("job-priority-message-throw.bpmn") => {
+            include_str!("../../formal/parity/runtime/live/job-priority-message-throw.bpmn")
+        }
+        Some("job-priority-message-end.bpmn") => {
+            include_str!("../../formal/parity/runtime/live/job-priority-message-end.bpmn")
+        }
+        Some(other) => panic!("unknown template {other}"),
+    }
+}
+
+fn model(template: &str, id: &str, process: Option<&str>, task: Option<&str>) -> String {
     let definition = |p: Option<&str>| {
         p.map(|p| format!(r#"<zeebe:jobPriorityDefinition priority="{p}" />"#))
             .unwrap_or_default()
     };
-    TEMPLATE
+    template
         .replace("PROCESS_ID", id)
         .replace("JOB_TYPE", JOB_TYPE)
         .replace("<!--PROCESS_PRIORITY-->", &definition(process))
@@ -95,7 +109,12 @@ impl Api {
     fn deploy_scenario(&self, scenario: &Value) {
         for p in scenario["processes"].as_array().unwrap() {
             let id = p["id"].as_str().unwrap();
-            let xml = model(id, p["process"].as_str(), p["task"].as_str());
+            let xml = model(
+                template(p["template"].as_str()),
+                id,
+                p["process"].as_str(),
+                p["task"].as_str(),
+            );
             assert_eq!(self.deploy_status(id, &xml), 200, "{id}");
         }
     }
@@ -204,8 +223,14 @@ fn polls_updates_and_search_follow_camunda_job_priority() {
     api.deploy_scenario(&scenario);
     for bad in scenario["rejected"].as_array().unwrap() {
         let bad = bad.as_str();
-        assert_eq!(api.deploy_status("bad", &model("bad", bad, None)), 400);
-        assert_eq!(api.deploy_status("bad", &model("bad", None, bad)), 400);
+        assert_eq!(
+            api.deploy_status("bad", &model(template(None), "bad", bad, None)),
+            400
+        );
+        assert_eq!(
+            api.deploy_status("bad", &model(template(None), "bad", None, bad)),
+            400
+        );
     }
 
     let created = api.create_all(&scenario);

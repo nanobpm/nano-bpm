@@ -34,8 +34,8 @@ pub(super) struct NodeAcc {
     /// then lets `zeebe:jobPriorityDefinition` win and applies the process
     /// default (#4663). `None` means no declaration (default priority).
     pub(super) job_priority: Option<String>,
-    /// Whether the element's tag is one [`takes_job_priority`] names.
-    pub(super) takes_job_priority: bool,
+    /// Whether the element is a service, send, script or business rule task.
+    pub(super) is_job_task: bool,
     /// For timer intermediate catch events: the parsed timer duration in
     /// milliseconds (from a nested `timerEventDefinition`/`timeDuration`).
     pub(super) duration_millis: Option<u64>,
@@ -274,6 +274,16 @@ impl NodeAcc {
             && self.is_message_throw
             && self.job_type.is_some()
     }
+
+    /// Whether the element's job takes a `zeebe:jobPriorityDefinition` and the
+    /// process default (#4663): the elements Camunda transforms with its
+    /// `JobWorkerElementTransformer`. An ad-hoc sub-process and every listener
+    /// job take neither: their jobs have priority 0. Only complete once the
+    /// whole element is read, because an event's definition follows its
+    /// extension elements.
+    pub(super) fn takes_job_priority(&self) -> bool {
+        self.is_job_task || self.is_job_worker_message_event()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -404,14 +414,17 @@ pub(super) struct FlowRef {
     pub(super) flow_id: String,
 }
 
-/// The elements Camunda's `JobPriorityDefinitionTransformer` applies a
-/// `zeebe:jobPriorityDefinition` (and the process default) to (#4663). An
-/// ad-hoc sub-process, a message throw/end event and every listener job take
-/// neither: their jobs have priority 0.
-pub(super) fn takes_job_priority(tag: &str) -> bool {
+/// Whether an element with this tag can have a job of its own that takes a
+/// priority. [`NodeAcc::takes_job_priority`] decides whether it does.
+pub(super) fn can_take_job_priority(tag: &str) -> bool {
     matches!(
         tag,
-        "serviceTask" | "sendTask" | "scriptTask" | "businessRuleTask"
+        "serviceTask"
+            | "sendTask"
+            | "scriptTask"
+            | "businessRuleTask"
+            | "intermediateThrowEvent"
+            | "endEvent"
     )
 }
 
@@ -488,12 +501,16 @@ impl ProcessAcc {
         }
     }
 
-    /// Settles each job task's priority expression (#4663): its own
-    /// `zeebe:jobPriorityDefinition` (a literal `0` included), else the legacy
-    /// `zeebe:priorityDefinition`, else the process default.
+    /// Settles the priority expression of each job-based element (#4663): its
+    /// own `zeebe:jobPriorityDefinition` (a literal `0` included), else the
+    /// legacy `zeebe:priorityDefinition` of a job task, else the process
+    /// default. A definition on an event that has no job is unbound.
     pub(super) fn resolve_job_priorities(&mut self) {
         let mut process_default = None;
-        for site in &self.job_priorities {
+        for site in &mut self.job_priorities {
+            site.node = site
+                .node
+                .filter(|&i| self.nodes.get(i).is_some_and(NodeAcc::takes_job_priority));
             if site.owner_tag.as_ref() == "process" {
                 process_default = Some(site.priority.clone());
             } else if let Some(node) = site.node.and_then(|i| self.nodes.get_mut(i)) {
@@ -504,16 +521,16 @@ impl ProcessAcc {
             return;
         };
         for node in &mut self.nodes {
-            if node.takes_job_priority && node.job_priority.is_none() {
+            if node.takes_job_priority() && node.job_priority.is_none() {
                 node.job_priority = Some(default.clone());
             }
         }
     }
 
-    /// Adds a job task, one of the tags [`takes_job_priority`] names.
+    /// Adds a service, send, script or business rule task.
     pub(super) fn add_job_task(&mut self, attrs: &[(String, String)]) -> Option<usize> {
         let idx = self.add_node(attrs, NodeKind::Service)?;
-        self.nodes[idx].takes_job_priority = true;
+        self.nodes[idx].is_job_task = true;
         Some(idx)
     }
 
@@ -529,7 +546,7 @@ impl ProcessAcc {
             propagate_all_parent_variables: None,
             propagate_all_child_variables: None,
             job_priority: None,
-            takes_job_priority: false,
+            is_job_task: false,
             duration_millis: None,
             message_ref: None,
             signal_ref: None,
@@ -1471,7 +1488,7 @@ impl ProcessAcc {
                         NodeKind::Service => crate::model::AdHocToolKind::ServiceTask {
                             job_type: n.job_type.clone().unwrap_or_else(|| n.id.clone()),
                             priority: n
-                                .takes_job_priority
+                                .takes_job_priority()
                                 .then(|| n.job_priority.clone())
                                 .flatten(),
                         },

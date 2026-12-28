@@ -497,7 +497,6 @@
   "UpdateJob",
   "UpdateJob.job_key",
   "UpdateJob.lease_token",
-  "UpdateJob.priority",
   "UpdateJob.retries",
   "UpdateJob.timeout",
   "UpdateJobRetries",

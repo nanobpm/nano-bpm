@@ -15,7 +15,7 @@ The full behaviour is in
   written, where values were clamped to 0..=100 before. A literal that is not a
   32-bit integer is rejected at deploy, and an expression that yields one raises
   an incident.
-- **`zeebe:priorityDefinition` on a job-based element is deprecated.** It still
+- **`zeebe:priorityDefinition` on a job-based task is deprecated.** It still
   works and logs a warning at deploy. Replace it with
   `zeebe:jobPriorityDefinition`; Camunda reads the old one on user tasks only.
 - **The read model gains a `priority` column** (schema version 59). Live jobs are

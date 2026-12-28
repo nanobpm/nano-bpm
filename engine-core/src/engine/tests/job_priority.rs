@@ -5,15 +5,36 @@ use super::*;
 use crate::bpmn::{parse_bpmn, parse_bpmn_with_warnings, ParseError};
 use crate::model_capability::JOB_PRIORITY_CAPABILITY;
 
-const TASKS: [&str; 4] = ["serviceTask", "sendTask", "scriptTask", "businessRuleTask"];
+/// Every element Camunda gives a job of its own through a `zeebe:taskDefinition`
+/// and lets declare that job's priority.
+const JOB_ELEMENTS: [&str; 6] = [
+    "serviceTask",
+    "sendTask",
+    "scriptTask",
+    "businessRuleTask",
+    "intermediateThrowEvent",
+    "endEvent",
+];
 
 fn definition(priority: &str) -> String {
     format!(r#"<zeebe:jobPriorityDefinition priority="{priority}" />"#)
 }
 
 /// `start -> <tag id="t"> -> end`, with extension elements on both the process
-/// and the task.
+/// and the element. An event is a message event, and an end event ends the
+/// process itself.
 fn model(tag: &str, process_ext: &str, task_ext: &str) -> String {
+    let event_definition = match tag {
+        "intermediateThrowEvent" | "endEvent" => "<bpmn:messageEventDefinition />",
+        _ => "",
+    };
+    let rest = match tag {
+        "endEvent" => "",
+        _ => {
+            r#"<bpmn:sequenceFlow id="f1" sourceRef="t" targetRef="e" />
+               <bpmn:endEvent id="e" />"#
+        }
+    };
     format!(
         r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
               xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
@@ -23,9 +44,8 @@ fn model(tag: &str, process_ext: &str, task_ext: &str) -> String {
                <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="t" />
                <bpmn:{tag} id="t"><bpmn:extensionElements>
                  <zeebe:taskDefinition type="work" />{task_ext}
-               </bpmn:extensionElements></bpmn:{tag}>
-               <bpmn:sequenceFlow id="f1" sourceRef="t" targetRef="e" />
-               <bpmn:endEvent id="e" />
+               </bpmn:extensionElements>{event_definition}</bpmn:{tag}>
+               {rest}
              </bpmn:process>
            </bpmn:definitions>"#
     )
@@ -71,7 +91,7 @@ fn incident(events: &[Event]) -> String {
 
 #[test]
 fn own_priority_beats_the_process_default_which_beats_zero() {
-    for tag in TASKS {
+    for tag in JOB_ELEMENTS {
         for (process, own, expected) in [
             ("", "", 0),
             ("", "70", 70),
@@ -111,26 +131,51 @@ fn an_empty_or_absent_value_is_an_own_zero() {
 
 #[test]
 fn an_invalid_priority_is_rejected_at_deployment() {
-    for bad in ["high", "1.5", "2147483648", "-2147483649", " 5"] {
-        for (process, own) in [
-            (definition(bad), String::new()),
-            (String::new(), definition(bad)),
-        ] {
-            assert!(
-                matches!(
-                    parse_bpmn(&model("serviceTask", &process, &own)),
-                    Err(ParseError::InvalidJobPriorityDefinition { .. })
-                ),
-                "{bad}"
-            );
-        }
-    }
+    let rejected = |tag: &str, process: &str, own: &str| {
+        assert!(
+            matches!(
+                parse_bpmn(&model(tag, process, own)),
+                Err(ParseError::InvalidJobPriorityDefinition { .. })
+            ),
+            "{tag} process={process:?} own={own:?}"
+        );
+    };
     let twice = definition("1") + &definition("2");
-    for (process, own) in [(twice.as_str(), ""), ("", twice.as_str())] {
-        assert!(matches!(
-            parse_bpmn(&model("serviceTask", process, own)),
-            Err(ParseError::InvalidJobPriorityDefinition { .. })
-        ));
+    for tag in JOB_ELEMENTS {
+        for bad in ["high", "1.5", "2147483648", "-2147483649", " 5"] {
+            rejected(tag, &definition(bad), "");
+            rejected(tag, "", &definition(bad));
+        }
+        rejected(tag, &twice, "");
+        rejected(tag, "", &twice);
+    }
+}
+
+/// Only a message event with a task definition has a job. Any other throw or
+/// end event ignores the tag, wherever in the event it is declared.
+#[test]
+fn a_priority_on_an_event_without_a_job_is_ignored() {
+    let own = definition("70");
+    let on_plain_end = model("serviceTask", "", "").replace(
+        r#"<bpmn:endEvent id="e" />"#,
+        &format!(
+            r#"<bpmn:endEvent id="e"><bpmn:extensionElements>{own}{own}
+               </bpmn:extensionElements></bpmn:endEvent>"#
+        ),
+    );
+    let on_event_definition = model("endEvent", &definition("40"), "").replace(
+        "<bpmn:messageEventDefinition />",
+        &format!(
+            "<bpmn:messageEventDefinition><bpmn:extensionElements>{own}\
+             </bpmn:extensionElements></bpmn:messageEventDefinition>"
+        ),
+    );
+    for (xml, expected) in [(on_plain_end, 0), (on_event_definition, 40)] {
+        assert_eq!(
+            job_priority(&start(&mut engine_with(&xml), &[])),
+            expected,
+            "{xml}"
+        );
     }
 }
 

@@ -1,7 +1,7 @@
 //! Deploy validation of `zeebe:jobPriorityDefinition` (#4663), as Camunda's
 //! `ZeebeJobPriorityDefinitionValidator` and its single-definition rule: the
 //! value is a 32-bit integer literal or a FEEL expression, and the process and
-//! each job task declare at most one.
+//! each job-based element declare at most one.
 
 use super::{ParseError, ValidationInput};
 
