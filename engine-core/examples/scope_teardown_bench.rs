@@ -5,7 +5,7 @@
 //! them all down through staged `ContinueFanout` chunks. Prints the total
 //! and the slowest single command (the time the partition's apply thread is
 //! held), so a per-chunk or per-member rescan shows up as super-linear
-//! growth, plus a digest of the journal to compare two builds.
+//! growth, plus a digest of the journal records to compare two builds.
 //!
 //! `cargo run --release --features serde --example scope_teardown_bench -- [N] [BUDGET]`
 //!
@@ -19,12 +19,12 @@
 )]
 
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
+use nanobpmn_engine_core::digest::ConsistencyHasher;
 use nanobpmn_engine_core::{
-    Command, Engine, Event, EventSubProcessTrigger, MultiInstance, ProcessBuilder,
-    ProcessDefinition, Value,
+    encode_record_json, Command, Engine, Event, EventSubProcessTrigger, MultiInstance,
+    ProcessBuilder, ProcessDefinition, Value,
 };
 
 fn definition(boundary: bool) -> ProcessDefinition {
@@ -126,7 +126,7 @@ fn main() {
         }
         assert_eq!(run.canceled, n, "every user task is cancelled once");
         println!(
-            "{shape}: {n} siblings, {} commands, total {:?}, first {first:?}, slowest {:?}, digest {:016x}",
+            "{shape}: {n} siblings, {} commands, total {:?}, first {first:?}, slowest {:?}, digest {:032x}",
             run.commands,
             run.total,
             run.slowest,
@@ -141,7 +141,7 @@ struct Run {
     canceled: usize,
     total: Duration,
     slowest: Duration,
-    digest: std::collections::hash_map::DefaultHasher,
+    digest: ConsistencyHasher,
 }
 
 impl Run {
@@ -152,10 +152,43 @@ impl Run {
         self.commands += 1;
         self.total += took;
         self.slowest = self.slowest.max(took);
-        self.canceled += out
+        self.record(&out);
+    }
+
+    /// Untimed. Hashes the journal lines, so a command that emits no event
+    /// leaves the digest alone.
+    fn record(&mut self, events: &[Event]) {
+        self.canceled += events
             .iter()
             .filter(|e| matches!(e, Event::UserTaskCanceled { .. }))
             .count();
-        format!("{out:?}").hash(&mut self.digest);
+        for event in events {
+            let line = encode_record_json(event, None).unwrap();
+            self.digest.update(line.as_bytes());
+            self.digest.update(b"\n");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_digest_covers_journal_records_not_command_boundaries() {
+        let both = [
+            Event::ProcessInstanceCompleted { instance_key: 1 },
+            Event::ProcessInstanceCompleted { instance_key: 2 },
+        ];
+        let digest = |commands: &[&[Event]]| {
+            let mut run = Run::default();
+            for events in commands {
+                run.record(events);
+            }
+            run.digest.finish()
+        };
+        let one = digest(&[&both]);
+        assert_eq!(one, digest(&[&both[..1], &[], &both[1..]]));
+        assert_ne!(one, digest(&[&both[1..], &both[..1]]));
     }
 }

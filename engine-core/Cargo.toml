@@ -122,6 +122,7 @@ required-features = ["serde"]
 # #4058: staged teardown of a scope with many sibling containers, timing.
 [[example]]
 name = "scope_teardown_bench"
+test = true
 required-features = ["serde"]
 
 # #3075: large same-instance signal broadcast (10k subscribers) timing.
