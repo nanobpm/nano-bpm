@@ -1922,6 +1922,23 @@ fn a_new_comparison_ends_an_unfinished_drain() {
     assert_eq!(pair.leaders(), (true, false));
 }
 
+/// Work that blocks the standby for longer than the source keeps a comparison
+/// nobody asks about, such as a refreshed checkpoint of large data, does not
+/// end the comparison.
+#[test]
+fn a_round_longer_than_the_comparison_lease_does_not_end_it() {
+    let pair = Pair::new("long-round");
+    let mut source = pair.source(&[(CRASH, "source-short-lease")]);
+    create_n(source.port, 1);
+    pair.attach();
+    let (code, _, err) = pair.go_live(&[(CRASH, "standby-round-stalls")]);
+    assert!(err.contains("the round stalls"), "{err}");
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    is_fenced(source.port);
+    assert_eq!(pair.leaders(), (false, true));
+}
+
 /// Once the source has compared the histories, no new comparison can take the
 /// retention hold away before the fence is durable.
 #[test]

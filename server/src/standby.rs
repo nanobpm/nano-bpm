@@ -1283,6 +1283,7 @@ pub(crate) async fn run_cli(args: &[String]) -> Option<i32> {
     }
 }
 
+#[derive(Clone)]
 struct Remote {
     client: reqwest::Client,
     base: String,

@@ -267,7 +267,8 @@ The standby reports lag in events and bytes, and `ready` only when:
   pauses its retention for the comparison and tells the standby which of its terminal instances it
   no longer has. Neither side counts those. Nor do they count the audit entries of rejected
   commands: such a command journals nothing, so the standby never receives its entry. The pause ends with the go-live, or 60 seconds after the
-  standby last asked.
+  standby last asked. The standby asks every second from a task of its own, so a long checkpoint or
+  batch does not end the comparison.
 
 ### 5. Go-live state machine and the durable fence
 

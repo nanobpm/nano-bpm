@@ -1107,12 +1107,20 @@ pub(super) fn post(
     path: &str,
     body: &impl serde::Serialize,
 ) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
+    handle.block_on(post_async(remote, path, body))
+}
+
+pub(super) async fn post_async(
+    remote: &Remote,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
     let req = remote
         .request(reqwest::Method::POST, path)
         .timeout(DRAIN_TIMEOUT)
         .header("content-type", "application/json")
         .body(serde_json::to_vec(body).map_err(|e| (None, e.to_string()))?);
-    handle.block_on(remote.send_status(req))
+    remote.send_status(req).await
 }
 
 /// Test hook: a standby whose replay lost its key allocator's position or a
@@ -1150,6 +1158,7 @@ fn apply_through_fence(
     let mut at_fence = State::default();
     // The position of this go-live's latest checkpoint.
     let mut checkpointed: Option<u64> = None;
+    let mut stall = handover::hooked("standby-round-stalls");
     let documents_dir = basecopy::documents_dir(dir);
     // While the tail goes on and the source still serves. What is applied
     // meanwhile is checked as it arrives.
@@ -1171,10 +1180,9 @@ fn apply_through_fence(
             // While the source still serves: the start as the new leader
             // replays only what comes after this, inside the pause (#4537).
             // The first one moves everything since the base copy, which can
-            // take longer than the source keeps a comparison nobody asks
-            // about, so it comes before the comparison. The source's retention
-            // waits from there on, so not before the standby is close for the
-            // first time.
+            // take long, and the source's retention waits for the comparison.
+            // So it comes before the comparison, which in turn does not begin
+            // before the standby is close for the first time.
             if !comparison.begun() {
                 if !close {
                     return Ok(Next::Follow);
@@ -1190,6 +1198,11 @@ fn apply_through_fence(
             };
             if !close {
                 return Ok(Next::Follow);
+            }
+            // Test hook: this round's work outlasts the source's lease.
+            if std::mem::take(&mut stall) {
+                eprintln!("nanobpm: the round stalls");
+                std::thread::sleep(Duration::from_secs(12));
             }
             // Refreshed when following (the comparison, a lag reset or a
             // refused drain) let the tail behind it grow past its budget.
