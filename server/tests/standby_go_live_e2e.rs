@@ -5,7 +5,8 @@
 //! handover (`NANOBPMN_DEBUG_HANDOVER_CRASH`), check that at most one node can
 //! serve at that moment, then run the documented recovery (start the source
 //! again, run `standby go-live` again) and check that exactly one node leads
-//! and every acknowledged instance is there once.
+//! and every acknowledged instance is there once, with every document as the
+//! client left it.
 //!
 //! A killed process loses nothing it wrote. What a power loss would leave is
 //! tested in [`power_loss`].
@@ -24,18 +25,21 @@ mod ports;
 #[cfg(target_os = "linux")]
 mod power_loss;
 mod server_guard;
+mod standby_write_pause;
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nano_server_net::cluster_tls::{AutoTls, upgrade_plaintext_url};
+use nano_server_net::secret::CLUSTER_SECRET_HEADER;
 use nano_server_storage::handover::{self, Record};
-use nano_server_storage::seglog;
+use nano_server_storage::{basecopy_transfer, seglog};
 use nanobpmn_engine_core::Event;
 use server_guard::ServerGuard;
 
@@ -84,7 +88,12 @@ impl Pair {
 
     /// Serves `dir` at the source's address.
     fn source_on(&self, dir: &Path, env: &[(&str, &str)]) -> Node {
-        self.with_source_env(env, |all| Node::boot(dir, all))
+        self.try_source_on(dir, env)
+            .unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    fn try_source_on(&self, dir: &Path, env: &[(&str, &str)]) -> Result<Node, String> {
+        self.with_source_env(env, |all| Node::try_boot(dir, all))
     }
 
     /// Calls `run` with the settings of a source, and `env`.
@@ -210,10 +219,40 @@ struct Node {
     child: Option<ServerGuard>,
     ports: std::sync::mpsc::Receiver<u16>,
     port: u16,
+    /// What the server printed to stdout so far.
+    log: Log,
+    /// What the server wrote to stderr so far.
+    stderr: Arc<Mutex<String>>,
+    /// Disconnected once all of stderr is in `stderr`.
+    stderr_end: std::sync::mpsc::Receiver<()>,
+}
+
+/// What a process printed so far, line by line, with the time it was read.
+type Log = Arc<Mutex<Vec<(Instant, String)>>>;
+
+/// Collects what `child` prints; the ports it reports are also sent.
+fn watch(child: &mut ServerGuard) -> (Log, std::sync::mpsc::Receiver<u16>) {
+    let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
+    let (tx, ports) = std::sync::mpsc::channel();
+    let log = Log::default();
+    let lines = Arc::clone(&log);
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        while out.read_line(&mut line).is_ok_and(|n| n > 0) {
+            let at = Instant::now();
+            let text = line.trim().to_string();
+            if let Some(p) = text.strip_prefix("LISTENING_PORT=") {
+                let _ = tx.send(p.parse().unwrap());
+            }
+            lines.lock().unwrap().push((at, text));
+            line.clear();
+        }
+    });
+    (log, ports)
 }
 
 impl Node {
-    fn spawn(data: &Path, env: &[(&str, &str)]) -> ServerGuard {
+    fn command(data: &Path, env: &[(&str, &str)]) -> Command {
         let mut command = common::server_command();
         command
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
@@ -221,38 +260,111 @@ impl Node {
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
             .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
             .env("NANOBPMN_CLUSTER_SECRET", SECRET)
+            .env("NO_COLOR", "1")
             .envs(env.iter().copied());
-        ServerGuard::new(command.spawn().expect("spawn the server"))
+        command
+    }
+
+    fn spawn(data: &Path, env: &[(&str, &str)]) -> ServerGuard {
+        let child = Self::command(data, env).spawn();
+        ServerGuard::new(child.expect("spawn the server"))
     }
 
     fn boot(data: &Path, env: &[(&str, &str)]) -> Self {
-        let mut child = Self::spawn(data, env);
-        let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
-        let (tx, ports) = std::sync::mpsc::channel();
+        Self::try_boot(data, env).unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    /// Starts a server and waits until it answers. The error says what the
+    /// wait last saw, whether the server still runs, and what it wrote.
+    fn try_boot(data: &Path, env: &[(&str, &str)]) -> Result<Self, String> {
+        let mut node = Self::start(Self::command(data, env));
+        node.port = node.next_port("the server listens")?;
+        let started = Instant::now();
+        loop {
+            let last = match ask(node.port, "GET", "/v2/topology", "", BUDGET) {
+                Ok((status, _)) if status != 404 => return Ok(node),
+                Ok((status, _)) => format!("status {status}"),
+                Err(e) => e.to_string(),
+            };
+            // A server that is gone never answers: do not wait for it.
+            if node.has_exited() || started.elapsed() >= BUDGET {
+                return Err(node.report("the server answers", &last));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Spawns `command` and collects what it writes.
+    fn start(mut command: Command) -> Self {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = ServerGuard::new(command.spawn().expect("spawn the server"));
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let mut err = BufReader::new(child.child_mut().stderr.take().unwrap());
+        let seen = Arc::clone(&stderr);
+        let (reading, stderr_end) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut line = String::new();
-            while out.read_line(&mut line).is_ok_and(|n| n > 0) {
-                if let Some(p) = line.trim().strip_prefix("LISTENING_PORT=") {
-                    let _ = tx.send(p.parse().unwrap());
-                }
+            let _reading = reading;
+            let mut line = Vec::new();
+            while err.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                seen.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&line));
                 line.clear();
             }
         });
-        let port = ports.recv_timeout(BUDGET).expect("the server listens");
-        let node = Self {
+        let (log, ports) = watch(&mut child);
+        Self {
             child: Some(child),
             ports,
-            port,
+            port: 0,
+            log,
+            stderr,
+            stderr_end,
+        }
+    }
+
+    fn next_port(&mut self, what: &str) -> Result<u16, String> {
+        self.ports
+            .recv_timeout(BUDGET)
+            .map_err(|e| self.report(what, &format!("no port reported ({e})")))
+    }
+
+    fn has_exited(&mut self) -> bool {
+        self.child.as_mut().is_some_and(|c| c.exited().is_some())
+    }
+
+    /// Why the wait for `what` failed.
+    fn report(&mut self, what: &str, last: &str) -> String {
+        // A server that ended, or closed its stdout to end, closes stderr too:
+        // wait for all of it, and for the exit. One that runs on never does.
+        let closed = std::sync::mpsc::TryRecvError::Disconnected;
+        let ends = self.child.is_none()
+            || self.has_exited()
+            || self.ports.try_recv().is_err_and(|e| e == closed);
+        let wait = if ends {
+            BUDGET
+        } else {
+            Duration::from_millis(200)
         };
-        until("the server answers", || {
-            request(node.port, "GET", "/v2/topology", "").is_some_and(|(s, _)| s != 404)
-        });
-        node
+        let started = Instant::now();
+        let _ = self.stderr_end.recv_timeout(wait);
+        while ends && self.child.is_some() && !self.has_exited() && started.elapsed() < wait {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let state = match self.child.as_mut().map(ServerGuard::exited) {
+            None => "killed by the test".to_string(),
+            Some(None) => "still running".to_string(),
+            Some(Some(status)) => format!("ended with {status}"),
+        };
+        let stderr = self.stderr.lock().unwrap();
+        format!("{what}: last saw: {last}; the server: {state}; its stderr:\n{stderr}")
     }
 
     /// Waits for the restart after the fence.
     fn restarted(&mut self) {
-        self.port = self.ports.recv_timeout(BUDGET).expect("it restarts fenced");
+        self.port = self
+            .next_port("it restarts fenced")
+            .unwrap_or_else(|why| panic!("{why}"));
     }
 
     fn kill(&mut self) {
@@ -261,9 +373,7 @@ impl Node {
 
     /// Waits for a node that kills itself at a crash point.
     fn died(&mut self) {
-        until("the crash point is reached", || {
-            self.child.as_mut().unwrap().exited().is_some()
-        });
+        until("the crash point is reached", || self.has_exited());
     }
 }
 
@@ -275,19 +385,87 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Why a request got no usable answer.
+#[derive(Debug)]
+enum NoAnswer {
+    /// Nothing listens there.
+    Refused(std::io::Error),
+    /// The connection was accepted, then nothing came for the whole wait.
+    Silent(Duration),
+    /// Part of an answer came, then nothing more for the whole wait.
+    Stalled(Duration, String),
+    /// The connection ended before a whole answer.
+    Broken(String),
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(e) => write!(f, "no connection ({e})"),
+            Self::Silent(wait) => write!(f, "a connection, but no reply for {wait:?}"),
+            Self::Stalled(wait, raw) => {
+                write!(f, "a reply that stopped for {wait:?} after {raw:?}")
+            }
+            Self::Broken(why) => write!(f, "a connection that broke off ({why})"),
+        }
+    }
+}
+
 fn request(port: u16, method: &str, path: &str, body: &str) -> Option<(u16, String)> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream.set_read_timeout(Some(BUDGET)).ok()?;
+    ask(port, method, path, body, BUDGET).ok()
+}
+
+/// Sends one request. Each read waits up to `wait`.
+fn ask(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    wait: Duration,
+) -> Result<(u16, String), NoAnswer> {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    let broken = |e: std::io::Error| NoAnswer::Broken(e.to_string());
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(NoAnswer::Refused)?;
+    stream.set_read_timeout(Some(wait)).map_err(broken)?;
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(req.as_bytes()).ok()?;
+    stream.write_all(req.as_bytes()).map_err(broken)?;
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).ok()?;
+    let read = stream.read_to_end(&mut raw);
+    let missing = missing_part(&raw);
+    // On an error, `raw` still holds what came before it.
     let raw = String::from_utf8_lossy(&raw).into_owned();
-    Some((raw.split_whitespace().nth(1)?.parse().ok()?, raw))
+    read.map_err(|e| match e.kind() {
+        WouldBlock | TimedOut if raw.is_empty() => NoAnswer::Silent(wait),
+        WouldBlock | TimedOut => NoAnswer::Stalled(wait, raw.clone()),
+        _ => NoAnswer::Broken(format!("{e} after {raw:?}")),
+    })?;
+    if let Some(missing) = missing {
+        return Err(NoAnswer::Broken(format!("{missing}: {raw:?}")));
+    }
+    let status = raw.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+    match status {
+        Some(status) => Ok((status, raw)),
+        None => Err(NoAnswer::Broken(format!("not an HTTP answer: {raw:?}"))),
+    }
+}
+
+/// What `raw` lacks to be a whole answer: the end of its headers, or some of
+/// the body its `Content-Length` announces.
+fn missing_part(raw: &[u8]) -> Option<String> {
+    let Some(head) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Some("no end of the headers".to_string());
+    };
+    let got = raw.len() - (head + 4);
+    let length: usize = String::from_utf8_lossy(&raw[..head])
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse().ok())?;
+    (got < length).then(|| format!("{got} of {length} body bytes"))
 }
 
 fn json(raw: &str) -> serde_json::Value {
@@ -301,8 +479,13 @@ fn json(raw: &str) -> serde_json::Value {
 
 /// Creates one instance; its key when the server acknowledged it.
 fn create(port: u16) -> Option<String> {
-    let body = r#"{"processDefinitionId":"demo"}"#;
-    let (status, raw) = request(port, "POST", "/v2/process-instances", body)?;
+    create_of(port, "demo")
+}
+
+/// [`create`] for the process `id`.
+fn create_of(port: u16, id: &str) -> Option<String> {
+    let body = format!(r#"{{"processDefinitionId":"{id}"}}"#);
+    let (status, raw) = request(port, "POST", "/v2/process-instances", &body)?;
     (status == 200).then(|| {
         json(&raw)["processInstanceKey"]
             .as_str()
@@ -319,8 +502,13 @@ fn create_n(port: u16, n: usize) -> BTreeSet<String> {
 
 /// Activates up to `max` jobs and returns their keys.
 fn activate(port: u16, max: usize, lock_ms: u64) -> BTreeSet<String> {
+    activate_of(port, "demo-work", max, lock_ms)
+}
+
+/// [`activate`] for jobs of type `job_type`.
+fn activate_of(port: u16, job_type: &str, max: usize, lock_ms: u64) -> BTreeSet<String> {
     let body = format!(
-        r#"{{"type":"demo-work","maxJobsToActivate":{max},"timeout":{lock_ms},"requestTimeout":-1}}"#
+        r#"{{"type":"{job_type}","maxJobsToActivate":{max},"timeout":{lock_ms},"requestTimeout":-1}}"#
     );
     let (status, raw) = request(port, "POST", "/v2/jobs/activation", &body).unwrap();
     assert_eq!(status, 200, "{raw}");
@@ -359,13 +547,6 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
     let found = searched(port);
     let distinct: BTreeSet<&String> = found.iter().collect();
     assert_eq!(found.len(), distinct.len(), "an instance is listed twice");
-}
-
-/// Those of `acked` that the journal in `dir` does not recover.
-fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
-    let (engine, _) = seglog::recover(dir).unwrap();
-    let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
-    acked.iter().filter(lost).cloned().collect()
 }
 
 /// The node on `port` holds every write in `acked`, then takes a new one. In
@@ -408,8 +589,134 @@ fn a_reserved_port_is_not_given_out_again() {
     let [c] = ports::reserve_ports::<1>();
     assert!(a != b && b != c && a != c, "{a} {b} {c}");
     assert!([a, b, c].iter().all(|p| ports::LEASED.contains(p)));
+    // port-owner: the test, to its end.
     let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     assert!(!ports::LEASED.contains(&other.local_addr().unwrap().port()));
+}
+
+/// Node ports are leased like the others, with their internal ports, so neither
+/// allocator gives out a port of the other's while its server is down.
+#[test]
+fn node_ports_are_leased_too() {
+    let nodes = ports::reserve_node_ports::<2>();
+    for port in nodes.into_iter().chain(ports::reserve_ports::<1>()) {
+        assert!(ports::lease(port).is_none(), "{port} is free to take");
+    }
+    for port in nodes.map(ports::internal_port) {
+        assert!(ports::lease(port).is_none(), "{port} is free to take");
+    }
+}
+
+/// The report has all of a dead server's stderr, however late it is read. Here
+/// a process the server left behind writes the end of it.
+#[test]
+fn a_report_waits_for_the_stderr_of_a_dead_server() {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "(sleep 1; echo the reason >&2) & exit 2"])
+        .process_group(0);
+    let mut node = Node::start(command);
+    until("it ends", || node.has_exited());
+    let why = node.report("it answers", "nothing");
+    assert!(why.contains("ended with exit status: 2"), "{why}");
+    assert!(why.contains("the reason"), "{why}");
+}
+
+/// A source whose internal port is taken reports its public port, then ends.
+/// The wait for its first answer says so at once, with the server's reason.
+#[test]
+fn a_server_that_ends_before_it_answers_is_reported() {
+    let pair = Pair::new("port-taken");
+    // port-owner: the test, to its end. The port is leased to `pair`.
+    let _taken = std::net::TcpListener::bind(("127.0.0.1", pair.internal)).unwrap();
+    let started = Instant::now();
+    let Err(why) = pair.try_source_on(&pair.source_dir(), &[]) else {
+        panic!("it serves without its internal listener");
+    };
+    assert!(started.elapsed() < BUDGET, "it waited for a dead server");
+    assert!(why.contains("ended with exit status: 2"), "{why}");
+    assert!(
+        why.contains("cannot bind the standby source listener"),
+        "{why}"
+    );
+}
+
+/// A refused connection, one without a reply, one whose reply stops and one that
+/// ends early are told apart.
+#[test]
+fn a_request_without_an_answer_says_why() {
+    // port-owner: the test, then the `closer` thread, until it answered.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let get = |wait| ask(port, "GET", "/", "", wait);
+    // Accepted by the kernel, never answered.
+    let silent = get(Duration::from_millis(100));
+    assert!(matches!(silent, Err(NoAnswer::Silent(_))), "{silent:?}");
+    let closer = std::thread::spawn(move || {
+        // The first connection is the silent one's.
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+        }
+    });
+    let broken = get(BUDGET);
+    assert!(matches!(broken, Err(NoAnswer::Broken(_))), "{broken:?}");
+    closer.join().unwrap();
+    // port-owner: the `staller` thread, until the test has read its part.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let staller = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let part = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart";
+        stream.write_all(part).unwrap();
+        let _ = wait.recv();
+    });
+    // Long enough for the part to arrive on a busy machine.
+    let stalled = ask(port, "GET", "/", "", Duration::from_secs(5));
+    assert!(
+        matches!(&stalled, Err(NoAnswer::Stalled(_, raw)) if raw.ends_with("part")),
+        "{stalled:?}"
+    );
+    drop(done);
+    staller.join().unwrap();
+    // A clean close before the end of an answer, wherever it cuts: in the status
+    // line, in the headers, before the blank line that ends them, in the body.
+    for (part, reason) in [
+        ("HTTP/1.1 200", "no end of the headers"),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 9",
+            "no end of the headers",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n",
+            "no end of the headers",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart",
+            "4 of 9 body bytes",
+        ),
+    ] {
+        // port-owner: the `cutter` thread, until it answered the one request.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cutter = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Closing with the request unread would reset the connection instead.
+            let _ = stream.read(&mut [0; 1024]);
+            stream.write_all(part.as_bytes()).unwrap();
+        });
+        let cut = ask(port, "GET", "/", "", BUDGET);
+        assert!(
+            matches!(&cut, Err(NoAnswer::Broken(why)) if why.contains(reason)),
+            "{part:?}: {cut:?}"
+        );
+        cutter.join().unwrap();
+    }
+    let [free] = ports::reserve_ports::<1>();
+    let refused = ask(free, "GET", "/", "", BUDGET);
+    assert!(matches!(refused, Err(NoAnswer::Refused(_))), "{refused:?}");
 }
 
 /// Under load: no acknowledged write is lost, jobs handed out before the
@@ -493,9 +800,9 @@ fn a_go_live_under_load_moves_everything_once() {
 
     // In the journals: one creation per instance, one completion per job.
     drop((source, leader));
-    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
+    let events = whole_journal(&pair.standby_dir());
     let (mut created, mut completed) = (BTreeSet::new(), BTreeSet::new());
-    for e in &end.events {
+    for e in &events {
         match e {
             Event::ProcessInstanceCreated { instance_key, .. } => {
                 assert!(created.insert(*instance_key));
@@ -560,16 +867,13 @@ const TIMER_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
 </bpmn:definitions>"#;
 
-/// Timers that come due before, during and after the switch each fire once.
-#[test]
-fn timers_around_a_go_live_fire_once() {
-    let pair = Pair::new("timers");
-    let source = pair.source(&[]);
+/// Deploys the BPMN model `xml` as the resource `name`.
+fn deploy(port: u16, name: &str, xml: &str) {
     let body = format!(
-        "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"waits.bpmn\"\r\n\
-         Content-Type: application/xml\r\n\r\n{TIMER_BPMN}\r\n--b--\r\n"
+        "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"{name}\"\r\n\
+         Content-Type: application/xml\r\n\r\n{xml}\r\n--b--\r\n"
     );
-    let mut stream = TcpStream::connect(("127.0.0.1", source.port)).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let req = format!(
         "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
          Content-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\
@@ -580,6 +884,27 @@ fn timers_around_a_go_live_fire_once() {
     let mut raw = String::new();
     stream.read_to_string(&mut raw).unwrap();
     assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+}
+
+/// Every event of `dir` from the first: go-live moves the ones before its
+/// checkpoint to the cold archive.
+fn whole_journal(dir: &Path) -> Vec<Event> {
+    let (mut events, archived) = seglog::read_cold_prefix(dir).unwrap();
+    let (_, hot) = seglog::recover(dir).unwrap();
+    let first = hot.total_events - hot.events.len() as u64;
+    assert!(first <= archived || first == 0, "a gap in the journal");
+    events.truncate(first as usize);
+    events.extend(hot.events);
+    assert_eq!(events.len() as u64, hot.total_events, "the whole journal");
+    events
+}
+
+/// Timers that come due before, during and after the switch each fire once.
+#[test]
+fn timers_around_a_go_live_fire_once() {
+    let pair = Pair::new("timers");
+    let source = pair.source(&[]);
+    deploy(source.port, "waits.bpmn", TIMER_BPMN);
     pair.attach();
 
     let (port, stop) = (source.port, Arc::new(AtomicBool::new(false)));
@@ -614,15 +939,10 @@ fn timers_around_a_go_live_fire_once() {
         Some(Record::Leading { ticket, .. }) => ticket.position as usize,
         other => panic!("{other:?}"),
     };
-    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
-    assert_eq!(
-        end.events.len() as u64,
-        end.total_events,
-        "the whole journal"
-    );
+    let events = whole_journal(&pair.standby_dir());
     let mut fired = BTreeSet::new();
     let mut before = 0;
-    for (i, e) in end.events.iter().enumerate() {
+    for (i, e) in events.iter().enumerate() {
         if let Event::TimerTriggered { timer_key, .. } = e {
             assert!(fired.insert(*timer_key), "a timer fired twice");
             before += usize::from(i < fence);
@@ -655,18 +975,28 @@ fn two_nodes_never_share_an_archive() {
 /// that dies at `point`; `fenced` is whether the fence was on disk by then.
 fn crash(point: &str, on_source: bool, fenced: bool) {
     let pair = Pair::new(point);
-    let env = [
-        (CRASH, point),
-        ("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "3000"),
-    ];
-    let mut source = pair.source(if on_source { &env } else { &env[1..] });
+    let (ours, theirs) = stores(&pair);
+    let (ours, theirs) = (local(&ours), local(&theirs));
+    let mut env = ours.to_vec();
+    env.push(("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "3000"));
+    if on_source {
+        env.push((CRASH, point));
+    }
+    let mut source = pair.source(&env);
     let mut acked = create_n(source.port, 5);
+    let mut known = Known::new();
+    for id in ["kept", "gone", "reused"] {
+        put(source.port, &mut known, id, "before the copy");
+    }
     pair.attach();
+    remove(source.port, &mut known, "gone");
+    remove(source.port, &mut known, "reused");
+    put(source.port, &mut known, "reused", "after the copy");
     acked.extend(create_n(source.port, 5));
 
     let first = if on_source {
         let args = ["--new-leader", LEADER, "--ready-ms", "50"];
-        let mut command = pair.command("go-live", &args, &[]);
+        let mut command = pair.command("go-live", &args, &theirs);
         let mut child = command
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -685,11 +1015,11 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
             "{point}"
         );
         // The documented recovery: start the source again.
-        source = pair.source(&[]);
+        source = pair.source(&ours);
         let status = child.wait().unwrap();
         status.code()
     } else {
-        let (code, _, err) = pair.go_live(&env[..1]);
+        let (code, _, err) = pair.go_live(&[theirs[0], theirs[1], (CRASH, point)]);
         assert_eq!(code, -1, "{point}: killed, {err}");
         None
     };
@@ -698,14 +1028,26 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     assert!(!(on_a && on_b), "{point}: two nodes may lead");
     assert_eq!(on_a, !fenced && first != Some(0), "{point}");
     if !on_b {
-        refuses_to_serve(&pair.standby_dir(), &[]);
+        refuses_to_serve(&pair.standby_dir(), &theirs);
     }
     if on_a {
         // Before the fence the source returns to service by itself.
         holds_all_and_serves(source.port, &mut acked);
+        until("the source takes documents again", || {
+            upload(source.port, "later", "after the crash").is_some_and(|(s, _)| s == 201)
+        });
+        known.insert("later".into(), Some("after the crash".into()));
     }
 
-    finish_go_live(&pair, &mut source, acked, point, on_source && on_a);
+    finish_go_live(
+        &pair,
+        &mut source,
+        &theirs,
+        acked,
+        &known,
+        point,
+        on_source && on_a,
+    );
 }
 
 /// The documented recovery of an interrupted go-live, with the source running:
@@ -715,7 +1057,9 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
 fn finish_go_live(
     pair: &Pair,
     source: &mut Node,
+    theirs: &[(&str, &str)],
     mut acked: BTreeSet<String>,
+    known: &Known,
     point: &str,
     may_reattach: bool,
 ) {
@@ -723,7 +1067,7 @@ fn finish_go_live(
     let mut all = String::new();
     let mut code = -1;
     for _ in 0..3 {
-        let (c, _, err) = pair.go_live(&[]);
+        let (c, _, err) = pair.go_live(theirs);
         code = c;
         all += &err;
         match c {
@@ -744,15 +1088,26 @@ fn finish_go_live(
     let err = all;
     assert_eq!(code, 0, "{point}: {err}");
     assert_eq!(pair.leaders(), (false, true), "{point}");
-    until("the source is fenced", || {
+    let started = Instant::now();
+    loop {
         while let Ok(port) = source.ports.try_recv() {
             source.port = port;
         }
-        request(source.port, "GET", "/v2/topology", "").is_some_and(|(s, _)| s == 503)
-    });
+        let last = match ask(source.port, "GET", "/v2/topology", "", BUDGET) {
+            Ok((503, _)) => break,
+            Ok((status, _)) => format!("status {status}"),
+            Err(e) => e.to_string(),
+        };
+        if source.has_exited() || started.elapsed() >= BUDGET {
+            panic!("{point}: {}", source.report("the source is fenced", &last));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     is_fenced(source.port);
-    let env: Vec<_> = pair.shared_env().collect();
+    let mut env: Vec<_> = pair.shared_env().collect();
+    env.extend_from_slice(theirs);
     let leader = Node::boot(&pair.standby_dir(), &env);
+    serves_documents(leader.port, known);
     holds_all_and_serves(leader.port, &mut acked);
 }
 
@@ -1126,6 +1481,24 @@ fn a_go_live_with_another_store_layout_is_refused() {
     }
 }
 
+/// An attach that still runs may change what the checks of a go-live read, so
+/// they come after the lock it holds (#4548).
+#[test]
+fn a_go_live_checks_nothing_while_an_attach_runs() {
+    let pair = Pair::new("locked");
+    let _source = pair.source(&[]);
+    pair.attach();
+    let attaching = basecopy_transfer::lock_data_dir(&pair.standby_dir()).unwrap();
+    let args = ["--new-leader", LEADER, "--ready-ms", "50"];
+    let go_live = || run_refused(pair.command("go-live", &args, OTHER_LAYOUTS[0]));
+    let (code, _, err) = go_live();
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("already in use"), "{err}");
+    drop(attaching);
+    assert_eq!(go_live().0, 2);
+    assert_eq!(pair.leaders(), (true, false));
+}
+
 /// The server may start later, with other settings than the go-live had. One
 /// that would open other stores than the handed-over ones is refused and
 /// changes nothing, so correcting the setting is enough.
@@ -1202,6 +1575,44 @@ fn a_former_standby_keeps_its_stores_through_a_later_rollback() {
     let b = Node::boot(&b_dir, &[]);
     holds_all(b.port, &acked);
     assert_eq!(activate(b.port, 5000, 600_000).len(), acked.len());
+}
+
+/// #4548: a node that took over without a local document store keeps one
+/// elsewhere; after it handed that over and got the lead back, it still starts
+/// on it (A without documents to B, B to C with documents, back to B).
+#[test]
+fn a_former_standby_keeps_its_own_document_store_through_a_later_rollback() {
+    let first = Pair::new("chain-documents");
+    let mut a = first.source(&[]);
+    create_n(a.port, 2);
+    first.attach();
+    let (code, _, err) = first.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    a.restarted();
+    a.kill();
+
+    let b_dir = first.standby_dir();
+    let second = Pair::new("chain-documents-next");
+    let (elsewhere, theirs) = stores(&second);
+    let mut b = second.source_on(&b_dir, &local(&elsewhere));
+    let mut known = Known::new();
+    put(b.port, &mut known, "a", "content a");
+    second.attach();
+    let (code, _, err) = second.go_live(&local(&theirs));
+    assert_eq!(code, 0, "{err}");
+    b.restarted();
+    b.kill();
+    for (sub, dir) in [
+        ("rollback-release", second.standby_dir()),
+        ("rollback-resume", b_dir.clone()),
+    ] {
+        let (code, _, err) = second.rollback(sub, &dir, &[]);
+        assert_eq!(code, 0, "{sub}: {err}");
+    }
+
+    assert!(!b_dir.join("external/documents").exists());
+    let b = Node::boot(&b_dir, &local(&elsewhere));
+    serves_documents(b.port, &known);
 }
 
 /// The no-write rollback: the new node gives the lead up for good, then the
@@ -1329,6 +1740,229 @@ fn a_rollback_after_only_an_activation_is_refused() {
     assert_eq!(pair.leaders(), (false, true));
 }
 
+/// History that differs on the standby stops the go-live before the fence:
+/// the source names the table and serves on. A fresh attach goes live.
+#[test]
+fn a_changed_or_missing_history_row_stops_the_go_live() {
+    let drifts = [
+        (
+            "UPDATE process_instances SET start_date_ms = start_date_ms + 1 \
+             WHERE key = (SELECT MAX(key) FROM process_instances)",
+            "process_instances",
+        ),
+        (
+            "DELETE FROM jobs WHERE key = (SELECT MAX(key) FROM jobs)",
+            "jobs",
+        ),
+    ];
+    let pair = Pair::new("drift");
+    let mut source = pair.source(&[]);
+    let mut acked = create_n(source.port, 5);
+    for (drift, table) in drifts {
+        pair.attach();
+        // The row that differs arrives by the tail, not with the base copy.
+        acked.extend(create_n(source.port, 3));
+        let (code, _, err) = run(pair.command("follow", &["--until-caught-up"], &[]));
+        assert_eq!(code, 0, "follow: {err}");
+        let db = rusqlite::Connection::open(pair.standby_dir().join("read-model.sqlite")).unwrap();
+        assert_eq!(db.execute(drift, []).unwrap(), 1);
+        drop(db);
+
+        let (code, out, err) = pair.go_live(&[]);
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(
+            err.contains(&format!("history differs in {table} at the fence")),
+            "{err}"
+        );
+        assert_eq!(pair.leaders(), (true, false));
+        assert_eq!(pair.record(&pair.source_dir()), None, "nothing was fenced");
+        acked.extend(create_n(source.port, 1));
+        std::fs::remove_dir_all(pair.standby_dir()).unwrap();
+    }
+    pair.attach();
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    is_fenced(source.port);
+    let leader = Node::boot(&pair.standby_dir(), &[]);
+    holds_all(leader.port, &acked);
+}
+
+/// Instances the source's retention took after the base copy are no
+/// difference, although the standby still has them.
+#[test]
+fn history_the_source_evicted_does_not_stop_the_go_live() {
+    let pair = Pair::new("evicted");
+    let keep = [("NANOBPMN_HISTORY_MAX_INSTANCES", "4")];
+    let mut source = pair.source(&keep);
+    // How many instances the node holds, of those up to `key`.
+    let count = |dir: &Path, key: i64| {
+        let db = dir.join("read-model.sqlite");
+        let db =
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        db.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(key), 0) FROM process_instances WHERE key <= ?1",
+            [key],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    let work = |n: usize| {
+        create_n(source.port, n);
+        for job in activate(source.port, n, 600_000) {
+            assert_eq!(complete(source.port, &job), 204);
+        }
+    };
+    work(4);
+    pair.attach();
+    let (copied, last) = count(&pair.standby_dir(), i64::MAX);
+    assert_eq!(copied, 4);
+    // The fixed cap runs once per 64 completed instances.
+    work(80);
+    until("retention evicts the copied instances", || {
+        count(&pair.source_dir(), last).0 == 0
+    });
+    let (code, _, err) = pair.go_live(&keep);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    is_fenced(source.port);
+    assert_eq!(count(&pair.standby_dir(), last).0, copied);
+}
+
+/// The source's retention waits until the go-live is fenced or over, not only
+/// until the write pause: it would delete history that both sides compare.
+#[test]
+fn retention_waits_through_the_write_pause() {
+    let pair = Pair::new("held");
+    let keep = [
+        ("NANOBPMN_HISTORY_RETENTION", "drop"),
+        ("NANOBPMN_HISTORY_RETENTION_MB", "8"),
+    ];
+    let source = pair.source(&keep);
+    create_n(source.port, 5);
+    for job in activate(source.port, 5, 600_000) {
+        assert_eq!(complete(source.port, &job), 204);
+    }
+    pair.attach();
+    // The source stays paused: its standby dies before it asks for the fence.
+    let env = [&keep[..], &[(CRASH, "standby-applied")]].concat();
+    let (code, _, err) = pair.go_live(&env);
+    assert_eq!(code, -1, "killed, {err}");
+
+    let db = rusqlite::Connection::open(pair.source_dir().join("read-model.sqlite")).unwrap();
+    db.busy_timeout(BUDGET).unwrap();
+    let count = || -> i64 {
+        db.query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(), 5);
+    // Past the budget, which the pruner checks every 200 ms.
+    db.execute_batch(
+        "CREATE TABLE test_ballast (b BLOB); INSERT INTO test_ballast VALUES (zeroblob(16777216));",
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(count(), 5, "retention ran before the fence");
+
+    // The restarted standby has no totals, which ends this go-live.
+    let (code, _, err) = pair.go_live(&keep);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("restarted before the fence"), "{err}");
+    until("retention runs again", || count() == 0);
+    assert_eq!(pair.leaders(), (true, false));
+}
+
+/// Asks the source for a new history comparison, as another go-live would.
+fn begin_comparison(pair: &Pair) -> Result<(u16, String), reqwest::Error> {
+    let attached = std::fs::read(pair.standby_dir().join("standby-attached.json")).unwrap();
+    let attached: serde_json::Value = serde_json::from_slice(&attached).unwrap();
+    let body = serde_json::json!({"step": "begin", "journal": attached["journal_id"]}).to_string();
+    let url = format!(
+        "http://127.0.0.1:{}/standby/v1/handover/history",
+        pair.internal
+    );
+    let tls = AutoTls::from_secret(SECRET.as_bytes(), "test").unwrap();
+    let tls = tls.client_config(nano_tls::mode()).unwrap();
+    let client = nano_tls::reqwest_client_builder().use_preconfigured_tls((*tls).clone());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let answer = client
+            .timeout(BUDGET)
+            .build()?
+            .post(upgrade_plaintext_url(&url).unwrap())
+            .header(CLUSTER_SECRET_HEADER, SECRET)
+            .body(body)
+            .send()
+            .await?;
+        Ok((answer.status().as_u16(), answer.text().await?))
+    })
+}
+
+/// A new comparison takes over the retention hold, so it ends the go-live that
+/// is drained rather than leave it paused with totals that no longer count.
+#[test]
+fn a_new_comparison_ends_an_unfinished_drain() {
+    let pair = Pair::new("superseded");
+    let source = pair.source(&[]);
+    create_n(source.port, 1);
+    pair.attach();
+    // The source stays paused: its standby dies before it asks for the fence.
+    let (code, _, err) = pair.go_live(&[(CRASH, "standby-applied")]);
+    assert_eq!(code, -1, "killed, {err}");
+    assert!(create(source.port).is_none(), "the source is paused");
+
+    let (status, raw) = begin_comparison(&pair).unwrap();
+    assert_eq!(status, 200, "{raw}");
+    assert!(create(source.port).is_some(), "the source is still paused");
+
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("was aborted"), "{err}");
+    assert_eq!(pair.leaders(), (true, false));
+}
+
+/// Work that blocks the standby for longer than the source keeps a comparison
+/// nobody asks about, such as a refreshed checkpoint of large data, does not
+/// end the comparison.
+#[test]
+fn a_round_longer_than_the_comparison_lease_does_not_end_it() {
+    let pair = Pair::new("long-round");
+    let mut source = pair.source(&[(CRASH, "source-short-lease")]);
+    create_n(source.port, 1);
+    pair.attach();
+    let (code, _, err) = pair.go_live(&[(CRASH, "standby-round-stalls")]);
+    assert!(err.contains("the round stalls"), "{err}");
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    is_fenced(source.port);
+    assert_eq!(pair.leaders(), (false, true));
+}
+
+/// Once the source has compared the histories, no new comparison can take the
+/// retention hold away before the fence is durable.
+#[test]
+fn no_comparison_begins_while_the_source_fences_itself() {
+    let pair = Pair::new("fencing");
+    let mut source = pair.source(&[(CRASH, "source-fence-stalls")]);
+    create_n(source.port, 1);
+    pair.attach();
+    std::thread::scope(|s| {
+        let go_live = s.spawn(|| pair.go_live(&[]));
+        until("the histories are compared", || {
+            source.stderr.lock().unwrap().contains("the fence stalls")
+        });
+        // Refused, or cut off by the restart of the fenced source.
+        let begun = begin_comparison(&pair);
+        assert!(!matches!(begun, Ok((200, _))), "{begun:?}");
+        let (code, _, err) = go_live.join().unwrap();
+        assert_eq!(code, 0, "{err}");
+    });
+    source.restarted();
+    is_fenced(source.port);
+    assert_eq!(pair.leaders(), (false, true));
+}
+
 /// A journal writer that never acknowledges the drain's barrier does not keep
 /// the source paused past the drain timeout.
 #[test]
@@ -1382,60 +2016,384 @@ fn a_platform_without_durable_renames_hands_nothing_over() {
     assert_eq!(pair.leaders(), (false, false));
 }
 
-/// A standby can follow it, but the drain refuses before anything is paused:
-/// go-live does not hand its documents over yet. The source serves on.
-#[test]
-fn a_source_with_a_local_document_store_is_refused() {
-    let pair = Pair::new("documents");
-    let store = pair.root.join("documents");
-    let mut source = pair.source(&[
-        ("NANOBPM_DOCUMENT_STORE", "local"),
-        ("NANOBPM_DOCUMENT_STORE_PATH", store.to_str().unwrap()),
-        // Plain, so the test can send the drain itself.
-        ("NANOBPMN_CLUSTER_TLS", "off"),
-    ]);
-    create_n(source.port, 1);
-    let plain = [("NANOBPMN_CLUSTER_TLS", "off")];
-    let (code, _, err) = run(pair.command("attach", &[], &plain));
-    assert_eq!(code, 0, "a standby can follow it: {err}");
-    let (code, _, err) = run(pair.command(
-        "go-live",
-        &["--new-leader", LEADER, "--ready-ms", "50"],
-        &plain,
-    ));
-    assert_ne!(code, 0);
-    assert!(err.contains("DOCUMENT_STORE"), "{err}");
-
-    let drain = serde_json::json!({
-        "journal": "any", "standby_id": "s", "new_leader": LEADER,
-        "position": 0, "max_lag_events": 1_000_000,
-        "retention": {"mode": "off"},
-    })
-    .to_string();
-    let mut stream = TcpStream::connect(("127.0.0.1", pair.internal)).unwrap();
+/// Uploads `content` as document `id`; the status and the whole answer.
+fn upload(port: u16, id: &str, content: &str) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(Some(BUDGET)).ok()?;
+    let body = format!(
+        "--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{id}.txt\"\r\n\
+         Content-Type: text/plain\r\n\r\n{content}\r\n--XX--\r\n"
+    );
     let req = format!(
-        "POST /standby/v1/handover/drain HTTP/1.1\r\nHost: localhost\r\nx-nano-cluster-secret: {SECRET}\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{drain}",
-        drain.len()
+        "POST /v2/documents?documentId={id} HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: multipart/form-data; boundary=XX\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
     );
-    stream.write_all(req.as_bytes()).unwrap();
+    stream.write_all(req.as_bytes()).ok()?;
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).unwrap();
-    assert!(
-        raw.contains(" 409 ") && raw.contains("local store"),
-        "{raw}"
-    );
-    create_n(source.port, 1);
-    assert!(pair.leaders().0);
+    stream.read_to_string(&mut raw).ok()?;
+    Some((raw.split_whitespace().nth(1)?.parse().ok()?, raw))
+}
 
-    // Nor without the source: the standby would lead without the documents.
-    source.kill();
-    let gone = ["--source-unreachable", "--confirm-source-stopped"];
-    let args = [&["--new-leader", LEADER][..], &gone].concat();
-    let (code, _, err) = run(pair.command("go-live", &args, &plain));
-    assert_eq!(code, 1, "{err}");
-    assert!(err.contains("DOCUMENT_STORE"), "{err}");
+fn delete_document(port: u16, id: &str) -> Option<u16> {
+    request(port, "DELETE", &format!("/v2/documents/{id}"), "").map(|(status, _)| status)
+}
+
+/// The documents a client knows of: `None` is a deleted one.
+type Known = std::collections::BTreeMap<String, Option<String>>;
+
+fn put(port: u16, known: &mut Known, id: &str, content: &str) {
+    let (status, raw) = upload(port, id, content).unwrap();
+    assert_eq!(status, 201, "{raw}");
+    known.insert(id.into(), Some(content.into()));
+}
+
+fn remove(port: u16, known: &mut Known, id: &str) {
+    assert_eq!(delete_document(port, id), Some(204));
+    known.insert(id.into(), None);
+}
+
+/// The node answers every known document as the client left it.
+fn serves_documents(port: u16, known: &Known) {
+    for (id, content) in known {
+        let (status, raw) = request(port, "GET", &format!("/v2/documents/{id}"), "").unwrap();
+        match content {
+            Some(content) => assert!(status == 200 && raw.contains(content), "{id}: {raw}"),
+            None => assert_eq!(status, 404, "{id}: {raw}"),
+        }
+    }
+}
+
+/// The document files in a store directory.
+fn document_files(store: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(store)
+        .unwrap()
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .filter(|(name, _)| !name.starts_with('.'))
+        .map(|(name, path)| (name, std::fs::read(path).unwrap()))
+        .collect()
+}
+
+/// The settings for a `local` document store in `store`.
+fn local(store: &str) -> [(&str, &str); 2] {
+    [
+        ("NANOBPM_DOCUMENT_STORE", "local"),
+        ("NANOBPM_DOCUMENT_STORE_PATH", store),
+    ]
+}
+
+/// The source's and the standby's document directories.
+fn stores(pair: &Pair) -> (String, String) {
+    let text = |p: PathBuf| p.to_str().unwrap().to_string();
+    (
+        text(pair.root.join("documents")),
+        text(pair.standby_dir().join("external/documents")),
+    )
+}
+
+/// #4548: uploads, deletions and same-id replacements go on through the
+/// go-live. The new leader holds exactly the source's documents, among them
+/// every acknowledged change.
+#[test]
+fn a_go_live_under_load_moves_every_document() {
+    let pair = Pair::new("documents-load");
+    let (ours, theirs) = stores(&pair);
+    let mut source = pair.source(&local(&ours));
+    create_n(source.port, 2);
+    let mut known = Known::new();
+    put(source.port, &mut known, "early", "before the copy");
+    put(source.port, &mut known, "gone", "deleted after the copy");
+    pair.attach();
+    remove(source.port, &mut known, "gone");
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..3)
+        .map(|w| {
+            let (port, stop) = (source.port, Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut known = Known::new();
+                for n in 0.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // One id is reused, the others are new.
+                    for id in [format!("reused-{w}"), format!("new-{w}-{n}")] {
+                        if n > 0 && id.starts_with("reused") {
+                            match delete_document(port, &id) {
+                                Some(204) => known.insert(id.clone(), None),
+                                Some(_) => continue,
+                                // No answer: either may be true.
+                                None => known.remove(&id),
+                            };
+                        }
+                        let content = format!("content {w} {n}");
+                        match upload(port, &id, &content) {
+                            Some((201, _)) => known.insert(id, Some(content)),
+                            Some(_) => continue,
+                            None => known.remove(&id),
+                        };
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                known
+            })
+        })
+        .collect();
+    let args = [
+        "--new-leader",
+        LEADER,
+        "--ready-ms",
+        "300",
+        "--max-lag-events",
+        "100000000",
+    ];
+    let (code, _, err) = run(pair.command("go-live", &args, &local(&theirs)));
+    stop.store(true, Ordering::Relaxed);
+    for w in writers {
+        known.extend(w.join().unwrap());
+    }
+    assert_eq!(code, 0, "go-live: {err}");
+    source.restarted();
+    is_fenced(source.port);
+    assert_eq!(upload(source.port, "late", "x").unwrap().0, 503);
+    let files = document_files(Path::new(&ours));
+    assert!(files.len() > 10, "documents were written under load");
+    assert!(files == document_files(Path::new(&theirs)), "the same");
+    let mut leader = Node::boot(&pair.standby_dir(), &local(&theirs));
+    serves_documents(leader.port, &known);
+    put(leader.port, &mut known, "gone", "a reused id");
+    leader.kill();
+    let leader = Node::boot(&pair.standby_dir(), &local(&theirs));
+    serves_documents(leader.port, &known);
+}
+
+/// The drain pauses document changes, not reads, and its end lifts the pause.
+#[test]
+fn an_aborted_go_live_takes_documents_again() {
+    let pair = Pair::new("documents-abort");
+    let (ours, theirs) = stores(&pair);
+    let mut env = local(&ours).to_vec();
+    env.push(("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "4000"));
+    let source = pair.source(&env);
+    let mut known = Known::new();
+    put(source.port, &mut known, "kept", "kept content");
+    pair.attach();
+    let mut settings = local(&theirs).to_vec();
+    settings.push((CRASH, "standby-applied"));
+    assert_eq!(pair.go_live(&settings).0, -1);
+    let (status, raw) = upload(source.port, "paused", "x").unwrap();
+    assert_eq!(status, 503, "{raw}");
+    assert!(raw.to_lowercase().contains("retry-after"), "{raw}");
+    assert_eq!(delete_document(source.port, "kept"), Some(503));
+    serves_documents(source.port, &known);
+    until("the source takes documents again", || {
+        upload(source.port, "paused", "x").unwrap().0 == 201
+    });
+    remove(source.port, &mut known, "kept");
+    let mut code = 1;
+    for _ in 0..3 {
+        code = pair.go_live(&local(&theirs)).0;
+        if code == 0 {
+            break;
+        }
+    }
+    assert_eq!(code, 0);
+    let leader = Node::boot(&pair.standby_dir(), &local(&theirs));
+    known.insert("paused".into(), Some("x".into()));
+    serves_documents(leader.port, &known);
+}
+
+/// A new leader with another document store would answer 404 for every
+/// document. The go-live refuses it before the source is asked for anything,
+/// and so does a later start.
+#[test]
+fn a_new_leader_serves_the_documents_it_took_over_or_nothing() {
+    let pair = Pair::new("documents-config");
+    let (ours, theirs) = stores(&pair);
+    let mut source = pair.source(&local(&ours));
+    let mut known = Known::new();
+    put(source.port, &mut known, "a", "content a");
+    pair.attach();
+    let elsewhere = pair.root.join("elsewhere");
+    let elsewhere = local(elsewhere.to_str().unwrap());
+    for env in [&[][..], &elsewhere] {
+        let (code, out, err) = pair.go_live(env);
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains("NANOBPM_DOCUMENT_STORE_PATH"), "{err}");
+        assert!(!out.contains("STANDBY_DRAINED"), "{out}");
+    }
     assert_eq!(pair.leaders(), (true, false));
+    put(source.port, &mut known, "b", "content b");
+    let (code, _, err) = pair.go_live(&local(&theirs));
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    for env in [&[][..], &elsewhere] {
+        refuses_to_serve(&pair.standby_dir(), env);
+    }
+    needs_its_documents(&pair, &known);
+}
+
+/// A leader whose document directory was moved away does not start, whatever
+/// store is configured, and does not put an empty one there. With the
+/// directory back it serves `known`.
+fn needs_its_documents(pair: &Pair, known: &Known) {
+    let theirs = stores(pair).1;
+    let (own, aside) = (Path::new(&theirs), pair.root.join("aside"));
+    std::fs::rename(own, &aside).unwrap();
+    let configured = local(&theirs);
+    // Twice: the first start must not make the second one pass.
+    for env in [&configured[..], &configured, &[]] {
+        refuses_to_serve(&pair.standby_dir(), env);
+        assert!(!own.exists(), "a refused start created the store");
+    }
+    std::fs::rename(&aside, own).unwrap();
+    let leader = Node::boot(&pair.standby_dir(), &configured);
+    serves_documents(leader.port, known);
+}
+
+/// The new leader's documents do not reach the old source, so the first
+/// change ends the way back. Reading them does not.
+#[test]
+fn a_rollback_after_a_document_change_is_refused() {
+    for change in ["none", "upload", "delete"] {
+        let pair = Pair::new("documents-rollback");
+        let (ours, theirs) = stores(&pair);
+        let mut source = pair.source(&local(&ours));
+        let mut known = Known::new();
+        put(source.port, &mut known, "a", "content a");
+        pair.attach();
+        let (code, _, err) = pair.go_live(&local(&theirs));
+        assert_eq!(code, 0, "{err}");
+        source.restarted();
+        source.kill();
+        let mut leader = Node::boot(&pair.standby_dir(), &local(&theirs));
+        serves_documents(leader.port, &known);
+        match change {
+            "upload" => put(leader.port, &mut known, "b", "content b"),
+            "delete" => remove(leader.port, &mut known, "a"),
+            _ => assert_eq!(delete_document(leader.port, "unknown"), Some(404)),
+        }
+        leader.kill();
+        let (code, _, err) = pair.rollback("rollback-release", &pair.standby_dir(), &[]);
+        if change == "none" {
+            assert_eq!(code, 0, "{err}");
+            let (code, _, err) = pair.rollback("rollback-resume", &pair.source_dir(), &[]);
+            assert_eq!(code, 0, "{err}");
+            let source = pair.source(&local(&ours));
+            put(source.port, &mut known, "c", "content c");
+            serves_documents(source.port, &known);
+        } else {
+            assert_eq!(code, 1, "{change}: {err}");
+            assert!(err.contains("changed documents"), "{err}");
+            assert_eq!(pair.leaders(), (false, true));
+        }
+    }
+}
+
+/// Documents that differ stop the go-live, with the source serving on:
+/// damaged content before the drain, anything else at the fence.
+#[test]
+fn a_standby_with_other_documents_does_not_lead() {
+    for (file, damage, why) in [
+        ("a.bin", "content X", "content hash"),
+        ("a.json", "", "set of documents differs"),
+    ] {
+        let pair = Pair::new("documents-differ");
+        let (ours, theirs) = stores(&pair);
+        let source = pair.source(&local(&ours));
+        let mut known = Known::new();
+        put(source.port, &mut known, "a", "content a");
+        pair.attach();
+        let path = Path::new(&theirs).join(file);
+        let old = std::fs::read_to_string(&path).unwrap();
+        let new = if damage.is_empty() {
+            old.replace("a.txt", "z.txt")
+        } else {
+            damage.to_string()
+        };
+        assert_ne!(old, new);
+        // Not in place: the file may be a link.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, new).unwrap();
+        let (code, out, err) = pair.go_live(&local(&theirs));
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains(why), "{err}");
+        assert_eq!(out.contains("STANDBY_DRAINED"), damage.is_empty(), "{out}");
+        assert_eq!(pair.leaders(), (true, false));
+        put(source.port, &mut known, "b", "content b");
+    }
+}
+
+const WITHOUT_SOURCE: [&str; 4] = [
+    "--new-leader",
+    LEADER,
+    "--source-unreachable",
+    "--confirm-source-stopped",
+];
+
+/// Without the source, the standby leads with the documents it received, and
+/// needs them at every later start; an empty store is one too.
+#[test]
+fn a_go_live_without_the_source_keeps_the_documents() {
+    for documents in [&["a"][..], &[]] {
+        let pair = Pair::new("documents-unreachable");
+        let (ours, theirs) = stores(&pair);
+        let mut source = pair.source(&local(&ours));
+        let mut known = Known::new();
+        for id in documents {
+            put(source.port, &mut known, id, "content");
+        }
+        pair.attach();
+        source.kill();
+        let (code, _, err) = run(pair.command("go-live", &WITHOUT_SOURCE, &[]));
+        assert_eq!(code, 2, "{err}");
+        let (code, _, err) = run(pair.command("go-live", &WITHOUT_SOURCE, &local(&theirs)));
+        assert_eq!(code, 0, "{err}");
+        needs_its_documents(&pair, &known);
+    }
+}
+
+/// A standby whose document directory is gone lost the documents it received:
+/// no command puts an empty one there, so none leads without them.
+#[test]
+fn a_standby_without_its_document_directory_does_not_lead() {
+    for documents in [&["a"][..], &[]] {
+        let pair = Pair::new("documents-gone");
+        let (ours, theirs) = stores(&pair);
+        let own = Path::new(&theirs);
+        let mut source = pair.source(&local(&ours));
+        let mut known = Known::new();
+        for id in documents {
+            put(source.port, &mut known, id, "content");
+        }
+        pair.attach();
+        assert!(
+            own.exists(),
+            "an attach creates the store, also an empty one"
+        );
+        std::fs::remove_dir_all(own).unwrap();
+        // A change the follower would apply.
+        put(source.port, &mut known, "later", "later content");
+        let refused = |(code, out, err): (i32, String, String)| {
+            assert_eq!(code, 1, "{err}");
+            assert!(err.contains("is missing"), "{err}");
+            assert!(!out.contains("STANDBY_DRAINED"), "{out}");
+            assert!(!own.exists());
+        };
+        refused(run(pair.command("follow", &["--until-caught-up"], &[])));
+        refused(pair.go_live(&local(&theirs)));
+        // Nor does a server started there by mistake.
+        refuses_to_serve(&pair.standby_dir(), &local(&theirs));
+        assert!(!own.exists());
+        source.kill();
+        refused(run(pair.command(
+            "go-live",
+            &WITHOUT_SOURCE,
+            &local(&theirs),
+        )));
+        assert_eq!(pair.leaders(), (true, false));
+    }
 }
 
 /// Runs a go-live that must be refused with `why`, then shows that the source

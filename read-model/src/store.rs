@@ -19,6 +19,7 @@
 //! A non-persistent (`:memory:`) store backs the engine's in-memory mode so
 //! reads still work while nothing is persisted.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -41,6 +42,8 @@ mod cold_jobs_tests;
 mod export_window;
 mod open_waits;
 #[cfg(test)]
+mod projection_work_tests;
+#[cfg(test)]
 mod statement_cache_tests;
 pub use audit::{AuditLogRow, fetch_audit_logs};
 #[cfg(test)]
@@ -56,7 +59,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 56;
+const SCHEMA_VERSION: i64 = 57;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -289,7 +292,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -6088030316736198431;
+const SCHEMA_FINGERPRINT: i64 = -8787337502540007373;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -335,7 +338,7 @@ fn fnv1a_64(bytes: &[u8]) -> i64 {
 /// descendant walk reads it. `history_deletion_covers_every_instance_scoped_table`
 /// pins this list to [`SCHEMA`] so a new instance-scoped table cannot be left
 /// behind.
-const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
+pub(crate) const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
     ("element_instances", "instance_key"),
     ("variables", "instance_key"),
     ("jobs", "instance_key"),
@@ -350,6 +353,7 @@ const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
     ("message_correlation_definitions", "instance_key"),
     ("sequence_flows_taken", "instance_key"),
     ("sequence_flow_ids_taken", "instance_key"),
+    ("join_waiting_flows", "instance_key"),
     ("agent_history", "process_instance_key"),
     ("agent_instances", "process_instance_key"),
     ("audit_logs", "process_instance_key"),
@@ -882,6 +886,53 @@ CREATE TABLE sequence_flow_ids_taken (
     process_definition_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (instance_key, flow_id)
 );
+-- The latest `SequenceFlowTaken` with a flow id this store projected (#4207):
+-- one row at most, so the join arrival recorded right after the take finds the
+-- flow it came over. Cleared when events are skipped. Like
+-- `join_waiting_flows` it is per-store tracking, not history: the history
+-- digest skips both (`digest::is_bookkeeping_table`).
+CREATE TABLE join_last_take (
+    id           INTEGER PRIMARY KEY CHECK (id = 0),
+    position     INTEGER NOT NULL,
+    instance_key INTEGER NOT NULL,
+    flow_id      TEXT NOT NULL
+);
+-- Tokens parked at an open parallel / inclusive join (#4207), so a migration
+-- re-stamps the taken flows they came over with the target process, as Zeebe
+-- re-takes them (`ProcessInstanceMigrationSequenceFlowBehavior`).
+--
+-- Each row is ONE token this store saw arrive with a known scope, over a take
+-- it projected by flow id. Nothing here is reconstructed: when an event or an engine
+-- state leaves it unknown which tokens of a join still wait, the join's rows
+-- are deleted, and their flows keep the process they were taken under. So
+-- every row is a token that still waits, but not every waiting token has one.
+--
+-- A slot is the join in its flow scope plus the `IncomingFlow` identity
+-- (`source_element_id`, `flow_ordinal`), in the ids in force now (remapped by
+-- a migration). A firing consumes one token per slot, the longest parked
+-- (smallest `token_seq`) first. `taken_flow_id` is the flow the token took.
+-- `process_definition_key` (the definition the ids are in) and
+-- `join_instance_key` (the open join, 0 = unknown) match the join's rows
+-- against an engine state. Only the join's newest row names the open join, so
+-- reopening a join does not rewrite every token still queued at it.
+CREATE TABLE join_waiting_flows (
+    token_seq                INTEGER PRIMARY KEY,
+    instance_key             INTEGER NOT NULL,
+    scope_key                INTEGER NOT NULL,
+    join_element_id          TEXT NOT NULL,
+    source_element_id        TEXT NOT NULL,
+    flow_ordinal             INTEGER NOT NULL,
+    taken_flow_id            TEXT NOT NULL,
+    process_definition_key   TEXT NOT NULL,
+    join_instance_key        INTEGER NOT NULL DEFAULT 0
+);
+-- Seeks the newest token of one join in one scope.
+CREATE INDEX idx_join_waiting_flows_slot
+    ON join_waiting_flows(instance_key, join_element_id, scope_key, token_seq);
+-- Seeks the longest parked token of each incoming flow of that join.
+CREATE INDEX idx_join_waiting_flows_flow
+    ON join_waiting_flows(instance_key, join_element_id, scope_key, source_element_id,
+                          flow_ordinal, token_seq);
 CREATE TABLE forms (
     form_key      INTEGER PRIMARY KEY,
     form_id       TEXT NOT NULL,
@@ -1981,7 +2032,9 @@ impl CaptureConnection {
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as NO_CKPT;
         let conn = backend::open_connection(Some(path))?;
         conn.set_db_config(NO_CKPT, true)?;
+        backend::keep_temp_in_memory(&conn)?;
         attach_archive(&conn, archive)?;
+        backend::size_archive_cache(&conn, "terminal_archive")?;
         Ok(Self {
             conn,
             archive: file_identity(archive),
@@ -1993,6 +2046,27 @@ impl CaptureConnection {
     /// be lost.
     fn is_current(&self, archive: &Path) -> bool {
         self.archive.is_some() && self.archive == file_identity(archive)
+    }
+}
+
+/// Turns `wal_autocheckpoint` off on a connection until dropped, so a small
+/// commit under the projection locks never copies the WAL back inline.
+struct AutoCheckpointOff<'a>(&'a Connection);
+
+impl<'a> AutoCheckpointOff<'a> {
+    fn new(conn: &'a Connection) -> rusqlite::Result<Self> {
+        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for AutoCheckpointOff<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.pragma_update(
+            None,
+            "wal_autocheckpoint",
+            backend::wal_autocheckpoint_pages(),
+        );
     }
 }
 
@@ -3438,6 +3512,11 @@ fn rebuild_schema_queueing_retractions(
             } else {
                 Vec::new()
             };
+        let join_waiting = if keep == RebuildKeep::ReseedState {
+            JoinWaitingRow::load(conn, None)?
+        } else {
+            Vec::new()
+        };
         let retained_xml =
             if keep == RebuildKeep::ReseedState && table_exists(conn, "retained_definition_xml")? {
                 retained_definition_xml(conn)?
@@ -3513,6 +3592,17 @@ fn rebuild_schema_queueing_retractions(
                  (instance_key, flow_id, process_definition_id) VALUES (?1, ?2, ?3)",
                 params![instance_key, flow_id, origin],
             )?;
+        }
+        // #4207 review: the reseed restarts the journal positions, so a carried
+        // token is re-keyed below every position, in its order. The latest take
+        // (`join_last_take`) is not carried: no later arrival links to it.
+        let carried = i64::try_from(join_waiting.len()).unwrap_or(i64::MAX);
+        for (row, seq) in join_waiting.into_iter().zip(-carried..) {
+            JoinWaitingRow {
+                token_seq: seq,
+                ..row
+            }
+            .park(conn)?;
         }
         for key in &tombstones {
             conn.execute(
@@ -3591,37 +3681,116 @@ fn instance_filter(instance: Option<Key>) -> &'static str {
     }
 }
 
+/// `name` when `table` has that column, else the SQL literal `default`: how a
+/// carried taken-flow row reads a column from before its schema version.
+fn column_or(
+    conn: &Connection,
+    table: &str,
+    name: &'static str,
+    default: &'static str,
+) -> rusqlite::Result<&'static str> {
+    Ok(if column_exists(conn, table, name)? {
+        name
+    } else {
+        default
+    })
+}
+
 /// Every taken-flow row on `conn` (#3206), read so a reseed can carry them.
 /// A carried row is `(instance, source, target, origin)`; a table from
 /// before the origin column (#2704) carries it as unknown (`''`).
 fn taken_sequence_flows(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String, String)>> {
-    let origin = if column_exists(conn, "sequence_flows_taken", "process_definition_id")? {
-        "process_definition_id"
-    } else {
-        "''"
-    };
+    let table = "sequence_flows_taken";
+    let origin = column_or(conn, table, "process_definition_id", "''")?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT instance_key, source_element_id, target_element_id, {origin} \
-         FROM sequence_flows_taken"
+        "SELECT instance_key, source_element_id, target_element_id, {origin} FROM {table}"
     ))?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     rows.collect()
 }
 
-/// Every taken flow-id row on `conn` (#3241), read so a reseed can carry them.
-/// A carried row is `(instance, flow id, origin)`; a table from before the
-/// origin column (#2704) carries it as unknown (`''`).
+/// Every taken flow-id row on `conn` (#3241), read so a reseed can carry
+/// them. A carried row is `(instance, flow id, origin)`; a table from before
+/// the origin column (#2704) carries it as unknown (`''`).
 fn taken_sequence_flow_ids(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
-    let origin = if column_exists(conn, "sequence_flow_ids_taken", "process_definition_id")? {
-        "process_definition_id"
-    } else {
-        "''"
-    };
+    let table = "sequence_flow_ids_taken";
+    let origin = column_or(conn, table, "process_definition_id", "''")?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT instance_key, flow_id, {origin} FROM sequence_flow_ids_taken"
+        "SELECT instance_key, flow_id, {origin} FROM {table}"
     ))?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     rows.collect()
+}
+
+/// One `join_waiting_flows` row (#4207): one token parked at a join slot, and
+/// the taken flow it came over.
+struct JoinWaitingRow {
+    token_seq: i64,
+    instance_key: i64,
+    scope: i64,
+    join: String,
+    source: String,
+    ordinal: i64,
+    taken_flow_id: String,
+    /// The instance's definition key the slot's ids are in.
+    definition_key: String,
+    /// The open join, 0 when unknown. Current on the join's newest row only.
+    join_instance: i64,
+}
+
+impl JoinWaitingRow {
+    /// Every row (of `instance`, or of the whole store), longest parked first.
+    fn load(conn: &Connection, instance: Option<i64>) -> rusqlite::Result<Vec<Self>> {
+        if !table_exists(conn, "join_waiting_flows")? {
+            return Ok(Vec::new());
+        }
+        let filter = match instance {
+            Some(_) => "instance_key = ?1",
+            None => "?1 IS NULL",
+        };
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT token_seq, instance_key, scope_key, join_element_id, source_element_id, \
+             flow_ordinal, taken_flow_id, process_definition_key, join_instance_key \
+             FROM join_waiting_flows WHERE {filter} ORDER BY token_seq"
+        ))?;
+        let rows = stmt.query_map(params![instance], |r| {
+            Ok(Self {
+                token_seq: r.get(0)?,
+                instance_key: r.get(1)?,
+                scope: r.get(2)?,
+                join: r.get(3)?,
+                source: r.get(4)?,
+                ordinal: r.get(5)?,
+                taken_flow_id: r.get(6)?,
+                definition_key: r.get(7)?,
+                join_instance: r.get(8)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Parks this token under its `token_seq`: a new arrival's journal
+    /// position, or the key a reseed gave a carried row.
+    fn park(&self, conn: &Connection) -> rusqlite::Result<()> {
+        conn.cexecute(
+            "INSERT INTO join_waiting_flows (token_seq, instance_key, scope_key, \
+             join_element_id, source_element_id, flow_ordinal, taken_flow_id, \
+             process_definition_key, join_instance_key) \
+             VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                self.instance_key,
+                self.scope,
+                self.join,
+                self.source,
+                self.ordinal,
+                self.taken_flow_id,
+                self.definition_key,
+                self.join_instance,
+                self.token_seq
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 /// Where a projected `SequenceFlowTaken` takes its originating process id
@@ -3659,9 +3828,9 @@ fn project_taken_flow(
 /// instance). `schema` is always one of those two literals.
 ///
 /// The row is stamped with the process the instance ran under when it first
-/// took the flow (#2704), and a stamp is never changed once known: a
-/// re-projection (a replay, or the same flow taken again after a migration)
-/// only fills an unknown (`''`) stamp.
+/// took the flow (#2704), and only a migration of a token parked at a join
+/// changes a known stamp (#4207): a re-projection (a replay, or the same flow
+/// taken again after a migration) only fills an unknown (`''`) stamp.
 fn project_taken_flow_into(
     conn: &Connection,
     schema: &str,
@@ -3709,6 +3878,370 @@ fn project_taken_flow_into(
         )?,
     };
     Ok(())
+}
+
+/// Every statement that reads or writes the parked tokens of one join in one
+/// scope (#4207). An instance may hold tokens in many scopes (one per
+/// multi-instance child), and a join many tokens queued on one flow while it
+/// fires once per token. So each must seek the scope, and, except for `DROP`
+/// (which deletes every row it visits), visit a number of rows that does not
+/// depend on the queue: otherwise N tokens cost O(N²) to export.
+/// `every_join_slot_statement_seeks_its_scope` and
+/// `firing_a_join_costs_the_same_however_long_its_queue` check this.
+mod join_slot_sql {
+    pub const DROP: &str = "DELETE FROM join_waiting_flows \
+         WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3";
+    /// Records the open join on the newest token.
+    pub const OPEN: &str = "UPDATE join_waiting_flows SET join_instance_key = ?4 \
+         WHERE token_seq = (SELECT MAX(token_seq) FROM join_waiting_flows \
+         WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3)";
+    /// Deletes the longest parked token of each incoming flow, stepping from
+    /// one flow to the next (the source's next parallel edge, else the next
+    /// source) rather than over the tokens queued on it. One row-value
+    /// comparison would not do: SQLite seeks only its first column.
+    pub const CONSUME: &str = "DELETE FROM join_waiting_flows WHERE token_seq IN ( \
+         WITH RECURSIVE oldest(source, ordinal, seq) AS ( \
+           SELECT * FROM (SELECT source_element_id, flow_ordinal, token_seq \
+             FROM join_waiting_flows \
+             WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3 \
+             ORDER BY source_element_id, flow_ordinal, token_seq LIMIT 1) \
+           UNION ALL \
+           SELECT w.source_element_id, w.flow_ordinal, w.token_seq \
+           FROM oldest CROSS JOIN join_waiting_flows w ON w.token_seq = COALESCE( \
+             (SELECT token_seq FROM join_waiting_flows \
+              WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3 \
+              AND source_element_id = oldest.source AND flow_ordinal > oldest.ordinal \
+              ORDER BY flow_ordinal, token_seq LIMIT 1), \
+             (SELECT token_seq FROM join_waiting_flows \
+              WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3 \
+              AND source_element_id > oldest.source \
+              ORDER BY source_element_id, flow_ordinal, token_seq LIMIT 1))) \
+         SELECT seq FROM oldest)";
+    /// The open join, read from the newest token.
+    pub const OPEN_INSTANCE: &str = "SELECT join_instance_key FROM join_waiting_flows \
+         WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3 \
+         ORDER BY token_seq DESC LIMIT 1";
+    #[cfg(test)]
+    pub const ALL: &[&str] = &[DROP, OPEN, CONSUME, OPEN_INSTANCE];
+}
+
+/// Deletes the parked tokens of one join (#4207): of its slot in `scope`, or,
+/// for a legacy event that names no scope, of every slot of the element. Also
+/// how every case is settled in which it is unknown which of them still wait.
+fn drop_join_rows(
+    conn: &Connection,
+    instance_key: i64,
+    join: &str,
+    scope: Option<Key>,
+) -> rusqlite::Result<()> {
+    match scope {
+        Some(scope) => conn.cexecute(
+            join_slot_sql::DROP,
+            params![instance_key, join, scope as i64],
+        )?,
+        None => conn.cexecute(
+            "DELETE FROM join_waiting_flows WHERE instance_key = ?1 AND join_element_id = ?2",
+            params![instance_key, join],
+        )?,
+    };
+    Ok(())
+}
+
+/// Forgets every parked token and the latest take (#4207): this store skipped
+/// events, so any join may have fired unseen, and an arrival after the gap may
+/// have come over a skipped take.
+fn drop_all_join_rows(conn: &Connection) -> rusqlite::Result<()> {
+    conn.cexecute("DELETE FROM join_waiting_flows", [])?;
+    conn.cexecute("DELETE FROM join_last_take", [])?;
+    Ok(())
+}
+
+/// Remembers the live-projected take at `position` (#4207) for the join
+/// arrival that may follow it.
+fn remember_take(
+    conn: &Connection,
+    instance_key: Key,
+    flow_id: &str,
+    position: u64,
+) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "INSERT OR REPLACE INTO join_last_take (id, position, instance_key, flow_id) \
+         VALUES (0, ?1, ?2, ?3)",
+        params![
+            i64::try_from(position).unwrap_or(i64::MAX),
+            instance_key as i64,
+            flow_id
+        ],
+    )?;
+    Ok(())
+}
+
+/// Projects one join event (#4207) into `join_waiting_flows`; any other event
+/// is ignored. A legacy (pre-#1580) event names no scope, so it drops the
+/// element's rows whatever it reports.
+fn project_join_event(conn: &Connection, event: &Event, position: u64) -> rusqlite::Result<()> {
+    let (Event::ParallelJoinTokenArrived {
+        instance_key,
+        element_id,
+        scope,
+        ..
+    }
+    | Event::ParallelJoinOpened {
+        instance_key,
+        element_id,
+        scope,
+        ..
+    }
+    | Event::ParallelJoinFired {
+        instance_key,
+        element_id,
+        scope,
+    }
+    | Event::ParallelJoinReset {
+        instance_key,
+        element_id,
+        scope,
+    }) = event
+    else {
+        return Ok(());
+    };
+    let ik = *instance_key as i64;
+    let Some(slot_scope) = scope.map(|s| s as i64) else {
+        return drop_join_rows(conn, ik, element_id, None);
+    };
+    match event {
+        Event::ParallelJoinTokenArrived {
+            flow: Some(flow), ..
+        } => {
+            if !park_join_token(conn, ik, element_id, slot_scope, flow, position)? {
+                drop_join_rows(conn, ik, element_id, *scope)?;
+            }
+        }
+        // The parked tokens wait on this open join until it fires or resets.
+        Event::ParallelJoinOpened {
+            element_instance_key,
+            ..
+        } => {
+            conn.cexecute(
+                join_slot_sql::OPEN,
+                params![ik, element_id, slot_scope, *element_instance_key as i64],
+            )?;
+        }
+        // One token per incoming flow is consumed, the longest parked first.
+        // Any surplus waits for the join to reopen.
+        Event::ParallelJoinFired { .. } => {
+            conn.cexecute(join_slot_sql::CONSUME, params![ik, element_id, slot_scope])?;
+            conn.cexecute(join_slot_sql::OPEN, params![ik, element_id, slot_scope, 0])?;
+        }
+        Event::ParallelJoinReset { .. } => drop_join_rows(conn, ik, element_id, *scope)?,
+        // An arrival over no flow: there is no flow to re-stamp, and the
+        // engine counts it apart from the flows' tokens.
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Parks one arrived token (#4207). The engine records an arrival right after
+/// the take it came over, so the taken flow is the latest take, if that is at
+/// the preceding journal `position`. Returns `false`, parking nothing,
+/// when this store holds no such take by flow id. A take without an id (a
+/// legacy event) is such a case: its endpoints name no flow in the target
+/// definition, so there is nothing to re-stamp.
+fn park_join_token(
+    conn: &Connection,
+    ik: i64,
+    join: &str,
+    scope: i64,
+    flow: &nanobpmn_engine_core::IncomingFlow,
+    position: u64,
+) -> rusqlite::Result<bool> {
+    let taken_at = i64::try_from(position.saturating_sub(1)).unwrap_or(i64::MAX);
+    let taken_flow_id: Option<String> = conn
+        .cquery_row(
+            "SELECT flow_id FROM join_last_take WHERE position = ?1 AND instance_key = ?2",
+            params![taken_at, ik],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(taken_flow_id) = taken_flow_id else {
+        return Ok(false);
+    };
+    let definition_key: String = conn
+        .cquery_row(
+            "SELECT process_definition_key FROM process_instances WHERE key = ?1",
+            params![ik],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    // A join already open stays open: the token waits on it too.
+    let join_instance: i64 = conn
+        .cquery_row(
+            join_slot_sql::OPEN_INSTANCE,
+            params![ik, join, scope],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    JoinWaitingRow {
+        // The arrival's journal position: a deterministic key, in arrival
+        // order, that no eviction or reseed timing can change.
+        token_seq: i64::try_from(position).unwrap_or(i64::MAX),
+        instance_key: ik,
+        scope,
+        join: join.to_string(),
+        source: flow.from.clone(),
+        ordinal: i64::try_from(flow.ordinal).unwrap_or(i64::MAX),
+        taken_flow_id,
+        definition_key,
+        join_instance,
+    }
+    .park(conn)?;
+    Ok(true)
+}
+
+/// The join part of projecting a `ProcessInstanceMigrated` (#4207): every
+/// taken flow a token is still parked at a join over is re-stamped with the
+/// target process, as Zeebe deletes those flows under the source process and
+/// re-takes them under the target. The slots' join and flow-source ids are
+/// remapped by `element_mappings` (by original id, never chained), so a later
+/// fire, reset or migration still finds them; the taken flow each token came
+/// over is kept, also when two slots merge.
+///
+/// A legacy migration (`!join_scoped`) merged an element's joins across
+/// scopes, so which tokens a later firing consumes is unknown: it drops the
+/// instance's rows and re-stamps nothing.
+fn migrate_join_waiting_flows(
+    conn: &Connection,
+    instance_key: Key,
+    target_process_id: &str,
+    target_definition_key: &str,
+    element_mappings: &[(String, String)],
+    join_scoped: bool,
+) -> rusqlite::Result<()> {
+    let ik = instance_key as i64;
+    if !join_scoped {
+        conn.cexecute(
+            "DELETE FROM join_waiting_flows WHERE instance_key = ?1",
+            params![ik],
+        )?;
+        return Ok(());
+    }
+    let rows = JoinWaitingRow::load(conn, Some(ik))?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    // Indexed once, so a token's lookup does not scan every mapping. The first
+    // mapping of a source applies.
+    let mut targets: BTreeMap<&str, &str> = BTreeMap::new();
+    for (source, target) in element_mappings {
+        targets.entry(source).or_insert(target);
+    }
+    let map = |id: &str| -> String { targets.get(id).copied().unwrap_or(id).to_string() };
+    // Each join's open instance, from its newest row (`rows` is in arrival
+    // order).
+    let mut open: BTreeMap<(i64, &str), i64> = BTreeMap::new();
+    for row in &rows {
+        open.insert((row.scope, row.join.as_str()), row.join_instance);
+    }
+    // Joins merged in one scope keep their smallest open instance, as in the
+    // engine; an unknown one (0) leaves the merged join's unknown.
+    let mut merged_open: BTreeMap<(i64, String), i64> = BTreeMap::new();
+    for ((scope, join), instance) in open {
+        merged_open
+            .entry((scope, map(join)))
+            .and_modify(|min| *min = (*min).min(instance))
+            .or_insert(instance);
+    }
+    for row in rows {
+        let source = map(&row.source);
+        let slot = (row.scope, map(&row.join));
+        conn.cexecute(
+            "UPDATE sequence_flow_ids_taken SET process_definition_id = ?3 \
+             WHERE instance_key = ?1 AND flow_id = ?2",
+            params![ik, row.taken_flow_id, target_process_id],
+        )?;
+        let merged = merged_open.get(&slot).copied().unwrap_or(0);
+        conn.cexecute(
+            "UPDATE join_waiting_flows SET join_element_id = ?2, source_element_id = ?3, \
+             process_definition_key = ?4, join_instance_key = ?5 WHERE token_seq = ?1",
+            params![row.token_seq, slot.1, source, target_definition_key, merged],
+        )?;
+    }
+    Ok(())
+}
+
+/// Aligns the parked tokens with an engine state that may reflect join events
+/// this store skipped (a below-floor reseed, or an adopted snapshot, #4207).
+/// A join's rows are kept only when they match its tokens in `state` one to
+/// one ([`join_rows_match_state`]); otherwise they are dropped, never guessed.
+/// That includes an instance the state does not hold (an adopted snapshot may
+/// omit a cold one): its joins may have fired unseen.
+fn reconcile_join_waiting_flows(
+    conn: &Connection,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    let rows = JoinWaitingRow::load(conn, None)?;
+    let mut joins: BTreeMap<(i64, i64, &str), Vec<&JoinWaitingRow>> = BTreeMap::new();
+    for row in &rows {
+        joins
+            .entry((row.instance_key, row.scope, row.join.as_str()))
+            .or_default()
+            .push(row);
+    }
+    for ((instance_key, scope, join), rows) in joins {
+        if !join_rows_match_state(state, instance_key, scope, join, &rows) {
+            drop_join_rows(conn, instance_key, join, Some(scope as Key))?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `rows`, one join's parked tokens, are exactly the flow tokens
+/// `state` holds there (#4207): the instance runs the definition the rows' ids
+/// are in, the join instance the newest row names is still open (a firing or
+/// reset ends it, and a later one has a fresh key, so none was consumed), and
+/// every incoming flow has as many tokens (so none arrived unseen). `rows` is
+/// in arrival order.
+fn join_rows_match_state(
+    state: &nanobpmn_engine_core::State,
+    instance_key: i64,
+    scope: i64,
+    join: &str,
+    rows: &[&JoinWaitingRow],
+) -> bool {
+    let Some(inst) = state.instances.get(&(instance_key as Key)) else {
+        return false;
+    };
+    let key = nanobpmn_engine_core::JoinKey::new(scope as Key, join);
+    let (Some(open), Some(arrivals)) = (
+        inst.join_instances.get(&key),
+        inst.join_flow_arrivals.get(&key),
+    ) else {
+        return false;
+    };
+    if rows
+        .last()
+        .is_none_or(|row| row.join_instance != *open as i64)
+    {
+        return false;
+    }
+    let definition_key = inst.process_definition_key.to_string();
+    let mut parked: BTreeMap<(&str, i64), usize> = BTreeMap::new();
+    for row in rows {
+        if row.definition_key != definition_key {
+            return false;
+        }
+        *parked.entry((&row.source, row.ordinal)).or_default() += 1;
+    }
+    let held: BTreeMap<(&str, i64), usize> = arrivals
+        .iter()
+        .map(|(flow, count)| {
+            let ordinal = i64::try_from(flow.ordinal).unwrap_or(i64::MAX);
+            ((flow.from.as_str(), ordinal), count)
+        })
+        .collect();
+    parked == held
 }
 
 /// The origin of each replayed `SequenceFlowTaken` in `events` (#2704),
@@ -4394,6 +4927,11 @@ fn retract_history_tree(
                 params![k as i64],
             )?;
         }
+        // #4207: the latest take is tracking, not history, but it names a flow.
+        conn.execute(
+            "DELETE FROM main.join_last_take WHERE instance_key = ?1",
+            params![k as i64],
+        )?;
         // #4467: a capture in progress must not continue (or resurrect) a
         // deleted instance; the outbox retracts what it already copied.
         forget_terminal_captures(conn, "?1", params![k as i64])?;
@@ -4711,6 +5249,12 @@ const TERMINAL_CAPTURE_HOLD_INSTANCES: usize = 64;
 /// prune pass.
 const TERMINAL_CAPTURE_EXPORT_HOLDS: usize = 16;
 
+/// Most instances one eviction hold deletes (#4571). The projection waits for
+/// a whole hold, so this bounds what a prune pass adds to a new row's time to
+/// become searchable, however large the pass's batch is.
+#[cfg(feature = "native")]
+const EVICT_HOLD_INSTANCES: usize = 128;
+
 /// Exported batches after which a paced capture ([`ReadStore::pace_terminal_captures`])
 /// runs a hold for a backlog that never filled one, so captures do not wait
 /// forever behind a steady trickle of batches (#4534).
@@ -4997,7 +5541,7 @@ fn capture_terminal_hold(
         return Ok(CaptureHold::default());
     }
     attach_archive(conn, archive)?;
-    let held = capture_attached_hold(conn, max_rows);
+    let held = capture_attached_hold(conn, None, max_rows);
     detach_archive(conn);
     held
 }
@@ -5005,7 +5549,17 @@ fn capture_terminal_hold(
 /// [`capture_terminal_hold`] on a connection that already has the archive
 /// attached ([`attach_archive`], which also turned auto-checkpointing off, so
 /// neither commit below copies a WAL back under the projection locks).
-fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result<CaptureHold> {
+///
+/// `shared` is the projection's connection when `conn` is not it. The hold's
+/// progress is then committed there: a commit by any OTHER connection makes
+/// SQLite drop a connection's whole page cache, so committing it on `conn`
+/// made the projection re-read its working set after every hold (#4571). It is
+/// locked only for that commit, so the copy itself blocks none of its readers.
+fn capture_attached_hold(
+    conn: &Connection,
+    shared: Option<&HeldMutex<Connection>>,
+    max_rows: usize,
+) -> rusqlite::Result<CaptureHold> {
     if !table_exists(conn, "terminal_capture")? || !terminal_captures_pending(conn)? {
         return Ok(CaptureHold::default());
     }
@@ -5277,15 +5831,22 @@ fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result
     if !progress.is_empty() {
         // #4467 review: this small commit runs under the projection locks, so
         // it must not copy back the main WAL inline (auto-checkpointing is off
-        // while the archive is attached); the projection's next commit does.
-        conn.execute_batch("BEGIN IMMEDIATE")?;
+        // while the archive is attached, and turned off here on the shared
+        // connection); the projection's next commit does.
+        let guard = shared.map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+        let progress_conn: &Connection = guard.as_deref().unwrap_or(conn);
+        let _no_checkpoint = match &guard {
+            Some(shared) => Some(AutoCheckpointOff::new(shared)?),
+            None => None,
+        };
+        progress_conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = (|| -> rusqlite::Result<()> {
-            let mut update = conn.prepare_cached(
+            let mut update = progress_conn.prepare_cached(
                 "UPDATE main.terminal_capture SET stage = ?2, cursor = ?3, epoch = ?4 \
                  WHERE key = ?1",
             )?;
             let mut forget =
-                conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
+                progress_conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
             for &(key, stage, cursor) in &progress {
                 match stage {
                     Some(stage) => update.execute(params![key, stage, cursor, epoch])?,
@@ -5293,16 +5854,18 @@ fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result
                 };
             }
             for &key in &retracted {
-                conn.prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
+                progress_conn
+                    .prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
                     .execute(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?;
             }
             if let Some(&(last, _, _)) = progress.last() {
-                conn.prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
+                progress_conn
+                    .prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
                     .execute(params![TERMINAL_CAPTURE_ROTOR_KEY, last])?;
             }
             Ok(())
         })();
-        commit_or_rollback(conn, body)?;
+        commit_or_rollback(progress_conn, body)?;
     }
     Ok(CaptureHold {
         rows: rows.saturating_add(cleared),
@@ -5659,7 +6222,7 @@ fn archive_queued_captures(conn: &Connection, archive: &Path) -> rusqlite::Resul
             invalidate_terminal_captures(conn)?;
         }
         while drain_terminal_captures_with(archive, TERMINAL_CAPTURE_EXPORT_HOLDS, || {
-            capture_attached_hold(conn, TERMINAL_CAPTURE_HOLD_ROWS)
+            capture_attached_hold(conn, None, TERMINAL_CAPTURE_HOLD_ROWS)
         })? {}
         Ok(())
     })();
@@ -5779,7 +6342,7 @@ const TERMINAL_INSTANCE_STATE_CODES: [i64; 2] = [
 /// Builds a `<column> IN (<terminal codes>)` SQL predicate from
 /// [`TERMINAL_INSTANCE_STATE_CODES`]. Use this instead of writing a literal
 /// `state IN (1, 2)`, so the terminal-state code set has one source of truth.
-fn terminal_state_predicate(column: &str) -> String {
+pub(crate) fn terminal_state_predicate(column: &str) -> String {
     let [completed, terminated] = TERMINAL_INSTANCE_STATE_CODES;
     format!("{column} IN ({completed}, {terminated})")
 }
@@ -7587,7 +8150,9 @@ fn evict_marked_instances(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<Ev
 }
 
 /// Evicts up to `batch` of the **oldest** terminal instances (and their child
-/// rows) in a single small transaction, returning a summary of what was evicted.
+/// rows), returning a summary of what was evicted. The deletes run in
+/// transactions of at most [`EVICT_HOLD_INSTANCES`], each under its own hold of
+/// the write lock (#4571).
 ///
 /// Unlike [`ReadStore::prune_terminal_instances`] this takes no keep-count and
 /// does **no `OFFSET` scan**: `ORDER BY key ASC LIMIT batch` walks the primary
@@ -7599,7 +8164,7 @@ fn evict_marked_instances(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<Ev
 /// connection (the pruner's second connection to the shard) so it never blocks
 /// the exporter's mutex; the two serialize only at SQLite's write lock, briefly,
 /// per small batch. With `archive`, the batch is archived before it is deleted
-/// and an archive failure rolls the whole batch back (#1781).
+/// and an archive failure deletes none of it (#1781).
 ///
 /// With `terminal_archive`, only instances the durable terminal archive holds
 /// are evicted (#2291, see [`retain_archived_evictions`]).
@@ -7612,9 +8177,15 @@ fn prune_oldest_terminal_gated(
     archive_max_bytes: usize,
     terminal_archive: Option<&Path>,
     counter_conn: Option<&HeldMutex<Connection>>,
-) -> Result<EvictionSummary, PruneError> {
+) -> Result<EvictionSummary, PrunePassError> {
     if batch == 0 {
         return Ok(EvictionSummary::default());
+    }
+    fn nothing_committed(error: impl Into<PruneError>) -> PrunePassError {
+        PrunePassError {
+            committed: EvictionSummary::default(),
+            error: error.into(),
+        }
     }
     // #4467: advance queued terminal captures in bounded holds (the write lock
     // is taken per hold and released between them) before choosing what to
@@ -7622,7 +8193,9 @@ fn prune_oldest_terminal_gated(
     if let Some(archive) = terminal_archive {
         let conn: &Connection = conn;
         if let Err(e) = drain_terminal_captures_with(archive, capture_pass_holds(), || {
-            let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _write = write_lock
+                .lock_yielding()
+                .unwrap_or_else(|e| e.into_inner());
             capture_terminal_hold(conn, archive, TERMINAL_CAPTURE_HOLD_ROWS)
         }) {
             tracing::warn!(
@@ -7636,63 +8209,95 @@ fn prune_oldest_terminal_gated(
         "SELECT key FROM process_instances WHERE {} ORDER BY key ASC LIMIT ?1",
         evictable_terminal_predicate("state")
     );
-    // #2291 / #4467: the capture-state gate runs under the SAME write-lock
-    // critical section as the eviction that relies on it, so no exporter write
-    // (e.g. `VariablesUpdated` on a terminal instance, which resets the
-    // capture) can land between the check and the delete.
-    let Some(hook) = archive else {
-        let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let recaptured = recapture_candidates(conn, terminal_archive, &select, batch)?;
-        // Lock order write lock → `conn` → SQLite write lock: take the main
-        // connection BEFORE opening the write transaction (#2921 review).
-        let counter = lock_counter_conn(counter_conn);
-        let tx = conn.transaction()?;
-        tx.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
-             DELETE FROM _evict;",
-        )?;
-        tx.execute(
-            &format!("INSERT INTO _evict(key) {select}"),
-            params![batch as i64],
-        )?;
-        retain_archived_evictions(&tx, terminal_archive, recaptured)?;
-        let summary = evict_marked_instances(&tx)?;
-        commit_reconciling_counter(tx, summary.count, counter.as_deref())?;
-        return Ok(summary);
+    let keys: Vec<i64> = {
+        let mut stmt = conn.prepare(&select).map_err(nothing_committed)?;
+        let rows = stmt
+            .query_map(params![batch as i64], |r| r.get::<_, i64>(0))
+            .map_err(nothing_committed)?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()
+            .map_err(nothing_committed)?
     };
     // Phase 1 — archive, WITHOUT the write lock (#1781): the archive's gzip +
     // fsync I/O must never stall the projection, and each capture's read
     // transaction closes before archive I/O so it never pins the WAL. Terminal instances are NOT immutable
     // (e.g. `SetVariables` still projects onto them), so phase 1 also records a
     // digest of each archived record for phase 2 to revalidate.
-    let keys: Vec<i64> = {
-        let mut stmt = conn.prepare(&select)?;
-        let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
-        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    let (keys, digests) = match archive {
+        None => (keys, None),
+        Some(hook) => {
+            // #4467: only a candidate whose terminal capture is complete can pass the
+            // phase-2 gate, so never serialize and append the history of one that
+            // cannot (it is queued here, and archived by a later pass once captured).
+            // It writes the queue, so it takes the write lock (an unlocked write would
+            // fail the exporter's open transaction with `SQLITE_BUSY_SNAPSHOT`), and
+            // releases it before the history is serialized and handed to the hook.
+            let mut complete = Vec::with_capacity(keys.len());
+            for chunk in keys.chunks(EVICT_HOLD_INSTANCES) {
+                let _write = write_lock
+                    .lock_yielding()
+                    .unwrap_or_else(|e| e.into_inner());
+                complete.extend(
+                    complete_capture_candidates(conn, terminal_archive, chunk.to_vec())
+                        .map_err(nothing_committed)?,
+                );
+            }
+            if complete.is_empty() {
+                return Ok(EvictionSummary::default());
+            }
+            let digests = stream_archive_records(conn, &complete, archive_max_bytes, hook)
+                .map_err(nothing_committed)?;
+            (complete, Some(digests))
+        }
     };
-    // #4467: only a candidate whose terminal capture is complete can pass the
-    // phase-2 gate, so never serialize and append the history of one that
-    // cannot (it is queued here, and archived by a later pass once captured).
-    // It writes the queue, so it takes the write lock (an unlocked write would
-    // fail the exporter's open transaction with `SQLITE_BUSY_SNAPSHOT`), and
-    // releases it before the history is serialized and handed to the hook.
-    let keys = {
-        let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        complete_capture_candidates(conn, terminal_archive, keys)?
-    };
-    if keys.is_empty() {
-        return Ok(EvictionSummary::default());
+    // Phase 2 — delete, one bounded hold at a time (#4571): the projection
+    // waits for at most one of them.
+    let mut committed = EvictionSummary::default();
+    for (i, chunk) in keys.chunks(EVICT_HOLD_INSTANCES).enumerate() {
+        let digests = digests
+            .as_deref()
+            .and_then(|d| d.chunks(EVICT_HOLD_INSTANCES).nth(i));
+        match evict_hold(
+            conn,
+            chunk,
+            digests,
+            write_lock,
+            terminal_archive,
+            counter_conn,
+        ) {
+            Ok(evicted) => committed.merge(evicted),
+            Err(error) => return Err(PrunePassError { committed, error }),
+        }
     }
-    let digests = stream_archive_records(conn, &keys, archive_max_bytes, hook)?;
-    // Phase 2 — delete under the write lock, only keys still present, terminal
-    // AND whose current record is byte-identical to what phase 1 archived. A key
-    // evicted meanwhile is skipped (the archive may then hold a duplicate, which
-    // consumers dedupe); a key updated during archive I/O is kept for the next
-    // sweep, which archives its new state — never a delete of unarchived data.
-    let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-    // Re-capture exactly the phase-1 keys (the only ones phase 2 may evict).
-    let phase1: Vec<Key> = keys.iter().map(|k| *k as Key).collect();
-    let recaptured = rearchive_eviction_candidates(conn, terminal_archive, &phase1);
+    Ok(committed)
+}
+
+/// One write-lock hold of [`prune_oldest_terminal_gated`]: deletes, in one
+/// transaction, those of `keys` that are still present and evictable and, with
+/// `digests`, whose current record is byte-identical to what phase 1 archived.
+/// A key evicted meanwhile is skipped (the archive may then hold a duplicate,
+/// which consumers dedupe); a key updated during archive I/O is kept for the
+/// next sweep, which archives its new state — never a delete of unarchived data.
+///
+/// #2291 / #4467: the capture-state gate runs under the SAME write-lock
+/// critical section as the eviction that relies on it, so no exporter write
+/// (e.g. `VariablesUpdated` on a terminal instance, which resets the
+/// capture) can land between the check and the delete.
+#[cfg(feature = "native")]
+fn evict_hold(
+    conn: &mut Connection,
+    keys: &[i64],
+    digests: Option<&[u64]>,
+    write_lock: &HeldMutex<()>,
+    terminal_archive: Option<&Path>,
+    counter_conn: Option<&HeldMutex<Connection>>,
+) -> Result<EvictionSummary, PruneError> {
+    let _write = write_lock
+        .lock_yielding()
+        .unwrap_or_else(|e| e.into_inner());
+    let candidates: Vec<Key> = keys.iter().map(|k| *k as Key).collect();
+    let recaptured = rearchive_eviction_candidates(conn, terminal_archive, &candidates);
+    // Lock order write lock → `conn` → SQLite write lock: take the main
+    // connection BEFORE opening the write transaction (#2921 review).
     let counter = lock_counter_conn(counter_conn);
     let tx = conn.transaction()?;
     tx.execute_batch(
@@ -7705,8 +8310,14 @@ fn prune_oldest_terminal_gated(
              WHERE key = ?1 AND {}",
             evictable_terminal_predicate("state")
         ))?;
-        for (k, digest) in keys.iter().zip(&digests) {
-            if archive_line_digest(&archive_line_for_instance(&tx, *k)?) == *digest {
+        for (i, k) in keys.iter().enumerate() {
+            let unchanged = match digests {
+                None => true,
+                Some(d) => {
+                    d.get(i) == Some(&archive_line_digest(&archive_line_for_instance(&tx, *k)?))
+                }
+            };
+            if unchanged {
                 ins.execute(params![k])?;
             }
         }
@@ -7764,37 +8375,20 @@ fn lock_counter_conn(
     counter_conn.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Re-captures the current `select` eviction candidates into the terminal
-/// archive (#2291). The caller MUST hold the shard write lock and keep holding
-/// it through the gated eviction, so the archive copy is current at delete
-/// time. Returns `true` when no archive is configured.
-#[cfg(feature = "native")]
-fn recapture_candidates(
-    conn: &Connection,
-    terminal_archive: Option<&Path>,
-    select: &str,
-    batch: usize,
-) -> rusqlite::Result<bool> {
-    if terminal_archive.is_none() {
-        return Ok(true);
-    }
-    let candidates: Vec<Key> = {
-        let mut stmt = conn.prepare(select)?;
-        let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
-        rows.map(|r| r.map(|k| k as Key))
-            .collect::<rusqlite::Result<Vec<Key>>>()?
-    };
-    Ok(rearchive_eviction_candidates(
-        conn,
-        terminal_archive,
-        &candidates,
-    ))
-}
-
 /// The guard [`ReadStore::copy_barrier`] returns.
 pub struct CopyBarrier<'a> {
     _write: HeldGuard<'a, ()>,
     _gate: std::sync::RwLockWriteGuard<'a, ()>,
+}
+
+/// The guard of a try-lock, `None` when the lock is held. A poisoned lock is
+/// taken like everywhere in this store.
+fn try_guard<G>(locked: std::sync::TryLockResult<G>) -> Option<G> {
+    match locked {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// [`prune_oldest_terminal_gated`] without a terminal archive (test shorthand).
@@ -7815,6 +8409,7 @@ fn prune_oldest_terminal(
         None,
         None,
     )
+    .map_err(|e| e.error)
 }
 
 /// Backs `POST /v2/process-definitions/search`: every deployed version with
@@ -7866,6 +8461,9 @@ pub struct ReadStore {
     /// [`TERMINAL_CAPTURE_PACE_BATCHES`] batches, so a deep backlog is not
     /// walked after every batch (#4534).
     captures_pending_estimate: std::sync::atomic::AtomicUsize,
+    /// Where the last projected batch spent its time (#4571), read by the
+    /// exporter after each batch ([`Self::last_export_stages`]).
+    last_export_stages: Mutex<ExportStages>,
     pub(crate) conn: HeldMutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
@@ -7885,6 +8483,10 @@ pub struct ReadStore {
     /// sees a chunk half done, with rows in the history archive that the read
     /// model still holds, or deleted from the read model and not archived yet.
     prune_gate: std::sync::RwLock<()>,
+    /// The history hold in place, 0 for none (#4542): while it is set,
+    /// nothing outside the projection deletes history. Changed only under
+    /// [`Self::copy_barrier`]; read under the write lock or the prune gate.
+    pub(crate) history_hold: std::sync::atomic::AtomicU64,
     /// Engine deletions whose reconcile boot catch-up deferred (#3448): the
     /// boot tail was handed to the exporting-phase gate, so the suffix the
     /// engine state reflects has not replayed yet. Applied by
@@ -7924,6 +8526,9 @@ pub struct ReadStore {
     /// no path), which SQLite reports with an empty file name. Captured once
     /// so opening the search connection never takes the shared `conn` mutex.
     search_file: Option<String>,
+    /// The `-wal` file SQLite keeps for the shared connection ([`wal_file_for`]).
+    #[cfg(feature = "native")]
+    wal_file: Option<PathBuf>,
 }
 
 /// [`ReadStore::export_clock_tail`]'s snapshot (#4331).
@@ -7977,6 +8582,35 @@ fn prune_export_clock(tx: &rusqlite::Transaction<'_>, inserted: i64) -> rusqlite
     Ok(())
 }
 
+/// Where one projected batch spent its time (#4571), so a partition whose
+/// projection lags names the stage that grew. Read with
+/// [`ReadStore::last_export_stages`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportStages {
+    /// Waiting for the write lock and the shared connection (a prune or
+    /// capture hold, or a reader of the shared connection, holds them).
+    pub lock_wait: std::time::Duration,
+    /// Projecting the events inside the transaction.
+    pub apply: std::time::Duration,
+    /// Committing, including any WAL auto-checkpoint the commit runs.
+    pub commit: std::time::Duration,
+    /// The work after the commit: archive retractions, correlation
+    /// write-through and the published counters.
+    pub after: std::time::Duration,
+    /// Events in the batch.
+    pub events: usize,
+}
+
+/// The sizes of a store's write-ahead logs in bytes (#4571): a WAL that keeps
+/// growing makes every page lookup and checkpoint dearer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalBytes {
+    /// The read model's WAL.
+    pub read_model: u64,
+    /// The terminal archive's WAL.
+    pub archive: u64,
+}
+
 /// Result of projecting a batch of events into the read model.
 pub struct ExportOutcome {
     /// Keys of instances that made a *genuine* Active->terminal transition in
@@ -8002,6 +8636,28 @@ fn search_file_for(path: Option<&Path>, resolved: Option<&str>) -> Option<String
         return None;
     }
     resolved.filter(|file| !file.is_empty()).map(str::to_owned)
+}
+
+/// The `-wal` file of a store opened at `path`, or `None` when it is in
+/// memory. It lies beside the file SQLite `resolved`, which a `file:` URI only
+/// names (#4537). SQLite's name is absent when it is not UTF-8; `path` is then
+/// the name itself, unless it is a URI.
+#[cfg(feature = "native")]
+fn wal_file_for(path: Option<&Path>, resolved: Option<&str>) -> rusqlite::Result<Option<PathBuf>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let file = match resolved {
+        Some("") => return Ok(None),
+        Some(file) => Path::new(file),
+        None if path.to_string_lossy().starts_with("file:") => {
+            return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
+        }
+        None => path,
+    };
+    let mut wal = file.as_os_str().to_owned();
+    wal.push("-wal");
+    Ok(Some(wal.into()))
 }
 
 impl ReadStore {
@@ -8036,7 +8692,12 @@ impl ReadStore {
     /// migrations and is never destructively wiped) and its path is retained.
     fn open_inner(path: Option<&Path>, with_archive: bool) -> rusqlite::Result<Self> {
         let conn = backend::open_connection(path)?;
+        if path.is_some() {
+            backend::size_projection_cache(&conn)?;
+        }
         let search_file = search_file_for(path, conn.path());
+        #[cfg(feature = "native")]
+        let wal_file = wal_file_for(path, conn.path())?;
         let archive_path = match (with_archive, path) {
             (true, Some(p)) => {
                 let ap = Self::terminal_archive_path(p);
@@ -8051,6 +8712,7 @@ impl ReadStore {
             conn: HeldMutex::new("shared connection", conn),
             write_lock: HeldMutex::new("write lock", ()),
             prune_gate: std::sync::RwLock::new(()),
+            history_hold: std::sync::atomic::AtomicU64::new(0),
             deferred_deletions: Mutex::new(None),
             coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
@@ -8062,6 +8724,7 @@ impl ReadStore {
             batches_since_capture: std::sync::atomic::AtomicUsize::new(0),
             // Unknown until counted: a restart may have found a backlog.
             captures_pending_estimate: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            last_export_stages: Mutex::new(ExportStages::default()),
             read_pool: search_file.clone().map(|file| {
                 crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
             }),
@@ -8073,6 +8736,8 @@ impl ReadStore {
                 )
             }),
             search_file,
+            #[cfg(feature = "native")]
+            wal_file,
         };
         store.ensure_schema()?;
         // A persistent store whose schema already matched is opened without any
@@ -8088,6 +8753,7 @@ impl ReadStore {
         {
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             crate::query::resources::apply_indexes(&conn)?;
+            audit::adopt_journaled_at_open(&conn)?;
         }
         // One-time capture of any terminal history that predates the archive, so
         // it is durable from the first boot of this fix (issue #831).
@@ -8096,6 +8762,8 @@ impl ReadStore {
             store.backfill_fail_entries_from_archive();
             // #1948: finish any archive retraction a crash left queued.
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+            // Before the TEMP triggers below, which the change would drop.
+            backend::keep_temp_in_memory(&conn)?;
             // #4467: queue captures from the first write after open.
             if let Err(e) = ensure_terminal_capture(&conn) {
                 tracing::warn!(
@@ -8643,7 +9311,16 @@ impl ReadStore {
     /// How many journal events have already been durably projected. A boot
     /// catch-up replays only events at or after this offset.
     pub fn exported_position(&self) -> usize {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::exported_position_on(&self.conn.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// [`Self::exported_position`] without waiting: `None` while the
+    /// connection is in use, for example by a projection.
+    pub fn try_exported_position(&self) -> Option<usize> {
+        try_guard(self.conn.try_lock()).map(|conn| Self::exported_position_on(&conn))
+    }
+
+    fn exported_position_on(conn: &Connection) -> usize {
         let v: i64 = conn
             .query_row(
                 "SELECT v FROM meta WHERE k = 'exported_position'",
@@ -8652,6 +9329,39 @@ impl ReadStore {
             )
             .unwrap_or(0);
         v.max(0) as usize
+    }
+
+    /// [`Self::exported_position`], once everything projected up to it would
+    /// survive a power loss. The store commits without a sync
+    /// (`synchronous=NORMAL`), because a rewound projection is rebuilt from the
+    /// journal. Before the journal is compacted, use this position: the events
+    /// before it are gone afterwards (#4537).
+    #[cfg(feature = "native")]
+    pub fn sync_exported_position(&self) -> std::io::Result<usize> {
+        // The position first: the sync covers every commit before it.
+        let position = self.exported_position();
+        let Some(wal) = &self.wal_file else {
+            return Ok(position);
+        };
+        // A commit is in the WAL until a checkpoint, which syncs both files,
+        // has copied it. Only the WAL is opened here: closing a descriptor of
+        // the database file would drop this process's locks on it. The open
+        // connection keeps the WAL in place, so a missing one is an error.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(wal)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", wal.display())))?;
+        #[cfg(unix)]
+        if let Some(dir) = wal.parent() {
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(position)
     }
 
     /// The recorded export batches ending after journal position `after`, in
@@ -8988,6 +9698,11 @@ impl ReadStore {
             params![n as i64],
             |r| r.get(0),
         )?;
+        // #4207: the skipped events may have fired any join. A reseed plants
+        // the cursor from 0, over rows it already matched to the engine state.
+        if cursor > n as i64 {
+            drop_all_join_rows(&tx)?;
+        }
         // #4455 review: the cursor moved without a batch time, so no recorded
         // clock covers the skipped range. Re-anchor the clock coverage at the
         // new cursor in the same transaction, so a tail from it (a base copy
@@ -9142,8 +9857,9 @@ impl ReadStore {
     /// Runs up to `max_holds` bounded terminal-capture holds (#4467), taking
     /// and releasing the write lock around each one, so a large instance
     /// history never holds it for longer than one hold. The holds run on their
-    /// own connection ([`CaptureConnection`], #4515), so they neither block
-    /// readers of `conn` nor expire the projection's prepared statements.
+    /// own connection ([`CaptureConnection`], #4515), so they do not expire the
+    /// projection's prepared statements, and they block readers of `conn` only
+    /// for the small commit of each hold's progress (#4571).
     /// Returns whether capture work is left. A no-op without an archive.
     pub fn drain_terminal_captures(&self, max_holds: usize) -> rusqlite::Result<bool> {
         let Some(archive) = self.archive_path.as_deref() else {
@@ -9167,7 +9883,9 @@ impl ReadStore {
                 Some(c) => c,
                 None => CaptureConnection::open(path, archive)?,
             };
-            let held = capture_attached_hold(&capture.conn, TERMINAL_CAPTURE_HOLD_ROWS);
+            // Lock order: write lock, capture connection, shared connection.
+            let held =
+                capture_attached_hold(&capture.conn, Some(&self.conn), TERMINAL_CAPTURE_HOLD_ROWS);
             // Keep the connection only while it is known good: after an error
             // the next hold starts from a fresh one.
             if held.is_ok() {
@@ -9177,10 +9895,33 @@ impl ReadStore {
         })
     }
 
+    /// Where the last projected batch spent its time (#4571).
+    pub fn last_export_stages(&self) -> ExportStages {
+        *self
+            .last_export_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The current sizes of the store's write-ahead logs (#4571): one `stat`
+    /// per file, `0` for a file that is absent or for an in-memory store.
+    pub fn wal_bytes(&self) -> WalBytes {
+        let wal = |db: Option<&Path>| {
+            db.map_or(0, |db| {
+                let mut wal = db.as_os_str().to_owned();
+                wal.push("-wal");
+                std::fs::metadata(wal).map_or(0, |m| m.len())
+            })
+        };
+        WalBytes {
+            read_model: wal(self.path.as_deref()),
+            archive: wal(self.archive_path.as_deref()),
+        }
+    }
+
     /// Runs one capture hold if enough work waits to be worth its fixed cost
-    /// (#4534). Every hold costs an archive fsync and, because it commits on
-    /// its own connection, empties the projection connection's page cache;
-    /// paying that per exported batch halved export throughput. The exporter
+    /// (#4534). Every hold costs an archive fsync; paying that per exported
+    /// batch halved export throughput. The exporter
     /// calls this after each [`Self::export_at_deferring_capture`]:
     ///
     /// - keeping up (`behind == false`): a hold runs once it can fill itself
@@ -9328,8 +10069,12 @@ impl ReadStore {
         // (see `write_lock`) so the two WAL writers never race SQLite's lock and
         // trip `database is locked`; this is a cheap uncontended lock on the
         // common path (pruner idle) and a short wait when the pruner is active.
+        let started = crate::hold::Timer::start();
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_wait = started.elapsed();
+        let locked = crate::hold::Timer::start();
+        let mut commit = std::time::Duration::ZERO;
         // #1948: a deletion removes the live rows at its own LOG POSITION (so a
         // descendant projected earlier in this batch is reached through its
         // still-present parent) and queues the resolved tree in the
@@ -9357,8 +10102,18 @@ impl ReadStore {
         // would leave a `DONE` capture stale, and eviction would accept it.
         let result = match enqueue.then(|| ensure_terminal_capture(&conn)) {
             Some(Err(e)) => Err(e),
-            _ => Self::export_in(&mut conn, base, events, archived, enqueue, now_ms),
+            _ => Self::export_in(
+                &mut conn,
+                base,
+                events,
+                archived,
+                enqueue,
+                now_ms,
+                &mut commit,
+            ),
         };
+        let apply = locked.elapsed().saturating_sub(commit);
+        let projected = crate::hold::Timer::start();
         if archived {
             detach_archive(&conn);
         }
@@ -9406,6 +10161,17 @@ impl ReadStore {
                  (#2147); retried on the next export"
             );
         }
+        let stages = ExportStages {
+            lock_wait,
+            apply,
+            commit,
+            after: projected.elapsed(),
+            events: events.len(),
+        };
+        *self
+            .last_export_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = stages;
         // #4467: the capture of newly terminal instances (issue #831: their
         // audit history must survive a below-floor snapshot reprojection) was
         // queued durably by the projection. The caller copies it in bounded
@@ -9428,6 +10194,7 @@ impl ReadStore {
         archived: bool,
         enqueue: bool,
         now: u64,
+        commit_time: &mut std::time::Duration,
     ) -> rusqlite::Result<(Vec<Key>, i64)> {
         let tx = conn.transaction()?;
         let mut terminal_keys = Vec::new();
@@ -9454,6 +10221,7 @@ impl ReadStore {
                 "read-model export batch starts beyond the cursor; appending it \
                  at the cursor so no event is dropped (#3611)"
             );
+            drop_all_join_rows(&tx)?;
         }
         let events = events.get(window.skip..).unwrap_or(&[]);
         let base = window.from as i64;
@@ -9548,7 +10316,9 @@ impl ReadStore {
                 prune_export_clock(&tx, inserted as i64)?;
             }
         }
+        let committing = crate::hold::Timer::start();
         tx.commit()?;
+        *commit_time = committing.elapsed();
         Ok((terminal_keys, inflight_delta))
     }
 
@@ -10402,6 +11172,17 @@ impl ReadStore {
         }
     }
 
+    /// [`Self::copy_barrier`] without waiting: `None` while one of the writers
+    /// it stops is running.
+    pub fn try_copy_barrier(&self) -> Option<CopyBarrier<'_>> {
+        let gate = try_guard(self.prune_gate.try_write())?;
+        let write = try_guard(self.write_lock.try_lock())?;
+        Some(CopyBarrier {
+            _write: write,
+            _gate: gate,
+        })
+    }
+
     #[cfg(feature = "native")]
     pub fn prune_terminal_instances(
         &self,
@@ -10422,6 +11203,9 @@ impl ReadStore {
         // Main-connection writers serialize through `write_lock` before
         // `conn` (#2921 review), so they never contend with the pruner.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.retention_held() {
+            return Ok(EvictionSummary::default());
+        }
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let del_limit: i64 = if max_delete == 0 {
             -1
@@ -10516,6 +11300,11 @@ impl ReadStore {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Whether a history hold keeps retention from deleting (#4542).
+    fn retention_held(&self) -> bool {
+        self.history_hold.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
     /// The shard's database file (`None` for an in-memory store).
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -10594,6 +11383,9 @@ impl ReadStore {
             // runs outside it so it never blocks the exporter (#1781).
             let evicted = {
                 let _gate = self.prune_gate.read().unwrap_or_else(|e| e.into_inner());
+                if self.retention_held() {
+                    break;
+                }
                 match prune_oldest_terminal_gated(
                     conn,
                     want,
@@ -10606,7 +11398,8 @@ impl ReadStore {
                     Ok(evicted) => evicted,
                     // Earlier chunks of this pass are committed: report them
                     // with the error so the caller still records them.
-                    Err(error) => {
+                    Err(PrunePassError { committed, error }) => {
+                        total.merge(committed);
                         return Err(PrunePassError {
                             committed: total,
                             error,
@@ -10630,14 +11423,10 @@ impl ReadStore {
     /// An O(1) `stat`; cheap enough for the pruner's per-wake gate.
     #[cfg(feature = "native")]
     fn wal_len_bytes(&self) -> u64 {
-        let Some(path) = self.path.as_ref() else {
+        let Some(wal) = &self.wal_file else {
             return 0;
         };
-        let mut wal = path.clone().into_os_string();
-        wal.push("-wal");
-        std::fs::metadata(std::path::PathBuf::from(wal))
-            .map(|m| m.len())
-            .unwrap_or(0)
+        std::fs::metadata(wal).map_or(0, |m| m.len())
     }
 
     /// Size-gated WAL checkpoint, run once per pruner wake on the pruner's own
@@ -10664,7 +11453,10 @@ impl ReadStore {
         if self.wal_len_bytes() < threshold {
             return false;
         }
-        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _write = self
+            .write_lock
+            .lock_yielding()
+            .unwrap_or_else(|e| e.into_inner());
         truncate_wal_fail_fast(conn);
         true
     }
@@ -11426,6 +12218,11 @@ impl ReadStore {
             CorrelationGcStore::Archive => "terminal_archive",
         };
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(store, CorrelationGcStore::Live) && self.retention_held() {
+            // Collected by a later cycle; the live copy vetoes the archived
+            // delete until then.
+            return Ok((0, 0, after));
+        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // #4467 review: attaching the archive turns automatic checkpoints off
         // on the whole connection, so attach it only for the archive pass; the
@@ -11735,6 +12532,9 @@ impl ReadStore {
             // Lock order: write_lock -> conn -> SQLite, like every other
             // main-connection writer (#2921).
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.retention_held() {
+                break;
+            }
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
             for key in chunk {
@@ -13848,6 +14648,10 @@ fn definition_element_rows(
                 nanobpmn_engine_core::AdHocToolKind::ScriptTask { .. } => "SCRIPT_TASK",
                 nanobpmn_engine_core::AdHocToolKind::CallActivity { .. } => "CALL_ACTIVITY",
                 nanobpmn_engine_core::AdHocToolKind::SubProcess { .. } => "SUB_PROCESS",
+                // An end event cannot be a tool, so the throw is intermediate.
+                nanobpmn_engine_core::AdHocToolKind::CompensationThrow { .. } => {
+                    "INTERMEDIATE_THROW_EVENT"
+                }
                 nanobpmn_engine_core::AdHocToolKind::Other => "UNKNOWN",
             };
             let name = (!tool.name.is_empty()).then(|| tool.name.clone());
@@ -13871,7 +14675,7 @@ fn definition_element_rows(
 /// `element_type` column moves: keys, states, dates and `exported_position`
 /// are untouched, so no reprojection is needed.
 fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
-    let started = std::time::Instant::now();
+    let started = crate::hold::Timer::start();
     tracing::info!("read-model migration: retyping legacy ad-hoc containers (schema v37)");
     let postfix = nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX;
     let definitions = conn.execute(
@@ -15704,6 +16508,8 @@ fn project_engine_state_rows(
     // 0) Deletion tombstones (#2278), so a deploy record replayed after the
     //    reseed cannot resurrect a version the engine already deleted.
     insert_deletion_tombstones(tx, state.deleted_resources.keys().copied())?;
+    // 0a) Tokens parked at a join (#4207).
+    reconcile_join_waiting_flows(tx, state)?;
     // 0b) A marker-published unit still staging (#2423): its records project
     //     on the commit marker the journal tail may still carry. The snapshot's
     //     buffer is the whole unit, so it REPLACES any rows this store already
@@ -15899,8 +16705,8 @@ fn project_engine_state_rows(
     // tokens but never activated, so it has no element-instance record (Zeebe
     // rejects the `ACTIVATE_ELEMENT` command): skip it here, or recovery would
     // resurrect an ACTIVE row the event stream never wrote — and the projector
-    // ignores `ParallelJoinReset`, so the row would stay ACTIVE even after the
-    // join is torn down.
+    // closes no element-instance row on `ParallelJoinReset`, so the row would
+    // stay ACTIVE even after the join is torn down.
     for inst in state.instances.values() {
         for (eik, element_id) in &inst.active {
             if inst.parked_joins.contains(eik) {
@@ -19154,7 +19960,14 @@ fn project_event(
                 flow_id.as_deref(),
                 FlowOrigin::Current,
             )?;
+            if let Some(flow_id) = flow_id {
+                remember_take(tx, *instance_key, flow_id, position)?;
+            }
         }
+        Event::ParallelJoinTokenArrived { .. }
+        | Event::ParallelJoinOpened { .. }
+        | Event::ParallelJoinFired { .. }
+        | Event::ParallelJoinReset { .. } => project_join_event(tx, event, position)?,
         Event::IncidentResolved {
             incident_key,
             instance_key,
@@ -19566,6 +20379,7 @@ fn project_event(
             target_process_id,
             target_process_definition_key,
             element_mappings,
+            join_scoped,
             ..
         } => {
             // Re-home the read model onto the target definition, mirroring the
@@ -19595,6 +20409,16 @@ fn project_event(
                         )),
                     )
                 })?;
+
+            // 0) Re-stamp the flows parked at a join with the target (#4207).
+            migrate_join_waiting_flows(
+                tx,
+                *instance_key,
+                target_process_id,
+                &target_key_str,
+                element_mappings,
+                *join_scoped,
+            )?;
 
             // 1) Re-point the instance row itself.
             tx.cexecute(
@@ -19901,10 +20725,6 @@ fn project_event(
         | Event::MultiInstanceCompletionConditionFulfilled { .. }
         | Event::MultiInstanceChildCompleted { .. }
         | Event::MultiInstanceCompleted { .. }
-        | Event::ParallelJoinFired { .. }
-        | Event::ParallelJoinOpened { .. }
-        | Event::ParallelJoinReset { .. }
-        | Event::ParallelJoinTokenArrived { .. }
         | Event::ProcessInstanceTerminating { .. }
         | Event::ProcessStartTimerArmed { .. }
         | Event::ProcessStartTimerFired { .. }
@@ -21912,6 +22732,7 @@ pub(crate) mod writability_tests {
             conn.execute_batch(
                 "DROP INDEX IF EXISTS qx_jobs_last_update;
                  DROP INDEX IF EXISTS qx_jobs_closed_last_update;
+                 DROP INDEX IF EXISTS qx_jobs_type_last_update;
                  DROP INDEX IF EXISTS idx_jobs_archivable;
                  ALTER TABLE jobs DROP COLUMN last_event_identity_ms;
                  ALTER TABLE jobs DROP COLUMN last_update_ms;
@@ -28786,6 +29607,74 @@ mod definition_xml_tests {
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
     }
 
+    /// #4571: one batch deletes in several holds, each its own transaction. A
+    /// failure in a later hold must report the evictions of the earlier ones:
+    /// their rows are gone for good.
+    #[test]
+    fn a_failed_eviction_hold_reports_the_holds_already_committed() {
+        const HOLD: u64 = super::EVICT_HOLD_INSTANCES as u64;
+        const INSTANCES: u64 = 2 * HOLD + 1;
+        for archived in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "rm-4571-partial-{archived}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+            for k in 1..=INSTANCES {
+                seed_terminal_with_children(&store, k);
+            }
+            // Seeds the counter, so the prune has to reconcile it.
+            assert_eq!(store.instance_count(), INSTANCES as usize);
+            let mut conn = store.prune_connection().unwrap().expect("file-backed");
+            // Fails the DELETE of an instance in the middle of the second hold.
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_evict BEFORE DELETE ON main.process_instances \
+                 WHEN OLD.key = {} BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                HOLD + HOLD / 2
+            ))
+            .unwrap();
+            let mut hook = |_: &[String]| -> std::io::Result<()> { Ok(()) };
+            let hook: Option<super::ArchiveHook<'_, '_>> =
+                if archived { Some(&mut hook) } else { None };
+            let batch = INSTANCES as usize;
+            let err = store
+                .adaptive_prune_once(&mut conn, 1, 1, batch, batch, hook)
+                .unwrap_err();
+            assert!(err.to_string().contains("injected"), "{err}");
+            assert_eq!(err.committed.count, HOLD as usize, "archived: {archived}");
+            assert_eq!((err.committed.min_key, err.committed.max_key), (1, HOLD));
+
+            // The failed hold rolled back whole, and the third never ran.
+            let left: (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), MIN(key), MAX(key) FROM process_instances",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let kept = (INSTANCES - HOLD) as i64;
+            assert_eq!(left, (kept, HOLD as i64 + 1, INSTANCES as i64));
+            assert!(rows_left_for(&store, HOLD).is_empty());
+            assert!(rows_left_for(&store, HOLD + 1).contains(&"variables"));
+            let counted: (i64, i64) = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT n, t FROM temp.nano_active_count", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(counted, (0, kept), "archived: {archived}");
+            assert_eq!(store.instance_count(), kept as usize);
+            drop(conn);
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn archive_records_stream_in_byte_capped_sub_batches() {
         // #1781: an eviction batch must not materialise all its records at
@@ -28824,6 +29713,127 @@ mod definition_xml_tests {
             assert!(calls.iter().all(|(_, b)| *b <= cap), "{calls:?}");
         }
         assert_eq!(calls.len(), 2);
+    }
+
+    /// #4571: the projection waits for at most one bounded eviction hold, not
+    /// for the pruner's whole batch. A deep batch held the write lock for over
+    /// a second, and one partition's new tasks were not searchable meanwhile.
+    #[test]
+    fn a_waiting_projection_goes_before_the_rest_of_a_prune_batch() {
+        const INSTANCES: usize = 3 * super::EVICT_HOLD_INSTANCES;
+        for archived in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "rm-4571-{archived}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+            for k in 1..=INSTANCES as u64 {
+                seed_terminal_with_children(&store, k);
+            }
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            let left = std::thread::scope(|s| {
+                let blocked_on = |n: usize, lock: &dyn Fn() -> usize| {
+                    while lock() < n {
+                        std::thread::yield_now();
+                    }
+                };
+                let conn_blocked = store.conn.blocked();
+                let write_blocked = store.write_lock.blocked();
+                // An eviction hold takes the write lock, then `conn`: holding
+                // `conn` stops the pruner inside its first hold.
+                let held = store.conn.lock().unwrap();
+                let (store, conn) = (&store, &mut conn);
+                let pruner = s.spawn(move || {
+                    let mut hook = |_: &[String]| -> std::io::Result<()> { Ok(()) };
+                    let hook: Option<super::ArchiveHook<'_, '_>> =
+                        if archived { Some(&mut hook) } else { None };
+                    super::prune_oldest_terminal_gated(
+                        conn,
+                        INSTANCES,
+                        hook,
+                        &store.write_lock,
+                        usize::MAX,
+                        None,
+                        Some(&store.conn),
+                    )
+                    .unwrap()
+                });
+                blocked_on(conn_blocked + 1, &|| store.conn.blocked());
+                let projection = s.spawn(move || {
+                    let _write = store.write_lock.lock().unwrap();
+                    store.instance_count()
+                });
+                blocked_on(write_blocked + 1, &|| store.write_lock.blocked());
+                drop(held);
+                let left = projection.join().unwrap();
+                assert_eq!(pruner.join().unwrap().count, INSTANCES);
+                left
+            });
+            assert!(
+                left >= INSTANCES - super::EVICT_HOLD_INSTANCES,
+                "the projection waited until only {left} of {INSTANCES} were left \
+                 (archived: {archived})"
+            );
+            drop(conn);
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4571: each batch reports where its projection spent its time, so a
+    /// lagging partition names the stage: here a held write lock shows up as
+    /// lock wait, and the batch's events and WAL are reported.
+    #[test]
+    fn an_export_reports_its_stages_and_wal_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "rm-4571-stages-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+        let held = std::time::Duration::from_millis(60);
+        let created = |instance_key| Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 1,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 1,
+            version: 1,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let events = [created(1), created(2)];
+        let refs: Vec<&Event> = events.iter().collect();
+        std::thread::scope(|s| {
+            let write = store.write_lock.lock().unwrap();
+            let before = store.write_lock.blocked();
+            let export = s.spawn(|| store.export_at_deferring_capture(None, &refs).unwrap());
+            while store.write_lock.blocked() == before {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(held);
+            drop(write);
+            export.join().unwrap();
+        });
+        let stages = store.last_export_stages();
+        assert_eq!(stages.events, 2);
+        assert!(
+            stages.lock_wait >= held,
+            "the held write lock is lock wait: {stages:?}"
+        );
+        assert!(
+            store.wal_bytes().read_model > 0,
+            "the projection wrote the WAL"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -32712,6 +33722,29 @@ mod element_instance_tests {
         );
     }
 
+    /// #633: a compensation throw run as an ad-hoc tool is pruned from the
+    /// executable graph, so its type comes from the container's catalog.
+    #[test]
+    fn an_adhoc_compensation_throw_tool_is_an_intermediate_throw_event() {
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+              <bpmn:process id="p">
+                <bpmn:startEvent id="s" />
+                <bpmn:adHocSubProcess id="host">
+                  <bpmn:userTask id="A" />
+                  <bpmn:intermediateThrowEvent id="T"><bpmn:compensateEventDefinition /></bpmn:intermediateThrowEvent>
+                </bpmn:adHocSubProcess>
+                <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" />
+              </bpmn:process>
+            </bpmn:definitions>"#,
+        )
+        .unwrap()
+        .remove(0);
+        let rows = super::definition_element_rows(&def);
+        let throw = rows.iter().find(|(id, ..)| id == "T").unwrap();
+        assert_eq!(throw.1, "INTERMEDIATE_THROW_EVENT");
+    }
+
     /// #1173: `ElementKind::EscalationThrowEvent` likewise covers both the
     /// `<intermediateThrowEvent>` and `<endEvent>` escalation-throw flavours,
     /// disambiguated purely by outgoing-flow emptiness. The read model must
@@ -33806,13 +34839,15 @@ mod element_instance_tests {
         assert_eq!(inst.version, 3);
     }
 
-    /// #2704 (R9048): a taken flow is stamped with the process the instance
-    /// ran under when it took it, and a migration changes no stamp, not even
-    /// on the flows still waiting at a join (the accepted Camunda difference,
-    /// #4207). A flow taken after the migration is stamped with the target; a
-    /// flow taken again after the migration keeps its first, known stamp.
+    /// #2704 (R9048), #4207: a taken flow is stamped with the process the
+    /// instance ran under when it took it. A migration re-stamps only the
+    /// flows a token is still parked at a join over with the target (Zeebe
+    /// re-takes them under the target); a flow whose join token was consumed,
+    /// or that parked no token, keeps its stamp. A flow taken after the
+    /// migration is stamped with the target; a flow taken again keeps its
+    /// known stamp.
     #[test]
-    fn migration_keeps_every_flow_origin() {
+    fn migration_restamps_only_join_waiting_flows() {
         let store = ReadStore::open(None).unwrap();
         let target = ProcessBuilder::new("p2")
             .start_event("s2")
@@ -33851,6 +34886,22 @@ mod element_instance_tests {
                     }),
                 },
                 &flow("b", "join", None),
+                // A token parked at `join3` and consumed by its firing.
+                &flow("c", "join3", Some("f_c")),
+                &Event::ParallelJoinTokenArrived {
+                    instance_key: INST,
+                    element_id: "join3".to_string(),
+                    scope: Some(0),
+                    flow: Some(nanobpmn_engine_core::IncomingFlow {
+                        from: "c".to_string(),
+                        ordinal: 0,
+                    }),
+                },
+                &Event::ParallelJoinFired {
+                    instance_key: INST,
+                    element_id: "join3".to_string(),
+                    scope: Some(0),
+                },
             ])
             .unwrap();
         let origins = |store: &ReadStore| -> Vec<(String, String)> {
@@ -33869,7 +34920,12 @@ mod element_instance_tests {
             v
         };
         let pair = |f: &str, p: &str| (f.to_string(), p.to_string());
-        let before = vec![pair("b->join", "p"), pair("f_a", "p"), pair("f_start", "p")];
+        let before = vec![
+            pair("b->join", "p"),
+            pair("f_a", "p"),
+            pair("f_c", "p"),
+            pair("f_start", "p"),
+        ];
         assert_eq!(origins(&store), before);
         store
             .export(&[&Event::ProcessInstanceMigrated {
@@ -33885,7 +34941,17 @@ mod element_instance_tests {
                 compensation_migrated: true,
             }])
             .unwrap();
-        assert_eq!(origins(&store), before, "a migration changes no stamp");
+        let migrated = vec![
+            pair("b->join", "p"),
+            pair("f_a", "p2"),
+            pair("f_c", "p"),
+            pair("f_start", "p"),
+        ];
+        assert_eq!(
+            origins(&store),
+            migrated,
+            "only the flow parked at the open join moves to the target"
+        );
         // Retaking a flow (by id and by legacy pair) keeps its known stamp;
         // a new flow is stamped with the target.
         store
@@ -33895,10 +34961,943 @@ mod element_instance_tests {
                 &flow("join2", "e2", Some("f_after")),
             ])
             .unwrap();
-        let mut after = before.clone();
+        let mut after = migrated.clone();
         after.push(pair("f_after", "p2"));
         after.sort();
         assert_eq!(origins(&store), after);
+        // The parked token was remapped onto `join2`: a second migration
+        // still re-stamps its flow, and once the join fires none does.
+        let migrate = |to: &str, mappings: Vec<(String, String)>| Event::ProcessInstanceMigrated {
+            instance_key: INST,
+            target_process_id: to.to_string(),
+            target_process_definition_key: 600,
+            element_mappings: mappings,
+            migrated_flow_scopes: vec![],
+            subscriptions: vec![],
+            child_instances: vec![],
+            join_scoped: true,
+            compensation_subscriptions: vec![],
+            compensation_migrated: true,
+        };
+        store.export(&[&migrate("p3", vec![])]).unwrap();
+        assert!(origins(&store).contains(&pair("f_a", "p3")));
+        store
+            .export(&[
+                &Event::ParallelJoinFired {
+                    instance_key: INST,
+                    element_id: "join2".to_string(),
+                    scope: Some(0),
+                },
+                &migrate("p4", vec![]),
+            ])
+            .unwrap();
+        assert!(
+            origins(&store).contains(&pair("f_a", "p3")),
+            "a fired join keeps no token"
+        );
+    }
+
+    /// #4207: a join reset (its scope torn down) drops the parked tokens, so
+    /// a later migration re-stamps none of their flows.
+    #[test]
+    fn a_reset_join_parks_no_flow_for_migration() {
+        let store = ReadStore::open(None).unwrap();
+        let arrival = Event::ParallelJoinTokenArrived {
+            instance_key: INST,
+            element_id: "join".to_string(),
+            scope: Some(0),
+            flow: Some(nanobpmn_engine_core::IncomingFlow {
+                from: "a".to_string(),
+                ordinal: 0,
+            }),
+        };
+        store
+            .export(&[
+                &deploy(),
+                &created(),
+                &Event::SequenceFlowTaken {
+                    instance_key: INST,
+                    from: "a".to_string(),
+                    to: "join".to_string(),
+                    flow_id: Some("f_a".to_string()),
+                },
+                &arrival,
+                &Event::ParallelJoinReset {
+                    instance_key: INST,
+                    element_id: "join".to_string(),
+                    scope: Some(0),
+                },
+                &Event::ProcessInstanceMigrated {
+                    instance_key: INST,
+                    target_process_id: "p".to_string(),
+                    target_process_definition_key: DEF_KEY,
+                    element_mappings: vec![],
+                    migrated_flow_scopes: vec![],
+                    subscriptions: vec![],
+                    child_instances: vec![],
+                    join_scoped: true,
+                    compensation_subscriptions: vec![],
+                    compensation_migrated: true,
+                },
+            ])
+            .unwrap();
+        let rows: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM join_waiting_flows", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    const JOIN_TARGET_KEY: u64 = 600;
+
+    /// Deploys the migration target, holding every element the join tests map
+    /// onto.
+    fn join_target() -> Event {
+        let def = ProcessBuilder::new("target")
+            .start_event("s2")
+            .parallel_gateway("x")
+            .parallel_gateway("join2")
+            .end_event("e2")
+            .connect("s2", "x")
+            .connect("x", "join2")
+            .connect("join2", "e2")
+            .build()
+            .unwrap();
+        Event::ProcessDeployed {
+            deployment_key: 2,
+            process_definition_key: JOIN_TARGET_KEY,
+            version: 1,
+            process: def,
+        }
+    }
+
+    fn join_take(instance_key: Key, from: &str, to: &str, id: &str) -> Event {
+        Event::SequenceFlowTaken {
+            instance_key,
+            from: from.to_string(),
+            to: to.to_string(),
+            flow_id: Some(id.to_string()),
+        }
+    }
+
+    fn join_arrival(from: &str, to: &str, ordinal: usize) -> Event {
+        Event::ParallelJoinTokenArrived {
+            instance_key: INST,
+            element_id: to.to_string(),
+            scope: Some(0),
+            flow: Some(nanobpmn_engine_core::IncomingFlow {
+                from: from.to_string(),
+                ordinal,
+            }),
+        }
+    }
+
+    fn join_fired(join: &str) -> Event {
+        Event::ParallelJoinFired {
+            instance_key: INST,
+            element_id: join.to_string(),
+            scope: Some(0),
+        }
+    }
+
+    fn join_migrated(instance_key: Key, to: &str, mappings: &[(&str, &str)]) -> Event {
+        Event::ProcessInstanceMigrated {
+            instance_key,
+            target_process_id: to.to_string(),
+            target_process_definition_key: JOIN_TARGET_KEY,
+            element_mappings: mappings
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            migrated_flow_scopes: vec![],
+            subscriptions: vec![],
+            child_instances: vec![],
+            join_scoped: true,
+            compensation_subscriptions: vec![],
+            compensation_migrated: true,
+        }
+    }
+
+    /// The process each taken flow (by id) is stamped with.
+    fn flow_stamps(store: &ReadStore) -> std::collections::BTreeMap<String, String> {
+        store
+            .sequence_flow_ids_taken(INST)
+            .into_iter()
+            .map(|t| (t.flow, t.process_definition_id))
+            .collect()
+    }
+
+    /// #4207 review: a consumed flow that shares its endpoints with a parked
+    /// one keeps its stamp: the parked token names the exact flow it took.
+    #[test]
+    fn migration_keeps_a_consumed_flow_sharing_the_parked_flows_endpoints() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_A"),
+                &join_arrival("a", "join", 0),
+                &join_fired("join"),
+                &join_migrated(INST, "B", &[]),
+                &join_take(INST, "a", "join", "f_B"),
+                &join_arrival("a", "join", 0),
+                &join_migrated(INST, "C", &[]),
+            ])
+            .unwrap();
+        let stamps = flow_stamps(&store);
+        assert_eq!(stamps["f_A"], "p", "consumed before the migrations");
+        assert_eq!(stamps["f_B"], "C");
+    }
+
+    /// #4207 review: two waiting flows a migration maps onto one slot both
+    /// stay parked, so a second migration moves both; a firing still consumes
+    /// one token per slot, the longest parked first.
+    #[test]
+    fn slots_merged_by_a_migration_keep_every_taken_flow() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_a"),
+                &join_arrival("a", "join", 0),
+                &join_take(INST, "b", "join", "f_b"),
+                &join_arrival("b", "join", 0),
+                &join_migrated(INST, "B", &[("a", "x"), ("b", "x")]),
+                &join_migrated(INST, "C", &[]),
+            ])
+            .unwrap();
+        let stamps = flow_stamps(&store);
+        assert_eq!((&*stamps["f_a"], &*stamps["f_b"]), ("C", "C"));
+        store
+            .export(&[&join_fired("join"), &join_migrated(INST, "D", &[])])
+            .unwrap();
+        let stamps = flow_stamps(&store);
+        assert_eq!((&*stamps["f_a"], &*stamps["f_b"]), ("C", "D"));
+    }
+
+    /// #4207 review: tokens interleaved in one slot (`f_a, f_b, f_a`) are
+    /// consumed in arrival order, so two firings leave the second `f_a` parked
+    /// and `f_b` consumed. A carrying reseed keeps that order.
+    #[test]
+    fn interleaved_arrivals_are_consumed_in_arrival_order() {
+        for reseed in [false, true] {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .export(&[
+                    &deploy(),
+                    &join_target(),
+                    &created(),
+                    &join_take(INST, "a", "join", "f_a"),
+                    &join_arrival("a", "join", 0),
+                    &join_take(INST, "b", "join", "f_b"),
+                    &join_arrival("b", "join", 0),
+                    &join_take(INST, "a", "join", "f_a"),
+                    &join_arrival("a", "join", 0),
+                    &join_migrated(INST, "B", &[("a", "x"), ("b", "x")]),
+                ])
+                .unwrap();
+            if reseed {
+                store.reset_for_reseed().unwrap();
+                store.export(&[&join_target(), &created()]).unwrap();
+            }
+            store
+                .export(&[
+                    &join_fired("join"),
+                    &join_fired("join"),
+                    &join_migrated(INST, "C", &[]),
+                ])
+                .unwrap();
+            let stamps = flow_stamps(&store);
+            assert_eq!(
+                (&*stamps["f_a"], &*stamps["f_b"]),
+                ("C", "B"),
+                "reseed={reseed}"
+            );
+        }
+    }
+
+    /// #4207 review: the reseed restarts journal positions, so it re-keys
+    /// carried tokens below them, in order; a later arrival parks behind,
+    /// keyed by its position.
+    #[test]
+    fn reseed_keeps_parked_token_sequence_keys() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_1"),
+                &join_arrival("a", "join", 0),
+                &join_take(INST, "a", "join", "f_2"),
+                &join_arrival("a", "join", 0),
+                &join_fired("join"),
+            ])
+            .unwrap();
+        let seqs = |store: &ReadStore| -> Vec<i64> {
+            let conn = store.conn.lock().unwrap();
+            crate::store::JoinWaitingRow::load(&conn, None)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.token_seq)
+                .collect()
+        };
+        assert_eq!(seqs(&store), vec![7], "keyed by its arrival position");
+        store.reset_for_reseed().unwrap();
+        assert_eq!(
+            seqs(&store),
+            vec![-1],
+            "the reseed re-keys it below every restarted position"
+        );
+        store
+            .export(&[
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_3"),
+                &join_arrival("a", "join", 0),
+            ])
+            .unwrap();
+        assert_eq!(seqs(&store), vec![-1, 4]);
+    }
+
+    fn parked_tokens(store: &ReadStore) -> Vec<(i64, String, String)> {
+        let conn = store.conn.lock().unwrap();
+        crate::store::JoinWaitingRow::load(&conn, None)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.scope, r.join, r.taken_flow_id))
+            .collect()
+    }
+
+    /// `event`, a join event, with its scope replaced.
+    fn in_scope(mut event: Event, to: Option<Key>) -> Event {
+        match &mut event {
+            Event::ParallelJoinTokenArrived { scope, .. }
+            | Event::ParallelJoinOpened { scope, .. }
+            | Event::ParallelJoinFired { scope, .. }
+            | Event::ParallelJoinReset { scope, .. } => *scope = to,
+            other => panic!("not a join event: {other:?}"),
+        }
+        event
+    }
+
+    fn join_opened(join: &str, key: Key) -> Event {
+        Event::ParallelJoinOpened {
+            instance_key: INST,
+            element_instance_key: key,
+            element_id: join.to_string(),
+            scope: Some(0),
+        }
+    }
+
+    /// A store holding one token at `join` in each of scopes 10 and 20, and
+    /// one at `other`.
+    fn store_with_parked_tokens() -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_10"),
+                &in_scope(join_arrival("a", "join", 0), Some(10)),
+                &in_scope(join_opened("join", 9001), Some(10)),
+                &join_take(INST, "a", "join", "f_20"),
+                &in_scope(join_arrival("a", "join", 0), Some(20)),
+                &in_scope(join_opened("join", 9002), Some(20)),
+                &join_take(INST, "b", "other", "f_o"),
+                &join_arrival("b", "other", 0),
+            ])
+            .unwrap();
+        assert_eq!(parked_tokens(&store).len(), 3);
+        store
+    }
+
+    /// #4207 (R9305): a legacy join event names no scope, so it is unknown
+    /// which tokens of the element it concerns: each kind drops the element's
+    /// rows in every scope, parks nothing, and leaves other joins alone.
+    #[test]
+    fn a_scopeless_join_event_drops_the_joins_parked_tokens() {
+        let reset = Event::ParallelJoinReset {
+            instance_key: INST,
+            element_id: "join".to_string(),
+            scope: None,
+        };
+        for legacy in [
+            join_arrival("a", "join", 0),
+            join_opened("join", 9003),
+            join_fired("join"),
+            reset,
+        ] {
+            let legacy = in_scope(legacy, None);
+            let store = store_with_parked_tokens();
+            store
+                .export(&[&join_take(INST, "a", "join", "f_legacy"), &legacy])
+                .unwrap();
+            assert_eq!(
+                parked_tokens(&store),
+                vec![(0, "other".to_string(), "f_o".to_string())],
+                "{legacy:?}"
+            );
+            store.export(&[&join_migrated(INST, "B", &[])]).unwrap();
+            let stamps = flow_stamps(&store);
+            assert_eq!(stamps["f_o"], "B", "{legacy:?}");
+            for flow in ["f_10", "f_20", "f_legacy"] {
+                assert_eq!(stamps[flow], "p", "{flow} after {legacy:?}");
+            }
+        }
+    }
+
+    /// #4207 (R9305): a legacy migration merged an element's joins across
+    /// scopes, so it drops the instance's rows and re-stamps no flow, nor does
+    /// a later migration.
+    #[test]
+    fn a_legacy_migration_drops_the_parked_tokens() {
+        let store = store_with_parked_tokens();
+        let mut legacy = join_migrated(INST, "B", &[]);
+        if let Event::ProcessInstanceMigrated { join_scoped, .. } = &mut legacy {
+            *join_scoped = false;
+        }
+        store.export(&[&legacy]).unwrap();
+        assert_eq!(parked_tokens(&store), vec![]);
+        store.export(&[&join_migrated(INST, "C", &[])]).unwrap();
+        assert!(flow_stamps(&store).values().all(|process| process == "p"));
+    }
+
+    /// #4207 (R9305): events the store skipped may have fired any join, so
+    /// advancing the cursor past them, or a batch that starts beyond the
+    /// cursor, drops every parked token.
+    #[test]
+    fn skipped_events_drop_the_parked_tokens() {
+        let store = store_with_parked_tokens();
+        store.advance_exported(0).unwrap();
+        assert_eq!(parked_tokens(&store).len(), 3, "nothing was skipped");
+        store.advance_exported(1).unwrap();
+        assert_eq!(parked_tokens(&store), vec![]);
+
+        let store = store_with_parked_tokens();
+        let base = store.exported_position() as u64 + 5;
+        store
+            .export_at(Some(base), &[&join_migrated(INST, "B", &[])])
+            .unwrap();
+        assert_eq!(parked_tokens(&store), vec![]);
+        assert!(flow_stamps(&store).values().all(|process| process == "p"));
+    }
+
+    /// #4207 review: a batch beyond the cursor is appended at the cursor, so
+    /// its first event sits right after the last take projected before the
+    /// gap. An arrival there must not link to that take: the flow it came
+    /// over may be among the skipped events, and re-stamping the pre-gap flow
+    /// would change who can read it.
+    #[test]
+    fn an_arrival_first_after_a_gap_never_links_to_a_pre_gap_take() {
+        let store = store_with_parked_tokens();
+        store
+            .export(&[&join_take(INST, "a", "join", "f_30")])
+            .unwrap();
+        let base = store.exported_position() as u64 + 5;
+        store
+            .export_at(
+                Some(base),
+                &[&in_scope(join_arrival("a", "join", 0), Some(30))],
+            )
+            .unwrap();
+        assert_eq!(parked_tokens(&store), vec![]);
+        store.export(&[&join_migrated(INST, "B", &[])]).unwrap();
+        assert!(flow_stamps(&store).values().all(|process| process == "p"));
+    }
+
+    /// #4207 review: every join event touches one join in one scope, so its
+    /// statements seek that scope instead of scanning all the tokens waiting
+    /// in the instance.
+    #[test]
+    fn every_join_slot_statement_seeks_its_scope() {
+        let store = store_with_parked_tokens();
+        let conn = store.conn.lock().unwrap();
+        for sql in crate::store::join_slot_sql::ALL {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let args = vec![0i64; stmt.parameter_count()];
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(args), |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                plan.iter()
+                    .any(|l| l.contains("(instance_key=? AND join_element_id=? AND scope_key=?")),
+                "{sql}: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|l| l.contains("SCAN join_waiting_flows")
+                    || l.contains("SCAN w")
+                    || l.contains("(instance_key=?)")
+                    || l.contains("TEMP B-TREE")),
+                "{sql}: {plan:?}"
+            );
+        }
+    }
+
+    /// #4207 review: draining a join with a long queue on one incoming flow
+    /// fires and reopens it once per queued token, so neither step may cost
+    /// more the longer the queue is. Counts SQLite's own steps, not time.
+    #[test]
+    fn firing_a_join_costs_the_same_however_long_its_queue() {
+        use crate::store::join_slot_sql::{CONSUME, OPEN, OPEN_INSTANCE};
+        let steps = |queued: usize| -> Vec<i32> {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .export(&[&deploy(), &join_target(), &created()])
+                .unwrap();
+            for _ in 0..queued {
+                store
+                    .export(&[
+                        &join_take(INST, "a", "join", "f_a"),
+                        &join_arrival("a", "join", 0),
+                    ])
+                    .unwrap();
+            }
+            store
+                .export(&[
+                    &join_opened("join", 9001),
+                    &join_take(INST, "a", "join", "f_a1"),
+                    &join_arrival("a", "join", 1),
+                    &join_take(INST, "b", "join", "f_b"),
+                    &join_arrival("b", "join", 0),
+                ])
+                .unwrap();
+            let conn = store.conn.lock().unwrap();
+            let steps = [OPEN_INSTANCE, CONSUME, OPEN]
+                .iter()
+                .map(|sql| {
+                    let mut stmt = conn.prepare(sql).unwrap();
+                    let slot = rusqlite::params![INST as i64, "join", 0i64, 9002i64];
+                    let slot = &slot[..stmt.parameter_count()];
+                    let mut rows = stmt.query(slot).unwrap();
+                    while rows.next().unwrap().is_some() {}
+                    drop(rows);
+                    stmt.get_status(rusqlite::StatementStatus::VmStep)
+                })
+                .collect();
+            drop(conn);
+            assert_eq!(parked_tokens(&store).len(), queued - 1, "one per flow");
+            steps
+        };
+        assert_eq!(steps(10), steps(200));
+    }
+
+    /// #4207 review: the open join is recorded on the newest token only, so a
+    /// token that outlives a firing, or a merge of two joins, still matches the
+    /// engine's open join, and one of a join that fired unseen does not.
+    #[test]
+    fn the_newest_token_names_the_open_join() {
+        let open = |store: &ReadStore, join: &str| -> i64 {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(
+                crate::store::join_slot_sql::OPEN_INSTANCE,
+                rusqlite::params![INST as i64, join, 0i64],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_1"),
+                &join_arrival("a", "join", 0),
+                &join_opened("join", 9001),
+                &join_take(INST, "a", "join", "f_2"),
+                &join_arrival("a", "join", 0),
+                &join_take(INST, "b", "join", "f_3"),
+                &join_arrival("b", "join", 0),
+            ])
+            .unwrap();
+        assert_eq!(open(&store, "join"), 9001, "later arrivals wait on it too");
+        // Consumes the oldest `a` token and the newest token of all.
+        store.export(&[&join_fired("join")]).unwrap();
+        assert_eq!(open(&store, "join"), 0);
+        store
+            .export(&[
+                &join_opened("join", 9005),
+                &join_take(INST, "c", "other", "f_o"),
+                &join_arrival("c", "other", 0),
+                &join_opened("other", 9003),
+                &join_take(INST, "c", "other", "f_o"),
+                &join_arrival("c", "other", 0),
+                &join_migrated(INST, "B", &[("join", "join2"), ("other", "join2")]),
+            ])
+            .unwrap();
+        assert_eq!(open(&store, "join2"), 9003, "the smallest merged join");
+    }
+
+    /// #4207 review: when a migration names a source element twice, its first
+    /// mapping applies to the waiting tokens.
+    #[test]
+    fn the_first_mapping_of_a_source_remaps_a_waiting_token() {
+        let store = store_with_parked_tokens();
+        store
+            .export(&[&join_migrated(
+                INST,
+                "B",
+                &[("other", "join2"), ("other", "x"), ("join2", "x")],
+            )])
+            .unwrap();
+        assert!(parked_tokens(&store).contains(&(0, "join2".to_string(), "f_o".to_string())));
+    }
+
+    /// #4207 review: a parked token is keyed by its arrival's journal
+    /// position, never by an auto-assigned sequence, so its key does not
+    /// depend on which earlier tokens were evicted before it arrived.
+    #[test]
+    fn a_parked_token_is_keyed_by_its_arrival_position() {
+        let keys = |store: &ReadStore| -> Vec<i64> {
+            let conn = store.conn.lock().unwrap();
+            crate::store::JoinWaitingRow::load(&conn, None)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.token_seq)
+                .collect()
+        };
+        let store = store_with_parked_tokens();
+        assert_eq!(keys(&store), vec![5, 8, 11]);
+        // Evicting the newest token first leaves the next arrival's key at
+        // its own position, not one past the largest key left.
+        store
+            .export(&[&in_scope(join_fired("join"), Some(20))])
+            .unwrap();
+        store
+            .export(&[
+                &join_take(INST, "a", "join", "f_40"),
+                &in_scope(join_arrival("a", "join", 0), Some(40)),
+            ])
+            .unwrap();
+        assert_eq!(keys(&store), vec![5, 11, 14]);
+    }
+
+    /// #4207 (R9305): an arrival whose take the store did not project right
+    /// before it names no known flow, so the join's tokens are dropped.
+    #[test]
+    fn an_arrival_without_its_take_drops_the_joins_parked_tokens() {
+        let store = store_with_parked_tokens();
+        store
+            .export(&[&in_scope(join_arrival("b", "join", 1), Some(10))])
+            .unwrap();
+        let left: Vec<i64> = parked_tokens(&store).into_iter().map(|t| t.0).collect();
+        assert_eq!(left, vec![20, 0], "only the scope-10 join is unknown");
+    }
+
+    /// #4207 (R9305): a take without a flow id (a legacy event) is known only by
+    /// its endpoints, which the target definition may not hold. Its arrival
+    /// drops the join's tokens, so a migration that renames the endpoints
+    /// re-stamps no flow of that join.
+    #[test]
+    fn an_arrival_over_a_take_without_a_flow_id_drops_the_joins_parked_tokens() {
+        let store = store_with_parked_tokens();
+        let mut legacy = join_take(INST, "b", "join", "");
+        if let Event::SequenceFlowTaken { flow_id, .. } = &mut legacy {
+            *flow_id = None;
+        }
+        store
+            .export(&[&legacy, &in_scope(join_arrival("b", "join", 1), Some(10))])
+            .unwrap();
+        let left: Vec<i64> = parked_tokens(&store).into_iter().map(|t| t.0).collect();
+        assert_eq!(left, vec![20, 0], "only the scope-10 join is unknown");
+        store
+            .export(&[&join_migrated(INST, "B", &[("b", "x"), ("join", "join2")])])
+            .unwrap();
+        let pairs = store.sequence_flows_taken(INST);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].flow, ("b".to_string(), "join".to_string()));
+        assert_eq!(pairs[0].process_definition_id, "p", "keeps its process");
+        let stamps = flow_stamps(&store);
+        assert_eq!((&*stamps["f_10"], &*stamps["f_20"]), ("p", "B"));
+    }
+
+    /// #4207 review: every join arrival looks its take up, so the store keeps
+    /// only the latest one, however long the flow history is. Deleting the
+    /// instance's history clears it.
+    #[test]
+    fn only_the_latest_take_is_remembered_until_its_history_is_deleted() {
+        let last = |store: &ReadStore| -> Vec<(i64, String)> {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT position, flow_id FROM join_last_take")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let store = store_with_parked_tokens();
+        assert_eq!(last(&store), vec![(10, "f_o".to_string())]);
+        store
+            .export(&[
+                &join_take(INST, "a", "join", "f_1"),
+                &join_take(INST, "a", "join", "f_2"),
+            ])
+            .unwrap();
+        assert_eq!(last(&store), vec![(13, "f_2".to_string())]);
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: INST }])
+            .unwrap();
+        assert_eq!(last(&store), vec![]);
+        assert_eq!(parked_tokens(&store), vec![]);
+    }
+
+    /// #4207 (R9305): a token that arrived in events the store skipped leaves
+    /// the same join open but its tokens unmatched, so a reseed or an adopted
+    /// snapshot drops the join's rows.
+    #[test]
+    fn a_token_arrived_in_skipped_events_drops_the_joins_parked_tokens() {
+        let seen = [
+            deploy(),
+            join_target(),
+            created(),
+            join_take(INST, "a", "join", "f_a"),
+            join_arrival("a", "join", 0),
+            join_opened("join", 9001),
+        ];
+        let unseen = [
+            join_take(INST, "b", "join", "f_b"),
+            join_arrival("b", "join", 1),
+        ];
+        for adopt in [false, true] {
+            for skipped in [false, true] {
+                let tail: &[Event] = if skipped { &unseen } else { &[] };
+                let engine = nanobpmn_engine_core::Engine::replay(seen.iter().chain(tail).cloned());
+                let store = ReadStore::open(None).unwrap();
+                store.export(&seen.iter().collect::<Vec<_>>()).unwrap();
+                if adopt {
+                    store.reconcile_from_engine_state(engine.state()).unwrap();
+                } else {
+                    store.reset_for_reseed().unwrap();
+                    store.seed_from_engine_state(engine.state()).unwrap();
+                }
+                assert_eq!(
+                    parked_tokens(&store).len(),
+                    usize::from(!skipped),
+                    "adopt={adopt} skipped={skipped}"
+                );
+            }
+        }
+    }
+
+    /// #4207 review: a token arriving in a slot a migration carried, over a
+    /// flow with other endpoints, does not hide the flow already parked there.
+    #[test]
+    fn an_arrival_in_a_migrated_slot_keeps_both_taken_flows() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_a"),
+                &join_arrival("a", "join", 0),
+                &join_migrated(INST, "B", &[("a", "x"), ("join", "join2")]),
+                &join_take(INST, "x", "join2", "f_x"),
+                &join_arrival("x", "join2", 0),
+                &join_migrated(INST, "C", &[]),
+            ])
+            .unwrap();
+        let stamps = flow_stamps(&store);
+        assert_eq!((&*stamps["f_a"], &*stamps["f_x"]), ("C", "C"));
+    }
+
+    /// #4207 review: parallel edges (one source, ordinals 0 and 1) are two
+    /// slots, so one firing consumes both tokens and parks nothing.
+    #[test]
+    fn a_firing_consumes_the_tokens_of_parallel_edges() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_0"),
+                &join_arrival("a", "join", 0),
+                &join_take(INST, "a", "join", "f_1"),
+                &join_arrival("a", "join", 1),
+                &join_migrated(INST, "B", &[]),
+                &join_fired("join"),
+                &join_migrated(INST, "C", &[]),
+            ])
+            .unwrap();
+        let stamps = flow_stamps(&store);
+        assert_eq!((&*stamps["f_0"], &*stamps["f_1"]), ("B", "B"));
+    }
+
+    /// #4207 review: when the store missed join events (a below-floor reseed,
+    /// an adopted snapshot), the parked tokens follow the engine state: one
+    /// the join consumed is dropped, one still parked is kept.
+    #[test]
+    fn parked_tokens_follow_the_engine_state_after_skipped_join_events() {
+        use nanobpmn_engine_core::{Command, Engine};
+        for adopt in [false, true] {
+            for fired in [false, true] {
+                let def = ProcessBuilder::new("j")
+                    .start_event("s")
+                    .parallel_gateway("fork")
+                    .service_task("a", "ja")
+                    .service_task("b", "jb")
+                    .parallel_gateway("join")
+                    .service_task("after", "jc")
+                    .end_event("e")
+                    .connect("s", "fork")
+                    .connect("fork", "a")
+                    .connect("fork", "b")
+                    .connect("a", "join")
+                    .flow_id("f_a")
+                    .connect("b", "join")
+                    .flow_id("f_b")
+                    .connect("join", "after")
+                    .connect("after", "e")
+                    .build()
+                    .unwrap();
+                let mut engine = Engine::new();
+                let mut events = engine.apply_command(Command::DeployProcess(def)).unwrap();
+                events.extend(
+                    engine
+                        .apply_command(Command::create_instance_with(
+                            "j".to_string(),
+                            Default::default(),
+                        ))
+                        .unwrap(),
+                );
+                let inst = events.iter().find_map(|e| e.instance_key()).unwrap();
+                let complete = |engine: &mut Engine, job_type: &str| {
+                    let job = engine
+                        .activate_jobs(job_type, "w", 1, 60_000, 0)
+                        .into_iter()
+                        .next()
+                        .unwrap();
+                    engine
+                        .apply_command(Command::complete_job(job.key))
+                        .unwrap()
+                };
+                events.extend(complete(&mut engine, "ja"));
+                let store = ReadStore::open(None).unwrap();
+                store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+                if fired {
+                    // The exporter lags: the store never sees the join fire.
+                    complete(&mut engine, "jb");
+                }
+                if adopt {
+                    store.reconcile_from_engine_state(engine.state()).unwrap();
+                } else {
+                    store.reset_for_reseed().unwrap();
+                    store.seed_from_engine_state(engine.state()).unwrap();
+                }
+                store
+                    .export(&[&join_target(), &join_migrated(inst, "B", &[])])
+                    .unwrap();
+                let stamp = store
+                    .sequence_flow_ids_taken(inst)
+                    .into_iter()
+                    .map(|t| (t.flow, t.process_definition_id))
+                    .chain(store.sequence_flows_taken(inst).into_iter().map(|t| {
+                        (
+                            format!("{}->{}", t.flow.0, t.flow.1),
+                            t.process_definition_id,
+                        )
+                    }))
+                    .filter(|(_, process)| process == "B")
+                    .count();
+                assert_eq!(stamp, usize::from(!fired), "adopt={adopt} fired={fired}");
+            }
+        }
+    }
+
+    /// #4207 review: skipped events that consume a parked token and park
+    /// another in the same slot leave the engine's counts unchanged. The
+    /// consumed token's flow is not re-stamped; with no skipped firing, every
+    /// parked flow is, also when a migration merged two open joins.
+    #[test]
+    fn a_token_replaced_in_skipped_events_is_not_restamped() {
+        let opened = |join: &str, key: Key| Event::ParallelJoinOpened {
+            instance_key: INST,
+            element_instance_key: key,
+            element_id: join.to_string(),
+            scope: Some(0),
+        };
+        let base = [
+            deploy(),
+            join_target(),
+            created(),
+            join_take(INST, "a", "join", "f_A"),
+            join_arrival("a", "join", 0),
+            opened("join", 9001),
+            join_take(INST, "b", "other", "f_O"),
+            join_arrival("b", "other", 0),
+            opened("other", 9002),
+            join_migrated(INST, "B", &[("join", "join2"), ("other", "join2")]),
+        ];
+        let replaced = [
+            join_fired("join2"),
+            join_take(INST, "a", "join2", "f_B"),
+            join_arrival("a", "join2", 0),
+            join_take(INST, "b", "join2", "f_P"),
+            join_arrival("b", "join2", 0),
+            opened("join2", 9003),
+        ];
+        for adopt in [false, true] {
+            for skipped in [false, true] {
+                let tail: &[Event] = if skipped { &replaced } else { &[] };
+                let engine = nanobpmn_engine_core::Engine::replay(base.iter().chain(tail).cloned());
+                let state = engine.state();
+                let arrivals = &state.instances[&INST].join_flow_arrivals;
+                assert_eq!(
+                    arrivals.values().map(|a| a.distinct_flows()).sum::<usize>(),
+                    2,
+                    "the skipped events leave the counts unchanged"
+                );
+                let store = ReadStore::open(None).unwrap();
+                store.export(&base.iter().collect::<Vec<_>>()).unwrap();
+                if adopt {
+                    store.reconcile_from_engine_state(state).unwrap();
+                } else {
+                    store.reset_for_reseed().unwrap();
+                    store.seed_from_engine_state(state).unwrap();
+                }
+                store.export(&[&join_migrated(INST, "C", &[])]).unwrap();
+                let stamps = flow_stamps(&store);
+                let want = if skipped { "B" } else { "C" };
+                assert_eq!(
+                    (&*stamps["f_A"], &*stamps["f_O"]),
+                    (want, want),
+                    "adopt={adopt} skipped={skipped}"
+                );
+            }
+        }
+    }
+
+    /// #4207 review: an adopted snapshot may omit a live (cold) instance.
+    /// Its joins may have fired unseen, so its parked tokens are dropped (R9305).
+    #[test]
+    fn an_instance_missing_from_an_adopted_snapshot_drops_its_parked_tokens() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_a"),
+                &join_arrival("a", "join", 0),
+            ])
+            .unwrap();
+        store
+            .reconcile_from_engine_state(&nanobpmn_engine_core::State::default())
+            .unwrap();
+        store.export(&[&join_migrated(INST, "B", &[])]).unwrap();
+        assert_eq!(flow_stamps(&store)["f_a"], "p");
     }
 
     /// #2704: a replayed flow takes the process a preceding creation or
@@ -40684,6 +42683,8 @@ mod history_deletion_tests {
             conn.execute_batch(
                 "ALTER TABLE sequence_flows_taken DROP COLUMN process_definition_id;
                  ALTER TABLE sequence_flow_ids_taken DROP COLUMN process_definition_id;
+                 DROP TABLE join_last_take;
+                 DROP TABLE join_waiting_flows;
                  INSERT INTO sequence_flows_taken VALUES (1, 'a', 'b');
                  INSERT INTO sequence_flow_ids_taken VALUES (1, 'f1');
                  UPDATE meta SET v = 7 WHERE k = 'exported_position';
@@ -40707,6 +42708,13 @@ mod history_deletion_tests {
                 process_definition_id: String::new(),
             }]
         );
+        let conn = store.conn.lock().unwrap();
+        for table in ["join_last_take", "join_waiting_flows"] {
+            assert!(
+                super::table_exists(&conn, table).unwrap(),
+                "{table} (#4207)"
+            );
+        }
     }
 
     /// #3206: `SequenceFlowTaken` projects the distinct `(source, target)`
@@ -41150,6 +43158,11 @@ mod history_deletion_tests {
             .map(Result::unwrap)
             .collect();
         for table in tables {
+            // One row of tracking (#4207), cleared by its own statement:
+            // `only_the_latest_take_is_remembered_until_its_history_is_deleted`.
+            if table == "join_last_take" {
+                continue;
+            }
             let mut cols = conn
                 .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
                 .unwrap();
@@ -43213,6 +45226,30 @@ mod active_counter_tests {
         assert_eq!(store.active_count_pair(), (9, 9));
     }
 
+    /// #4343: a base copy asks with the journal writer paused, so a busy
+    /// store must answer at once, not after its running write.
+    #[test]
+    fn the_try_accessors_of_a_base_copy_do_not_wait() {
+        let store = ReadStore::open(None).expect("open");
+        assert_eq!(store.try_exported_position(), Some(0));
+        {
+            let _projecting = store.conn.lock().unwrap();
+            assert_eq!(store.try_exported_position(), None);
+        }
+        {
+            let _writing = store.write_lock.lock().unwrap();
+            assert!(store.try_copy_barrier().is_none());
+        }
+        {
+            let _pruning = store.prune_gate.read().unwrap();
+            assert!(store.try_copy_barrier().is_none());
+        }
+        let barrier = store.try_copy_barrier().expect("idle");
+        assert!(store.try_copy_barrier().is_none());
+        drop(barrier);
+        assert!(store.try_copy_barrier().is_some());
+    }
+
     /// #2836: a metrics scrape must not wait for an export batch holding the
     /// store connection; it reports the count the last commit published.
     #[test]
@@ -44910,6 +46947,53 @@ mod exporting_state_tests {
                 .unwrap()
                 .as_nanos()
         )))
+    }
+
+    /// #4537: the position that compaction may rely on is the projected one,
+    /// with or without a WAL file, and in memory.
+    #[cfg(feature = "native")]
+    #[test]
+    fn sync_exported_position_reports_the_projected_position() {
+        let memory = ReadStore::open(None).unwrap();
+        memory.advance_exported(2).unwrap();
+        assert_eq!(memory.sync_exported_position().unwrap(), 2);
+
+        let db = tmp_db("sync");
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        s.advance_exported(5).unwrap();
+        assert_eq!(s.sync_exported_position().unwrap(), 5);
+        drop(s);
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(s.sync_exported_position().unwrap(), 5);
+    }
+
+    /// #4537: the WAL is found beside the database file, not beside the
+    /// configured URI, and a missing one is an error, never a durable position.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn sync_exported_position_syncs_the_wal_of_a_uri_path() {
+        for uri in [false, true] {
+            let db = tmp_db(if uri { "sync-uri" } else { "sync-path" });
+            let path = if uri {
+                format!("file:{}?mode=rwc", db.0.display()).into()
+            } else {
+                db.0.clone()
+            };
+            let s = ReadStore::open(Some(&path)).unwrap();
+            s.advance_exported(5).unwrap();
+            assert_eq!(s.sync_exported_position().unwrap(), 5, "uri: {uri}");
+            assert!(s.wal_len_bytes() > 0, "uri: {uri}");
+
+            let mut wal = db.0.clone().into_os_string();
+            wal.push("-wal");
+            std::fs::remove_file(wal).unwrap();
+            assert!(s.sync_exported_position().is_err(), "uri: {uri}");
+        }
+        let wal_file = |path: &str, resolved| super::wal_file_for(Some(path.as_ref()), resolved);
+        assert_eq!(wal_file("file::memory:", Some("")).unwrap(), None);
+        // SQLite's name is not UTF-8.
+        assert_eq!(wal_file("a.db", None).unwrap(), Some("a.db-wal".into()));
+        assert!(wal_file("file:a.db", None).is_err());
     }
 
     /// A pause and its compaction hold survive a reopen; a resume is durably
@@ -47627,14 +49711,11 @@ mod terminal_capture_tests {
         wal.push("-wal");
         assert!(std::fs::metadata(&wal).unwrap().len() > 0, "no WAL frames");
         let before = std::fs::read(&archive).unwrap();
+        // The projection's connection commits the hold's progress (#4571).
         store
-            .capture_conn
-            .0
+            .conn
             .lock()
             .unwrap()
-            .as_ref()
-            .unwrap()
-            .conn
             .execute_batch(
                 "CREATE TEMP TRIGGER fail_hold BEFORE UPDATE ON main.terminal_capture \
                  BEGIN SELECT RAISE(ABORT, 'injected'); END;",
@@ -47654,7 +49735,15 @@ mod terminal_capture_tests {
             std::fs::read(&archive).unwrap() == before,
             "closing the failed connection checkpointed the archive"
         );
-        // Nothing is lost: the next holds finish the capture.
+        // The archive rows committed first, so the failed progress only makes
+        // the next hold copy them again.
+        assert_eq!(stage(&store, 30), Some(0));
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER temp.fail_hold")
+            .unwrap();
         while store.drain_terminal_captures(8).unwrap() {}
         assert_eq!(archived_vars(&store), VARS);
         assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
@@ -47834,14 +49923,14 @@ mod terminal_capture_tests {
     }
 
     /// #4534: the fixed cost of a capture hold (an archive commit with its
-    /// fsync, and a commit that empties the projection connection's page
-    /// cache) is paid once per full hold, not once per exported batch.
+    /// fsync) is paid once per full hold, not once per exported batch. #4571:
+    /// no hold empties the projection connection's page cache.
     #[test]
     fn paced_captures_commit_once_per_full_hold_not_per_batch() {
         let d = dir("paced-commits");
         let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
         let hold = super::TERMINAL_CAPTURE_HOLD_INSTANCES as u64;
-        // The eager export pays both on every batch: the counters see them.
+        // The eager export pays the fsync on every batch: the counter sees it.
         // Its first batch also creates the archive.
         store
             .export(&completes(1).iter().collect::<Vec<_>>())
@@ -47849,11 +49938,12 @@ mod terminal_capture_tests {
         let eager = capture_commits(&store, 2..12, |s, e| {
             s.export(&e.iter().collect::<Vec<_>>()).unwrap();
         });
-        assert_eq!(eager, (10, 10));
+        // #4571: but none costs the projection its page cache.
+        assert_eq!(eager, (0, 10));
         let paced = capture_commits(&store, 100..100 + 2 * hold, |s, e| {
             export_paced(s, e, false);
         });
-        assert_eq!(paced, (2, 2), "holds in {} batches", 2 * hold);
+        assert_eq!(paced, (0, 2), "holds in {} batches", 2 * hold);
         assert_eq!(
             archived(&store, "SELECT COUNT(*) FROM process_instances"),
             11 + 2 * hold as i64
@@ -47878,7 +49968,7 @@ mod terminal_capture_tests {
         let captured = || archived(&store, "SELECT COUNT(*) FROM process_instances");
         let hold = super::TERMINAL_CAPTURE_HOLD_INSTANCES as i64;
         assert_eq!(captured(), 1 + hold);
-        assert_eq!(capture_commits(&store, 1_000..1_002, behind), (2, 2));
+        assert_eq!(capture_commits(&store, 1_000..1_002, behind), (0, 2));
         assert_eq!(captured(), 1 + 3 * hold);
     }
 

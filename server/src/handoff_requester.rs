@@ -293,9 +293,6 @@ impl ServerImpl {
             return false;
         };
         let transport = self.raft_transport_for_start().await;
-        // Rejoining as a follower/receiver of the new leader: evict terminal
-        // shells locally unless this node statically owns `p` (has an exporter).
-        let evict_terminal = self.engine.local_for_partition(p).is_none();
         // A fresh receiver: empty log, vote and committed state, so the new leader
         // never meets a divergent committed prefix (issue #1454).
         // #4303 review: a reserved hand-off target never gets a volatile
@@ -304,21 +301,11 @@ impl ServerImpl {
         let durable_dir = durable_dir.or_else(|| self.handoff_target_rebuild_dir(p));
         let replacement_durable = durable_dir.is_some();
         let rebuilt = match durable_dir {
-            None => {
-                RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
-                    .await
-            }
+            None => RaftPartition::bootstrap_receiver_healing(me, p, engine, transport).await,
             Some(dir) => match discard_member_dir(&dir) {
                 Ok(()) => {
-                    RaftPartition::bootstrap_fresh_durable_receiver(
-                        me,
-                        p,
-                        engine,
-                        transport,
-                        dir,
-                        evict_terminal,
-                    )
-                    .await
+                    RaftPartition::bootstrap_fresh_durable_receiver(me, p, engine, transport, dir)
+                        .await
                 }
                 Err(e) => Err(anyhow::anyhow!(
                     "cannot discard the superseded member directory {}: {e}",

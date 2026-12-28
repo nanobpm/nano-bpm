@@ -403,6 +403,20 @@ impl ServerImpl {
         }
     }
 
+    /// Whether this node votes in the latest logged membership of `p`.
+    pub(crate) fn votes_in_raft(&self, p: u64) -> bool {
+        let me = u64::from(self.engine.topology().node_id);
+        self.raft.get(p).is_some_and(|part| {
+            part.raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == me)
+        })
+    }
+
     /// Waits (unbounded: the caller sets the limit) until `part`'s committed
     /// membership no longer has this node voting.
     async fn vote_moved(&self, part: &crate::raft::RaftPartition) {

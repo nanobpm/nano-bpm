@@ -16,12 +16,33 @@
 //!   feature (which this crate always enables).
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nanobpmn_engine_core::{AgentHistoryCommitStatus, Event, Key, ReadQuery, partition_of};
 // Re-export the shared read-model surface so `crate::readstore::ProcessInstanceRow`
 // (and friends) resolve exactly as before the extraction.
 pub use nanobpmn_read_model::*;
+
+/// Sibling shard db path for partition `pid`: `read-model.sqlite` becomes
+/// `read-model.p<pid>.sqlite`. For the single-partition path (`single`) the base
+/// path is used unchanged to preserve the existing on-disk file and its warm
+/// restart. `None` (in-memory) stays `None`.
+pub fn shard_db_path(db_path: Option<&Path>, pid: u64, single: bool) -> Option<PathBuf> {
+    let base = db_path?;
+    if single {
+        return Some(base.to_path_buf());
+    }
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "read-model".into());
+    let name = match base.extension() {
+        Some(ext) => format!("{stem}.p{pid}.{}", ext.to_string_lossy()),
+        None => format!("{stem}.p{pid}"),
+    };
+    Some(base.with_file_name(name))
+}
 
 /// Names the [`ReadStore`] query method each gateway REST read routes through.
 ///
@@ -120,6 +141,18 @@ pub trait ProjectionSink: Send + Sync {
     fn pace_capture(&self, behind: bool) -> bool {
         let _ = behind;
         false
+    }
+
+    /// Where the last [`Self::export_at`] spent its time (#4571), for the
+    /// per-stage projection metrics. `None` for sinks that do not measure it.
+    fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
+        None
+    }
+
+    /// The sizes of the sink's write-ahead logs (#4571). `None` for sinks
+    /// without local files.
+    fn wal_bytes(&self) -> Option<nanobpmn_read_model::WalBytes> {
+        None
     }
 
     /// Called while the exporter has nothing to export: runs one bounded step
@@ -258,6 +291,14 @@ impl ProjectionSink for ReadStore {
 
     fn capture_when_idle(&self) -> bool {
         capture_step(self.drain_terminal_captures(1))
+    }
+
+    fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
+        Some(ReadStore::last_export_stages(self))
+    }
+
+    fn wal_bytes(&self) -> Option<nanobpmn_read_model::WalBytes> {
+        Some(ReadStore::wal_bytes(self))
     }
 
     fn prune_terminal(

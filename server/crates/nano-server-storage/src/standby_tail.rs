@@ -37,12 +37,13 @@
 use std::fs;
 use std::io;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{EventDecodeError, Record, decode_record_json, encode_record_json};
 use serde::{Deserialize, Serialize};
 
 use crate::handover::hooked;
-use crate::seglog::{ActiveSegment, SegShared};
+use crate::seglog::{self, ActiveSegment, SegShared};
 
 /// The default byte budget of the segment hold: four default segments.
 pub const DEFAULT_HOLD_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
@@ -52,6 +53,13 @@ pub const HOLD_BUDGET_ENV: &str = "NANOBPMN_STANDBY_HOLD_BYTES";
 /// a new base copy: its position is behind the budget, below the retained
 /// log, or before the source recorded projection times.
 pub const RECOPY_REQUIRED: &str = "standby must take a new base copy";
+
+/// The standby source's durable journal identity and segment hold, in its
+/// data directory (#4543). Never part of a base copy: a copy is a new
+/// journal with its own identity.
+pub const SOURCE_STATE_NAME: &str = "standby-source.json";
+/// Where [`SOURCE_STATE_NAME`] is staged before its atomic rename.
+pub const SOURCE_STATE_STAGING_NAME: &str = "standby-source.json.tmp";
 
 /// The hold budget configured on the source.
 pub fn hold_budget_from_env() -> u64 {
@@ -317,6 +325,40 @@ pub fn decide_hold_now(
     decide_hold(acked, &ends, &bytes, unsegmented, budget)
 }
 
+/// How long a tail read waits for a seal in progress before the standby is
+/// told to ask again (#4489).
+pub const SEAL_WAIT: Duration = Duration::from_secs(5);
+
+/// Reads the source's journal records at positions `[after, end)`, all of
+/// them projected and so already appended, waiting up to `wait` for a seal
+/// in progress. The error kinds decide what becomes of the hold (#4489):
+/// `NotFound` means the prefix is compacted and cannot come back, so the
+/// standby needs a new base copy; `Interrupted` means the seal is still
+/// running, so nothing is lost and the hold stays.
+pub fn read_tail_records(
+    shared: &SegShared,
+    after: u64,
+    end: u64,
+    wait: Duration,
+) -> io::Result<Vec<Record>> {
+    let mut records = Vec::new();
+    let mut from = after;
+    let deadline = Instant::now() + wait;
+    while from < end {
+        match seglog::read_records_chunk(shared, from, end) {
+            Ok(chunk) => {
+                from += chunk.len() as u64;
+                records.extend(chunk);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(records)
+}
+
 /// Opens the active segment of the standby's recovered journal and makes what
 /// it holds durable. A predecessor killed between the write and the fsync of
 /// [`append_records`] leaves records that recovery reads back from the page
@@ -346,6 +388,42 @@ pub fn append_records(seg: &mut ActiveSegment, records: &[Record]) -> io::Result
     seg.write_all(&buf, records.len() as u64)?;
     seg.fsync()?;
     seg.maybe_seal()?;
+    Ok(())
+}
+
+/// Writes a snapshot at the standby's own position and compacts the journal
+/// before it, like the server's periodic checkpoint. A start then replays only
+/// what follows, not everything since the base copy (#4537). `engine` has
+/// applied the whole journal. Events the read model has not projected (from
+/// `projected` on) stay in the journal; `projected` must be durable there
+/// (`ReadStore::sync_exported_position`), or a power loss drops both copies.
+/// It fails when a segment that the snapshot and the read model both cover is
+/// still in the journal, for example because the disk is too full to archive
+/// it: a go-live would replay it inside the write pause.
+pub fn checkpoint(
+    seg: &mut ActiveSegment,
+    engine: &nanobpmn_engine_core::Engine,
+    projected: u64,
+) -> io::Result<()> {
+    let position = seg.seal()?.end;
+    let shared = Arc::clone(seg.shared());
+    if crate::basecopy::latest_snapshot_covered(&shared.dir)? < position {
+        seglog::write_snapshot(&shared.dir, engine.snapshot(), position)?;
+    }
+    let watermark = position.min(projected);
+    seglog::compact(&shared, watermark);
+    // The files, not the count: compaction goes on when one cannot be deleted.
+    // They tile the journal up to `position`, and go oldest first.
+    let left = seglog::list_sealed(&shared.dir)?;
+    if let Some((_, path)) = left.first() {
+        let end = left.get(1).map_or(position, |(start, _)| *start);
+        if end <= watermark {
+            return Err(io::Error::other(format!(
+                "{} is covered up to {watermark} but was not compacted (see the log)",
+                path.display()
+            )));
+        }
+    }
     Ok(())
 }
 

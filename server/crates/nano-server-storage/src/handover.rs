@@ -12,6 +12,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::basecopy_transfer::{write_atomic, write_atomic_with};
 
@@ -21,7 +22,8 @@ pub const HANDOVER_NAME: &str = "handover.json";
 /// The source's list of every drain attempt it ended unfenced ([`note_abort`]).
 pub const ABORTS_NAME: &str = "handover-aborts.json";
 
-/// Enables the test hooks of the base copy and the handover (`1` or `true`).
+/// Enables the test hooks of the base copy, the handover and an observer's
+/// promotion marker (`1` or `true`).
 pub const DEBUG_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY";
 /// Test hook, honoured only with [`DEBUG_ENV`]: the named point is where the
 /// process is killed, or where the named fault happens.
@@ -45,8 +47,13 @@ pub fn crash_point(at: &str) {
         eprintln!("nanobpm: {CRASH_ENV}={at}");
         #[cfg(unix)]
         // SAFETY: signals this process only; no memory is involved.
-        unsafe {
-            libc::kill(libc::getpid(), libc::SIGKILL);
+        if unsafe { libc::kill(libc::getpid(), libc::SIGKILL) } == 0 {
+            // `kill` can return before the signal stops this thread. Wait for
+            // it: running on would let the `abort` below win, and the process
+            // would die of SIGABRT instead (#4231).
+            loop {
+                std::thread::park();
+            }
         }
         std::process::abort();
     }
@@ -63,6 +70,11 @@ pub struct Ticket {
     pub position: u64,
     /// The standby the fence is for; no other node may lead on it.
     pub standby_id: String,
+    /// The source's last document change at the fence, when it keeps a local
+    /// document store (#4548); the standby holds every change up to it. After
+    /// a takeover without the source, the last one the standby recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documents: Option<u64>,
 }
 
 /// A data directory's place in a handover.
@@ -77,6 +89,10 @@ pub enum Record {
         /// See [`Record::took_over`].
         #[serde(default)]
         took_over: bool,
+        /// See [`Record::took_documents`]: kept from the record before, since
+        /// `ticket` is of a later handover in which this was the source.
+        #[serde(default)]
+        took_documents: bool,
     },
     /// Standby: applied and synced through `F`; does not know of a fence.
     Applied { ticket: Ticket, new_leader: String },
@@ -88,9 +104,16 @@ pub enum Record {
         /// The operator confirmed the source is stopped; no fence was proved.
         source_unreachable: bool,
         /// It handed out a job under a soft lock, which the journal does not
-        /// show: a rollback would let the source hand it out again.
+        /// show: a rollback would let the source hand it out again. A document
+        /// change sets it too, see `documents_changed`.
         #[serde(default)]
         activated: bool,
+        /// It stored, deleted or expired a document (#4548), which the journal
+        /// does not show either: a rollback would undo that. A release from
+        /// before this field ignores and drops it, so `activated`, which that
+        /// release honours, is always set with it ([`note_document_change`]).
+        #[serde(default)]
+        documents_changed: bool,
     },
     /// Former standby: gave the lead back before it wrote anything.
     RolledBack { ticket: Ticket },
@@ -100,10 +123,41 @@ pub enum Record {
         /// See [`Record::took_over`].
         #[serde(default)]
         took_over: bool,
+        /// See [`Record::took_documents`]: kept from the record before, since
+        /// `ticket` is of a later handover in which this was the source.
+        #[serde(default)]
+        took_documents: bool,
     },
 }
 
 impl Record {
+    /// The ticket of the handover this record is about.
+    pub fn ticket(&self) -> &Ticket {
+        match self {
+            Self::Fenced { ticket, .. }
+            | Self::Applied { ticket, .. }
+            | Self::FenceProof { ticket }
+            | Self::Leading { ticket, .. }
+            | Self::RolledBack { ticket }
+            | Self::Resumed { ticket, .. } => ticket,
+        }
+    }
+
+    /// Whether this directory took a local document store over, or is about to
+    /// (#4548): it must then serve exactly that store, also when its directory
+    /// is gone.
+    pub fn took_documents(&self) -> bool {
+        match self {
+            Self::Fenced { took_documents, .. } | Self::Resumed { took_documents, .. } => {
+                *took_documents
+            }
+            Self::Applied { ticket, .. }
+            | Self::FenceProof { ticket }
+            | Self::Leading { ticket, .. }
+            | Self::RolledBack { ticket } => ticket.documents.is_some(),
+        }
+    }
+
     /// Whether this directory once took over from a source. It then holds a
     /// base copy's stores for good, also after it handed over in turn or got
     /// the lead back, and opens only as those
@@ -212,13 +266,24 @@ pub fn store(dir: &Path, record: &Record) -> io::Result<()> {
     })
 }
 
+/// Held while a serving node replaces its record: a job activation, a document
+/// change and a fence come from different threads, and none may undo another.
+static REPLACING: Mutex<()> = Mutex::new(());
+
+fn replacing() -> MutexGuard<'static, ()> {
+    REPLACING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Durably fences the source in `dir` for `ticket`, and returns the record.
 /// After an error the fence may be on disk (see [`store`]).
 pub fn fence(dir: &Path, ticket: Ticket, new_leader: String) -> io::Result<Record> {
+    let _one = replacing();
+    let previous = load(dir)?;
     let record = Record::Fenced {
         ticket,
         new_leader,
-        took_over: load(dir)?.is_some_and(|r| r.took_over()),
+        took_over: previous.as_ref().is_some_and(Record::took_over),
+        took_documents: previous.as_ref().is_some_and(Record::took_documents),
     };
     store(dir, &record)?;
     Ok(record)
@@ -227,20 +292,37 @@ pub fn fence(dir: &Path, ticket: Ticket, new_leader: String) -> io::Result<Recor
 /// Durably notes on a leader after a go-live that it hands out jobs under
 /// soft locks, which are not journaled. A no-op on any other directory.
 pub fn note_activation(dir: &Path) -> io::Result<()> {
-    if let Some(Record::Leading {
-        ticket,
-        source_unreachable,
-        activated: false,
-    }) = load_settled(dir)?
+    note_on_leader(dir, |record| match record {
+        Record::Leading { activated, .. } => !std::mem::replace(activated, true),
+        _ => false,
+    })
+}
+
+/// Durably notes on a leader after a go-live that it changes a document, which
+/// is not journaled (#4548). A no-op on any other directory. `activated` is
+/// set too: it makes the rollback of an older release refuse as well.
+pub fn note_document_change(dir: &Path) -> io::Result<()> {
+    note_on_leader(dir, |record| match record {
+        Record::Leading {
+            activated,
+            documents_changed,
+            ..
+        } => {
+            let noted = *activated && *documents_changed;
+            (*activated, *documents_changed) = (true, true);
+            !noted
+        }
+        _ => false,
+    })
+}
+
+/// Stores the record in `dir` again when `mark` changed it.
+fn note_on_leader(dir: &Path, mark: impl FnOnce(&mut Record) -> bool) -> io::Result<()> {
+    let _one = replacing();
+    if let Some(mut record) = load_settled(dir)?
+        && mark(&mut record)
     {
-        store(
-            dir,
-            &Record::Leading {
-                ticket,
-                source_unreachable,
-                activated: true,
-            },
-        )?;
+        store(dir, &record)?;
     }
     Ok(())
 }
@@ -310,8 +392,7 @@ pub fn lock_archive(dir: &Path, exclusive: bool) -> io::Result<fs::File> {
 pub fn forget_applied(dir: &Path) -> io::Result<()> {
     if matches!(load(dir)?, Some(Record::Applied { .. })) {
         fs::remove_file(dir.join(HANDOVER_NAME))?;
-        #[cfg(unix)]
-        fs::File::open(dir)?.sync_all()?;
+        crate::durable_fs::sync_dir(dir)?;
     }
     Ok(())
 }
@@ -340,6 +421,7 @@ mod tests {
             attempt: "a".into(),
             position: 7,
             standby_id: "s".into(),
+            documents: None,
         };
         let t = || ticket.clone();
         let new_leader = String::from("http://new.example.com");
@@ -349,6 +431,7 @@ mod tests {
                     ticket: t(),
                     new_leader: new_leader.clone(),
                     took_over: false,
+                    took_documents: false,
                 },
                 false,
             ),
@@ -365,6 +448,7 @@ mod tests {
                     ticket: t(),
                     source_unreachable: false,
                     activated: false,
+                    documents_changed: false,
                 },
                 true,
             ),
@@ -373,6 +457,7 @@ mod tests {
                 Record::Resumed {
                     ticket: t(),
                     took_over: true,
+                    took_documents: false,
                 },
                 true,
             ),
@@ -409,11 +494,13 @@ mod tests {
             attempt: "a".into(),
             position: 7,
             standby_id: "s".into(),
+            documents: None,
         };
         let fenced = || fence(&dir, ticket.clone(), "http://new.example.com".into()).unwrap();
         let resumed = |took_over| Record::Resumed {
             ticket: ticket.clone(),
             took_over,
+            took_documents: false,
         };
         assert!(!fenced().took_over(), "never a standby");
         store(&dir, &resumed(false)).unwrap();
@@ -422,6 +509,7 @@ mod tests {
             ticket: ticket.clone(),
             source_unreachable: false,
             activated: false,
+            documents_changed: false,
         };
         store(&dir, &leading).unwrap();
         assert!(fenced().took_over());
@@ -429,6 +517,100 @@ mod tests {
         store(&dir, &resumed(true)).unwrap();
         assert!(fenced().took_over());
         assert_eq!(load(&dir).unwrap(), Some(fenced()));
+    }
+
+    /// Neither note undoes the other, and only a leader takes one.
+    #[test]
+    fn a_leader_notes_what_its_journal_does_not_show() {
+        let dir = temp_dir("notes");
+        fs::create_dir_all(&dir).unwrap();
+        note_document_change(&dir).unwrap();
+        assert_eq!(load(&dir).unwrap(), None);
+        for (record, _) in records() {
+            store(&dir, &record).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| note_document_change(&dir).unwrap());
+                s.spawn(|| note_activation(&dir).unwrap());
+            });
+            let back = load(&dir).unwrap().unwrap();
+            if let Record::Leading {
+                activated,
+                documents_changed,
+                ..
+            } = back
+            {
+                assert!(activated && documents_changed);
+            } else {
+                assert_eq!(back, record);
+            }
+        }
+    }
+
+    /// The rollback of a release that knows no document changes refuses after
+    /// one, also once it wrote the record again without the field (#4548).
+    #[test]
+    fn an_older_release_honours_a_document_change() {
+        /// `Record::Leading` as of https://github.com/nanobpm/nano-bpm/pull/4544.
+        /// Frozen: never update it with the current one.
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(tag = "state", rename_all = "snake_case")]
+        enum Older {
+            Leading {
+                ticket: OlderTicket,
+                source_unreachable: bool,
+                #[serde(default)]
+                activated: bool,
+            },
+        }
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct OlderTicket {
+            attempt: String,
+            position: u64,
+            standby_id: String,
+        }
+        let dir = temp_dir("older-reader");
+        fs::create_dir_all(&dir).unwrap();
+        let leading = Record::Leading {
+            ticket: Ticket {
+                attempt: "a".into(),
+                position: 7,
+                standby_id: "s".into(),
+                documents: Some(3),
+            },
+            source_unreachable: false,
+            activated: false,
+            documents_changed: false,
+        };
+        store(&dir, &leading).unwrap();
+        note_document_change(&dir).unwrap();
+        for read in ["as written", "rewritten by the older release"] {
+            let raw = fs::read(dir.join(HANDOVER_NAME)).unwrap();
+            let older: Older = serde_json::from_slice(&raw).unwrap();
+            let Older::Leading { activated, .. } = &older;
+            assert!(*activated, "{read}");
+            fs::write(dir.join(HANDOVER_NAME), serde_json::to_vec(&older).unwrap()).unwrap();
+        }
+    }
+
+    /// Records of a release that did not hand documents over still load.
+    #[test]
+    fn a_record_without_documents_loads() {
+        let raw = r#"{"state":"leading","ticket":{"attempt":"a","position":7,"standby_id":"s"},
+            "source_unreachable":false,"activated":true}"#;
+        let Record::Leading {
+            ticket,
+            documents_changed,
+            ..
+        } = serde_json::from_str(raw).unwrap()
+        else {
+            panic!("a leader");
+        };
+        assert_eq!((ticket.documents, documents_changed), (None, false));
+        assert!(
+            !serde_json::to_string(&ticket)
+                .unwrap()
+                .contains("documents")
+        );
     }
 
     #[test]

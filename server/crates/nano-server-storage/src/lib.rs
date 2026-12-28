@@ -20,6 +20,7 @@ pub mod caller_scope;
 pub mod coldspill;
 pub mod digest;
 pub mod disk_pressure;
+pub mod durable_fs;
 pub mod handover;
 pub mod history_archive;
 pub mod history_archive_s3;
@@ -31,6 +32,9 @@ pub mod memory;
 pub mod metrics;
 pub mod migration_progress;
 pub mod offheap_validation;
+#[cfg(all(test, unix))]
+mod powerloss;
+pub mod projection_ledger;
 pub mod readstore;
 pub mod reclaim_pace;
 pub mod remote_sink;

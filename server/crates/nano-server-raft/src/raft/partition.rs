@@ -178,8 +178,6 @@ impl RaftPartition {
             snapshot_dir,
             journal_durable_dir,
             0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
         )?);
         // Volatile log, but the engine journal may be durable: the same
         // boot-time divergence gate as every other constructor (#1691).
@@ -275,8 +273,6 @@ impl RaftPartition {
             snapshot_dir,
             journal_durable_dir,
             node_id,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
         )?);
         state_machine.bind_log_store(&log_store);
         let (sm_engine, sm_epoch, sm_snapshot_dir) = state_machine.retirement_handles();
@@ -367,7 +363,6 @@ impl RaftPartition {
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
         log_dir: Option<std::path::PathBuf>,
-        evict_eligible: bool,
     ) -> anyhow::Result<Self> {
         Self::bootstrap_member_inner(
             node_id,
@@ -375,7 +370,6 @@ impl RaftPartition {
             engine,
             transport,
             log_dir,
-            evict_eligible,
             BootGate::RefuseDiverged,
         )
         .await
@@ -395,7 +389,6 @@ impl RaftPartition {
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
         log_dir: std::path::PathBuf,
-        evict_eligible: bool,
     ) -> anyhow::Result<Self> {
         let occupied = match std::fs::read_dir(&log_dir) {
             Ok(mut entries) => entries.next().is_some(),
@@ -414,7 +407,6 @@ impl RaftPartition {
             engine,
             transport,
             Some(log_dir),
-            evict_eligible,
             BootGate::RefuseDivergedFreshLog,
         )
         .await
@@ -432,7 +424,6 @@ impl RaftPartition {
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
         log_dir: std::path::PathBuf,
-        evict_eligible: bool,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             durable_snapshot_index(&log_dir).is_some(),
@@ -446,7 +437,6 @@ impl RaftPartition {
             engine,
             transport,
             Some(log_dir),
-            evict_eligible,
             BootGate::RefuseDivergedSnapshotLineage,
         )
         .await
@@ -464,7 +454,6 @@ impl RaftPartition {
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
         log_dir: Option<std::path::PathBuf>,
-        evict_eligible: bool,
     ) -> anyhow::Result<Self> {
         Self::bootstrap_member_inner(
             node_id,
@@ -472,7 +461,6 @@ impl RaftPartition {
             engine,
             transport,
             log_dir,
-            evict_eligible,
             BootGate::RefuseDivergedHeld,
         )
         .await
@@ -513,7 +501,6 @@ impl RaftPartition {
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
         log_dir: Option<std::path::PathBuf>,
-        evict_eligible: bool,
         gate: BootGate,
     ) -> anyhow::Result<Self> {
         let outbound_held = gate == BootGate::RefuseDivergedHeld;
@@ -525,10 +512,6 @@ impl RaftPartition {
             Some(dir) => snapshot_dir_of(dir),
             None => PartitionStateMachine::temp_snapshot_dir(partition_id),
         };
-        // Live current-leader signal the state machine's terminal-eviction gate
-        // reads. Only meaningful for an evict-eligible follower; kept fresh by a
-        // metrics watcher spawned below once the Raft handle exists.
-        let leader = Arc::new(AtomicU64::new(u64::MAX));
         let stamp_engine = engine.clone();
         let engine_for_orphans = engine.clone();
         // The divergence gate runs BEFORE the fallible state-machine
@@ -559,8 +542,6 @@ impl RaftPartition {
             snapshot_dir,
             journal_durable_dir,
             node_id,
-            evict_eligible,
-            leader.clone(),
         )?);
         // Armed BEFORE openraft can call `apply` (#1701).
         state_machine.set_recovering(recovering);
@@ -633,21 +614,6 @@ impl RaftPartition {
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
-        // Keep the state machine's leader signal fresh so its terminal-eviction
-        // gate flips off the instant this member wins leadership. Only needed for
-        // an evict-eligible follower; an owned member never evicts in `apply`.
-        if evict_eligible {
-            let mut metrics = raft.metrics();
-            tokio::spawn(async move {
-                loop {
-                    let cur = metrics.borrow().current_leader.unwrap_or(u64::MAX);
-                    leader.store(cur, Ordering::Relaxed);
-                    if metrics.changed().await.is_err() {
-                        break; // Raft dropped: the watcher's job is done.
-                    }
-                }
-            });
-        }
         Ok(Self {
             raft,
             node_id,
@@ -701,7 +667,6 @@ impl RaftPartition {
         partition_id: u64,
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
-        evict_eligible: bool,
     ) -> anyhow::Result<Self> {
         // No durable log dir: a receiver never resumes an on-disk lineage, and a
         // volatile member anchors its snapshots in a fresh per-boot temp dir, so
@@ -709,15 +674,7 @@ impl RaftPartition {
         // The divergence marker (#1691) is still resolved at the ENGINE
         // journal's stable durable dir (`bootstrap_member`), so a marked
         // journal refuses this receiver too ([`DivergedBootRefused`]).
-        let part = Self::bootstrap_member(
-            node_id,
-            partition_id,
-            engine,
-            transport,
-            None,
-            evict_eligible,
-        )
-        .await?;
+        let part = Self::bootstrap_member(node_id, partition_id, engine, transport, None).await?;
         if let Err(e) = part.ensure_fresh_receiver_state().await {
             part.raft.shutdown().await.ok();
             return Err(e);
@@ -741,7 +698,6 @@ impl RaftPartition {
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
         log_dir: std::path::PathBuf,
-        evict_eligible: bool,
     ) -> anyhow::Result<Self> {
         let part = Self::bootstrap_fresh_durable_member(
             node_id,
@@ -749,7 +705,6 @@ impl RaftPartition {
             engine,
             transport,
             log_dir.clone(),
-            evict_eligible,
         )
         .await?;
         if let Err(e) = part.ensure_fresh_receiver_state().await {
@@ -797,7 +752,6 @@ impl RaftPartition {
         partition_id: u64,
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
-        evict_eligible: bool,
     ) -> anyhow::Result<Self> {
         let journal_durable_dir = journal_durable_dir(&engine).await;
         // A volatile journal has no durable state to fence, so its marker
@@ -833,7 +787,6 @@ impl RaftPartition {
             engine,
             transport,
             None,
-            evict_eligible,
             BootGate::RecoveryOnly,
         )
         .await?;
@@ -864,26 +817,17 @@ impl RaftPartition {
         partition_id: u64,
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
-        evict_eligible: bool,
     ) -> anyhow::Result<Self> {
         match Self::bootstrap_fresh_receiver(
             node_id,
             partition_id,
             engine.clone(),
             transport.clone(),
-            evict_eligible,
         )
         .await
         {
             Err(e) if e.downcast_ref::<DivergedBootRefused>().is_some() => {
-                Self::bootstrap_recovery_receiver(
-                    node_id,
-                    partition_id,
-                    engine,
-                    transport,
-                    evict_eligible,
-                )
-                .await
+                Self::bootstrap_recovery_receiver(node_id, partition_id, engine, transport).await
             }
             other => other,
         }

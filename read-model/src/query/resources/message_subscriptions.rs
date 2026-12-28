@@ -766,6 +766,52 @@ impl CorrelationOrder {
             Self::PartitionId => Value::Int(i64::from(row.partition_id)),
         }
     }
+
+    /// The walk position of `row`.
+    pub fn row_pos(self, row: &CorrelatedMessageSubscriptionRow) -> CorrelationPos {
+        CorrelationPos {
+            at: self.value(row),
+            message_key: row.message_key,
+            subscription_key: row.subscription_key,
+        }
+    }
+
+    /// The walk position where this column held the stored value `at` in
+    /// the row keyed `(message_key, subscription_key)`, whether or not that
+    /// row still exists; `None` when the column cannot hold `at`. A column
+    /// that is part of the key takes its value from the key.
+    pub fn pos(
+        self,
+        at: Value,
+        (message_key, subscription_key): (u64, u64),
+    ) -> Option<CorrelationPos> {
+        let text = matches!(
+            self,
+            Self::ElementId | Self::MessageName | Self::CorrelationKey
+        );
+        let at = match (self, at) {
+            (Self::MessageKey, Value::Int(_)) => Value::Int(message_key as i64),
+            (Self::SubscriptionKey, Value::Int(_)) => Value::Int(subscription_key as i64),
+            (_, at @ Value::Int(_)) if !text => at,
+            (_, at @ Value::Text(_)) if text => at,
+            _ => return None,
+        };
+        Some(CorrelationPos {
+            at,
+            message_key,
+            subscription_key,
+        })
+    }
+}
+
+/// A walk position in a [`CorrelationOrder`]: the stored order value (never
+/// NULL, of the column's type) and the key breaking ties. Built by
+/// [`CorrelationOrder::row_pos`] or [`CorrelationOrder::pos`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CorrelationPos {
+    at: Value,
+    message_key: u64,
+    subscription_key: u64,
 }
 
 /// One ordering term: an SQL expression, its scan direction and the value
@@ -782,7 +828,7 @@ fn order_terms(
     order: CorrelationOrder,
     descending: bool,
     backwards: bool,
-    from: Option<&CorrelatedMessageSubscriptionRow>,
+    from: Option<&CorrelationPos>,
 ) -> Vec<OrderTerm> {
     let mut terms = Vec::new();
     let mut push = |column: &str, is_key: bool, ascending: bool, at: Option<Value>| {
@@ -808,20 +854,28 @@ fn order_terms(
         column,
         is_key,
         descending == backwards,
-        from.map(|r| order.value(r)),
+        from.map(|p| p.at.clone()),
     );
-    for tie in [
-        CorrelationOrder::MessageKey,
-        CorrelationOrder::SubscriptionKey,
+    for (tie, at) in [
+        (CorrelationOrder::MessageKey, from.map(|p| p.message_key)),
+        (
+            CorrelationOrder::SubscriptionKey,
+            from.map(|p| p.subscription_key),
+        ),
     ] {
         let (column, is_key) = tie.column();
-        push(column, is_key, !backwards, from.map(|r| tie.value(r)));
+        push(
+            column,
+            is_key,
+            !backwards,
+            at.map(|key| Value::Int(key as i64)),
+        );
     }
     terms
 }
 
 /// The correlations matching `predicates`, in `order` (`descending` or not),
-/// starting strictly after the row `from` in walk order, at most `limit`
+/// starting strictly after the position `from` in walk order, at most `limit`
 /// rows (#4126). `backwards` walks the order in reverse (a `searchBefore`
 /// page; the caller restores ascending order). An index-served walk reads
 /// each group of rows sharing an order key whole, at most `group_budget`
@@ -837,7 +891,7 @@ pub fn correlations_in_order(
     order: CorrelationOrder,
     descending: bool,
     backwards: bool,
-    from: Option<&CorrelatedMessageSubscriptionRow>,
+    from: Option<&CorrelationPos>,
     (limit, group_budget): (usize, usize),
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
     let where_ = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
@@ -958,26 +1012,21 @@ pub(crate) fn index_group_sql(clauses: &[String], column: &str) -> String {
     )
 }
 
-/// The walk order of two rows: `order`'s key unsigned (reversed when the
+/// An index-served walk's place of a row: its order key, message key and
+/// subscription key, all unsigned.
+type WalkKey = (u64, u64, u64);
+
+/// The walk order of two rows: the order key unsigned (reversed when the
 /// walk runs against the sort), then `(message_key, subscription_key)`
 /// unsigned (reversed for a backwards walk), as [`order_terms`] orders it.
-fn walk_cmp(
-    order: CorrelationOrder,
-    (descending, backwards): (bool, bool),
-    a: &CorrelatedMessageSubscriptionRow,
-    b: &CorrelatedMessageSubscriptionRow,
-) -> std::cmp::Ordering {
-    let key = |r: &CorrelatedMessageSubscriptionRow| match order {
-        CorrelationOrder::InstanceKey => r.instance_key,
-        _ => r.message_key,
-    };
-    let primary = key(a).cmp(&key(b));
+fn walk_cmp((descending, backwards): (bool, bool), a: WalkKey, b: WalkKey) -> std::cmp::Ordering {
+    let primary = a.0.cmp(&b.0);
     let primary = if descending == backwards {
         primary
     } else {
         primary.reverse()
     };
-    let tie = (a.message_key, a.subscription_key).cmp(&(b.message_key, b.subscription_key));
+    let tie = (a.1, a.2).cmp(&(b.1, b.2));
     primary.then(if backwards { tie.reverse() } else { tie })
 }
 
@@ -992,7 +1041,7 @@ fn walk_index_served(
     where_: crate::query::compiler::WhereClauses,
     order: CorrelationOrder,
     dirs: (bool, bool),
-    from: Option<&CorrelatedMessageSubscriptionRow>,
+    from: Option<&CorrelationPos>,
     (limit, group_budget): (usize, usize),
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
     let (descending, backwards) = dirs;
@@ -1035,18 +1084,28 @@ fn walk_index_served(
         }
         Ok(rows)
     };
+    let place = |r: &CorrelatedMessageSubscriptionRow| -> WalkKey {
+        (key_of(r) as u64, r.message_key, r.subscription_key)
+    };
     let cmp = |a: &CorrelatedMessageSubscriptionRow, b: &CorrelatedMessageSubscriptionRow| {
-        walk_cmp(order, dirs, a, b)
+        walk_cmp(dirs, place(a), place(b))
     };
     let mut out: Vec<CorrelatedMessageSubscriptionRow> = Vec::new();
     let mut bound = None;
     if let Some(from) = from {
-        // The rest of the start row's own group, then strictly past it.
-        let mut rows = group(key_of(from))?;
-        rows.retain(|r| cmp(r, from) == std::cmp::Ordering::Greater);
+        let Value::Int(at) = from.at else {
+            return Err(ReadModelError::InvalidValue {
+                field: column.to_owned(),
+                reason: "a walk position holds its column's type",
+            });
+        };
+        let start = (at as u64, from.message_key, from.subscription_key);
+        // The rest of the start position's own group, then strictly past it.
+        let mut rows = group(at)?;
+        rows.retain(|r| walk_cmp(dirs, place(r), start) == std::cmp::Ordering::Greater);
         rows.sort_by(cmp);
         out.extend(rows);
-        bound = Some(key_of(from));
+        bound = Some(at);
     }
     for negative in signed_ranges(ascending) {
         // A start position in the later half skips the earlier one; past

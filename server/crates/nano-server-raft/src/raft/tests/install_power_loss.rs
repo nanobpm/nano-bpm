@@ -482,16 +482,7 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
     let snap_dir = snapshot_dir_of(&dir);
     let log = RaftLogStore::open(&dir).expect("open store");
     let sm = Arc::new(
-        PartitionStateMachine::new(
-            engine(),
-            0,
-            snap_dir.clone(),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("state machine"),
+        PartitionStateMachine::new(engine(), 0, snap_dir.clone(), None, 0).expect("state machine"),
     );
     log.gate_purge_on_snapshot(snap_dir).expect("gate");
     sm.bind_log_store(&log);

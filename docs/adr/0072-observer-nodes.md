@@ -92,7 +92,9 @@ never promotes itself.
   lower node id would win, leaving the later recovery unable to fence the earlier one. The
   operator therefore gives every promotion a generation higher than every earlier one in the
   cluster; the highest wins. A generation whose epoch does not supersede the register the
-  observer already saw is refused (409) before anything changes, naming the minimum. A repeated
+  observer already saw is refused (409) before anything changes, naming the minimum. So is one
+  below the formed-epoch watermark a failed or crashed earlier attempt left on the observer's disk,
+  because a restart could not resume that lineage. A repeated
   request with the same generation returns the completed report while that promotion is still
   live. Once a promoted lineage's core has shut down (it is not rebuilt as a receiver) the
   operator re-runs the command with a higher generation, but only on a node without a durable
@@ -328,8 +330,8 @@ https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
   replicating onto volatile in-memory logs and journals. Only a promotion moves it to a durable
   Raft log per partition, `<data_dir>/raft/p<N>` (the voters' layout), in `server/src/promoted_lineage.rs`:
   1. Before any lineage changes, a staging record (`<data_dir>/raft/observer-promotion.staging`,
-     the partitions being staged) is written and fsynced, and the member directories are
-     cleared. A failure here discards the partial staging and refuses the promotion (HTTP 500).
+     the partitions being staged, each with its formed-epoch watermark before the promotion
+     raises it) is written and fsynced, and the member directories are cleared. A failure here discards the partial staging and refuses the promotion (HTTP 500).
      When a committed marker already exists this step is never reached: the promotion is refused
      first (see below).
   2. Each partition forms its fresh single-voter group on an empty durable log
@@ -344,7 +346,9 @@ https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
   No write is accepted before step 4: the lineages are published (proposals released) only after
   it. If any step fails, every partition is rolled back to a receiver, the staged directories are
   discarded and the node remains an observer. A crash before the marker leaves only the staging
-  record; at boot the node discards the staged directories and boots as an observer. Without a
+  record; at boot the node discards the staged directories, restores the formed-epoch watermarks
+  the promotion raised (https://github.com/nanobpm/nano-bpm/issues/4622) and boots as an observer,
+  so a later promotion may use a lower generation than the crashed one. Without a
   data directory the lineage stays volatile, and the report's `durable` is `false`.
 - **The marker overrides the configured observer role.** At boot an observer with a committed
   marker hosts each marked partition on its durable log, as that partition's sole voter, and

@@ -25,7 +25,7 @@ mod common;
 mod ports;
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,14 +60,6 @@ impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
-}
-
-fn reserve_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A booted gateway child, killed (with its process group) and reaped on drop.
@@ -231,7 +223,7 @@ fn multi_node_without_secret_refuses_to_start() {
 #[test]
 fn single_node_never_upgrades_cluster_channel() {
     let scratch = ScratchDir::new();
-    let port = reserve_port();
+    let [port] = ports::reserve_ports::<1>();
     let _gw = boot(&scratch, port, &[("NANOBPMN_CLUSTER_SECRET", SECRET)]);
     for secret in [None, Some(SECRET)] {
         let status = cluster_upgrade(port, secret).expect("request /cluster");

@@ -8,6 +8,8 @@ mod gate_term_race;
 mod identity_replication;
 /// #4531: power loss at each step of a snapshot install.
 mod install_power_loss;
+/// #4711: leadership survives a large command's own log append.
+mod large_append;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
 
@@ -117,6 +119,170 @@ fn admit_submission_sheds_a_client_command_past_its_queue_deadline() {
     assert!(admit_submission(old, u64::MAX, &mut subs) > 0);
     assert_eq!(subs.len(), 1);
     assert_eq!(lane.depth.load(Ordering::Relaxed), 0);
+}
+
+/// #4043: at the final proposal boundary an expired or withdrawn command is
+/// answered `Overloaded` and left out, the survivors keep their own response
+/// slot, and a claimed command can no longer be withdrawn.
+#[test]
+fn claim_for_proposal_keeps_commands_and_responders_paired() {
+    let now = std::time::Instant::now();
+    let later = Some(now + std::time::Duration::from_secs(60));
+    let (mut subs, mut rxs, mut claims) = (vec![], vec![], vec![]);
+    // 0: live, 1: expired, 2: withdrawn, 3: engine work without a deadline.
+    for (key, deadline) in [(0, later), (1, Some(now)), (2, later), (3, None)] {
+        let item = ReplicatedCommand::new(
+            Command::CancelInstance {
+                instance_key: key,
+                terminate_suspended: false,
+            },
+            0,
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sub = Submission::with_admission(item, tx, now, deadline, None);
+        claims.push(sub.claim());
+        subs.push(sub);
+        rxs.push(rx);
+    }
+    assert!(claims[2].try_cancel());
+    let (items, subs) = claim_for_proposal(subs);
+    let keys: Vec<u64> = items
+        .iter()
+        .map(|i| match i.command {
+            Command::CancelInstance { instance_key, .. } => instance_key,
+            _ => u64::MAX,
+        })
+        .collect();
+    assert_eq!(keys, [0, 3]);
+    for shed in [1, 2] {
+        assert!(matches!(
+            rxs[shed].try_recv(),
+            Ok(Err(ProposeError::Overloaded))
+        ));
+    }
+    assert!(
+        !claims[0].try_cancel(),
+        "a proposed command is not withdrawn"
+    );
+    for sub in subs {
+        sub.reject(ProposeError::Leader);
+    }
+    for kept in [0, 3] {
+        assert!(matches!(
+            rxs[kept].try_recv(),
+            Ok(Err(ProposeError::Leader))
+        ));
+    }
+}
+
+/// #4043: withdrawing a queued command frees it while its lane entry is still
+/// stuck behind a stalled write, and the batcher then answers and skips the
+/// entry, before or after the gates.
+#[test]
+fn a_withdrawn_submission_holds_no_command_and_is_never_batched() {
+    let submission = || {
+        let item = ReplicatedCommand::new(deploy_command(), 0);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Submission::new(item, tx), rx)
+    };
+    let (sub, mut rx) = submission();
+    assert!(sub.claim().try_cancel());
+    assert_eq!(sub.bytes(), None, "the command is gone from the lane");
+    let mut subs = Vec::new();
+    assert_eq!(admit_submission(sub, u64::MAX, &mut subs), 0);
+    assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Overloaded))));
+
+    // Withdrawn between its admission and the proposal.
+    let (kept, _kept_rx) = submission();
+    let (sub, mut rx) = submission();
+    let claim = sub.claim();
+    assert!(admit_submission(sub, u64::MAX, &mut subs) > 0);
+    assert!(admit_submission(kept, u64::MAX, &mut subs) > 0);
+    assert!(claim.try_cancel());
+    let (items, subs) = claim_for_proposal(subs);
+    assert_eq!((items.len(), subs.len()), (1, 1));
+    assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Overloaded))));
+}
+
+/// #4043: stamping waits on the engine actor, so it is bounded by the queue
+/// deadline that started before it, and refuses the command unapplied.
+#[tokio::test]
+async fn stamping_behind_a_stalled_engine_is_bounded_by_the_deadline() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    engine.spawn_job(move |_| {
+        let _ = gate_rx.recv();
+    });
+    let command = Command::CancelInstance {
+        instance_key: 1,
+        terminate_suspended: false,
+    };
+    assert!(nanobpmn_engine_core::Engine::command_may_cascade_soft_jobs(
+        &command
+    ));
+    let policy = nano_server_runtime::command_admission::CommandAdmission {
+        max_wait_ms: 30,
+        max_depth: 0,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+    let stamped = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stamp_for_proposal(&engine, command, policy, Some(deadline)),
+    )
+    .await
+    .expect("answered while the engine is still stalled");
+    assert!(matches!(stamped, Err(ProposeError::Overloaded)));
+    gate_tx.send(()).expect("release");
+}
+
+/// #4043: a client command queued behind a stalled `client_write` is answered
+/// `Overloaded` at its deadline, not when the batcher gets back to the lane,
+/// and is never applied afterwards.
+#[tokio::test]
+async fn a_stalled_raft_write_never_delays_the_overload_answer() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = Arc::new(
+        RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+            .await
+            .expect("bootstrap single-voter raft"),
+    );
+    let deploy = |id: &str| {
+        let proc = ProcessBuilder::new(id)
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("valid process");
+        Command::DeployProcess(proc)
+    };
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    engine.spawn_job(move |_| {
+        let _ = gate_rx.recv();
+    });
+    // Engine-generated work occupies the batcher: its apply is stalled.
+    let first = tokio::spawn({
+        let (part, command) = (part.clone(), deploy("first"));
+        async move { part.propose_result(command, 1).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let budget = nano_server_runtime::command_admission::DEFAULT_MAX_QUEUE_WAIT;
+    let shed = tokio::time::timeout(
+        budget * 3,
+        nano_server_storage::caller_scope::ingress(None, part.propose_result(deploy("shed"), 2)),
+    )
+    .await
+    .expect("answered while the write is still stalled");
+    assert!(matches!(shed, Err(ProposeError::Overloaded)));
+    assert!(!first.is_finished(), "the earlier write is still stalled");
+    gate_tx.send(()).expect("release");
+    first.await.expect("join").expect("engine work is not shed");
+    part.propose_result(deploy("last"), 3)
+        .await
+        .expect("the batcher resumes");
+    let deployed = engine
+        .with(|j| ["first", "shed", "last"].map(|id| j.state().processes.contains_key(id)))
+        .await;
+    assert_eq!(deployed, [true, false, true]);
 }
 
 #[test]
@@ -2485,8 +2651,6 @@ async fn a_restart_after_a_divergence_refuses_local_state_until_resync() {
             snap_dir.clone(),
             Some(journal_dir.clone()),
             0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
         )
         .expect("state machine");
         let _ = sm.fail_stop_divergence(divergence.clone()).await;
@@ -2515,8 +2679,6 @@ async fn a_restart_after_a_divergence_refuses_local_state_until_resync() {
             snap_dir.clone(),
             Some(journal_dir.clone()),
             0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
         )
         .expect("restarted state machine"),
     );
@@ -2600,8 +2762,6 @@ async fn a_restart_after_a_divergence_refuses_local_state_until_resync() {
         snap_dir.clone(),
         Some(journal_dir.clone()),
         0,
-        false,
-        Arc::new(AtomicU64::new(u64::MAX)),
     )
     .expect("rebooted state machine");
     rebooted
@@ -2747,7 +2907,6 @@ async fn every_bootstrap_constructor_refuses_a_marked_partition() {
                     engine.clone(),
                     Arc::new(NullTransport),
                     Some(raft_dir.clone()),
-                    false,
                 )
                 .await
             }
@@ -2757,7 +2916,6 @@ async fn every_bootstrap_constructor_refuses_a_marked_partition() {
                     0,
                     engine.clone(),
                     Arc::new(NullTransport),
-                    false,
                 )
                 .await
             }
@@ -2794,10 +2952,9 @@ async fn compact_to_applied_forces_an_empty_replica_onto_the_snapshot() {
     let cluster = LocalCluster::default();
     let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
     let leader_engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-    let leader =
-        RaftPartition::bootstrap_member(0, 0, leader_engine, transport.clone(), None, false)
-            .await
-            .expect("boot leader");
+    let leader = RaftPartition::bootstrap_member(0, 0, leader_engine, transport.clone(), None)
+        .await
+        .expect("boot leader");
     cluster.register(0, 0, leader.raft.clone());
     let mut members = BTreeMap::new();
     members.insert(0, BasicNode::new("local-0"));
@@ -2827,10 +2984,9 @@ async fn compact_to_applied_forces_an_empty_replica_onto_the_snapshot() {
     );
 
     let follower_engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-    let follower =
-        RaftPartition::bootstrap_member(1, 0, follower_engine, transport.clone(), None, true)
-            .await
-            .expect("boot follower");
+    let follower = RaftPartition::bootstrap_member(1, 0, follower_engine, transport.clone(), None)
+        .await
+        .expect("boot follower");
     cluster.register(0, 1, follower.raft.clone());
     leader
         .add_learner(1, BasicNode::new("local-1"))
@@ -2867,10 +3023,9 @@ async fn a_slow_snapshot_install_never_makes_the_follower_campaign() {
         let transport = transport.clone();
         async move {
             let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-            let part =
-                RaftPartition::bootstrap_member(id, 0, engine.clone(), transport, None, false)
-                    .await
-                    .expect("boot member");
+            let part = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport, None)
+                .await
+                .expect("boot member");
             (part, engine)
         }
     };
@@ -3003,7 +3158,6 @@ async fn compact_to_applied_publishes_a_fresh_snapshot_over_a_same_index_one() {
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport,
         None,
-        false,
     )
     .await
     .expect("boot");
@@ -3051,7 +3205,6 @@ async fn a_held_member_replicates_nothing_until_released() {
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport.clone(),
         None,
-        false,
     )
     .await
     .expect("boot leader");
@@ -3076,7 +3229,6 @@ async fn a_held_member_replicates_nothing_until_released() {
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport.clone(),
         None,
-        true,
     )
     .await
     .expect("boot follower");
@@ -3124,7 +3276,6 @@ async fn compact_to_applied_on_a_rebooted_durable_member_covers_its_whole_log() 
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport.clone(),
         Some(raft_dir.clone()),
-        false,
     )
     .await
     .expect("boot");
@@ -3153,7 +3304,6 @@ async fn compact_to_applied_on_a_rebooted_durable_member_covers_its_whole_log() 
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport,
         Some(raft_dir.clone()),
-        false,
     )
     .await
     .expect("reboot");
@@ -3189,7 +3339,6 @@ async fn compact_to_applied_on_a_rebooted_member_with_an_uncommitted_suffix_succ
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport.clone(),
         Some(raft_dir.clone()),
-        false,
     )
     .await
     .expect("boot");
@@ -3245,7 +3394,6 @@ async fn compact_to_applied_on_a_rebooted_member_with_an_uncommitted_suffix_succ
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport,
         Some(raft_dir.clone()),
-        false,
     )
     .await
     .expect("reboot");
@@ -3280,10 +3428,9 @@ async fn a_marked_partition_self_heals_from_the_leader_snapshot() {
     // Leader: a sole voter that commits, snapshots and PURGES its log, so a
     // returning replica can only catch up from the snapshot.
     let leader_engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-    let leader =
-        RaftPartition::bootstrap_member(0, 0, leader_engine, transport.clone(), None, false)
-            .await
-            .expect("boot leader");
+    let leader = RaftPartition::bootstrap_member(0, 0, leader_engine, transport.clone(), None)
+        .await
+        .expect("boot leader");
     cluster.register(0, 0, leader.raft.clone());
     let mut members = BTreeMap::new();
     members.insert(0, BasicNode::new("local-0"));
@@ -3349,16 +3496,15 @@ async fn a_marked_partition_self_heals_from_the_leader_snapshot() {
     )
     .expect("persist marker");
     // Every NORMAL constructor still refuses it (#1691).
-    let refused =
-        RaftPartition::bootstrap_fresh_receiver(1, 0, engine.clone(), transport.clone(), true)
-            .await
-            .err()
-            .expect("a fresh receiver refuses a marked partition");
+    let refused = RaftPartition::bootstrap_fresh_receiver(1, 0, engine.clone(), transport.clone())
+        .await
+        .err()
+        .expect("a fresh receiver refuses a marked partition");
     assert!(refused.downcast_ref::<DivergedBootRefused>().is_some());
 
     // The server's receiver path heals instead of refusing.
     let recovering =
-        RaftPartition::bootstrap_receiver_healing(1, 0, engine.clone(), transport.clone(), true)
+        RaftPartition::bootstrap_receiver_healing(1, 0, engine.clone(), transport.clone())
             .await
             .expect("the recovery receiver boots a marked partition");
     assert!(recovering.is_recovering());
@@ -3426,16 +3572,11 @@ async fn a_recovery_member_refuses_entries_and_needs_a_marker() {
     let journal_dir = unique_log_dir("1701-refuse");
     std::fs::create_dir_all(&journal_dir).expect("journal dir");
     let engine = durable_engine(&journal_dir);
-    let err = RaftPartition::bootstrap_recovery_receiver(
-        0,
-        0,
-        engine.clone(),
-        Arc::new(NullTransport),
-        false,
-    )
-    .await
-    .err()
-    .expect("no marker, no recovery boot");
+    let err =
+        RaftPartition::bootstrap_recovery_receiver(0, 0, engine.clone(), Arc::new(NullTransport))
+            .await
+            .err()
+            .expect("no marker, no recovery boot");
     assert!(err.to_string().contains("no divergence marker"), "{err}");
     assert!(
         !engine.with(|j| j.is_fenced()).await,
@@ -3502,7 +3643,6 @@ async fn a_marked_partition_is_fenced_even_when_snapshot_setup_fails() {
                     engine.clone(),
                     Arc::new(NullTransport),
                     Some(blocker.clone()),
-                    false,
                 )
                 .await
             }
@@ -3512,7 +3652,6 @@ async fn a_marked_partition_is_fenced_even_when_snapshot_setup_fails() {
                     0,
                     engine.clone(),
                     Arc::new(NullTransport),
-                    false,
                 )
                 .await
             }
@@ -3637,16 +3776,8 @@ async fn a_quarantined_snapshot_survives_the_next_constructor_sweep() {
         .await;
     drop(sm);
     // The next member on the same dir runs the constructor sweep.
-    let next = PartitionStateMachine::new(
-        engine.clone(),
-        0,
-        dir.clone(),
-        None,
-        0,
-        false,
-        Arc::new(AtomicU64::new(u64::MAX)),
-    )
-    .expect("next member");
+    let next =
+        PartitionStateMachine::new(engine.clone(), 0, dir.clone(), None, 0).expect("next member");
     assert!(
         read_snapshot_ptr(&dir).is_none(),
         "no live baseline remains"
@@ -3780,8 +3911,6 @@ async fn install_snapshot_publishes_size_metric_and_reaps_superseded_files() {
             PartitionStateMachine::temp_snapshot_dir(0),
             None,
             DST_NODE,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
         )
         .expect("snapshot dir"),
     );
@@ -4140,7 +4269,6 @@ async fn fresh_receiver_starts_empty_and_the_guard_rejects_a_lineage() {
         0,
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         Arc::new(NullTransport),
-        false,
     )
     .await
     .expect("a fresh receiver boots empty");
@@ -4346,17 +4474,15 @@ async fn snapshot_captures_compact_state_and_installs_into_a_fresh_replica() {
         !dst_state.processes.is_empty(),
         "the deployed definition transferred in the snapshot"
     );
-    // Install sheds the source's terminal shells (they are done and already
-    // durable in the read model at the source; they never flow through this
-    // replica's exporter), but the live instance transfers intact.
+    // #4517: the source's ended instance transfers too, since this replica may
+    // lead next and serve the member that has yet to project it.
     assert!(
         dst_state.instances.contains_key(&active_key),
         "the in-flight instance transferred and stays resident after install"
     );
     assert_eq!(
-        dst_state.instances.len(),
-        1,
-        "only the in-flight instance is resident; the terminal shell was shed"
+        dst_state.instances, src_state.instances,
+        "the ended instance is kept until it is projected"
     );
 }
 
@@ -4707,16 +4833,7 @@ async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it()
         })
         .await;
         let mut src_sm: Arc<PartitionStateMachine> = Arc::new(
-            PartitionStateMachine::new(
-                src,
-                0,
-                snap_dir.clone(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("state machine"),
+            PartitionStateMachine::new(src, 0, snap_dir.clone(), None, 0).expect("state machine"),
         );
         src_sm
             .meta()
@@ -4741,16 +4858,8 @@ async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it()
         "the fresh engine starts empty"
     );
     let dst_sm: Arc<PartitionStateMachine> = Arc::new(
-        PartitionStateMachine::new(
-            dst.clone(),
-            0,
-            snap_dir.clone(),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("reopen state machine"),
+        PartitionStateMachine::new(dst.clone(), 0, snap_dir.clone(), None, 0)
+            .expect("reopen state machine"),
     );
 
     // The snapshot was RETAINED (not deleted) and its applied metadata adopted.
@@ -4787,16 +4896,8 @@ async fn an_installed_snapshot_is_read_back_after_a_restart() {
     let snap_dir = dir.0.join("snapshots");
     let open = |engine: &DeepthiHandle| {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snap_dir.clone(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("state machine"),
+            PartitionStateMachine::new(engine.clone(), 0, snap_dir.clone(), None, 0)
+                .expect("state machine"),
         )
     };
     let applied = LogId::new(CommittedLeaderId::new(1, 0), 42);
@@ -6155,16 +6256,7 @@ async fn durable_snapshot_index_probes_the_log_dirs_snapshot_subdir() {
     assert_eq!(durable_snapshot_index(&dir), None);
     let engine = durable_engine(&dir.join("journal"));
     let mut sm = Arc::new(
-        PartitionStateMachine::new(
-            engine.clone(),
-            0,
-            snap_dir.clone(),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("sm"),
+        PartitionStateMachine::new(engine.clone(), 0, snap_dir.clone(), None, 0).expect("sm"),
     );
     apply_entry(
         &sm,
@@ -6251,16 +6343,7 @@ async fn handoff_target_probe_classifies_a_published_snapshot() {
     let snap_dir = dir.join("snapshots");
     let engine = durable_engine(&dir.join("journal"));
     let mut sm = Arc::new(
-        PartitionStateMachine::new(
-            engine.clone(),
-            0,
-            snap_dir.clone(),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("sm"),
+        PartitionStateMachine::new(engine.clone(), 0, snap_dir.clone(), None, 0).expect("sm"),
     );
     apply_entry(
         &sm,
@@ -6302,16 +6385,7 @@ async fn boot_prefers_a_journal_ahead_of_an_older_snapshot() {
     let snap_dir = dir.join("snapshots");
     let new_sm = |engine: &DeepthiHandle| -> Arc<PartitionStateMachine> {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snap_dir.clone(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
+            PartitionStateMachine::new(engine.clone(), 0, snap_dir.clone(), None, 0).expect("sm"),
         )
     };
     let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
@@ -6379,16 +6453,8 @@ async fn adopted_snapshot_becomes_the_journal_recovery_base() {
     let snap_dir = dir.join("snapshots");
     let new_sm = |engine: &DeepthiHandle, snaps: &std::path::Path| {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snaps.to_path_buf(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
+            PartitionStateMachine::new(engine.clone(), 0, snaps.to_path_buf(), None, 0)
+                .expect("sm"),
         )
     };
     let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
@@ -6464,16 +6530,8 @@ async fn runtime_installed_snapshot_becomes_the_journal_recovery_base() {
     let dir = unique_log_dir("1405-install-base");
     let new_sm = |engine: &DeepthiHandle, snaps: &std::path::Path| {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snaps.to_path_buf(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
+            PartitionStateMachine::new(engine.clone(), 0, snaps.to_path_buf(), None, 0)
+                .expect("sm"),
         )
     };
     let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
@@ -6555,16 +6613,8 @@ async fn legacy_snapshot_adoption_interrupted_before_pointer_keeps_applied_index
     let dir = unique_log_dir("1405-legacy-adopt");
     let new_sm = |engine: &DeepthiHandle, snaps: &std::path::Path| {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snaps.to_path_buf(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
+            PartitionStateMachine::new(engine.clone(), 0, snaps.to_path_buf(), None, 0)
+                .expect("sm"),
         )
     };
     let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
@@ -6635,16 +6685,8 @@ async fn adoption_holds_checkpoint_permit_across_restore_and_publication() {
     let dir = unique_log_dir("1405-adopt-permit");
     let new_sm = |engine: &DeepthiHandle, snaps: &std::path::Path| {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snaps.to_path_buf(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
+            PartitionStateMachine::new(engine.clone(), 0, snaps.to_path_buf(), None, 0)
+                .expect("sm"),
         )
     };
     let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
@@ -6720,16 +6762,7 @@ async fn engine_answers_while_an_adoption_reads_the_retained_history() {
     let dir = unique_log_dir("4569-adopt-responsive");
     let engine = durable_engine(&dir.join("replica"));
     let sm = Arc::new(
-        PartitionStateMachine::new(
-            engine.clone(),
-            0,
-            dir.join("snapshots"),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("sm"),
+        PartitionStateMachine::new(engine.clone(), 0, dir.join("snapshots"), None, 0).expect("sm"),
     );
     apply_entry(
         &sm,
@@ -6797,18 +6830,7 @@ async fn restarted_replica_routes_round_robin_starts_like_its_peer() {
     let dir = unique_log_dir("1405-rr");
     let snaps = dir.join("snapshots");
     let new_sm = |engine: &DeepthiHandle| {
-        Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snaps.clone(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
-        )
+        Arc::new(PartitionStateMachine::new(engine.clone(), 0, snaps.clone(), None, 0).expect("sm"))
     };
     let boot = |path: std::path::PathBuf| async move {
         let engine = durable_engine(&path);
@@ -7166,7 +7188,6 @@ async fn rf3_leader_and_followers_record_the_same_caller() {
             DeepthiHandle::spawn(journal, 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -7257,7 +7278,6 @@ async fn three_voters_replicate_and_commit() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -7367,7 +7387,6 @@ async fn capability_gates_count_the_local_member() {
                 DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
                 transport.clone(),
                 None,
-                false,
             )
             .await
             .expect("boot member");
@@ -7472,7 +7491,6 @@ async fn perturbed_follower_fail_stops(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -7553,7 +7571,6 @@ async fn cancel_suspended_on_group(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -7675,7 +7692,6 @@ async fn remote_open_on_group(
             DeepthiHandle::spawn(journal, 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -7811,7 +7827,6 @@ async fn event_gateway_runtime_on_group(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -7960,7 +7975,6 @@ async fn capability_gate_open_matches_what_an_idle_activation_entry_latches() {
                 DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
                 transport.clone(),
                 None,
-                false,
             )
             .await
             .expect("boot member");
@@ -8158,10 +8172,9 @@ async fn policy_stamp_follows_the_applied_fence_not_peer_readiness() {
     let mut engines = Vec::new();
     for id in 0u64..3 {
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -8316,7 +8329,6 @@ async fn a_rolling_upgrade_cutover_restores_divergence_detection() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -8445,7 +8457,6 @@ async fn cutover_waits_for_pre_cutover_followers_then_rebases_all() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -8515,7 +8526,6 @@ async fn an_idle_join_re_arms_the_cutover_on_membership_change() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -8547,7 +8557,6 @@ async fn an_idle_join_re_arms_the_cutover_on_membership_change() {
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport.clone(),
         None,
-        false,
     )
     .await
     .expect("boot learner");
@@ -8694,7 +8703,7 @@ async fn orphan_detected_in_apply_is_leader_proposed_with_replicated_timestamp()
             .await;
         engines.push(engine.clone());
         store_paths.push(store_path);
-        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None, false)
+        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None)
             .await
             .expect("boot member");
         cluster.register(0, id, p.raft.clone());
@@ -8914,31 +8923,26 @@ async fn orphan_detected_in_apply_is_leader_proposed_with_replicated_timestamp()
     }
 }
 
-/// A **follower replica** (`evict_eligible = true`, not currently leader) has
-/// no read-model exporter to reclaim terminal instances, so `apply` evicts
-/// the shell the moment an instance turns terminal — otherwise completed
-/// instances accumulate in a follower's hot state without bound (the RF>1
-/// leak). The **leader** keeps the shell resident (it serves reads/status
-/// from its engine, per ADR-0012).
+/// #4517: no replica reaps an ended instance when it applies the ending entry.
+/// Any of them may lead next and serve the snapshot the projecting member
+/// catches up from. The retirement mark reaps it once it is projected, which
+/// keeps a follower's hot state bounded.
 #[tokio::test]
-async fn follower_replica_evicts_terminal_instances() {
+async fn every_replica_keeps_an_ended_instance_until_it_is_projected() {
     use crate::raft_net::LocalCluster;
 
     let cluster = LocalCluster::default();
     let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
 
-    // Three voters of partition 0. The leader (node 0) is not evict-eligible
-    // (an owned partition defers to its exporter); the two followers are.
+    // Three voters of partition 0, led by node 0.
     let mut parts = Vec::new();
     let mut engines = Vec::new();
     for id in 0u64..3 {
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
         engines.push(engine.clone());
-        let evict_eligible = id != 0;
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None, evict_eligible)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
     }
@@ -8977,30 +8981,37 @@ async fn follower_replica_evicts_terminal_instances() {
         .await
         .expect("create");
 
-    // The leader retains the terminal shell; both followers evict it (their
-    // eviction is a fire-and-forget actor hop after apply, so poll to drain).
-    let resident = |engine: DeepthiHandle| async move {
-        engine.with(|j| j.engine().state().instances.len()).await
+    let ended = |engine: DeepthiHandle| async move {
+        engine
+            .with(|j| {
+                let applied = j.engine().raft_applied().map_or(0, |(index, _)| *index);
+                (j.engine().state().instances.len(), applied)
+            })
+            .await
     };
-    let mut followers_evicted = false;
-    for _ in 0..300 {
-        let f1 = resident(engines[1].clone()).await;
-        let f2 = resident(engines[2].clone()).await;
-        if f1 == 0 && f2 == 0 {
-            followers_evicted = true;
-            break;
+    let (_, index) = ended(engines[0].clone()).await;
+    for engine in &engines {
+        let mut applied = false;
+        for _ in 0..300 {
+            if ended(engine.clone()).await.1 >= index {
+                applied = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(applied, "every replica applies the ending entry");
+        assert_eq!(ended(engine.clone()).await.0, 1, "the ended instance stays");
     }
-    assert!(
-        followers_evicted,
-        "both followers evict the terminal instance shell"
-    );
-    assert_eq!(
-        resident(engines[0].clone()).await,
-        1,
-        "the leader keeps the terminal shell resident for its serving path"
-    );
+    for engine in &engines[1..] {
+        let reaped = engine
+            .with(move |j| {
+                let low_water = j.retirement_low_water();
+                let early = j.retire_projected(Some(index - 1), low_water, 100);
+                (early, j.retire_projected(Some(index), low_water, 100))
+            })
+            .await;
+        assert_eq!(reaped, (0, 1), "reaped exactly once it is projected");
+    }
 
     for p in parts {
         p.raft.shutdown().await.expect("clean shutdown");
@@ -9145,16 +9156,7 @@ async fn state_machine_survives_poisoned_inner_and_snapshot_locks() {
     // snapshot dir, i.e. the reboot path), the applied log id and membership
     // still match the snapshot metadata.
     let restored: Arc<PartitionStateMachine> = Arc::new(
-        PartitionStateMachine::new(
-            engine,
-            0,
-            snap_dir,
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("reopen state machine"),
+        PartitionStateMachine::new(engine, 0, snap_dir, None, 0).expect("reopen state machine"),
     );
     let (restored_applied, restored_membership) = restored
         .clone()
@@ -9654,16 +9656,8 @@ async fn receive_holds_the_lifecycle_guard_through_the_sweep_and_file_open() {
     let dir = unique_log_dir("1473-recv");
     std::fs::create_dir_all(&dir).expect("recv dir");
     let mut predecessor: Arc<PartitionStateMachine> = Arc::new(
-        PartitionStateMachine::new(
-            engine.clone(),
-            0,
-            dir.clone(),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("predecessor sm"),
+        PartitionStateMachine::new(engine.clone(), 0, dir.clone(), None, 0)
+            .expect("predecessor sm"),
     );
 
     // Park a receive INSIDE the sweep+open on a detached task (the sm-worker
@@ -9716,16 +9710,8 @@ async fn receive_holds_the_lifecycle_guard_through_the_sweep_and_file_open() {
     // A SUCCESSOR bound to the new epoch receives into the same dir without
     // any predecessor open still able to truncate its file.
     let mut successor: Arc<PartitionStateMachine> = Arc::new(
-        PartitionStateMachine::new(
-            engine.clone(),
-            0,
-            dir.clone(),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("successor sm on the predecessor's durable dir"),
+        PartitionStateMachine::new(engine.clone(), 0, dir.clone(), None, 0)
+            .expect("successor sm on the predecessor's durable dir"),
     );
     let incoming = successor
         .begin_receiving_snapshot()
@@ -9777,7 +9763,7 @@ async fn three_voters_stay_convergent_under_concurrent_create_complete_load() {
                 j.set_replicated_apply(true);
             })
             .await;
-        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None, false)
+        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None)
             .await
             .expect("boot member");
         cluster.register(0, id, p.raft.clone());
@@ -10050,10 +10036,9 @@ async fn boot_staging_group(
     let (mut parts, mut engines) = (Vec::new(), Vec::new());
     for id in 0..voters {
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -10366,10 +10351,9 @@ async fn teardown_on_group(
                 j.set_fanout_byte_budget_ceiling_for_test(2 * 1024);
             })
             .await;
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -10523,10 +10507,9 @@ async fn scope_stages_on_group(
                 j.set_fanout_byte_budget_ceiling_for_test(2 * 1024);
             })
             .await;
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -10683,10 +10666,9 @@ async fn signal_output_staging_on_group(
         engine
             .with(|j| j.set_fanout_byte_budget_ceiling_for_test(100_000))
             .await;
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -11002,7 +10984,6 @@ async fn adhoc_container_outputs_survive_a_voter_down_and_a_leader_change() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -11090,7 +11071,6 @@ async fn a_mixed_version_group_never_activates_adhoc_container_outputs() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -11142,7 +11122,6 @@ async fn latch_group(
             DeepthiHandle::spawn(journal, 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -11396,7 +11375,6 @@ async fn deploy_on_group(
             DeepthiHandle::spawn(journal, 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -11976,10 +11954,9 @@ async fn broadcast_on_group(
     for id in 0u64..3 {
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
         engine.with(|j| j.set_fanout_cap_ceiling_for_test(3)).await;
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -13543,7 +13520,7 @@ async fn rf3_follower_restored_from_a_mid_stage_snapshot_publishes_identically()
 
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
     let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
-    let fresh = RaftPartition::bootstrap_member(2, 0, engine.clone(), transport, None, true)
+    let fresh = RaftPartition::bootstrap_member(2, 0, engine.clone(), transport, None)
         .await
         .expect("boot fresh replica");
     cluster.register(0, 2, fresh.raft.clone());
@@ -13611,16 +13588,7 @@ async fn rf3_replica_restarted_mid_stage_publishes_identically() {
     let snaps = dir.join("snapshots");
     let new_sm = |engine: &DeepthiHandle, tag: &str| {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snaps.join(tag),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
+            PartitionStateMachine::new(engine.clone(), 0, snaps.join(tag), None, 0).expect("sm"),
         )
     };
     let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
@@ -13685,7 +13653,6 @@ async fn outbound_gate_opens_only_through_release_outbound() {
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport.clone(),
         None,
-        false,
     )
     .await
     .expect("boot");
@@ -13696,7 +13663,6 @@ async fn outbound_gate_opens_only_through_release_outbound() {
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport,
         None,
-        false,
     )
     .await
     .expect("boot held");
@@ -13748,8 +13714,11 @@ fn submission_reject_delivers_the_error_to_the_caller() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     let sub = Submission::new(ReplicatedCommand::new(deploy_command(), 1), tx);
     assert_eq!(
-        submission_bytes(sub.item()),
-        submission_bytes(&ReplicatedCommand::new(deploy_command(), 1))
+        sub.bytes(),
+        Some(submission_bytes(&ReplicatedCommand::new(
+            deploy_command(),
+            1
+        )))
     );
     sub.reject(ProposeError::Other("too big".to_string()));
     match rx.try_recv() {
@@ -13992,7 +13961,7 @@ async fn install_fails_when_the_snapshot_dir_sync_fails() {
         .map(|s| s.path().to_path_buf());
     let ptr_before = std::fs::read(dir.join("current-snapshot.json")).ok();
     let result = {
-        let _fault = super::snapshot_files::sync_fault::arm(&dir);
+        let _fault = nano_server_storage::durable_fs::sync_fault::arm(&dir);
         sm.install_snapshot_skip_adoption_for_test(&donor_meta, received)
             .await
     };
@@ -14009,6 +13978,58 @@ async fn install_fails_when_the_snapshot_dir_sync_fails() {
         std::fs::read(dir.join("current-snapshot.json")).ok(),
         "the on-disk pointer is unchanged"
     );
+}
+
+/// #4610, #4065: an install or a build whose pointer barrier fails (the
+/// promotion barrier before it passes) reports the error and reaps nothing:
+/// whichever pointer survives a crash, the body it names is still on disk.
+#[tokio::test]
+async fn a_failed_pointer_barrier_keeps_the_old_and_the_new_snapshot_body() {
+    for build in [false, true] {
+        let (sm, dir, donor_meta, mut build_member, received) = publication_race_fixture().await;
+        let named = || {
+            let stored = read_snapshot_ptr(&dir).expect("a readable pointer");
+            stored.path().to_path_buf()
+        };
+        let old = named();
+        let failed = {
+            let _fault = nano_server_storage::durable_fs::sync_fault::arm_after(&dir, 1);
+            if build {
+                let mut builder = build_member.get_snapshot_builder().await;
+                builder.build_snapshot().await.is_err()
+            } else {
+                sm.install_snapshot_skip_adoption_for_test(&donor_meta, received)
+                    .await
+                    .is_err()
+            }
+        };
+        assert!(failed, "build={build}: the failed barrier is reported");
+        let new = named();
+        assert_ne!(old, new, "build={build}: the pointer rename happened");
+        assert!(old.exists(), "build={build}: the old body was reaped");
+        assert!(new.exists(), "build={build}: the new body was reaped");
+    }
+}
+
+/// #4610: a build whose own promotion barrier fails leaves no body behind, so
+/// failed builds cannot fill the disk, and the published snapshot stays.
+#[tokio::test]
+async fn a_build_whose_promotion_barrier_fails_leaves_no_snapshot_body() {
+    let (_sm, dir, _meta, mut build_member, _received) = publication_race_fixture().await;
+    let bodies = || {
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .filter(|n| n.to_string_lossy().starts_with("snap-"))
+            .collect();
+        names.sort();
+        names
+    };
+    let before = bodies();
+    let _fault = nano_server_storage::durable_fs::sync_fault::arm(&dir);
+    let mut builder = build_member.get_snapshot_builder().await;
+    assert!(builder.build_snapshot().await.is_err());
+    assert_eq!(before, bodies());
 }
 
 /// #4303 review: the member-directory barrier syncs the directory and its
@@ -14175,7 +14196,6 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             Arc::new(NullTransport),
             Some(dir),
-            false,
         )
     };
     let log_dir = unique_log_dir("handoff-restart");
@@ -14470,7 +14490,7 @@ async fn enforced_policy_keeps_the_caller_when_a_voter_is_unlinked() {
     let mut parts = Vec::new();
     for id in 0u64..3 {
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None, false)
+        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None)
             .await
             .expect("boot member");
         cluster.register(0, id, p.raft.clone());

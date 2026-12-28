@@ -12,7 +12,7 @@ use super::*;
 use crate::journal::Journal;
 use crate::seglog::{compact, write_snapshot};
 
-fn demo() -> ProcessDefinition {
+pub(crate) fn demo() -> ProcessDefinition {
     ProcessBuilder::new("demo")
         .start_event("start")
         .service_task("work", "demo-work")
@@ -783,6 +783,33 @@ fn a_wal_past_the_budget_aborts_the_copy() {
     ));
 }
 
+/// #4537: the budget is for what a WAL grows while the copy pins it. SQLite
+/// keeps a WAL file at its largest size, so an old burst must not refuse
+/// every later copy.
+#[test]
+fn a_wal_that_was_large_before_the_copy_does_not_abort_it() {
+    let node = Node::loaded("wal-old", 0);
+    let spill = node.dir.join("var-spill.sqlite");
+    let writer = Connection::open(&spill).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v BLOB);")
+        .unwrap();
+    for _ in 0..64 {
+        writer
+            .execute("INSERT INTO t VALUES (zeroblob(16384))", [])
+            .unwrap();
+    }
+    let dest = temp_dir("wal-old-dest");
+    let sources = BaseCopySources {
+        sqlite: vec![("var-spill.sqlite".into(), spill.clone())],
+        wal_budget_bytes: 256 * 1024,
+        ..node.sources()
+    };
+    assert!(fs::metadata(wal_path(&spill)).unwrap().len() > sources.wal_budget_bytes);
+    node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    verify_base_copy(&dest).unwrap();
+}
+
 /// ADR 0074 (a), (d): the history archive is copied as it stood at the
 /// barrier: bytes appended after it are not in the copy.
 #[test]
@@ -1050,6 +1077,7 @@ fn an_adoption_cut_off_by_a_crash_completes_on_the_next_start() {
     let binding = |dest: &Path| copied_binding(dest);
     let marker = serde_json::to_vec(&Adopting {
         source_history_archive_id: SOURCE_ARCHIVE,
+        partitions: 0,
     })
     .unwrap();
 
@@ -1513,6 +1541,82 @@ fn every_persisted_step_of_the_copy_and_adoption_survives_a_crash() {
     assert_eq!(adopt_steps, 5, "every persisted step of the adoption");
 }
 
+/// #4438: removing a stale copy stops after every step in turn. What is left
+/// is always known as a base copy (its manifest or its marker), or is empty,
+/// so the source may remove it again and take a new copy.
+#[test]
+fn a_removal_cut_off_anywhere_leaves_a_removable_copy() {
+    let (node, sources) = archived_node("crash-remove");
+    let mut steps = 0;
+    loop {
+        let dir = temp_dir(&format!("crash-remove-{steps}"));
+        node.copy_with(&dir, &sources, &|_| {}).unwrap();
+        crash_at(Some(steps));
+        let out = remove_base_copy(&dir);
+        crash_at(None);
+        match out {
+            Err(e) if injected(&e) => {
+                let left: Vec<_> = fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                let known = dir.join(IN_PROGRESS_NAME).exists() || dir.join(MANIFEST_NAME).exists();
+                assert!(known || left.is_empty(), "step {steps}: {left:?}");
+                if dir.join(IN_PROGRESS_NAME).exists() {
+                    assert!(verify_base_copy(&dir).is_err(), "step {steps}");
+                }
+                remove_base_copy(&dir).unwrap();
+                assert!(!dir.exists(), "step {steps}");
+                steps += 1;
+            }
+            Err(e) => panic!("step {steps}: {e}"),
+            Ok(()) => break,
+        }
+        node.copy_with(&dir, &sources, &|_| {}).unwrap();
+    }
+    assert!(steps > 5, "the removal has {steps} steps");
+}
+
+/// A removal never writes or deletes through a link: a linked directory (its
+/// path with or without a trailing slash) loses its link only, and a file
+/// that shares its inode with the marker keeps its bytes.
+#[cfg(unix)]
+#[test]
+fn a_removal_never_reaches_through_a_link() {
+    let root = temp_dir("remove-link");
+    for (name, files) in [
+        ("empty", &[][..]),
+        ("stale", &[MANIFEST_NAME, "journal.jsonl"]),
+        ("cut-off", &[IN_PROGRESS_NAME, "journal.jsonl"]),
+    ] {
+        let target = root.join(name);
+        fs::create_dir_all(&target).unwrap();
+        for file in files {
+            fs::write(target.join(file), b"kept").unwrap();
+        }
+        let link = root.join(format!("{name}-link"));
+        for path in [link.clone(), link.join("")] {
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            remove_base_copy(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(fs::symlink_metadata(&link).is_err(), "{name}: still linked");
+            assert_eq!(fs::read_dir(&target).unwrap().count(), files.len());
+            for file in files {
+                assert_eq!(fs::read(target.join(file)).unwrap(), b"kept", "{name}");
+            }
+        }
+    }
+
+    let foreign = root.join("foreign");
+    fs::write(&foreign, b"kept").unwrap();
+    let dir = root.join("copy");
+    fs::create_dir(&dir).unwrap();
+    fs::hard_link(&foreign, dir.join(IN_PROGRESS_NAME)).unwrap();
+    remove_base_copy(&dir).unwrap();
+    assert!(!dir.exists());
+    assert_eq!(fs::read(&foreign).unwrap(), b"kept");
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// #4424: the persisted steps of a pull ([`crate::basecopy_transfer`]'s
 /// `start` and `finish`) and of the attach's recovery
 /// ([`crate::basecopy_transfer::recover_pulled_copy`], then
@@ -1635,6 +1739,142 @@ fn a_listed_file_replaced_by_a_symlink_is_refused() {
     );
 }
 
+#[cfg(unix)]
+type Link = fn(&Path, &Path) -> io::Result<()>;
+
+/// Plants `target` as a second name of a file outside the copy holding the
+/// same bytes, so checksums still match.
+#[cfg(unix)]
+fn alias(target: &Path, outside: &Path, link: Link) {
+    let bytes = fs::read(target).unwrap_or_else(|_| b"outside".to_vec());
+    let _ = fs::remove_file(target);
+    fs::write(outside, bytes).unwrap();
+    link(outside, target).unwrap();
+}
+
+/// #4382: every file of a copy is the copy's own. Each file on disk in turn,
+/// and each reserved name (the adoption staging file, which adoption writes
+/// through, among them), is replaced by a symlink or a hard link to a
+/// byte-identical file outside the copy: verification and the start refuse
+/// it, and the outside file keeps its bytes.
+#[cfg(unix)]
+#[test]
+fn a_file_shared_with_another_directory_is_refused() {
+    let (node, sources) = archived_node("shared-file");
+    let dest = temp_dir("shared-file-dest");
+    let manifest = node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    let outside_dir = temp_dir("shared-file-outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside = outside_dir.join("outside");
+
+    let mut names: Vec<String> = manifest.files.iter().map(|f| f.path.clone()).collect();
+    assert!(names.iter().any(|n| n == ACTIVE_NAME));
+    assert!(names.iter().any(|n| n.starts_with("external/")));
+    names.extend(RESERVED_NAMES.iter().map(|n| (*n).to_string()));
+    let links: [(&str, Link); 2] = [
+        ("not a regular file", |from, to| {
+            std::os::unix::fs::symlink(from, to)
+        }),
+        ("hard link", |from, to| fs::hard_link(from, to)),
+    ];
+    for name in &names {
+        let target = dest.join(name);
+        let original = fs::read(&target).ok();
+        for (reason, link) in links {
+            alias(&target, &outside, link);
+            let before = fs::read(&outside).unwrap();
+            let err = verify_base_copy(&dest).unwrap_err();
+            assert!(
+                matches!(&err, BaseCopyError::Corrupt(m) if m.contains(name) && m.contains(reason)),
+                "{name}: {err}"
+            );
+            assert!(
+                startup_check(&dest, Some(&copied_binding(&dest))).is_err(),
+                "{name}: {reason}"
+            );
+            assert!(dest.join(MANIFEST_NAME).exists(), "{name}: {reason}");
+            assert_eq!(fs::read(&outside).unwrap(), before, "{name}: {reason}");
+            fs::remove_file(&target).unwrap();
+            fs::remove_file(&outside).unwrap();
+            if let Some(bytes) = &original {
+                fs::write(&target, bytes).unwrap();
+            }
+        }
+    }
+    // Untampered again, the copy is adopted.
+    verify_base_copy(&dest).unwrap();
+    startup_check(&dest, Some(&copied_binding(&dest))).unwrap();
+    assert_serves_copied_archive(&dest);
+}
+
+/// #4382: a control file read before the directory walk (the manifest, the
+/// adoption marker) is checked before it is opened, so a link to a device is
+/// refused unread; and a dangling link counts as present, so it never passes
+/// for an ordinary directory that needs no verification.
+#[cfg(unix)]
+#[test]
+fn a_linked_control_file_is_refused_before_it_is_read() {
+    let (node, sources) = archived_node("linked-control");
+    let dest = temp_dir("linked-control-dest");
+    node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    let missing = temp_dir("linked-control-missing").join("gone");
+    let binding = copied_binding(&dest);
+    let start = || startup_check(&dest, Some(&binding));
+    let refused = |name: &str, r: Result<(), BaseCopyError>| {
+        assert!(
+            matches!(&r, Err(BaseCopyError::Corrupt(m))
+                if m.contains(name) && m.contains("not a regular file")),
+            "{name}: {r:?}"
+        );
+    };
+
+    let manifest = dest.join(MANIFEST_NAME);
+    let raw = fs::read(&manifest).unwrap();
+    for to in [Path::new("/dev/null"), &missing] {
+        fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(to, &manifest).unwrap();
+        refused(MANIFEST_NAME, verify_base_copy(&dest).map(|_| ()));
+        refused(MANIFEST_NAME, start());
+        let layout = StoreLayout {
+            segmented: false,
+            partitions: 1,
+            single_node: true,
+        };
+        assert!(check_store_paths(&dest, None, None, layout).is_err());
+    }
+    fs::remove_file(&manifest).unwrap();
+    fs::write(&manifest, &raw).unwrap();
+
+    let marker = dest.join(ADOPTING_NAME);
+    for to in [Path::new("/dev/null"), &missing] {
+        std::os::unix::fs::symlink(to, &marker).unwrap();
+        refused(ADOPTING_NAME, start());
+        fs::remove_file(&marker).unwrap();
+    }
+
+    let in_progress = dest.join(IN_PROGRESS_NAME);
+    std::os::unix::fs::symlink(&missing, &in_progress).unwrap();
+    assert!(matches!(
+        verify_base_copy(&dest),
+        Err(BaseCopyError::Incomplete)
+    ));
+    assert!(matches!(start(), Err(BaseCopyError::Incomplete)));
+    fs::remove_file(&in_progress).unwrap();
+
+    let record = dest.join(RECOVERING_NAME);
+    for to in [Path::new("/dev/null"), &missing] {
+        std::os::unix::fs::symlink(to, &record).unwrap();
+        refused(
+            RECOVERING_NAME,
+            read_own_file(&dest, RECOVERING_NAME).map(|_| ()),
+        );
+        fs::remove_file(&record).unwrap();
+    }
+
+    start().unwrap();
+    assert_serves_copied_archive(&dest);
+}
+
 /// A torn console-settings read (the console writes it in place, outside the
 /// barrier) refuses the copy instead of shipping bytes that fall back to
 /// defaults on the restored node.
@@ -1723,6 +1963,136 @@ fn a_copy_is_refused_unless_the_node_opens_its_stores() {
     assert!(check_store_paths(&dest, Some(&journal), Some(&renamed), other).is_err());
 }
 
+/// #4548: a node that took documents over serves exactly those.
+#[test]
+fn handed_over_documents_must_be_the_configured_store() {
+    let layout = StoreLayout {
+        segmented: true,
+        partitions: 1,
+        single_node: true,
+    };
+    let dir = temp_dir("layout-documents");
+    fs::create_dir_all(&dir).unwrap();
+    let (journal, db) = (dir.join("journal.jsonl"), dir.join("read-model.sqlite"));
+    let check =
+        |documents: Option<&Path>| check_layout(&dir, Some(&journal), Some(&db), layout, documents);
+    check(None).unwrap();
+    check(Some(&dir.join("elsewhere"))).unwrap();
+    let own = documents_dir(&dir);
+    fs::create_dir_all(&own).unwrap();
+    for other in [None, Some(dir.as_path())] {
+        let err = check(other).unwrap_err().to_string();
+        assert!(err.contains("NANOBPM_DOCUMENT_STORE_PATH"), "{err}");
+    }
+    check(Some(&own)).unwrap();
+    check(Some(&dir.join("./external/documents"))).unwrap();
+}
+
+/// #4548: a recorded document handover fails closed when its store is gone.
+#[test]
+fn a_recorded_document_handover_requires_its_store() {
+    let layout = StoreLayout {
+        segmented: true,
+        partitions: 1,
+        single_node: true,
+    };
+    let dir = temp_dir("layout-documents-missing");
+    fs::create_dir_all(&dir).unwrap();
+    let (journal, db) = (dir.join("journal.jsonl"), dir.join("read-model.sqlite"));
+    let check =
+        |documents: Option<&Path>| check_layout(&dir, Some(&journal), Some(&db), layout, documents);
+    let ticket = crate::handover::Ticket {
+        attempt: "a".into(),
+        position: 1,
+        standby_id: "s".into(),
+        documents: Some(3),
+    };
+    let own = documents_dir(&dir);
+    // Also while the go-live is under way.
+    for record in [
+        crate::handover::Record::Applied {
+            ticket: ticket.clone(),
+            new_leader: "http://new.example.com".into(),
+        },
+        crate::handover::Record::FenceProof {
+            ticket: ticket.clone(),
+        },
+        crate::handover::Record::Leading {
+            ticket,
+            source_unreachable: false,
+            activated: false,
+            documents_changed: false,
+        },
+    ] {
+        crate::handover::store(&dir, &record).unwrap();
+        for configured in [None, Some(own.as_path())] {
+            let err = check(configured).unwrap_err().to_string();
+            assert!(err.contains("missing"), "{err}");
+        }
+    }
+    fs::create_dir_all(&own).unwrap();
+    assert!(check(None).is_err());
+    check(Some(&own)).unwrap();
+}
+
+/// #4548: whether a directory took documents over is its own history, not
+/// the ticket of a later handover in which it was the source: a node that
+/// took over from a source without a local store, and then handed over with
+/// one kept elsewhere, still starts on that store after the rollback.
+#[test]
+fn a_later_handover_does_not_make_a_source_take_documents_over() {
+    let layout = StoreLayout {
+        segmented: true,
+        partitions: 1,
+        single_node: true,
+    };
+    for took in [false, true] {
+        let dir = temp_dir("layout-documents-later-handover");
+        fs::create_dir_all(&dir).unwrap();
+        let (journal, db) = (dir.join("journal.jsonl"), dir.join("read-model.sqlite"));
+        let ticket = |documents| crate::handover::Ticket {
+            attempt: "a".into(),
+            position: 1,
+            standby_id: "s".into(),
+            documents,
+        };
+        let leading = crate::handover::Record::Leading {
+            ticket: ticket(took.then_some(2)),
+            source_unreachable: false,
+            activated: false,
+            documents_changed: false,
+        };
+        crate::handover::store(&dir, &leading).unwrap();
+        let fenced =
+            crate::handover::fence(&dir, ticket(Some(3)), "http://new.example.com".into()).unwrap();
+        assert_eq!(fenced.took_documents(), took);
+        let crate::handover::Record::Fenced {
+            ticket,
+            took_over,
+            took_documents,
+            ..
+        } = fenced
+        else {
+            panic!("not fenced");
+        };
+        let resumed = crate::handover::Record::Resumed {
+            ticket,
+            took_over,
+            took_documents,
+        };
+        assert_eq!(resumed.took_documents(), took);
+        crate::handover::store(&dir, &resumed).unwrap();
+        let elsewhere = dir.join("elsewhere");
+        let result = check_layout(&dir, Some(&journal), Some(&db), layout, Some(&elsewhere));
+        if took {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("missing"), "{err}");
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
 #[test]
 fn sync_dirs_under_parent_of_a_bare_relative_root_is_dot() {
     assert_eq!(parent_dir_of(Path::new("standby")), Path::new("."));
@@ -1757,7 +2127,8 @@ fn sync_dirs_under_propagates_an_intermediate_sync_failure() {
 }
 
 /// #4454: the copy holds the pinned documents as `settle` leaves them at
-/// `B`, whether or not the live store lies in the journal directory.
+/// `B`, whether or not the live store lies in the journal directory. The
+/// server pins them by hard links, which the copy must not inherit (#4382).
 #[test]
 fn the_copy_holds_the_documents_settled_at_its_position() {
     let node = Node::loaded("documents", 2);
@@ -1767,7 +2138,7 @@ fn the_copy_holds_the_documents_settled_at_its_position() {
     fs::write(store.join("live.bin"), b"live").unwrap();
     fs::write(pinned.join("a.bin"), b"a").unwrap();
     fs::write(pinned.join("a.json"), b"{}").unwrap();
-    let at = pinned.clone();
+    let (live, at) = (store.clone(), pinned.clone());
     let documents = |settle: SettleDocuments| BaseCopySources {
         documents: Some(DocumentsSource {
             store: store.clone(),
@@ -1780,7 +2151,8 @@ fn the_copy_holds_the_documents_settled_at_its_position() {
     let settled = documents(std::sync::Arc::new(move |base| {
         fs::remove_file(at.join("a.bin"))?;
         fs::remove_file(at.join("a.json"))?;
-        fs::write(at.join("b.bin"), base.to_string())?;
+        fs::write(live.join("b.bin"), base.to_string())?;
+        fs::hard_link(live.join("b.bin"), at.join("b.bin"))?;
         Ok(42)
     }));
     let manifest = node.copy_with(&dest, &settled, &|_| {}).unwrap();

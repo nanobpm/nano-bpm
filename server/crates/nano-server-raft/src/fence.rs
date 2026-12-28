@@ -126,6 +126,10 @@ pub enum RecoveryGenerationError {
     /// The generation's epoch does not supersede the epoch this observer
     /// already saw: the operator must choose at least `min`.
     NotAbove { seen_epoch: u64, min: u64 },
+    /// The generation's epoch is below the formed-epoch watermark this
+    /// observer retains (#4231 review): the operator must choose at least
+    /// `min`.
+    BelowFormed { formed_epoch: u64, min: u64 },
 }
 
 impl std::fmt::Display for RecoveryGenerationError {
@@ -142,6 +146,13 @@ impl std::fmt::Display for RecoveryGenerationError {
                 "recovery generation is not above the fence epoch {seen_epoch} this observer \
                  already saw: choose at least {min}, and higher than every generation used in \
                  an earlier observer promotion of this cluster"
+            ),
+            Self::BelowFormed { formed_epoch, min } => write!(
+                f,
+                "recovery generation is below the epoch {formed_epoch} an earlier promotion \
+                 attempt recorded on this observer, so a restart could not resume it: choose \
+                 at least {min}, and higher than every generation used in an earlier observer \
+                 promotion of this cluster"
             ),
         }
     }
@@ -176,6 +187,22 @@ pub fn recovery_epoch(generation: u64, seen_epoch: u64) -> Result<u64, RecoveryG
         });
     }
     Ok(epoch)
+}
+
+/// Whether a durable recovery at `epoch` may be formed over the formed-epoch
+/// watermark `formed` this observer retains (#4231 review). The watermark
+/// never moves down, and a restart resumes a lineage only when its epoch IS
+/// the watermark, so a lower epoch would commit a lineage the next boot
+/// refuses, losing its acknowledged writes. An equal epoch is a retry.
+#[inline]
+pub fn admit_over_formed(epoch: u64, formed: Option<u64>) -> Result<(), RecoveryGenerationError> {
+    match formed {
+        Some(formed_epoch) if epoch < formed_epoch => Err(RecoveryGenerationError::BelowFormed {
+            formed_epoch,
+            min: formed_epoch.div_ceil(RECOVERY_EPOCH_STRIDE),
+        }),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

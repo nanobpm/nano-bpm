@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use nanobpmn_engine_core::{Event, Record};
 
@@ -18,6 +19,7 @@ fn shared(dir: &std::path::Path, segment_bytes: u64) -> Arc<SegShared> {
         per_partition_active_start: Vec::new(),
         compress: false,
         checkpoint_gate: Arc::default(),
+        write_gate: Default::default(),
         chunk_cursor: Mutex::default(),
     })
 }
@@ -226,6 +228,192 @@ fn selected_events_never_pass_an_undelivered_document() {
     }
 }
 
+/// #4537: after a checkpoint the next start reads the snapshot and only the
+/// records after it, and recovers the same state.
+#[test]
+fn a_checkpoint_leaves_only_the_later_records_to_replay() {
+    use nanobpmn_engine_core::digest::handover_digests;
+    use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+    let dir = std::env::temp_dir().join(format!("nano-tail-checkpoint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let demo = ProcessBuilder::new("demo")
+        .start_event("start")
+        .service_task("work", "demo-work")
+        .end_event("end")
+        .connect("start", "work")
+        .connect("work", "end")
+        .build()
+        .unwrap();
+    let mut source = Engine::new();
+    let mut records = |command| -> Vec<Record> {
+        let events = source.apply_command(command).unwrap();
+        events
+            .into_iter()
+            .map(|event| Record {
+                event,
+                operation_reference: None,
+            })
+            .collect()
+    };
+    let mut before = records(Command::DeployProcess(demo));
+    before.extend(records(Command::create_instance("demo")));
+    let after = records(Command::create_instance("demo"));
+
+    let (mut engine, recovery) = seglog::recover(&dir).unwrap();
+    let mut seg = open_durable(Arc::clone(&recovery.shared)).unwrap();
+    let follow = |engine: &mut Engine, seg: &mut ActiveSegment, records: &[Record]| {
+        append_records(seg, records).unwrap();
+        engine.apply_replayed_events(records.iter().map(|r| r.event.clone()));
+    };
+    follow(&mut engine, &mut seg, &before);
+    let position = before.len() as u64;
+    // Events the read model has not projected stay in the hot journal.
+    checkpoint(&mut seg, &engine, 0).unwrap();
+    assert_eq!(seglog::recover(&dir).unwrap().1.first_index, 0);
+    checkpoint(&mut seg, &engine, position).unwrap();
+    // Nothing new: nothing to do.
+    checkpoint(&mut seg, &engine, position).unwrap();
+    follow(&mut engine, &mut seg, &after);
+
+    let (recovered, recovery) = seglog::recover(&dir).unwrap();
+    assert_eq!(recovery.first_index, position);
+    assert_eq!(recovery.events.len(), after.len());
+    assert_eq!(recovery.total_events, position + after.len() as u64);
+    assert_eq!(
+        handover_digests(&recovered, 0).unwrap(),
+        handover_digests(&engine, 0).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4537: a crash between a seal's rename and its head file leaves the head
+/// behind. The next checkpoint must bring it up to date before it compacts the
+/// sealed segments, the only other record of where the journal starts.
+#[test]
+fn a_checkpoint_repairs_a_head_left_behind_by_a_crash() {
+    use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+    let dir = std::env::temp_dir().join(format!("nano-tail-stale-head-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let demo = ProcessBuilder::new("demo")
+        .start_event("start")
+        .end_event("end")
+        .connect("start", "end")
+        .build()
+        .unwrap();
+    let records: Vec<Record> = Engine::new()
+        .apply_command(Command::DeployProcess(demo))
+        .unwrap()
+        .into_iter()
+        .map(|event| Record {
+            event,
+            operation_reference: None,
+        })
+        .collect();
+    let position = records.len() as u64;
+    {
+        let recovery = seglog::recover(&dir).unwrap().1;
+        let mut seg = open_durable(Arc::clone(&recovery.shared)).unwrap();
+        append_records(&mut seg, &records).unwrap();
+        seg.seal().unwrap();
+    }
+    std::fs::remove_file(dir.join(seglog::HEAD_NAME)).unwrap();
+
+    let (engine, recovery) = seglog::recover(&dir).unwrap();
+    assert_eq!(recovery.total_events, position);
+    let mut seg = open_durable(Arc::clone(&recovery.shared)).unwrap();
+    checkpoint(&mut seg, &engine, position).unwrap();
+
+    let recovery = seglog::recover(&dir).unwrap().1;
+    assert_eq!(recovery.first_index, position, "compacted");
+    assert_eq!(recovery.total_events, position);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A journal directory with the records of one deployment appended to its
+/// active segment.
+fn deployed(
+    tag: &str,
+) -> (
+    std::path::PathBuf,
+    nanobpmn_engine_core::Engine,
+    ActiveSegment,
+) {
+    use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+    let dir = std::env::temp_dir().join(format!("nano-tail-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let demo = ProcessBuilder::new("demo")
+        .start_event("start")
+        .end_event("end")
+        .connect("start", "end")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    let records: Vec<Record> = engine
+        .apply_command(Command::DeployProcess(demo))
+        .unwrap()
+        .into_iter()
+        .map(|event| Record {
+            event,
+            operation_reference: None,
+        })
+        .collect();
+    let recovery = seglog::recover(&dir).unwrap().1;
+    let mut seg = open_durable(Arc::clone(&recovery.shared)).unwrap();
+    append_records(&mut seg, &records).unwrap();
+    (dir, engine, seg)
+}
+
+/// #4537: a covered segment that could not be archived stays in the journal,
+/// so the checkpoint fails: a go-live would replay it inside the write pause.
+#[test]
+fn a_checkpoint_fails_when_a_covered_segment_cannot_be_archived() {
+    let (dir, engine, mut seg) = deployed("archive-fails");
+    let position = seg.shared().total_events.load(Ordering::Acquire);
+    // The archive file cannot be created where a directory is.
+    let blocker = dir.join(format!("journal.cold.{:020}.{position:020}.jsonl.z.tmp", 0));
+    std::fs::create_dir(&blocker).unwrap();
+
+    let err = checkpoint(&mut seg, &engine, position).unwrap_err();
+    assert!(err.to_string().contains("not compacted"), "{err}");
+    assert_eq!(seglog::recover(&dir).unwrap().1.first_index, 0);
+
+    // With the cause gone, the next checkpoint completes.
+    std::fs::remove_dir(&blocker).unwrap();
+    checkpoint(&mut seg, &engine, position).unwrap();
+    assert_eq!(seglog::recover(&dir).unwrap().1.first_index, position);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4537: without a durable head file the checkpoint fails and compacts
+/// nothing, also when it is tried again.
+#[test]
+fn a_checkpoint_does_not_compact_without_a_durable_head() {
+    let (dir, engine, mut seg) = deployed("head-fails");
+    let position = seg.shared().total_events.load(Ordering::Acquire);
+    // A directory in the way of the head file fails its rename.
+    let blocker = dir.join(seglog::HEAD_NAME);
+    std::fs::create_dir(&blocker).unwrap();
+
+    for _ in 0..2 {
+        let err = checkpoint(&mut seg, &engine, position).unwrap_err();
+        assert!(err.to_string().contains("not compacted"), "{err}");
+        assert_eq!(seglog::list_sealed(&dir).unwrap().len(), 1);
+    }
+
+    std::fs::remove_dir(&blocker).unwrap();
+    checkpoint(&mut seg, &engine, position).unwrap();
+    let recovery = seglog::recover(&dir).unwrap().1;
+    assert_eq!(recovery.first_index, position, "compacted");
+    assert_eq!(recovery.total_events, position);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #4481: a tail poll of the active segment decodes the records it returns
 /// (plus at most the frame they sit in), not the whole segment.
 #[test]
@@ -342,5 +530,102 @@ fn a_bounded_chunk_keeps_the_torn_tail_rules() {
         let body = format!("{}{garbled}{after}", good(1));
         assert_eq!(read(body, 0, 2).unwrap(), vec![record(1)], "{after:?}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log of `records` 1..=n in its active segment, never sealed by size.
+fn log_of(name: &str, n: u64) -> (std::path::PathBuf, Arc<SegShared>, ActiveSegment) {
+    let dir = crate::basecopy::tests::temp_dir(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared = shared(&dir, u64::MAX);
+    let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
+    append_records(&mut seg, &(1..=n).map(record).collect::<Vec<_>>()).unwrap();
+    (dir, shared, seg)
+}
+
+/// #4489: a seal stalled at any of its writes, for however long, never makes
+/// the prefix look compacted: a tail read past its wait says "ask again", and
+/// one that is still waiting when the seal ends gets the records. The stall is
+/// at the head file's write ([`seglog::boundary_stall`]).
+#[test]
+fn a_stalled_seal_never_reads_as_a_lost_prefix() {
+    let (dir, shared, mut seg) = log_of("standby-tail-stalled-seal", 4);
+    let head = dir.join(seglog::HEAD_NAME);
+    let release = seglog::boundary_stall::arm(&head);
+    let sealing = std::thread::spawn(move || seg.seal().map(|info| info.end));
+    // The active file is renamed and reopened empty before the head write.
+    while std::fs::metadata(&shared.active_path).map_or(true, |m| m.len() > 0) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let stalled = read_tail_records(&shared, 1, 4, Duration::from_millis(200));
+    let reader = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || read_tail_records(&shared, 1, 4, Duration::from_secs(60)))
+    };
+    let head_while_stalled = head.exists();
+    // Lets the seal finish, before any assertion can leave it blocked.
+    drop(release);
+    assert_eq!(sealing.join().unwrap().unwrap(), 4);
+    assert!(
+        !head_while_stalled,
+        "the seal was stalled at the head write"
+    );
+    assert_eq!(std::fs::read_to_string(&head).unwrap(), "4");
+    assert_eq!(stalled.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    let want: Vec<Record> = (2..=4).map(record).collect();
+    assert_eq!(reader.join().unwrap().unwrap(), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A seal that fails in its head files has still renamed the segment: its
+/// records stay readable, and the next ones land after them (#4489, #4537).
+#[test]
+fn a_failed_seal_keeps_its_records_readable() {
+    let (dir, shared, mut seg) = log_of("standby-tail-failed-seal", 4);
+    seg.sync_dir = |_| Err(io::Error::other("no sync"));
+    assert!(seg.seal().is_err());
+    append_records(&mut seg, &[record(5)]).unwrap();
+    let read = read_tail_records(&shared, 0, 5, Duration::ZERO).unwrap();
+    assert_eq!(read, (1..=5).map(record).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4489: between a seal's rename and the fresh active file there is no file
+/// at the active path. That is a seal in progress, not a lost prefix.
+#[test]
+fn a_missing_active_file_is_a_seal_in_progress() {
+    let (dir, shared, _seg) = log_of("standby-tail-renamed-active", 4);
+    std::fs::rename(&shared.active_path, dir.join("renamed")).unwrap();
+    let read = read_tail_records(&shared, 0, 4, Duration::ZERO);
+    assert_eq!(read.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    std::fs::rename(dir.join("renamed"), &shared.active_path).unwrap();
+    let read = read_tail_records(&shared, 0, 4, Duration::ZERO).unwrap();
+    assert_eq!(read, (1..=4).map(record).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A compacted prefix is lost at once, without waiting: with later segments
+/// left, and with none (e.g. after a source restart).
+#[test]
+fn a_compacted_prefix_is_lost_without_waiting() {
+    let (dir, shared, mut seg) = log_of("standby-tail-compacted", 4);
+    seg.seal().unwrap();
+    append_records(&mut seg, &[record(5)]).unwrap();
+    seg.seal().unwrap();
+    append_records(&mut seg, &[record(6)]).unwrap();
+    for covered in [4, 5] {
+        assert_eq!(seglog::compact(&shared, covered), 1);
+        // An hour's wait: only a read that does not wait returns.
+        let read = read_tail_records(&shared, 1, 6, Duration::from_secs(3600));
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+    let read = read_tail_records(&shared, 5, 6, Duration::ZERO).unwrap();
+    assert_eq!(read, vec![record(6)]);
+    // Compaction deleted the file and has not dropped the entry yet.
+    seg.seal().unwrap();
+    let path = shared.sealed.lock().unwrap()[0].path.clone();
+    std::fs::remove_file(path).unwrap();
+    let read = read_tail_records(&shared, 5, 6, Duration::from_secs(3600));
+    assert_eq!(read.unwrap_err().kind(), io::ErrorKind::NotFound);
     let _ = std::fs::remove_dir_all(&dir);
 }

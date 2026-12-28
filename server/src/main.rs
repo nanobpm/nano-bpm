@@ -26,6 +26,7 @@ macro_rules! page_or_400 {
 }
 
 mod archive_target;
+mod backlog_shed;
 mod base_copy_trigger;
 mod capability_latches;
 mod config_file;
@@ -43,6 +44,10 @@ mod instance_collection;
 mod instance_collection_tests;
 mod instance_statistics;
 mod keep_alive;
+#[cfg(any(test, feature = "console"))]
+mod owner_incident_lookup;
+#[cfg(test)]
+mod owner_incident_lookup_tests;
 mod read_authz;
 mod standby;
 #[cfg(test)]
@@ -84,7 +89,9 @@ mod falcon;
 mod falcon_rest_field_guard;
 #[cfg(test)]
 mod free_text_input_tests;
+mod mark_origin;
 mod mcp;
+mod node_identity;
 mod observer_hand_back;
 #[cfg(test)]
 mod optional_body_guard;
@@ -92,6 +99,7 @@ mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
 mod promotion_lineage_discovery;
+use mark_origin::{PromotionRegister, promotion_lineage};
 use promoted_projection::{
     PromotedGauge, PromotedProjections, apply_inflight, retire_terminal_keys,
 };
@@ -168,8 +176,9 @@ use http::StatusCode;
 // unchanged. (The falcon wire frames live in `nano-falcon-protocol` and are
 // re-exported inside `falcon.rs` itself.)
 pub(crate) use nano_server_raft::{fence, peer, raft, raft_logstore, raft_net};
+use nano_server_runtime::command_admission::OVERLOADED_DETAIL;
 pub(crate) use nano_server_runtime::{
-    backpressure, cluster, cmd_profile, deepthi, drain_guard, partition, placement,
+    backlog_cap, backpressure, cluster, cmd_profile, deepthi, drain_guard, partition, placement,
     recovery_throttle, runtime_config,
 };
 // The storage layer was extracted into the `nano-server-storage` library crate
@@ -222,7 +231,7 @@ use crate::backpressure::{
     parse_backpressure_setting, parse_sla_mode, parse_tier2_enabled,
 };
 use crate::capability_latches::{CapabilityLatches, capability_activation_due};
-use crate::deepthi::DeepthiHandle;
+use crate::deepthi::{Admitted, DeepthiHandle};
 use crate::journal::{Commit, ExportBatch, Journal, SharedWriter};
 use crate::partition::Partitions;
 use crate::read_authz::ReadFamily;
@@ -2502,22 +2511,8 @@ pub struct ServerImpl {
     /// servo bands against it (pacing submission credits to hold the backlog here in
     /// both SLA modes) and the post-credit backlog shed fires only above it — the
     /// single throttle both the client and server converge on. See
-    /// [`Self::backlog_shed_level`].
+    /// [`Self::backlog_shed_cap`].
     effective_backlog_cap: Arc<AtomicUsize>,
-    /// The live **memory-only** backlog backstop: the count of active instances the
-    /// remaining resident-memory headroom can hold before the watermark
-    /// (`active_backlog + (mem_watermark − resident)/NOMINAL_ACTIVE_BYTES`), clamped
-    /// to `[backlog_cap_floor, backlog_cap_ceiling]`. This is what the post-credit
-    /// active-backlog shed fires against — deliberately **not** the latency-clamped
-    /// `effective_backlog_cap`. The completion-paced credit servo owns the latency
-    /// operating band (it holds the backlog at `effective_backlog_cap` + its burst
-    /// envelope); the shed must sit *above* that envelope so it never collides with
-    /// the servo — it only bites when the servo has failed to hold and memory is
-    /// genuinely filling (or a create burst bypassed the credit window). When memory
-    /// is abundant this sits at the ceiling (shed effectively off, servo in charge);
-    /// as RAM fills it shrinks toward the current backlog (memory protection kicks
-    /// in). `0` when the backlog cap is disabled. Recomputed each ~1 Hz monitor tick.
-    backlog_shed_cap: Arc<AtomicUsize>,
     /// Lower bound for the unified setpoint (`effective_backlog_cap`): the memory
     /// clamp can pull the setpoint down, but never below this (the governor knee
     /// floor, or the fixed cap's floor). `0` when the backlog cap is disabled.
@@ -2767,7 +2762,7 @@ pub struct ServerImpl {
     /// multi-way split that produces two equal-epoch promotions still reconverges to
     /// a single leader. Empty (epoch 0 implied) unless leader-durable recovery has
     /// fired. Soft state, never journaled.
-    promotion_epoch: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
+    promotion_epoch: Arc<std::sync::Mutex<PromotionRegister>>,
     /// Node-wide guard of a manual observer promotion (#3590). Held from the
     /// preflight through the announcement or rollback, so two overlapping
     /// requests can never interleave their per-partition rebuilds; holds the
@@ -3494,10 +3489,6 @@ impl ServerImpl {
         // The unified setpoint, recomputed each monitor tick. Seed at 0 (no clamp)
         // until the first tick folds in the live latency + memory signals.
         let effective_backlog_cap = Arc::new(AtomicUsize::new(0));
-        // The memory-only shed backstop, recomputed each tick. Seed at the ceiling
-        // (shed effectively off) so the servo owns admission until the first memory
-        // sample lands — never shed before we know the live headroom.
-        let backlog_shed_cap = Arc::new(AtomicUsize::new(backlog_cap_ceiling));
         // The recovery admission cap, published by the adaptive recovery throttle
         // each monitor tick. Seed at 0 (no clamp) — only engages inside a recovery
         // window with a saturating Raft-log disk.
@@ -3702,7 +3693,6 @@ impl ServerImpl {
             backlog_cap_ceiling,
             recovery_backlog_cap,
             effective_backlog_cap,
-            backlog_shed_cap,
             runnable_backlog,
             active_worker_cap,
             admission_max_create_queue,
@@ -5268,25 +5258,7 @@ fn rebuild_read_model_legacy(
     }
 }
 
-/// Sibling shard db path for partition `pid`: `read-model.sqlite` becomes
-/// `read-model.p<pid>.sqlite`. For the single-partition path (`single`) the base
-/// path is used unchanged to preserve the existing on-disk file and its warm
-/// restart. `None` (in-memory) stays `None`.
-fn shard_db_path(db_path: Option<&Path>, pid: u64, single: bool) -> Option<std::path::PathBuf> {
-    let base = db_path?;
-    if single {
-        return Some(base.to_path_buf());
-    }
-    let stem = base
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "read-model".into());
-    let name = match base.extension() {
-        Some(ext) => format!("{stem}.p{pid}.{}", ext.to_string_lossy()),
-        None => format!("{stem}.p{pid}"),
-    };
-    Some(base.with_file_name(name))
-}
+use nano_server_storage::readstore::shard_db_path;
 
 /// Opens one read-store shard per owned partition (file-backed when `db_path` is
 /// set, else in-memory) and wraps them in a [`ReadModel`]. Returns the model plus
@@ -6392,6 +6364,16 @@ fn spawn_exporter(
             // carried into the NEXT batch, so the events queued ahead of it are
             // projected before the reseed and the ones after it on top of it.
             let mut carried: Option<ExportBatch> = None;
+            // #4571: per-stage projection timings, so one failing run names
+            // the stage a lagging partition waits in.
+            use crate::metrics::ProjectionStage;
+            let record_stage = |stage, took| {
+                crate::metrics::record_projection_stage(partition, stage, took);
+            };
+            // A sink whose target acknowledges later (remote) only queues a
+            // batch in `export_at`: its return says nothing about when the
+            // events are searchable. Fixed per sink, so read once.
+            let projects_synchronously = store.acknowledged_watermark().is_none();
             loop {
                 let before_recv = std::time::Instant::now();
                 let first = match carried.take() {
@@ -6420,6 +6402,11 @@ fn spawn_exporter(
                         break;
                     }
                     batch.push(next);
+                }
+                // #4571: how long each command's events waited to be taken.
+                let taken = std::time::Instant::now();
+                for at in batch.iter().filter_map(|b| b.queued_at) {
+                    record_stage(ProjectionStage::Queue, taken.saturating_duration_since(at));
                 }
                 // #2589: only `batch[0]` can be a reseed marker (see above), so
                 // the reseed runs after every earlier batch was projected and
@@ -6515,6 +6502,7 @@ fn spawn_exporter(
                 // position when the journal stamps one, so a replayed
                 // staged signal output is fenced by position exactly as in
                 // the read model; an unstamped batch continues the cursor.
+                let before_trace = std::time::Instant::now();
                 #[cfg(feature = "console")]
                 {
                     let now = now_millis();
@@ -6531,6 +6519,7 @@ fn spawn_exporter(
                         }
                     }
                 }
+                record_stage(ProjectionStage::TraceIngest, before_trace.elapsed());
                 let before_export = std::time::Instant::now();
                 // The exporter is the single writer of this shard's read model,
                 // so it derives the exact in-flight delta from genuine state
@@ -6574,6 +6563,23 @@ fn spawn_exporter(
                     },
                     std::thread::sleep,
                 );
+                if projects_synchronously {
+                    // #4571: the events are searchable from here on.
+                    crate::metrics::record_projection_latency(
+                        partition,
+                        batch.iter().filter_map(|b| b.queued_at),
+                    );
+                }
+                crate::metrics::record_projection_batch_events(partition, refs.len());
+                if let Some(stages) = store.last_export_stages() {
+                    record_stage(ProjectionStage::LockWait, stages.lock_wait);
+                    record_stage(ProjectionStage::Apply, stages.apply);
+                    record_stage(ProjectionStage::Commit, stages.commit);
+                    record_stage(ProjectionStage::After, stages.after);
+                }
+                if let Some(wal) = store.wal_bytes() {
+                    crate::metrics::set_read_model_wal_bytes(partition, wal.read_model, wal.archive);
+                }
                 // Projected: this batch no longer occupies the exporter queue, so
                 // release its bytes from the create-admission backpressure gauge.
                 if batch_bytes > 0 {
@@ -6615,7 +6621,9 @@ fn spawn_exporter(
                 );
                 // #4534: archive what the export queued, but only when that is
                 // worth its fixed cost and never ahead of waiting batches.
+                let before_capture = std::time::Instant::now();
                 gate.pace_capture(&rx, store.as_ref(), carried.is_some());
+                record_stage(ProjectionStage::Capture, before_capture.elapsed());
                 // History retention: for the count-capped `Fixed` policy this
                 // runs inline (low volume, small cap, cheap). The disk-pressure
                 // `Adaptive` policy is pruned by a dedicated per-shard thread
@@ -6628,10 +6636,12 @@ fn spawn_exporter(
                         ShardRetention::Fixed(cap) => cap,
                     };
                     if target_keep != 0 {
+                        let before_prune = std::time::Instant::now();
                         match store.prune_terminal(target_keep, PRUNE_BATCH_MAX) {
                             Ok(summary) => record_history_eviction(partition, &summary, false),
                             Err(e) => tracing::warn!("history retention prune failed: {e}"),
                         }
+                        record_stage(ProjectionStage::Prune, before_prune.elapsed());
                     }
                 }
                 if profile {
@@ -7307,9 +7317,9 @@ type DirectJobOutcome = Result<(Arc<Vec<Event>>, Commit), nanobpmn_engine_core::
 ///
 /// A round trip that yields `Admitted::Overloaded` never applied the command:
 /// bounded command admission refused or shed it (#4020), so the caller gets
-/// the retryable overload `503` at once. `Admitted::Dead` (the actor died,
-/// possibly mid-apply) promises nothing about application, so it answers the
-/// same round-trip failure as an owner that died.
+/// the retryable overload `503` at once. A dead actor (`Admitted::Dead`, or
+/// `Admitted::DiedRunning` mid-apply) answers the same round-trip failure as
+/// an owner that died.
 async fn bound_direct_job_round_trip(
     round_trip: impl std::future::Future<
         Output = nano_server_runtime::deepthi::Admitted<DirectJobOutcome>,
@@ -7338,9 +7348,13 @@ async fn bound_direct_job_round_trip(
         Ok(Ok(nano_server_runtime::deepthi::Admitted::Overloaded)) => {
             Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
         }
-        Ok(Ok(nano_server_runtime::deepthi::Admitted::Dead) | Err(_)) => {
-            Err(JOB_COMMAND_ROUND_TRIP_FAILED)
-        }
+        Ok(
+            Ok(
+                nano_server_runtime::deepthi::Admitted::Dead
+                | nano_server_runtime::deepthi::Admitted::DiedRunning,
+            )
+            | Err(_),
+        ) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
         Err(_) => {
             // Close first so a racing send fails back to the owner (which then
             // settles it); an outcome that landed before the close is used.
@@ -7350,9 +7364,10 @@ async fn bound_direct_job_round_trip(
                 Ok(nano_server_runtime::deepthi::Admitted::Overloaded) => {
                     Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
                 }
-                Ok(nano_server_runtime::deepthi::Admitted::Dead) => {
-                    Err(JOB_COMMAND_ROUND_TRIP_FAILED)
-                }
+                Ok(
+                    nano_server_runtime::deepthi::Admitted::Dead
+                    | nano_server_runtime::deepthi::Admitted::DiedRunning,
+                ) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
                 Err(_) => Err(crate::falcon::note_job_ack_timeout(
                     crate::falcon::JobAckStage::ActorRoundTrip,
                     limit,
@@ -11588,12 +11603,13 @@ impl ServerImpl {
         // JobNoRetries incident whose parked job is out of retries (Operate's incident "Retry"):
         // grant that job a single retry, then resolve again. The read model is consulted ONLY to
         // find the incident's parked job — the *decision* to grant was the engine's refusal above.
-        let job_key = self
-            .store
-            .incident(incident_key)
-            .filter(|i| matches!(i.kind, IncidentKind::JobNoRetries))
-            .and_then(|i| i.job_key);
-        let Some(job_key) = job_key else {
+        let parked = match self.parked_job_of_incident(incident_key).await {
+            Ok(parked) => parked,
+            // The owner lookup itself failed (e.g. the owner is down): surface that,
+            // not the engine's refusal, so a retryable 503 stays retryable.
+            Err(outcome) => return outcome,
+        };
+        let Some(job_key) = parked else {
             // Not a job-exhaustion incident (or its job isn't in the read model): the engine's
             // refusal stands, verbatim.
             return Out::NotResolvable(refusal);
@@ -12305,17 +12321,15 @@ impl ServerImpl {
     /// when the partition was never app-promoted).
     fn local_read_lineage(&self, part: &crate::raft::RaftPartition, p: u64) -> ReadLineage {
         let term = part.raft.metrics().borrow().current_term;
-        let epoch = self
+        let register = self
             .promotion_epoch
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&p)
-            .copied()
-            .unwrap_or((0, 0));
+            .unwrap_or_else(|e| e.into_inner());
+        let lineage = promotion_lineage(&register, p);
         ReadLineage {
             term,
-            epoch: epoch.0,
-            promoter: epoch.1,
+            epoch: lineage.epoch,
+            promoter: lineage.promoter,
         }
     }
 
@@ -15102,14 +15116,19 @@ impl ServerImpl {
         command: Command,
         operation_reference: Option<i64>,
     ) -> RoutedApply {
-        let (result, commit) = handle
-            .with(move |journal| {
+        let applied = handle
+            .try_with_admitted(move |journal| {
                 match journal.apply_command_ref_at(command, now_millis(), operation_reference) {
                     Ok((events, commit)) => (Ok(events), commit),
                     Err(error) => (Err(error), Commit::ready()),
                 }
             })
-            .await;
+            .await
+            .ran_or_unavailable();
+        let (result, commit) = match applied {
+            Ok(applied) => applied,
+            Err((status, message)) => return RoutedApply::Failed(status, message),
+        };
         // Only a durable apply counts as delivered: its follow-ups are routed
         // onward with keys peers dedup on, so they must never outrun it (#1582).
         if !commit.wait_durable().await {
@@ -15361,7 +15380,17 @@ impl ServerImpl {
         let server = self.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         nano_server_storage::caller_scope::spawn(async move {
-            let mut outcome = engine.with_low(apply).await;
+            // #4043: bounded admission on the create lane. A create that was
+            // refused or shed never ran, so it is safe to retry.
+            let mut outcome = match engine
+                .try_with_admitted_priority(crate::deepthi::Priority::Low, apply)
+                .await
+            {
+                Admitted::Ran(outcome) => outcome,
+                Admitted::Overloaded => Err(E::from((503, OVERLOADED_DETAIL.to_string()))),
+                // Dropping `tx` tells the observer the actor died.
+                Admitted::Dead | Admitted::DiedRunning => return,
+            };
             // The actor has finished with the create (applied or rejected), so
             // its payload is no longer resident in the creation mailbox: the
             // admission charge is released here, not when the caller leaves.
@@ -18788,10 +18817,12 @@ impl ServerImpl {
                 crate::deepthi::Priority::High
             };
             let (events, commit) = handle
-                .with_priority(priority, move |journal| {
+                .try_with_admitted_priority(priority, move |journal| {
                     journal.apply_command_at(command, now_millis())
                 })
                 .await
+                .ran_or_unavailable()
+                .map_err(Other)?
                 .map_err(|error| Other(crate::raft::engine_error_status(&error)))?;
             // `wait()` also resolves when the journal writer dies unacked;
             // only a durable write may be acknowledged (or have its
@@ -19156,16 +19187,12 @@ impl ServerImpl {
             .by_key(key)
             // #3850: `try_with`, not `with` — a dead engine actor answers the
             // retryable 503 instead of unwinding this request task.
-            .try_with(move |journal| {
+            // #4043: bounded admission for a client's command.
+            .try_with_admitted(move |journal| {
                 journal.apply_command_ref_at(command, now_millis(), operation_reference)
             })
             .await
-            .ok_or_else(|| {
-                (
-                    503,
-                    "the partition engine is unavailable; retry the request".to_string(),
-                )
-            })?
+            .ran_or_unavailable()?
             .map_err(|error| crate::raft::engine_error_status(&error))?;
         // Mirror the Raft path: wait for durability, then route any
         // cross-partition subscription follow-ups the command produced and record
@@ -19248,7 +19275,7 @@ impl ServerImpl {
         let rt = tokio::runtime::Handle::current();
         // #4020: bounded admission. `Overloaded` when the command was refused
         // or shed before it ran (the caller answers the retryable overload);
-        // `Dead` when the actor died, possibly mid-apply (no promise either way).
+        // `Dead` when the actor died before it, `DiedRunning` mid-apply (unknown).
         self.engine
             .by_key(job_key)
             .try_with_admitted(move |journal| {
@@ -19305,6 +19332,9 @@ impl ServerImpl {
                 }
                 nano_server_runtime::deepthi::Admitted::Dead => {
                     nano_server_runtime::deepthi::Admitted::Dead
+                }
+                nano_server_runtime::deepthi::Admitted::DiedRunning => {
+                    nano_server_runtime::deepthi::Admitted::DiedRunning
                 }
             }
         };
@@ -21731,7 +21761,7 @@ impl ServerImpl {
         // scope, so capture it here. Only the authoritative deciding
         // `DeleteResource` runs as the caller (its SUCCESS or FAIL audit
         // entry); the attempt, fences and partition copies stay unattributed.
-        let caller = nano_server_storage::caller_scope::current();
+        let request = nano_server_storage::caller_scope::capture();
         let task = tokio::spawn(async move {
             let _owner_permit = owner_permit;
             // Detached like the deploy owner (#1855): a cancelled caller must not
@@ -21827,7 +21857,7 @@ impl ServerImpl {
                     resource_key,
                     drain,
                     delete_history,
-                    caller.as_ref(),
+                    request.caller(),
                 )
                 .await?;
             // Open the attempt on the deployment partition first (#2447): it
@@ -21880,11 +21910,9 @@ impl ServerImpl {
                 delete_history,
                 drain,
             };
-            let events = match nano_server_storage::caller_scope::scope(
-                caller,
-                owner.apply_on_deploy_partition(command, operation_reference),
-            )
-            .await
+            let events = match request
+                .run(owner.apply_on_deploy_partition(command, operation_reference))
+                .await
             {
                 Ok(events) => events,
                 Err(e) => {
@@ -21969,10 +21997,10 @@ impl ServerImpl {
                     .await
                     .map(|(evs, _)| evs.iter().cloned().collect());
             }
-            let (evs, commit) = self
+            let applied = self
                 .engine
                 .deploy_partition()
-                .with(move |journal: &mut Journal| {
+                .try_with_admitted(move |journal: &mut Journal| {
                     journal
                         .apply_command_ref_at(command, now_millis(), operation_reference)
                         .map(|(evs, commit)| (evs.iter().cloned().collect::<Vec<_>>(), commit))
@@ -21981,7 +22009,21 @@ impl ServerImpl {
                             (kind.status(), e.to_string(), Some(kind))
                         })
                 })
-                .await?;
+                .await;
+            let (evs, commit) = match applied {
+                Admitted::Ran(applied) => applied?,
+                Admitted::Overloaded => return Err((503, OVERLOADED_DETAIL.to_string(), None)),
+                Admitted::Dead => {
+                    return Err((503, PARTITION_ENGINE_UNAVAILABLE.to_string(), None));
+                }
+                Admitted::DiedRunning => {
+                    return Err((
+                        ambiguous_status,
+                        PARTITION_OUTCOME_UNKNOWN.to_string(),
+                        None,
+                    ));
+                }
+            };
             // A non-durable write must not report success (#2447 review):
             // the abort's caller then releases other partitions' fences.
             if !commit.wait_durable().await {
@@ -22075,7 +22117,7 @@ impl ServerImpl {
         // caller: carry it into the authoritative apply only, so the command
         // is journaled with its caller while the partition copies stay
         // unattributed (as for a resource deletion).
-        let caller = nano_server_storage::caller_scope::current();
+        let request = nano_server_storage::caller_scope::capture();
         let task = tokio::spawn(async move {
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
             // #2803: decided under the pipeline lock, so no proposal queued
@@ -22090,9 +22132,8 @@ impl ServerImpl {
             if owner.engine.partition_count() > 1 && !identity_command_removes(&command) {
                 owner.identity_sync_admission(&command).await?;
             }
-            let applied = nano_server_storage::caller_scope::scope(
-                caller,
-                owner.apply_on_deploy_partition_kinded(
+            let applied = request
+                .run(owner.apply_on_deploy_partition_kinded(
                     Command::Identity {
                         command,
                         // Camunda's `isCamundaUsersEnabled`: false, because no
@@ -22108,9 +22149,8 @@ impl ServerImpl {
                     // Unbounded: a timed-out caller must not stop the
                     // apply nor its distribution below (#2702 review).
                     None,
-                ),
-            )
-            .await;
+                ))
+                .await;
             let events = match applied {
                 Ok(events) => Arc::new(events),
                 Err((status, message, kind)) => {
@@ -25298,13 +25338,8 @@ impl ServerImpl {
                 {
                     continue;
                 }
-                // A partition this node OWNS is served + exported locally; its
-                // exporter drives terminal-instance eviction. A partition this
-                // node only REPLICATES (follower under RF>1) has no exporter, so
-                // the state machine must evict terminal shells itself or they
-                // grow without bound (the RF>1 hot-state leak).
                 let owned = server.engine.local_for_partition(p);
-                let evict_terminal = owned.is_none();
+                let follows = owned.is_none();
                 let engine = match owned {
                     Some(owned) => owned.clone(),
                     None => match server.replica_engine_for(p).await {
@@ -25322,7 +25357,7 @@ impl ServerImpl {
                 }
                 if let Some(entry) = adopted.get(&p) {
                     server
-                        .host_adopted_receiver(p, *entry, engine, transport.clone(), evict_terminal)
+                        .host_adopted_receiver(p, *entry, engine, transport.clone())
                         .await;
                     continue;
                 }
@@ -25350,9 +25385,9 @@ impl ServerImpl {
                 // shedding the never-resumed durable follower journal). In quorum
                 // mode the follower is a voter whose durable log backs the write
                 // quorum, so it must resume on disk (purge-hole aware).
-                let log_dir = if evict_terminal {
+                let log_dir = if follows {
                     if followed_partition_hosts_fresh(
-                        evict_terminal,
+                        follows,
                         follower_is_disposable_learner(
                             leader_durable,
                             topology.is_local_observer(),
@@ -25404,7 +25439,6 @@ impl ServerImpl {
                         engine,
                         transport.clone(),
                         dir.clone(),
-                        evict_terminal,
                         server.legacy_deploy_source(),
                     )
                     .await
@@ -25415,7 +25449,6 @@ impl ServerImpl {
                         engine,
                         transport.clone(),
                         log_dir,
-                        evict_terminal,
                     )
                     .await
                 };
@@ -25525,7 +25558,6 @@ impl ServerImpl {
                             p,
                             engine,
                             transport.clone(),
-                            false,
                         )
                         .await
                     } else {
@@ -25543,7 +25575,6 @@ impl ServerImpl {
                                     engine,
                                     transport.clone(),
                                     dir,
-                                    false,
                                 )
                                 .await
                             }
@@ -25554,7 +25585,6 @@ impl ServerImpl {
                                     engine,
                                     transport.clone(),
                                     dir,
-                                    false,
                                     server.legacy_deploy_source(),
                                 )
                                 .await
@@ -26857,11 +26887,8 @@ impl ServerImpl {
         // node as the sole voter so it elects itself immediately, then add the
         // reachable survivors as learners so new writes ship to them.
         let transport = self.raft_transport_for_start().await;
-        // No local exporter unless this node statically owns `p`; a promoted
-        // replica must evict terminal shells itself (see bootstrap_member).
-        let evict_terminal = self.engine.local_for_partition(p).is_none();
         let built = self
-            .bootstrap_promotion_member(me, p, engine, transport, require_seeded, evict_terminal)
+            .bootstrap_promotion_member(me, p, engine, transport, require_seeded)
             .await;
         let part = match built {
             Ok(part) => Arc::new(part),
@@ -27087,18 +27114,23 @@ impl ServerImpl {
         }
 
         let me = u64::from(topology.node_id);
+        // #4231: remember the watermarks a rollback must restore.
+        let mut undo = crate::promoted_lineage::PromotionRollback {
+            priors: self.capture_formed_watermarks(&epochs)?,
+            epochs,
+            reserved: Vec::new(),
+        };
         // #3703: stage the durable lineage before any lineage changes.
-        let root = self.stage_promoted_lineage(n)?;
+        let root = self.stage_promoted_lineage(&undo.priors)?;
         // Phase 1, LOCAL only: promote every partition without telling any
         // peer. If one fails, roll back every partition touched so far, so no
         // partition is left promoted and writable next to an unpromoted one.
         let mut out = Vec::new();
         let mut promoted_parts = Vec::new();
-        let mut reserved = Vec::new();
         // Every lineage staged in phase 1 stays hidden from peers until phase
         // 2 publishes it; dropped on every exit path.
         let staged = StagedObserverLineages::new(self.staged_observer_lineages.clone());
-        for (p, &epoch) in (0..n).zip(epochs.iter()) {
+        for (p, epoch) in (0..n).zip(undo.epochs.clone()) {
             // The recovery point: the last entry the observer applied on the
             // lost lineage (the fresh lineage restarts its own log).
             let applied_index = self
@@ -27117,7 +27149,7 @@ impl ServerImpl {
                 None
             };
             if let Some(prev) = prev {
-                reserved.push((p, epoch, prev));
+                undo.reserved.push((p, epoch, prev));
             }
             tracing::warn!(
                 "observer promotion: node {me} promoting itself sole voter of partition {p} \
@@ -27180,7 +27212,7 @@ impl ServerImpl {
                     // it unseeded (`rebuild_engine_for_receiver`), so the
                     // preflight refuses it until a leader reseeds it.
                     let rolled_back = self
-                        .roll_back_observer_promotion(p, &epochs, &reserved, root.as_deref())
+                        .roll_back_observer_promotion(p, &undo, root.as_deref())
                         .await;
                     return Err(ObserverPromotionError::Failed {
                         partition: p,
@@ -27196,8 +27228,7 @@ impl ServerImpl {
             root.as_deref(),
             (me, generation, n),
             &promoted_parts,
-            &epochs,
-            &reserved,
+            &undo,
             staged,
         )
         .await?;
@@ -27265,20 +27296,10 @@ impl ServerImpl {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 let mut still = Vec::with_capacity(partitions.len());
                 for (p, epoch) in partitions {
-                    let me = u64::from(topology.node_id);
-                    let votes = server.raft.get(p).is_some_and(|part| {
-                        part.raft
-                            .metrics()
-                            .borrow()
-                            .membership_config
-                            .membership()
-                            .voter_ids()
-                            .any(|v| v == me)
-                    });
                     match crate::observer_hand_back::promoted_fence_step(
                         server.current_app_epoch(p) == epoch,
                         server.i_lead_raft(p),
-                        votes,
+                        server.votes_in_raft(p),
                     ) {
                         crate::observer_hand_back::FenceStep::Act => {
                             server
@@ -29039,10 +29060,6 @@ impl ServerImpl {
         }
 
         let transport = self.raft_transport_for_start().await;
-        // A partition this node does not statically own has no exporter, so its
-        // state machine must evict terminal shells itself (the RF>1 hot-state
-        // leak guard); an owned partition keeps shells for its read path.
-        let evict_terminal = self.engine.local_for_partition(p).is_none();
         let i_own = topology.leader_of(p) == topology.node_id;
         // Read the dead core's last-known leader BEFORE the swap: a live peer
         // leader means we rejoin as its receiver (fresh log); anything else
@@ -29171,15 +29188,8 @@ impl ServerImpl {
         let rebuilt = match (log_dir, fresh_durable_dir) {
             (None, Some(dir)) => match discard_member_dir(&dir) {
                 Ok(()) => {
-                    RaftPartition::bootstrap_fresh_durable_receiver(
-                        me,
-                        p,
-                        engine,
-                        transport,
-                        dir,
-                        evict_terminal,
-                    )
-                    .await
+                    RaftPartition::bootstrap_fresh_durable_receiver(me, p, engine, transport, dir)
+                        .await
                 }
                 Err(e) => Err(anyhow::anyhow!(
                     "cannot discard the superseded member directory {}: {e}",
@@ -29187,11 +29197,10 @@ impl ServerImpl {
                 )),
             },
             (None, None) => {
-                RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
-                    .await
+                RaftPartition::bootstrap_receiver_healing(me, p, engine, transport).await
             }
             (dir @ Some(_), _) => {
-                RaftPartition::bootstrap_member(me, p, engine, transport, dir, evict_terminal).await
+                RaftPartition::bootstrap_member(me, p, engine, transport, dir).await
             }
         };
         match rebuilt {
@@ -30569,22 +30578,39 @@ impl ServerImpl {
         // best-effort: under load its fire-and-forget frames are dropped, so a
         // follower's replica engine only ever reaps a fraction and the rest leak as
         // never-retired `Active` shells. For every partition we lead, broadcast an
-        // authoritative low-water mark (the smallest key still `Active` on us);
-        // each follower drops every resident replica instance below it. This is
-        // idempotent and re-sent every tick, so a follower converges to the owner's
-        // live set regardless of dropped per-key frames.
-        for p in self.led_partitions() {
+        // authoritative low-water mark (the smallest key still `Active` on us) and
+        // the Raft index up to which every ended instance is projected; each
+        // follower drops the ended instances both cover. This is idempotent and
+        // re-sent every tick, so a follower converges to the owner's live set
+        // regardless of dropped per-key frames.
+        //
+        // Only the member that PROJECTS a partition sends it, leading or not
+        // (#4517): an elected leader without the partition's read model cannot
+        // know what the read model holds yet.
+        let origins = self.mark_origins();
+        for p in self.projected_partitions() {
+            // Read before the engine turn and again inside it, so the index is
+            // never attributed to a later term or log than it was read in.
+            let Some(origin) = origins.read(p) else {
+                continue;
+            };
+            let origins = origins.clone();
             let handle = match self.engine_handle_for(p) {
                 Some(h) => h,
                 None => continue,
             };
-            let low_water = match tokio::time::timeout(
+            let (low_water, projected) = match tokio::time::timeout(
                 std::time::Duration::from_millis(200),
-                handle.try_with(|journal| journal.retirement_low_water()),
+                handle.try_with(move |journal| {
+                    let projected = journal
+                        .projected_through()
+                        .filter(|_| origins.read(p) == Some(origin));
+                    (journal.retirement_low_water(), projected)
+                }),
             )
             .await
             {
-                Ok(Some(lw)) => lw,
+                Ok(Some(marks)) => marks,
                 // The owned engine actor DIED with the watermark read queued:
                 // skip this partition this round (the supervisor rebuilds it)
                 // rather than panicking the whole broadcast loop (#1473 review).
@@ -30596,6 +30622,7 @@ impl ServerImpl {
                 // actor drains (and this returns instantly) once load subsides.
                 Err(_) => continue,
             };
+            let projected = projected.map(|index| origin.mark(index));
             // Every follower AND observer (ADR 0072): an observer replica
             // needs the digests exactly like a follower does.
             let followers: Vec<u32> = self
@@ -30608,7 +30635,9 @@ impl ServerImpl {
             for follower in followers {
                 if let Ok(link) = self.peers.link(follower).await {
                     // Fire-and-forget: a dropped mark only delays convergence a tick.
-                    let _ = link.send_retirement_watermark(p, low_water).await;
+                    let _ = link
+                        .send_retirement_watermark(p, low_water, projected)
+                        .await;
                 }
             }
         }
@@ -30651,7 +30680,17 @@ impl ServerImpl {
     /// working set is authoritative) or does not replicate it. Bounded per call so a
     /// large accumulated backlog is drained across ticks without stalling the actor;
     /// the owner re-broadcasts the mark every tick, so the follower converges.
-    pub fn apply_retirement_watermark(&self, p: u64, low_water: Key) {
+    ///
+    /// An instance that still awaits projection is kept (#4517). `projected` is
+    /// ignored unless this member follows the same leader in the same term on the
+    /// same promotion lineage: a member on another log counts other entries by the
+    /// same index.
+    pub fn apply_retirement_watermark(
+        &self,
+        p: u64,
+        low_water: Key,
+        projected: Option<nano_falcon_protocol::ProjectedThrough>,
+    ) {
         // Cap per-tick reaping so draining a multi-hundred-thousand backlog does
         // not stall the single-writer replica actor against live create replication.
         // Tunable via NANOBPMN_RETIRE_MAX_PER_TICK for soak sweeps. Parsed once and
@@ -30674,9 +30713,14 @@ impl ServerImpl {
             .unwrap_or_else(|e| e.into_inner())
             .get(&p)
             .cloned();
+        let origins = self.mark_origins();
         if let Some(handle) = handle {
             handle.spawn_job(move |journal| {
-                journal.retire_below(low_water, max_remove);
+                // Validated inside the actor turn that retires (#4517 review): a
+                // snapshot adoption, rehost, promotion or new term between the receipt and
+                // this job would otherwise apply the mark to another log.
+                let projected = projected.and_then(|mark| origins.read(p)?.covered_index(mark));
+                journal.retire_projected(projected, low_water, max_remove);
             });
         }
     }
@@ -34079,129 +34123,6 @@ impl ServerImpl {
         self.inflight.load(Ordering::Relaxed) as i64
     }
 
-    /// Recomputes the unified admission caps from the live latency + memory signals
-    /// and stores them. Called each ~1 Hz monitor tick. Returns the servo setpoint
-    /// ([`Self::effective_backlog_cap`]). This is the single throttle the whole
-    /// system converges on:
-    ///
-    /// * `latency_cap` = the backlog governor's live output (the latency knee). Only
-    ///   participates in `SlaMode::Latency`; admission mode prefers admitting over
-    ///   bounding latency, so there the servo paces on memory alone.
-    /// * `memory_cap` = the current backlog plus the number of additional nominal
-    ///   active instances that fit in the remaining memory headroom before the
-    ///   resident watermark. As RAM fills this shrinks toward the current backlog.
-    ///
-    /// Two caps come out of it, and keeping them separate is what stops the servo
-    /// and the shed from colliding (the collision that caused the goodput collapse):
-    /// * **servo setpoint** = `min(latency_cap, memory_cap)` clamped to
-    ///   `[floor, ceiling]` — the completion-paced credit servo bands against this,
-    ///   so it owns the latency operating band.
-    /// * **shed backstop** = `memory_cap` alone, clamped — the post-credit shed fires
-    ///   against this. Because it excludes the (low, latency-pinned) latency term it
-    ///   sits *above* the servo's burst envelope, so the shed only bites when memory
-    ///   is genuinely filling or a burst bypassed the credit window — never inside
-    ///   the servo's normal operating range.
-    ///
-    /// Both are `0` (disabled) when the backlog cap is off, leaving the servo on its
-    /// absolute band and the shed following the raw governor cap.
-    fn refresh_effective_backlog_cap(&self, active_backlog: i64) -> usize {
-        // The recovery throttle's cap (0 = no clamp) is honoured in *both* SLA modes
-        // and even when the general backlog cap is off — it is a recovery liveness
-        // rail, not a latency policy.
-        let recovery_cap = self.recovery_backlog_cap.load(Ordering::Relaxed);
-        let ceiling = self.backlog_cap_ceiling;
-        if ceiling == 0 {
-            // General backlog cap disabled (Off): no latency/memory setpoint. Still
-            // honour a live recovery clamp so intake is paced while the failover disk
-            // saturates; the drain servo bands against the published setpoint.
-            self.effective_backlog_cap
-                .store(recovery_cap, Ordering::Relaxed);
-            self.backlog_shed_cap.store(0, Ordering::Relaxed);
-            return recovery_cap;
-        }
-        let latency_cap = self.backlog_cap.load(Ordering::Relaxed);
-        let latency_component = if self.sla_mode.get().sheds_for_latency() && latency_cap > 0 {
-            latency_cap
-        } else {
-            usize::MAX
-        };
-        let memory_cap = if self.mem_watermark_bytes > 0 {
-            let used = self.mem_pressure_bytes.load(Ordering::Relaxed);
-            let headroom_bytes = self.mem_watermark_bytes.saturating_sub(used);
-            let headroom_insts = (headroom_bytes / NOMINAL_ACTIVE_BYTES) as usize;
-            (active_backlog.max(0) as usize).saturating_add(headroom_insts)
-        } else {
-            usize::MAX
-        };
-        // Recovery clamp joins the setpoint min (below `ceiling`, above `floor`). A
-        // `0` recovery cap means no clamp (treated as unbounded here).
-        let recovery_component = if recovery_cap > 0 {
-            recovery_cap
-        } else {
-            usize::MAX
-        };
-        // Servo setpoint: latency ∧ memory ∧ recovery. Shed backstop: memory only
-        // (sits above the servo's operating band so it cannot collide with the
-        // credit servo).
-        let eff = latency_component
-            .min(memory_cap)
-            .min(recovery_component)
-            .clamp(self.backlog_cap_floor, ceiling);
-        let shed = memory_cap.clamp(self.backlog_cap_floor, ceiling);
-        self.effective_backlog_cap.store(eff, Ordering::Relaxed);
-        self.backlog_shed_cap.store(shed, Ordering::Relaxed);
-        eff
-    }
-
-    /// The active-backlog / create-backlog shed threshold: the live memory-only
-    /// backstop ([`Self::backlog_shed_cap`]), which sits above the completion-paced
-    /// credit servo's operating band so the shed is a memory/burst backstop, not a
-    /// latency rail that collides with the servo. Falls back to the raw governor cap
-    /// when there is no active backstop (backlog cap disabled, or the first monitor
-    /// tick has not run yet).
-    fn backlog_shed_level(&self) -> usize {
-        let shed = self.backlog_shed_cap.load(Ordering::Relaxed);
-        if shed > 0 {
-            shed
-        } else {
-            self.backlog_cap.load(Ordering::Relaxed)
-        }
-    }
-
-    /// Trailing sentence for an active-backlog / create-backlog shed message that
-    /// explains *why* the cap is what it is — so an operator isn't left staring at
-    /// a shed threshold they never configured. In `Auto` mode the cap is the live
-    /// output of the actor-saturation **compressor**, so we name it as auto-tuned,
-    /// give its floor/ceiling bounds, and report the current engine-actor saturation
-    /// ρ vs its target plus the backlog trend that drove the last adjustment. In
-    /// `Fixed`/`Off` mode the cap is a plain operator setting, so we just point at
-    /// the tuning lever.
-    fn backlog_cap_explainer(&self) -> String {
-        let Some(gov) = &self.backlog_gov else {
-            return " This is a fixed cap (NANOBPMN_ADMISSION_MAX_BACKLOG); \
-                    raise it, or set NANOBPMN_SLA_MODE=admission to accept latency \
-                    instead of shedding. Retry after a backoff."
-                .to_string();
-        };
-        let rho = gov.obs().rho_permille.load(Ordering::Relaxed);
-        let target = gov.obs().rho_target_permille.load(Ordering::Relaxed);
-        let growth = gov.obs().growth_per_s.load(Ordering::Relaxed);
-        let bounds = format!(
-            " This cap is auto-tuned by the actor-saturation compressor (floor {}, \
-             ceiling {} runnable jobs); it clamps intake when the engine actor is \
-             saturated (ρ {:.2} vs target {:.2}) AND the backlog is rising ({growth:+}/s)",
-            gov.floor(),
-            gov.ceiling(),
-            rho as f64 / 1000.0,
-            target as f64 / 1000.0,
-        );
-        format!(
-            "{bounds}. Retry after a backoff, set NANOBPMN_ADMISSION_MAX_BACKLOG \
-             for a fixed cap, or NANOBPMN_SLA_MODE=admission to accept latency instead \
-             of shedding."
-        )
-    }
-
     /// The shared create admission policy (#932): the backpressure
     /// concurrency gate followed by the active-backlog [`Self::admission_shed`]
     /// rails. Every endpoint that creates process instances must consult this
@@ -34267,19 +34188,18 @@ impl ServerImpl {
             return Some(reason);
         }
         let cq_limit = self.admission_max_create_queue;
-        // Post-credit backlog shed threshold: a burst backstop a margin *above* the
-        // unified admission setpoint (the servo's operating band), not the raw
-        // governor cap — so the completion-paced credit servo holds the backlog and
-        // this shed only catches an overshoot the credit throttle could not.
-        let backlog_limit = self.backlog_shed_level();
-        let latency_mode = self.sla_mode.get().sheds_for_latency();
+        // Post-credit backlog shed: a burst backstop *above* the unified admission
+        // setpoint (the servo's operating band), not the raw governor cap — so the
+        // completion-paced credit servo holds the backlog and this shed only catches
+        // an overshoot the credit throttle could not. See `backlog_shed_cap`.
+        let backlog_rail = self.backlog_rail_armed();
         // The standing create-queue depth (submitted-but-not-yet-applied creates)
         // is the backlog that actually grows under overload — completion-priority
         // makes creates yield, so this queue is where excess arrival piles up and
         // holds resident memory. Both the memory rail and the latency rail key off
         // it. Computed at most once, and only when a rail that needs it is armed,
         // so the fully-unconfigured hot path stays a few relaxed atomic loads.
-        let need_create_queue = cq_limit > 0 || (latency_mode && backlog_limit > 0);
+        let need_create_queue = cq_limit > 0 || backlog_rail;
         let create_queue = if need_create_queue {
             self.engine.pending_create_queue()
         } else {
@@ -34308,25 +34228,29 @@ impl ServerImpl {
         // bites for fast create->complete workloads: their runnable backlog drains
         // as fast as it's created, so bounding the create queue bounds
         // create->apply latency, the dominant queue an overloaded producer waits
-        // behind. In `AdmissionBacklog::Auto` mode `backlog_limit` is retuned live
-        // by the backlog governor to sit just left of the throughput knee.
-        if latency_mode && backlog_limit > 0 {
-            let backlog = self.runnable_backlog.load(Ordering::Relaxed);
-            if backlog >= backlog_limit {
-                probe.record("active_backlog");
-                return Some(format!(
-                    "Admission control: {backlog} runnable jobs at or above the \
-                     active-backlog cap of {backlog_limit}.{}",
-                    self.backlog_cap_explainer()
-                ));
-            }
-            if create_queue >= backlog_limit {
-                probe.record("create_backlog");
-                return Some(format!(
-                    "Admission control: create backlog {create_queue} at or above the \
-                     active-backlog cap of {backlog_limit}.{}",
-                    self.backlog_cap_explainer()
-                ));
+        // behind.
+        if backlog_rail {
+            let resident = self.mem_pressure_bytes.load(Ordering::Relaxed);
+            let runnable = self.runnable_backlog.load(Ordering::Relaxed);
+            let shed = self
+                .backlog_shed(
+                    probe,
+                    "active_backlog",
+                    || format!("{runnable} runnable jobs"),
+                    runnable,
+                    resident,
+                )
+                .or_else(|| {
+                    self.backlog_shed(
+                        probe,
+                        "create_backlog",
+                        || format!("create backlog {create_queue}"),
+                        create_queue,
+                        resident,
+                    )
+                });
+            if shed.is_some() {
+                return shed;
             }
         }
         // Exporter-queue backpressure is now a graded Tier-1 input (the export
@@ -41241,6 +41165,14 @@ impl ShedProbe {
             ShedProbe::Observe => crate::metrics::record_admission_shed_probe(reason),
         }
     }
+
+    /// The `evaluation` label of `nanobpm_admission_backlog_shed_total`.
+    fn label(self) -> &'static str {
+        match self {
+            ShedProbe::Enforce => "enforce",
+            ShedProbe::Observe => "observe",
+        }
+    }
 }
 
 /// The create-admission rejection message while the node is in disk-pressure
@@ -42769,6 +42701,19 @@ async fn main() {
     // Validated under the lock, so a concurrent `standby attach` cannot
     // start a pull here between the check and the lock (#4455 review).
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
+    // Another member's directory (ADR 0076), the read model's included, is
+    // refused before anything below opens or changes a file in it.
+    if let Some(root) = journal_path.as_deref().and_then(Path::parent) {
+        let topology = topology_from_env_or_refuse(partition_count_from_env() as u64);
+        node_identity::check_or_record(root, &data_dirs, &topology)
+            .unwrap_or_else(|e| refuse_to_start(&e));
+    }
+    // Not before those checks: they refuse a node whose documents are gone.
+    if let Err(e) = documents::store().create_dir() {
+        tracing::error!("{e}");
+        eprintln!("nanobpm: refusing to start: {e}");
+        std::process::exit(2);
+    }
     // A standby source (#4330) opens the internal listener on a single node.
     let standby_source =
         standby::source_plan_or_exit(partition_count_from_env(), journal_path.as_deref());
@@ -42827,7 +42772,18 @@ async fn main() {
             } else {
                 None
             };
-            let (mut journals, recovered, store) = if topology.is_single_node() && partitions == 1 {
+            let single_partition = topology.is_single_node() && partitions == 1;
+            if !(single_partition && seglog::segmented_enabled()) {
+                // Only the single-partition segmented journal feeds a standby.
+                // Another mode writes this directory without that check of
+                // what survived, so no served position is vouched for (#4543).
+                standby::check_continuity_or_exit(
+                    nano_server_storage::basecopy::parent_dir(&journal_path),
+                    0,
+                    0,
+                );
+            }
+            let (mut journals, recovered, store) = if single_partition {
                 // Single partition: the bounded-disk segmented journal (snapshot
                 // + segment rotation + compaction) unless explicitly disabled, in
                 // which case the legacy single-file journal is used. Either way we
@@ -42844,6 +42800,14 @@ async fn main() {
                         panic!("failed to open segmented journal at {}: {e}", dir.display())
                     });
                     seg_shared = Some(Arc::clone(&recovery.shared));
+                    // Before the read model catches up: a loss of records or
+                    // projection times already sent to a standby shows only
+                    // now (#4543).
+                    standby::check_continuity_or_exit(
+                        &dir,
+                        recovery.shared.total_events.load(Ordering::Acquire),
+                        shard.exported_position() as u64,
+                    );
                     // Read-store catch-up over absolute event positions, via the
                     // canonical `catch_up_shard` decision. The surviving events
                     // span `[first_index, total_events)`; a store below
@@ -43179,6 +43143,7 @@ async fn main() {
                 }
             }
 
+            let single_node = topology.is_single_node();
             let server = build_server(journals, store, topology);
 
             // The read model now has every completed instance, so shed them from
@@ -43345,6 +43310,11 @@ async fn main() {
             }
 
             if let Some((shared, _)) = multi_seg.clone() {
+                // A cluster node's copy would hold only its own partitions.
+                if single_node && let Some(engine) = server.engine.all().first().cloned() {
+                    let store = server.store.clone();
+                    base_copy_trigger::register_partitions(Arc::clone(&shared), store, engine);
+                }
                 spawn_storage_usage_sampler(shared, server.engine.all().to_vec());
             }
 
@@ -44990,8 +44960,34 @@ async fn main() {
                     // recovery) from the live signals, publish it, and band the servo
                     // against it so intake is paced to the *current* cap in both SLA
                     // modes.
-                    let effective_cap = monitor_server.refresh_effective_backlog_cap(backlog);
+                    let setpoint = monitor_server.refresh_effective_backlog_cap(backlog);
+                    let effective_cap = setpoint.map_or(0, |c| c.cap);
                     crate::metrics::set_admission_limit("backlog_effective", effective_cap as i64);
+                    // The shed caps for the runnable backlog and the create
+                    // queue, each from its own count, and which term binds each
+                    // cap (#4353).
+                    let shed_caps = monitor_server.published_backlog_shed_caps(
+                        monitor_server.runnable_backlog.load(Ordering::Relaxed),
+                        monitor_server.engine.pending_create_queue(),
+                        monitor_server.mem_pressure_bytes.load(Ordering::Relaxed),
+                    );
+                    for (_, limit, resolved) in shed_caps {
+                        crate::metrics::set_admission_limit(
+                            limit,
+                            resolved.map_or(0, |c| c.cap as i64),
+                        );
+                    }
+                    let caps = std::iter::once(("setpoint", setpoint))
+                        .chain(shed_caps.iter().map(|&(cap, _, resolved)| (cap, resolved)));
+                    for (cap, resolved) in caps {
+                        for term in backlog_cap::BacklogCapTerm::ALL {
+                            crate::metrics::set_backlog_cap_term(
+                                cap,
+                                term.label(),
+                                resolved.is_some_and(|c| c.term == term),
+                            );
+                        }
+                    }
 
                     let decision = drain_sm.observe(crate::drain_guard::DrainSample {
                         completes_per_sec,
@@ -45893,7 +45889,6 @@ async fn host_legacy_partition_owner(
     engine: DeepthiHandle,
     transport: Arc<dyn crate::raft_net::RaftTransport>,
     dir: PathBuf,
-    evict_terminal: bool,
     deploy_source: Option<(u64, DeepthiHandle)>,
 ) -> anyhow::Result<crate::raft::RaftPartition> {
     let seed_target = engine.clone();
@@ -45903,7 +45898,6 @@ async fn host_legacy_partition_owner(
         engine,
         transport,
         Some(dir.clone()),
-        evict_terminal,
     )
     .await?;
     // A legacy SIBLING's definitions reached it out of the log (#2284 round
@@ -46204,10 +46198,10 @@ fn bootstrap_learners(topology: &cluster::Topology, p: u64, leader_durable: bool
 ///
 /// A **quorum-mode** follower is a voter whose durable log backs the write quorum,
 /// so it must NEVER be hosted fresh — that would discard committed, quorum-counted
-/// entries. An **owned** partition (`evict_terminal == false`) is likewise never
+/// entries. An **owned** partition (`follows == false`) is likewise never
 /// hosted fresh here (it has no other snapshot source in this loop).
-fn followed_partition_hosts_fresh(evict_terminal: bool, disposable_learner: bool) -> bool {
-    evict_terminal && disposable_learner
+fn followed_partition_hosts_fresh(follows: bool, disposable_learner: bool) -> bool {
+    follows && disposable_learner
 }
 
 /// Whether this node's followed replicas are DISPOSABLE non-voting learners
@@ -46582,6 +46576,34 @@ async fn continue_if_accepted<F: std::future::Future>(accepted: bool, fut: F) ->
         fut.await
     }
 }
+
+/// The detail of a command whose partition engine actor is gone.
+const PARTITION_ENGINE_UNAVAILABLE: &str = "the partition engine is unavailable; retry the request";
+
+/// The detail of a command its partition engine actor died running.
+const PARTITION_OUTCOME_UNKNOWN: &str = "the partition engine died while applying the command; \
+     its outcome is unknown, so check whether it applied before sending it again";
+
+/// The one HTTP mapping of a direct apply that did not run to an answer
+/// (#4043): the retryable `503` only when the command provably never ran, else
+/// a `500` naming the unknown outcome, since a retry could apply it twice.
+trait AdmittedExt<R> {
+    fn ran_or_unavailable(self) -> Result<R, (u16, String)>;
+}
+
+impl<R> AdmittedExt<R> for Admitted<R> {
+    fn ran_or_unavailable(self) -> Result<R, (u16, String)> {
+        match self {
+            Admitted::Ran(outcome) => Ok(outcome),
+            Admitted::Overloaded => Err((503, OVERLOADED_DETAIL.to_string())),
+            Admitted::Dead => Err((503, PARTITION_ENGINE_UNAVAILABLE.to_string())),
+            Admitted::DiedRunning => Err((500, PARTITION_OUTCOME_UNKNOWN.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod direct_admission_tests;
 
 /// The outcome of [`apply_keyed_targets`] (#2609).
 #[derive(Debug, Default)]

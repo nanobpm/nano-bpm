@@ -253,6 +253,22 @@ The standby reports lag in events and bytes, and `ready` only when:
   The standby's readiness status (`STANDBY_READINESS=`) names what a cross-version comparison after
   the copy leaves out. **(open)** Values in those left-out columns for events applied after the
   copy are still not compared.
+- **The history is compared again at the fence position `F`**
+  (https://github.com/nanobpm/nano-bpm/issues/4542), so a difference that appears during the tail
+  stops the go-live. Reading the whole history does not fit in the write pause, so both sides read
+  it before the drain, in the background and from a pinned snapshot, and keep the totals current
+  with temporary triggers on the projection's connection
+  (`read-model/src/history_tracker.rs`). A row's hash is added when it is written and taken out when
+  it changes or goes, so the totals at `F` cost one small read whatever the size of the history.
+  The source's totals must equal the standby's before it writes the fence; otherwise it names the
+  tables that differ and serves on. The totals use the same columns as the digest above, so
+  a cross-version comparison leaves out the same ones. Two schemas that cannot be compared cannot
+  go live. The source evicts history by its own clock and the standby evicts nothing, so the source
+  pauses its retention for the comparison and tells the standby which of its terminal instances it
+  no longer has. Neither side counts those. Nor do they count the audit entries of rejected
+  commands: such a command journals nothing, so the standby never receives its entry. The pause ends with the go-live, or 60 seconds after the
+  standby last asked. The standby asks every second from a task of its own, so a long checkpoint or
+  batch does not end the comparison.
 
 ### 5. Go-live state machine and the durable fence
 
@@ -264,9 +280,11 @@ fence, or a release, that a power loss can take back proves nothing. Windows has
 so go-live and rollback refuse to run there.
 
 Evidence: `server/tests/power_loss/` (Linux) cuts the power around the syncs of each handover record
-and of the standby's journal append and seal, in the real server and commands. It simulates the loss
-above the file system: it keeps only the file contents and names that were synced, the least that
-POSIX promises. It does not test a kernel, a file system or a disk that breaks that promise.
+and of the standby's journal append and seal, in the real server and commands. It also cuts it after
+every sync of `standby attach`, and around the marker and manifest writes of the source's outbox as
+it replaces a stale copy (#4438). It simulates the loss above the file system: it keeps only the file
+contents and names that were synced, the least that POSIX promises. It does not test a kernel, a file
+system or a disk that breaks that promise.
 
 A journal can already be fenced in memory: a fenced journal's partition is out of service and the
 tick skips it (`server/src/main.rs:32229-32232`, #2447). The handover fence should reuse that flag at
@@ -280,8 +298,8 @@ replaces itself with a fresh one, which finds the fence at boot and serves nothi
 |---|---|---|---|
 | S0 | `Tailing` | serves | applies the tail, may be `ready` |
 | S1 | `Draining` | stops accepting writes (503 with `Retry-After`), finishes in-flight commands, stops ticking timers and lease expiry, records its final position `F` | keeps applying |
-| S2 | `Applied` | waits | has applied and fsynced through `F`, runs the consistency check at `F`, replies `applied(F, digests)` |
-| S3 | `Fenced` | writes `fenced(F, standby id)` durably, **the commit point**, then replies | waits for the fence acknowledgement |
+| S2 | `Applied` | waits | has applied and fsynced through `F`, replies `applied(F, digests)`: those of the engine state, the continuation metadata, the job locks and the history |
+| S3 | `Fenced` | compares the digests with its own at `F`, writes `fenced(F, standby id)` durably, **the commit point**, then replies | waits for the fence acknowledgement |
 | S4 | `Leading` | refuses writes and redirects; never starts as a leader again | writes `leading(F)`, then starts ticking and accepting writes |
 
 What each side does after a crash, by the state it finds in its own file:
@@ -289,8 +307,19 @@ What each side does after a crash, by the state it finds in its own file:
 - **Source crashes before S3** (file says `Tailing` or `Draining`, no fence): it starts as a normal
   leader. Draining is not durable on purpose, so a crash returns the source to service. The standby
   sees the connection drop and goes back to `Tailing` when the source returns.
-  **As built:** a source keeps segments for a standby only while its process lives, so a restarted
-  source tells the standby to take a new base copy (exit code 3) instead of letting it tail again.
+  **As built:** the source keeps its journal identity and the hold's acknowledged position in
+  `standby-source.json` in its data directory (issue https://github.com/nanobpm/nano-bpm/issues/4543)
+  and installs the hold again at boot, before its first compaction, so the standby tails again
+  without a new base copy. A source started on another data directory has another identity and
+  refuses the standby; a hold released past its budget, compacted records, or document changes
+  (still held only in memory) tell the standby to take a new base copy (exit code 3). The outbox
+  copy itself is never handed out again after a restart: a new attach takes a new one.
+  The file also holds the highest position served to any standby, durable before the records leave
+  the source. A power loss can take back records served before their fsync (`async` durability) or
+  the read model's last commits, and what replaces them differs. So every boot compares that
+  position with the recovered journal and read model before it writes anything, and gives the
+  journal a new identity when either ends below it: the standby is then told to take a new base
+  copy, however far the source has moved on since.
 - **Source crashes after S3** (file says `Fenced`): it refuses to start as a leader and starts in a
   read-only "fenced" mode that only reports where the new leader is. To serve again, the operator must
   run an explicit command, or delete the data directory.
@@ -469,7 +498,8 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
    store has its own tail (section 2 and the implementation notes).
 3. Where the terminal archive lives, and whether the rebase floor must be copied (section 2).
 4. Whether a Falcon stream can lose a pushed, unjournaled activation at the switch (section 6).
-5. Measured write pause and source cost on a 9 GB data directory (sections 3 and 5).
+5. Source cost of the base copy on a 9 GB data directory (section 3). The write pause is settled: 2.6 s
+   on 15.9 GB (implementation notes, https://github.com/nanobpm/nano-bpm/issues/4537).
 6. Whether two exporters on one history archive directory are safe (section 2).
 
 ## Implementation notes: attach and base copy (#4330)
@@ -555,6 +585,32 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   started on the standby's directory needs
   `NANOBPM_DOCUMENT_STORE=local` and
   `NANOBPM_DOCUMENT_STORE_PATH=<data-dir>/external/documents`.
+- **Documents at go-live.** (https://github.com/nanobpm/nano-bpm/issues/4548)
+  The drain also stops uploads, deletions and the expiry sweep (503;
+  downloads go on). It waits for the change under way before it reads `F`,
+  so no document change is later than `F`, and the ticket names the last one
+  (`documents`). The standby applies every change up to it, syncs the
+  directory, and sends an inventory digest (each document's id, metadata,
+  which holds the content hash, and content size) with its engine digest;
+  the source fences only when both match its own. Content is hashed before
+  the drain, not during the pause: the standby checks every document once
+  while it tails, and each later change as it applies it. An aborted drain
+  lifts the pause. `go-live`, and every start of a node that took over,
+  refuse a document store other than `<data-dir>/external/documents` when
+  that directory exists. An attach creates it, also for an empty store.
+  From then on `follow`, `go-live` (also with `--source-unreachable`) and
+  a server start fail when it is missing, and never create it again. The new leader notes its first stored, deleted or
+  expired document in `handover.json` (`documents_changed`) before it makes
+  the change, and a rollback is then refused. It sets `activated` with it,
+  which a release from before `documents_changed` honours, so that release
+  refuses too. The source counts the document changes the standby lacks,
+  with the events, before it pauses anything. An upload or deletion is
+  answered only once it is durable, and the attach syncs the documents
+  stored before it, so a rollback after a power loss finds them all. The
+  standby applies only the last change of a batch to each document and
+  keeps the old content until the new one is on disk: a follower cut off
+  there leaves the document whole, or visibly incomplete, which
+  `--source-unreachable` refuses.
 - **Unknown events.** A record this release cannot decode stops `follow`
   with the typed `TailError::UnknownVariant` and exit code 4. Nothing after
   it is journaled or applied, so the standby cannot reach the source's
@@ -568,6 +624,7 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   Until then its history is the source's at the same position plus what the
   source's retention removed since the base copy. The ready check (https://github.com/nanobpm/nano-bpm/issues/4332)
   must compare history through the retention cutoff, not raw row counts.
+  Section 4 says how the check at the fence position does it.
   **As built** (https://github.com/nanobpm/nano-bpm/issues/4339): the drain
   request carries the standby's retention settings (mode, instance cap,
   configured budget, kind of archive). The source refuses it before it pauses
@@ -592,3 +649,78 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   with their deadlines (https://github.com/nanobpm/nano-bpm/issues/4339). It
   leaves out locks that ended before the source's drain, whose expiry is not
   journaled.
+
+## Implementation notes: measured write pause (#4537)
+
+Target: under 10 s from the start of the source's drain to the new leader's first accepted write, on at
+least 9 GB. **Measured: 2.64 s on 15.9 GB** (one run).
+
+| Part | Time |
+|---|---|
+| Source: drain, last position and digest | 27 ms |
+| Standby: last tail round and digest | 490 ms |
+| Standby: fence proof and `leading` record | 19 ms |
+| New leader: start (journal recovery, read-model open) | 2,024 ms |
+| New leader: first accepted write | 81 ms |
+| **Source's own pause (`paused_ms`)** | **517 ms** |
+| **Start of the pause to the first accepted write** | **2,640 ms** |
+
+The source's restart as a fenced node took 606 ms. It runs beside the new leader's start, so it is not
+part of the total.
+
+- **Data.** 658,944 process instances: a read model of 8.7 GB, a terminal archive of 6.5 GB and a
+  snapshot of 303 MB. Two clients created instances on the source throughout.
+- **Conditions.** Release build, both nodes on one 3-core machine, so no network and no client address
+  change in the figure. A low-priority test run shared the machine. The standby, the go-live and the new
+  leader ran the build with the changes below; the source ran the build before them. The standby's read
+  model had been read into the page cache shortly before the pause: on a cold cache the start may take
+  longer.
+- **Not measured.** There is no total for the same data without the changes below: those runs ended in
+  the base copy. The changes rest on the costs seen on their own and on their tests.
+  The run also predates the history comparison (section 4), which reads the history before the pause and
+  adds only the comparison of its totals to it.
+- **The attach is long.** It took 45 minutes on this data, 28 of them after the last file had
+  arrived. The source serves meanwhile, and the segment hold must last that long.
+
+What keeps the pause short:
+
+- **Checkpoint before the drain.** The new leader replayed everything since the base copy inside the
+  pause. A start with a 1.9 GB tail took about 46 s. `go-live` now writes a snapshot and compacts
+  the standby's journal once its lag is low, while the source still serves
+  (`standby_tail::checkpoint`). Older events are in the standby's cold archive.
+  Compaction removes what would rebuild the read model and the journal's start position, so both are
+  synced to disk first: a power loss may not take them back.
+- **No settlement backfill from the cold archive** under a single-node snapshot whose writer already
+  folded it (snapshot format 5 or later). Decoding 1.4 GB of archive took 28 s of a 33 s start
+  (before https://github.com/nanobpm/nano-bpm/pull/4579 made that read lighter; not measured since).
+- **A drain is refused while the source's own read model is behind**, by the same limit as the
+  standby (`--max-lag-events`): the pause lasts until both reach the last event.
+- **The base copy's WAL budget counts growth.** SQLite keeps a WAL file at its largest size, so one
+  earlier burst made every later attach fail.
+
+To repeat it, or to measure your own data, see `server/tests/standby_write_pause/mod.rs`. CI runs it on
+small data, where it checks the measurement and not the target.
+
+## Implementation notes: base copy of several partitions (#4343)
+
+- **Scope.** `POST /debug/base-copy` also copies a single node with several
+  partitions on the segmented journal. The standby protocol still follows one
+  partition and refuses such a source. A cluster node is not a source.
+- **One journal position.** The partitions share one journal, but each
+  read-model shard has its own cursor, and under load the cursors never
+  describe the same journal position. The copy pauses the journal writer
+  between two write cycles, waits until every shard has projected all its
+  events, and pins every store there. `B` is the end of the journal; the
+  manifest records a base position, a snapshot coverage and a read-model
+  digest per partition. Writes wait during the pause. It lasts at most
+  500 ms for the shards to catch up, plus the time to pin the stores; if
+  they do not catch up, or a store stays busy, the copy releases the writer
+  and tries again, for 30 s in all.
+- **One layout.** A directory that holds files of the other layout (one
+  partition beside several, or the reverse) is refused: its copy would leave
+  data behind.
+- **Format.** Such a manifest has version 2, which an older release refuses.
+  The manifest of a single-partition copy is unchanged (version 1).
+- **Opening it.** The node must run with the source's `NANOBPMN_PARTITIONS`.
+  `recover_multi_base_copy` checks that every partition ends at its base
+  position.

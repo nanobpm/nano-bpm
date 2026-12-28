@@ -1854,25 +1854,58 @@ fn activate_demo_job_key(server: &ServerProcess, fetch: Option<&[&str]>) -> Stri
         .to_string()
 }
 
-/// Reads the `fetchedVariables` field the read model surfaces for `job_key` via
-/// `/jobs/search`, polling until the activation has been projected (the read
-/// model is eventually consistent). `None` means the field was absent or null.
-fn searched_job_fetched_variables(server: &ServerProcess, job_key: &str) -> Option<Vec<String>> {
-    let (_status, body) =
-        server.request_until("POST", &path("/jobs/search"), Some("{}"), |_, b| {
-            serde_json::from_str::<serde_json::Value>(b)
-                .ok()
-                .and_then(|j| j["items"].as_array().cloned())
-                .map(|items| items.iter().any(|i| i["jobKey"].as_str() == Some(job_key)))
-                .unwrap_or(false)
-        });
-    let json: serde_json::Value = serde_json::from_str(&body).expect("search response is JSON");
-    let item = json["items"]
-        .as_array()
-        .expect("items array")
+/// How far the read model must have projected a job before a test may read it.
+///
+/// Every job read names its stage: the row exists from the job's creation, so
+/// "the job is in the search" says nothing about a later event (#4634).
+#[derive(Clone, Copy, Debug)]
+enum JobStage {
+    /// The job's creation is projected (it may since have moved on).
+    Created,
+    /// `JobActivated` is projected and the lease is held: only an activation
+    /// sets `deadline`.
+    Activated,
+    /// The job has ended: `endTime` is set.
+    Ended,
+}
+
+impl JobStage {
+    fn reached(self, item: &serde_json::Value) -> bool {
+        match self {
+            Self::Created => true,
+            Self::Activated => item["deadline"].is_string(),
+            Self::Ended => item["endTime"].is_string(),
+        }
+    }
+}
+
+/// The item for `job_key` in a `/jobs/search` response, if the read model has
+/// projected the job up to `stage`.
+fn job_item_at(body: &str, job_key: &str, stage: JobStage) -> Option<serde_json::Value> {
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    json["items"]
+        .as_array()?
         .iter()
-        .find(|i| i["jobKey"].as_str() == Some(job_key))
-        .unwrap_or_else(|| panic!("job {job_key} not found in search: {body}"));
+        .find(|item| item["jobKey"].as_str() == Some(job_key) && stage.reached(item))
+        .cloned()
+}
+
+/// Reads the `/jobs/search` item for `job_key`, polling until the (eventually
+/// consistent) read model has projected the job up to `stage`.
+fn searched_job_item(server: &ServerProcess, job_key: &str, stage: JobStage) -> serde_json::Value {
+    let (status, body) =
+        server.request_until("POST", &path("/jobs/search"), Some("{}"), |_, body| {
+            job_item_at(body, job_key, stage).is_some()
+        });
+    job_item_at(&body, job_key, stage).unwrap_or_else(|| {
+        panic!("job {job_key} never reached {stage:?} in search: {status} {body}")
+    })
+}
+
+/// Reads the `fetchedVariables` field the read model surfaces for the activated
+/// job `job_key`. `None` means the field was absent or null.
+fn searched_job_fetched_variables(server: &ServerProcess, job_key: &str) -> Option<Vec<String>> {
+    let item = searched_job_item(server, job_key, JobStage::Activated);
     match &item["fetchedVariables"] {
         serde_json::Value::Null => None,
         serde_json::Value::Array(a) => Some(
@@ -1886,6 +1919,43 @@ fn searched_job_fetched_variables(server: &ServerProcess, job_key: &str) -> Opti
         ),
         other => panic!("fetchedVariables is neither null nor array: {other}"),
     }
+}
+
+/// #4634: a job is searchable from its creation, so a test reading what an
+/// activation projects must not accept the created row: its `fetchedVariables` is
+/// null whatever the activation declares. Holds the read model in exactly that
+/// state (created, not activated) instead of racing the projection.
+#[test]
+fn a_created_job_row_is_not_accepted_as_an_activated_one() {
+    let scratch = ScratchDir::new();
+    let server = boot_replicated_activation(&scratch.journal_path());
+    create_demo_instance_with_vars_replicated(&server);
+
+    let (_status, body) =
+        server.request_until("POST", &path("/jobs/search"), Some("{}"), |_, body| {
+            body.contains("\"jobKey\"")
+        });
+    let json: serde_json::Value = serde_json::from_str(&body).expect("search response is JSON");
+    let job_key = json["items"][0]["jobKey"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the created job was never projected: {body}"))
+        .to_string();
+    let created = job_item_at(&body, &job_key, JobStage::Created).expect("created row");
+    assert!(created["fetchedVariables"].is_null(), "{created}");
+    for stage in [JobStage::Activated, JobStage::Ended] {
+        assert!(
+            job_item_at(&body, &job_key, stage).is_none(),
+            "a merely created job must not satisfy {stage:?}: {created}"
+        );
+    }
+
+    // The activated row is accepted, and is not yet an ended one.
+    assert_eq!(activate_demo_job_key(&server, Some(&["a"])), job_key);
+    let activated = searched_job_item(&server, &job_key, JobStage::Activated);
+    assert_eq!(activated["fetchedVariables"], serde_json::json!(["a"]));
+    assert!(!JobStage::Ended.reached(&activated), "{activated}");
+
+    server.shutdown();
 }
 
 /// #986: the declared read-set (`fetchVariables`) is recorded on the durable
@@ -1962,28 +2032,6 @@ fn create_instance_variables_flow_through_to_activated_jobs() {
     server.shutdown();
 }
 
-/// Reads the full `/jobs/search` item the read model surfaces for `job_key`,
-/// polling until the job has been projected (the read model is eventually
-/// consistent).
-fn searched_job_item(server: &ServerProcess, job_key: &str) -> serde_json::Value {
-    let (_status, body) =
-        server.request_until("POST", &path("/jobs/search"), Some("{}"), |_, b| {
-            serde_json::from_str::<serde_json::Value>(b)
-                .ok()
-                .and_then(|j| j["items"].as_array().cloned())
-                .map(|items| items.iter().any(|i| i["jobKey"].as_str() == Some(job_key)))
-                .unwrap_or(false)
-        });
-    let json: serde_json::Value = serde_json::from_str(&body).expect("search response is JSON");
-    json["items"]
-        .as_array()
-        .expect("items array")
-        .iter()
-        .find(|i| i["jobKey"].as_str() == Some(job_key))
-        .cloned()
-        .unwrap_or_else(|| panic!("job {job_key} not found in search: {body}"))
-}
-
 /// #1344: `/jobs/search` must project `creationTime`, `lastUpdateTime` and
 /// `endTime` instead of always returning them `null`. On activation a job has a
 /// `creationTime`/`lastUpdateTime` but no `endTime`; once completed, all three are
@@ -1997,7 +2045,7 @@ fn job_search_surfaces_creation_last_update_and_end_times() {
     let job_key = activate_demo_job_key(&server, None);
 
     // Before completion: creationTime + lastUpdateTime present, endTime null.
-    let active = searched_job_item(&server, &job_key);
+    let active = searched_job_item(&server, &job_key, JobStage::Activated);
     assert!(
         active["creationTime"].as_str().is_some(),
         "an active job must surface a creationTime: {active}"
@@ -2014,27 +2062,7 @@ fn job_search_surfaces_creation_last_update_and_end_times() {
     complete_job(&server, &job_key);
 
     // After completion: all three timestamps are present and endTime is set.
-    let (_status, completed) =
-        server.request_until("POST", &path("/jobs/search"), Some("{}"), |_, b| {
-            serde_json::from_str::<serde_json::Value>(b)
-                .ok()
-                .and_then(|j| j["items"].as_array().cloned())
-                .map(|items| {
-                    items
-                        .iter()
-                        .any(|i| i["jobKey"].as_str() == Some(&job_key) && !i["endTime"].is_null())
-                })
-                .unwrap_or(false)
-        });
-    let item: serde_json::Value = serde_json::from_str::<serde_json::Value>(&completed)
-        .ok()
-        .and_then(|j| j["items"].as_array().cloned())
-        .and_then(|items| {
-            items
-                .into_iter()
-                .find(|i| i["jobKey"].as_str() == Some(&job_key))
-        })
-        .expect("completed job present in search");
+    let item = searched_job_item(&server, &job_key, JobStage::Ended);
     assert!(
         item["creationTime"].as_str().is_some(),
         "a completed job must surface a creationTime: {item}"
@@ -2058,7 +2086,7 @@ fn job_search_surfaces_creation_last_update_and_end_times() {
     server.shutdown();
 
     let restarted = boot_replicated_activation(&scratch.journal_path());
-    let recovered = searched_job_item(&restarted, &job_key);
+    let recovered = searched_job_item(&restarted, &job_key, JobStage::Ended);
     assert_eq!(
         recovered["creationTime"].as_str(),
         Some(creation.as_str()),
@@ -2693,6 +2721,7 @@ fn process_definition_search_honours_name_wildcard_and_version() {
 /// intermittent failure is diagnosable from its message.
 #[test]
 fn a_stalled_response_names_the_request_io_budget() {
+    // port-owner: the `holder` thread, until the client connected.
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let port = listener.local_addr().expect("addr").port();
     // Accept and hold the connection open without ever responding, until the

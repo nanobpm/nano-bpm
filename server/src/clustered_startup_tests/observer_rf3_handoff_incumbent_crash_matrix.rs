@@ -174,7 +174,6 @@ async fn host_isolated(
             engine,
             node.raft_transport(),
             dir.to_path_buf(),
-            false,
         )
         .await
     } else {
@@ -184,7 +183,6 @@ async fn host_isolated(
             engine,
             node.raft_transport(),
             Some(dir.to_path_buf()),
-            false,
         )
         .await
     };
