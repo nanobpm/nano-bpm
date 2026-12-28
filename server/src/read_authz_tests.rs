@@ -2499,6 +2499,55 @@ async fn an_empty_wait_state_scope_accepts_a_search_cursor() {
     );
 }
 
+/// #4136, #4718: a caller with no readable process also gets the empty page
+/// for the cursor of a sorted search, which pins its sort values and so
+/// resumes whether or not its row is still there to be read.
+#[tokio::test]
+async fn an_empty_scope_accepts_a_sorted_search_cursor() {
+    use apis::element_instance::SearchElementInstanceWaitStatesResponse as Waits;
+    use apis::message_subscription::{
+        SearchCorrelatedMessageSubscriptionsResponse as Correlated,
+        SearchMessageSubscriptionsResponse as Subscriptions,
+    };
+    let f = fixture().await;
+    let s = &f.server;
+    seed_agents_and_messages(&f);
+    macro_rules! check {
+        ($search:ident, $field:literal, $ok:path) => {{
+            let body = |page: serde_json::Value| {
+                Some(
+                    serde_json::from_value(serde_json::json!({
+                        "sort": [{ "field": $field }], "page": page
+                    }))
+                    .expect("a query"),
+                )
+            };
+            let first = ok!(s.$search(&body(serde_json::json!({ "limit": 1 }))), $ok);
+            let cursor = first["page"]["endCursor"].as_str().expect("a cursor");
+            for side in ["after", "before"] {
+                let next = body(serde_json::json!({ "limit": 1, side: cursor }));
+                let empty = as_alice(async { ok!(s.$search(&next), $ok) }).await;
+                assert_eq!(total(&empty), 0, "{} {side}", stringify!($search));
+            }
+        }};
+    }
+    check!(
+        search_element_instance_wait_states_impl,
+        "elementId",
+        Waits::Status200_TheElementInstanceWaitStateSearchResult
+    );
+    check!(
+        search_message_subscriptions_impl,
+        "messageName",
+        Subscriptions::Status200_TheMessageSubscriptionSearchResult
+    );
+    check!(
+        search_correlated_message_subscriptions_impl,
+        "messageName",
+        Correlated::Status200_TheCorrelatedMessageSubscriptionsSearchResult
+    );
+}
+
 /// #4136 review: audit entries of ungranted categories never fail a
 /// restricted search, whether the query layer or the bounded in-memory
 /// fallback answers it. The fallback reads at most 200 000 rows of a shard.

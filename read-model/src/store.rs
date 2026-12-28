@@ -8310,6 +8310,16 @@ pub struct CopyBarrier<'a> {
     _gate: std::sync::RwLockWriteGuard<'a, ()>,
 }
 
+/// The guard of a try-lock, `None` when the lock is held. A poisoned lock is
+/// taken like everywhere in this store.
+fn try_guard<G>(locked: std::sync::TryLockResult<G>) -> Option<G> {
+    match locked {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// [`prune_oldest_terminal_gated`] without a terminal archive (test shorthand).
 #[cfg(all(test, feature = "native"))]
 fn prune_oldest_terminal(
@@ -9156,7 +9166,16 @@ impl ReadStore {
     /// How many journal events have already been durably projected. A boot
     /// catch-up replays only events at or after this offset.
     pub fn exported_position(&self) -> usize {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::exported_position_on(&self.conn.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// [`Self::exported_position`] without waiting: `None` while the
+    /// connection is in use, for example by a projection.
+    pub fn try_exported_position(&self) -> Option<usize> {
+        try_guard(self.conn.try_lock()).map(|conn| Self::exported_position_on(&conn))
+    }
+
+    fn exported_position_on(conn: &Connection) -> usize {
         let v: i64 = conn
             .query_row(
                 "SELECT v FROM meta WHERE k = 'exported_position'",
@@ -10919,6 +10938,17 @@ impl ReadStore {
             _write: write,
             _gate: gate,
         }
+    }
+
+    /// [`Self::copy_barrier`] without waiting: `None` while one of the writers
+    /// it stops is running.
+    pub fn try_copy_barrier(&self) -> Option<CopyBarrier<'_>> {
+        let gate = try_guard(self.prune_gate.try_write())?;
+        let write = try_guard(self.write_lock.try_lock())?;
+        Some(CopyBarrier {
+            _write: write,
+            _gate: gate,
+        })
     }
 
     #[cfg(feature = "native")]
@@ -44727,6 +44757,30 @@ mod active_counter_tests {
             .unwrap();
         assert_eq!(store.total_count_pair(), (10, 10));
         assert_eq!(store.active_count_pair(), (9, 9));
+    }
+
+    /// #4343: a base copy asks with the journal writer paused, so a busy
+    /// store must answer at once, not after its running write.
+    #[test]
+    fn the_try_accessors_of_a_base_copy_do_not_wait() {
+        let store = ReadStore::open(None).expect("open");
+        assert_eq!(store.try_exported_position(), Some(0));
+        {
+            let _projecting = store.conn.lock().unwrap();
+            assert_eq!(store.try_exported_position(), None);
+        }
+        {
+            let _writing = store.write_lock.lock().unwrap();
+            assert!(store.try_copy_barrier().is_none());
+        }
+        {
+            let _pruning = store.prune_gate.read().unwrap();
+            assert!(store.try_copy_barrier().is_none());
+        }
+        let barrier = store.try_copy_barrier().expect("idle");
+        assert!(store.try_copy_barrier().is_none());
+        drop(barrier);
+        assert!(store.try_copy_barrier().is_some());
     }
 
     /// #2836: a metrics scrape must not wait for an export batch holding the

@@ -264,9 +264,11 @@ fence, or a release, that a power loss can take back proves nothing. Windows has
 so go-live and rollback refuse to run there.
 
 Evidence: `server/tests/power_loss/` (Linux) cuts the power around the syncs of each handover record
-and of the standby's journal append and seal, in the real server and commands. It simulates the loss
-above the file system: it keeps only the file contents and names that were synced, the least that
-POSIX promises. It does not test a kernel, a file system or a disk that breaks that promise.
+and of the standby's journal append and seal, in the real server and commands. It also cuts it after
+every sync of `standby attach`, and around the marker and manifest writes of the source's outbox as
+it replaces a stale copy (#4438). It simulates the loss above the file system: it keeps only the file
+contents and names that were synced, the least that POSIX promises. It does not test a kernel, a file
+system or a disk that breaks that promise.
 
 A journal can already be fenced in memory: a fenced journal's partition is out of service and the
 tick skips it (`server/src/main.rs:32229-32232`, #2447). The handover fence should reuse that flag at
@@ -629,3 +631,27 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   with their deadlines (https://github.com/nanobpm/nano-bpm/issues/4339). It
   leaves out locks that ended before the source's drain, whose expiry is not
   journaled.
+
+## Implementation notes: base copy of several partitions (#4343)
+
+- **Scope.** `POST /debug/base-copy` also copies a single node with several
+  partitions on the segmented journal. The standby protocol still follows one
+  partition and refuses such a source. A cluster node is not a source.
+- **One journal position.** The partitions share one journal, but each
+  read-model shard has its own cursor, and under load the cursors never
+  describe the same journal position. The copy pauses the journal writer
+  between two write cycles, waits until every shard has projected all its
+  events, and pins every store there. `B` is the end of the journal; the
+  manifest records a base position, a snapshot coverage and a read-model
+  digest per partition. Writes wait during the pause. It lasts at most
+  500 ms for the shards to catch up, plus the time to pin the stores; if
+  they do not catch up, or a store stays busy, the copy releases the writer
+  and tries again, for 30 s in all.
+- **One layout.** A directory that holds files of the other layout (one
+  partition beside several, or the reverse) is refused: its copy would leave
+  data behind.
+- **Format.** Such a manifest has version 2, which an older release refuses.
+  The manifest of a single-partition copy is unchanged (version 1).
+- **Opening it.** The node must run with the source's `NANOBPMN_PARTITIONS`.
+  `recover_multi_base_copy` checks that every partition ends at its base
+  position.
