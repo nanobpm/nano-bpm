@@ -23042,6 +23042,28 @@ async fn an_earlier_proof_admits_no_voter_read_after_the_projection_stalled() {
     for needs in [Needs::All, Needs::One(0)] {
         assert_eq!(node0.voter_stores_current(needs).await, Ok(()));
     }
+    // A replica that changed while the read waited: the applied position came
+    // from another engine or another log than the one the store follows.
+    let retired: Arc<dyn Fn(&ServerImpl) + Send + Sync> = Arc::new(|node: &ServerImpl| {
+        node.raft.remove_for_test(0);
+    });
+    let promoted: Arc<dyn Fn(&ServerImpl) + Send + Sync> = Arc::new(|node: &ServerImpl| {
+        node.promotion_epoch
+            .lock()
+            .expect("not poisoned")
+            .entry(0)
+            .or_insert((0, 0))
+            .0 += 1;
+    });
+    for replace in [promoted, retired] {
+        let refused = voter_read::VOTER_READ_BEFORE_RECHECK
+            .scope(replace, node0.voter_stores_current(Needs::One(0)))
+            .await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("was replaced")),
+            "{refused:?}"
+        );
+    }
 }
 
 /// #2054: once its partitions are registered, a Raft node's real tick

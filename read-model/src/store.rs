@@ -1659,6 +1659,10 @@ const CORRELATION_GC_FLOOR_PREFIX: &str = "correlation_gc_floor:";
 /// no engine snapshot to reseed from (#2291 review): live instances created
 /// below the compaction floor may then be absent from every store, so absence
 /// proves nothing. Sticky: [`read_correlation_gc_floors`] reports `None`.
+/// `meta` key: set while this store may miss finished history, because it was
+/// rebuilt without the events that were compacted out of the journal (#4603).
+const HISTORY_INCOMPLETE: &str = "history_incomplete";
+
 const CORRELATION_GC_DISABLED: &str = "correlation_gc_disabled";
 
 /// Records, once per archive, the per-partition GC floor (see
@@ -8963,6 +8967,32 @@ impl ReadStore {
             params![CORRELATION_GC_DISABLED],
         )?;
         Ok(())
+    }
+
+    /// Records whether this store may miss finished history: a rebuild that
+    /// could not replay the compacted part of the journal restores only what
+    /// the engine and the archive still hold (#4603). A reset clears it.
+    pub fn set_history_incomplete(&self, incomplete: bool) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+            params![HISTORY_INCOMPLETE, i64::from(incomplete)],
+        )?;
+        Ok(())
+    }
+
+    /// See [`Self::set_history_incomplete`].
+    pub fn history_incomplete(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let v: Option<i64> = conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![HISTORY_INCOMPLETE],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.is_some_and(|v| v != 0))
     }
 
     /// Whether the archived-correlation GC may delete anything on this shard

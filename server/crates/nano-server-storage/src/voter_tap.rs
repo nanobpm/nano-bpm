@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use nanobpmn_engine_core::Event;
+use nanobpmn_engine_core::{Event, ExportingPhase};
 
 /// Default bound on queued events per partition.
 pub const DEFAULT_QUEUE_EVENTS: usize = 500_000;
@@ -35,6 +35,15 @@ pub enum TapItem {
     Adopted(Option<u64>),
     /// Definitions installed outside the partition's log.
     Definitions(Arc<Vec<Event>>),
+}
+
+/// The exporting-phase changes in `events`, in order, each with the revision
+/// of the request that made it.
+pub(crate) fn phase_changes(events: &[Event]) -> impl Iterator<Item = (ExportingPhase, u64)> {
+    events.iter().filter_map(|e| match e {
+        Event::ExportingPhaseSet { phase, revision } => Some((*phase, *revision)),
+        _ => None,
+    })
 }
 
 /// How an entry relates to a store's cursor.
@@ -85,6 +94,45 @@ struct Queue {
     stalled: bool,
     /// Times log cleanup went ahead of this projection.
     overruns: u64,
+    /// The hard pause in effect after the newest entry.
+    pause: Option<Pause>,
+    /// The newest exporting request seen: a replayed older one is ignored.
+    phase_revision: u64,
+    /// Exporting was last not hard-paused after this entry: an earlier pause
+    /// no longer holds the entries up to it.
+    released: Option<u64>,
+}
+
+/// A hard exporting pause.
+#[derive(Clone, Copy)]
+struct Pause {
+    revision: u64,
+    /// The last entry to project while it is in effect.
+    index: Option<u64>,
+}
+
+impl Queue {
+    /// Exporting is in `phase` after entry `index`.
+    fn set_phase(&mut self, index: Option<u64>, phase: ExportingPhase, revision: u64) {
+        if revision < self.phase_revision {
+            return;
+        }
+        self.phase_revision = revision;
+        if phase == ExportingPhase::Paused {
+            // Pausing again keeps the boundary of the pause in effect.
+            let index = self.pause.map_or(index, |p| p.index);
+            self.pause = Some(Pause { revision, index });
+        } else {
+            self.pause = None;
+            self.released = self.released.max(index);
+        }
+    }
+
+    /// Whether the pause in effect keeps entry `index` from being projected.
+    fn holds(&self, index: u64) -> bool {
+        self.pause
+            .is_some_and(|p| p.index < Some(index) && self.released < Some(index))
+    }
 }
 
 /// A bounded, never-blocking queue between one partition's journal and its
@@ -130,7 +178,45 @@ impl VoterTap {
     /// stopped at a gap needs a copy, not the log.
     pub fn holds_log(&self, index: u64) -> bool {
         let q = self.lock();
-        q.watch.is_none() && !q.closed && !q.stalled && q.projected < Some(index)
+        // A pause can last for days: the entries it holds are not waited for.
+        let wanted = match q.pause {
+            Some(pause) => pause.index.min(Some(index)),
+            None => Some(index),
+        };
+        q.watch.is_none() && !q.closed && !q.stalled && q.projected < wanted
+    }
+
+    /// Records the partition's exporting phase as of its applied entry
+    /// `index`, for changes that never pass through here as entries.
+    pub fn sync_phase(&self, index: Option<u64>, phase: ExportingPhase, revision: u64) {
+        self.lock().set_phase(index, phase, revision);
+        self.ready.notify_all();
+    }
+
+    /// The revision of the hard pause in effect after the newest entry.
+    pub fn pause(&self) -> Option<u64> {
+        self.lock().pause.map(|p| p.revision)
+    }
+
+    /// The revision of the hard pause in effect, once a store that ends at
+    /// `cursor` holds everything before it.
+    pub fn pause_reached(&self, cursor: Option<u64>) -> Option<u64> {
+        let pause = self.lock().pause?;
+        (cursor >= pause.index).then_some(pause.revision)
+    }
+
+    /// Whether a hard pause keeps entry `index` from being projected.
+    pub fn is_held(&self, index: u64) -> bool {
+        self.lock().holds(index)
+    }
+
+    /// Waits up to `wait` until no pause holds entry `index` or the tap
+    /// closes.
+    pub fn wait_released(&self, index: u64, wait: Duration) {
+        let _ = self
+            .ready
+            .wait_timeout_while(self.lock(), wait, |q| q.holds(index) && !q.closed)
+            .unwrap_or_else(|e| e.into_inner());
     }
 
     /// Records that log cleanup no longer waited for this projection.
@@ -149,11 +235,16 @@ impl VoterTap {
     }
 
     /// Queues one applied entry. Drops the oldest items past the bound, but
-    /// always keeps the newest, so a lost entry shows as a gap.
+    /// always keeps the newest, so a lost entry shows as a gap. This also
+    /// bounds what a long hard pause keeps in memory: the partition owner's
+    /// journal keeps all of it, and a copy of the owner's store fills the gap.
     pub fn push_entry(&self, prev: Option<u64>, index: u64, events: Arc<Vec<Event>>) {
         let mut q = self.lock();
         if q.closed {
             return;
+        }
+        for (phase, revision) in phase_changes(&events) {
+            q.set_phase(Some(index), phase, revision);
         }
         if let Some(watch) = &mut q.watch {
             watch.last = Some(index);
@@ -183,13 +274,14 @@ impl VoterTap {
         self.ready.notify_one();
     }
 
-    /// The engine adopted a snapshot at `index`. Entries queued before it are
-    /// superseded.
-    pub fn push_adopted(&self, index: Option<u64>) {
+    /// The engine adopted a snapshot at `index`, taken in exporting phase
+    /// `phase`. Entries queued before it are superseded.
+    pub fn push_adopted(&self, index: Option<u64>, phase: ExportingPhase, revision: u64) {
         let mut q = self.lock();
         if q.closed {
             return;
         }
+        q.set_phase(index, phase, revision);
         let mut on_gap = None;
         if let Some(watch) = q.watch.take() {
             if index <= watch.last {
@@ -313,11 +405,11 @@ mod tests {
         let seen = Arc::clone(&gaps);
         let tap = VoterTap::watching(100, Some(3), Box::new(move || *seen.lock().unwrap() += 1));
         tap.push_entry(Some(3), 4, events(1));
-        tap.push_adopted(Some(4));
+        tap.push_adopted(Some(4), ExportingPhase::Exporting, 0);
         assert!(tap.is_watching(), "nothing was skipped");
         assert!(!tap.holds_log(9), "the owned shard has its own journal");
         assert!(tap.take(usize::MAX, Duration::ZERO).is_empty());
-        tap.push_adopted(Some(9));
+        tap.push_adopted(Some(9), ExportingPhase::Exporting, 0);
         tap.push_entry(Some(9), 10, events(1));
         assert_eq!(*gaps.lock().unwrap(), 1);
         assert_eq!(indices(&tap.take(usize::MAX, Duration::ZERO)), [9, 10]);
@@ -350,6 +442,40 @@ mod tests {
     }
 
     #[test]
+    fn a_hard_pause_holds_what_follows_it_until_resume() {
+        let set = |phase, revision| Arc::new(vec![Event::ExportingPhaseSet { phase, revision }]);
+        let tap = VoterTap::new(4);
+        tap.push_entry(None, 5, set(ExportingPhase::Paused, 7));
+        assert_eq!(tap.pause(), Some(7));
+        assert!(!tap.is_held(5) && tap.is_held(6));
+        assert_eq!(tap.pause_reached(Some(4)), None);
+        assert_eq!(tap.pause_reached(Some(5)), Some(7));
+        assert!(tap.holds_log(9), "up to the pause the log is needed");
+        tap.note_projected(Some(5), false);
+        assert!(!tap.holds_log(9), "the log does not wait for a resume");
+
+        // Pausing again does not move the boundary.
+        tap.push_entry(Some(5), 6, set(ExportingPhase::Paused, 8));
+        assert!(tap.is_held(6));
+        assert_eq!(tap.pause_reached(Some(5)), Some(8));
+
+        // A rebuilt replica applies its log again: older changes are ignored.
+        tap.sync_phase(Some(3), ExportingPhase::Exporting, 2);
+        tap.push_entry(None, 5, set(ExportingPhase::Paused, 7));
+        assert_eq!(tap.pause(), Some(8));
+
+        for i in 7..=20u64 {
+            tap.push_entry(Some(i - 1), i, events(2));
+        }
+        assert!(tap.queued_events() <= 4, "a long pause stays bounded");
+        tap.push_entry(Some(20), 21, set(ExportingPhase::Exporting, 9));
+        assert_eq!(tap.pause(), None);
+        assert!(!tap.is_held(6));
+        tap.push_entry(Some(21), 22, set(ExportingPhase::Paused, 10));
+        assert!(!tap.is_held(20) && !tap.is_held(22) && tap.is_held(23));
+    }
+
+    #[test]
     fn an_entry_larger_than_the_bound_is_still_delivered() {
         let tap = VoterTap::new(1);
         tap.push_entry(None, 1, events(9));
@@ -361,7 +487,7 @@ mod tests {
     fn an_adopted_snapshot_supersedes_the_queued_entries() {
         let tap = VoterTap::new(100);
         tap.push_entry(None, 1, events(1));
-        tap.push_adopted(Some(9));
+        tap.push_adopted(Some(9), ExportingPhase::Exporting, 0);
         tap.push_entry(Some(9), 10, events(1));
         let items = tap.take(100, Duration::ZERO);
         assert!(matches!(items[0], TapItem::Adopted(Some(9))));
@@ -375,7 +501,7 @@ mod tests {
         for i in 1..=5u64 {
             tap.push_entry(Some(i - 1), i, events(2));
         }
-        tap.push_adopted(Some(5));
+        tap.push_adopted(Some(5), ExportingPhase::Exporting, 0);
         let items = tap.take(100, Duration::ZERO);
         assert!(matches!(items[0], TapItem::Definitions(_)));
         assert!(matches!(items[1], TapItem::Adopted(Some(5))));

@@ -40,6 +40,11 @@ revisioned change keeps the legacy hold until the next ordered resume lifts it. 
 hard pause, its final read-model reconcile waits for a later boot, so changes
 behind the pause never reach the projection early.
 
+With `NANOBPMN_READ_MODEL_REPLICAS=voters` (#4603), a hard pause also stops the
+read model of every voter, and a replica reports `PAUSED` only once its own has
+stopped. A voter keeps the entries behind the pause in a bounded queue in
+memory; if they do not fit, it copies the store of a complete node after the resume.
+
 ## The held suffix stays in the journal (#3624)
 
 While a hard pause is in effect, work keeps committing (for example, repeating

@@ -225,7 +225,8 @@ NANOBPMN_READ_MODEL_REPLICAS=voters
 
 A node refuses to start with it unless the cluster uses quorum replication, every
 node holds every partition (`NANOBPMN_RF` equal to the number of nodes), history
-retention is off, and history is in the local SQLite read model. It costs CPU and
+retention is off, history is in the local SQLite read model, and a data directory
+(`NANOBPMN_DATA_DIR`) is set. It costs CPU and
 disk on every node: see [the measurement](perf/voter-read-model-cost.md).
 
 **What changes.** Any node answers a `/v2` search, statistic or read by key for
@@ -248,6 +249,17 @@ not switched yet, and expect 503 for a short time around the last restart.
 **A node that was away** longer than the Raft log is kept, or that got a snapshot,
 copies the missing stores from a complete node before it answers from them. The
 log says `voter read model filled from node N`.
+
+**A node whose own store was rebuilt** below the journal's compaction floor may
+miss finished history. It answers nothing from that store and copies a complete
+one. If no node has a complete store, for example because this happened on an
+owner before you turned the setting on, reads stay at 503. To accept the loss,
+restart that owner once with `NANOBPMN_READ_MODEL_LOSSY_REBUILD=1`. Its store then
+counts as complete, and the other nodes copy it.
+
+**While exporting is [paused](exporting-pause.md)** the stores of all nodes stop
+at the pause, and searches answer as of the pause. The exporting status
+shows `PAUSED` once every node has stopped. After a long pause a node may need a copy.
 
 **Watch these metrics**, one value per partition:
 

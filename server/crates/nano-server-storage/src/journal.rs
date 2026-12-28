@@ -2343,7 +2343,11 @@ impl Journal {
         self.projection_ledger = None;
         if let Some(tap) = &self.voter_tap {
             // #4603: the entries the snapshot covers never pass through here.
-            tap.push_adopted(self.engine.raft_applied().map(|(i, _)| *i));
+            tap.push_adopted(
+                self.engine.raft_applied().map(|(i, _)| *i),
+                self.engine.exporting_phase(),
+                self.engine.exporting_revision(),
+            );
         }
         self.engine.set_legacy_lenient_completion(legacy);
         self.engine
@@ -5791,8 +5795,14 @@ impl Journal {
     /// (#4603), and returns the last entry applied before: a store whose
     /// cursor is behind it misses entries the tap never carried.
     pub fn set_voter_tap(&mut self, tap: Arc<crate::voter_tap::VoterTap>) -> Option<u64> {
+        let applied = self.engine.raft_applied().map(|(index, _)| *index);
+        tap.sync_phase(
+            applied,
+            self.engine.exporting_phase(),
+            self.engine.exporting_revision(),
+        );
         self.voter_tap = Some(tap);
-        self.engine.raft_applied().map(|(index, _)| *index)
+        applied
     }
 
     /// The voter projection fed by this journal, if any.

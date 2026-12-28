@@ -6582,6 +6582,8 @@ fn reseed_from_engine_state(
     surviving: &[&Event],
 ) -> rusqlite::Result<()> {
     shard.reset_for_reseed()?;
+    // #4603: before the cursor is planted, so no crash can lose it.
+    shard.set_history_incomplete(true)?;
     shard.seed_from_engine_state(state)?;
     // #3206 review: the snapshot carries no traversal history, so the
     // surviving tail's taken flows are projected here, before the tail's
@@ -6638,6 +6640,7 @@ fn rebuild_from_surviving_tail(
         // created below the floor may be missing from every store; the
         // correlation GC could no longer prove absence. Fail closed.
         shard.disable_correlation_gc()?;
+        shard.set_history_incomplete(true)?;
         // #4534 review: instances that completed in that prefix survive only
         // in the archive. Restored before the cursor is planted, so a crash
         // in between rebuilds again; the tail exported below then applies its
@@ -12838,6 +12841,35 @@ pub(crate) mod tests {
             Some("<definitions id=\"demo-3247\"/>"),
             "the restored instance's definition XML survives the reseed"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4603: a rebuild without the compacted events restores only what the
+    /// engine and the archive still hold; the store remembers that, until a
+    /// replay of the whole journal.
+    #[test]
+    fn a_rebuild_below_the_compaction_floor_marks_the_history_incomplete() {
+        use crate::readstore::ReadStore;
+
+        let state = nanobpmn_engine_core::State::default();
+        let created = created_with_x(1);
+        let dir = temp_dir("history-incomplete-4603");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("read-model.sqlite");
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert!(!store.history_incomplete().unwrap());
+        catch_up_shard(&store, 2, &[&created], Some(&state), TailRoute::Local).unwrap();
+        assert!(store.history_incomplete().unwrap(), "reprojected");
+        drop(store);
+
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert!(store.history_incomplete().unwrap(), "kept on reopen");
+        store.reset().unwrap();
+        catch_up_shard(&store, 0, &[&created], None, TailRoute::Local).unwrap();
+        assert!(!store.history_incomplete().unwrap(), "the whole journal");
+
+        rebuild_from_surviving_tail(&store, 2, &[&created], "tail only").unwrap();
+        assert!(store.history_incomplete().unwrap(), "rebuilt from the tail");
         let _ = fs::remove_dir_all(&dir);
     }
 

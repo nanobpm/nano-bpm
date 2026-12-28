@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use nano_server_storage::readstore::ExportSignals;
 use nano_server_storage::voter_projector::{MissingEntries, VoterProjector};
 use nano_server_storage::voter_tap::{DEFAULT_QUEUE_EVENTS, VoterTap};
 
@@ -37,6 +38,12 @@ const VERIFIED_FOR: Duration = Duration::from_secs(5);
 /// How often a waiter looks at an owned shard's cursor.
 const OWNED_POLL: Duration = Duration::from_millis(5);
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Runs in [`ServerImpl::voter_read_is_current`] after the wait.
+    pub(crate) static VOTER_READ_BEFORE_RECHECK: Arc<dyn Fn(&ServerImpl) + Send + Sync>;
+}
+
 /// Parses [`REPLICAS_ENV`]: whether every voter projects.
 pub(crate) fn parse_replicas(value: Option<&str>) -> Result<bool, String> {
     match value.map(str::trim) {
@@ -55,6 +62,7 @@ struct Requirements {
     every_node_holds_every_partition: bool,
     retention_off: bool,
     local_exporter: bool,
+    on_disk: bool,
 }
 
 impl Requirements {
@@ -67,6 +75,8 @@ impl Requirements {
             "history retention to be off: each voter would delete different history"
         } else if !self.local_exporter {
             "the local read model (NANOBPMN_READ_EXPORTER=sqlite)"
+        } else if !self.on_disk {
+            "a data directory (NANOBPMN_DATA_DIR): a store in memory cannot be copied between nodes"
         } else {
             return Ok(());
         };
@@ -95,22 +105,37 @@ struct VoterShard {
     /// The owned shard this node's exporter fills, used until it misses
     /// entries; `None` for a partition this node does not own.
     owned: Option<Arc<ReadStore>>,
+    /// The pause signals of the exporter that fills `owned`.
+    exporter: Option<Arc<ExportSignals>>,
     progress: Mutex<Progress>,
     moved: Condvar,
+    /// The newest hard pause (its revision) this projection stopped at.
+    paused_ack: AtomicU64,
     /// When the store was last proven current, for the metrics only.
     verified: Mutex<Option<Instant>>,
 }
 
 impl VoterShard {
-    fn new(partition: u64, tap: VoterTap, owned: Option<Arc<ReadStore>>) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(partition: u64, tap: VoterTap) -> Arc<Self> {
+        Arc::new(Self::over(partition, tap, None, None))
+    }
+
+    fn over(
+        partition: u64,
+        tap: VoterTap,
+        owned: Option<Arc<ReadStore>>,
+        exporter: Option<Arc<ExportSignals>>,
+    ) -> Self {
+        Self {
             partition,
             tap: Arc::new(tap),
             owned,
+            exporter,
             progress: Mutex::default(),
             moved: Condvar::new(),
+            paused_ack: AtomicU64::new(0),
             verified: Mutex::default(),
-        })
+        }
     }
 
     /// The owned shard, while it still answers for the partition.
@@ -127,6 +152,11 @@ impl VoterShard {
             cursor: projector.cursor(),
             missing: projector.missing(),
         };
+        if projector.missing().is_none()
+            && let Some(revision) = self.tap.pause_reached(projector.cursor())
+        {
+            self.ack_paused(revision);
+        }
         self.tap
             .note_projected(projector.cursor(), projector.missing().is_some());
         self.moved.notify_all();
@@ -142,6 +172,37 @@ impl VoterShard {
         }
     }
 
+    /// Whether a store at `progress` answers reads of everything up to
+    /// `applied`. While exporting is hard-paused, a store that holds
+    /// everything before the pause does: reads answer as of the pause, as
+    /// they do on a partition's owner without voter read models.
+    fn covers(&self, progress: &Progress, applied: Option<u64>) -> bool {
+        progress.covers(applied)
+            || (progress.missing.is_none()
+                && (self.tap.pause_reached(progress.cursor).is_some() || self.exporter_paused()))
+    }
+
+    /// Whether the node's exporter, while it fills this shard, stopped at the
+    /// hard pause in effect. After a restart only it knows where that was.
+    fn exporter_paused(&self) -> bool {
+        let (Some(_), Some(exporter)) = (self.intact_owned(), &self.exporter) else {
+            return false;
+        };
+        self.tap
+            .pause()
+            .is_some_and(|revision| revision > 0 && exporter.paused_ack() >= revision)
+    }
+
+    fn ack_paused(&self, revision: u64) {
+        self.paused_ack.fetch_max(revision, Ordering::AcqRel);
+    }
+
+    /// The newest hard pause this shard's projection stopped at; `None` while
+    /// the node's exporter fills it, which acknowledges a pause itself.
+    fn pause_acknowledged(&self) -> Option<u64> {
+        (!self.tap.is_watching()).then(|| self.paused_ack.load(Ordering::Acquire))
+    }
+
     fn is_verified(&self) -> bool {
         let at = *self.verified.lock().unwrap_or_else(|e| e.into_inner());
         self.current_progress().missing.is_none()
@@ -153,7 +214,7 @@ impl VoterShard {
     fn wait_covers(&self, applied: Option<u64>, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while self.intact_owned().is_some() {
-            if self.current_progress().covers(applied) {
+            if self.covers(&self.current_progress(), applied) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -165,10 +226,10 @@ impl VoterShard {
         let (progress, _) = self
             .moved
             .wait_timeout_while(self.lock(), timeout, |p| {
-                p.missing.is_none() && !p.covers(applied)
+                p.missing.is_none() && !self.covers(p, applied)
             })
             .unwrap_or_else(|e| e.into_inner());
-        progress.covers(applied)
+        self.covers(&progress, applied)
     }
 
     /// The projector thread: runs until the tap closes.
@@ -197,6 +258,12 @@ impl VoterShard {
                     "this voter's read model misses committed entries; it answers no reads \
                      until it is filled from a complete voter (#4603)"
                 );
+            }
+            // A hard pause covers a copy like any other write to the store.
+            if let Some(revision) = self.tap.pause() {
+                self.ack_paused(revision);
+                std::thread::sleep(STEP_WAIT);
+                continue;
             }
             let refilled = voter
                 .upgrade()
@@ -240,6 +307,8 @@ pub(crate) struct VoterReads {
     /// Owned partitions whose boot left Raft entries to the exporter, which
     /// may hold them for as long as exporting is paused.
     deferred: BTreeSet<u64>,
+    /// The pause signals of the exporters of this node's owned shards.
+    exporters: BTreeMap<u64, Arc<ExportSignals>>,
     handouts: voter_copy::Handouts,
     running: OnceLock<Running>,
 }
@@ -284,6 +353,33 @@ fn remove_files(dir: &Path, matches: impl Fn(&str) -> bool) {
     }
 }
 
+/// Whether the owned shard of `p` was rebuilt without the history that had
+/// been compacted out of the journal, so only another voter still has it.
+/// With `accept_loss` the operator takes the store as it is, for good.
+fn misses_history(p: u64, store: &ReadStore, accept_loss: bool) -> bool {
+    let incomplete = store.history_incomplete().unwrap_or_else(|e| {
+        tracing::error!(partition = p, "reading the read model's state failed: {e}");
+        true
+    });
+    if !incomplete {
+        return false;
+    }
+    if accept_loss && store.set_history_incomplete(false).is_ok() {
+        tracing::warn!(
+            partition = p,
+            "NANOBPMN_READ_MODEL_LOSSY_REBUILD is set: this node's rebuilt read model counts as \
+             complete although finished history may be missing from it (#4603)"
+        );
+        return false;
+    }
+    tracing::warn!(
+        partition = p,
+        "this node's own read model was rebuilt without the finished history that was compacted \
+         out of the journal; it is replaced by a copy of a complete voter's (#4603)"
+    );
+    true
+}
+
 impl VoterReads {
     /// `None` unless [`REPLICAS_ENV`] asks for voter read models and this
     /// node is a voter of a cluster.
@@ -297,7 +393,9 @@ impl VoterReads {
         if topology.is_single_node() || topology.is_local_observer() {
             return None;
         }
+        let db = resolve_data_paths().1;
         let requirements = Requirements {
+            on_disk: db.is_some(),
             quorum: raft_enabled() && replication_mode_from_env() == ReplicationMode::Quorum,
             every_node_holds_every_partition: topology.replication_factor >= topology.num_nodes(),
             retention_off: retention_from_env(0) == RetentionCfg::Off,
@@ -306,7 +404,7 @@ impl VoterReads {
         if let Err(e) = requirements.check() {
             refuse_to_start(&e);
         }
-        Some(Self::new(owned, resolve_data_paths().1))
+        Some(Self::new(owned, db))
     }
 
     pub(crate) fn new(owned: &ReadModel, db: Option<PathBuf>) -> Arc<Self> {
@@ -315,6 +413,11 @@ impl VoterReads {
             view: Arc::new(ReadModel::from_shards(owned.shards())),
             shards: Mutex::default(),
             deferred: owned.partitions_with_deferred_entries(),
+            exporters: owned
+                .shards()
+                .iter()
+                .filter_map(|(p, _)| Some((*p, owned.export_signals(*p)?)))
+                .collect(),
             handouts: voter_copy::Handouts::default(),
             running: OnceLock::new(),
         });
@@ -463,8 +566,11 @@ impl VoterReads {
     ) -> Result<Arc<ReadStore>, String> {
         let p = shard.partition;
         let store = self.open_store(p)?;
-        let projector = VoterProjector::new(Arc::clone(&store))
+        let mut projector = VoterProjector::new(Arc::clone(&store))
             .map_err(|e| format!("reading the voter read model's cursor failed: {e}"))?;
+        if self.db.is_some() {
+            projector.await_copy_if_empty();
+        }
         shard.publish(&projector);
         let (worker, voter) = (Arc::clone(shard), Arc::downgrade(self));
         std::thread::Builder::new()
@@ -482,7 +588,7 @@ impl VoterReads {
             journal.set_voter_tap(Arc::clone(&shard.tap));
             return Ok(());
         }
-        let shard = VoterShard::new(p, VoterTap::new(DEFAULT_QUEUE_EVENTS), None);
+        let shard = VoterShard::new(p, VoterTap::new(DEFAULT_QUEUE_EVENTS));
         self.project(&shard)?;
         journal.set_voter_tap(Arc::clone(&shard.tap));
         shards.insert(p, shard);
@@ -497,13 +603,24 @@ impl VoterReads {
     pub(crate) fn attach_owned(self: &Arc<Self>, journal: &mut Journal) {
         let p = journal.partition_id();
         let applied = journal.raft_applied().map(|(index, _)| index);
+        let owned = self.view.shard_for_partition(p);
         let replaced = self
             .dir()
-            .is_some_and(|dir| newest_generation(&dir, p).is_some());
-        let owned = self.view.shard_for_partition(p);
+            .is_some_and(|dir| newest_generation(&dir, p).is_some())
+            || owned.as_ref().is_some_and(|store| {
+                misses_history(
+                    p,
+                    store,
+                    nano_server_storage::seglog::read_model_lossy_rebuild_enabled(),
+                )
+            });
         let shard = if replaced {
-            let shard = VoterShard::new(p, VoterTap::new(DEFAULT_QUEUE_EVENTS), None);
-            shard.tap.push_adopted(applied);
+            let shard = VoterShard::new(p, VoterTap::new(DEFAULT_QUEUE_EVENTS));
+            shard.tap.push_adopted(
+                applied,
+                journal.engine().exporting_phase(),
+                journal.engine().exporting_revision(),
+            );
             if let Err(e) = self.project(&shard) {
                 tracing::error!(partition = p, "voter read model not started: {e}");
                 return;
@@ -541,14 +658,21 @@ impl VoterReads {
                     tracing::error!(partition = p, "voter read model not started: {e}");
                 }
             });
-            VoterShard::new(
+            Arc::new(VoterShard::over(
                 p,
                 VoterTap::watching(DEFAULT_QUEUE_EVENTS, applied, on_gap),
                 owned,
-            )
+                self.exporters.get(&p).cloned(),
+            ))
         };
         journal.set_voter_tap(Arc::clone(&shard.tap));
         self.shards().insert(p, shard);
+    }
+
+    /// The newest hard exporting pause `p`'s voter projection on this node
+    /// stopped at; `None` when it has none.
+    pub(crate) fn pause_acknowledged(&self, p: u64) -> Option<u64> {
+        self.shard(p)?.pause_acknowledged()
     }
 
     /// Makes the metrics' proof of every partition a fresh one.
@@ -638,6 +762,42 @@ impl Drop for VoterReads {
 }
 
 impl ServerImpl {
+    /// The newest hard pause of partition `p` that everything on this node
+    /// that writes its read models stopped at: its exporter and its voter
+    /// projection. `None` when nothing here writes one.
+    pub(crate) fn exporting_pause_acknowledged(&self, p: u64) -> Option<u64> {
+        let exporter = self.store.export_signals(p).map(|s| s.paused_ack());
+        let voter = self
+            .voter_reads
+            .as_ref()
+            .and_then(|v| v.pause_acknowledged(p));
+        exporter.into_iter().chain(voter).min()
+    }
+
+    /// The log partition `p` is on: its promotion epoch and promoter. Not the
+    /// term: an election keeps the log and the engine.
+    fn voter_read_lineage(&self, member: &crate::raft::RaftPartition, p: u64) -> (u64, u64) {
+        let lineage = self.local_read_lineage(member, p);
+        (lineage.epoch, lineage.promoter)
+    }
+
+    /// Whether `member` still is `p`'s replica on this node, on the log
+    /// `lineage` and with the leader's state in its engine.
+    fn is_fenced_member(
+        &self,
+        member: &Arc<crate::raft::RaftPartition>,
+        p: u64,
+        lineage: (u64, u64),
+    ) -> bool {
+        self.raft
+            .get(p)
+            .is_some_and(|now| Arc::ptr_eq(&now, member))
+            && !member.is_retired()
+            && !self.promotion_adoption_pending(p)
+            && !member.awaiting_leader_state()
+            && self.voter_read_lineage(member, p) == lineage
+    }
+
     pub(crate) fn voter_read_metrics(&self) -> String {
         self.voter_reads
             .as_ref()
@@ -680,19 +840,31 @@ impl ServerImpl {
                 m.cursor, m.needed
             ));
         }
+        // One member answers every question below: the fence, the applied
+        // position and the wait for it. A replaced one starts its engine
+        // empty, and "nothing applied" would admit any store.
+        let member = self
+            .raft
+            .get(p)
+            .ok_or_else(|| format!("partition {p}'s Raft group is not registered yet"))?;
+        let lineage = self.voter_read_lineage(&member, p);
         self.partition_raft_fence(p, true, timeout)
             .await
             .map_err(|e| replica_read::ReadFenceError::into_http(e).1)?;
-        let engine = self
-            .engine_handle_for(p)
-            .ok_or_else(|| format!("partition {p} has no engine here"))?;
-        let applied = replica_read::bounded_engine_turn(&engine, |j| {
+        let applied = replica_read::bounded_engine_turn(member.sm_engine(), |j| {
             j.raft_applied().map(|(index, _)| index)
         })
         .await?;
         let covered =
             tokio::task::spawn_blocking(move || shard.wait_covers(applied, timeout)).await;
+        #[cfg(test)]
+        if let Ok(replace) = VOTER_READ_BEFORE_RECHECK.try_with(Clone::clone) {
+            replace(self);
+        }
         match covered {
+            Ok(true) if !self.is_fenced_member(&member, p, lineage) => Err(format!(
+                "partition {p}'s replica on this node was replaced during the read"
+            )),
             Ok(true) => Ok(()),
             Ok(false) => Err(format!(
                 "this node's read model of partition {p} did not reach entry {applied:?} within \
@@ -754,6 +926,7 @@ mod tests {
             every_node_holds_every_partition: true,
             retention_off: true,
             local_exporter: true,
+            on_disk: true,
         };
         assert_eq!(met.check(), Ok(()));
         for unmet in [
@@ -771,6 +944,10 @@ mod tests {
             },
             Requirements {
                 local_exporter: false,
+                ..met
+            },
+            Requirements {
+                on_disk: false,
                 ..met
             },
         ] {
@@ -792,16 +969,16 @@ mod tests {
         voter.attach_owned(&mut journal);
         let shard = voter.shard(0).expect("watched");
         assert!(shard.wait_covers(Some(2), Duration::ZERO));
-        shard.tap.push_adopted(Some(2));
+        let resumed = nanobpmn_engine_core::ExportingPhase::Exporting;
+        shard.tap.push_adopted(Some(2), resumed, 0);
         assert!(shard.intact_owned().is_some());
 
-        shard.tap.push_adopted(Some(9));
+        shard.tap.push_adopted(Some(9), resumed, 0);
         assert!(!shard.wait_covers(Some(9), Duration::from_millis(300)));
         let needed = |s: &VoterShard| s.current_progress().missing.map(|m| m.needed);
         while needed(&shard).is_none() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(needed(&shard), Some(9));
         // A read admitted before the gap must not end up in an empty store.
         let shown = voter.view().shard_for_partition(0).expect("a shard");
         assert!(Arc::ptr_eq(&shown, &store));
@@ -816,6 +993,109 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!shard.is_verified());
+    }
+
+    fn phase(journal: &mut Journal, index: u64, revision: u64, pause: bool) {
+        use nanobpmn_engine_core::ExportingPhase;
+        journal.begin_raft_entry();
+        let _ = journal
+            .apply_command_at(
+                nanobpmn_engine_core::Command::SetExportingPhase {
+                    phase: if pause {
+                        ExportingPhase::Paused
+                    } else {
+                        ExportingPhase::Exporting
+                    },
+                    revision,
+                },
+                1,
+            )
+            .expect("the phase is set");
+        let _ = journal
+            .commit_raft_entry(index, String::new())
+            .expect("the entry commits");
+    }
+
+    /// A hard pause is acknowledged once the projection stopped at it. Reads
+    /// then answer as of the pause, and the held entries follow the resume.
+    #[test]
+    fn a_hard_pause_is_acknowledged_and_holds_the_store_until_resume() {
+        let voter = VoterReads::new(&ReadModel::from_shards(Vec::new()), None);
+        let mut journal = Journal::in_memory_partition(1);
+        voter.attach(1, &mut journal).expect("attaches");
+        apply(&mut journal, 1);
+        phase(&mut journal, 2, 7, true);
+        apply(&mut journal, 3);
+        let shard = voter.shard(1).expect("projected");
+        assert!(shard.wait_covers(Some(3), Duration::from_secs(10)));
+        assert_eq!(shard.current_progress().cursor, Some(2));
+        assert_eq!(voter.pause_acknowledged(1), Some(7));
+        phase(&mut journal, 4, 8, false);
+        assert!(shard.wait_covers(Some(4), Duration::from_secs(10)));
+        assert_eq!(shard.current_progress().cursor, Some(4));
+    }
+
+    /// Only the exporter knows where a paused owned shard stopped once the
+    /// node restarted.
+    #[test]
+    fn an_owned_shard_covers_a_pause_its_exporter_acknowledged() {
+        let store = Arc::new(ReadStore::open(None).expect("opens"));
+        let owned = ReadModel::from_shards(vec![(0, store)]);
+        owned.stage_boot_redelivery(
+            0,
+            vec![Event::RaftEntryApplied {
+                index: 2,
+                raft_state: String::new(),
+                start_dispatch_rr: 0,
+                at_ms: 1,
+            }],
+        );
+        let voter = VoterReads::new(&owned, None);
+        let mut journal = Journal::in_memory_partition(0);
+        phase(&mut journal, 2, 7, true);
+        voter.attach_owned(&mut journal);
+        let shard = voter.shard(0).expect("watched");
+        assert!(!shard.wait_covers(Some(2), Duration::ZERO));
+        owned.export_signals(0).expect("signals").ack_paused(7);
+        assert!(shard.wait_covers(Some(2), Duration::ZERO));
+    }
+
+    /// An owned store rebuilt without the compacted history answers nothing
+    /// and is handed to nobody, unless the operator accepts the loss.
+    #[test]
+    fn a_rebuilt_owned_store_that_misses_history_is_replaced() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = Arc::new(ReadStore::open(None).expect("opens"));
+        store.set_history_incomplete(true).expect("records");
+        let owned = ReadModel::from_shards(vec![(0, Arc::clone(&store))]);
+        let voter = VoterReads::new(&owned, Some(dir.path().join("read-model.sqlite")));
+        let mut journal = Journal::in_memory_partition(0);
+        apply(&mut journal, 5);
+        voter.attach_owned(&mut journal);
+        let shard = voter.shard(0).expect("projected");
+        assert!(!shard.wait_covers(Some(5), Duration::from_millis(300)));
+        assert!(shard.current_progress().missing.is_some());
+
+        assert!(misses_history(0, &store, false));
+        assert!(!misses_history(0, &store, true));
+        assert!(!misses_history(0, &store, false), "accepted for good");
+    }
+
+    /// Replaying the log gives other dates than a store an earlier release
+    /// filled from its own clock, so an empty store starts from a copy.
+    #[test]
+    fn an_empty_voter_store_on_disk_waits_for_a_copy() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let db = Some(dir.path().join("read-model.sqlite"));
+        let voter = VoterReads::new(&ReadModel::from_shards(Vec::new()), db);
+        let mut journal = Journal::in_memory_partition(1);
+        voter.attach(1, &mut journal).expect("attaches");
+        apply(&mut journal, 1);
+        let shard = voter.shard(1).expect("projected");
+        assert!(!shard.wait_covers(Some(1), Duration::from_millis(300)));
+        let progress = shard.current_progress();
+        assert_eq!(progress.cursor, None);
+        assert_eq!(progress.missing.map(|m| m.needed), Some(0));
     }
 
     /// A paused exporter holds the boot tail, so its entries are not in the

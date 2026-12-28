@@ -36031,7 +36031,7 @@ impl ServerImpl {
             }),
         )
         .await?;
-        let acked = self.store.export_signals(p).map(|s| s.paused_ack());
+        let acked = self.exporting_pause_acknowledged(p);
         exporting_status_confirmed(p, read.0, read.1, acked)
     }
 
@@ -36069,11 +36069,11 @@ impl ServerImpl {
     /// A node with no shard for `p` exports nothing for it: nothing to wait
     /// for. Bounded: a stalled exporter yields a retryable 503.
     async fn await_exporter_paused(&self, p: u64, revision: u64) -> Result<(), (u16, String)> {
-        let Some(signals) = self.store.export_signals(p) else {
-            return Ok(());
-        };
         let deadline = tokio::time::Instant::now() + EXPORTER_PAUSE_ACK_TIMEOUT;
-        while !exporter_pause_acknowledged(signals.paused_ack(), revision) {
+        while self
+            .exporting_pause_acknowledged(p)
+            .is_some_and(|acked| !exporter_pause_acknowledged(acked, revision))
+        {
             if tokio::time::Instant::now() >= deadline {
                 return Err((
                     503,

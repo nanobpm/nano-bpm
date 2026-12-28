@@ -7,7 +7,8 @@
 //! 2. all three nodes then answer from their own stores, identically;
 //! 3. a node away longer than the Raft log is kept never answers with missing
 //!    rows and comes back complete;
-//! 4. an owner-only cluster restarted with the setting fills every voter.
+//! 4. an owner-only cluster restarted with the setting fills every voter;
+//! 5. a hard exporting pause stops the store of every voter until the resume.
 
 #![allow(
     clippy::unwrap_used,
@@ -362,4 +363,42 @@ fn an_owner_only_cluster_fills_its_other_voters_in_the_background() {
     }
     assert_all_found(&c, "after the upgrade", &e);
     assert_identical(&c, "after the upgrade");
+}
+
+#[test]
+fn a_hard_exporting_pause_stops_every_voters_store_until_resume() {
+    let mut c = boot(&[(SETTING, "voters".to_string())]);
+    let mut e = Expected::default();
+    load(&c, 20, &mut e);
+    for id in 0..NODES {
+        wait_complete(&c, id, "every store to be current");
+    }
+    let paused = post(c.port(0), "/v2/exporting/pause", &json!({}));
+    assert!(matches!(paused, Some((204, _))), "{paused:?}");
+    // The status is `PAUSED` only once every replica's store stopped.
+    wait_for("every node to confirm the pause", RECOVERY, || {
+        request(c.port(0), "GET", "/v2/exporting", None)
+            .is_some_and(|(status, body)| status == 200 && body.contains("\"PAUSED\""))
+    });
+    let stores = |c: &Cluster| -> Vec<Vec<u64>> {
+        (0..NODES).map(|id| metric(c, id, "raft_index")).collect()
+    };
+    let at_pause = stores(&c);
+    let before = e.created.clone();
+    load(&c, 20, &mut e);
+    // A restarted store stays at the pause too.
+    c.stop(1);
+    c.wait_converged("the others to go on");
+    c.start(1);
+    c.wait_converged("node 1 to restart during the pause");
+    load(&c, 10, &mut e);
+    assert_eq!(stores(&c), at_pause, "the stores stopped at the pause");
+    for id in 0..NODES {
+        let found = keys(&search(&c, id, "process-instances", &json!({})).expect("answers"));
+        assert_eq!(found, before, "node {id} answers as of the pause");
+    }
+    let resumed = post(c.port(0), "/v2/exporting/resume", &json!({}));
+    assert!(matches!(resumed, Some((204, _))), "{resumed:?}");
+    assert_all_found(&c, "after the resume", &e);
+    assert_identical(&c, "after the resume");
 }

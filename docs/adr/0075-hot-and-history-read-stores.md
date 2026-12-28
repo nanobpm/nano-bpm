@@ -244,6 +244,8 @@ turns it on. How it works:
   a copy from a complete voter. This includes a partition's owner that received a snapshot.
 - A read goes to this node if its stores are proven current for that read, else to a peer, else it is refused with 503.
   Audit reads keep their old routing: refused commands are audited outside the log, on one node.
+- An empty store is filled from a copy, not from the log, so that dates taken from a node's clock are the same everywhere.
+- A hard exporting pause stops the projection on every voter, as it stops the exporters.
 - The projection has its own bounded queue and thread, so it never delays a commit. Log cleanup waits for it up to
   `NANOBPMN_READ_MODEL_LOG_HOLD_MS`, and then goes ahead and raises an alert.
 

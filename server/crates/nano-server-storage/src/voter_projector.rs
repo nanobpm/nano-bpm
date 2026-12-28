@@ -6,6 +6,11 @@
 //! that does not follow the cursor is never projected: the projector stops
 //! there, keeps the entry, and reports its store incomplete until the missing
 //! part arrives with another store ([`VoterProjector::replace_store`]).
+//!
+//! A hard exporting pause holds the projection as it holds the exporters
+//! (`docs/exporting-pause.md`): the entry that carries the pause is the last
+//! one projected until exporting is resumed. The tap knows the pause from the
+//! engine, so it also covers a reopened or a copied store.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -32,6 +37,8 @@ pub struct VoterProjector {
     /// Taken from the tap and not projected yet.
     pending: VecDeque<TapItem>,
     missing: Option<MissingEntries>,
+    /// The entry a hard pause keeps from being projected.
+    held: Option<u64>,
 }
 
 impl VoterProjector {
@@ -42,11 +49,25 @@ impl VoterProjector {
             cursor,
             pending: VecDeque::new(),
             missing: None,
+            held: None,
         })
     }
 
     pub fn store(&self) -> &Arc<ReadStore> {
         &self.store
+    }
+
+    /// Projects nothing until a copy of a complete voter's store arrives, if
+    /// this store is empty. The log alone does not rebuild what others hold: a
+    /// store projected by an earlier release keeps dates it took from its own
+    /// clock, and another date here would break a cursor of a paged search.
+    pub fn await_copy_if_empty(&mut self) {
+        if self.cursor.is_none() {
+            self.missing = Some(MissingEntries {
+                cursor: None,
+                needed: 0,
+            });
+        }
     }
 
     /// The last entry the store holds.
@@ -65,6 +86,7 @@ impl VoterProjector {
         self.cursor = store.raft_cursor()?;
         self.store = store;
         self.missing = None;
+        self.held = None;
         Ok(())
     }
 
@@ -82,38 +104,55 @@ impl VoterProjector {
         if self.missing.is_some() {
             return Ok(0);
         }
+        if let Some(held) = self.held {
+            tap.wait_released(held, wait);
+            if tap.is_held(held) {
+                return Ok(0);
+            }
+            self.held = None;
+        }
         if self.pending.is_empty() {
             self.pending.extend(tap.take(max_events, wait));
         }
         let mut projected = 0;
-        while self.missing.is_none() && !self.pending.is_empty() {
-            projected += self.project_run()?;
+        while self.missing.is_none() && self.held.is_none() && !self.pending.is_empty() {
+            projected += self.project_run(tap)?;
         }
         Ok(projected)
     }
 
     /// Projects the longest run of pending items one transaction can take.
-    fn project_run(&mut self) -> rusqlite::Result<usize> {
+    fn project_run(&mut self, tap: &VoterTap) -> rusqlite::Result<usize> {
         let mut cursor = self.cursor;
         let mut batches: Vec<Arc<Vec<Event>>> = Vec::new();
         let mut entries = 0usize;
         let mut taken = 0usize;
         let mut missing = None;
+        let mut held = None;
+        // What a pause holds back is not missing before the resume: a store
+        // that ends at the pause still answers as of it.
+        let holds = |cursor, index| tap.is_held(index) && tap.pause_reached(cursor).is_some();
         for item in &self.pending {
             match item {
                 TapItem::Definitions(events) => batches.push(Arc::clone(events)),
                 TapItem::Adopted(index) => {
                     if let Some(needed) = index.filter(|_| *index > cursor) {
-                        missing = Some(MissingEntries { cursor, needed });
+                        if holds(cursor, needed) {
+                            held = Some(needed);
+                        } else {
+                            missing = Some(MissingEntries { cursor, needed });
+                        }
                     }
                 }
                 TapItem::Entry(e) => match follows(cursor, e.prev, e.index) {
                     Follows::Projected => {}
+                    Follows::Next if tap.is_held(e.index) => held = Some(e.index),
                     Follows::Next => {
                         batches.push(Arc::clone(&e.events));
                         cursor = Some(e.index);
                         entries += 1;
                     }
+                    Follows::Gap if holds(cursor, e.index) => held = Some(e.index),
                     Follows::Gap => {
                         missing = Some(MissingEntries {
                             cursor,
@@ -122,7 +161,7 @@ impl VoterProjector {
                     }
                 },
             }
-            if missing.is_some() {
+            if missing.is_some() || held.is_some() {
                 break;
             }
             taken += 1;
@@ -134,12 +173,15 @@ impl VoterProjector {
         self.pending.drain(..taken);
         self.cursor = cursor;
         self.missing = missing;
+        self.held = held;
         Ok(entries)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use nanobpmn_engine_core::ExportingPhase;
+
     use super::*;
 
     fn store() -> Arc<ReadStore> {
@@ -172,7 +214,7 @@ mod tests {
 
         // A restarted replica applies its log again from its snapshot.
         let mut p = VoterProjector::new(Arc::clone(&store)).expect("opens");
-        tap.push_adopted(Some(1));
+        tap.push_adopted(Some(1), ExportingPhase::Exporting, 0);
         tap.push_entry(Some(1), 4, entry(4));
         tap.push_entry(Some(4), 5, entry(5));
         assert_eq!(step(&mut p, &tap), 1);
@@ -218,11 +260,152 @@ mod tests {
     fn an_adopted_snapshot_past_the_cursor_is_a_gap() {
         let tap = VoterTap::new(100);
         let mut p = VoterProjector::new(store()).expect("opens");
-        tap.push_adopted(None);
+        tap.push_adopted(None, ExportingPhase::Exporting, 0);
         assert_eq!(step(&mut p, &tap), 0);
         assert_eq!(p.missing(), None);
-        tap.push_adopted(Some(3));
+        tap.push_adopted(Some(3), ExportingPhase::Exporting, 0);
         step(&mut p, &tap);
         assert_eq!(p.missing().map(|m| m.needed), Some(3));
+    }
+
+    fn phase_entry(index: u64, phase: ExportingPhase, revision: u64) -> Arc<Vec<Event>> {
+        let mut events = vec![Event::ExportingPhaseSet { phase, revision }];
+        events.extend(entry(index).iter().cloned());
+        Arc::new(events)
+    }
+
+    #[test]
+    fn a_hard_pause_holds_the_projection_until_resume() {
+        let tap = VoterTap::new(100);
+        let store = store();
+        let mut p = VoterProjector::new(Arc::clone(&store)).expect("opens");
+        tap.push_entry(None, 1, entry(1));
+        tap.push_entry(Some(1), 2, phase_entry(2, ExportingPhase::Paused, 7));
+        for i in 3..=6 {
+            tap.push_entry(Some(i - 1), i, entry(i));
+        }
+        assert_eq!(step(&mut p, &tap), 2, "up to the pause");
+        assert_eq!(step(&mut p, &tap), 0);
+        assert_eq!(store.raft_cursor().expect("reads"), Some(2));
+
+        tap.push_entry(Some(6), 7, phase_entry(7, ExportingPhase::Exporting, 8));
+        tap.push_entry(Some(7), 8, phase_entry(8, ExportingPhase::Paused, 9));
+        tap.push_entry(Some(8), 9, entry(9));
+        while p.cursor() != Some(8) {
+            assert!(step(&mut p, &tap) > 0, "the held entries were kept");
+        }
+        step(&mut p, &tap);
+        assert_eq!((p.cursor(), p.missing()), (Some(8), None));
+    }
+
+    /// Past the queue's bound the held entries are lost, which must show.
+    #[test]
+    fn a_pause_longer_than_the_queue_ends_in_a_gap() {
+        let tap = VoterTap::new(2);
+        let mut p = VoterProjector::new(store()).expect("opens");
+        tap.push_entry(None, 1, phase_entry(1, ExportingPhase::Paused, 7));
+        step(&mut p, &tap);
+        for i in 2..=9 {
+            tap.push_entry(Some(i - 1), i, entry(i));
+        }
+        step(&mut p, &tap);
+        assert_eq!((p.cursor(), p.missing()), (Some(1), None));
+        tap.push_entry(Some(9), 10, phase_entry(10, ExportingPhase::Exporting, 8));
+        step(&mut p, &tap);
+        step(&mut p, &tap);
+        assert!(p.missing().is_some());
+    }
+
+    #[test]
+    fn an_empty_store_waits_for_a_copy_and_a_filled_one_does_not() {
+        let tap = VoterTap::new(100);
+        let mut p = VoterProjector::new(store()).expect("opens");
+        p.await_copy_if_empty();
+        tap.push_entry(None, 1, entry(1));
+        tap.push_entry(Some(1), 2, entry(2));
+        assert_eq!(step(&mut p, &tap), 0);
+        assert_eq!(p.missing().map(|m| m.needed), Some(0));
+        let copy = store();
+        copy.export(&entry(1).iter().collect::<Vec<_>>())
+            .expect("exports");
+        p.replace_store(copy).expect("replaces");
+        p.await_copy_if_empty();
+        assert_eq!(step(&mut p, &tap), 1);
+        assert_eq!((p.cursor(), p.missing()), (Some(2), None));
+    }
+
+    /// A soft pause keeps exporting.
+    #[test]
+    fn a_soft_pause_does_not_hold_the_projection() {
+        let tap = VoterTap::new(100);
+        let mut p = VoterProjector::new(store()).expect("opens");
+        tap.push_entry(None, 1, phase_entry(1, ExportingPhase::SoftPaused, 7));
+        tap.push_entry(Some(1), 2, entry(2));
+        assert_eq!(step(&mut p, &tap), 2);
+    }
+
+    /// A restart, or a copy, stays paused, also when the entry with the pause
+    /// does not come again.
+    #[test]
+    fn a_reopened_or_copied_store_stays_paused() {
+        let filled = || {
+            let store = store();
+            store
+                .export(&entry(1).iter().collect::<Vec<_>>())
+                .expect("exports");
+            store
+        };
+        let mut replaced = VoterProjector::new(store()).expect("opens");
+        replaced.replace_store(filled()).expect("replaces");
+        for mut p in [VoterProjector::new(filled()).expect("opens"), replaced] {
+            let tap = VoterTap::new(100);
+            tap.sync_phase(Some(1), ExportingPhase::Paused, 7);
+            tap.push_entry(Some(1), 2, entry(2));
+            assert_eq!(step(&mut p, &tap), 0);
+            tap.push_entry(Some(2), 3, phase_entry(3, ExportingPhase::Exporting, 8));
+            assert_eq!(step(&mut p, &tap) + step(&mut p, &tap), 2);
+        }
+    }
+
+    /// Entries lost before the pause are missing during it too.
+    #[test]
+    fn a_gap_before_the_pause_is_reported_during_the_pause() {
+        let tap = VoterTap::new(100);
+        let mut p = VoterProjector::new(store()).expect("opens");
+        tap.push_entry(None, 1, entry(1));
+        tap.sync_phase(Some(5), ExportingPhase::Paused, 7);
+        tap.push_entry(Some(5), 6, entry(6));
+        step(&mut p, &tap);
+        assert_eq!(p.missing().map(|m| m.needed), Some(5));
+    }
+
+    /// A snapshot adopted during the pause is held like the entries in it.
+    #[test]
+    fn a_snapshot_adopted_during_the_pause_is_a_gap_only_after_it() {
+        let tap = VoterTap::new(100);
+        let mut p = VoterProjector::new(store()).expect("opens");
+        tap.push_entry(None, 1, phase_entry(1, ExportingPhase::Paused, 7));
+        step(&mut p, &tap);
+        tap.push_adopted(Some(9), ExportingPhase::Paused, 7);
+        step(&mut p, &tap);
+        assert_eq!((p.cursor(), p.missing()), (Some(1), None));
+        tap.push_entry(Some(9), 10, phase_entry(10, ExportingPhase::Exporting, 8));
+        step(&mut p, &tap);
+        assert_eq!(p.missing().map(|m| m.needed), Some(9));
+    }
+
+    /// The resume can be inside a snapshot instead of an entry.
+    #[test]
+    fn a_snapshot_taken_after_the_resume_releases_the_projection() {
+        let tap = VoterTap::new(100);
+        let mut p = VoterProjector::new(store()).expect("opens");
+        tap.push_entry(None, 1, phase_entry(1, ExportingPhase::Paused, 7));
+        tap.push_entry(Some(1), 2, entry(2));
+        step(&mut p, &tap);
+        assert_eq!((p.cursor(), p.missing()), (Some(1), None));
+        tap.push_adopted(Some(9), ExportingPhase::Exporting, 8);
+        step(&mut p, &tap);
+        step(&mut p, &tap);
+        assert_eq!(p.missing().map(|m| m.needed), Some(9));
     }
 }

@@ -74,17 +74,20 @@ pub(crate) enum Needs {
 /// The resources whose rows a partition's read model holds and Raft
 /// replicates. Audit entries are not among them: the node that refuses a
 /// command records that in its own store only.
-const PROJECTED: [&str; 12] = [
+const PROJECTED: [&str; 15] = [
+    "agent-instances",
     "correlated-message-subscriptions",
     "decision-definitions",
     "decision-instances",
     "decision-requirements",
     "element-instances",
+    "forms",
     "incidents",
     "jobs",
     "message-subscriptions",
     "process-definitions",
     "process-instances",
+    "resources",
     "user-tasks",
     "variables",
 ];
@@ -92,10 +95,12 @@ const PROJECTED: [&str; 12] = [
 /// The resources whose rows name nothing on another partition. Every other
 /// row belongs to an instance, and its parents and its root, which answers
 /// include, can be on any partition.
-const SELF_CONTAINED: [&str; 3] = [
+const SELF_CONTAINED: [&str; 5] = [
     "decision-definitions",
     "decision-requirements",
+    "forms",
     "process-definitions",
+    "resources",
 ];
 
 /// What the read `method path` needs; `None` when it is not a read of
@@ -121,11 +126,14 @@ fn needs(method: &Method, path: &str) -> Option<Needs> {
     // `<key>-<n>` names one decision evaluation; anything else is not a key,
     // and the handler refuses it without a lookup.
     let key = rest.first()?.split('-').next()?.parse::<u64>().ok()?;
-    Some(if SELF_CONTAINED.contains(&resource) {
-        Needs::One(partition_of(key))
-    } else {
-        Needs::All
-    })
+    // A definition names its start form by id, which another partition can hold.
+    Some(
+        if SELF_CONTAINED.contains(&resource) && rest.last() != Some(&"form") {
+            Needs::One(partition_of(key))
+        } else {
+            Needs::All
+        },
+    )
 }
 
 /// Who answers a read.
@@ -388,6 +396,62 @@ mod tests {
         assert_eq!(route(false, true), Answer::Refuse);
     }
 
+    /// Every read of the spec is routed, or is of a family listed here with
+    /// the reason. A new family fails this until it is classified.
+    #[test]
+    fn every_read_in_the_spec_is_routed_or_known_not_to_be_projected() {
+        /// Not in the per-partition read models: identity and configuration
+        /// (each node's engine holds all of it), node-local or cluster
+        /// operations, documents, and records only one node keeps.
+        const NOT_PROJECTED: [&str; 28] = [
+            // Not implemented: it answers without a store.
+            "agent-definitions",
+            // Kept by the node that refused the command only.
+            "audit-logs",
+            "authentication",
+            "authorizations",
+            "backups",
+            // Kept in memory by the node that runs the batch.
+            "batch-operation-items",
+            "batch-operations",
+            "clock",
+            "cluster",
+            "cluster-variables",
+            "conditionals",
+            "documents",
+            "expression",
+            "exporting",
+            "global-task-listeners",
+            "groups",
+            "license",
+            "mapping-rules",
+            "messages",
+            "optimize",
+            "restore",
+            "roles",
+            "setup",
+            "signals",
+            "status",
+            // Usage metrics ask every owner themselves.
+            "system",
+            "tenants",
+            "topology",
+        ];
+        let mut unclassified = Vec::new();
+        for (method, path, op) in crate::optional_body_guard::spec_operations(false) {
+            let read =
+                method == Method::GET || op.starts_with("search") || path.contains("/statistics");
+            if !read || needs(&method, &path).is_some() || path.contains("audit-logs") {
+                continue;
+            }
+            let family = path.split('/').nth(2).unwrap_or_default();
+            if !NOT_PROJECTED.contains(&family) && family != "users" {
+                unclassified.push(format!("{method} {path} ({op})"));
+            }
+        }
+        assert!(unclassified.is_empty(), "{unclassified:#?}");
+    }
+
     #[test]
     fn reads_of_projected_data_are_routed_by_key_or_to_every_partition() {
         let key = (2u64 << nanobpmn_engine_core::LOCAL_BITS) | 7;
@@ -399,6 +463,21 @@ mod tests {
             assert_eq!(get(format!("/v2/{resource}/{key}")), one);
             assert_eq!(get(format!("/v2/{resource}/{key}/xml")), one);
         }
+        for path in ["forms/K", "resources/K", "resources/K/content/binary"] {
+            assert_eq!(
+                get(format!("/v2/{}", path.replace('K', &key.to_string()))),
+                one
+            );
+        }
+        assert_eq!(get(format!("/v2/process-definitions/{key}/form")), all);
+        assert_eq!(post("/v2/resources/search".into()), all);
+        assert_eq!(post(format!("/v2/resources/{key}/deletion")), None);
+        assert_eq!(get(format!("/v2/agent-instances/{key}")), all);
+        assert_eq!(post("/v2/agent-instances/search".into()), all);
+        assert_eq!(
+            post(format!("/v2/agent-instances/{key}/history/search")),
+            all
+        );
         // An instance's parents and root can be on other partitions.
         assert_eq!(get(format!("/v2/process-instances/{key}")), all);
         assert_eq!(
