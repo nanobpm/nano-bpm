@@ -112,6 +112,42 @@ not-yet-final; the durably logged event will make it consistent shortly. The
 control-only shell preserves *engine-side* status resolution during the gap. This
 is an explicit, accepted consequence — the same contract clients already assume.
 
+### Replicas keep the shell until it is projected
+
+(<https://github.com/nanobpm/nano-bpm/issues/4517>)
+
+One member projects a partition: its static owner, or a promoted observer. The other replicas
+have no exporter. They used to drop an ended instance's shell as soon as they applied the entry
+that ended it. When the owner was down and leadership moved between the survivors, the snapshot
+it caught up from no longer held those instances, so it never projected them and they read 404 on
+every member.
+
+Every replica now keeps the shell until the instance is projected:
+
+- Each journal keeps a *projection ledger* (`nano-server-storage/src/projection_ledger.rs`): ended
+  instance to the Raft index that ended it. On the projecting member, the exporter's
+  `evict_instances` clears entries.
+- The projecting member, leading or not, broadcasts in `RetirementWatermark` the index up to which
+  nothing awaits projection, with the term, the leader and the promotion lineage (epoch and
+  promoter) of the log it follows. A replica on the same log reaps the ended instances that index
+  covers. The lineage is needed because a repeated self-promotion restarts terms and indices under
+  the same leader. A mark with no lineage or another one reaps nothing. The mark is resent every
+  tick, so a lost one only delays reaping.
+- A member that projects the partition ignores the digest and the mark: only its own exporter evicts
+  there. A promoted observer keeps the ended shells it backfilled from, because its in-memory shard
+  is rebuilt from them after a restart. When it stops leading the partition its exporter is
+  detached, and it reaps like any other replica again.
+- Adopting a snapshot, or rebuilding the engine, evicts ended shells only on a member that
+  projects the partition.
+
+While the projecting member is down, the survivors hold one control-only shell (no variables) per
+instance that ends, and reap them once it is back and has projected them. During a rolling
+upgrade, a mark from an older member carries no index; its per-key digest still reaps.
+
+Two members can know different epochs for the same log: a leadership hand-off, for example,
+advances the epoch only on the two members taking part. Until they agree, a replica ignores the
+marks and reaps by the per-key digest alone, so it may keep some shells longer than needed.
+
 ### Admission backpressure triggers (unchanged intent, clarified)
 
 Backpressure fires on **local saturation** only — the node's own ability to sustain
