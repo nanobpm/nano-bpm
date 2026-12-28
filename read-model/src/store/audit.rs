@@ -466,7 +466,10 @@ pub(super) fn backfill_all_fail_entries_from(
 /// audit entries are facts no engine snapshot carries, so a rebuild that is
 /// not followed by a full journal replay (`keep_success`) keeps every entry,
 /// and any rebuild keeps the `FAIL` entries, which no journal records. The
-/// insert / FAIL-key counters ride along so a FAIL key is never reused.
+/// FAIL-key counter always rides along so a FAIL key is never reused. The
+/// journaled-entry counter and the cap marks ride along only with their
+/// entries (`keep_success`): a full replay counts from zero, so the cap drops
+/// the same entries as on a node that never rebuilt (#4542).
 /// Copied into a TEMP table, which the user-table drop does not touch.
 pub(super) fn stash_audit(conn: &rusqlite::Connection, keep_success: bool) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -481,15 +484,19 @@ pub(super) fn stash_audit(conn: &rusqlite::Connection, keep_success: bool) -> ru
             params![AUDIT_FAIL_KEY_BASE as i64]
         },
     )?;
-    // A replay leaves its own marks; an old one would drop replayed entries.
-    let marks = if keep_success {
-        format!(" OR substr(k, 1, {}) = '{MARK_PREFIX}'", MARK_PREFIX.len())
+    // A replay counts and marks its entries itself: an old count would move
+    // its marks, and an old mark would drop replayed entries.
+    let journaled = if keep_success {
+        format!(
+            " OR k = 'audit_inserts' OR substr(k, 1, {}) = '{MARK_PREFIX}'",
+            MARK_PREFIX.len()
+        )
     } else {
         String::new()
     };
     conn.execute_batch(&format!(
         "CREATE TEMP TABLE audit_meta_keep AS SELECT k, v FROM main.meta \
-         WHERE k IN ('audit_inserts', 'audit_fail_seq'){marks}"
+         WHERE k = 'audit_fail_seq'{journaled}"
     ))?;
     Ok(())
 }
@@ -1917,6 +1924,55 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(mark, keep);
+        }
+    }
+
+    fn counters(conn: &rusqlite::Connection) -> std::collections::BTreeMap<String, i64> {
+        let mut stmt = conn
+            .prepare("SELECT k, v FROM meta WHERE k LIKE 'audit_%'")
+            .unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// A replay counts the journaled entries from zero, so the cap drops the
+    /// same entries as on a node that never rebuilt (#4542). A reseed projects
+    /// nothing again, so it keeps the count.
+    #[test]
+    fn a_replay_after_a_rebuild_drops_the_same_entries_as_no_rebuild() {
+        const CAP: i64 = 512;
+        // Not a multiple of CAP_EVERY.
+        const BEFORE: u64 = 100;
+        for keep in [true, false] {
+            let (rebuilt, fresh) = (
+                ReadStore::open(None).unwrap(),
+                ReadStore::open(None).unwrap(),
+            );
+            let (cr, cf) = (rebuilt.conn.lock().unwrap(), fresh.conn.lock().unwrap());
+            for position in 1..=BEFORE {
+                journaled(&cr, position, CAP);
+            }
+            set_meta(&cr, "audit_fail_seq", 7);
+            super::stash_audit(&cr, keep).unwrap();
+            cr.execute_batch("DELETE FROM meta; DELETE FROM audit_logs;")
+                .unwrap();
+            super::restore_audit(&cr).unwrap();
+            let kept = counters(&cr);
+            assert_eq!(kept.get("audit_fail_seq"), Some(&7), "keep {keep}");
+            let count = keep.then_some(BEFORE as i64);
+            assert_eq!(kept.get("audit_inserts").copied(), count, "keep {keep}");
+
+            // A reseed continues after its entries; a replay starts over.
+            for position in if keep { BEFORE + 1 } else { 1 }..=1_000 {
+                journaled(&cr, position, CAP);
+            }
+            for position in 1..=1_000 {
+                journaled(&cf, position, CAP);
+            }
+            set_meta(&cf, "audit_fail_seq", 7);
+            assert!(keys(&cf).len() < 1_000, "the cap was passed");
+            assert_eq!(keys(&cr), keys(&cf), "keep {keep}");
+            assert_eq!(counters(&cr), counters(&cf), "keep {keep}");
         }
     }
 
