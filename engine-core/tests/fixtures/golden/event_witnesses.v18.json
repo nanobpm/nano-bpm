@@ -8,6 +8,7 @@
   },
   {
     "AdHocCompletionDeferred": {
+      "cancelled": true,
       "container_key": 127,
       "instance_key": 126
     }

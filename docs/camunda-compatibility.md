@@ -333,6 +333,20 @@ replicated group this holds once every member advertises
 [upgrade note](upgrading/listener-job-errors.md). Pinned by
 `engine/tests/listener_job_error.rs`.
 
+**`end` listeners of a cancelling ad-hoc sub-process (#4853).** As in Camunda, an
+ad-hoc sub-process that completes by cancelling its remaining instances (the
+agent reports `completionConditionFulfilled`, the completion condition is met, or
+`cancelRemainingInstances` is requested) runs its `end` execution listeners
+before the next element starts. **Deviation:** Camunda rejects a cancel request
+once the sub-process is completing. Nano accepts it: an open `end` listener job
+keeps running if nothing else is left, otherwise the rest is cancelled and the
+`end` listeners start again. **Gap:** an ad-hoc sub-process nested as a tool of
+another one does not run its `end` listeners on any completion
+(https://github.com/nanobpm/nano-bpm/issues/4862). In a replicated group this
+holds once every member advertises `adhoc-cancelled-end-listeners-v1`; see the
+[upgrade note](upgrading/adhoc-cancelled-end-listeners.md). Pinned by
+`engine/tests/adhoc_cancelled_end_listeners.rs`.
+
 **Lease-token parity and idempotent settlement replay (#1181).** Since #1137,
 Nano mints an opaque, deadline-independent `nano-lease:<hex>` token per leased
 activation (`engine-core/src/lease.rs`), matching Camunda's

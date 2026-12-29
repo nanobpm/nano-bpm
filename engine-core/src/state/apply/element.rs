@@ -688,6 +688,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                         path_roots: std::collections::BTreeMap::new(),
                         path_ends: Vec::new(),
                         completing: false,
+                        cancelled: false,
                         interrupted: false,
                     },
                 );
@@ -812,6 +813,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
         Event::AdHocCompletionDeferred {
             instance_key,
             container_key,
+            cancelled,
         } => {
             if let Some(adhoc) = state
                 .instances
@@ -819,6 +821,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                 .and_then(|i| i.adhoc_instances.get_mut(container_key))
             {
                 adhoc.completing = true;
+                adhoc.cancelled |= *cancelled;
             }
         }
 

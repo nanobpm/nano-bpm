@@ -545,7 +545,8 @@ fn a_met_completion_condition_does_not_wait_for_the_agent_job() {
                     run.complete("H");
                 }
                 assert!(run.open("agent").is_empty(), "the agent job is obsolete");
-                if listener && !cancel_remaining {
+                if listener {
+                    assert_eq!(run.armed_signals(), 0, "no trigger fires any more");
                     assert!(run.open("next").is_empty(), "the listener still runs");
                     run.complete("bye");
                 }
