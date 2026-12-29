@@ -6,27 +6,15 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Makes the marker's directory entry durable. On Unix this is a directory
-/// fsync, and a failure propagates (fail closed). Windows cannot flush a
-/// directory handle (`FlushFileBuffers` on one opened read-only returns
-/// `ERROR_ACCESS_DENIED`) and NTFS journals the entry with the file's own
-/// `sync_all`, so there it is a no-op: propagating that error would fence
-/// partition 0 on every Windows boot.
+/// Makes the marker's directory entry durable; a failure propagates (fail
+/// closed). The real barrier on every platform ([`crate::durable_fs::sync_dir`]).
 pub fn sync_marker_parent_dir(parent: Option<&Path>) -> std::io::Result<()> {
-    #[cfg(unix)]
-    if let Some(parent) = parent {
-        crate::durable_fs::sync_file(&std::fs::File::open(parent)?)?;
-    }
-    #[cfg(not(unix))]
-    let _ = parent;
-    Ok(())
+    parent.map_or(Ok(()), sync_dir)
 }
 
-/// Fsyncs a directory so a rename or a new entry in it is durable. Reuses
-/// the crate's Windows-safe helper: opening a directory as a file fails on
-/// Windows, where the rename is already durable once it returns.
+/// Fsyncs a directory so a rename or a new entry in it is durable.
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    sync_marker_parent_dir(Some(normalize_dir(dir)))
+    crate::durable_fs::sync_dir(normalize_dir(dir))
 }
 
 /// An empty path names the current directory (the root of a relative
@@ -73,23 +61,22 @@ pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
-/// Creates the directory that holds the member directory `member`
-/// (`<data dir>/raft`) and makes its entry durable, or a power loss takes every
-/// member in it. Syncs on every call, not only when this one created it: an
-/// earlier attempt may have stopped before its sync.
+/// Creates the directory that holds the member directory `member`, or a marker
+/// beside it (`<data dir>/raft`), durably with everything above it, or a power
+/// loss takes every member in it.
 pub fn create_members_dir(member: &Path) -> std::io::Result<()> {
-    let Some(members) = member.parent() else {
-        return Ok(());
-    };
-    std::fs::create_dir_all(members)?;
-    members.parent().map_or(Ok(()), sync_dir)
+    member.parent().map_or(Ok(()), create_dirs_proven)
 }
 
 /// Creates the member directory `member` and everything above it, durably.
 pub fn create_member_dir(member: &Path) -> std::io::Result<()> {
-    create_members_dir(member)?;
-    std::fs::create_dir_all(member)?;
-    member.parent().map_or(Ok(()), sync_dir)
+    create_dirs_proven(member)
+}
+
+/// Refuses a filesystem not known to persist the new entries, as the Raft log
+/// does for its own files.
+fn create_dirs_proven(dir: &Path) -> std::io::Result<()> {
+    crate::durable_fs::create_dirs_with(dir, &crate::durable_fs::sync_dir_proven)
 }
 
 /// Creates `dir`. The caller syncs its parent.
@@ -211,5 +198,76 @@ mod tests {
         assert_eq!(normalize_dir(Path::new("")), Path::new("."));
         assert_eq!(normalize_dir(Path::new("a")), Path::new("a"));
         sync_dir(Path::new("")).expect("empty root syncs as `.`");
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let name = format!("nanobpmn-marker-files-{tag}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// #4861 review: every directory above a member that is not durable yet is
+    /// made so, also one that an attempt stopped before its sync left behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_member_directory_is_durable_with_every_directory_above_it() {
+        use crate::powerloss::{Loss, Recorder};
+
+        for (tag, left_behind) in [("absent", ""), ("retried", "new/data/raft/p0")] {
+            let root = temp_dir(tag);
+            let recorder = Recorder::start(&root);
+            std::fs::create_dir_all(root.join(left_behind)).unwrap();
+            create_member_dir(&root.join("new/data/raft/p0")).unwrap();
+            let images = recorder.take_images();
+            let lost = images.iter().rfind(|i| i.loss == Loss::Everything);
+            let dirs: Vec<_> = lost.unwrap().dirs.iter().map(String::as_str).collect();
+            assert_eq!(
+                dirs,
+                ["new", "new/data", "new/data/raft", "new/data/raft/p0"],
+                "{tag}"
+            );
+            drop(recorder);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// #4861 review: a member is not created where the entries of its
+    /// directories are not known to persist, on any platform.
+    #[test]
+    fn a_member_directory_needs_a_proven_directory_sync() {
+        use crate::durable_fs::sync_fault::unproven;
+
+        let root = temp_dir("unproven");
+        let member = root.join("raft").join("p0");
+        {
+            let _root = unproven(&root);
+            assert!(create_members_dir(&member).is_err());
+            assert!(create_member_dir(&member).is_err());
+        }
+        create_members_dir(&member).unwrap();
+        {
+            let _members = unproven(&root.join("raft"));
+            assert!(create_member_dir(&member).is_err());
+        }
+        create_member_dir(&member).unwrap();
+        assert!(member.is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// #4861 review: the barrier of the markers and renames is the real one of
+    /// `durable_fs` on every platform, never a no-op.
+    #[test]
+    fn the_directory_barrier_is_never_skipped() {
+        let root = temp_dir("barrier");
+        {
+            let _broken = crate::durable_fs::sync_fault::arm(&root);
+            assert!(sync_dir(&root).is_err());
+            assert!(sync_marker_parent_dir(Some(&root)).is_err());
+            assert!(write_atomic(&root.join("marker"), b"m").is_err());
+        }
+        write_atomic(&root.join("marker"), b"m").unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

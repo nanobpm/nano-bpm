@@ -42,6 +42,48 @@ pub fn sync_dir_proven(dir: &Path) -> std::io::Result<()> {
     check_and_sync_dir(dir, check, sync_file)
 }
 
+/// Creates `dir` with every missing directory above it, durably, using `sync`
+/// as the directory barrier. Always syncs all the parents: an attempt that was
+/// killed, or whose sync failed, leaves its directories behind for the next one
+/// to find.
+///
+/// A parent is synced before anything is created in it. One that this process
+/// can never sync (say, it may not read it) therefore holds nothing it created,
+/// and is left as it is when the next directory down exists.
+pub fn create_dirs_with(
+    dir: &Path,
+    sync: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported};
+    let mut children: Vec<&Path> = dir.ancestors().collect();
+    children.pop();
+    for child in children.into_iter().rev() {
+        let parent = match child.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let synced = sync(parent).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("syncing {}: {e}", parent.display()))
+        });
+        if !child.is_dir() {
+            synced?;
+            match std::fs::create_dir(child) {
+                Err(_) if child.is_dir() => {}
+                created => created?,
+            }
+            sync(parent)?;
+        } else if let Err(e) = synced
+            && !matches!(
+                e.kind(),
+                PermissionDenied | InvalidInput | Unsupported | ReadOnlyFilesystem
+            )
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// Opens `dir` once and runs `check`, then `sync`, on that one handle: a path
 /// retargeted in between cannot get an unchecked directory synced.
 fn check_and_sync_dir(

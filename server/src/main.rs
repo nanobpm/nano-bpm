@@ -45567,9 +45567,7 @@ fn record_assigned_promotion_epoch(
 /// temp write + fsync + atomic rename + directory fsync.
 fn persist_promotion_formed_epoch(marker: &Path, epoch: u64) -> std::io::Result<()> {
     use std::io::Write as _;
-    if let Some(parent) = marker.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    nano_server_storage::marker_files::create_members_dir(marker)?;
     let mut tmp_name = marker.as_os_str().to_owned();
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
@@ -45658,9 +45656,7 @@ fn write_deploy_raft_log_marker_staged(dir: &Path, rename: bool) -> std::io::Res
     if read_deploy_raft_log_marker(dir) == MarkerState::Valid {
         return Ok(());
     }
-    if let Some(parent) = marker.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    nano_server_storage::marker_files::create_members_dir(&marker)?;
     let tmp = deploy_raft_log_marker_tmp(dir);
     {
         let mut file = std::fs::File::create(&tmp)?;

@@ -263,39 +263,45 @@ async fn a_promotion_without_a_copy_survives_a_power_loss_anywhere() {
 }
 
 /// The first member of a new data directory acknowledges a write only once
-/// its own directory, and the one above it, survive a power loss.
+/// its own directory, and every one above it, survive a power loss.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_first_write_in_a_new_data_directory_survives_a_power_loss() {
     use nano_server_storage::powerloss::{Loss, Recorder};
 
-    let (root, dir) = data_dir();
-    let recorder = Recorder::start(root.path());
-    let member =
-        RaftPartition::bootstrap_single_durable(0, 0, "http://self".into(), engine(), &dir)
+    // The data directory is there, or is itself created with the member.
+    for member_dir in ["raft/p0", "new-data/raft/p0"] {
+        let root = tempfile::tempdir().expect("tempdir");
+        let recorder = Recorder::start(root.path());
+        let dir = root.path().join(member_dir);
+        let member =
+            RaftPartition::bootstrap_single_durable(0, 0, "http://self".into(), engine(), &dir)
+                .await
+                .expect("member");
+        member
+            .propose(deploy_command(), 1_000)
             .await
-            .expect("member");
-    member
-        .propose(deploy_command(), 1_000)
-        .await
-        .expect("deploy");
-    recorder.step("acknowledged");
-    let images = recorder.take_images();
-    drop(recorder);
-    member.crash().await.expect("crash");
+            .expect("deploy");
+        recorder.step("acknowledged");
+        let images = recorder.take_images();
+        drop(recorder);
+        member.crash().await.expect("crash");
 
-    let image = images
-        .iter()
-        .find(|i| i.after.is_some() && i.loss == Loss::Everything)
-        .expect("the disk after the write");
-    let (lost, dir) = data_dir();
-    image.restore(lost.path());
-    let member = boot_member(&dir).await.expect("boot");
-    member
-        .wait_for_self_leadership(std::time::Duration::from_secs(10))
-        .await
-        .expect("the vote is lost");
-    let created = member.propose(create_command(), 2_000).await;
-    assert!(created.is_ok(), "the process is lost: {created:?}");
-    member.crash().await.expect("crash");
+        let image = images
+            .iter()
+            .find(|i| i.after.is_some() && i.loss == Loss::Everything)
+            .expect("the disk after the write");
+        let lost = tempfile::tempdir().expect("tempdir");
+        image.restore(lost.path());
+        let member = boot_member(&lost.path().join(member_dir))
+            .await
+            .expect("boot");
+        member
+            .wait_for_self_leadership(std::time::Duration::from_secs(10))
+            .await
+            .unwrap_or_else(|e| panic!("{member_dir}: the vote is lost: {e}"));
+        let created = member.propose(create_command(), 2_000).await;
+        assert!(created.is_ok(), "{member_dir}: lost: {created:?}");
+        member.crash().await.expect("crash");
+    }
 }
