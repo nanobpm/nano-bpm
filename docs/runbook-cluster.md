@@ -250,6 +250,9 @@ The stores fill in the background, each from a node that is already switched and
 complete. Until its own are complete, a switched node answers searches through
 another one, or with 503. So during the change, send searches to nodes that are
 not switched yet, and expect 503 for a short time around the last restart.
+Until `nanobpm_read_model_voter_complete` is `1` for every partition on every
+node, also on a new cluster, some data may still be on its owner only: do not
+rely on losing a node before that.
 
 **A node that was away** longer than the Raft log is kept, or that got a snapshot,
 copies the missing stores from a complete node before it answers from them. The

@@ -155,9 +155,35 @@ struct ReadRequest {
     uri: String,
     headers: Vec<(String, String)>,
     body: String,
-    /// The admitted caller: the answering node filters rows by its rights.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    caller: RestCaller,
+    /// Required: a read that does not say whose it is gets refused.
+    caller: ForwardedCaller,
+}
+
+/// Whose read a forwarded read is; the answering node filters rows by the
+/// caller's rights. Not an `Option`: serde reads an absent one as `None`, and
+/// a read without a caller is not filtered.
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ForwardedCaller {
+    Claims(nanobpmn_engine_core::CallerClaims),
+    /// The gate admitted the request as a principal that is no engine caller
+    /// (`nano_server_raft::caller::claims_of`).
+    NoCaller,
+}
+
+impl From<RestCaller> for ForwardedCaller {
+    fn from(caller: RestCaller) -> Self {
+        caller.map_or(Self::NoCaller, Self::Claims)
+    }
+}
+
+impl From<ForwardedCaller> for RestCaller {
+    fn from(caller: ForwardedCaller) -> Self {
+        match caller {
+            ForwardedCaller::Claims(claims) => Some(claims),
+            ForwardedCaller::NoCaller => None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -239,7 +265,7 @@ impl ServerImpl {
             uri: parts.uri.to_string(),
             headers,
             body: BASE64.encode(&body),
-            caller: nano_server_raft::caller::current(),
+            caller: nano_server_raft::caller::current().into(),
         }});
         let mut reasons: Vec<String> = reason.into_iter().collect();
         for node in self.voter_peers() {
@@ -309,7 +335,9 @@ impl ServerImpl {
             return Err("not a read of projected data".to_string());
         }
         req.extensions_mut().insert(Forwarded);
-        let response = nano_server_raft::caller::ingress(read.caller, router.oneshot(req))
+        // `router` is inside the security gate, which does not run again: the
+        // cluster channel admitted the peer, and the peer names the caller.
+        let response = nano_server_raft::caller::ingress(read.caller.into(), router.oneshot(req))
             .await
             .into_response();
         let status = response.status().as_u16();
@@ -349,19 +377,53 @@ fn read_answer(answer: serde_json::Value) -> Result<Response, String> {
 mod tests {
     use super::*;
 
+    /// A node whose routes answer with the caller they ran as.
+    fn node_echoing_the_caller() -> ServerImpl {
+        let mut server =
+            build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+        let voter = voter_read::VoterReads::new(&server.store, None);
+        server.voter_reads = Some(Arc::clone(&voter));
+        let echo = || async { axum::Json(nano_server_raft::caller::current()) };
+        voter.start(&server, axum::Router::new().fallback(echo));
+        server
+    }
+
+    fn read_without_a_caller() -> serde_json::Value {
+        serde_json::json!({ "read": {
+            "method": "GET", "uri": "/v2/jobs/1", "headers": [], "body": "",
+        }})
+    }
+
     /// Without its caller a forwarded read would run unfiltered (#4603).
-    #[test]
-    fn a_forwarded_read_carries_the_caller() {
-        let read = ReadRequest {
-            method: "GET".into(),
-            uri: "/v2/jobs/1".into(),
-            headers: Vec::new(),
-            body: String::new(),
-            caller: Some(nanobpmn_engine_core::CallerClaims::user("ann")),
-        };
-        let wire = serde_json::to_value(&read).expect("encodes");
-        let back: ReadRequest = serde_json::from_value(wire).expect("decodes");
-        assert_eq!(back.caller, read.caller);
+    #[tokio::test]
+    async fn a_forwarded_read_that_names_no_caller_state_is_refused() {
+        let node = node_echoing_the_caller();
+        let absent = read_without_a_caller();
+        let mut null = absent.clone();
+        null["read"]["caller"] = serde_json::Value::Null;
+        for request in [absent, null] {
+            let (status, body) = node.answer_read_model_peer(request.clone()).await;
+            assert_eq!(status, 400, "{request} was answered: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_read_runs_as_the_caller_it_names_or_as_no_caller() {
+        let node = node_echoing_the_caller();
+        let ann = nanobpmn_engine_core::CallerClaims::user("ann");
+        for caller in [Some(ann), None] {
+            let mut request = read_without_a_caller();
+            request["read"]["caller"] =
+                serde_json::to_value(ForwardedCaller::from(caller.clone())).expect("encodes");
+            let (status, body) = node.answer_read_model_peer(request).await;
+            assert_eq!(status, 200, "{body}");
+            let answer = read_answer(body).expect("an answer");
+            let ran_as = axum::body::to_bytes(answer.into_body(), MAX_BODY)
+                .await
+                .expect("a body");
+            let ran_as: RestCaller = serde_json::from_slice(&ran_as).expect("decodes");
+            assert_eq!(ran_as, caller);
+        }
     }
 
     #[test]

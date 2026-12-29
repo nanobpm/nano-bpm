@@ -246,6 +246,9 @@ turns it on. How it works:
 - A read goes to this node if its stores of all partitions are proven current for that read, else to a peer, else it is refused with 503.
   Audit reads keep their old routing: refused commands are audited outside the log, on one node. Job statistics keep
   theirs too, which each node counts in memory for the jobs it handled.
+- The node that answers a peer's read filters rows by the rights of the caller the read names. A read that names neither
+  a caller nor explicitly none is refused. As for other forwarded commands, a peer admitted to the cluster channel is
+  trusted to name the caller, and the outer security gate does not run again on the answering node.
 - A copy replaces a store while reads may still use the old one, so the old files are deleted when the last read ends.
 - An empty store is filled from a copy, not from the log, so that dates taken from a node's clock are the same everywhere.
   An owner that had to rebuild its store from log entries without an instant (an earlier release wrote them) needs a copy too.

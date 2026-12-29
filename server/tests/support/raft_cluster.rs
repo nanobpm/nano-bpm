@@ -367,6 +367,17 @@ impl Cluster {
 }
 
 pub fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
+    request_with(port, method, path, "", body)
+}
+
+/// [`request`] with more header lines, each ended by `\r\n`.
+pub fn request_with(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
     let bound = Duration::from_secs(15);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = TcpStream::connect_timeout(&addr, bound).ok()?;
@@ -375,7 +386,7 @@ pub fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Optio
     let body = body.unwrap_or("");
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+         {headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).ok()?;

@@ -8,7 +8,8 @@
 //! 3. a node away longer than the Raft log is kept never answers with missing
 //!    rows and comes back complete;
 //! 4. an owner-only cluster restarted with the setting fills every voter;
-//! 5. a hard exporting pause stops the store of every voter until the resume.
+//! 5. a hard exporting pause stops the store of every voter until the resume;
+//! 6. a read that another node answers obeys the caller's authorizations.
 
 #![allow(
     clippy::unwrap_used,
@@ -28,7 +29,9 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use raft_cluster::{Cluster, partition_of, request, service_task_bpmn, wait_for};
+use base64::Engine as _;
+use nano_server_net::security::basic::hash_secret;
+use raft_cluster::{Cluster, partition_of, request, request_with, service_task_bpmn, wait_for};
 use serde_json::{Value, json};
 
 const NODES: usize = 3;
@@ -273,7 +276,21 @@ fn boot(env: &[(&str, String)]) -> Cluster {
     }
     c.wait_converged("the initial cluster to elect leaders");
     c.deploy(0, "demo", &service_task_bpmn("demo"));
+    if env
+        .iter()
+        .any(|(name, value)| *name == SETTING && value == "voters")
+    {
+        wait_all_complete(&c);
+    }
     c
+}
+
+/// Until then a partition's owner has the only complete store: if it goes away
+/// for longer than the log is kept, no node can fill the others.
+fn wait_all_complete(c: &Cluster) {
+    for id in 0..NODES {
+        wait_complete(c, id, &format!("node {id} to get its first stores"));
+    }
 }
 
 #[test]
@@ -401,4 +418,191 @@ fn a_hard_exporting_pause_stops_every_voters_store_until_resume() {
     assert!(matches!(resumed, Some((204, _))), "{resumed:?}");
     assert_all_found(&c, "after the resume", &e);
     assert_identical(&c, "after the resume");
+}
+
+/// The basic credential of `user`, whose password is its name.
+fn credential(user: &str) -> String {
+    let pair = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{user}"));
+    format!("Authorization: Basic {pair}\r\n")
+}
+
+/// The answer of node `id` to `user`, once it is not a temporary refusal.
+fn ask_as(c: &Cluster, id: usize, user: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let body = body.map(Value::to_string);
+    let mut answer = None;
+    wait_for(&format!("node {id} to answer {path}"), RECOVERY, || {
+        answer = request_with(c.port(id), method, path, &credential(user), body.as_deref())
+            .filter(|(status, _)| *status < 500);
+        answer.is_some()
+    });
+    let (status, body) = answer.unwrap();
+    (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+}
+
+fn grant(c: &Cluster, owner: (&str, &str), resource: (&str, &str), permissions: &[&str]) {
+    let body = json!({
+        "ownerType": owner.0, "ownerId": owner.1,
+        "resourceType": resource.0, "resourceId": resource.1,
+        "permissionTypes": permissions,
+    });
+    let (status, answer) = ask_as(c, 0, "root", "/v2/authorizations", Some(&body));
+    assert_eq!(status, 201, "granting {owner:?} {resource:?}: {answer}");
+}
+
+/// Whether node `id` lacks a store it needs, so it can answer no read itself.
+fn needs_a_peer(c: &Cluster, id: usize) -> bool {
+    let complete = metric(c, id, "complete");
+    complete.len() == PARTITIONS as usize && complete.contains(&0)
+}
+
+#[test]
+fn a_forwarded_read_obeys_the_callers_authorizations_as_on_the_owner() {
+    const OPEN: &str = "demo";
+    const CLOSED: &str = "secret";
+    let dir = tempfile::tempdir().unwrap();
+    let users = dir.path().join("users.toml");
+    let entries = ["root", "ann"].map(|u| {
+        format!(
+            "[[user]]\nusername = \"{u}\"\nhash = \"{}\"\n",
+            hash_secret(u).unwrap()
+        )
+    });
+    std::fs::write(&users, entries.concat()).unwrap();
+    let config = dir.path().join("nanobpm.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[security]\nproviders = [\"basic\", \"loopback\"]\n\
+             [security.basic]\nfile = {:?}\n\
+             [security.initialization]\nenabled = true\nadmins = [\"basic:root\"]\n\
+             [security.engine-enforcement]\nenabled = true\n",
+            users.display().to_string()
+        ),
+    )
+    .unwrap();
+    let mut c = Cluster::new::<NODES>(
+        PARTITIONS,
+        &[
+            (SETTING, "voters".to_string()),
+            ("NANOBPM_CONFIG", config.display().to_string()),
+            ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "20".to_string()),
+            ("NANOBPMN_RAFT_KEEP_LOGS", "0".to_string()),
+            ("NANOBPMN_RAFT_LAGGING_RETAIN", "0".to_string()),
+        ],
+    );
+    for id in 0..NODES {
+        c.start(id);
+    }
+    c.wait_converged("the initial cluster to elect leaders");
+    // Until then every caller may do and read everything.
+    for id in 0..NODES {
+        wait_for("authorizations to be enforced", RECOVERY, || {
+            let harmless = json!({
+                "ownerType": "USER", "ownerId": "nobody",
+                "resourceType": "MESSAGE", "resourceId": "none",
+                "permissionTypes": ["READ"],
+            });
+            ask_as(&c, id, "ann", "/v2/authorizations", Some(&harmless)).0 == 403
+        });
+    }
+    // The harness itself deploys and creates, as the client `loopback`.
+    let harness = ("CLIENT", "loopback");
+    grant(&c, harness, ("RESOURCE", "*"), &["CREATE"]);
+    let create = ["CREATE_PROCESS_INSTANCE"];
+    grant(&c, harness, ("PROCESS_DEFINITION", "*"), &create);
+    let read = ["READ_PROCESS_INSTANCE", "READ_PROCESS_DEFINITION"];
+    grant(&c, ("USER", "ann"), ("PROCESS_DEFINITION", OPEN), &read);
+    for process in [OPEN, CLOSED] {
+        c.deploy(0, process, &service_task_bpmn(process));
+    }
+    wait_all_complete(&c);
+
+    // Node 1 misses more than the log keeps, and cannot store a copy: the
+    // file it would write to is a directory. So it never answers a read itself.
+    let asked = 1;
+    let data = c.members[asked].data.clone();
+    c.stop(asked);
+    c.wait_converged("failover");
+    for p in (0..PARTITIONS as usize).filter(|p| *p != asked) {
+        std::fs::create_dir(data.join(format!("read-model.voter.p{p}.incoming"))).unwrap();
+    }
+    let mut created = [Vec::new(), Vec::new()];
+    for (process, keys) in [OPEN, CLOSED].into_iter().zip(&mut created) {
+        wait_for("the creates", Duration::from_secs(90), || {
+            keys.extend(c.try_create(if keys.len() % 2 == 0 { 0 } else { 2 }, process));
+            keys.len() == 60
+        });
+    }
+    c.start(asked);
+    c.wait_converged("the node to return");
+    let owners = [0, 2];
+    for id in owners {
+        wait_complete(&c, id, "the other nodes to be complete");
+    }
+    wait_for("the node to notice what it missed", RECOVERY, || {
+        needs_a_peer(&c, asked)
+    });
+
+    // The answers of the owners, which the asked node must repeat.
+    let same = |user: &str, path: &str, body: Option<&Value>| {
+        let forwarded = ask_as(&c, asked, user, path, body);
+        for id in owners {
+            let direct = ask_as(&c, id, user, path, body);
+            assert_eq!(
+                forwarded, direct,
+                "{user} {path}: node {asked} and node {id}"
+            );
+        }
+        forwarded
+    };
+    let [open, closed] = &created;
+    let by_partition = |keys: &[u64]| -> Vec<u64> {
+        let first = |p| keys.iter().copied().find(|k| partition_of(*k) == p);
+        (0..PARTITIONS as usize).filter_map(first).collect()
+    };
+    let (open_keys, closed_keys) = (by_partition(open), by_partition(closed));
+    assert_eq!(open_keys.len(), PARTITIONS as usize);
+    assert_eq!(closed_keys.len(), PARTITIONS as usize);
+    for what in [
+        "process-instances",
+        "element-instances",
+        "jobs",
+        "process-definitions",
+    ] {
+        let sort = match what {
+            "process-instances" => "processInstanceKey",
+            "element-instances" => "elementInstanceKey",
+            "jobs" => "jobKey",
+            _ => "processDefinitionKey",
+        };
+        let body = json!({"sort": [{"field": sort}], "page": {"limit": 10_000}});
+        let path = format!("/v2/{what}/search");
+        let seen = |user: &str| -> (BTreeSet<String>, u64) {
+            let (status, found) = same(user, &path, Some(&body));
+            assert_eq!(status, 200, "{user} {path}: {found}");
+            let rows = found["items"].as_array().unwrap();
+            assert_eq!(found["page"]["totalItems"], rows.len(), "{user} {path}");
+            let of = |r: &Value| r["processDefinitionId"].as_str().unwrap().to_string();
+            (rows.iter().map(of).collect(), rows.len() as u64)
+        };
+        let (ann, few) = seen("ann");
+        assert_eq!(ann, BTreeSet::from([OPEN.to_string()]), "{what}");
+        let (root, all) = seen("root");
+        let both = BTreeSet::from([OPEN.to_string(), CLOSED.to_string()]);
+        assert_eq!(root, both, "{what}");
+        assert_eq!(all, 2 * few, "{what}");
+    }
+    for (keys, for_ann) in [(&open_keys, 200), (&closed_keys, 403)] {
+        for key in keys {
+            let path = format!("/v2/process-instances/{key}");
+            let (status, answer) = same("ann", &path, None);
+            assert_eq!(status, for_ann, "{path}: {answer}");
+            let (status, answer) = same("root", &path, None);
+            assert_eq!(status, 200, "{path}: {answer}");
+            assert_eq!(answer["processInstanceKey"], key.to_string());
+        }
+    }
+    assert!(needs_a_peer(&c, asked), "node {asked} answered by itself");
+    c.assert_running();
 }
