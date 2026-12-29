@@ -5,6 +5,7 @@
 use super::log_gap::{boot_member, engine};
 use super::*;
 use crate::lineage_gate::History;
+use crate::raft_logstore::assert_no_open_files;
 use crate::self_promotion::{LocalKind, LocalLineage, begin, commit, inspect};
 
 const EPOCH: u64 = 3;
@@ -64,22 +65,6 @@ async fn survivor(dir: &Path, replica: bool) -> DeepthiHandle {
     }
     engine
 }
-
-/// NTFS refuses to move a directory while a file in it is open, so a closed
-/// member must hold none, on every platform.
-#[cfg(target_os = "linux")]
-fn assert_no_open_files(dir: &Path) {
-    let open: Vec<_> = std::fs::read_dir("/proc/self/fd")
-        .expect("open files")
-        .flatten()
-        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-        .filter(|path| path.starts_with(dir))
-        .collect();
-    assert!(open.is_empty(), "still open after the close: {open:?}");
-}
-
-#[cfg(not(target_os = "linux"))]
-fn assert_no_open_files(_: &Path) {}
 
 /// Promotes on `dir` like the gateway does, up to `last`, telling `reached`
 /// each stage. Returns the member, if there is one yet.
@@ -177,6 +162,56 @@ fn data_dir() -> (tempfile::TempDir, std::path::PathBuf) {
         .join("raft")
         .join("p0");
     (root, dir)
+}
+
+/// A retired member's directory can be moved while tasks openraft does not join
+/// still own its log and its snapshots: a replication task awaiting an RPC, one
+/// sending a snapshot, and a snapshot received only in part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retired_member_with_late_owners_leaves_a_movable_directory() {
+    use tokio::io::AsyncReadExt;
+
+    let (_root, dir) = data_dir();
+    let member =
+        RaftPartition::bootstrap_single_durable(0, 0, "http://self".into(), engine(), &dir)
+            .await
+            .expect("member");
+    member
+        .propose(deploy_command(), 1_000)
+        .await
+        .expect("deploy");
+    member.compact_to_applied(10_000).await.expect("snapshot");
+
+    let log_owner = member.log_owner_for_test().expect("a durable log");
+    let sent = member.raft.get_snapshot().await.expect("get snapshot");
+    let mut sent = sent.expect("a snapshot").snapshot;
+    sent.read_u8().await.expect("a live member serves");
+    let chunk = openraft::raft::InstallSnapshotRequest {
+        vote: Vote::new_committed(99, 9),
+        meta: SnapshotMeta {
+            last_log_id: None,
+            last_membership: StoredMembership::default(),
+            snapshot_id: "4828".into(),
+        },
+        offset: 0,
+        data: b"first".to_vec(),
+        done: false,
+    };
+    member
+        .raft
+        .install_snapshot(chunk)
+        .await
+        .expect("the first chunk is received");
+
+    drop(member.retire().await.expect("retire"));
+    assert_no_open_files(&dir);
+    let moved = dir.with_extension("superseded");
+    std::fs::rename(&dir, &moved).expect("move the directory");
+    let mut rest = Vec::new();
+    let late = sent.read_to_end(&mut rest).await;
+    assert!(late.is_err(), "a retired member serves nothing more");
+    assert!(!dir.exists(), "a late owner writes nothing");
+    drop((log_owner, member));
 }
 
 /// The process dies after each stage. Runs natively on Windows too, where the
