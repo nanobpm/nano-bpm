@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::adhoc_completion::{
-    closes_after_listeners, drained_step, event_host_drained, waits_for_tools, DrainedStep,
-    HostFacts,
+    cancel_keeps_end_listener, closes_after_listeners, drained_step, event_host_drained,
+    runs_end_listeners, waits_for_tools, DrainedStep, HostFacts,
 };
 use super::resolve::{JobProps, ResolvedUserTask};
 use super::{boundary, expression, Engine, EngineError, IoMappingFailure, Step};
@@ -698,18 +698,23 @@ impl Engine {
     /// (Zeebe rejects the request on a completing container). With anything
     /// left, the request cancels it and the `end` listeners start again.
     fn adhoc_only_end_listeners_left(&self, instance_key: Key, container_key: Key) -> bool {
-        self.adhoc_cancelled_end_listeners_active()
-            && self.adhoc_end_listener_open(container_key)
-            && self
-                .state
-                .instances
-                .get(&instance_key)
-                .and_then(|i| i.adhoc_instances.get(&container_key))
-                .is_some_and(|a| a.active.is_empty())
-            && !self.adhoc_container_blocked_by_incident(instance_key, container_key)
-            && self
+        let Some(adhoc) = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+        else {
+            return false;
+        };
+        cancel_keeps_end_listener(
+            self.adhoc_cancelled_end_listeners_active(),
+            self.adhoc_end_listener_open(container_key),
+            !adhoc.active.is_empty(),
+            !self
                 .adhoc_live_event_subprocesses(instance_key, container_key)
-                .is_empty()
+                .is_empty(),
+            self.adhoc_container_blocked_by_incident(instance_key, container_key),
+        )
     }
 
     /// Whether a container that cancels its remaining instances runs its `end`
@@ -3700,7 +3705,10 @@ impl Engine {
         container_key: Key,
         cancel: bool,
     ) -> (Vec<Event>, Vec<Step>) {
-        let (element_id, output_collection, active) = match self
+        // `reported_cancelled`: an earlier completion cancelled the remaining
+        // instances and was held open past its `end` listeners (#4853). It only
+        // reaches `AdHocCompleted`; `cancel` alone decides the teardown.
+        let (element_id, output_collection, active, reported_cancelled) = match self
             .state
             .instances
             .get(&instance_key)
@@ -3710,6 +3718,7 @@ impl Engine {
                 a.element_id.clone(),
                 a.output_collection.clone(),
                 a.active.iter().copied().collect::<Vec<Key>>(),
+                cancel || a.cancelled,
             ),
             None => return (Vec::new(), Vec::new()),
         };
@@ -3896,7 +3905,7 @@ impl Engine {
             events.push(Event::AdHocCompleted {
                 instance_key,
                 container_key,
-                cancelled: cancel,
+                cancelled: reported_cancelled,
             });
             let (mi_events, mi_followups) =
                 self.complete_mi_child(instance_key, container_key, element_id, scope, None);
@@ -4031,7 +4040,7 @@ impl Engine {
                 events.push(Event::AdHocCompleted {
                     instance_key,
                     container_key,
-                    cancelled: cancel,
+                    cancelled: reported_cancelled,
                 });
             }
             return (events, tool_followups);
@@ -4049,15 +4058,18 @@ impl Engine {
         // `AdHocCompleted` + outgoing flows. A completion that cancelled the
         // remaining instances (`cancel`) runs them too, as in Zeebe (#4853);
         // until that is active it stays inline, like the previous release.
-        if (!cancel || self.adhoc_cancelled_end_listeners_active())
-            && !self
-                .listeners_of(
-                    instance_key,
-                    &element_id,
-                    crate::model::ListenerEventType::End,
-                )
-                .is_empty()
-        {
+        let has_end_listeners = !self
+            .listeners_of(
+                instance_key,
+                &element_id,
+                crate::model::ListenerEventType::End,
+            )
+            .is_empty();
+        if runs_end_listeners(
+            cancel,
+            self.adhoc_cancelled_end_listeners_active(),
+            has_end_listeners,
+        ) {
             let mut listener_vars =
                 (*self.variables_for_element(instance_key, container_key)).clone();
             if let Some(map) = &collection_map {
@@ -4140,7 +4152,7 @@ impl Engine {
         events.push(Event::AdHocCompleted {
             instance_key,
             container_key,
-            cancelled: cancel,
+            cancelled: reported_cancelled,
         });
         let (more, followups) =
             self.leave_adhoc_container(instance_key, container_key, &element_id, scope);

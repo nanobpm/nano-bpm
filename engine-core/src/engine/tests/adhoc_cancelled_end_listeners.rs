@@ -233,3 +233,43 @@ fn a_path_cut_short_stays_uncompensated() {
         assert!(run.done(), "{listening}");
     }
 }
+
+/// A tool holds the container open past its listeners, and a migration removes
+/// them: the container then completes at once, still as a cancellation.
+#[test]
+fn a_migration_that_removes_the_listeners_keeps_the_cancellation() {
+    let mut run = start(&agent());
+    cancel_remaining(&mut run);
+    activate_tool(&mut run, "host", "A");
+    run.complete("first");
+    run.complete("second");
+    assert_eq!(live_jobs(&run), ["A"], "the tool holds the container open");
+
+    let unlistened = agent().replace(LISTENERS, "");
+    let target = model("q", &unlistened, &(task("A", "") + &task("B", "")), "");
+    let target = run
+        .apply(Command::DeployProcess(target))
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessDeployed {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ => None,
+        })
+        .unwrap();
+    let ids = ["host", "A"].map(|id| (id.to_string(), id.to_string()));
+    run.apply(Command::migrate_instance(run.inst, target, ids.into()));
+
+    let events = run.complete("A");
+    let closed: Vec<bool> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AdHocCompleted { cancelled, .. } => Some(*cancelled),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closed, [true], "{events:?}");
+    run.complete("next");
+    assert!(run.done());
+}

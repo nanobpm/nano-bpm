@@ -1,6 +1,7 @@
 //! The ad-hoc container completion decisions as pure kernels: what a drained
-//! container does next, whether a natural completion must wait (#4779), and
-//! when a container that hosts an event sub-process may complete (#4717).
+//! container does next, whether a natural completion must wait (#4779),
+//! when a container that hosts an event sub-process may complete (#4717), and
+//! how cancelling the remaining instances treats `end` listeners (#4853).
 //!
 //! This module is the *decision* half; the *gathering* half (reading the
 //! container's record, children, jobs, incidents and the wait's activation)
@@ -95,6 +96,37 @@ pub(crate) fn closes_after_listeners(
     live_event_subprocess: bool,
 ) -> bool {
     cancelled || (!tools_outstanding && !live_event_subprocess)
+}
+
+/// Whether a completing container runs its `end` listeners (#4853). `cancelling`:
+/// the completion cancels the remaining instances; it then runs them only once
+/// that rule is active (`after_cancel`), as the previous release skips them.
+/// `has_end_listeners`: the container declares any.
+pub(crate) fn runs_end_listeners(
+    cancelling: bool,
+    after_cancel: bool,
+    has_end_listeners: bool,
+) -> bool {
+    has_end_listeners && (!cancelling || after_cancel)
+}
+
+/// Whether a request to cancel the remaining instances leaves a container alone
+/// (#4853): its `end` listener's job is open (`end_listener_open`) and nothing
+/// is left to cancel, so the listener keeps running. Only once cancelled
+/// containers run their `end` listeners (`after_cancel`); the previous release
+/// cancels the listener as well.
+pub(crate) fn cancel_keeps_end_listener(
+    after_cancel: bool,
+    end_listener_open: bool,
+    tools_active: bool,
+    live_event_subprocess: bool,
+    blocked_by_incident: bool,
+) -> bool {
+    after_cancel
+        && end_listener_open
+        && !tools_active
+        && !live_event_subprocess
+        && !blocked_by_incident
 }
 
 #[cfg(test)]
