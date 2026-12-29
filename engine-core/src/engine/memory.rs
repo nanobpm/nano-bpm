@@ -182,6 +182,8 @@ impl Engine {
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
             track_dirty_vars: false,
+            track_ended_vars: false,
+            ended_vars: Vec::new(),
             retire_cursor: 0,
             dirty_vars: std::collections::BTreeSet::new(),
             forgotten_vars: std::collections::BTreeSet::new(),
@@ -268,6 +270,18 @@ impl Engine {
     /// Whether dirty-variable tracking is on.
     pub fn tracks_dirty_vars(&self) -> bool {
         self.track_dirty_vars
+    }
+
+    /// Enables/disables recording of instance ends with their final root
+    /// variables (#4716). Turning it off drops what was recorded.
+    pub fn set_track_ended_vars(&mut self, on: bool) {
+        self.track_ended_vars = on;
+        self.ended_vars.clear();
+    }
+
+    /// Drains the instance ends recorded since the last call, in order.
+    pub fn take_ended_vars(&mut self) -> Vec<super::EndedInstance> {
+        std::mem::take(&mut self.ended_vars)
     }
 
     /// Marks every live instance's variables dirty, so the next

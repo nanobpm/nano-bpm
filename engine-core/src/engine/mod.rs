@@ -167,6 +167,17 @@ impl StepDriver for RunToCompletion {
     }
 }
 
+/// An instance end as the engine saw it (#4716): the outcome and the root
+/// variables the terminal instance drops from hot state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndedInstance {
+    pub instance_key: Key,
+    /// `true` when it completed, `false` when it was terminated.
+    pub completed: bool,
+    /// `None` when the payload was spilled off heap at the end.
+    pub variables: Option<std::sync::Arc<BTreeMap<String, Value>>>,
+}
+
 /// An embeddable BPMN engine instance.
 ///
 /// Holds all state in memory. It is `Send` and contains no threads, locks or I/O,
@@ -290,6 +301,14 @@ pub struct Engine {
     /// unchanged); set by the host from `NANOBPMN_LEAN_SNAPSHOT`. Not part of the
     /// snapshot — it is pure host-side bookkeeping and never affects determinism.
     track_dirty_vars: bool,
+    /// When `true`, every instance end records the root variables it is about
+    /// to drop in [`Engine::ended_vars`] (#4716), so a host that keeps no read
+    /// model of this partition can still answer an awaited completion. Pure
+    /// host-side bookkeeping: never in a snapshot, never affects determinism.
+    track_ended_vars: bool,
+    /// Instances ended since the last
+    /// [`take_ended_vars`](Engine::take_ended_vars).
+    ended_vars: Vec<EndedInstance>,
     /// Resumable scan position for [`Engine::retire_below`] (#1908): the next
     /// key to examine, so each call examines a bounded window of the resident
     /// backlog and successive calls sweep all of it. Host-side bookkeeping

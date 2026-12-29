@@ -10412,85 +10412,6 @@ impl ServerImpl {
         Ok(Resp::Status200_TheProcessInstanceWasCreated(result))
     }
 
-    /// Waits for a created instance to reach a terminal state, returning its
-    /// root-scope variables (filtered by `fetch_variables` when non-empty) and
-    /// whether it completed. Never holds the engine lock: it observes the read
-    /// model and is woken by the exporter via `instances_changed`. On timeout it
-    /// returns `(empty, false)` — the caller still gets a 200 with the key.
-    async fn await_process_completion(
-        &self,
-        instance_key: nanobpmn_engine_core::Key,
-        fetch_variables: Option<&Vec<String>>,
-        request_timeout: Option<i64>,
-    ) -> (std::collections::HashMap<String, types::Object>, bool) {
-        // requestTimeout is in ms; 0 / absent / negative => server default.
-        let timeout_ms = match request_timeout {
-            Some(ms) if ms > 0 => ms as u64,
-            _ => DEFAULT_AWAIT_COMPLETION_TIMEOUT_MS,
-        };
-
-        let wait = async {
-            loop {
-                // Register the wake intent *before* reading, so a completion that
-                // lands between the read and the await is not lost.
-                let notified = self.instances_changed.notified();
-                if let Some(row) = self.store.process_instance(instance_key) {
-                    match row.state {
-                        ProcessInstanceState::Completed => return true,
-                        // Terminated/canceled instances never complete; stop
-                        // waiting and report not-completed. A `Terminating`
-                        // instance (a canceling task-listener chain draining) is
-                        // on its way to `Terminated`, so it won't complete either.
-                        ProcessInstanceState::Terminated | ProcessInstanceState::Terminating => {
-                            return false;
-                        }
-                        // A suspended instance is still in-flight — it may resume
-                        // and complete later — so keep waiting, exactly as Active.
-                        ProcessInstanceState::Active | ProcessInstanceState::Suspended => {}
-                    }
-                }
-                notified.await;
-            }
-        };
-
-        let completed = matches!(
-            tokio::time::timeout(Duration::from_millis(timeout_ms), wait).await,
-            Ok(true)
-        );
-
-        let variables = if completed {
-            self.root_scope_variables(instance_key, fetch_variables)
-        } else {
-            std::collections::HashMap::new()
-        };
-        (variables, completed)
-    }
-
-    /// Builds the root-scope variable map for an instance from the read model,
-    /// optionally restricted to the names in `fetch_variables` (when non-empty).
-    fn root_scope_variables(
-        &self,
-        instance_key: nanobpmn_engine_core::Key,
-        fetch_variables: Option<&Vec<String>>,
-    ) -> std::collections::HashMap<String, types::Object> {
-        let wanted: Option<std::collections::HashSet<&str>> = match fetch_variables {
-            Some(names) if !names.is_empty() => Some(names.iter().map(String::as_str).collect()),
-            _ => None,
-        };
-        self.store
-            .instance_variables(instance_key)
-            .into_iter()
-            // Only the root scope (scope == the instance itself) is "visible in
-            // the root scope" per the API contract.
-            .filter(|v| v.scope_key == instance_key)
-            .filter(|v| wanted.as_ref().is_none_or(|w| w.contains(v.name.as_str())))
-            .map(|v| {
-                let value = serde_json::from_str(&v.value).unwrap_or(serde_json::Value::Null);
-                (v.name, types::Object(value))
-            })
-            .collect()
-    }
-
     /// `POST /v2/process-instances/{processInstanceKey}/cancellation` — cancel a
     /// running instance: discard every token (cancel pending jobs, disarm timers
     /// and message subscriptions, close any active incident) and transition the
@@ -25886,9 +25807,10 @@ impl ServerImpl {
     /// reads (process/decision definition search, get-by-key, XML) would see
     /// nothing: an observer (ADR 0072, #3620), and a voter that is the
     /// preferred leader of no partition (ADR 0076, #4716). Every second,
-    /// project the deployments its partition-0 replica engine holds (delivered
-    /// through the Raft log like on every member) into the read model's
-    /// definition mirror. No-op on a node that owns a partition.
+    /// project the deployments its replica engine of the lowest hosted partition
+    /// holds (every partition's Raft log carries every deployment, and a voter
+    /// may not host partition 0) into the read model's definition mirror. No-op
+    /// on a node that owns a partition.
     fn spawn_definition_mirror(&self) {
         if !self.engine.topology().local_partitions().is_empty() {
             return;
@@ -25906,7 +25828,11 @@ impl ServerImpl {
     /// One pass of [`Self::spawn_definition_mirror`]: rebuilds the
     /// mirror when the replica's deployment set differs from `last`.
     async fn sync_observer_definition_mirror(&self, last: &mut Option<u64>) {
-        let Some(handle) = self.engine_handle_for(0) else {
+        let partitions = 0..self.engine.topology().num_partitions;
+        let Some(handle) = partitions
+            .into_iter()
+            .find_map(|p| self.engine_handle_for(p))
+        else {
             return;
         };
         // Only the cheap token is computed on the engine actor unless it moved,
@@ -46226,6 +46152,7 @@ mod provisioning_endpoint_tests;
 #[cfg(test)]
 mod no_direct_engine_apply_guard;
 
+mod await_completion;
 #[cfg(test)]
 mod bare_spawn_caller_guard;
 

@@ -891,6 +891,9 @@ pub struct Journal {
     disk_pressure: &'static crate::disk_pressure::DiskPressure,
     /// Leader-propose reporting of orphans found under replicated apply (#1447).
     orphans: OrphanReporting,
+    /// Recent instance ends of a replicated partition no exporter projects
+    /// here (#4716): the source of an awaited completion on such a member.
+    ended: Arc<crate::ended_watch::EndedInstances>,
     /// Off-heap rows a streaming capture already proved present (#3579), so the
     /// next capture peeks only new rows instead of the whole backlog.
     offheap_validated: OffheapValidated,
@@ -2155,6 +2158,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2213,6 +2217,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2717,6 +2722,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2784,6 +2790,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2859,6 +2866,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2928,6 +2936,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -5797,6 +5806,27 @@ impl Journal {
     /// their events instead of journaling them.
     pub fn begin_raft_entry(&mut self) {
         self.raft_entry = Some((Vec::new(), Vec::new()));
+        // Per entry, so neither a snapshot install (a new engine) nor an
+        // exporter attached or detached later can leave the flag stale.
+        self.engine.set_track_ended_vars(!self.has_exporter());
+    }
+
+    /// Watches for the end of `instance_key` (#4716). Resolves at once when it
+    /// already ended: with its final variables while its end is recent, else
+    /// from the terminal shell, without them. Runs on the engine actor, so no
+    /// end can fall between the check and the registration.
+    pub fn watch_ended(&self, instance_key: Key) -> crate::ended_watch::EndedWatch {
+        let shell = self
+            .engine
+            .state()
+            .instances
+            .get(&instance_key)
+            .and_then(|i| match i.state {
+                ProcessInstanceState::Completed => Some(true),
+                ProcessInstanceState::Terminated => Some(false),
+                _ => None,
+            });
+        crate::ended_watch::EndedInstances::watch(&self.ended, instance_key, shell)
     }
 
     /// Journals the armed Raft entry as ONE atomic frame (#1405): every
@@ -5849,6 +5879,7 @@ impl Journal {
             self.persist(&events)
                 .map_err(|e| io::Error::other(e.to_string()))?
         };
+        self.ended.record(self.engine.take_ended_vars());
         self.engine.set_raft_applied(index, raft_state);
         let ledger = self.projection_ledger_at(index);
         ledger.record(
@@ -5930,6 +5961,7 @@ impl Journal {
     pub fn abort_raft_entry(&mut self) {
         self.disarm_capability_envelopes();
         self.raft_entry = None;
+        self.engine.set_track_ended_vars(false);
         self.fenced = true;
     }
 

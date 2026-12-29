@@ -1748,10 +1748,13 @@ impl ServerImpl {
                     // Wait for a wake-up or the remaining window, then retry. The
                     // `jobs_available` notify only fires for LOCAL job arrivals, so
                     // when peers exist we cap the wait to a short poll interval to
-                    // re-pull from them within bounded latency. Single-node keeps
-                    // the original unbounded wait (no peers, nothing to re-poll).
+                    // re-pull from them within bounded latency. The cap depends on
+                    // the topology, not on the peers of this pass: a node that
+                    // leads everything now has none, and may lose the leadership
+                    // while it waits (#4716). Single-node keeps the original
+                    // unbounded wait (nothing to re-poll).
                     let remaining = deadline - now;
-                    let wait = if peers.is_empty() {
+                    let wait = if self.engine.topology().is_single_node() {
                         remaining
                     } else {
                         remaining.min(Duration::from_millis(PEER_ACTIVATION_POLL_MS))

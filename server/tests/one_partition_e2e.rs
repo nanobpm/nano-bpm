@@ -22,7 +22,7 @@ mod server_guard;
 
 use std::time::{Duration, Instant};
 
-use raft_cluster::{Cluster, request, service_task_bpmn, wait_for};
+use raft_cluster::{Cluster, request, request_within, service_task_bpmn, wait_for};
 
 const NODES: usize = 3;
 
@@ -225,4 +225,138 @@ fn one_partition_restarts_in_any_order() {
         c.assert_running();
         wait_seen(&c, &format!("after {order:?}"), &keys, &["demo"]);
     }
+}
+
+/// `none start -> end`, with DI: an instance completes in the create itself.
+fn auto_bpmn(id: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="defs-{id}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:endEvent id="end"><bpmn:incoming>f1</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{id}">
+    <bpmndi:BPMNPlane id="pl-{id}" bpmnElement="{id}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="190" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+/// An awaited create of `process` with two variables, one of them fetched.
+fn create_awaited(port: u16, process: &str) -> serde_json::Value {
+    let body = format!(
+        r#"{{"processDefinitionId":"{process}","awaitCompletion":true,"requestTimeout":30000,"variables":{{"x":7,"y":"no"}},"fetchVariables":["x"]}}"#
+    );
+    let (status, body) = request_within(
+        Duration::from_secs(60),
+        port,
+        "POST",
+        "/v2/process-instances",
+        Some(&body),
+    )
+    .expect("an answer to the awaited create");
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+#[test]
+fn an_awaited_create_completes_without_the_preferred_leader() {
+    let mut c = started();
+    c.deploy(0, "auto", &auto_bpmn("auto"));
+    c.deploy(0, "demo", &service_task_bpmn("demo"));
+    c.stop(0);
+    leader(&c, "the survivors to elect a leader");
+    // The new leader serves creates once it is ready for them.
+    create_via_each(&c, "auto");
+
+    for via in [1, 2] {
+        // Ends inside the create, before anyone can wait for it.
+        let done = create_awaited(c.port(via), "auto");
+        assert_eq!(done["processCompleted"], true, "through node {via}: {done}");
+        assert_eq!(done["variables"], serde_json::json!({"x": 7}));
+
+        // Ends later, when its job is completed.
+        let port = c.port(via);
+        let waiting = std::thread::spawn(move || create_awaited(port, "demo"));
+        work_one(&c, via, "demo");
+        let done = waiting.join().unwrap();
+        assert_eq!(done["processCompleted"], true, "through node {via}: {done}");
+        assert_eq!(done["variables"], serde_json::json!({"x": 7}));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_long_poll_follows_the_leadership_to_another_member() {
+    let mut c = started();
+    c.deploy(0, "demo", &service_task_bpmn("demo"));
+    let old = leader(&c, "the first leader");
+
+    // The poll starts on the member that leads the only partition.
+    let port = c.port(old);
+    let poll = std::thread::spawn(move || {
+        request_within(
+            Duration::from_secs(200),
+            port,
+            "POST",
+            "/v2/jobs/activation",
+            Some(
+                r#"{"type":"demo-work","worker":"e2e","timeout":60000,"maxJobsToActivate":1,"requestTimeout":180000}"#,
+            ),
+        )
+    });
+    // Let the poll find no job and go to sleep, then depose that member while
+    // it keeps running.
+    std::thread::sleep(Duration::from_secs(3));
+    c.pause(old);
+    let new = leader(&c, "the other two to elect a leader");
+    assert_ne!(new, old);
+    c.resume(old);
+    wait_for(
+        "the former leader to follow",
+        Duration::from_secs(60),
+        || {
+            c.leaders(old)
+                .is_some_and(|l| usize::try_from(l[0]).is_ok_and(|l| l != old))
+        },
+    );
+    assert!(!poll.is_finished(), "there is no job yet");
+    create_via_each(&c, "demo");
+    wait_for(
+        "the poll on the former leader to return a job",
+        Duration::from_secs(30),
+        || poll.is_finished(),
+    );
+    let (status, body) = poll.join().unwrap().expect("an answer to the poll");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("jobKey"), "{body}");
+}
+
+/// Four voters, two partitions, RF=3: node 3 owns none and hosts only
+/// partition 1.
+#[test]
+fn a_voter_without_partition_0_finds_definitions() {
+    let env = [
+        ("NANOBPMN_REPLICATION", "quorum".to_string()),
+        ("NANOBPMN_RF", "3".to_string()),
+    ];
+    let mut c = Cluster::new::<4>(2, &env);
+    for id in 0..4 {
+        c.start(id);
+    }
+    c.deploy(0, "demo", &service_task_bpmn("demo"));
+    let filter = r#"{"filter":{"processDefinitionId":"demo"}}"#;
+    wait_answer(
+        &c,
+        "POST",
+        "/v2/process-definitions/search",
+        Some(filter),
+        |b| b.contains(r#""processDefinitionId":"demo""#),
+    );
 }

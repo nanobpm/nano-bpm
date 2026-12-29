@@ -361,7 +361,17 @@ impl Cluster {
 }
 
 pub fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
-    let bound = Duration::from_secs(15);
+    request_within(Duration::from_secs(15), port, method, path, body)
+}
+
+/// [`request`] that waits up to `bound` for the answer.
+pub fn request_within(
+    bound: Duration,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = TcpStream::connect_timeout(&addr, bound).ok()?;
     s.set_read_timeout(Some(bound)).ok()?;
