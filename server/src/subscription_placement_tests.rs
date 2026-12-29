@@ -5,13 +5,13 @@ use super::*;
 /// them without a peer hop. This exercises the cross-partition placement
 /// machinery end-to-end inside one process.
 pub(super) fn single_node_multi_partition() -> ServerImpl {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -1185,13 +1185,13 @@ async fn cross_shard_correlation_is_searchable_after_a_message_shard_reseed() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -1509,13 +1509,13 @@ async fn rest_create_stamps_operation_reference_on_every_record() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
 
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -1624,13 +1624,13 @@ async fn batch_operations_execute_and_stamp_operation_reference() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -2085,13 +2085,13 @@ async fn rest_instance_mutations_stamp_operation_reference_on_every_record() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
 
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -2407,13 +2407,13 @@ async fn cross_partition_publish_stamps_operation_reference_on_every_partition()
     ));
     let _ = std::fs::remove_dir_all(&dir);
 
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -3273,13 +3273,13 @@ async fn detached_create_answers_at_commit_while_subscription_target_stalls() {
 /// already routed, so an immediate publish on any node correlates.
 #[tokio::test]
 async fn multi_node_create_routes_before_answering() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into(), "http://n1".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let local = topology.local_partitions();
     assert!(
         local.len() >= 2,
@@ -3798,13 +3798,13 @@ async fn in_flight_scan_exposes_nothing_before_its_journal_write_is_durable() {
             .map_or(0, |d| d.as_nanos())
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -4564,13 +4564,13 @@ async fn restart_after_create_before_subscription_open_recovers_and_gates_publis
         }
     }
     let _dir_guard = DirGuard(dir.clone());
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
 
     // Boot 1: deploy the message-catch process and create an instance on a
@@ -5891,13 +5891,13 @@ pub(super) async fn n_node_cluster(count: u32) -> Vec<ServerImpl> {
         .collect();
     let mut nodes = Vec::new();
     for (node_id, listener) in (0..count).zip(listeners) {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: urls.clone(),
             num_partitions: 4,
             replication_factor: 1,
             observers: Vec::new(),
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -6062,7 +6062,7 @@ async fn delete_history_collection_rejects_a_peer_with_an_unfenced_listing() {
 /// collection closed (503) instead of returning a partial set.
 #[tokio::test]
 async fn delete_history_collection_fails_closed_on_an_unreachable_peer() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -6071,7 +6071,7 @@ async fn delete_history_collection_fails_closed_on_an_unreachable_peer() {
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -7296,7 +7296,7 @@ async fn decision_requirements_history_collection_rejects_an_older_peer() {
 /// decision history collection closed instead of returning a partial set.
 #[tokio::test]
 async fn decision_requirements_history_collection_fails_closed() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -7305,7 +7305,7 @@ async fn decision_requirements_history_collection_fails_closed() {
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()

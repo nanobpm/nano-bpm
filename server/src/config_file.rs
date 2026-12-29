@@ -215,7 +215,9 @@ pub fn boot(args: &[String]) -> Result<Loaded, ConfigError> {
     // Cluster TLS (#2575) defaults to auto mode when this process talks to
     // peers: a multi-node topology, or a standalone console's probe targets
     // (which carry the cluster secret too, so must never select plaintext).
-    let topology = nano_server_runtime::cluster::Topology::from_env(1);
+    let topology = crate::layout_group::resolve_from_env()
+        .map_err(ConfigError::Invalid)?
+        .topology;
     let standalone =
         nano_server_runtime::runtime_config::ObservabilityConfig::resolve().is_standalone_console();
     let env_lookup = |name: &str| std::env::var(name).ok();
