@@ -265,9 +265,10 @@ impl Rig {
 
     /// Every instance is there once, with exactly the rows of an unsplit store.
     fn check(&self, context: &str) {
-        let plain = ReadStore::open(None).unwrap();
-        let all: Vec<&Event> = self.log.iter().collect();
-        plain.export_at_time(None, &all, 1_000).unwrap();
+        self.check_against(&plain(&self.log), context);
+    }
+
+    fn check_against(&self, plain: &ReadStore, context: &str) {
         let conn = plain.conn.lock().unwrap();
         let want: BTreeMap<Key, Vec<TableRows>> = conn
             .prepare("SELECT key FROM process_instances")
@@ -617,52 +618,191 @@ fn lost_events_are_withdrawn_and_reused_positions_are_newer() {
     rig.check("new lineage, restarted");
 }
 
-/// create, complete, delete, lose all of it, and use the key again. The copy of
-/// the lost instance is still in its file, or removed; the hot store is lost
+/// A pair that took over an unsplit store holding `log`.
+fn taken_over(config: SplitConfig, log: Vec<Event>) -> Rig {
+    let mut rig = Rig::with(config);
+    rig.lose_hot();
+    for f in rig.files("ledger").into_iter().chain(rig.files("segment")) {
+        std::fs::remove_file(f).unwrap();
+    }
+    rig.log = log;
+    let plain = ReadStore::open(Some(&rig.path())).unwrap();
+    let all: Vec<&Event> = rig.log.iter().collect();
+    plain.export_at_time(None, &all, 1_000).unwrap();
+    drop(plain);
+    rig.open().unwrap();
+    rig
+}
+
+/// List, by-key and count reads each find `key` once, as the log now has it.
+fn found_once(rig: &Rig, key: Key, context: &str) {
+    use crate::store::{ProcessInstanceState, RowPushdown};
+    let plain = plain(&rig.log);
+    let want = plain.try_process_instances_any().unwrap();
+    let store = rig.store();
+    assert_eq!(
+        format!("{:?}", store.try_process_instances_any().unwrap()),
+        format!("{want:?}"),
+        "{context}, list"
+    );
+    let with = |state| RowPushdown {
+        states: Some(vec![state]),
+        ..RowPushdown::default()
+    };
+    for state in [
+        ProcessInstanceState::Active,
+        ProcessInstanceState::Completed,
+    ] {
+        let count = |s: &ReadStore| {
+            let rows = s.try_process_instances_any_matching(&with(state)).unwrap();
+            rows.len()
+        };
+        assert_eq!(count(store), count(&plain), "{context}, count by state");
+    }
+    let one = store.try_process_instance_any(key).unwrap();
+    assert!(one.is_some(), "{context}, by key");
+    assert_eq!(
+        format!("{one:?}"),
+        format!("{:?}", plain.try_process_instance_any(key).unwrap()),
+        "{context}, by key"
+    );
+    let mut moved = 0;
+    let view = store.split_view(Scope::All).unwrap();
+    view.for_each_history_unit(&mut |_| {
+        moved += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        store.instance_count() + moved,
+        want.len(),
+        "{context}, count"
+    );
+    // Places and every row.
+    rig.check_against(&plain, context);
+}
+
+/// create, complete, maybe delete, lose all of it, and use the key again. The
+/// copy of the lost instance was moved by the split or taken over from an
+/// unsplit store, and is still in its file or removed; the hot store is lost
 /// after that, or not.
 #[test]
-fn a_deletion_the_log_lost_does_not_hide_the_next_instance_with_that_key() {
-    for case in 0..8 {
-        let [removed, lost_hot, twice] = [1, 2, 4].map(|bit| case & bit != 0);
-        let context = format!("removed: {removed}, hot store lost: {lost_hot}, twice: {twice}");
-        let mut rig = Rig::new();
-        run(&mut rig, 1..=2);
-        rig.push([deleted(2)]);
-        let kept = rig.log.len();
-        for value in 0..=i64::from(twice) {
-            rig.push([created(3, None), updated(3, 7 + value), completed(3)]);
-            rig.drain();
-            rig.push([deleted(3)]);
-            if removed {
-                rig.drain();
+fn nothing_of_a_lost_instance_remains_when_its_key_is_used_again() {
+    // Each case has stores of its own and mostly waits for the disk.
+    std::thread::scope(|threads| {
+        for case in 0..16 {
+            let [gone, removed, lost_hot, adopted] = [1, 2, 4, 8].map(|bit| case & bit != 0);
+            // Only a deletion leaves something to remove.
+            if gone || !removed {
+                threads.spawn(move || use_a_key_again(gone, removed, lost_hot, adopted));
             }
-            rig.log.truncate(kept);
-            rig.rebuild().unwrap();
-            rig.check(&format!("{context}, after the loss"));
         }
-        rig.push([created(3, None), updated(3, 9)]);
-        rig.check(&format!("{context}, running again"));
-        rig.push([completed(3)]);
+    });
+}
+
+fn use_a_key_again(gone: bool, removed: bool, lost_hot: bool, adopted: bool) {
+    // The log loses the instance twice in half of the cases.
+    let twice = lost_hot;
+    let context = format!(
+        "deleted: {gone}, removed: {removed}, hot store lost: {lost_hot}, twice: {twice}, \
+             taken over: {adopted}"
+    );
+    let lost = |value| [created(3, None), updated(3, 7 + value), completed(3)];
+    let mut log = vec![
+        created(1, None),
+        completed(1),
+        created(2, None),
+        completed(2),
+        deleted(2),
+    ];
+    let kept = log.len();
+    let mut rig = if adopted {
+        log.extend(lost(0));
+        taken_over(SplitConfig::default(), log)
+    } else {
+        let mut rig = Rig::new();
+        rig.push(log);
+        rig.push(lost(0));
+        rig
+    };
+    for value in 0..=i64::from(twice) {
+        if value > 0 {
+            rig.push(lost(value));
+        }
         rig.drain();
         assert_eq!(rig.places()[&3], Place::History, "{context}");
-        if lost_hot {
-            rig.lose_hot();
+        if gone {
+            rig.push([deleted(3)]);
         }
-        rig.crash();
-        rig.drain();
-        // Instance 2 stays deleted: the log still has that.
-        rig.check(&format!("{context}, moved"));
+        if removed {
+            rig.drain();
+        }
+        rig.log.truncate(kept);
         rig.rebuild().unwrap();
-        rig.check(&format!("{context}, rebuilt"));
-        // The new instance can be deleted like any other.
-        rig.push([deleted(3)]);
-        rig.drain();
-        if lost_hot {
-            rig.lose_hot();
+        // Whether the log ever had a taken over instance is not known.
+        if gone || !adopted || value > 0 {
+            rig.check(&format!("{context}, after the loss"));
         }
-        rig.crash();
-        rig.check(&format!("{context}, deleted again"));
     }
+    rig.push([created(3, None), updated(3, 9)]);
+    found_once(&rig, 3, &format!("{context}, running again"));
+    if removed {
+        rig.drain();
+    }
+    if lost_hot {
+        rig.lose_hot();
+    }
+    rig.crash();
+    found_once(&rig, 3, &format!("{context}, running, restarted"));
+    rig.push([completed(3)]);
+    found_once(&rig, 3, &format!("{context}, completed"));
+    rig.rebuild().unwrap();
+    found_once(&rig, 3, &format!("{context}, completed, rebuilt"));
+    rig.drain();
+    assert_eq!(rig.places()[&3], Place::History, "{context}");
+    found_once(&rig, 3, &format!("{context}, moved"));
+    if lost_hot {
+        rig.lose_hot();
+    }
+    rig.crash();
+    rig.drain();
+    // Instance 2 stays deleted: the log still has that.
+    found_once(&rig, 3, &format!("{context}, moved, restarted"));
+    rig.rebuild().unwrap();
+    found_once(&rig, 3, &format!("{context}, moved, rebuilt"));
+    // The new instance can be deleted like any other.
+    rig.push([deleted(3)]);
+    rig.drain();
+    if lost_hot {
+        rig.lose_hot();
+    }
+    rig.crash();
+    rig.check(&format!("{context}, deleted again"));
+}
+
+/// The same when retention dropped the copy: a rebuild must not take the new
+/// instance for the expired one.
+#[test]
+fn the_expiry_of_a_lost_instance_does_not_reach_the_next_one_with_its_key() {
+    let config = SplitConfig {
+        retention: RetentionMode::Drop,
+        max_bytes: 0,
+        ..SplitConfig::default()
+    };
+    let mut rig = taken_over(config, vec![created(3, None), completed(3)]);
+    rig.drain();
+    assert_eq!(rig.store().enforce_retention(None).unwrap().instances, 1);
+    rig.log.clear();
+    rig.rebuild().unwrap();
+    rig.push([created(3, None), updated(3, 9)]);
+    found_once(&rig, 3, "running again");
+    rig.rebuild().unwrap();
+    found_once(&rig, 3, "rebuilt");
+    rig.push([completed(3)]);
+    rig.drain();
+    rig.lose_hot();
+    rig.crash();
+    found_once(&rig, 3, "hot store lost");
 }
 
 #[test]

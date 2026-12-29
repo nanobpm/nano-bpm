@@ -647,10 +647,21 @@ pub(super) fn tombstone(conn: &Connection, key: Key) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
-/// The log creates `key` at a position it never had before in this lineage: a
-/// deletion recorded for that key was of an instance the log lost. The copies
-/// of that one were withdrawn when the lineage started.
-pub(super) fn revoke_tombstone(conn: &Connection, key: Key) -> rusqlite::Result<()> {
+/// The log creates `key` at a position it never had before in this lineage.
+/// Whatever the history says about that key is of an instance the log lost, so
+/// none of it counts from here on: no copy, whichever way it got there and
+/// whatever its revision, no expiry and no deletion.
+pub(super) fn supersede(conn: &Connection, key: Key) -> rusqlite::Result<()> {
+    let id = UnitId::Instance(key);
+    // By the key ranges alone: this needs no history file, so one that cannot
+    // be read hides its copy too.
+    let maybe_held = conn
+        .prepare_cached("SELECT 1 FROM split_segments WHERE ?1 BETWEEN min_key AND max_key")?
+        .exists([key as i64])?;
+    if maybe_held {
+        purge(conn, id, PurgeReason::Retracted)?;
+    }
+    revoke_expiry(conn, id)?;
     if tombstoned(conn, key, &[])? {
         let version = bump_version(conn)?;
         conn.execute(

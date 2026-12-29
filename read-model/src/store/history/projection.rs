@@ -37,8 +37,8 @@ pub(in crate::store) struct SplitBatch<'a> {
     /// Positions up to here may be a replay.
     high: u64,
     queued: bool,
-    /// The log lost events before: a new instance may have the key of a
-    /// deleted one.
+    /// The log lost events before: a new instance may have the key of one the
+    /// history still knows.
     keys_reused: bool,
     /// During a rebuild: consumptions after this position need an answer, also
     /// when their instance is not here yet.
@@ -162,7 +162,7 @@ impl<'a> SplitBatch<'a> {
         // the common path free of the history.
         let new = created && position > self.high;
         if new && self.keys_reused {
-            hot::revoke_tombstone(conn, key)?;
+            hot::supersede(conn, key)?;
         }
         if new || self.is_hot(conn, key)? {
             self.track(key, position, created);
