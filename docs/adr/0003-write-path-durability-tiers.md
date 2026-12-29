@@ -308,6 +308,18 @@ promoted survivor's log was in memory only. Both lost replicated work.
 - **Refusal is visible.** `/debug/raft` prints a `lineage_gate=` line with the reason.
   `NANOBPMN_LEAD_FROM_EMPTY=1` is the operator's override for a peer that is gone.
 
+- **A full stop without one node** (#4854). A follower's copy is in memory, so
+  after a full stop only the disk of the node that last led a partition holds it.
+  Started without that node, the others hold nothing and wait for it, without a time
+  limit: they cannot know what it acknowledged, and leading from nothing would drop
+  it. Once peers had 30 seconds to start, they name it in the log and in
+  `/debug/raft`. A partition the missing node did not lead is led again by the node
+  that holds it.
+- **Snapshots from before a hand-off** (#4854). A hand-off keeps the group, so the
+  new leader's newest snapshot can still name the previous leader as the only voter.
+  That node, restarted and empty, would install it and elect itself. It refuses such
+  a snapshot, and the leader replaces it.
+
 **Not covered.** A silent peer blocks only an *empty* node: one with older data
 still leads when every node that holds more is off, because refusing would make each
 single-node outage an outage of the partition. Writes accepted on both sides of a

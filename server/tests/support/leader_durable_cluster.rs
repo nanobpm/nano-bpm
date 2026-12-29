@@ -104,6 +104,11 @@ impl Cluster {
         m.guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
     }
 
+    /// Replaces the extra environment of the members started from now on.
+    pub fn set_env(&mut self, env: &[(&'static str, &'static str)]) {
+        self.env = env.to_vec();
+    }
+
     /// SIGKILLs the member's process group (`ServerGuard`'s drop) and reaps it:
     /// no shutdown hook runs, so only what is already on disk survives.
     pub fn kill(&mut self, id: usize) {
@@ -116,6 +121,17 @@ impl Cluster {
         assert!(m.guard.is_none(), "node {id} still running");
         std::fs::remove_dir_all(&m.data).unwrap();
         std::fs::create_dir_all(&m.data).unwrap();
+    }
+
+    /// Whether member `id` kept a diverged copy of [`P`] in its data directory.
+    pub fn kept_copy(&self, id: usize) -> bool {
+        let prefix = format!("p{P}.diverged-");
+        std::fs::read_dir(self.members[id].data.join("raft"))
+            .unwrap()
+            .any(|e| {
+                let name = e.unwrap().file_name();
+                name.to_string_lossy().starts_with(&prefix)
+            })
     }
 
     pub fn port(&self, id: usize) -> u16 {
@@ -169,7 +185,7 @@ pub fn wait_for(what: &str, limit: Duration, mut f: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-/// One member's own `/debug/raft` line for partition [`P`].
+/// One member's own `/debug/raft` line for one partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RaftView {
     pub leading: bool,
@@ -187,6 +203,11 @@ pub fn debug_raft(c: &Cluster, id: usize) -> Option<String> {
 }
 
 pub fn raft_view(port: u16) -> Option<RaftView> {
+    raft_view_of(port, P as u64)
+}
+
+/// One member's own `/debug/raft` line for partition `p`.
+pub fn raft_view_of(port: u16, p: u64) -> Option<RaftView> {
     let (200, body) = request(port, "GET", "/debug/raft", None)? else {
         return None;
     };
@@ -196,7 +217,7 @@ pub fn raft_view(port: u16) -> Option<RaftView> {
                 .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
         };
         let num = |k: &str| field(k).and_then(|v| v.parse::<i64>().ok());
-        (num("partition")? == P as i64).then_some(())?;
+        (num("partition")? == p as i64).then_some(())?;
         Some(RaftView {
             leading: field("state")? == "Leader",
             term: num("term")?,
@@ -210,18 +231,23 @@ pub fn raft_view(port: u16) -> Option<RaftView> {
 /// Waits until every running member names `leader` as the leader of [`P`] and
 /// `leader` itself reports the `Leader` state; returns the leader's view.
 pub fn wait_leads(c: &Cluster, leader: usize, what: &str) -> RaftView {
+    wait_leads_of(c, P as u64, leader, what)
+}
+
+/// [`wait_leads`] for partition `p`.
+pub fn wait_leads_of(c: &Cluster, p: u64, leader: usize, what: &str) -> RaftView {
     let mut out = None;
     wait_for(what, Duration::from_secs(90), || {
         let views: Option<Vec<_>> = c
             .running()
             .iter()
-            .map(|&id| raft_view(c.port(id)))
+            .map(|&id| raft_view_of(c.port(id), p))
             .collect();
         let Some(views) = views else { return false };
         let ok = views.iter().all(|v| v.leader == leader as i64)
-            && raft_view(c.port(leader)).is_some_and(|v| v.leading);
+            && raft_view_of(c.port(leader), p).is_some_and(|v| v.leading);
         if ok {
-            out = raft_view(c.port(leader));
+            out = raft_view_of(c.port(leader), p);
         }
         ok && out.is_some()
     });
@@ -232,7 +258,12 @@ pub fn wait_leads(c: &Cluster, leader: usize, what: &str) -> RaftView {
 /// current log index (promotion seeds from the applied replica engine, so an
 /// equal `last_log` alone could still hide an unapplied acknowledged create).
 pub fn wait_caught_up(c: &Cluster, leader: usize, step: &str) {
-    let target = raft_view(c.port(leader))
+    wait_caught_up_on(c, P as u64, leader, step);
+}
+
+/// [`wait_caught_up`] for partition `p`.
+pub fn wait_caught_up_on(c: &Cluster, p: u64, leader: usize, step: &str) {
+    let target = raft_view_of(c.port(leader), p)
         .expect("leader view before the catch-up")
         .last_log;
     wait_for(
@@ -242,7 +273,7 @@ pub fn wait_caught_up(c: &Cluster, leader: usize, step: &str) {
             let views: Option<Vec<_>> = c
                 .running()
                 .iter()
-                .map(|&id| raft_view(c.port(id)))
+                .map(|&id| raft_view_of(c.port(id), p))
                 .collect();
             views.is_some_and(|v| v.iter().all(|x| x.applied >= target))
         },
@@ -341,13 +372,18 @@ pub fn try_create(c: &Cluster, via: usize) -> Option<u64> {
 
 /// Acknowledges [`CREATES_PER_PHASE`] creates on partition [`P`] through `via`.
 pub fn ack_creates_on_p(c: &Cluster, via: usize, step: &str, keys: &mut Vec<u64>) {
+    ack_creates_on(c, P as u64, via, step, keys);
+}
+
+/// [`ack_creates_on_p`] for partition `p`.
+pub fn ack_creates_on(c: &Cluster, p: u64, via: usize, step: &str, keys: &mut Vec<u64>) {
     let mut landed = 0;
     wait_for(
-        &format!("{step}: {CREATES_PER_PHASE} acknowledged creates on partition {P}"),
+        &format!("{step}: {CREATES_PER_PHASE} acknowledged creates on partition {p}"),
         Duration::from_secs(90),
         || {
             if let Some(key) = try_create(c, via)
-                && nanobpmn_engine_core::partition_of(key) == P as u64
+                && nanobpmn_engine_core::partition_of(key) == p
             {
                 keys.push(key);
                 landed += 1;
