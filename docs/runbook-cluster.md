@@ -592,8 +592,9 @@ copy in memory. So if you stop all nodes and start them without one:
 - Partitions the missing node did not lead come back by themselves, 30 to 40 seconds
   after the start.
 - Partitions it led have no leader until it is back, however long that takes.
-  Requests for them answer 503. They recover by themselves within seconds of its
-  return, with everything they held.
+  Requests for the instances they hold answer 503; new instances start on the other
+  partitions. They recover by themselves within seconds of its return, with
+  everything they held.
 
 `/v2/topology` and `/health` do not show this: they still report the missing node as
 a healthy leader. From about 30 seconds after the start, the log and `/debug/raft` on
