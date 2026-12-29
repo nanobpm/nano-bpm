@@ -255,21 +255,31 @@ fn auto_bpmn(id: &str) -> String {
     )
 }
 
-/// An awaited create of `process` with two variables, one of them fetched.
+/// An awaited create of `process` with two variables, one of them fetched,
+/// repeated while no leader takes it.
 fn create_awaited(port: u16, process: &str) -> serde_json::Value {
     let body = format!(
         r#"{{"processDefinitionId":"{process}","awaitCompletion":true,"requestTimeout":30000,"variables":{{"x":7,"y":"no"}},"fetchVariables":["x"]}}"#
     );
-    let (status, body) = request_within(
-        Duration::from_secs(60),
-        port,
-        "POST",
-        "/v2/process-instances",
-        Some(&body),
-    )
-    .expect("an answer to the awaited create");
-    assert_eq!(status, 200, "{body}");
-    serde_json::from_str(&body).unwrap()
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, body) = request_within(
+            Duration::from_secs(60),
+            port,
+            "POST",
+            "/v2/process-instances",
+            Some(&body),
+        )
+        .expect("an answer to the awaited create");
+        if status == 200 {
+            return serde_json::from_str(&body).unwrap();
+        }
+        // An awaited create is forwarded once, so it is refused while the
+        // leadership moves. Nothing was created: the caller repeats it.
+        assert_eq!(status, 503, "{body}");
+        assert!(Instant::now() < deadline, "still refused: {body}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -349,6 +359,12 @@ fn await_instance_within(port: u16, key: &str, timeout_ms: u64) -> serde_json::V
 fn complete_and_forget(c: &Cluster) -> String {
     let done = create_awaited(c.port(1), "auto");
     assert_eq!(done["processCompleted"], true, "{done}");
+    complete_many(c);
+    done["processInstanceKey"].as_str().unwrap().to_string()
+}
+
+/// Completes enough instances through node 1 to push earlier ends out of memory.
+fn complete_many(c: &Cluster) {
     std::thread::scope(|s| {
         for _ in 0..8 {
             s.spawn(|| {
@@ -358,7 +374,14 @@ fn complete_and_forget(c: &Cluster) -> String {
             });
         }
     });
-    done["processInstanceKey"].as_str().unwrap().to_string()
+}
+
+/// Lets the preferred leaders project what ended, and the snapshots pass that on.
+fn let_ends_be_projected(c: &Cluster) {
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(1_100));
+        create_via_each(c, "auto");
+    }
 }
 
 fn assert_recovered(c: &Cluster, key: &str) {
@@ -388,10 +411,7 @@ fn a_forgotten_end_is_recovered_from_the_preferred_leader() {
     c.deploy(0, "auto", &auto_bpmn("auto"));
     create_via_each(&c, "auto");
     let key = complete_and_forget(&c);
-    for _ in 0..5 {
-        std::thread::sleep(Duration::from_millis(1_100));
-        create_via_each(&c, "auto");
-    }
+    let_ends_be_projected(&c);
     assert_recovered(&c, &key);
 }
 
@@ -471,11 +491,12 @@ fn a_long_poll_follows_the_leadership_to_another_member() {
 
 /// Four voters, two partitions, RF=3: node 3 owns none and hosts only
 /// partition 1.
-fn started_without_partition_0() -> Cluster {
-    let env = [
+fn started_without_partition_0(extra: &[(&str, String)]) -> Cluster {
+    let mut env = vec![
         ("NANOBPMN_REPLICATION", "quorum".to_string()),
         ("NANOBPMN_RF", "3".to_string()),
     ];
+    env.extend(extra.iter().cloned());
     let mut c = Cluster::new::<4>(2, &env);
     for id in 0..4 {
         c.start(id);
@@ -485,7 +506,7 @@ fn started_without_partition_0() -> Cluster {
 
 #[test]
 fn a_voter_without_partition_0_finds_definitions() {
-    let c = started_without_partition_0();
+    let c = started_without_partition_0(&[]);
     c.deploy(0, "demo", &service_task_bpmn("demo"));
     let filter = r#"{"filter":{"processDefinitionId":"demo"}}"#;
     wait_answer(
@@ -501,7 +522,7 @@ fn a_voter_without_partition_0_finds_definitions() {
 /// with and without the preferred leader.
 #[test]
 fn a_voter_without_partition_0_recovers_its_ends() {
-    let mut c = started_without_partition_0();
+    let mut c = started_without_partition_0(&[]);
     c.deploy(0, "auto", &auto_bpmn("auto"));
     let on_partition_0 = || {
         for _ in 0..50 {
@@ -522,4 +543,111 @@ fn a_voter_without_partition_0_recovers_its_ends() {
     recovered(&c);
     c.stop(0);
     recovered(&c);
+}
+
+/// The one rule for awaited ends: the read model of the partition's preferred
+/// leader decides, and what a node remembers is only a shortcut to it.
+///
+/// Node 1 owns a partition, node 2 only follows both, and node 3 has no copy of
+/// partition 0. Each step gives them another reason not to know an end, and then
+/// both entry points must answer through every node as the preferred leader does.
+#[test]
+fn every_node_answers_an_await_as_the_preferred_leader_does() {
+    /// What the caller learns, from either entry point.
+    fn outcome(answer: &serde_json::Value) -> (serde_json::Value, serde_json::Value) {
+        (
+            answer["processCompleted"].clone(),
+            answer["variables"].clone(),
+        )
+    }
+    // Partition `p` prefers node `p`.
+    fn owner_of(key: &str) -> usize {
+        raft_cluster::partition_of(key.parse().unwrap())
+    }
+    type Step = (&'static str, fn(&mut Cluster));
+    let steps: [Step; 3] = [
+        ("remembered", |_| {}),
+        ("dropped once projected", |c| {
+            complete_many(c);
+            let_ends_be_projected(c);
+        }),
+        ("rebuilt replicas", |c| {
+            c.stop(2);
+            c.start(2);
+            wait_for("node 2 to listen", Duration::from_secs(60), || {
+                c.held_instances(2).is_some()
+            });
+        }),
+    ];
+
+    let mut c =
+        started_without_partition_0(&[("NANOBPMN_SNAPSHOT_INTERVAL_MS", "1000".to_string())]);
+    c.deploy(0, "auto", &auto_bpmn("auto"));
+    let completed = (serde_json::json!(true), serde_json::json!({"x": 7}));
+    let mut keys: Vec<String> = Vec::new();
+    // The deployment reaches the log of each partition on its own.
+    let mut ran = [false; 2];
+    wait_for("both partitions to run it", Duration::from_secs(60), || {
+        for key in create_via_each(&c, "auto") {
+            ran[raft_cluster::partition_of(key)] = true;
+        }
+        ran == [true; 2]
+    });
+    for (what, disturb) in steps {
+        disturb(&mut c);
+        for key in &keys {
+            let owner = outcome(&await_instance(c.port(owner_of(key)), key));
+            assert_eq!(owner, completed, "{what}: {key} on its preferred leader");
+            for via in 0..4 {
+                let got = outcome(&await_instance(c.port(via), key));
+                assert_eq!(got, owner, "{what}: {key} through node {via}");
+            }
+        }
+        // Serves creates through every node again before one is awaited.
+        create_via_each(&c, "auto");
+        for via in 0..4 {
+            // Until this node has created one on each partition.
+            let mut seen = [false; 2];
+            for _ in 0..50 {
+                let done = create_awaited(c.port(via), "auto");
+                assert_eq!(outcome(&done), completed, "{what}: create through {via}");
+                let key = done["processInstanceKey"].as_str().unwrap().to_string();
+                let owner = owner_of(&key);
+                assert_eq!(
+                    outcome(&await_instance(c.port(owner), &key)),
+                    completed,
+                    "{what}: {key} on its preferred leader"
+                );
+                if !std::mem::replace(&mut seen[owner], true) {
+                    keys.push(key);
+                }
+                if seen == [true; 2] {
+                    break;
+                }
+            }
+        }
+        for p in 0..2 {
+            assert!(
+                keys.iter().any(|key| owner_of(key) == p),
+                "{what}: no instance on partition {p}"
+            );
+        }
+    }
+
+    // A deletion wins over everything a node remembers.
+    let gone = (serde_json::json!(false), serde_json::json!({}));
+    for p in 0..2 {
+        let key = keys.iter().rfind(|key| owner_of(key) == p).unwrap();
+        let deletion = format!("/v2/process-instances/{key}/deletion");
+        wait_for("the deletion", Duration::from_secs(30), || {
+            request(c.port(p), "POST", &deletion, Some("{}")).is_some_and(|(s, _)| s == 204)
+        });
+        for via in 0..4 {
+            wait_for(
+                &format!("node {via} to answer for {key} as deleted"),
+                Duration::from_secs(60),
+                || outcome(&await_instance_within(c.port(via), key, 3_000)) == gone,
+            );
+        }
+    }
 }

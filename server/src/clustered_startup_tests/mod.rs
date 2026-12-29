@@ -2,6 +2,7 @@ use super::*;
 use crate::mark_origin::MarkOrigin;
 
 #[cfg(feature = "console")]
+mod await_completion_rf3;
 mod console_incident_resolution_rf3;
 mod correlation_authz_rf3;
 mod deferred_history_failover_rf3;

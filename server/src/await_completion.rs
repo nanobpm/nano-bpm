@@ -8,6 +8,11 @@
 //! model: the replica keeps an end until that has projected it. A member
 //! without a replica of the partition asks the preferred leader too, and the
 //! other replicas while that does not answer.
+//!
+//! So the preferred leader's read model decides, and what is known here is only
+//! a shortcut to it. A replica that shows the instance running may have stopped
+//! following its partition, so it does not count as an answer either: no wait
+//! times out before the preferred leader was asked.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -68,8 +73,9 @@ impl ServerImpl {
         let wanted = |name: &str| {
             fetch_variables.is_none_or(|names| names.is_empty() || names.iter().any(|n| n == name))
         };
-        let wait = self.instance_end(instance_key, held);
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), wait).await {
+        let timeout = Duration::from_millis(timeout_ms);
+        let wait = self.instance_end(instance_key, held, RECHECK.min(timeout / 2));
+        match tokio::time::timeout(timeout, wait).await {
             Ok(InstanceEnd::Projected) => (self.root_scope_variables(instance_key, wanted), true),
             Ok(InstanceEnd::Applied(vars)) => {
                 let vars = vars
@@ -93,8 +99,15 @@ impl ServerImpl {
         }
     }
 
-    /// Resolves once `instance_key` ended. Never holds an engine lock.
-    async fn instance_end(&self, instance_key: Key, mut held: HeldEnds) -> InstanceEnd {
+    /// Resolves once `instance_key` ended. Never holds an engine lock. A replica
+    /// that shows it running is trusted for `patience`, then the preferred leader
+    /// is asked as well.
+    async fn instance_end(
+        &self,
+        instance_key: Key,
+        mut held: HeldEnds,
+        patience: Duration,
+    ) -> InstanceEnd {
         let p = partition_of(instance_key);
         held.0.retain(|held_partition, _| *held_partition == p);
         let mut watch: Option<EndedWatch> = None;
@@ -135,31 +148,30 @@ impl ServerImpl {
                 held.0.clear();
             }
             let forgotten = if let Some(current) = watch.as_mut().filter(|w| w.resident()) {
-                match tokio::time::timeout(RECHECK, current.ended()).await {
+                match tokio::time::timeout(patience, current.ended()).await {
                     Ok(Some(ended)) => match InstanceEnd::of(ended) {
                         Some(end) => return end,
                         None => true,
                     },
                     Ok(None) => {
                         watch = None;
-                        false
+                        continue;
                     }
                     Err(_) => false,
                 }
             } else {
                 true
             };
-            if !forgotten {
-                continue;
-            }
-            // No replica here, not applied here yet, retired, or ended with
-            // variables that are no longer kept: recover the end, but take one
-            // that arrives meanwhile.
+            // No replica here, not applied here yet, retired, ended with
+            // variables that are no longer kept, or still running as far as this
+            // replica knows: recover the end, but take one that arrives meanwhile.
             let recovery = async {
                 if let Some(end) = self.end_from_peers(instance_key).await {
                     return end;
                 }
-                tokio::time::sleep(RECHECK).await;
+                if forgotten {
+                    tokio::time::sleep(RECHECK).await;
+                }
                 InstanceEnd::Unknown
             };
             let arriving = async {
