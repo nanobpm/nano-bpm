@@ -5,15 +5,16 @@
 //! container's other work.
 use super::*;
 
-const NON_INTERRUPTING_SIGNAL: &str = r#"<bpmn:signalEventDefinition signalRef="Sig" />"#;
+pub(super) const NON_INTERRUPTING_SIGNAL: &str =
+    r#"<bpmn:signalEventDefinition signalRef="Sig" />"#;
 
-fn job_task(id: &str) -> String {
+pub(super) fn job_task(id: &str) -> String {
     format!(
         r#"<bpmn:serviceTask id="{id}"><bpmn:extensionElements><zeebe:taskDefinition type="{id}" /></bpmn:extensionElements></bpmn:serviceTask>"#
     )
 }
 
-fn compensable(id: &str) -> String {
+pub(super) fn compensable(id: &str) -> String {
     format!(
         r#"{}<bpmn:boundaryEvent id="{id}-comp" attachedToRef="{id}"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
            <bpmn:serviceTask id="undo-{id}" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo-{id}" /></bpmn:extensionElements></bpmn:serviceTask>
@@ -23,7 +24,7 @@ fn compensable(id: &str) -> String {
 }
 
 /// `esp` with trigger `event`: `es -> {body_id} -> ee`.
-fn esp(id: &str, interrupting: bool, event: &str, body_id: &str, body: &str) -> String {
+pub(super) fn esp(id: &str, interrupting: bool, event: &str, body_id: &str, body: &str) -> String {
     format!(
         r#"<bpmn:subProcess id="{id}" triggeredByEvent="true">
              <bpmn:startEvent id="{id}-s" isInterrupting="{interrupting}">{event}</bpmn:startEvent>
@@ -35,27 +36,27 @@ fn esp(id: &str, interrupting: bool, event: &str, body_id: &str, body: &str) -> 
     )
 }
 
-fn handler_esp(interrupting: bool, event: &str) -> String {
+pub(super) fn handler_esp(interrupting: bool, event: &str) -> String {
     esp("esp", interrupting, event, "H", &job_task("H"))
 }
 
-fn declarative(tools: &str) -> String {
+pub(super) fn declarative(tools: &str) -> String {
     format!(
         r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='={tools}' /></bpmn:extensionElements>"#
     )
 }
 
-const AGENT: &str =
+pub(super) const AGENT: &str =
     r#"<bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>"#;
 
 /// An `end` listener with job type `bye`.
-const END_LISTENER: &str = r#"<zeebe:executionListeners><zeebe:executionListener eventType="end" type="bye" /></zeebe:executionListeners>"#;
+pub(super) const END_LISTENER: &str = r#"<zeebe:executionListeners><zeebe:executionListener eventType="end" type="bye" /></zeebe:executionListeners>"#;
 
 /// An output mapping that raises an incident.
-const FAILING_OUTPUT: &str = r#"<zeebe:ioMapping><zeebe:output source="=assert(missing, missing != null)" target="out" /></zeebe:ioMapping>"#;
+pub(super) const FAILING_OUTPUT: &str = r#"<zeebe:ioMapping><zeebe:output source="=assert(missing, missing != null)" target="out" /></zeebe:ioMapping>"#;
 
 /// `s -> <host> -> next -> e`; `host` is the whole element with id `host`.
-fn xml(host: &str) -> String {
+pub(super) fn xml(host: &str) -> String {
     format!(
         r#"
       <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
@@ -78,23 +79,23 @@ fn xml(host: &str) -> String {
     )
 }
 
-fn adhoc(ext: &str, inner: &str) -> String {
+pub(super) fn adhoc(ext: &str, inner: &str) -> String {
     format!(r#"<bpmn:adHocSubProcess id="host">{ext}{inner}</bpmn:adHocSubProcess>"#)
 }
 
-fn parse(host: &str) -> ProcessDefinition {
+pub(super) fn parse(host: &str) -> ProcessDefinition {
     crate::bpmn::parse_bpmn(&xml(host)).unwrap().remove(0)
 }
 
 /// An engine that journals everything, to check replay against.
-struct Run {
-    engine: Engine,
-    log: Vec<Event>,
-    inst: Key,
+pub(super) struct Run {
+    pub(super) engine: Engine,
+    pub(super) log: Vec<Event>,
+    pub(super) inst: Key,
 }
 
 impl Run {
-    fn start(def: ProcessDefinition) -> Self {
+    pub(super) fn start(def: ProcessDefinition) -> Self {
         let mut run = Run {
             engine: Engine::new(),
             log: Vec::new(),
@@ -109,7 +110,7 @@ impl Run {
         run
     }
 
-    fn apply(&mut self, command: Command) -> Vec<Event> {
+    pub(super) fn apply(&mut self, command: Command) -> Vec<Event> {
         let events = self.engine.apply_command(command).unwrap();
         self.log.extend(events.clone());
         assert_eq!(
@@ -120,7 +121,7 @@ impl Run {
         events
     }
 
-    fn open(&self, job_type: &str) -> Vec<Key> {
+    pub(super) fn open(&self, job_type: &str) -> Vec<Key> {
         self.engine
             .state()
             .jobs
@@ -130,20 +131,20 @@ impl Run {
             .collect()
     }
 
-    fn claim(&mut self, job_type: &str) -> Key {
+    pub(super) fn claim(&mut self, job_type: &str) -> Key {
         let jobs = self.open(job_type);
         assert_eq!(jobs.len(), 1, "exactly one open {job_type} job");
         self.engine.activate_jobs(job_type, "w", 1, 60_000, 0);
         jobs[0]
     }
 
-    fn complete(&mut self, job_type: &str) -> Vec<Event> {
+    pub(super) fn complete(&mut self, job_type: &str) -> Vec<Event> {
         let job = self.claim(job_type);
         self.apply(Command::complete_job(job))
     }
 
     /// One agent turn activating `tools`.
-    fn turn(&mut self, tools: &[&str]) {
+    pub(super) fn turn(&mut self, tools: &[&str]) {
         let job = self.claim("agent");
         self.apply(Command::complete_job_with_result(
             job,
@@ -161,7 +162,7 @@ impl Run {
         ));
     }
 
-    fn signal(&mut self) {
+    pub(super) fn signal(&mut self) {
         self.apply(Command::BroadcastSignal {
             signal_key: None,
             signal_name: "sig".into(),
@@ -170,7 +171,7 @@ impl Run {
     }
 
     /// Migrates to the process around `host`, each of `ids` onto itself.
-    fn migrate(&mut self, host: &str, ids: &[&str]) {
+    pub(super) fn migrate(&mut self, host: &str, ids: &[&str]) {
         let mut target = parse(host);
         target.id = "q".into();
         let target = self
@@ -188,7 +189,7 @@ impl Run {
         self.apply(Command::migrate_instance(self.inst, target, ids.collect()));
     }
 
-    fn armed_signals(&self) -> usize {
+    pub(super) fn armed_signals(&self) -> usize {
         self.engine
             .state()
             .signal_subscriptions
@@ -197,7 +198,7 @@ impl Run {
             .count()
     }
 
-    fn container(&self) -> Key {
+    pub(super) fn container(&self) -> Key {
         *self
             .engine
             .instance(self.inst)
@@ -209,7 +210,7 @@ impl Run {
     }
 
     /// The container completed: the outer flow goes on, nothing is left behind.
-    fn finish(&mut self) {
+    pub(super) fn finish(&mut self) {
         assert_eq!(
             self.armed_signals(),
             0,
@@ -648,11 +649,8 @@ fn a_nested_container_arms_its_own() {
 
 /// The placement #633 rejected: the event sub-process now runs, so a
 /// compensation throw in it deploys and compensates what completed in the event
-/// sub-process.
-///
-/// KNOWN GAP, not Zeebe parity: without an `activityRef` Zeebe also compensates
-/// the enclosing scope, here the finished path of `A`. Nano does so for no event
-/// sub-process yet (https://github.com/nanobpm/nano-bpm/issues/4798).
+/// sub-process and in the container, here the finished path of `A` (#4798, more
+/// in `event_subprocess_compensation`).
 #[test]
 fn a_compensation_throw_in_it_runs() {
     let throw = r#"<bpmn:intermediateThrowEvent id="undo"><bpmn:compensateEventDefinition /></bpmn:intermediateThrowEvent>"#;
@@ -668,7 +666,7 @@ fn a_compensation_throw_in_it_runs() {
     run.complete("A");
     run.signal();
     run.complete("C");
-    assert!(run.open("undo-A").is_empty());
+    run.complete("undo-A");
     run.complete("undo-C");
     assert!(run.open("next").is_empty());
     run.complete("B");

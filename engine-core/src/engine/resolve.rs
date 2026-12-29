@@ -116,13 +116,19 @@ impl Engine {
         element_id: &str,
         event_type: crate::model::ListenerEventType,
     ) -> Vec<crate::model::ExecutionListener> {
-        self.process_of_instance(instance_key)
-            .and_then(|p| p.element(element_id))
-            .map(|e| match event_type {
-                crate::model::ListenerEventType::Start => e.start_listeners.clone(),
-                crate::model::ListenerEventType::End => e.end_listeners.clone(),
-            })
-            .unwrap_or_default()
+        let Some(process) = self.process_of_instance(instance_key) else {
+            return Vec::new();
+        };
+        match (process.element(element_id), event_type) {
+            (Some(e), crate::model::ListenerEventType::Start) => e.start_listeners.clone(),
+            (Some(e), crate::model::ListenerEventType::End) => e.end_listeners.clone(),
+            // A nested ad-hoc container lives in the catalog only (#4862).
+            (None, crate::model::ListenerEventType::End) => self
+                .adhoc_def_ref(instance_key, element_id)
+                .map(|d| d.end_listeners.clone())
+                .unwrap_or_default(),
+            (None, crate::model::ListenerEventType::Start) => Vec::new(),
+        }
     }
 
     /// Whether `element_id` declares ANY execution listener (start or end) in
@@ -1550,9 +1556,27 @@ impl Engine {
         instance_key: Key,
         element_id: &str,
     ) -> Vec<crate::model::Mapping> {
-        self.process_of_instance(instance_key)
-            .and_then(|p| p.element(element_id))
-            .map(|e| e.io.outputs.clone())
+        let Some(process) = self.process_of_instance(instance_key) else {
+            return Vec::new();
+        };
+        if let Some(element) = process.element(element_id) {
+            return element.io.outputs.clone();
+        }
+        // A nested ad-hoc container with `end` listeners applies its mappings
+        // itself, before they run (#4862); they live in the outer catalog.
+        if !process
+            .adhoc
+            .iter()
+            .any(|d| d.container_id == element_id && !d.end_listeners.is_empty())
+        {
+            return Vec::new();
+        }
+        process
+            .adhoc
+            .iter()
+            .flat_map(|d| &d.tools)
+            .find(|t| t.element_id == element_id)
+            .map(|t| t.io.outputs.clone())
             .unwrap_or_default()
     }
 }

@@ -707,7 +707,7 @@ impl Engine {
             return false;
         };
         cancel_keeps_end_listener(
-            self.adhoc_cancelled_end_listeners_active(),
+            self.adhoc_cancelled_end_listeners_active(instance_key, container_key),
             self.adhoc_end_listener_open(container_key),
             !adhoc.active.is_empty(),
             !self
@@ -720,13 +720,173 @@ impl Engine {
     /// Whether a container that cancels its remaining instances runs its `end`
     /// listeners (#4853): by this host's choice
     /// ([`Self::set_adhoc_cancelled_end_listeners`]) or once the partition
-    /// activated [`ADHOC_CANCELLED_END_LISTENERS_CAPABILITY`].
-    fn adhoc_cancelled_end_listeners_active(&self) -> bool {
+    /// activated [`ADHOC_CANCELLED_END_LISTENERS_CAPABILITY`]. Always for a
+    /// nested one: no release without the rule runs such a definition (#4862).
+    fn adhoc_cancelled_end_listeners_active(&self, instance_key: Key, container_key: Key) -> bool {
         self.adhoc_cancelled_end_listeners
+            || self.adhoc_uses_nested_end_listeners(instance_key, container_key)
             || self
                 .state
                 .activated_capabilities
                 .contains(ADHOC_CANCELLED_END_LISTENERS_CAPABILITY)
+    }
+
+    /// Whether the live container is nested in another one and declares `end`
+    /// listeners (#4862).
+    pub(super) fn adhoc_has_nested_end_listeners(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+    ) -> bool {
+        self.state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .and_then(|a| self.adhoc_def_ref(instance_key, &a.element_id))
+            .is_some_and(|d| !d.end_listeners.is_empty())
+    }
+
+    /// Whether the live container is nested in another one and has `end`
+    /// listeners (#4862): it declares them, or opened one before a migration
+    /// dropped them. No release without the rules for these runs either.
+    fn adhoc_uses_nested_end_listeners(&self, instance_key: Key, container_key: Key) -> bool {
+        self.adhoc_has_nested_end_listeners(instance_key, container_key)
+            || (self.end_listener_job_created(container_key)
+                && self
+                    .adhoc_tool_container_of(instance_key, container_key)
+                    .is_some())
+    }
+
+    /// Whether the nested container applied its output mappings, opened its
+    /// `end` listeners and got no tool since (#4862). A fact of the instance:
+    /// a migration may have changed what the definition declares.
+    fn adhoc_outputs_applied(&self, instance_key: Key, container_key: Key) -> bool {
+        self.state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .is_some_and(|a| a.outputs_applied)
+    }
+
+    /// Whether the nested container's `end` listeners are done, and it got no
+    /// tool since (#4862): the newest job is a completed listener, and no next
+    /// one waits on an incident. Never read from the definition, which a
+    /// migration may have changed.
+    pub(super) fn adhoc_end_listeners_finished(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+    ) -> bool {
+        self.adhoc_outputs_applied(instance_key, container_key)
+            && self.state.jobs_on(container_key).last().is_some_and(|j| {
+                j.state == state::JobState::Completed
+                    && matches!(
+                        j.kind,
+                        state::JobKind::ExecutionListener {
+                            event_type: crate::model::ListenerEventType::End,
+                            ..
+                        }
+                    )
+            })
+            && !self.end_listener_parked(instance_key, container_key)
+    }
+
+    /// The incident left by the parent when it refused the container's result
+    /// after its `end` listeners ran (#4862). While it is active they need not
+    /// run again; a tool activated since resolves it
+    /// ([`Self::adhoc_refusal_superseded`]).
+    fn adhoc_refused_result(&self, instance_key: Key, container_key: Key) -> Option<Key> {
+        self.adhoc_end_listeners_finished(instance_key, container_key)
+            .then(|| {
+                self.state.live_incidents_of(instance_key).find(|inc| {
+                    inc.element_instance_key == container_key
+                        && matches!(
+                            inc.redrive,
+                            None | Some(state::IoMappingRedrive::Completion)
+                        )
+                })
+            })?
+            .map(|inc| inc.key)
+    }
+
+    /// A tool activated in a container whose result the parent refused is new
+    /// work (#4862): the refusal no longer stands, so its incident is resolved,
+    /// and the container, still due to complete, runs its `end` listeners again
+    /// once the tool is done.
+    fn adhoc_refusal_superseded(&self, instance_key: Key, container_key: Key) -> Vec<Event> {
+        let Some(incident_key) = self.adhoc_refused_result(instance_key, container_key) else {
+            return Vec::new();
+        };
+        let mut events = vec![Event::IncidentResolved {
+            incident_key,
+            instance_key,
+            job_key: None,
+            resolved_at: self.now,
+            operation_reference: None,
+        }];
+        events.extend(self.adhoc_completion_deferred(instance_key, container_key));
+        events
+    }
+
+    /// The output projection of a nested container that applied its mappings
+    /// before its `end` listeners ran (#4862), read back from its variable view:
+    /// its hand-over to the parent must neither evaluate nor write them again.
+    /// `None` for any other tool, or without output mappings.
+    fn adhoc_applied_outputs(
+        &self,
+        instance_key: Key,
+        child_key: Key,
+        (container_element_id, tool_element_id): (&str, &str),
+    ) -> Option<BTreeMap<String, Value>> {
+        if !self.adhoc_outputs_applied(instance_key, child_key) {
+            return None;
+        }
+        let roots: BTreeSet<String> = self
+            .adhoc_tool_io(instance_key, container_element_id, tool_element_id)
+            .outputs
+            .iter()
+            .filter_map(|m| {
+                crate::engine::resolve::io_target_segments(&m.target)
+                    .first()
+                    .map(|root| (*root).to_string())
+            })
+            .collect();
+        if roots.is_empty() {
+            return None;
+        }
+        let view = self.variables_for_element(instance_key, child_key);
+        Some(
+            roots
+                .into_iter()
+                .filter_map(|root| view.get(&root).cloned().map(|v| (root, v)))
+                .collect(),
+        )
+    }
+
+    /// Mirrors mapped outputs onto the container's own variables of the same
+    /// name, which would otherwise shadow them for its `end` listeners.
+    pub(super) fn adhoc_shadowed_outputs(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        outputs: &BTreeMap<String, Value>,
+    ) -> Option<Event> {
+        let local = self
+            .state
+            .instances
+            .get(&instance_key)?
+            .scope_variables
+            .get(&container_key)?;
+        let variables: BTreeMap<String, Value> = outputs
+            .iter()
+            .filter(|(k, _)| local.contains_key(*k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        (!variables.is_empty()).then_some(Event::ScopedVariablesUpdated {
+            instance_key,
+            scope_key: container_key,
+            variables,
+        })
     }
 
     /// Whether a job of one of the container's `end` listeners is live.
@@ -1339,7 +1499,8 @@ impl Engine {
             .adhoc_def_ref(instance_key, &container_id)
             .is_some_and(|d| d.compensation)
             .then_some(inner_key);
-        let mut events = adhoc_tool_activation_events(
+        let mut events = self.adhoc_refusal_superseded(instance_key, container_key);
+        events.extend(adhoc_tool_activation_events(
             instance_key,
             (inner_key, adhoc_inner_instance_id(&container_id)),
             element_id,
@@ -1351,7 +1512,7 @@ impl Engine {
                 path_seed: BTreeMap::new(),
                 path_root,
             },
-        );
+        ));
         if self.multi_instance_of(instance_key, element_id).is_some() {
             events.retain(|e| {
                 !matches!(e, Event::ElementActivated { element_instance_key, .. }
@@ -1704,7 +1865,8 @@ impl Engine {
             .and_then(|cid| self.adhoc_def_ref(instance_key, cid))
             .is_some_and(|d| d.compensation)
             .then(|| path_root.unwrap_or(inner_key));
-        let mut events = adhoc_tool_activation_events(
+        let mut events = self.adhoc_refusal_superseded(instance_key, container_key);
+        events.extend(adhoc_tool_activation_events(
             instance_key,
             (inner_key, inner_element_id),
             &element_id,
@@ -1722,7 +1884,7 @@ impl Engine {
                 },
                 path_root: compensation_root,
             },
-        );
+        ));
         if let Some(variables) = script_local_write {
             events.push(Event::ScopedVariablesUpdated {
                 instance_key,
@@ -2703,6 +2865,14 @@ impl Engine {
         // evaluated after the type guard — so a mixed-version cluster applying
         // the same unmarked command reaches the same state (#2906 review).
         let precomputed_ref = precomputed_output.clone();
+        let applied = self.adhoc_applied_outputs(
+            instance_key,
+            child_eik,
+            (&container_element_id, &tool_element_id),
+        );
+        let already_applied = applied.is_some();
+        let no_updates = BTreeMap::new();
+        let precomputed_output = applied.or(precomputed_output);
         let overlay_outputs = self.adhoc_script_tools;
         let mut early_updates: Option<BTreeMap<String, Value>> = None;
         if overlay_outputs {
@@ -2951,7 +3121,7 @@ impl Engine {
             child_key: if path_pending { inner_key } else { child_eik },
             output,
         });
-        if !output_updates.is_empty() {
+        if !already_applied && !output_updates.is_empty() {
             events.extend(self.propagated_updates(
                 instance_key,
                 container_key,
@@ -2975,7 +3145,13 @@ impl Engine {
             instance_key,
             container_key,
             &container_element_id,
-            &output_updates,
+            // Applied mappings are in the scope already, and may have been
+            // overwritten there while the `end` listeners ran.
+            if already_applied {
+                &no_updates
+            } else {
+                &output_updates
+            },
             others,
         ) {
             Err(failure) => {
@@ -3197,7 +3373,14 @@ impl Engine {
             ),
         );
         let precomputed_ref = precomputed_output.clone();
-        let output_updates = match precomputed_output {
+        let applied = self.adhoc_applied_outputs(
+            instance_key,
+            child_eik,
+            (&container_element_id, &tool_element_id),
+        );
+        let already_applied = applied.is_some();
+        let no_updates = BTreeMap::new();
+        let output_updates = match applied.or(precomputed_output) {
             // Call-activity tool bridge (#1159): the output mapping was already
             // projected ONCE against the child's real produced variables. Use it
             // verbatim — re-evaluating it here against the seeded child scope would
@@ -3232,7 +3415,7 @@ impl Engine {
                 }
             }
         };
-        if !output_updates.is_empty() {
+        if !already_applied && !output_updates.is_empty() {
             events.extend(self.propagated_updates(
                 instance_key,
                 container_key,
@@ -3270,7 +3453,13 @@ impl Engine {
             instance_key,
             container_key,
             &container_element_id,
-            &output_updates,
+            // Applied mappings are in the scope already, and may have been
+            // overwritten there while the `end` listeners ran.
+            if already_applied {
+                &no_updates
+            } else {
+                &output_updates
+            },
             others,
         ) {
             Err(failure) => {
@@ -3546,7 +3735,7 @@ impl Engine {
         cancel: bool,
     ) -> Vec<Event> {
         let tracked = self.adhoc_tracks_completion(instance_key, container_key)
-            || (cancel && self.adhoc_cancelled_end_listeners_active());
+            || (cancel && self.adhoc_cancelled_end_listeners_active(instance_key, container_key));
         self.state
             .jobs_on(container_key)
             .filter(|j| {
@@ -3584,8 +3773,9 @@ impl Engine {
     }
 
     /// Whether the container runs the completion wait (#4779): by this host's or
-    /// partition's choice, or because it hosts an event sub-process (#4717). No
-    /// release without the wait runs such a definition, so it needs no latch.
+    /// partition's choice, or because it hosts an event sub-process (#4717) or
+    /// is nested with `end` listeners (#4862). No release without the wait runs
+    /// such a definition, so it needs no latch.
     fn adhoc_completion_wait_active(&self, instance_key: Key, container_key: Key) -> bool {
         self.adhoc_completion_waits
             || self
@@ -3593,6 +3783,7 @@ impl Engine {
                 .activated_capabilities
                 .contains(ADHOC_COMPLETION_WAIT_CAPABILITY)
             || self.adhoc_hosts_event_subprocess(instance_key, container_key)
+            || self.adhoc_uses_nested_end_listeners(instance_key, container_key)
     }
 
     /// Gathers the inputs of [`drained_step`]. An agent that ended its loop
@@ -3822,6 +4013,14 @@ impl Engine {
                 .map(|a| a.active.contains(&container_key))
                 .unwrap_or(false);
 
+        // The listeners of a nested container ran already when its result was
+        // refused by the parent, which left an incident here (#4862): a cancel
+        // request then hands the result over again without running them twice.
+        let end_listeners_done = is_nested_tool
+            && self
+                .adhoc_refused_result(instance_key, container_key)
+                .is_some();
+
         // The container's own output mappings (`zeebe:output`, #4222): Zeebe's
         // `AdHocSubProcessProcessor#onComplete` propagates the output
         // collection, then applies the element's output mappings from the
@@ -3836,12 +4035,18 @@ impl Engine {
         // but the collection (Zeebe applies none). A multi-instance child
         // applies its element's mappings in `complete_mi_child`, and a
         // nested container's crossing projects them through the parent's
-        // tool catalog in `complete_adhoc_tool`, so both are skipped here.
+        // tool catalog in `complete_adhoc_tool`, so both are skipped here,
+        // unless the nested one declares `end` listeners: those run after its
+        // mappings (ADR 0037), so they apply here, once (#4862).
         // Unmarked replicated entries (`adhoc_container_outputs` off) keep
         // the previous release's completion bit-for-bit, until the
         // partition's one-way activation latch is recorded.
-        let container_outputs = if self.adhoc_container_outputs() && !is_mi_child && !is_nested_tool
-        {
+        let applies_outputs = if is_nested_tool {
+            !end_listeners_done && self.adhoc_has_nested_end_listeners(instance_key, container_key)
+        } else {
+            self.adhoc_container_outputs() && !is_mi_child
+        };
+        let container_outputs = if applies_outputs {
             let outputs = self.io_outputs(instance_key, &element_id);
             if outputs.is_empty() {
                 BTreeMap::new()
@@ -3999,51 +4204,30 @@ impl Engine {
             ));
         }
 
-        // Nested ad-hoc container completing (agent-of-agents, #631): this
-        // container is itself an active tool of a parent ad-hoc container. Rather
-        // than take a (pruned, non-existent) outgoing flow, its completion crosses
-        // the nesting boundary through the parent's `complete_adhoc_tool` — the
-        // same path an ordinary tool completion takes — which projects this
-        // container's result via the PARENT's `outputElement`, drops it from the
-        // parent's active set (tearing down its wrapping inner instance), and
-        // re-emits the parent's agent job once the parent's tools drain. The
-        // `is_nested_tool` detection was computed up front (above), so its own
-        // `outputCollection` was already withheld from the enclosing scope. The
-        // end-listener gate below is intentionally skipped for a nested container
-        // — its completion is a tool completion, not a token-flow container
-        // completion.
-        if is_nested_tool {
-            let (tool_events, tool_followups) = self.complete_adhoc_tool(
+        if end_listeners_done && cancel {
+            // As at the gate below: the container may stay, without its tools.
+            events.extend(self.adhoc_remaining_cancelled(instance_key, container_key, &active));
+        }
+
+        let has_end_listeners = !self
+            .listeners_of(
+                instance_key,
+                &element_id,
+                crate::model::ListenerEventType::End,
+            )
+            .is_empty();
+        if is_nested_tool && (!has_end_listeners || end_listeners_done) {
+            let (more, followups) = self.leave_nested_adhoc_container(
                 instance_key,
                 container_key,
-                element_id.clone(),
+                element_id,
                 parent_container,
                 inner_key,
-                None,
+                cancel,
+                reported_cancelled,
             );
-            // `complete_adhoc_tool` DEFERS (raising an incident, no
-            // `AdHocToolCompleted`) if the parent's outputCollection is
-            // mis-typed; in that case leave this container's runtime state intact
-            // so resolving the incident re-drives the completion — mirroring the
-            // tool-level retry-on-resolve. Only tear the nested container's
-            // ad-hoc state down once the boundary crossing actually completed.
-            let completed = tool_events
-                .iter()
-                .any(|e| matches!(e, Event::AdHocToolCompleted { .. }));
-            // A deferred container still takes new tools, so its paths are not
-            // sealed until it really completes (#633).
-            if completed {
-                events.extend(self.adhoc_closing_events(instance_key, container_key, cancel));
-            }
-            events.extend(tool_events);
-            if completed {
-                events.push(Event::AdHocCompleted {
-                    instance_key,
-                    container_key,
-                    cancelled: reported_cancelled,
-                });
-            }
-            return (events, tool_followups);
+            events.extend(more);
+            return (events, followups);
         }
 
         events.push(Event::ElementCompleting {
@@ -4058,16 +4242,10 @@ impl Engine {
         // `AdHocCompleted` + outgoing flows. A completion that cancelled the
         // remaining instances (`cancel`) runs them too, as in Zeebe (#4853);
         // until that is active it stays inline, like the previous release.
-        let has_end_listeners = !self
-            .listeners_of(
-                instance_key,
-                &element_id,
-                crate::model::ListenerEventType::End,
-            )
-            .is_empty();
+        // A nested container's result reaches the parent only afterwards (#4862).
         if runs_end_listeners(
             cancel,
-            self.adhoc_cancelled_end_listeners_active(),
+            self.adhoc_cancelled_end_listeners_active(instance_key, container_key),
             has_end_listeners,
         ) {
             let mut listener_vars =
@@ -4080,26 +4258,11 @@ impl Engine {
             // above never touches the container's own scope). Mirror it onto
             // the shadowing local once, before the chain opens — as the
             // terminate/end path does in `lifecycle.rs`.
-            let shadowed: BTreeMap<String, Value> = self
-                .state
-                .instances
-                .get(&instance_key)
-                .and_then(|i| i.scope_variables.get(&container_key))
-                .map(|local| {
-                    container_outputs
-                        .iter()
-                        .filter(|(k, _)| local.contains_key(*k))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !shadowed.is_empty() {
-                events.push(Event::ScopedVariablesUpdated {
-                    instance_key,
-                    scope_key: container_key,
-                    variables: shadowed,
-                });
-            }
+            events.extend(self.adhoc_shadowed_outputs(
+                instance_key,
+                container_key,
+                &container_outputs,
+            ));
             listener_vars.extend(container_outputs);
             if let Some(job) = self.begin_end_listener_chain(
                 instance_key,
@@ -4114,24 +4277,11 @@ impl Engine {
                 events.extend(self.disarm_boundaries_on(container_key));
                 events.extend(self.disarm_event_subprocess_events(instance_key, container_key));
                 if cancel {
-                    // The record outlives this teardown, so the cancelled tools
-                    // leave its active set here, and the cancellation is
-                    // recorded for the eventual `AdHocCompleted`.
-                    events.extend(active.iter().map(|&child_key| Event::AdHocToolCompleted {
+                    events.extend(self.adhoc_remaining_cancelled(
                         instance_key,
                         container_key,
-                        child_key,
-                        output: None,
-                    }));
-                    events.push(Event::AdHocCompletionDeferred {
-                        instance_key,
-                        container_key,
-                        cancelled: true,
-                    });
-                    // Steps already queued for the container (an activation, a
-                    // second tool that met the completion condition) are dead,
-                    // as they are when the container completes at once.
-                    self.torn_down_scopes.insert(container_key);
+                        &active,
+                    ));
                 } else {
                     // A tool that ran while a chain was open completes the
                     // container again: the fresh chain sees its result. (A
@@ -4157,6 +4307,92 @@ impl Engine {
         let (more, followups) =
             self.leave_adhoc_container(instance_key, container_key, &element_id, scope);
         events.extend(more);
+        (events, followups)
+    }
+
+    /// The record of a container that outlives the cancellation of its remaining
+    /// instances: the cancelled tools leave its active set, and the cancellation
+    /// is recorded for the eventual `AdHocCompleted` (#4853). Steps already
+    /// queued for the container (an activation, a second tool that met the
+    /// completion condition) are dead, as when it completes at once.
+    fn adhoc_remaining_cancelled(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        active: &[Key],
+    ) -> Vec<Event> {
+        self.torn_down_scopes.insert(container_key);
+        active
+            .iter()
+            .map(|&child_key| Event::AdHocToolCompleted {
+                instance_key,
+                container_key,
+                child_key,
+                output: None,
+            })
+            .chain([Event::AdHocCompletionDeferred {
+                instance_key,
+                container_key,
+                cancelled: true,
+            }])
+            .collect()
+    }
+
+    /// Completes a container that is itself a tool of a parent container
+    /// (agent-of-agents, #631), once its `end` listeners are done (#4862).
+    /// Rather than take a (pruned, non-existent) outgoing flow, its completion
+    /// crosses the nesting boundary through the parent's `complete_adhoc_tool`,
+    /// the path of an ordinary tool completion: it projects this container's
+    /// result via the PARENT's `outputElement`, drops it from the parent's active
+    /// set (tearing down its wrapping inner instance), and re-emits the parent's
+    /// agent job once the parent's tools drain.
+    #[allow(clippy::too_many_arguments)]
+    fn leave_nested_adhoc_container(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        element_id: String,
+        parent_container: Key,
+        inner_key: Key,
+        cancel: bool,
+        reported_cancelled: bool,
+    ) -> (Vec<Event>, Vec<Step>) {
+        let (mut tool_events, followups) = self.complete_adhoc_tool(
+            instance_key,
+            container_key,
+            element_id,
+            parent_container,
+            inner_key,
+            None,
+        );
+        // `complete_adhoc_tool` DEFERS (raising an incident, no
+        // `AdHocToolCompleted`) if the parent's outputCollection is mis-typed;
+        // in that case leave this container's runtime state intact so resolving
+        // the incident re-drives the completion, mirroring the tool-level
+        // retry-on-resolve. Only tear the nested container's ad-hoc state down
+        // once the boundary crossing actually completed.
+        if !tool_events
+            .iter()
+            .any(|e| matches!(e, Event::AdHocToolCompleted { .. }))
+        {
+            return (tool_events, followups);
+        }
+        // The container entered COMPLETING before its listeners ran.
+        if self.end_listener_job_created(container_key) {
+            tool_events.retain(|e| {
+                !matches!(e, Event::ElementCompleting { element_instance_key, .. }
+                    if *element_instance_key == container_key)
+            });
+        }
+        // A deferred container still takes new tools, so its paths are not
+        // sealed until it really completes (#633).
+        let mut events = self.adhoc_closing_events(instance_key, container_key, cancel);
+        events.extend(tool_events);
+        events.push(Event::AdHocCompleted {
+            instance_key,
+            container_key,
+            cancelled: reported_cancelled,
+        });
         (events, followups)
     }
 
@@ -4334,11 +4570,13 @@ impl Engine {
     /// The scope subscriptions of a completing container's finished execution
     /// paths (#633, Zeebe `AdHocSubProcessInnerInstanceProcessor`
     /// `createCompensationSubscription`): one per path that completed a
-    /// compensable activity, in the order the paths finished. Nothing can
-    /// trigger them before the container completes, so they are recorded only
-    /// then, all at once: call this only for the batch that emits the
-    /// container's `AdHocCompleted`, which removes the record read here. While
-    /// that is deferred (an incident, `end` listeners) the container can still
+    /// compensable activity, in the order the paths finished, without those
+    /// already sealed. Only a throw in an event sub-process of the container can
+    /// trigger them before the container completes, so a container that hosts
+    /// one seals each path as it ends (#4798, `seal_ended_adhoc_paths`). Any
+    /// other records them all at once: call this only for the batch that emits
+    /// the container's `AdHocCompleted`, which removes the record read here.
+    /// While that is deferred (an incident, `end` listeners) the container can still
     /// take new tools. An unfinished path is being cancelled and records
     /// none. The cost is the container's own paths, not the instance's
     /// compensation history.
@@ -4347,29 +4585,47 @@ impl Engine {
         instance_key: Key,
         container_key: Key,
     ) -> Vec<Event> {
+        self.adhoc_recent_path_seal_events(instance_key, container_key, usize::MAX)
+    }
+
+    /// [`Self::adhoc_path_seal_events`] of the paths among the container's
+    /// `recent` newest path ends, without reading the older ones: sealing each
+    /// path as it ends must not cost the container's whole history (#4798).
+    pub(super) fn adhoc_recent_path_seal_events(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        recent: usize,
+    ) -> Vec<Event> {
         let Some(instance) = self.state.instances.get(&instance_key) else {
             return Vec::new();
         };
         let Some(adhoc) = instance.adhoc_instances.get(&container_key) else {
             return Vec::new();
         };
-        if adhoc.path_ends.is_empty() {
-            return Vec::new();
-        }
-        let unfinished = self.adhoc_unfinished_paths(instance, adhoc, container_key);
         // Newest first, so a path is met at its last end.
         let mut seen: BTreeSet<Key> = BTreeSet::new();
         let mut finished: Vec<Key> = adhoc
             .path_ends
             .iter()
             .rev()
+            .take(recent)
             .copied()
             .filter(|root| {
+                #[cfg(test)]
+                PATH_END_VISITS.with(|c| c.set(c.get() + 1));
                 seen.insert(*root)
-                    && !unfinished.contains(root)
                     && instance.compensable.has_scope(*root)
+                    && !instance
+                        .compensable
+                        .has_element_instance(container_key, *root)
             })
             .collect();
+        if finished.is_empty() {
+            return Vec::new();
+        }
+        let unfinished = self.adhoc_unfinished_paths(instance, adhoc, container_key);
+        finished.retain(|root| !unfinished.contains(root));
         finished.reverse();
         finished
             .into_iter()
@@ -4443,7 +4699,8 @@ impl Engine {
     /// Deferred completion of an ad-hoc sub-process container whose `end`
     /// execution-listener chain has drained (ADR 0037). Its output collection
     /// already propagated when the container parked; this emits the parked
-    /// `ElementCompleted` + `AdHocCompleted` and takes the outgoing flow.
+    /// `ElementCompleted` + `AdHocCompleted` and takes the outgoing flow. A
+    /// nested container hands its result to the parent instead (#4862).
     pub(super) fn finalize_adhoc_container(
         &mut self,
         instance_key: Key,
@@ -4473,6 +4730,19 @@ impl Engine {
             return (
                 self.adhoc_completion_deferred(instance_key, container_key),
                 Vec::new(),
+            );
+        }
+        if let Some((parent_container, inner_key)) =
+            self.adhoc_tool_container_of(instance_key, container_key)
+        {
+            return self.leave_nested_adhoc_container(
+                instance_key,
+                container_key,
+                element_id,
+                parent_container,
+                inner_key,
+                cancelled,
+                cancelled || remaining_cancelled,
             );
         }
         let scope = self.scope_of(instance_key, container_key);
@@ -4629,22 +4899,10 @@ impl Engine {
         instance_key: Key,
         element_instance_key: Key,
     ) -> Option<(Key, Key)> {
-        let inner_key = self.scope_of(instance_key, element_instance_key);
-        if inner_key == 0 {
-            return None;
-        }
-        let container_key = self.scope_of(instance_key, inner_key);
-        if container_key == 0 {
-            return None;
-        }
-        let is_tool = self
-            .state
+        self.state
             .instances
-            .get(&instance_key)
-            .and_then(|i| i.adhoc_instances.get(&container_key))
-            .map(|a| a.active.contains(&element_instance_key))
-            .unwrap_or(false);
-        is_tool.then_some((container_key, inner_key))
+            .get(&instance_key)?
+            .adhoc_tool_container_of(element_instance_key)
     }
 
     /// Whether an ad-hoc tool's catalog entry propagates all child variables
@@ -4891,6 +5149,12 @@ fn adhoc_tool_activation_events(
     }
     events.push(activated);
     events
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Path ends read to find unsealed paths (#4798), for the scaling test.
+    pub(super) static PATH_END_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The postfix Zeebe appends to an ad-hoc sub-process id to form its
