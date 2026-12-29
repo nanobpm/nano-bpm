@@ -19,6 +19,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
+import { newestCreate } from "./lib-newest-create.mjs";
+import { stopChild } from "./lib-stop-child.mjs";
+
 const { values: opt } = parseArgs({
   options: {
     bin: { type: "string" },
@@ -168,6 +171,7 @@ async function run(mode) {
     let refused = 0;
     let unanswered = 0;
     const delays = [];
+    const creates = newestCreate();
     const creators = Array.from({ length: CLIENTS }, async (_, i) => {
       for (let n = 0; Date.now() < end; n++) {
         if (RATE > 0) {
@@ -175,12 +179,15 @@ async function run(mode) {
           if (due >= end) break;
           await sleep(Math.max(0, due - Date.now()));
         }
-        const r = await call(ports[(i + n) % NODES], "POST", "/v2/process-instances", {
+        const port = ports[(i + n) % NODES];
+        const r = await call(port, "POST", "/v2/process-instances", {
           processDefinitionId: "cost",
           variables: { order: `${i}-${n}`, amount: n },
         });
-        if (r.status === 200) created++;
-        else {
+        if (r.status === 200) {
+          created++;
+          creates.answered({ port, key: r.json?.processInstanceKey, from: performance.now() });
+        } else {
           refused++;
           await sleep(20);
         }
@@ -207,15 +214,11 @@ async function run(mode) {
       }
     });
     // Search delay: from the create's answer until a search finds the
-    // instance through the node that took the create.
+    // instance through the node that took the create. It samples the load's own
+    // creates: extra ones would grow with the speed of the searches.
     const probe = (async () => {
-      for (let n = 0; Date.now() < end; n++) {
-        const port = ports[n % NODES];
-        const made = await call(port, "POST", "/v2/process-instances", { processDefinitionId: "cost" });
-        const key = made.json?.processInstanceKey;
-        if (made.status !== 200) continue;
-        created++;
-        const from = performance.now();
+      for (let made = await creates.next(); made; made = await creates.next()) {
+        const { port, key, from } = made;
         for (;;) {
           const r = await call(port, "POST", "/v2/process-instances/search", {
             filter: { processInstanceKey: key },
@@ -235,7 +238,9 @@ async function run(mode) {
         await sleep(50);
       }
     })();
-    await Promise.all([...creators, ...workers, probe]);
+    await Promise.all(creators);
+    creates.end();
+    await Promise.all([...workers, probe]);
     const seconds = (Date.now() - start) / 1000;
     await sleep(3000); // let the projections finish what the load queued
     const after = servers.map((s) => usage(s.pid));
@@ -254,9 +259,7 @@ async function run(mode) {
       writtenKiBPerInstance: Number((sum("written") / 1024 / created).toFixed(1)),
     };
   } finally {
-    await Promise.all(
-      servers.map((s) => new Promise((ok) => (s.exitCode === null ? (s.on("exit", ok), s.kill("SIGKILL")) : ok()))),
-    );
+    await Promise.all(servers.map(stopChild));
     rmSync(dir, { recursive: true, force: true });
   }
 }

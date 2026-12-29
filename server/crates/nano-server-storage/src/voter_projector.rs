@@ -202,7 +202,6 @@ impl VoterProjector {
         let holds = |cursor, index| tap.is_held(index) && tap.pause_reached(cursor).is_some();
         for item in &self.pending {
             match item {
-                TapItem::Definitions(events) => batches.push(Arc::clone(events)),
                 TapItem::Adopted(index) => {
                     if let Some(needed) = index.filter(|_| *index > cursor) {
                         if holds(cursor, needed) {
@@ -263,6 +262,52 @@ mod tests {
             start_dispatch_rr: Default::default(),
             at_ms: index * 10,
         }])
+    }
+
+    /// Under Raft every partition takes its deployments through its own log
+    /// (#2284). An install outside the log is no committed entry, so no other
+    /// voter has it at the same index, no pause covers it and nothing bounds
+    /// it: it must never reach a voter's store.
+    #[test]
+    fn a_definition_installed_outside_the_log_never_reaches_the_store() {
+        use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+        let process = ProcessBuilder::new("p")
+            .start_event("start")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .expect("valid process");
+        let deployed = Engine::new()
+            .apply_command(Command::DeployProcess(process))
+            .expect("deploys");
+        for paused in [false, true] {
+            let mut journal = crate::journal::Journal::in_memory_partition(1);
+            let tap = Arc::new(VoterTap::new(100));
+            journal.set_voter_tap(Arc::clone(&tap));
+            let mut p = VoterProjector::new(store()).expect("opens");
+            if paused {
+                tap.push_entry(
+                    None,
+                    1,
+                    Arc::new(vec![Event::ExportingPhaseSet {
+                        phase: ExportingPhase::Paused,
+                        revision: 7,
+                    }]),
+                );
+                assert_eq!(step(&mut p, &tap), 1);
+            }
+            let before = p.store().exported_position();
+            journal.install_deployment(&deployed).expect("installs");
+            journal
+                .install_deployment_if_newer(&deployed)
+                .expect("installs");
+            let _ = journal
+                .install_deployment_durable(&deployed)
+                .expect("installs");
+            step(&mut p, &tap);
+            assert_eq!(p.store().exported_position(), before, "paused: {paused}");
+        }
     }
 
     fn step(p: &mut VoterProjector, tap: &VoterTap) -> usize {

@@ -245,6 +245,8 @@ turns it on. How it works:
 - A read goes to this node if its stores of all partitions are proven current for that read, else to a peer, else it is refused with 503.
   Audit reads keep their old routing: refused commands are audited outside the log, on one node.
 - An empty store is filled from a copy, not from the log, so that dates taken from a node's clock are the same everywhere.
+  An owner that had to rebuild its store from log entries without an instant (an earlier release wrote them) needs a copy too.
+- Only entries of the partition's log reach a voter's store. Under Raft that includes every deployment.
 - A hard exporting pause stops the projection on every voter, as it stops the exporters. The store records the pause and
   the last entry before it, because a snapshot taken during the pause does not say when it began.
 - The projection has its own bounded queue and thread, so it never delays a commit. Log cleanup waits for it up to

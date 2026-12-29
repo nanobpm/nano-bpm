@@ -33,8 +33,6 @@ pub enum TapItem {
     /// never applied here, so no projection can follow from the log.
     /// `None`: the snapshot holds no applied entry.
     Adopted(Option<u64>),
-    /// Definitions installed outside the partition's log.
-    Definitions(Arc<Vec<Event>>),
 }
 
 /// The exporting-phase changes in `events`, in order, each with the revision
@@ -316,8 +314,8 @@ impl VoterTap {
             events,
         }));
         while q.events > self.limit && q.items.len() > 1 {
-            // Only entries go: a lost one shows as a gap, a lost definition
-            // or adoption would not.
+            // Only entries go: a lost one shows as a gap, a lost
+            // adoption would not.
             let Some(oldest) = q.items.iter().position(|i| matches!(i, TapItem::Entry(_))) else {
                 break;
             };
@@ -349,7 +347,7 @@ impl VoterTap {
             }
             on_gap = Some(watch.on_gap);
         }
-        q.items.retain(|i| matches!(i, TapItem::Definitions(_)));
+        q.items.clear();
         q.events = 0;
         q.items.push_back(TapItem::Adopted(index));
         drop(q);
@@ -357,17 +355,6 @@ impl VoterTap {
         if let Some(on_gap) = on_gap {
             on_gap();
         }
-    }
-
-    /// Queues definitions installed outside the log.
-    pub fn push_definitions(&self, events: Arc<Vec<Event>>) {
-        let mut q = self.lock();
-        if q.closed || q.watch.is_some() || events.is_empty() {
-            return;
-        }
-        q.items.push_back(TapItem::Definitions(events));
-        drop(q);
-        self.ready.notify_one();
     }
 
     /// Takes up to `max_events` events' worth of items (at least one item),
@@ -432,7 +419,6 @@ mod tests {
             .map(|i| match i {
                 TapItem::Entry(e) => e.index,
                 TapItem::Adopted(i) => i.unwrap_or(0),
-                TapItem::Definitions(_) => 0,
             })
             .collect()
     }
@@ -569,20 +555,6 @@ mod tests {
         let items = tap.take(100, Duration::ZERO);
         assert!(matches!(items[0], TapItem::Adopted(Some(9))));
         assert_eq!(indices(&items), [9, 10]);
-    }
-
-    #[test]
-    fn definitions_survive_the_bound_and_an_adoption() {
-        let tap = VoterTap::new(2);
-        tap.push_definitions(events(1));
-        for i in 1..=5u64 {
-            tap.push_entry(Some(i - 1), i, events(2));
-        }
-        tap.push_adopted(Some(5), ExportingPhase::Exporting, 0);
-        let items = tap.take(100, Duration::ZERO);
-        assert!(matches!(items[0], TapItem::Definitions(_)));
-        assert!(matches!(items[1], TapItem::Adopted(Some(5))));
-        assert_eq!(items.len(), 2);
     }
 
     #[test]

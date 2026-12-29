@@ -3012,7 +3012,6 @@ impl Journal {
         events: &[Event],
     ) -> Result<InstallReceipt, EngineError> {
         self.admit_write()?;
-        self.tap_definitions(events);
         Ok(self.engine.install_deployment_receipt(events))
     }
 
@@ -3027,7 +3026,6 @@ impl Journal {
     /// Refused on a fenced journal (#2447): the partition is out of service.
     pub fn install_deployment_if_newer(&mut self, events: &[Event]) -> Result<(), EngineError> {
         self.admit_write()?;
-        self.tap_definitions(events);
         self.engine.install_deployment_if_newer(events);
         Ok(())
     }
@@ -3083,7 +3081,6 @@ impl Journal {
         operation_reference: Option<i64>,
     ) -> Result<(Commit, InstallReceipt), EngineError> {
         self.admit_write()?;
-        self.tap_definitions(events);
         let receipt = self.engine.install_deployment_receipt(events);
         let deployed: Vec<Event> = events
             .iter()
@@ -5841,14 +5838,6 @@ impl Journal {
     /// The voter projection fed by this journal, if any.
     pub fn voter_tap(&self) -> Option<Arc<crate::voter_tap::VoterTap>> {
         self.voter_tap.clone()
-    }
-
-    /// Definitions installed outside the partition's log (#2224) reach the
-    /// voter's projection too: its rows join to them.
-    fn tap_definitions(&self, events: &[Event]) {
-        if let Some(tap) = &self.voter_tap {
-            tap.push_definitions(Arc::new(events.to_vec()));
-        }
     }
 
     /// Arms entry-level atomicity for one committed Raft entry (#1405): until

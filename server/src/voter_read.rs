@@ -366,7 +366,8 @@ fn remove_files(dir: &Path, matches: impl Fn(&str) -> bool) {
 }
 
 /// Whether the owned shard of `p` was rebuilt without the history that had
-/// been compacted out of the journal, so only another voter still has it.
+/// been compacted out of the journal, or without its original dates, so only
+/// another voter still has them.
 /// With `accept_loss` the operator takes the store as it is, for good.
 fn misses_history(p: u64, store: &ReadStore, accept_loss: bool) -> bool {
     let incomplete = store.history_incomplete().unwrap_or_else(|e| {
@@ -380,14 +381,14 @@ fn misses_history(p: u64, store: &ReadStore, accept_loss: bool) -> bool {
         tracing::warn!(
             partition = p,
             "NANOBPMN_READ_MODEL_LOSSY_REBUILD is set: this node's rebuilt read model counts as \
-             complete although finished history may be missing from it (#4603)"
+             complete although finished history may be missing from it or have new dates (#4603)"
         );
         return false;
     }
     tracing::warn!(
         partition = p,
-        "this node's own read model was rebuilt without the finished history that was compacted \
-         out of the journal; it is replaced by a copy of a complete voter's (#4603)"
+        "this node's own read model was rebuilt from a journal without all finished history or \
+         its dates; it is replaced by a copy of a complete voter's (#4603)"
     );
     true
 }

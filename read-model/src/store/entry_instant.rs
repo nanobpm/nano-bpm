@@ -100,6 +100,21 @@ pub(super) fn entry_instants(events: &[&Event], fallback: u64) -> Vec<u64> {
     instants
 }
 
+/// Whether `events` hold records of a Raft entry without an instant: a journal
+/// an earlier release wrote. Projecting them takes their dates from this
+/// node's clock, so the result differs from a store that projected them before.
+pub fn has_undated_entry(events: &[&Event]) -> bool {
+    let mut records = false;
+    for event in events {
+        match event {
+            Event::RaftEntryApplied { at_ms: 0, .. } if records => return true,
+            Event::RaftEntryApplied { .. } => records = false,
+            _ => records = true,
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

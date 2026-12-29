@@ -5838,6 +5838,7 @@ pub fn catch_up_shard(
             // it, as [`rebuild_from_surviving_tail`] does.
             if exported == 0 && route == TailRoute::Local {
                 shard.retract_replayed_history(surviving.iter().copied())?;
+                mark_undated_replay(shard, surviving)?;
             }
             // A store migrated from before `event_waits` (schema v9) has no rows
             // for waits armed before the upgrade: backfill them from the engine
@@ -6618,6 +6619,20 @@ fn reseed_from_engine_state(
     Ok(())
 }
 
+/// #4603: an empty store that replays entries without an instant dates them
+/// with this node's clock. Another voter's store has the original dates, so
+/// this one must not answer as its equal before it is replaced by a copy.
+/// Written before the replay, so no crash can lose it.
+fn mark_undated_replay(
+    shard: &crate::readstore::ReadStore,
+    replayed: &[&Event],
+) -> rusqlite::Result<()> {
+    if crate::readstore::has_undated_entry(replayed) {
+        shard.set_history_incomplete(true)?;
+    }
+    Ok(())
+}
+
 /// Resets a shard and rebuilds it from just the surviving tail. Because
 /// `exported_position` is an ABSOLUTE event index (compared against the
 /// compaction `floor` on every boot), the cursor is advanced to `floor` before
@@ -6635,6 +6650,7 @@ fn rebuild_from_surviving_tail(
     // #4534 review: the archived history of the instances the tail creates is
     // retracted, whatever the floor: the tail rebuilds them in full.
     shard.reset_for_replay(surviving.iter().copied())?;
+    mark_undated_replay(shard, surviving)?;
     if floor > 0 {
         // #2291 review: the compacted prefix is not replayed, so instances
         // created below the floor may be missing from every store; the
@@ -12871,6 +12887,50 @@ pub(crate) mod tests {
         rebuild_from_surviving_tail(&store, 2, &[&created], "tail only").unwrap();
         assert!(store.history_incomplete().unwrap(), "rebuilt from the tail");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4603: a journal an earlier release wrote does not say when its Raft
+    /// entries happened. A replay from its start dates them with the current
+    /// clock, so the store no longer agrees with another voter's.
+    #[test]
+    fn a_replay_that_cannot_date_its_entries_needs_another_voters_store() {
+        use crate::readstore::ReadStore;
+
+        let entry = |at_ms| Event::RaftEntryApplied {
+            index: 1,
+            raft_state: String::new(),
+            start_dispatch_rr: 0,
+            at_ms,
+        };
+        let created = created_with_x(1);
+        let paused = Event::ExportingPhaseSet {
+            phase: nanobpmn_engine_core::ExportingPhase::Paused,
+            revision: 7,
+        };
+        let (dated, undated) = (entry(5), entry(0));
+        for (journal, lost) in [
+            (vec![&created, &dated], false),
+            (vec![&created, &undated], true),
+            // Left to the exporter's pause gate instead of projected here.
+            (vec![&created, &undated, &paused, &dated], true),
+            // Nothing in the entry takes a date.
+            (vec![&undated, &created, &dated], false),
+        ] {
+            let store = ReadStore::open(None).unwrap();
+            catch_up_shard(&store, 0, &journal, None, TailRoute::Local).unwrap();
+            assert_eq!(store.history_incomplete().unwrap(), lost, "{journal:?}");
+
+            let store = ReadStore::open(None).unwrap();
+            rebuild_from_surviving_tail(&store, 0, &journal, "whole journal").unwrap();
+            assert_eq!(store.history_incomplete().unwrap(), lost, "{journal:?}");
+        }
+
+        // An upgraded store that lost nothing continues where it was.
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created, &undated]).unwrap();
+        let journal = [&created, &undated, &created, &undated];
+        catch_up_shard(&store, 0, &journal, None, TailRoute::Local).unwrap();
+        assert!(!store.history_incomplete().unwrap());
     }
 
     #[test]

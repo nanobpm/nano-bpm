@@ -40,6 +40,7 @@ mod cold_jobs_latency_tests;
 #[cfg(test)]
 mod cold_jobs_tests;
 mod entry_instant;
+pub use entry_instant::has_undated_entry;
 mod export_window;
 mod open_waits;
 #[cfg(test)]
@@ -1657,11 +1658,9 @@ const CORRELATION_GC_FLOOR_PREFIX: &str = "correlation_gc_floor:";
 /// no engine snapshot to reseed from (#2291 review): live instances created
 /// below the compaction floor may then be absent from every store, so absence
 /// proves nothing. Sticky: [`read_correlation_gc_floors`] reports `None`.
-/// `meta` key: set while this store may miss finished history, because it was
-/// rebuilt without the events that were compacted out of the journal (#4603).
-const HISTORY_INCOMPLETE: &str = "history_incomplete";
-
 const CORRELATION_GC_DISABLED: &str = "correlation_gc_disabled";
+/// `meta` key: see [`ReadStore::set_history_incomplete`].
+const HISTORY_INCOMPLETE: &str = "history_incomplete";
 
 /// Records, once per archive, the per-partition GC floor (see
 /// [`above_correlation_gc_floor`]): every correlation row already archived
@@ -8967,9 +8966,11 @@ impl ReadStore {
         Ok(())
     }
 
-    /// Records whether this store may miss finished history: a rebuild that
-    /// could not replay the compacted part of the journal restores only what
-    /// the engine and the archive still hold (#4603). A reset clears it.
+    /// Records whether this store's history may be wrong: a rebuild that could
+    /// not replay the compacted part of the journal restores only what the
+    /// engine and the archive still hold, and one that replayed entries
+    /// without an instant has other dates than before (#4603). A reset clears
+    /// it.
     pub fn set_history_incomplete(&self, incomplete: bool) -> rusqlite::Result<()> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());

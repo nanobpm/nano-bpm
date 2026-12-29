@@ -10,6 +10,9 @@ Measured on 2026-12-28 with `scripts/voter-read-model-cost.mjs`.
 - Each instance has one service task, and is created, worked on and completed over REST. Each run takes 40 seconds.
 - The machine was shared: another test run was active, and the load average was between 5 and 16. Read the numbers
   as a direction, not as capacity. **Measure again on three separate machines before changing the default.**
+- **These runs used an earlier version of the script**, whose search probes created instances of their own, without
+  variables and on top of the asked rate: 12 to 18 per `owner` run and 90 to 103 per `voters` run at the asked rate.
+  The probes now sample the load's own creates. The numbers were not measured again since.
 
 ## Same work: 40 creates per second asked, 2 runs each
 

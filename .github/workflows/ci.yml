@@ -497,6 +497,8 @@ jobs:
         run: |
           node --test scripts/main-rs-line-ratchet.test.mjs
           node scripts/main-rs-line-ratchet.mjs
+      - name: Voter read model cost script (#4603)
+        run: node --test scripts/voter-read-model-cost.test.mjs
       - name: Spaced checkout path guard (#1716)
         run: ./scripts/spaced-path-guard.sh
         env:
