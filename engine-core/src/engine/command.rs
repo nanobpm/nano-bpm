@@ -6875,6 +6875,7 @@ impl Engine {
                 }
             }
 
+            self.seal_adhoc_paths_before_sweep(log, instance_key, scope);
             self.emit(
                 log,
                 Event::ElementCompleted {

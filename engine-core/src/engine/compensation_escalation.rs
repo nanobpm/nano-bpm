@@ -679,10 +679,40 @@ impl Engine {
         else {
             return;
         };
+        self.seal_adhoc_paths_around(log, queue, instance_key, scope);
+    }
+
+    /// Before the drain sweep, which completes a sub-process without a step,
+    /// completes one in `scope`: as [`Self::seal_adhoc_paths_before`], so that
+    /// the sub-process is recorded after the paths that ended before it. The
+    /// sweep only runs with no step queued.
+    pub(super) fn seal_adhoc_paths_before_sweep(
+        &mut self,
+        log: &mut Vec<Event>,
+        instance_key: Key,
+        scope: Key,
+    ) {
+        if self.event_subprocess_enclosing_compensation_active() {
+            self.seal_adhoc_paths_around(log, &VecDeque::new(), instance_key, scope);
+        }
+    }
+
+    /// Seals all finished paths of the ad-hoc container around `scope`, when
+    /// `scope` is an event sub-process with a throw that needs them.
+    fn seal_adhoc_paths_around(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &VecDeque<Step>,
+        instance_key: Key,
+        scope: Key,
+    ) {
         let container_key = self.scope_of(instance_key, scope);
-        if instance.adhoc_instances.contains_key(&container_key)
-            && self.is_enclosing_compensating_event_subprocess(instance_key, scope)
-        {
+        let in_container = self
+            .state
+            .instances
+            .get(&instance_key)
+            .is_some_and(|i| i.adhoc_instances.contains_key(&container_key));
+        if in_container && self.is_enclosing_compensating_event_subprocess(instance_key, scope) {
             self.seal_adhoc_paths(log, queue, instance_key, container_key, usize::MAX);
         }
     }
@@ -757,7 +787,13 @@ impl Engine {
     }
 
     /// Records the scope subscriptions of the finished, unsealed paths among the
-    /// container's `recent` newest path ends. A path whose next tool is still queued has not finished.
+    /// container's `recent` newest path ends.
+    ///
+    /// Paths that ended before the capability was active are unsealed and may
+    /// be older than `recent`, and must be recorded first. They exist only
+    /// while the container has no subscription recorded: recording the first
+    /// one records them all. So that one reads the whole history, and later
+    /// ones only `recent`, until a throw has taken every subscription.
     fn seal_adhoc_paths(
         &mut self,
         log: &mut Vec<Event>,
@@ -766,16 +802,38 @@ impl Engine {
         container_key: Key,
         recent: usize,
     ) {
-        for event in self.adhoc_recent_path_seal_events(instance_key, container_key, recent) {
-            let continues = matches!(&event, Event::CompensationSubscriptionCreated {
+        let mut seals = self.finished_path_seals(queue, instance_key, container_key, recent);
+        let caught_up = self
+            .state
+            .instances
+            .get(&instance_key)
+            .is_some_and(|i| i.compensable.has_scope(container_key));
+        if !seals.is_empty() && !caught_up && recent < usize::MAX {
+            seals = self.finished_path_seals(queue, instance_key, container_key, usize::MAX);
+        }
+        for event in seals {
+            self.emit(log, event);
+        }
+    }
+
+    /// [`Self::adhoc_recent_path_seal_events`] without the paths whose next
+    /// tool is still queued: those have not finished.
+    fn finished_path_seals(
+        &self,
+        queue: &VecDeque<Step>,
+        instance_key: Key,
+        container_key: Key,
+        recent: usize,
+    ) -> Vec<Event> {
+        let mut seals = self.adhoc_recent_path_seal_events(instance_key, container_key, recent);
+        seals.retain(|event| {
+            !matches!(event, Event::CompensationSubscriptionCreated {
                     element_instance_key, ..
                 } if queue.iter().any(|s| matches!(s, Step::ActivateAdHocTool {
                     path_root: Some(root), ..
-                } if *root == *element_instance_key)));
-            if !continues {
-                self.emit(log, event);
-            }
-        }
+                } if *root == *element_instance_key)))
+        });
+        seals
     }
 }
 

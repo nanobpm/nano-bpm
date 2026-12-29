@@ -391,6 +391,46 @@ fn an_earlier_path_keeps_its_place_across_the_activation() {
     assert_eq!(triggered(&run), [["undo-A", "undo-C"]]);
 }
 
+/// The same when the event sub-process completes a sub-process, which the drain
+/// sweep does without a step of its own.
+#[test]
+fn an_earlier_path_keeps_its_place_before_a_swept_sub_process() {
+    let body = sub_process("S", &["C"], &compensable("C")) + THROW + &flow("S", "undo");
+    let esp = esp("esp", false, NON_INTERRUPTING_SIGNAL, "S", &body).replace(
+        r#"sourceRef="S" targetRef="esp-e""#,
+        r#"sourceRef="undo" targetRef="esp-e""#,
+    );
+    let mut run = start_gated(&holding_adhoc(&esp));
+    run.signal();
+    run.complete("A");
+    // `C` completes inside `S`, so only the sweep works in the event sub-process.
+    activate(&mut run);
+    run.complete("C");
+    assert_eq!(triggered(&run), [["undo-A", "undo-C"]]);
+}
+
+/// Paths that finished before the activation are recorded ahead of the first
+/// one that finishes after it, while the container stays open.
+#[test]
+fn paths_finished_across_the_activation_keep_their_order() {
+    let inner = ["A", "B", "C", "D", "E"].map(compensable).concat()
+        + &job_task("hold")
+        + &throwing_esp(false);
+    let host = adhoc(&declarative(r#"["A","B","C","D","E","hold"]"#), &inner);
+    let mut run = start_gated(&host);
+    for job in ["A", "B", "C"] {
+        run.complete(job);
+    }
+    activate(&mut run);
+    run.complete("D");
+    run.complete("E");
+    run.signal();
+    assert_eq!(
+        triggered(&run),
+        [["undo-A", "undo-B", "undo-C", "undo-D", "undo-E"]]
+    );
+}
+
 /// Recording a path as it ends reads only the new path ends, not the
 /// container's history: `n` one-tool turns cost `O(n)`.
 #[test]
