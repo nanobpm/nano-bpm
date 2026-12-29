@@ -7276,10 +7276,14 @@ fn a_cluster_adopts_its_layout_across_a_real_rolling_upgrade() {
     deploy_resource(&c, OBSERVER, "parked.bpmn", &parked_bpmn("parked"));
     let mut keys = create_on_every_partition(&c, OBSERVER, "parked");
 
-    for id in 0..members {
+    // The observer goes first: it does not hold back a capability latch, so once
+    // every voter is new, an old observer can be refused until it is upgraded
+    // (`envelope_gate_agrees_with_admission_on_observers` in `peer.rs`).
+    let order = [OBSERVER, 0, 1, 2];
+    for (upgraded, id) in order.into_iter().enumerate() {
         c.kill(id);
         // No member may make a layout while another runs the old release.
-        for j in 0..id {
+        for &j in &order[..upgraded] {
             let file = layout_file(&c, j).expect("an upgraded member has a layout file");
             assert!(
                 file["record"].is_null() && file["layout"].is_null(),

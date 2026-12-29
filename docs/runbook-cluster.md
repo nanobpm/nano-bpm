@@ -186,6 +186,10 @@ have not checked.
    you expect with `c8ctl nano status` on that machine.
 5. Repeat steps 2 to 4 on the next machine.
 
+If the cluster has [observers](adr/0072-observer-nodes.md), upgrade them first. Once
+all voting nodes run the new release, they can refuse an observer that runs the old
+one. It then answers with old data, and creates sent to it fail, until you upgrade it.
+
 To go up several releases, finish all three machines on one release before you start
 the next. Repeat the whole procedure, including the checks, for each release.
 
