@@ -198,13 +198,13 @@ async fn observer_learner_is_read_by_the_fan_out() {
         .map(|p| crate::test_peer_url::peer_url(*p))
         .collect();
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 3,
             replication_factor: 3,
             observers: vec![OBSERVER],
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()

@@ -14,6 +14,7 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use nano_server_runtime::cluster_layout::StartDecision;
 use nano_server_storage::basecopy_transfer::write_atomic_proven;
 use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{
@@ -37,6 +38,10 @@ type StoreResult<T> = Result<T, StorageError<NodeId>>;
 #[serde(rename_all = "camelCase", bound = "")]
 struct Doc {
     format: u32,
+    /// The data directory this file was made in (`node-identity.json`). The vote
+    /// and the log are of that member alone, while the record names all members,
+    /// so only this says whose file it is.
+    directory_id: String,
     /// What this member agreed to form the group with. Written once, never
     /// replaced: that is what keeps a second group from forming.
     record: Option<Genesis>,
@@ -49,10 +54,11 @@ struct Doc {
     layout: Option<ClusterLayout>,
 }
 
-impl Default for Doc {
-    fn default() -> Self {
+impl Doc {
+    fn new(directory_id: &str) -> Self {
         Self {
             format: FORMAT,
+            directory_id: directory_id.into(),
             record: None,
             vote: None,
             log: Vec::new(),
@@ -62,9 +68,7 @@ impl Default for Doc {
             layout: None,
         }
     }
-}
 
-impl Doc {
     fn is_started(&self) -> bool {
         !self.log.is_empty() || self.purged.is_some() || self.applied.is_some()
     }
@@ -92,19 +96,20 @@ fn is_genesis(entry: &Entry<LayoutConfig>) -> bool {
 }
 
 impl LayoutStore {
-    /// Creates the empty layout file in `dir`, unless there is one. It marks a
-    /// data directory that takes part in forming a layout group.
-    pub fn create(dir: &Path) -> Result<(), String> {
-        if Self::open(dir)?.is_some() {
-            return Ok(());
+    /// Creates the empty layout file of the data directory `directory_id` in
+    /// `dir`, unless there is one.
+    pub fn create(dir: &Path, directory_id: &str) -> Result<(), String> {
+        if let Some(store) = Self::open(dir)? {
+            return store.check_owner(Some(directory_id));
         }
-        write_doc(dir, &Doc::default())
+        write_doc(dir, &Doc::new(directory_id))
             .map_err(|e| format!("cannot write {}: {e}", dir.join(LAYOUT_FILE).display()))
     }
 
     /// Opens the layout file in `dir`, or `None` when there is none. An
     /// unreadable file is an error: without its vote this member could vote
-    /// twice in one term.
+    /// twice in one term. So is a layout this release cannot run on
+    /// (ADR 0076 section 7).
     pub fn open(dir: &Path) -> Result<Option<Self>, String> {
         let path = dir.join(LAYOUT_FILE);
         let unusable = |e: &dyn std::fmt::Display| {
@@ -139,11 +144,41 @@ impl LayoutStore {
             ));
         }
         let doc: Doc = serde_json::from_slice(&bytes).map_err(|e| unusable(&e))?;
+        if let Some(layout) = &doc.layout {
+            let reason = match layout.start_decision() {
+                StartDecision::Run => None,
+                StartDecision::RefuseGeneration => Some("it was made by a forced recovery"),
+                StartDecision::RefuseChangedLayout => Some("it was changed"),
+                StartDecision::RefuseExclusion => Some("it excludes a member"),
+            };
+            if let Some(reason) = reason {
+                return Err(format!(
+                    "this release cannot run on the cluster layout in {} (generation {}, version \
+                     {}): {reason}. Start this node with the release that wrote it",
+                    path.display(),
+                    layout.generation,
+                    layout.version
+                ));
+            }
+        }
         Ok(Some(Self(Arc::new(Shared {
             dir: dir.to_path_buf(),
             writer: Mutex::new(false),
             doc: Mutex::new(Arc::new(doc)),
         }))))
+    }
+
+    /// Refuses the file of another data directory than `directory_id`. With the
+    /// vote of another member this one could vote twice in one term.
+    pub fn check_owner(&self, directory_id: Option<&str>) -> Result<(), String> {
+        if directory_id == Some(self.doc().directory_id.as_str()) {
+            return Ok(());
+        }
+        Err(format!(
+            "the cluster layout ({}) does not belong to the identity of this data directory \
+             (node-identity.json). Restore both files from the same backup of this node",
+            self.0.dir.join(LAYOUT_FILE).display()
+        ))
     }
 
     fn doc(&self) -> Arc<Doc> {
@@ -245,6 +280,14 @@ impl LayoutStore {
     #[cfg(test)]
     pub(super) fn log_len(&self) -> usize {
         self.doc().log.len()
+    }
+
+    /// The layout this member takes its placement from: the committed one, or
+    /// before that the one it agreed to, which is the same.
+    pub fn placement(&self) -> Option<ClusterLayout> {
+        let doc = self.doc();
+        let agreed = || doc.record.as_ref().and_then(Genesis::layout);
+        doc.layout.clone().or_else(agreed)
     }
 
     /// The committed layout, as far as this member has applied the log.
@@ -460,7 +503,7 @@ mod tests {
     impl StoreBuilder<LayoutConfig, LayoutStore, LayoutStore, tempfile::TempDir> for Builder {
         async fn build(&self) -> StoreResult<(tempfile::TempDir, LayoutStore, LayoutStore)> {
             let dir = tempfile::tempdir().unwrap();
-            LayoutStore::create(dir.path()).unwrap();
+            LayoutStore::create(dir.path(), "dir-1").unwrap();
             let store = LayoutStore::open(dir.path()).unwrap().unwrap();
             Ok((dir, store.clone(), store))
         }
@@ -476,17 +519,20 @@ mod tests {
     async fn a_reopened_store_has_everything_and_keeps_the_first_record() {
         let dir = tempfile::tempdir().unwrap();
         assert!(LayoutStore::open(dir.path()).unwrap().is_none());
-        LayoutStore::create(dir.path()).unwrap();
+        LayoutStore::create(dir.path(), "dir-1").unwrap();
         let mut store = LayoutStore::open(dir.path()).unwrap().unwrap();
         let first = super::super::tests::record(3);
         store.agree(first.clone()).await.unwrap();
         store.agree(super::super::tests::record(5)).await.unwrap();
         store.save_vote(&Vote::new(4, 1)).await.unwrap();
         // Creating it again must not empty it.
-        LayoutStore::create(dir.path()).unwrap();
+        LayoutStore::create(dir.path(), "dir-1").unwrap();
         let mut again = LayoutStore::open(dir.path()).unwrap().unwrap();
         assert_eq!(again.record(), Some(first));
         assert_eq!(again.read_vote().await.unwrap(), Some(Vote::new(4, 1)));
+        again.check_owner(Some("dir-1")).unwrap();
+        again.check_owner(None).unwrap_err();
+        LayoutStore::create(dir.path(), "dir-0").unwrap_err();
     }
 
     #[test]
@@ -496,7 +542,7 @@ mod tests {
         for bad in ["", "{", r#"{"format":1}"#, r#"{"format":2}"#] {
             std::fs::write(&path, bad).unwrap();
             assert!(LayoutStore::open(dir.path()).is_err(), "{bad}");
-            assert!(LayoutStore::create(dir.path()).is_err(), "{bad}");
+            assert!(LayoutStore::create(dir.path(), "dir-1").is_err(), "{bad}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         }
     }
@@ -507,7 +553,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir(&data).unwrap();
-        LayoutStore::create(&data).unwrap();
+        LayoutStore::create(&data, "dir-1").unwrap();
         let mut store = LayoutStore::open(&data).unwrap().unwrap();
         std::fs::remove_dir_all(&data).unwrap();
         store.save_vote(&Vote::new(1, 0)).await.unwrap_err();
@@ -520,7 +566,7 @@ mod tests {
     #[tokio::test]
     async fn an_unproven_filesystem_refuses_the_vote() {
         let dir = tempfile::tempdir().unwrap();
-        LayoutStore::create(dir.path()).unwrap();
+        LayoutStore::create(dir.path(), "dir-1").unwrap();
         let mut store = LayoutStore::open(dir.path()).unwrap().unwrap();
         let _unproven = nano_server_storage::durable_fs::sync_fault::unproven(dir.path());
         store.save_vote(&Vote::new(1, 0)).await.unwrap_err();

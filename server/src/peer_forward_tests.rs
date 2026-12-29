@@ -85,7 +85,7 @@ async fn peer_link_correlates_concurrent_requests() {
 async fn peer_set_dials_lazily_and_forwards() {
     let peer_base = serve_peer().await;
     // Node 0 of a 2-node cluster; node 1 is the served peer.
-    let topology = crate::cluster::Topology {
+    let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://self-unused".to_string(), peer_base],
         // Must match the served peer's partition count: a mismatch is refused
@@ -93,7 +93,7 @@ async fn peer_set_dials_lazily_and_forwards() {
         num_partitions: 1,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let peers = PeerSet::new(topology);
     assert!(peers.has_peers());
 
@@ -114,13 +114,13 @@ async fn peer_set_dials_lazily_and_forwards() {
 /// publish handler therefore leads every target partition, which is exactly
 /// what a scoped-vs-unscoped `PublishMessage` is asserted against.
 async fn serve_multi_partition_peer(num_partitions: u64) -> String {
-    let topology = crate::cluster::Topology {
+    let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".to_string()],
         num_partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<crate::Journal> = topology
         .local_partitions()
         .iter()
@@ -256,13 +256,13 @@ async fn forwarded_publish_persists_operation_reference_on_the_peer() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = crate::cluster::Topology {
+    let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
     let (writer, recovery) =
@@ -422,13 +422,13 @@ async fn forwarded_create_persists_operation_reference_on_the_peer() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = crate::cluster::Topology {
+    let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
     let (writer, recovery) =
@@ -595,13 +595,13 @@ async fn unreachable_peer() -> String {
 
 fn cluster_topology(peers: Vec<String>) -> crate::cluster::Topology {
     let n = peers.len() as u64;
-    crate::cluster::Topology {
+    crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers,
         num_partitions: n,
         replication_factor: 1,
         observers: Vec::new(),
-    }
+    })
 }
 
 fn create_var(name: &str) -> nanobpmn_engine_core::Command {
@@ -714,13 +714,13 @@ async fn cluster_variable_write_rejected_for_unreachable_peer() {
 async fn serve_peer_lenient(lenient: bool) -> String {
     let server = crate::build_server_in_memory(
         vec![crate::Journal::in_memory()],
-        crate::cluster::Topology {
+        crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
             node_id: 0,
             peers: vec!["http://self-unused".into(), "http://other-unused".into()],
             num_partitions: 1,
             replication_factor: 1,
             observers: Vec::new(),
-        },
+        }),
     );
     for handle in server.engine.all() {
         handle
@@ -1068,13 +1068,13 @@ async fn cross_node_publish_forwards_one_message_key_to_every_peer() {
     // it can deploy and place instances without dialling anyone); the gateway
     // still addresses node 0 for partition 0 and node 1 for partition 1, and
     // each peer applies only the partitions that send scopes it to.
-    let standalone = crate::cluster::Topology {
+    let standalone = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://self".into()],
         num_partitions: 3,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let (n0_base, _n0) = serve_cluster_node(standalone.clone(), 0).await;
     let (n1_base, n1) = serve_cluster_node(standalone, 0).await;
 
@@ -1116,13 +1116,11 @@ async fn cross_node_publish_forwards_one_message_key_to_every_peer() {
     assert_eq!(res.status, 200, "{res:?}");
 
     // The gateway owns only partition 2: neither target partition.
-    let gateway = crate::build_server_in_memory(
-        vec![crate::Journal::in_memory_partition(2)],
-        crate::cluster::Topology {
-            node_id: 2,
-            ..cluster_topology(vec![n0_base, n1_base, "http://self-unused".into()])
-        },
-    );
+    let gateway = crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(2)], {
+        let mut topology = cluster_topology(vec![n0_base, n1_base, "http://self-unused".into()]);
+        topology.node_id = 2;
+        topology
+    });
     let mut request = crate::models::MessagePublicationRequest::new("order-placed".to_string());
     request.correlation_key = Some(order_id);
     let resp = gateway
@@ -1171,13 +1169,13 @@ async fn forwarded_instance_mutations_persist_operation_reference_on_the_peer() 
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = crate::cluster::Topology {
+    let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
     let (writer, recovery) =
@@ -1332,13 +1330,13 @@ async fn forwarded_instance_mutations_persist_operation_reference_on_the_peer() 
 /// and returns its base URL, its server and the definition key (#2179).
 async fn serve_definition_owner(advertise: bool) -> (String, crate::ServerImpl, u64) {
     use nanobpmn_engine_core::ProcessBuilder;
-    let standalone = crate::cluster::Topology {
+    let standalone = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://self".into()],
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let (base, owner) = serve_cluster_node(standalone, 0).await;
     owner
         .advertise_cluster_features
@@ -1381,13 +1379,11 @@ async fn serve_definition_owner(advertise: bool) -> (String, crate::ServerImpl, 
 
 /// A gateway (node 1) that does not own partition 0, wired to `owner_base`.
 fn non_owner_gateway(owner_base: String) -> crate::ServerImpl {
-    crate::build_server_in_memory(
-        vec![crate::Journal::in_memory_partition(1)],
-        crate::cluster::Topology {
-            node_id: 1,
-            ..cluster_topology(vec![owner_base, "http://self-unused".into()])
-        },
-    )
+    crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(1)], {
+        let mut topology = cluster_topology(vec![owner_base, "http://self-unused".into()]);
+        topology.node_id = 1;
+        topology
+    })
 }
 
 async fn owner_revision(owner: &crate::ServerImpl, key: u64) -> u64 {

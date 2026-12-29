@@ -599,7 +599,7 @@ async fn rf3_partition_zero_only_restart_keeps_the_staging_latch() {
         engine.deployment_install_staging_ever_used(),
         "the replicated latch survives the restart"
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -608,7 +608,7 @@ async fn rf3_partition_zero_only_restart_keeps_the_staging_latch() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let mut journal = Journal::in_memory_partition(0);
     journal
         .restore_engine_from_snapshot(engine.snapshot())

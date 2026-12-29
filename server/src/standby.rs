@@ -130,9 +130,7 @@ static OUTBOX: OnceLock<PathBuf> = OnceLock::new();
 
 /// Gathers the standby-source inputs from the environment and plans the
 /// source listener; a misconfiguration refuses to start (exit 2).
-pub(crate) fn source_plan_or_exit(partitions: usize, journal: Option<&Path>) -> Option<SourcePlan> {
-    let single_node =
-        crate::cluster::Topology::try_from_env(partitions as u64).is_ok_and(|t| t.is_single_node());
+pub(crate) fn source_plan_or_exit(single_node: bool, journal: Option<&Path>) -> Option<SourcePlan> {
     let plan = crate::falcon::internal_addr_from_env()
         .and_then(|addr| plan_source(single_node, addr, journal));
     match plan {
