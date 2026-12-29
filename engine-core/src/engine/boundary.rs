@@ -814,7 +814,7 @@ impl Engine {
         // there is no container state yet, or the container is completing (#4717).
         if scope_element.is_some_and(|id| {
             self.adhoc_def_ref(instance_key, id).is_some()
-                && (self.end_listeners_started(scope_eik)
+                && (self.end_listeners_started(instance_key, scope_eik)
                     || !self
                         .state
                         .instances

@@ -1492,6 +1492,84 @@ fn a_late_tool_beside_the_end_listeners_starts_no_handler() {
     }
 }
 
+/// The same when no `end` listener got a job yet, because the first one's `type`
+/// failed to evaluate: the late tool leaves that incident alone, and resolving
+/// it completes the container. A migration arms nothing meanwhile.
+#[test]
+fn a_late_tool_beside_a_failed_first_end_listener_starts_no_handler() {
+    let throw = r#"<bpmn:subProcess id="T"><bpmn:startEvent id="t-s" />
+        <bpmn:endEvent id="t-e"><bpmn:escalationEventDefinition escalationRef="Esc" /></bpmn:endEvent>
+        <bpmn:sequenceFlow id="t1" sourceRef="t-s" targetRef="t-e" /></bpmn:subProcess>"#;
+    let escalation = r#"<bpmn:escalationEventDefinition escalationRef="Esc" />"#;
+    let inner = job_task("A")
+        + &job_task("B")
+        + throw
+        + &esp("err", true, ERROR, "X", &job_task("X"))
+        + &esp("esc", true, escalation, "Y", &job_task("Y"));
+    let listener = END_LISTENER.replace(r#"type="bye""#, r#"type="=missing""#);
+    let agent_ext = AGENT.replace(
+        "</bpmn:extensionElements>",
+        &format!("{listener}</bpmn:extensionElements>"),
+    );
+    let declarative_ext = declarative(r#"["A"]"#).replace(
+        "</bpmn:extensionElements>",
+        &format!("{listener}</bpmn:extensionElements>"),
+    );
+    for (ext, agent) in [(&declarative_ext, false), (&agent_ext, true)] {
+        for tool in ["B", "T"] {
+            let host = adhoc(ext, &inner);
+            let mut run = Run::start(parse(&host));
+            if agent {
+                run.turn(&[]);
+            } else {
+                run.complete("A");
+            }
+            let incidents = |run: &Run| -> Vec<Key> {
+                let i = run.engine.instance(run.inst).unwrap();
+                i.incidents
+                    .iter()
+                    .copied()
+                    .filter(|k| {
+                        run.engine.incident(*k).unwrap().state
+                            == crate::state::IncidentState::Active
+                    })
+                    .collect()
+            };
+            let parked = incidents(&run);
+            assert_eq!(parked.len(), 1);
+            let ad_hoc_instance_key = run.container();
+            run.apply(Command::ActivateAdHocActivities {
+                ad_hoc_instance_key,
+                activate_elements: vec![crate::model::AdHocActivateElement {
+                    element_id: tool.into(),
+                    variables: BTreeMap::new(),
+                }],
+                cancel_remaining: false,
+            });
+            if tool == "B" {
+                throw_e1(&mut run, "B");
+            }
+            assert!(run.open("X").is_empty() && run.open("Y").is_empty());
+            assert!(incidents(&run).contains(&parked[0]), "still parked");
+            if tool == "B" {
+                assert_eq!(incidents(&run).len(), 2, "the tool's error is unhandled");
+                continue;
+            }
+            assert_migration_arms_nothing(&mut run, &host);
+            run.apply(Command::SetVariables {
+                scope_key: run.inst,
+                variables: BTreeMap::from([("missing".into(), Value::Str("bye".into()))]),
+                local: false,
+            });
+            run.apply(Command::ResolveIncident {
+                incident_key: parked[0],
+            });
+            run.complete("bye");
+            run.finish();
+        }
+    }
+}
+
 /// It is no tool, so its own execution listeners run like those of any event
 /// sub-process, and the container waits for them.
 #[test]
