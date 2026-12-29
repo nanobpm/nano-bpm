@@ -1927,14 +1927,19 @@ impl PeerLink {
     }
 
     /// Asks this peer how much of each partition it holds (#4684), within
-    /// `budget`. On the Raft lane, which never queues behind app requests.
-    pub async fn replica_lineage(&self, budget: Duration) -> Result<PeerResult, PeerError> {
+    /// `budget`. With `seal`, it first stops taking replication for that
+    /// partition. On the Raft lane, which never queues behind app requests.
+    pub async fn replica_lineage(
+        &self,
+        budget: Duration,
+        seal: Option<nano_falcon_protocol::LineageSeal>,
+    ) -> Result<PeerResult, PeerError> {
         self.request_on(
             &self.out_raft,
             &self.pending_raft,
             &self.raft_connected,
             budget,
-            |corr| ClientFrame::ReplicaLineage { corr },
+            |corr| ClientFrame::ReplicaLineage { corr, seal },
         )
         .await
     }

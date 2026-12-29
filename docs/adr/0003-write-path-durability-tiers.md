@@ -297,6 +297,14 @@ promoted survivor's log was in memory only. Both lost replicated work.
   The directory it replaces is kept until then. No peer hears of the promotion
   before that either: an announcement makes the others replace their copies. Until
   then they wait, and neither follow it nor lead beside it.
+- **One promotion state.** From its reservation until that stamp, the promotion is
+  one state of the member. While it lasts, proposals are held whoever triggers the
+  election, and peers are told `forming`, so a returning owner waits. After the
+  reservation the node ranks the copies again: its `ReplicaLineage` request then
+  carries a `seal`, and a peer refuses all Raft RPCs for that partition, and
+  finishes those it has admitted, before it says what it holds. If a peer holds
+  more, the attempt is aborted, which ends the state. A sealed peer takes
+  replication again once it sees that the promotion is over or its node is gone.
 - **Refusal is visible.** `/debug/raft` prints a `lineage_gate=` line with the reason.
   `NANOBPMN_LEAD_FROM_EMPTY=1` is the operator's override for a peer that is gone.
 

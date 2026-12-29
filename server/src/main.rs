@@ -8096,6 +8096,9 @@ pub(crate) struct RebuildDepthProbe {
     pub(crate) pre_promotion_lineages_peer: Arc<std::sync::atomic::AtomicBool>,
     /// The disk refuses to commit a promoted lineage (#4684).
     pub(crate) fail_lineage_commit: Arc<std::sync::atomic::AtomicBool>,
+    /// `(reached, release)` pause point of a self-promotion that retired its
+    /// predecessor and has no new member yet (#4684).
+    pub(crate) pause_promotion: ReplicaSeedGate,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
@@ -26332,6 +26335,9 @@ impl ServerImpl {
         let me = topology.node_id as u64;
         let view = self.lineage_view().await;
         for p in topology.replica_partitions() {
+            if let Some(view) = &view {
+                self.unseal_finished_promotions(p, view);
+            }
             if let Some(view) = &view
                 && self.lineage_held(p)
             {
@@ -26558,11 +26564,16 @@ impl ServerImpl {
             };
             // Before the claim: the epoch it registers is this node's rank.
             if successor && self.apply_received_log(p).await {
-                let next_epoch = self.lineage_claim(p, self.next_promotion_epoch(p), view.as_ref());
-                tracing::warn!(
-                    "leader-durable: partition {p} leaderless; node {me} self-promoting (epoch {next_epoch})"
-                );
-                self.promote_partition(p, next_epoch).await;
+                let requested = if view.is_some() {
+                    // Claimed only once the promotion is reserved and ranked.
+                    0
+                } else {
+                    self.next_promotion_epoch(p)
+                };
+                let reclaim = !self.reclaim_via_handoff && topology.is_local(p);
+                if !self.take_over(p, requested, reclaim).await {
+                    continue;
+                }
                 state.misses.remove(&p);
                 // No reachable incumbent remained, so any stale hand-off request
                 // for `p` is moot — clear it so a later rejoin starts clean.
@@ -26757,6 +26768,8 @@ impl ServerImpl {
             if !self.lineage_unpublished(p) {
                 self.announce_promoted_partition(&part, p, epoch).await;
             }
+        } else {
+            self.abort_promotion(p);
         }
     }
 
@@ -26888,6 +26901,19 @@ impl ServerImpl {
             return None;
         };
 
+        #[cfg(test)]
+        {
+            let gate = self
+                .rebuild_depth_probe
+                .pause_promotion
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+        }
         // Where the lineage forms (#4684: durably); `None` is a volatile log.
         let log_dir = if require_seeded {
             self.raft_member_dir(p)
@@ -26945,6 +26971,7 @@ impl ServerImpl {
             return None;
         }
         if !require_seeded {
+            self.promotion_installed(p);
             self.clear_adoption_pin(p);
         }
         metrics::record_promote(p);

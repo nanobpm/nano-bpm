@@ -1084,7 +1084,7 @@ impl ServerImpl {
             return None;
         }
         self.clear_adoption_pin(p);
-        observed.release_proposals();
+        self.release_proposals_unless_forming(p, observed);
         if let Err(e) = observed.raft.trigger().elect().await {
             tracing::warn!(
                 partition = p,
@@ -1405,7 +1405,7 @@ impl ServerImpl {
                 self.clear_adoption_pin(p);
                 // The proposals held since the hand-off reservation may flow
                 // now that no record can restore the receiver role.
-                part.release_proposals();
+                self.release_proposals_unless_forming(p, part);
                 true
             }
         }

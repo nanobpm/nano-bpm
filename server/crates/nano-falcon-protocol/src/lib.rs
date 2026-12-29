@@ -263,8 +263,30 @@ mod lease_contract_tests {
     fn replica_lineage_round_trips_on_the_wire() {
         let wire = serde_json::json!({ "type": "replicaLineage", "corr": 9 });
         let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
-        assert!(matches!(frame, ClientFrame::ReplicaLineage { corr: 9 }));
+        assert!(matches!(
+            frame,
+            ClientFrame::ReplicaLineage {
+                corr: 9,
+                seal: None
+            }
+        ));
         assert_eq!(frame.corr(), 9);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+
+        let wire = serde_json::json!({
+            "type": "replicaLineage", "corr": 9, "seal": { "partition": 3, "candidate": 1 }
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ReplicaLineage {
+                seal: Some(LineageSeal {
+                    partition: 3,
+                    candidate: 1
+                }),
+                ..
+            }
+        ));
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -1160,6 +1182,14 @@ pub struct PromotionLineage {
     pub promoter: u64,
 }
 
+/// Node `candidate` is about to promote itself for `partition` (#4684).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageSeal {
+    pub partition: u64,
+    pub candidate: u32,
+}
+
 /// Client → server frames.
 ///
 /// `Serialize` is derived so a node can act as a falcon *client* to its
@@ -1891,6 +1921,10 @@ pub enum ClientFrame {
     #[serde(rename_all = "camelCase")]
     ReplicaLineage {
         corr: u64,
+        /// Before it answers, the peer stops taking replication for this
+        /// partition, so what it reports is final for the asking promotion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seal: Option<LineageSeal>,
     },
     /// **Intra-cluster only.** A request of the layout group (#4714, ADR 0076),
     /// in the format of `nano-server-raft::layout_group`. Answered by a
@@ -2517,7 +2551,7 @@ impl ClientFrame {
             Self::AwaitPendingOpens { corr, .. } => *corr,
             Self::ConfirmLeaderQuorum { corr, .. } => *corr,
             Self::RaftReadIndex { corr, .. } => *corr,
-            Self::ReplicaLineage { corr } => *corr,
+            Self::ReplicaLineage { corr, .. } => *corr,
             Self::LayoutGroup { corr, .. } => *corr,
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,

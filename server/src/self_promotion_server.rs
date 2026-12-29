@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use nano_falcon_protocol::LineageSeal;
 use serde::{Deserialize, Serialize};
 
 use crate::deepthi::DeepthiHandle;
@@ -44,9 +45,8 @@ pub(crate) struct LineageState {
     declined: Mutex<HashMap<u64, String>>,
     /// The epoch of the lineage this node follows, as its leader reported it.
     followed: Mutex<HashMap<u64, u64>>,
-    /// Promotions whose lineage is not durable yet, with the history each
-    /// carries over.
-    forming: Mutex<HashMap<u64, History>>,
+    /// Promotions from their reservation until their lineage is durable.
+    promotions: Mutex<HashMap<u64, Promotion>>,
     /// The epoch each led lineage is durably stamped with.
     stamped: Mutex<HashMap<u64, u64>>,
     /// Partitions whose disk was read before their first member was hosted.
@@ -57,6 +57,27 @@ pub(crate) struct LineageState {
     peers_settled: AtomicBool,
 }
 
+/// A promotion of one partition on this node, from the moment it is reserved
+/// until its seed snapshot and its stamp are committed
+/// ([`ServerImpl::settle_durable_lineage`]). Everything that must not happen
+/// in between is derived from it: proposals stay held
+/// ([`ServerImpl::release_proposals_unless_forming`]), peers are told that a
+/// lineage is forming ([`ServerImpl::replica_lineage_report`]), and none is
+/// announced. On disk it is the intent [`self_promotion::begin`] writes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Promotion {
+    /// `false`: the attempt was aborted; only `carried` is still of use.
+    attempting: bool,
+    /// Its new member is installed, so it goes on, whoever triggers the
+    /// election.
+    installed: bool,
+    /// The history the new lineage carries over, once the predecessor that
+    /// held it is being retired: the engine still has it.
+    carried: Option<History>,
+    /// The promotion register when the attempt was reserved.
+    register: Option<(u64, u64)>,
+}
+
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -65,7 +86,7 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct ReportedReplica {
     leads: bool,
-    /// It leads a promoted lineage that a restart would still undo: nobody may
+    /// It is promoting itself, and a restart would still undo that: nobody may
     /// follow it yet, and nobody may lead beside it.
     #[serde(default)]
     forming: bool,
@@ -88,6 +109,8 @@ pub(crate) struct LineageView {
     legacy: Vec<u32>,
     /// Peers that are connected and may still report.
     unanswered: Vec<u32>,
+    /// When the peers were asked.
+    asked: Option<tokio::time::Instant>,
 }
 
 impl Report {
@@ -142,6 +165,18 @@ impl LineageView {
         }
     }
 
+    /// Whether `node` may still be promoting itself for `p`.
+    fn may_be_forming(&self, node: u32, p: u64) -> bool {
+        match self.reports.get(&node) {
+            Some(report) => report
+                .partitions
+                .as_ref()
+                .and_then(|parts| parts.get(&p))
+                .is_some_and(|r| r.forming),
+            None => self.unanswered.contains(&node),
+        }
+    }
+
     /// Whether `node`, which this node believes leads `p`, still does. A peer
     /// that predates the report is taken at its word, and so is one that did
     /// not answer: whether it is reachable decides then.
@@ -184,7 +219,7 @@ impl ServerImpl {
         locked(&l.held).clear();
         locked(&l.declined).clear();
         locked(&l.followed).clear();
-        locked(&l.forming).clear();
+        locked(&l.promotions).clear();
         locked(&l.stamped).clear();
         locked(&l.read).clear();
         l.disk_read.store(false, Ordering::SeqCst);
@@ -308,12 +343,16 @@ impl ServerImpl {
             .unwrap_or_default()
     }
 
+    fn carried_history(&self, p: u64) -> Option<History> {
+        locked(&self.lineage.promotions).get(&p)?.carried
+    }
+
     /// What this node holds of `p`: what a promotion in progress carries, else
     /// everything its live member received, else its disk. The one measure
     /// every comparison uses, for this node and in its report to peers.
     async fn local_history(&self, p: u64) -> anyhow::Result<History> {
-        if let Some(from) = locked(&self.lineage.forming).get(&p) {
-            return Ok(*from);
+        if let Some(from) = self.carried_history(p) {
+            return Ok(from);
         }
         let received = self.received_history(p).await?;
         Ok(received.unwrap_or_else(|| self.stored_history(p)))
@@ -322,8 +361,8 @@ impl ServerImpl {
     /// What a promotion of `p` seeds its lineage from: this node's engine,
     /// once [`Self::apply_received_log`] brought it up to date.
     fn seed_history(&self, p: u64) -> History {
-        if let Some(from) = locked(&self.lineage.forming).get(&p) {
-            return *from;
+        if let Some(from) = self.carried_history(p) {
+            return from;
         }
         self.applied_history(p)
             .unwrap_or_else(|| self.stored_history(p))
@@ -349,8 +388,27 @@ impl ServerImpl {
         }
     }
 
-    /// Answers a peer's `ReplicaLineage` request.
-    pub(crate) async fn replica_lineage_report(&self) -> serde_json::Value {
+    /// Answers a peer's `ReplicaLineage` request. With `seal`, this node's
+    /// member first stops taking replication, so its answer is final for the
+    /// promotion that asks; the recovery tick ends that
+    /// ([`Self::unseal_finished_promotions`]).
+    pub(crate) async fn replica_lineage_report(
+        &self,
+        seal: Option<LineageSeal>,
+    ) -> serde_json::Value {
+        // What it holds is not final yet: say that it does not know.
+        let mut growing = None;
+        if let Some(LineageSeal {
+            partition,
+            candidate,
+        }) = seal
+            && let Some(part) = self.raft.get(partition)
+            && !part
+                .seal_inbound(u64::from(candidate), RECEIVED_BUDGET / 2)
+                .await
+        {
+            growing = Some(partition);
+        }
         let ready = !self.lineage_gated() || self.lineage.disk_read.load(Ordering::SeqCst);
         let unreadable =
             |p: u64| self.lineage_held(p) && !locked(&self.lineage.disk).contains_key(&p);
@@ -363,11 +421,15 @@ impl ServerImpl {
                 .filter(|&p| !unreadable(p))
                 .map(|p| async move {
                     let leads = self.i_lead_raft(p) && !self.promotion_adoption_pending(p);
-                    let forming = leads && self.lineage_forming(p);
+                    let forming = self.lineage_forming(p) && !self.adopting_a_peer(p);
                     let replica = ReportedReplica {
                         leads: leads && !forming,
                         forming,
-                        history: self.local_history(p).await.ok(),
+                        history: self
+                            .local_history(p)
+                            .await
+                            .ok()
+                            .filter(|_| growing != Some(p)),
                     };
                     (p, replica)
                 });
@@ -385,14 +447,18 @@ impl ServerImpl {
         if !self.lineage_gated() {
             return None;
         }
-        Some(self.ask_lineages().await)
+        Some(self.ask_lineages(None).await)
     }
 
-    async fn ask_lineages(&self) -> LineageView {
+    /// Asks the replicas of every partition, or with `seal` those of its
+    /// partition.
+    async fn ask_lineages(&self, seal: Option<LineageSeal>) -> LineageView {
+        let asked = Some(tokio::time::Instant::now());
         let topology = self.engine.topology().clone();
         let mut peers: Vec<u32> = topology
             .replica_partitions()
             .into_iter()
+            .filter(|&p| seal.is_none_or(|s| s.partition == p))
             .flat_map(|p| topology.replicas_of(p))
             .filter(|&n| n != topology.node_id)
             .collect();
@@ -401,10 +467,13 @@ impl ServerImpl {
         let answers = futures_util::future::join_all(
             peers
                 .into_iter()
-                .map(|n| async move { (n, self.ask_lineage(n).await) }),
+                .map(|n| async move { (n, self.ask_lineage(n, seal).await) }),
         )
         .await;
-        let mut view = LineageView::default();
+        let mut view = LineageView {
+            asked,
+            ..LineageView::default()
+        };
         let mut unanswered = locked(&self.lineage.unanswered);
         for (node, answer) in answers {
             let unsure = match &answer {
@@ -436,7 +505,7 @@ impl ServerImpl {
         view
     }
 
-    async fn ask_lineage(&self, node: u32) -> LineageAnswer {
+    async fn ask_lineage(&self, node: u32, seal: Option<LineageSeal>) -> LineageAnswer {
         let Ok(Ok(link)) = tokio::time::timeout(REPORT_BUDGET, self.peers.raft_link(node)).await
         else {
             return LineageAnswer::Unreachable;
@@ -444,7 +513,8 @@ impl ServerImpl {
         if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_REPLICA_LINEAGE) {
             return LineageAnswer::Legacy;
         }
-        let answer = tokio::time::timeout(REPORT_BUDGET, link.replica_lineage(REPORT_BUDGET)).await;
+        let answer =
+            tokio::time::timeout(REPORT_BUDGET, link.replica_lineage(REPORT_BUDGET, seal)).await;
         let report = match answer {
             Ok(Ok(answer)) if answer.status == 200 => answer
                 .body
@@ -849,7 +919,7 @@ impl ServerImpl {
         match verdict {
             LineageVerdict::Lead if local.kind == LocalKind::Forming => {
                 drop(guard);
-                self.promote_partition(p, local.history.epoch.saturating_add(1))
+                self.take_over(p, local.history.epoch.saturating_add(1), false)
                     .await;
                 if self.i_lead_raft(p) {
                     self.unhold_lineage(p);
@@ -860,7 +930,7 @@ impl ServerImpl {
                     drop(guard);
                     if !leads {
                         // A hand-off that never moved the vote left this copy.
-                        self.promote_partition(p, local.history.epoch.saturating_add(1))
+                        self.take_over(p, local.history.epoch.saturating_add(1), false)
                             .await;
                     }
                     self.unhold_lineage(p);
@@ -1164,7 +1234,7 @@ impl ServerImpl {
         };
         locked(&self.lineage.followed).insert(p, theirs.epoch);
         locked(&self.lineage.declined).remove(&p);
-        locked(&self.lineage.forming).remove(&p);
+        locked(&self.lineage.promotions).remove(&p);
         // This node follows a newer lineage than the one it once led: it must
         // not resume that one after a restart. An owner's directory is
         // replaced by the hand-off instead.
@@ -1192,8 +1262,13 @@ impl ServerImpl {
     /// Recovery tick: whether this node takes over leaderless `p`. A partition
     /// whose only copy is on this node's disk goes back to the boot path.
     pub(crate) async fn may_take_over(&self, p: u64, view: &LineageView) -> bool {
-        let local = self.local_history(p).await;
         let reclaim = !self.reclaim_via_handoff && self.engine.topology().is_local(p);
+        self.outranks_peers(p, view, reclaim).await
+    }
+
+    /// Whether this node wins the ranking for `p` against `view`; says why not.
+    async fn outranks_peers(&self, p: u64, view: &LineageView, reclaim: bool) -> bool {
+        let local = self.local_history(p).await;
         let (verdict, reason) = match local {
             Ok(local) => {
                 let (verdict, _, reason) = self.lineage_verdict(p, local, view, reclaim);
@@ -1224,7 +1299,7 @@ impl ServerImpl {
         if topology.is_local_observer() || !topology.replicas_of(p).contains(&topology.node_id) {
             return false;
         }
-        let view = self.ask_lineages().await;
+        let view = self.ask_lineages(None).await;
         // The kernel ranks histories. Where nobody has one, only the first in
         // line that answers may form the partition.
         let (nodes, rank) = self.lineage_peers(p);
@@ -1240,7 +1315,7 @@ impl ServerImpl {
     /// it must be resumed from there, never promoted as it is. Holds it so.
     pub(crate) async fn hold_if_only_on_disk(&self, p: u64) -> bool {
         let on_disk = matches!(self.received_history(p).await, Ok(None))
-            && !locked(&self.lineage.forming).contains_key(&p)
+            && self.carried_history(p).is_none()
             && locked(&self.lineage.disk)
                 .get(&p)
                 .is_some_and(|l| l.history.entries > 0);
@@ -1271,14 +1346,177 @@ impl ServerImpl {
     pub(crate) fn carry_lineage(&self, p: u64) {
         if self.lineage_gated() {
             let from = self.seed_history(p);
-            locked(&self.lineage.forming).insert(p, from);
+            let mut promotions = locked(&self.lineage.promotions);
+            let promotion = promotions.entry(p).or_default();
+            promotion.attempting = true;
+            promotion.carried = Some(from);
         }
     }
 
-    /// Whether a promotion of `p` on this node is not durable yet: a restart
-    /// would go back to the copy it started from.
+    /// Whether a promotion of `p` is under way on this node and not durable
+    /// yet: a restart would go back to the copy it started from.
     pub(crate) fn lineage_forming(&self, p: u64) -> bool {
-        locked(&self.lineage.forming).contains_key(&p)
+        locked(&self.lineage.promotions)
+            .get(&p)
+            .is_some_and(|promotion| promotion.attempting)
+    }
+
+    /// Whether this node is replacing its member of `p` by a receiver of an
+    /// announced lineage.
+    fn adopting_a_peer(&self, p: u64) -> bool {
+        let me = u64::from(self.engine.topology().node_id);
+        self.promotion_adoption_pending(p)
+            && self
+                .promotion_register(p)
+                .is_some_and(|(_, leader)| leader != me)
+    }
+
+    /// Lets `part` accept proposals, unless the lineage it leads is still
+    /// forming: [`Self::settle_durable_lineage`] does it then. For every path
+    /// that ends some other hold.
+    pub(crate) fn release_proposals_unless_forming(&self, p: u64, part: &RaftPartition) {
+        if !self.lineage_forming(p) {
+            part.release_proposals();
+        }
+    }
+
+    /// Takes leaderless `p` over at `requested` or above: reserves the
+    /// promotion, ranks the copies again now that none of them can grow, and
+    /// only then claims the epoch and promotes. `false`: another copy wins or
+    /// may still grow, so the attempt is over; the recovery tick ranks again.
+    pub(crate) async fn take_over(&self, p: u64, requested: u64, reclaim: bool) -> bool {
+        if !self.lineage_gated() {
+            self.promote_partition(p, requested).await;
+            return true;
+        }
+        let Some(view) = self.reserve_takeover(p, reclaim).await else {
+            self.abort_promotion(p);
+            return false;
+        };
+        let Some(epoch) = self.claim_reserved_epoch(p, requested, &view) else {
+            self.abort_promotion(p);
+            return false;
+        };
+        tracing::warn!("leader-durable: partition {p} leaderless; self-promoting (epoch {epoch})");
+        self.promote_partition(p, epoch).await;
+        true
+    }
+
+    /// Reserves the promotion of `p`: from here on the peers see it forming.
+    /// They stop taking replication before they answer, so the ranking that
+    /// follows is final. `None`: do not promote.
+    async fn reserve_takeover(&self, p: u64, reclaim: bool) -> Option<LineageView> {
+        let topology = self.engine.topology();
+        let me = topology.node_id;
+        let running = self.raft.get(p).is_some_and(|part| !part.is_shutdown());
+        {
+            let register = self.promotion_register(p);
+            let mut promotions = locked(&self.lineage.promotions);
+            let promotion = promotions.entry(p).or_default();
+            promotion.attempting = true;
+            promotion.installed &= running;
+            promotion.register = register;
+        }
+        if self.adopting_a_peer(p) {
+            return None;
+        }
+        let seal = LineageSeal {
+            partition: p,
+            candidate: me,
+        };
+        let view = self.ask_lineages(Some(seal)).await;
+        // This node's copy may have grown since: that only ranks it higher.
+        if !self.outranks_peers(p, &view, reclaim).await {
+            return None;
+        }
+        // What it receives after it applied its log would be lost.
+        if let Some(part) = self.raft.get(p)
+            && !part.seal_inbound(u64::from(me), RECEIVED_BUDGET).await
+        {
+            return None;
+        }
+        // Before the claim: the epoch it registers is this node's rank.
+        self.apply_received_log(p).await.then_some(view)
+    }
+
+    /// Claims the epoch of the reserved promotion of `p`, unless an
+    /// announcement was adopted since the reservation.
+    fn claim_reserved_epoch(&self, p: u64, requested: u64, view: &LineageView) -> Option<u64> {
+        let me = u64::from(self.engine.topology().node_id);
+        let past_peers = self.lineage_claim(p, requested, Some(view));
+        let reserved = locked(&self.lineage.promotions).get(&p)?.register;
+        let mut register = locked(&self.promotion_epoch);
+        let current = register.get(&p).copied();
+        if current != reserved {
+            return None;
+        }
+        let (seen, leader) = current.unwrap_or((0, crate::fence::NO_LEADER));
+        let epoch = crate::fence::next_epoch(seen, leader, me).max(past_peers);
+        register.insert(p, (epoch, me));
+        Some(epoch)
+    }
+
+    /// The new member of the promotion of `p` is installed: the attempt can
+    /// no longer be aborted, only settled or superseded.
+    pub(crate) fn promotion_installed(&self, p: u64) {
+        if let Some(promotion) = locked(&self.lineage.promotions).get_mut(&p) {
+            promotion.installed = true;
+        }
+    }
+
+    /// Ends a promotion of `p` that did not get as far as its new member: the
+    /// peers no longer see it forming, and this node ranks and receives as
+    /// before.
+    pub(crate) fn abort_promotion(&self, p: u64) {
+        let me = u64::from(self.engine.topology().node_id);
+        let member = self.raft.get(p).filter(|part| !part.is_shutdown());
+        let register = {
+            let mut promotions = locked(&self.lineage.promotions);
+            let Some(promotion) = promotions.get_mut(&p) else {
+                return;
+            };
+            if promotion.installed && member.is_some() {
+                return;
+            }
+            promotion.attempting = false;
+            if member.is_none() && promotion.carried.is_some() {
+                // Only the engine holds it now; the next attempt goes on.
+                return;
+            }
+            let register = promotion.register;
+            promotions.remove(&p);
+            register
+        };
+        // The claimed epoch would rank the old member as the new lineage.
+        {
+            let mut epochs = locked(&self.promotion_epoch);
+            if epochs.get(&p).is_some_and(|&(_, leader)| leader == me) {
+                match register {
+                    Some(register) => epochs.insert(p, register),
+                    None => epochs.remove(&p),
+                };
+                locked(&self.promotion_adoption_pending).remove(&p);
+            }
+        }
+        if let Some(part) = member {
+            part.unseal_inbound(me, tokio::time::Instant::now());
+        }
+    }
+
+    /// Recovery tick: this node's member of `p` takes replication again once
+    /// the promotion it is sealed for is over, or its node is gone. A
+    /// successful one replaces the member instead.
+    pub(crate) fn unseal_finished_promotions(&self, p: u64, view: &LineageView) {
+        let (Some(part), Some(asked)) = (self.raft.get(p), view.asked) else {
+            return;
+        };
+        let me = u64::from(self.engine.topology().node_id);
+        for (candidate, _) in part.sealed_for() {
+            let forming = u32::try_from(candidate).is_ok_and(|n| view.may_be_forming(n, p));
+            if candidate != me && !forming {
+                part.unseal_inbound(candidate, asked);
+            }
+        }
     }
 
     /// Promotion, once the predecessor is closed: the empty directory the new
@@ -1364,7 +1602,7 @@ impl ServerImpl {
             },
         );
         locked(&self.lineage.stamped).insert(p, epoch);
-        let formed = locked(&self.lineage.forming).remove(&p).is_some();
+        let formed = locked(&self.lineage.promotions).remove(&p).is_some();
         if formed {
             part.release_proposals();
         }
@@ -1386,7 +1624,7 @@ impl ServerImpl {
         }
         locked(&self.lineage.disk).remove(&p);
         locked(&self.lineage.stamped).remove(&p);
-        locked(&self.lineage.forming).remove(&p);
+        locked(&self.lineage.promotions).remove(&p);
     }
 
     /// Stamps the durable hand-off target `part` of `p` with the epoch its

@@ -253,7 +253,7 @@ async fn a_promotion_replaces_no_other_copy_until_it_is_durable() {
     assert!(!leads(&node2, 2), "nor does it lead beside node 1");
     let epoch = node1.promotion_register(0).expect("a promotion").0;
 
-    let report = node1.replica_lineage_report().await;
+    let report = node1.replica_lineage_report(None).await;
     assert_eq!(report["partitions"]["0"]["leads"], false, "{report}");
     assert_eq!(report["partitions"]["0"]["forming"], true, "{report}");
 
@@ -274,10 +274,259 @@ async fn a_promotion_replaces_no_other_copy_until_it_is_durable() {
     }
     assert!(converged, "node 2 follows and gets every write");
     assert_eq!(node2.promotion_register(0), Some((epoch, 1)));
-    let report = node1.replica_lineage_report().await;
+    let report = node1.replica_lineage_report(None).await;
     assert_eq!(report["partitions"]["0"]["leads"], true, "{report}");
 
     for node in [&node1, &node2] {
+        shut_down(node).await;
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
+
+async fn same_progress(nodes: [&ServerImpl; 3]) {
+    assert!(
+        eventually(|| {
+            let first = progress(nodes[0]);
+            first.0 == first.1 && nodes.iter().all(|n| progress(n) == first)
+        })
+        .await,
+        "every node applied the same prefix"
+    );
+}
+
+async fn forming(node: &ServerImpl) -> bool {
+    node.replica_lineage_report(None).await["partitions"]["0"]["forming"] == true
+}
+
+/// Node 1 ranked itself first, then node 2 receives one more append of the old
+/// leader. Node 1 must rank again once node 2 takes no more, and give up: its
+/// announcement would replace the longer copy. An append that arrives after
+/// node 2 was asked is refused, and the aborted attempt leaves nothing behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_append_that_arrives_after_the_ranking_is_not_lost() {
+    let (node0, node1, node2, mut handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+    let _roots = gate_lineages([&node0, &node1, &node2]).await;
+    let mut keys = vec![create(&node0).await];
+    same_progress([&node0, &node1, &node2]).await;
+    node0.peers.fail_node(1).await;
+    node1.peers.fail_node(0).await;
+
+    let view = node1.lineage_view().await.expect("the gate applies");
+    assert!(node1.may_take_over(0, &view).await, "node 1 is first");
+    let register = node1.promotion_register(0);
+    keys.push(create(&node0).await);
+    assert!(
+        eventually(|| progress(&node2).0 == progress(&node0).0).await,
+        "node 2 received the delayed append"
+    );
+    assert!(!node1.take_over(0, 0, false).await, "node 2 holds more");
+    assert!(!leads(&node1, 1));
+    assert_eq!(node1.promotion_register(0), register, "no epoch is claimed");
+    assert!(!forming(&node1).await, "an aborted attempt is over");
+
+    // Node 2 answered a promotion, so its answer stays true.
+    let answered = progress(&node2).0;
+    keys.push(create(&node0).await);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        progress(&node2).0,
+        answered,
+        "node 2 took an append after it had reported what it holds"
+    );
+
+    // The next tick sees that the attempt is over.
+    let mut state2 = RecoveryState::default();
+    node2.leader_durable_recovery_tick(1_000, &mut state2).await;
+    assert!(
+        eventually(|| progress(&node2).0 == progress(&node0).0).await,
+        "node 2 takes replication again"
+    );
+    shut_down(&node0).await;
+    handles[0].abort();
+    node2.peers.fail_node(0).await;
+    let mut state1 = RecoveryState::default();
+    let mut promoted = false;
+    for _ in 0..200 {
+        node1.leader_durable_recovery_tick(1, &mut state1).await;
+        node2.leader_durable_recovery_tick(1, &mut state2).await;
+        assert!(!leads(&node1, 1), "the shorter copy never leads");
+        if leads(&node2, 2) {
+            promoted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(promoted, "{}", node2.held_lineage_debug());
+    assert!(holds_all(&node2, &keys).await, "every write is kept");
+
+    for node in [&node1, &node2] {
+        shut_down(node).await;
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
+
+/// A promoted member that does not lead yet is elected by a later recovery
+/// tick, while its lineage is still not durable. It must accept no write: a
+/// crash goes back to the copy it replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_late_election_accepts_no_write_before_the_lineage_is_durable() {
+    let (node0, node1, node2, mut handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+    let _roots = gate_lineages([&node0, &node1, &node2]).await;
+    create(&node0).await;
+    same_progress([&node0, &node1, &node2]).await;
+    shut_down(&node0).await;
+    handles[0].abort();
+    node1.peers.fail_node(0).await;
+    node2.peers.fail_node(0).await;
+    node1
+        .rebuild_depth_probe
+        .fail_lineage_commit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut state = RecoveryState::default();
+    for _ in 0..200 {
+        node1.leader_durable_recovery_tick(1, &mut state).await;
+        if leads(&node1, 1) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let part = node1.raft_registry().get(0).expect("the promoted member");
+    assert!(leads(&node1, 1) && part.proposals_held());
+
+    // Back to where a promotion is whose election did not finish in time.
+    part.raft.runtime_config().elect(false);
+    let mut term = 50;
+    while part.raft.metrics().borrow().current_leader.is_some() {
+        term += 1;
+        assert!(term < 1_000, "the member never lost its leadership");
+        let last = part.raft.metrics().borrow().last_log_index.unwrap_or(0);
+        let ahead = openraft::LogId::new(openraft::CommittedLeaderId::new(term, 2), last + 1);
+        part.raft
+            .vote(openraft::raft::VoteRequest::new(
+                openraft::Vote::new(term, 2),
+                Some(ahead),
+            ))
+            .await
+            .expect("a vote");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut elected = false;
+    for _ in 0..200 {
+        node1.leader_durable_recovery_tick(1, &mut state).await;
+        assert!(part.proposals_held(), "a write could be acknowledged");
+        if leads(&node1, 1) {
+            elected = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(elected, "a later tick elects it");
+    let same = node1.raft_registry().get(0).expect("a member");
+    assert!(std::sync::Arc::ptr_eq(&part, &same), "the same promotion");
+    for _ in 0..6 {
+        let created = node1
+            .create_for_stream(Some("intake".into()), None, Default::default())
+            .await;
+        assert!(
+            !matches!(created, Ok((key, _)) if nanobpmn_engine_core::partition_of(key) == 0),
+            "a write the crash below discards was acknowledged"
+        );
+    }
+
+    drop(same);
+    part.crash().await.expect("a crash");
+    let dir = node1.raft_member_dir(0).expect("its directory");
+    assert_eq!(
+        crate::self_promotion::stamped_epoch(&dir).expect("readable"),
+        None,
+        "a restart goes back to the copy it replaced"
+    );
+    for node in [&node1, &node2] {
+        shut_down(node).await;
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
+
+/// The owner returns with the same history while node 1 prepares its
+/// promotion: it has no new member yet, let alone leads. The owner wins a tie,
+/// so it must hear that a lineage is forming, and wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_returning_owner_does_not_lead_beside_a_promotion_in_preparation() {
+    let (node0, node1, node2, mut handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+    let _roots = gate_lineages([&node0, &node1, &node2]).await;
+    // The owner's copy is on disk, and the others follow that lineage.
+    node0.promote_partition(0, 1).await;
+    let keys = vec![create(&node0).await];
+    let mut followed = false;
+    let mut states = [(); 3].map(|()| RecoveryState::default());
+    for _ in 0..500 {
+        for (node, state) in [&node0, &node1, &node2].into_iter().zip(&mut states) {
+            node.leader_durable_recovery_tick(1, state).await;
+        }
+        let owner = progress(&node0);
+        followed = owner.0 == owner.1 && progress(&node1) == owner && progress(&node2) == owner;
+        if followed && holds_all(&node1, &keys).await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(followed, "both survivors follow the durable lineage");
+
+    let owner = node0.raft_registry().get(0).expect("the owner's member");
+    owner.crash().await.expect("a crash");
+    drop(owner);
+    node0.raft_registry().remove_for_test(0);
+    node0.promotion_epoch.lock().expect("register").remove(&0);
+    node0.restart_lineage_gate();
+    node1.peers.fail_node(0).await;
+    node2.peers.fail_node(0).await;
+
+    let gate = std::sync::Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *node1
+        .rebuild_depth_probe
+        .pause_promotion
+        .lock()
+        .expect("probe lock") = Some(gate.clone());
+    let successor = node1.clone();
+    let mut state1 = RecoveryState::default();
+    state1.established.insert(0);
+    let promotion = tokio::spawn(async move {
+        while !leads(&successor, 1) {
+            successor.leader_durable_recovery_tick(1, &mut state1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(20), gate.0.notified())
+        .await
+        .expect("node 1 prepares its promotion");
+    assert!(forming(&node1).await);
+
+    node0.read_lineages_at_boot(|_| false).await;
+    node0.settle_lineage_peers();
+    let mut state0 = RecoveryState::default();
+    for _ in 0..5 {
+        node0.leader_durable_recovery_tick(1, &mut state0).await;
+        assert!(!leads(&node0, 0), "two nodes lead the partition");
+    }
+    assert!(node0.lineage_held(0), "the owner waits");
+    gate.1.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(20), promotion)
+        .await
+        .expect("node 1 leads")
+        .expect("joined");
+    for _ in 0..5 {
+        node0.leader_durable_recovery_tick(1, &mut state0).await;
+        assert!(!leads(&node0, 0), "two nodes lead the partition");
+    }
+    assert!(holds_all(&node1, &keys).await);
+
+    for node in [&node0, &node1, &node2] {
         shut_down(node).await;
     }
     for h in handles.drain(..) {

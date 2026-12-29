@@ -133,6 +133,30 @@ impl RaftPartition {
         self.inbound.admit(req)
     }
 
+    /// Takes no inbound RPC from now on, so its log is final while node
+    /// `candidate` promotes itself (#4684). `false`: an RPC admitted earlier
+    /// was not answered within `budget`, so the log may still grow. A member
+    /// that replaces this one is not sealed.
+    pub async fn seal_inbound(&self, candidate: u64, budget: std::time::Duration) -> bool {
+        self.inbound.seal(candidate, budget).await
+    }
+
+    /// The nodes this member is sealed for, and since when.
+    pub fn sealed_for(&self) -> Vec<(u64, tokio::time::Instant)> {
+        self.inbound
+            .sealed()
+            .iter()
+            .map(|(n, t)| (*n, *t))
+            .collect()
+    }
+
+    /// Ends the seal for `candidate`, unless it was renewed after `since`.
+    pub fn unseal_inbound(&self, candidate: u64, since: tokio::time::Instant) {
+        self.inbound
+            .sealed()
+            .retain(|n, at| *n != candidate || *at > since);
+    }
+
     /// This leader's quorum-confirmed `(read_log_id, applied)`, refused at once
     /// while [`MAX_OUTSTANDING_READ_INDEX_CHECKS`](super::MAX_OUTSTANDING_READ_INDEX_CHECKS)
     /// checks are outstanding (#4706 review).
