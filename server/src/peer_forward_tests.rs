@@ -1711,7 +1711,8 @@ async fn adhoc_event_subprocess_stays_off_while_a_peer_only_has_job_priority() {
 async fn a_deployment_is_not_forwarded_to_an_owner_lacking_its_model_capability() {
     use nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES;
     use nanobpmn_engine_core::model_capability::{
-        ADHOC_EVENT_SUBPROCESS_CAPABILITY, MODEL_CAPABILITIES, RECEIVE_TASK_CAPABILITY,
+        ADHOC_EVENT_SUBPROCESS_CAPABILITY, MODEL_CAPABILITIES,
+        NESTED_ADHOC_END_LISTENERS_CAPABILITY, RECEIVE_TASK_CAPABILITY,
     };
     let process = |body: &str| {
         format!(
@@ -1728,6 +1729,11 @@ async fn a_deployment_is_not_forwarded_to_an_owner_lacking_its_model_capability(
         <bpmn:startEvent id="es"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
         <bpmn:endEvent id="ee" /><bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" /></bpmn:subProcess>
         </bpmn:adHocSubProcess>"#,
+    );
+    let nested_listener = process(
+        r#"<bpmn:adHocSubProcess id="n"><bpmn:adHocSubProcess id="in">
+        <bpmn:extensionElements><zeebe:executionListeners><zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners></bpmn:extensionElements>
+        <bpmn:task id="t" /></bpmn:adHocSubProcess></bpmn:adHocSubProcess>"#,
     );
     let receiving = process(r#"<bpmn:receiveTask id="n" messageRef="M" />"#);
     let baseline = process(r#"<bpmn:endEvent id="n" />"#);
@@ -1751,6 +1757,7 @@ async fn a_deployment_is_not_forwarded_to_an_owner_lacking_its_model_capability(
     };
     for (cap, xml) in [
         (ADHOC_EVENT_SUBPROCESS_CAPABILITY, &hosting),
+        (NESTED_ADHOC_END_LISTENERS_CAPABILITY, &nested_listener),
         (RECEIVE_TASK_CAPABILITY, &receiving),
     ] {
         let (status, detail) = forward(cap, xml).await;

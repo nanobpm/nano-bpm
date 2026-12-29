@@ -707,7 +707,7 @@ impl Engine {
             return false;
         };
         cancel_keeps_end_listener(
-            self.adhoc_cancelled_end_listeners_active(),
+            self.adhoc_cancelled_end_listeners_active(instance_key, container_key),
             self.adhoc_end_listener_open(container_key),
             !adhoc.active.is_empty(),
             !self
@@ -720,13 +720,54 @@ impl Engine {
     /// Whether a container that cancels its remaining instances runs its `end`
     /// listeners (#4853): by this host's choice
     /// ([`Self::set_adhoc_cancelled_end_listeners`]) or once the partition
-    /// activated [`ADHOC_CANCELLED_END_LISTENERS_CAPABILITY`].
-    fn adhoc_cancelled_end_listeners_active(&self) -> bool {
+    /// activated [`ADHOC_CANCELLED_END_LISTENERS_CAPABILITY`]. Always for a
+    /// nested one: no release without the rule runs such a definition (#4862).
+    fn adhoc_cancelled_end_listeners_active(&self, instance_key: Key, container_key: Key) -> bool {
         self.adhoc_cancelled_end_listeners
+            || self.adhoc_has_nested_end_listeners(instance_key, container_key)
             || self
                 .state
                 .activated_capabilities
                 .contains(ADHOC_CANCELLED_END_LISTENERS_CAPABILITY)
+    }
+
+    /// Whether the live container is nested in another one and declares `end`
+    /// listeners (#4862).
+    fn adhoc_has_nested_end_listeners(&self, instance_key: Key, container_key: Key) -> bool {
+        self.state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .and_then(|a| self.adhoc_def_ref(instance_key, &a.element_id))
+            .is_some_and(|d| !d.end_listeners.is_empty())
+    }
+
+    /// Whether the last of the container's `end` listeners is done, and no other
+    /// job was created on it since (#4862).
+    pub(super) fn adhoc_end_listeners_finished(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        element_id: &str,
+    ) -> bool {
+        let declared = self
+            .listeners_of(
+                instance_key,
+                element_id,
+                crate::model::ListenerEventType::End,
+            )
+            .len();
+        self.state.jobs_on(container_key).last().is_some_and(|j| {
+            j.state == state::JobState::Completed
+                && matches!(
+                    j.kind,
+                    state::JobKind::ExecutionListener {
+                        event_type: crate::model::ListenerEventType::End,
+                        index,
+                        ..
+                    } if index + 1 >= declared
+                )
+        })
     }
 
     /// Whether a job of one of the container's `end` listeners is live.
@@ -3546,7 +3587,7 @@ impl Engine {
         cancel: bool,
     ) -> Vec<Event> {
         let tracked = self.adhoc_tracks_completion(instance_key, container_key)
-            || (cancel && self.adhoc_cancelled_end_listeners_active());
+            || (cancel && self.adhoc_cancelled_end_listeners_active(instance_key, container_key));
         self.state
             .jobs_on(container_key)
             .filter(|j| {
@@ -3584,8 +3625,9 @@ impl Engine {
     }
 
     /// Whether the container runs the completion wait (#4779): by this host's or
-    /// partition's choice, or because it hosts an event sub-process (#4717). No
-    /// release without the wait runs such a definition, so it needs no latch.
+    /// partition's choice, or because it hosts an event sub-process (#4717) or
+    /// is nested with `end` listeners (#4862). No release without the wait runs
+    /// such a definition, so it needs no latch.
     fn adhoc_completion_wait_active(&self, instance_key: Key, container_key: Key) -> bool {
         self.adhoc_completion_waits
             || self
@@ -3593,6 +3635,7 @@ impl Engine {
                 .activated_capabilities
                 .contains(ADHOC_COMPLETION_WAIT_CAPABILITY)
             || self.adhoc_hosts_event_subprocess(instance_key, container_key)
+            || self.adhoc_has_nested_end_listeners(instance_key, container_key)
     }
 
     /// Gathers the inputs of [`drained_step`]. An agent that ended its loop
@@ -3999,51 +4042,42 @@ impl Engine {
             ));
         }
 
-        // Nested ad-hoc container completing (agent-of-agents, #631): this
-        // container is itself an active tool of a parent ad-hoc container. Rather
-        // than take a (pruned, non-existent) outgoing flow, its completion crosses
-        // the nesting boundary through the parent's `complete_adhoc_tool` — the
-        // same path an ordinary tool completion takes — which projects this
-        // container's result via the PARENT's `outputElement`, drops it from the
-        // parent's active set (tearing down its wrapping inner instance), and
-        // re-emits the parent's agent job once the parent's tools drain. The
-        // `is_nested_tool` detection was computed up front (above), so its own
-        // `outputCollection` was already withheld from the enclosing scope. The
-        // end-listener gate below is intentionally skipped for a nested container
-        // — its completion is a tool completion, not a token-flow container
-        // completion.
-        if is_nested_tool {
-            let (tool_events, tool_followups) = self.complete_adhoc_tool(
+        // The listeners of a nested container ran already when its result was
+        // refused by the parent, which left an incident here (#4862): a cancel
+        // request then hands the result over again without running them twice.
+        let end_listeners_done = is_nested_tool
+            && self.adhoc_end_listeners_finished(instance_key, container_key, &element_id)
+            && self.state.live_incidents_of(instance_key).any(|inc| {
+                inc.element_instance_key == container_key
+                    && matches!(
+                        inc.redrive,
+                        None | Some(state::IoMappingRedrive::Completion)
+                    )
+            });
+        if end_listeners_done && cancel {
+            // As at the gate below: the container may stay, without its tools.
+            events.extend(self.adhoc_remaining_cancelled(instance_key, container_key, &active));
+        }
+
+        let has_end_listeners = !self
+            .listeners_of(
+                instance_key,
+                &element_id,
+                crate::model::ListenerEventType::End,
+            )
+            .is_empty();
+        if is_nested_tool && (!has_end_listeners || end_listeners_done) {
+            let (more, followups) = self.leave_nested_adhoc_container(
                 instance_key,
                 container_key,
-                element_id.clone(),
+                element_id,
                 parent_container,
                 inner_key,
-                None,
+                cancel,
+                reported_cancelled,
             );
-            // `complete_adhoc_tool` DEFERS (raising an incident, no
-            // `AdHocToolCompleted`) if the parent's outputCollection is
-            // mis-typed; in that case leave this container's runtime state intact
-            // so resolving the incident re-drives the completion — mirroring the
-            // tool-level retry-on-resolve. Only tear the nested container's
-            // ad-hoc state down once the boundary crossing actually completed.
-            let completed = tool_events
-                .iter()
-                .any(|e| matches!(e, Event::AdHocToolCompleted { .. }));
-            // A deferred container still takes new tools, so its paths are not
-            // sealed until it really completes (#633).
-            if completed {
-                events.extend(self.adhoc_closing_events(instance_key, container_key, cancel));
-            }
-            events.extend(tool_events);
-            if completed {
-                events.push(Event::AdHocCompleted {
-                    instance_key,
-                    container_key,
-                    cancelled: reported_cancelled,
-                });
-            }
-            return (events, tool_followups);
+            events.extend(more);
+            return (events, followups);
         }
 
         events.push(Event::ElementCompleting {
@@ -4058,16 +4092,10 @@ impl Engine {
         // `AdHocCompleted` + outgoing flows. A completion that cancelled the
         // remaining instances (`cancel`) runs them too, as in Zeebe (#4853);
         // until that is active it stays inline, like the previous release.
-        let has_end_listeners = !self
-            .listeners_of(
-                instance_key,
-                &element_id,
-                crate::model::ListenerEventType::End,
-            )
-            .is_empty();
+        // A nested container's result reaches the parent only afterwards (#4862).
         if runs_end_listeners(
             cancel,
-            self.adhoc_cancelled_end_listeners_active(),
+            self.adhoc_cancelled_end_listeners_active(instance_key, container_key),
             has_end_listeners,
         ) {
             let mut listener_vars =
@@ -4114,24 +4142,11 @@ impl Engine {
                 events.extend(self.disarm_boundaries_on(container_key));
                 events.extend(self.disarm_event_subprocess_events(instance_key, container_key));
                 if cancel {
-                    // The record outlives this teardown, so the cancelled tools
-                    // leave its active set here, and the cancellation is
-                    // recorded for the eventual `AdHocCompleted`.
-                    events.extend(active.iter().map(|&child_key| Event::AdHocToolCompleted {
+                    events.extend(self.adhoc_remaining_cancelled(
                         instance_key,
                         container_key,
-                        child_key,
-                        output: None,
-                    }));
-                    events.push(Event::AdHocCompletionDeferred {
-                        instance_key,
-                        container_key,
-                        cancelled: true,
-                    });
-                    // Steps already queued for the container (an activation, a
-                    // second tool that met the completion condition) are dead,
-                    // as they are when the container completes at once.
-                    self.torn_down_scopes.insert(container_key);
+                        &active,
+                    ));
                 } else {
                     // A tool that ran while a chain was open completes the
                     // container again: the fresh chain sees its result. (A
@@ -4157,6 +4172,92 @@ impl Engine {
         let (more, followups) =
             self.leave_adhoc_container(instance_key, container_key, &element_id, scope);
         events.extend(more);
+        (events, followups)
+    }
+
+    /// The record of a container that outlives the cancellation of its remaining
+    /// instances: the cancelled tools leave its active set, and the cancellation
+    /// is recorded for the eventual `AdHocCompleted` (#4853). Steps already
+    /// queued for the container (an activation, a second tool that met the
+    /// completion condition) are dead, as when it completes at once.
+    fn adhoc_remaining_cancelled(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        active: &[Key],
+    ) -> Vec<Event> {
+        self.torn_down_scopes.insert(container_key);
+        active
+            .iter()
+            .map(|&child_key| Event::AdHocToolCompleted {
+                instance_key,
+                container_key,
+                child_key,
+                output: None,
+            })
+            .chain([Event::AdHocCompletionDeferred {
+                instance_key,
+                container_key,
+                cancelled: true,
+            }])
+            .collect()
+    }
+
+    /// Completes a container that is itself a tool of a parent container
+    /// (agent-of-agents, #631), once its `end` listeners are done (#4862).
+    /// Rather than take a (pruned, non-existent) outgoing flow, its completion
+    /// crosses the nesting boundary through the parent's `complete_adhoc_tool`,
+    /// the path of an ordinary tool completion: it projects this container's
+    /// result via the PARENT's `outputElement`, drops it from the parent's active
+    /// set (tearing down its wrapping inner instance), and re-emits the parent's
+    /// agent job once the parent's tools drain.
+    #[allow(clippy::too_many_arguments)]
+    fn leave_nested_adhoc_container(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        element_id: String,
+        parent_container: Key,
+        inner_key: Key,
+        cancel: bool,
+        reported_cancelled: bool,
+    ) -> (Vec<Event>, Vec<Step>) {
+        let (mut tool_events, followups) = self.complete_adhoc_tool(
+            instance_key,
+            container_key,
+            element_id,
+            parent_container,
+            inner_key,
+            None,
+        );
+        // `complete_adhoc_tool` DEFERS (raising an incident, no
+        // `AdHocToolCompleted`) if the parent's outputCollection is mis-typed;
+        // in that case leave this container's runtime state intact so resolving
+        // the incident re-drives the completion, mirroring the tool-level
+        // retry-on-resolve. Only tear the nested container's ad-hoc state down
+        // once the boundary crossing actually completed.
+        if !tool_events
+            .iter()
+            .any(|e| matches!(e, Event::AdHocToolCompleted { .. }))
+        {
+            return (tool_events, followups);
+        }
+        // The container entered COMPLETING before its listeners ran.
+        if self.end_listener_job_created(container_key) {
+            tool_events.retain(|e| {
+                !matches!(e, Event::ElementCompleting { element_instance_key, .. }
+                    if *element_instance_key == container_key)
+            });
+        }
+        // A deferred container still takes new tools, so its paths are not
+        // sealed until it really completes (#633).
+        let mut events = self.adhoc_closing_events(instance_key, container_key, cancel);
+        events.extend(tool_events);
+        events.push(Event::AdHocCompleted {
+            instance_key,
+            container_key,
+            cancelled: reported_cancelled,
+        });
         (events, followups)
     }
 
@@ -4443,7 +4544,8 @@ impl Engine {
     /// Deferred completion of an ad-hoc sub-process container whose `end`
     /// execution-listener chain has drained (ADR 0037). Its output collection
     /// already propagated when the container parked; this emits the parked
-    /// `ElementCompleted` + `AdHocCompleted` and takes the outgoing flow.
+    /// `ElementCompleted` + `AdHocCompleted` and takes the outgoing flow. A
+    /// nested container hands its result to the parent instead (#4862).
     pub(super) fn finalize_adhoc_container(
         &mut self,
         instance_key: Key,
@@ -4473,6 +4575,19 @@ impl Engine {
             return (
                 self.adhoc_completion_deferred(instance_key, container_key),
                 Vec::new(),
+            );
+        }
+        if let Some((parent_container, inner_key)) =
+            self.adhoc_tool_container_of(instance_key, container_key)
+        {
+            return self.leave_nested_adhoc_container(
+                instance_key,
+                container_key,
+                element_id,
+                parent_container,
+                inner_key,
+                cancelled,
+                cancelled || remaining_cancelled,
             );
         }
         let scope = self.scope_of(instance_key, container_key);

@@ -116,13 +116,19 @@ impl Engine {
         element_id: &str,
         event_type: crate::model::ListenerEventType,
     ) -> Vec<crate::model::ExecutionListener> {
-        self.process_of_instance(instance_key)
-            .and_then(|p| p.element(element_id))
-            .map(|e| match event_type {
-                crate::model::ListenerEventType::Start => e.start_listeners.clone(),
-                crate::model::ListenerEventType::End => e.end_listeners.clone(),
-            })
-            .unwrap_or_default()
+        let Some(process) = self.process_of_instance(instance_key) else {
+            return Vec::new();
+        };
+        match (process.element(element_id), event_type) {
+            (Some(e), crate::model::ListenerEventType::Start) => e.start_listeners.clone(),
+            (Some(e), crate::model::ListenerEventType::End) => e.end_listeners.clone(),
+            // A nested ad-hoc container lives in the catalog only (#4862).
+            (None, crate::model::ListenerEventType::End) => self
+                .adhoc_def_ref(instance_key, element_id)
+                .map(|d| d.end_listeners.clone())
+                .unwrap_or_default(),
+            (None, crate::model::ListenerEventType::Start) => Vec::new(),
+        }
     }
 
     /// Whether `element_id` declares ANY execution listener (start or end) in

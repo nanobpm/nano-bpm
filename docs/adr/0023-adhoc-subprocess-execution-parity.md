@@ -185,6 +185,12 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
   capability. An older binary refuses storage that holds such a definition: its
   log entries carry cluster version 27 and its stored form an `impl_type` that
   binary does not know, as it does not know the marker.
+- **`end` listeners of a nested container** (#4862): it is pruned from the graph,
+  so its catalog entry holds them (`AdHocSubProcessDef::end_listeners`). They run
+  after its own completion work and before the parent's tool completion. Gated by
+  the `adhoc-nested-end-listeners-v1` model capability. An older binary refuses
+  storage that holds such a definition: its log entries carry cluster version 28
+  and its stored form an `impl_type` that binary does not know.
 
 ## Phased plan
 

@@ -12210,6 +12210,21 @@ fn adhoc_event_subprocess_process() -> nanobpmn_engine_core::ProcessDefinition {
     .remove(0)
 }
 
+/// An ad-hoc container with an `end` listener, nested in another one (#4862).
+fn nested_adhoc_end_listener_process() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:adHocSubProcess id="in"><bpmn:extensionElements><zeebe:executionListeners>
+        <zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners></bpmn:extensionElements>
+        <bpmn:task id="t" /></bpmn:adHocSubProcess>
+        </bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#,
+    )
+    .unwrap()
+    .remove(0)
+}
+
 /// #4663: an entry carrying an ad-hoc tool's job priority is stamped from its
 /// first build, so an unstamped one is refused, unlike the #4730 shapes.
 #[test]
@@ -12225,19 +12240,34 @@ fn a_prioritised_adhoc_tool_is_stamped_and_never_accepted_unstamped() {
     }
 }
 
-/// #4717: an entry carrying an event sub-process inside an ad-hoc container is
-/// stamped past the nested-tool version, whole and as fragments, and only that
-/// stamp is accepted: this shape was stamped from its first build, so there is
-/// no unstamped legacy form.
+/// #4717, #4862: an entry carrying an event sub-process inside an ad-hoc
+/// container, or a nested container with `end` listeners, is stamped with its
+/// own version, whole and as fragments, and only that stamp is accepted: these
+/// shapes were stamped from their first build, so there is no unstamped legacy
+/// form.
 #[test]
 fn adhoc_event_subprocess_entries_are_stamped_and_accept_no_other_stamp() {
-    let version = CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS;
+    assert_only_stamp_accepted(
+        adhoc_event_subprocess_process(),
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS,
+    );
+}
+
+#[test]
+fn nested_adhoc_end_listener_entries_are_stamped_and_accept_no_other_stamp() {
+    assert_only_stamp_accepted(
+        nested_adhoc_end_listener_process(),
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS,
+    );
+}
+
+fn assert_only_stamp_accepted(process: nanobpmn_engine_core::ProcessDefinition, version: u32) {
     let current = format!(r#","cluster_version":{version}"#);
     assert_eq!(
         current.len() as u64,
         MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
     );
-    for command in commands_carrying(adhoc_event_subprocess_process()) {
+    for command in commands_carrying(process) {
         let json = serde_json::to_string(&ReplicatedCommand::new(command.clone(), 1)).unwrap();
         assert_eq!(json.matches(&current).count(), 1, "{json}");
         let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
@@ -12377,7 +12407,11 @@ fn fanout_cluster_version_is_single_sourced() {
     );
     assert_eq!(
         SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS
+    );
+    assert_eq!(
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS,
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS + 1
     );
     assert_eq!(
         CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS,

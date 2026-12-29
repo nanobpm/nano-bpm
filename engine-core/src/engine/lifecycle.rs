@@ -1852,6 +1852,19 @@ impl Engine {
                     .map(|a| a.active.contains(&element_instance_key))
                     .unwrap_or(false)
             {
+                // A nested container whose result the parent refused after its
+                // `end` listeners ran: hand it over again, without them (#4862).
+                if self.adhoc_end_listeners_finished(
+                    instance_key,
+                    element_instance_key,
+                    &element_id,
+                ) {
+                    return self.finalize_adhoc_container(
+                        instance_key,
+                        element_instance_key,
+                        false,
+                    );
+                }
                 // A nested container re-driven from a deferred completion
                 // completes as a container: it waits for a tool activated
                 // meanwhile (#4779), and its paths are sealed (#633). While

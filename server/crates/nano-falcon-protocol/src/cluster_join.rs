@@ -751,6 +751,12 @@ pub const FEATURE_ADHOC_EVENT_SUBPROCESS: &str =
 pub const FEATURE_NESTED_ADHOC_SUBPROCESS: &str =
     nanobpmn_engine_core::model_capability::NESTED_ADHOC_SUBPROCESS_CAPABILITY;
 
+/// `end` execution listeners on a nested ad-hoc container (#4862): this binary
+/// runs them before the container's result reaches its parent. Gated like
+/// [`FEATURE_ADHOC_COMPENSATION`].
+pub const FEATURE_NESTED_ADHOC_END_LISTENERS: &str =
+    nanobpmn_engine_core::model_capability::NESTED_ADHOC_END_LISTENERS_CAPABILITY;
+
 /// Paged collection frames (#3374): this binary answers a
 /// `ListDefinitionInstances`, `ListDecisionRequirementsEvaluations` or
 /// `ListDecisionEvaluations` frame carrying a `page` request with one
@@ -902,6 +908,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FENCED_INSTANCE_READ,
     FEATURE_ADHOC_COMPENSATION,
     FEATURE_ADHOC_EVENT_SUBPROCESS,
+    FEATURE_NESTED_ADHOC_END_LISTENERS,
     FEATURE_NESTED_ADHOC_SUBPROCESS,
 ];
 
