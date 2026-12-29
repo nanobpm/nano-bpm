@@ -116,6 +116,21 @@ Two other views are easy to misread:
   To check versions, ask each node itself.
 - A process-instance search counts only the partitions of the node you ask. In
   one drill the three nodes reported 33, 30 and 27 of 90 instances. Add them up.
+  With fewer partitions than nodes, a node that is the preferred leader of none
+  reports 0, although it holds a full copy and can take over
+  ([#4603](https://github.com/nanobpm/nano-bpm/issues/4603)).
+- When a client reconnects to such a node to await an instance, the node asks the
+  preferred leader first, and again at least every 2 s, because its own copy may
+  have stopped following the partition. While the preferred leader does not
+  answer, it uses the ends it keeps itself until the preferred leader has
+  projected them. It keeps about 64 MiB of unprojected ends per partition. If the
+  preferred leader stays away for longer than that covers, or is down when an older
+  end is asked for, the await times out with `processCompleted: false`: ask again
+  once the preferred leader is back. A node without a copy of the instance's
+  partition asks the preferred leader, and the other copies while that is down.
+- A node that would hold no copy of any partition refuses to start, because nothing
+  would ever reach it. With one partition and `NANOBPMN_RF=3`, that is every voting
+  node after the third. Without Raft, a node must own a partition.
 
 ## Take one node down and up
 

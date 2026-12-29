@@ -164,6 +164,7 @@ pub use engine::exporting_record::{
 pub use engine::install_stage::{
     InstallFragment, InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES,
 };
+pub use engine::EndedInstance;
 pub use engine::InstallReceipt;
 pub use engine::{adhoc_inner_instance_id, PendingDistribution, ADHOC_INNER_INSTANCE_ID_POSTFIX};
 pub use engine::{
