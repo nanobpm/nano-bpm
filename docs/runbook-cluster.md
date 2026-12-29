@@ -609,7 +609,11 @@ Start the node it names. If that node never returns, either:
 - start an empty replacement at its old address. It leads the partition once every
   other node answers that it holds nothing; or
 - restart **one** of the waiting nodes with `NANOBPMN_LEAD_FROM_EMPTY=1`, and remove
-  the setting afterwards.
+  the setting afterwards. **Before that restart, let the other nodes catch up:** in
+  `/debug/raft`, every partition that node leads must show the same `applied` on each
+  running node. After a full stop the others copy those partitions again from nothing.
+  If the leader goes down before that is done, another node takes over with an
+  incomplete copy and confirmed work is lost.
 
 **Both give up whatever only the missing node held.** If it returns after the second
 option, it follows, and its own copy is kept as described below.

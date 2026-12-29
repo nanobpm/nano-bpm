@@ -258,7 +258,12 @@ pub fn wait_leads_of(c: &Cluster, p: u64, leader: usize, what: &str) -> RaftView
 /// current log index (promotion seeds from the applied replica engine, so an
 /// equal `last_log` alone could still hide an unapplied acknowledged create).
 pub fn wait_caught_up(c: &Cluster, leader: usize, step: &str) {
-    let target = raft_view(c.port(leader))
+    wait_caught_up_on(c, P as u64, leader, step);
+}
+
+/// [`wait_caught_up`] for partition `p`.
+pub fn wait_caught_up_on(c: &Cluster, p: u64, leader: usize, step: &str) {
+    let target = raft_view_of(c.port(leader), p)
         .expect("leader view before the catch-up")
         .last_log;
     wait_for(
@@ -268,7 +273,7 @@ pub fn wait_caught_up(c: &Cluster, leader: usize, step: &str) {
             let views: Option<Vec<_>> = c
                 .running()
                 .iter()
-                .map(|&id| raft_view(c.port(id)))
+                .map(|&id| raft_view_of(c.port(id), p))
                 .collect();
             views.is_some_and(|v| v.iter().all(|x| x.applied >= target))
         },

@@ -290,6 +290,18 @@ fn a_survivor_gives_up_the_missing_nodes_data_only_when_told_to() {
     stop_all(&mut c);
     start_without(&mut c, OWNER);
     wait_names_missing(&c, P, OWNER);
+    // The restart below is a failover of node 0's own partition. Its copy on
+    // node 2 is in memory and starts from nothing after the full stop, so an
+    // earlier restart would lose what node 2 has not received yet.
+    for p in [0, 2] {
+        wait_leads_of(
+            &c,
+            p as u64,
+            p,
+            "a partition of a running node to come back",
+        );
+        wait_caught_up_on(&c, p as u64, p, "before the restart");
+    }
     c.kill(0);
     c.set_env(&[("NANOBPMN_LEAD_FROM_EMPTY", "1")]);
     c.start(0);
