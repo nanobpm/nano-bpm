@@ -154,7 +154,7 @@ enum Ready {
 fn plain_events(batch: &ExportBatch) -> bool {
     batch.fence.is_none()
         && batch.adopted_state.is_none()
-        && !batch.disable_correlation_gc
+        && !batch.skipped_entries
         && batch.reseed_pending.is_none()
         && !batch.events.is_empty()
 }
@@ -1312,7 +1312,7 @@ mod tests {
             exporting_phase: p,
             ..Default::default()
         };
-        ExportBatch::snapshot_adopted(Arc::new(state), None)
+        ExportBatch::snapshot_adopted(Arc::new(state), true, None)
     }
 
     /// #3430: a snapshot-adoption marker carries no events; the phase in its

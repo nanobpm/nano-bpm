@@ -6238,11 +6238,14 @@ fn spawn_exporter(
                 // the reseed runs after every earlier batch was projected and
                 // before this batch's events. Retried like an export: dropping it
                 // would leave the snapshot-only state missing from the read model.
-                if let Some(state) = batch.first().and_then(|b| b.adopted_state.clone()) {
+                if let Some((state, skipped)) = batch
+                    .first()
+                    .and_then(|b| Some((b.adopted_state.clone()?, b.skipped_entries)))
+                {
                     // Atomic and non-destructive (no reset, cursor untouched),
                     // so a failed attempt leaves the shard as it was.
                     let reseed_delta = retry_until_ok(
-                        || store.reseed_from_adopted_state(&state),
+                        || store.reseed_from_adopted_state(&state, skipped),
                         |attempt, e| {
                             if attempt == 1 || attempt.is_multiple_of(64) {
                                 tracing::warn!(
@@ -6288,10 +6291,10 @@ fn spawn_exporter(
                 // Projection fences (#2395) ride this batch as empty markers;
                 // they are released once the batch is projected, below.
                 let fences: Vec<_> = batch.iter_mut().filter_map(|b| b.fence.take()).collect();
-                // #2291 review: a runtime snapshot adoption marker disables the
+                // #2291 review: a snapshot adoption that skipped entries disables the
                 // shard's correlation GC BEFORE this batch's (later) events are
                 // projected. Retried like an export: it must not be dropped.
-                if batch.iter().any(|b| b.disable_correlation_gc) {
+                if batch.iter().any(|b| b.skipped_entries) {
                     retry_until_ok(
                         || store.disable_correlation_gc(),
                         |attempt, e| {

@@ -188,15 +188,17 @@ pub trait ProjectionSink: Send + Sync {
     /// Reconciles this shard's projection with an engine `state` adopted from
     /// a leader's Raft snapshot at runtime (#2589), non-destructively and
     /// without moving the cursor (every event before the adoption is already
-    /// projected). Returns the net change in Active instance rows, for the
+    /// projected). `skipped`: the adoption skipped entries the shard never
+    /// gets (#4603). Returns the net change in Active instance rows, for the
     /// in-flight gauge. A sink that keeps only an in-flight index aligns that
     /// index and returns its net change (#4499); the default (`0`) is for sinks
     /// that track no instances at all.
     fn reseed_from_adopted_state(
         &self,
         state: &nanobpmn_engine_core::State,
+        skipped: bool,
     ) -> anyhow::Result<i64> {
-        let _ = state;
+        let _ = (state, skipped);
         Ok(0)
     }
 
@@ -319,8 +321,11 @@ impl ProjectionSink for ReadStore {
     fn reseed_from_adopted_state(
         &self,
         state: &nanobpmn_engine_core::State,
+        skipped: bool,
     ) -> anyhow::Result<i64> {
-        Ok(crate::seglog::reseed_from_adopted_state(self, state)?)
+        Ok(crate::seglog::reseed_from_adopted_state(
+            self, state, skipped,
+        )?)
     }
 
     fn exporting_state(
