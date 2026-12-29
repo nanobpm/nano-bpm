@@ -303,6 +303,7 @@ impl Engine {
         &mut self,
         instance_key: Key,
         scope: Key,
+        enclosing: Option<Key>,
         activity_ref: Option<&str>,
         handlers: &mut Vec<ElementId>,
         handler_keys: &mut Vec<Key>,
@@ -326,7 +327,21 @@ impl Engine {
             subs.iter()
                 .map(|c| (c.scope, c.element_instance_key, c.scope_subscription)),
             scope,
+            enclosing,
         );
+        // An event sub-process that completed in the enclosing scope is not
+        // compensated from another one (#4798): Zeebe records no scope
+        // subscription for it (`isFlowScopeWithSubscriptions`).
+        if enclosing.is_some() {
+            for (p, c) in parent.iter_mut().zip(&subs) {
+                if c.scope_subscription
+                    && Some(c.scope) == enclosing
+                    && self.is_event_subprocess(instance_key, &c.element_id)
+                {
+                    *p = usize::MAX;
+                }
+            }
+        }
         // #2709: which direct subscriptions of the throw scope this throw
         // triggers. The collector gathers the per-subscription flags; the pure
         // kernel (`compensation_target::select_targets`) decides, and the
@@ -438,7 +453,7 @@ impl Engine {
                 continue;
             };
             let current = if parent_index == root {
-                scope
+                enclosing.filter(|e| *e == target.scope).unwrap_or(scope)
             } else {
                 match subs.get(parent_index) {
                     Some(p) => p.element_instance_key,
@@ -2058,6 +2073,14 @@ impl Engine {
             .is_some_and(ElementKind::owns_token_scope)
     }
 
+    /// Whether `element_id` is an event sub-process.
+    pub(crate) fn is_event_subprocess(&self, instance_key: Key, element_id: &str) -> bool {
+        matches!(
+            self.element_kind(instance_key, element_id),
+            Some(ElementKind::EventSubProcess { .. })
+        )
+    }
+
     /// Whether `element_instance_key` is a live ad-hoc sub-process container —
     /// i.e. it has an `adhoc_instances` runtime record. Unlike [`is_subprocess`]
     /// (which keys off the static `ElementKind`), an ad-hoc container flattens to
@@ -2967,12 +2990,14 @@ pub(crate) enum ThrowCatch {
 /// subscription `(scope key, element instance key, is scope subscription)`, in
 /// creation order, to the dense parent index
 /// `compensation_order::trigger_order` takes — `n` (the subscription count)
-/// when it was recorded in the throw scope `root`, `j` when it was recorded
+/// when it was recorded in the throw scope `root` or in `enclosing`, the scope
+/// around a throw's event sub-process (#4798), `j` when it was recorded
 /// inside the scope subscription `j` (the first one with that element instance
 /// key), and `usize::MAX` for a scope the throw does not reach.
 pub(crate) fn compensation_parents(
     subs: impl ExactSizeIterator<Item = (Key, Key, bool)> + Clone,
     root: Key,
+    enclosing: Option<Key>,
 ) -> Vec<usize> {
     let n = subs.len();
     let mut scope_index: BTreeMap<Key, usize> = BTreeMap::new();
@@ -2982,7 +3007,7 @@ pub(crate) fn compensation_parents(
         }
     }
     subs.map(|(scope, _, _)| {
-        if scope == root {
+        if scope == root || Some(scope) == enclosing {
             n
         } else {
             scope_index.get(&scope).copied().unwrap_or(usize::MAX)

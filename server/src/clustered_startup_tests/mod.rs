@@ -19698,6 +19698,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_COMPLETION_WAIT,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
+            nano_falcon_protocol::cluster_join::FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION,
             nano_falcon_protocol::cluster_join::FEATURE_LISTENER_JOB_ERROR_REJECTION,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CANCELLED_END_LISTENERS,
         ])

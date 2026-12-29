@@ -24,7 +24,8 @@ use nano_falcon_protocol::cluster_join::{
     FEATURE_ADHOC_CANCELLED_END_LISTENERS, FEATURE_ADHOC_COMPLETION_WAIT,
     FEATURE_ADHOC_SCRIPT_TOOLS, FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
     FEATURE_ADHOC_TOOL_BOUNDARIES, FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE,
-    FEATURE_CONFIG_DISTRIBUTION, FEATURE_DEPLOYMENT_REUSED_DEFINITION, FEATURE_JOB_PRIORITY,
+    FEATURE_CONFIG_DISTRIBUTION, FEATURE_DEPLOYMENT_REUSED_DEFINITION,
+    FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION, FEATURE_JOB_PRIORITY,
     FEATURE_LISTENER_JOB_ERROR_REJECTION, FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
     FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2, FEATURE_TERMINAL_DEADLINES,
     FEATURE_USAGE_METRICS,
@@ -37,13 +38,13 @@ use super::batcher::SEQUENCE_FLOW_IDS_FEATURE;
 /// upgraded cluster is down (the 11 gates audited in
 /// `docs/design/capability-gate-fallback-audit.md`), the ones added since, and
 /// the latch-only capabilities that have no per-entry gate at all (#4055 stage
-/// cleanup, #4779 ad-hoc completion wait, #4761 terminated ad-hoc tools, #4839
-/// listener job errors, #4853 `end` listeners of a cancelled ad-hoc container:
-/// the engine runs the previous release's semantics until
-/// the partition activates it). Each is activated
+/// cleanup, #4779 ad-hoc completion wait, #4761 terminated ad-hoc tools, #4798
+/// compensation around an event sub-process, #4839 listener job errors, #4853
+/// `end` listeners of a cancelled ad-hoc container: the engine runs the previous
+/// release's semantics until the partition activates it). Each is activated
 /// through the generic latch. Order is the order the batcher proposes them in
 /// and carries no meaning on the wire (an entry's list is sorted).
-pub const LATCHABLE_FEATURES: [&str; 17] = [
+pub const LATCHABLE_FEATURES: [&str; 18] = [
     FEATURE_TERMINAL_DEADLINES,
     FEATURE_CANCEL_SUSPENDED_INSTANCE,
     FEATURE_STORED_VALUE_BOUNDS,
@@ -59,6 +60,7 @@ pub const LATCHABLE_FEATURES: [&str; 17] = [
     FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
     FEATURE_ADHOC_COMPLETION_WAIT,
     FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
+    FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION,
     FEATURE_LISTENER_JOB_ERROR_REJECTION,
     FEATURE_ADHOC_CANCELLED_END_LISTENERS,
 ];
