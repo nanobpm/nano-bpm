@@ -26304,7 +26304,8 @@ impl ServerImpl {
             {
                 // #4854: before a restarted former leader asks for it.
                 if let Some(part) = self.raft.get(p) {
-                    part.refresh_superseded_snapshot().await;
+                    part.refresh_superseded_snapshot(self_promotion_server::RECEIVED_BUDGET)
+                        .await;
                 }
                 // Dispatch by promotion epoch, not ownership: a reclaimed owner
                 // leads a FRESH lineage (epoch > 0) just like a failover leader,

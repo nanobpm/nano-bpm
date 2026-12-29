@@ -23,9 +23,10 @@ const REPORT_BUDGET: Duration = Duration::from_secs(1);
 /// How long boot waits for peers that are still reading their disks before it
 /// leaves the rest to the recovery tick.
 const BOOT_WAIT: Duration = Duration::from_secs(10);
-/// How long a hosted member may take to say how much of the log it received.
-/// Shorter than [`REPORT_BUDGET`], so the report still arrives without it.
-const RECEIVED_BUDGET: Duration = Duration::from_millis(500);
+/// How long a hosted member's raft core may take to answer, e.g. how much of the
+/// log it received. Shorter than [`REPORT_BUDGET`], so the report still arrives
+/// without it.
+pub(crate) const RECEIVED_BUDGET: Duration = Duration::from_millis(500);
 /// How long one attempt to apply the received log before a promotion may take.
 /// The recovery tick tries again.
 const APPLY_BUDGET: Duration = Duration::from_secs(5);

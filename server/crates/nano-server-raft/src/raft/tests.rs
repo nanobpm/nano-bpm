@@ -14526,6 +14526,38 @@ async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
     part.raft.shutdown().await.ok();
 }
 
+/// #4854 review: the recovery supervisor refreshes snapshots partition by
+/// partition, so one stalled core must not keep it from the next partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshing_a_snapshot_behind_a_stalled_core_is_bounded() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_member(
+        2,
+        0,
+        engine,
+        Arc::new(crate::raft_net::NullTransport),
+        None,
+    )
+    .await
+    .expect("member");
+    let (resume, stalled) = std::sync::mpsc::channel::<()>();
+    let (entered, core_stalled) = tokio::sync::oneshot::channel();
+    part.raft.external_request(move |_| {
+        entered.send(()).ok();
+        stalled.recv().ok();
+    });
+    core_stalled.await.expect("the core is stalled");
+    let refreshed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        part.refresh_superseded_snapshot(std::time::Duration::from_millis(50)),
+    )
+    .await;
+    // Before the assertion, so a failure does not leave the core blocked.
+    resume.send(()).expect("the core still waits");
+    refreshed.expect("the refresh gives up within its budget");
+    part.raft.shutdown().await.ok();
+}
+
 /// #4105: an interrupted same-lineage hand-off survives a restart from a
 /// snapshot. The departing leader (node 1) hands the group to node 0
 /// (`change_voters_to([0])`): node 0 commits the joint configuration, which a
