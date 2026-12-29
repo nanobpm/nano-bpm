@@ -414,6 +414,13 @@
       "trackedIn": 1960
     },
     {
+      "file": "engine-core/src/engine/listener_error.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the listener-job BPMN error decision Kani harnesses (engine/listener_error/kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 1960
+    },
+    {
       "file": "engine-core/src/engine/listener_order.rs",
       "pred": "kani",
       "count": 1,
