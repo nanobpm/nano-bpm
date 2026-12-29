@@ -848,6 +848,41 @@ pub fn durable_log_has_purge_hole(log_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// The last log id the member directory `log_dir` holds on disk, in its log or
+/// its published snapshot (#4684); `None` when it holds nothing. Read before
+/// the member is hosted, so a node can tell its peers what it has.
+pub fn durable_log_tip(log_dir: &Path) -> std::io::Result<Option<LogId<NodeId>>> {
+    if !log_dir.try_exists()? {
+        return Ok(None);
+    }
+    let snapshot = read_snapshot_ptr(&snapshot_dir_of(log_dir)).and_then(|s| s.meta.last_log_id);
+    let log = crate::raft_logstore::RaftLogStore::open(log_dir)?.last_log_id();
+    Ok(snapshot.max(log))
+}
+
+/// Whether the member directory `log_dir` proves that a hand-off moved the
+/// vote to `me` (#4684): its newest membership, in the log or the published
+/// snapshot, names `me` as the only voter. A leader appends that membership
+/// only once the joint one before it committed, and nothing commits without
+/// `me` from there on. A learner's or a joint membership proves nothing.
+pub fn durable_sole_voter(log_dir: &Path, me: NodeId) -> std::io::Result<bool> {
+    if !log_dir.try_exists()? {
+        return Ok(false);
+    }
+    let sole = |m: &StoredMembership<NodeId, BasicNode>| {
+        let configs = m.membership().get_joint_config();
+        configs.len() == 1 && configs.iter().all(|c| c.len() == 1 && c.contains(&me))
+    };
+    // An installed snapshot may be newer than the membership the log retains.
+    let log = crate::raft_logstore::RaftLogStore::open(log_dir)?.last_membership()?;
+    let snapshot = read_snapshot_ptr(&snapshot_dir_of(log_dir)).map(|s| s.meta.last_membership);
+    Ok(match (log, snapshot) {
+        (Some(l), Some(s)) => sole(if l.log_id() >= s.log_id() { &l } else { &s }),
+        (Some(m), None) | (None, Some(m)) => sole(&m),
+        (None, None) => false,
+    })
+}
+
 /// The replication state journaled in each [`Event::RaftEntryApplied`] record
 /// (#1405): the applied log id and the membership in effect after it. Opaque to
 /// engine-core (carried as a JSON string), decoded only here.

@@ -75,13 +75,8 @@ impl ServerImpl {
         p: u64,
         engine: DeepthiHandle,
         transport: Arc<dyn crate::raft_net::RaftTransport>,
-        require_seeded: bool,
+        log_dir: Option<PathBuf>,
     ) -> anyhow::Result<crate::raft::RaftPartition> {
-        let log_dir = if require_seeded {
-            self.raft_member_dir(p)
-        } else {
-            None
-        };
         match log_dir {
             Some(dir) => {
                 crate::raft::RaftPartition::bootstrap_fresh_durable_member(
@@ -166,7 +161,7 @@ impl ServerImpl {
             .await
         {
             Ok(part) => {
-                self.raft_registry().insert(part);
+                self.install_member(part);
                 tracing::warn!(
                     "observer promotion: node {} resumed its promoted lineage of \
                      partition {p} (epoch {epoch}) as sole voter (#3703)",
@@ -757,6 +752,10 @@ impl ServerImpl {
             return true;
         }
         let me = u64::from(topology.node_id);
+        // From the record on, boot discards the directory (#4684).
+        if !self.mark_newer_copy_kept(p, epoch) {
+            return false;
+        }
         match adopted_lineage::record_adoption(&root, me, p, epoch, leader_node) {
             Ok(()) => true,
             Err(e) => {
@@ -1078,11 +1077,14 @@ impl ServerImpl {
             );
             return Some(false);
         }
+        if !self.take_over_transferred_lineage(p, observed) {
+            return Some(false);
+        }
         if !self.supersede_adoption_before_leading(p, None) {
             return None;
         }
         self.clear_adoption_pin(p);
-        observed.release_proposals();
+        self.release_proposals_unless_forming(p, observed);
         if let Err(e) = observed.raft.trigger().elect().await {
             tracing::warn!(
                 partition = p,
@@ -1196,6 +1198,7 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(p, (Arc::downgrade(part), incumbent, epoch));
+        self.stamp_handoff_receiver(p, epoch);
     }
 
     /// The incumbent node and offered lineage epoch the registered durable
@@ -1286,8 +1289,9 @@ impl ServerImpl {
             .contains_key(&p)
     }
 
-    /// The single proposal-hold gate for every published replacement
-    /// receiver (#4246 review): each receiver publisher (boot recovery's
+    /// The single reservation-hold gate for every published replacement
+    /// receiver (#4246 review; the hold of a promotion that is not durable yet
+    /// is [`Self::install_member`]'s): each receiver publisher (boot recovery's
     /// `install_recovered_receiver`, and `publish_rebuilt_receiver` /
     /// `publish_recovered_group`, the only callers of `install_raft_group`)
     /// calls this before publishing, so no path can publish a receiver that
@@ -1393,13 +1397,16 @@ impl ServerImpl {
                 false
             }
             PinRelease::RetireThenRelease => {
+                if !self.take_over_transferred_lineage(p, part) {
+                    return false;
+                }
                 if !self.supersede_adoption_before_leading(p, None) {
                     return false;
                 }
                 self.clear_adoption_pin(p);
                 // The proposals held since the hand-off reservation may flow
                 // now that no record can restore the receiver role.
-                part.release_proposals();
+                self.release_proposals_unless_forming(p, part);
                 true
             }
         }
@@ -1491,7 +1498,7 @@ impl ServerImpl {
 
     /// Hosts partition `p` at boot as a fresh receiver of the lineage this
     /// node recorded adopting (#3704), never on its old voting log. Skips a
-    /// partition already hosted.
+    /// partition already hosted. Boot only: refuses to start when it cannot.
     pub(crate) async fn host_adopted_receiver(
         &self,
         p: u64,
@@ -1499,11 +1506,38 @@ impl ServerImpl {
         engine: DeepthiHandle,
         transport: Arc<dyn crate::raft_net::RaftTransport>,
     ) {
-        let me = u64::from(self.engine.topology().node_id);
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
         if self.raft_registry().get(p).is_some() {
             return;
         }
+        if let Err(e) = self
+            .host_adopted_receiver_locked(p, adopted, engine, transport)
+            .await
+        {
+            refuse_to_start(&format!(
+                "partition {p}: cannot host the adopted receiver lineage: {e}"
+            ));
+        }
+    }
+
+    /// [`Self::host_adopted_receiver`] under `p`'s rebuild lock, with no live
+    /// member of `p`. A running node calls it too, so a failure is the
+    /// caller's to retry and never ends the process; nothing is installed then.
+    pub(crate) async fn host_adopted_receiver_locked(
+        &self,
+        p: u64,
+        adopted: adopted_lineage::AdoptedPartition,
+        engine: DeepthiHandle,
+        transport: Arc<dyn crate::raft_net::RaftTransport>,
+    ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        anyhow::ensure!(
+            !self
+                .fail_receiver_rebuild_for_test
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "injected receiver setup failure"
+        );
+        let me = u64::from(self.engine.topology().node_id);
         // #4303: a reserved hand-off's member directory holds the lineage the
         // incumbent transferred (or was transferring) onto this node's durable
         // receiver log, possibly with this node already its sole voter:
@@ -1558,37 +1592,31 @@ impl ServerImpl {
                     .await
             }
         };
-        match hosted {
-            Ok(part) => {
-                let part = Arc::new(part);
-                // #4303 review: boot finished any pending preparation (the old
-                // directory discarded) before hosting, so a receiver built on
-                // the reserved member directory IS the hand-off receiver:
-                // register it before publication, so a retry never rebuilds it.
-                if handoff_receiver {
-                    self.note_durable_handoff_receiver(
-                        p,
-                        &part,
-                        Some(adopted.leader),
-                        Some(adopted.offered_handoff_epoch()),
-                    );
-                }
-                // #4280 review: a reserved hand-off may complete on this
-                // replacement; it accepts no proposal until the durable
-                // retirement ([`Self::release_adoption_pin_locked`]).
-                self.install_recovered_receiver(p, part, adopted.epoch, adopted.leader);
-                tracing::warn!(
-                    "node {me} hosts partition {p} as a receiver of node {}'s lineage (epoch \
-                     {}) it adopted before the restart; it does not resume its old voting \
-                     log (#3704)",
-                    adopted.leader,
-                    adopted.epoch
-                );
-            }
-            Err(e) => refuse_to_start(&format!(
-                "partition {p}: cannot host the adopted receiver lineage: {e}"
-            )),
+        let part = Arc::new(hosted?);
+        // #4303 review: boot finished any pending preparation (the old
+        // directory discarded) before hosting, so a receiver built on
+        // the reserved member directory IS the hand-off receiver:
+        // register it before publication, so a retry never rebuilds it.
+        if handoff_receiver {
+            self.note_durable_handoff_receiver(
+                p,
+                &part,
+                Some(adopted.leader),
+                Some(adopted.offered_handoff_epoch()),
+            );
         }
+        // #4280 review: a reserved hand-off may complete on this
+        // replacement; it accepts no proposal until the durable
+        // retirement ([`Self::release_adoption_pin_locked`]).
+        self.install_recovered_receiver(p, part, adopted.epoch, adopted.leader);
+        tracing::warn!(
+            "node {me} hosts partition {p} as a receiver of node {}'s lineage (epoch \
+             {}) it adopted before the restart; it does not resume its old voting \
+             log (#3704)",
+            adopted.leader,
+            adopted.epoch
+        );
+        Ok(())
     }
 
     /// Registers the fresh receiver boot recovery built for `p`'s adopted
@@ -1597,7 +1625,7 @@ impl ServerImpl {
     /// exactly the recovered lineage, no newer adoption is pending, so the mark
     /// is cleared atomically with the install. A newer adoption (the register
     /// moved past the record) keeps its mark until its own rebuild installs.
-    fn install_recovered_receiver(
+    pub(crate) fn install_recovered_receiver(
         &self,
         p: u64,
         part: Arc<crate::raft::RaftPartition>,
@@ -1610,7 +1638,7 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.bind_adopted_receiver(p, &part);
-        self.raft.insert(part);
+        self.install_member(part);
         if recovered_receiver_clears_mark(map.get(&p).copied(), epoch, leader) {
             self.promotion_adoption_pending
                 .lock()
