@@ -711,4 +711,30 @@ mod tests {
             "{items:?}"
         );
     }
+
+    /// A snapshot that ends in blank entries skips nothing before them: the
+    /// adoption and every entry after it name the last journaled one.
+    #[test]
+    fn blank_entries_at_a_snapshots_end_are_not_reported_as_skipped() {
+        let mut journal = crate::journal::Journal::in_memory_partition(1);
+        let mut snapshot = journal.engine().snapshot();
+        snapshot.raft_applied = Some((11, r#"{"journaled_index":10}"#.into()));
+        let tap = Arc::new(VoterTap::new(100));
+        journal.set_voter_tap(Arc::clone(&tap));
+        journal
+            .adopt_snapshot_as_base(snapshot, None)
+            .expect("the snapshot is adopted");
+        assert_eq!(journal.raft_applied().map(|(i, _)| i), Some(11));
+        assert_eq!(journal.set_voter_tap(Arc::clone(&tap)), Some(10));
+        journal.begin_raft_entry();
+        let _ = journal
+            .commit_raft_entry(12, String::new())
+            .expect("the entry commits");
+        let items = tap.take(usize::MAX, Duration::ZERO);
+        let [TapItem::Adopted(Some(10)), TapItem::Entry(next)] = items.as_slice() else {
+            panic!("{items:?}");
+        };
+        assert_eq!((next.prev, next.index), (Some(10), 12));
+        assert_eq!(journal.last_journaled_entry(), Some(12));
+    }
 }

@@ -2356,8 +2356,9 @@ impl Journal {
         self.projection_ledger = None;
         if let Some(tap) = &self.voter_tap {
             // #4603: the entries the snapshot covers never pass through here.
+            // Trailing blank entries are none of them: no projection had those.
             tap.push_adopted(
-                self.engine.raft_applied().map(|(i, _)| *i),
+                self.last_journaled_entry(),
                 self.engine.exporting_phase(),
                 self.engine.exporting_revision(),
             );
@@ -5821,7 +5822,7 @@ impl Journal {
     /// (#4603), and returns the last entry applied before: a store whose
     /// cursor is behind it misses entries the tap never carried.
     pub fn set_voter_tap(&mut self, tap: Arc<crate::voter_tap::VoterTap>) -> Option<u64> {
-        let applied = self.engine.raft_applied().map(|(index, _)| *index);
+        let applied = self.last_journaled_entry();
         tap.sync_phase(
             applied,
             self.engine.exporting_phase(),
@@ -5905,7 +5906,7 @@ impl Journal {
                 .map_err(|e| io::Error::other(e.to_string()))?
         };
         if let Some(tap) = &self.voter_tap {
-            let prev = self.engine.raft_applied().map(|(i, _)| *i);
+            let prev = self.last_journaled_entry();
             tap.push_sized_entry(prev, index, Arc::clone(&events), record_bytes);
         }
         self.engine.set_raft_applied(index, raft_state);
@@ -6071,6 +6072,16 @@ impl Journal {
     /// (#1405): `(raft log index, opaque replication state)`.
     pub fn raft_applied(&self) -> Option<(u64, String)> {
         self.engine.raft_applied().cloned()
+    }
+
+    /// The last applied Raft entry that reached the journal, and so the voter
+    /// projection (#4603). Blank entries never do: after a snapshot that ends
+    /// in some is adopted, this stays below [`raft_applied`](Self::raft_applied).
+    /// A projection's cursor is only ever compared with this one.
+    pub fn last_journaled_entry(&self) -> Option<u64> {
+        self.engine
+            .raft_applied()
+            .map(|(index, state)| crate::digest::journaled_index(*index, state))
     }
 
     /// The authoritative ownership tuple `(element_id, process_instance_key)` of

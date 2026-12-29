@@ -717,7 +717,7 @@ impl VoterReads {
     /// that across restarts.
     pub(crate) fn attach_owned(self: &Arc<Self>, journal: &mut Journal) {
         let p = journal.partition_id();
-        let applied = journal.raft_applied().map(|(index, _)| index);
+        let applied = journal.last_journaled_entry();
         let owned = self.view.shard_for_partition(p);
         let shard = if self.owned_is_replaced(p, owned.as_deref()) {
             let shard = VoterShard::new(p, VoterTap::new(DEFAULT_QUEUE_EVENTS));
@@ -965,10 +965,9 @@ impl ServerImpl {
         self.partition_raft_fence(p, true, timeout)
             .await
             .map_err(|e| replica_read::ReadFenceError::into_http(e).1)?;
-        let applied = replica_read::bounded_engine_turn(member.sm_engine(), |j| {
-            j.raft_applied().map(|(index, _)| index)
-        })
-        .await?;
+        let applied =
+            replica_read::bounded_engine_turn(member.sm_engine(), |j| j.last_journaled_entry())
+                .await?;
         let covered =
             tokio::task::spawn_blocking(move || shard.wait_covers(applied, timeout)).await;
         #[cfg(test)]

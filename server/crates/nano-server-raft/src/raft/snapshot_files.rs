@@ -890,12 +890,18 @@ pub fn durable_sole_voter(log_dir: &Path, me: NodeId) -> std::io::Result<bool> {
 /// `digest` (ADR 0066 slice 5, #1664) is this replica's chain digest AFTER the
 /// entry. Additive on the wire: a pre-#1664 record decodes with `None` (the
 /// chain re-bases at the next entry), and a pre-#1664 reader ignores it.
+///
+/// `journaled_index` (#4603) is set only by the adoption of a snapshot that
+/// ends in blank entries: the last entry before them, read back by
+/// [`journaled_index`]. Additive in the same way.
 #[derive(Serialize, Deserialize)]
 pub(super) struct JournaledRaftState {
     log_id: LogId<NodeId>,
     membership: StoredMembership<NodeId, BasicNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<EntryDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journaled_index: Option<u64>,
 }
 
 impl JournaledRaftState {
@@ -923,10 +929,22 @@ pub(super) fn journaled_raft_state(
     membership: &StoredMembership<NodeId, BasicNode>,
     digest: Option<EntryDigest>,
 ) -> std::io::Result<String> {
+    adopted_raft_state(log_id, membership, digest, None)
+}
+
+/// [`journaled_raft_state`] of an adopted snapshot that covers `log_id`, whose
+/// last entry that is not blank is `journaled` (`None`: not known).
+pub(super) fn adopted_raft_state(
+    log_id: LogId<NodeId>,
+    membership: &StoredMembership<NodeId, BasicNode>,
+    digest: Option<EntryDigest>,
+    journaled: Option<u64>,
+) -> std::io::Result<String> {
     serde_json::to_string(&JournaledRaftState {
         log_id,
         membership: membership.clone(),
         digest,
+        journaled_index: journaled.filter(|index| *index < log_id.index),
     })
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }

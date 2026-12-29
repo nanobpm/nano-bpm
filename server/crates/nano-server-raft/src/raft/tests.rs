@@ -12,6 +12,8 @@ mod install_power_loss;
 mod large_append;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
+/// #4603: a voter's projection across a restart of the whole group.
+mod voter_restart;
 
 use nanobpmn_engine_core::ProcessBuilder;
 

@@ -450,15 +450,19 @@ impl PartitionStateMachine {
         // index (only Blank entries, which leave the chain unchanged, can lie
         // between that record and `meta`), so the installed replica resumes
         // the SAME chain — base included — as the replica that built it.
-        let carried_digest = captured
+        let body = captured
             .raft_applied
             .as_ref()
-            .filter(|(index, _)| meta.last_log_id.is_some_and(|l| *index <= l.index))
-            .and_then(|(_, state)| entry_digest_of(state));
+            .filter(|(index, _)| meta.last_log_id.is_some_and(|l| *index <= l.index));
+        let carried_digest = body.and_then(|(_, state)| entry_digest_of(state));
+        // For the same reason the body tells which entry was the last with
+        // anything to project (#4603). A legacy body does not: the snapshot's
+        // own index then stands for it, so a gap is never overlooked.
+        let journaled = body.map(|(index, state)| journaled_index(*index, state));
         captured.raft_applied = match meta.last_log_id {
             Some(log_id) => Some((
                 log_id.index,
-                journaled_raft_state(log_id, &meta.last_membership, carried_digest)?,
+                adopted_raft_state(log_id, &meta.last_membership, carried_digest, journaled)?,
             )),
             None => None,
         };
@@ -1269,11 +1273,11 @@ impl PartitionStateMachine {
         if applied.is_none() {
             return;
         }
-        // The last entry that reached the engine: a blank or membership entry
-        // past it never reaches the projection.
+        // The last entry that reached the journal: a blank entry past it never
+        // reaches the projection.
         let fed = self
             .engine
-            .try_with(|j: &mut Journal| Some((j.voter_tap()?, j.raft_applied()?.0)))
+            .try_with(|j: &mut Journal| Some((j.voter_tap()?, j.last_journaled_entry()?)))
             .await;
         let Some(Some((tap, index))) = fed else {
             return;
