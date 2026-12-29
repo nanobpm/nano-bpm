@@ -1926,6 +1926,15 @@ pub struct AdHocState {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub cancelled: bool,
+    /// A nested container applied its output mappings and opened its `end`
+    /// listeners (#4862), and no tool was activated since: its hand-over to the
+    /// parent must not apply them again. Recorded here because a migration may
+    /// change the listeners the definition declares meanwhile.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub outputs_applied: bool,
 }
 
 /// Why an incident was raised. Maps to a recovery story and to the REST

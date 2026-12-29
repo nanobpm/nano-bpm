@@ -746,45 +746,46 @@ impl Engine {
             .is_some_and(|d| !d.end_listeners.is_empty())
     }
 
-    /// Whether the last of the container's `end` listeners is done, and no other
-    /// job was created on it since (#4862).
+    /// Whether the nested container applied its output mappings, opened its
+    /// `end` listeners and got no tool since (#4862). A fact of the instance:
+    /// a migration may have changed what the definition declares.
+    fn adhoc_outputs_applied(&self, instance_key: Key, container_key: Key) -> bool {
+        self.state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .is_some_and(|a| a.outputs_applied)
+    }
+
+    /// Whether the nested container's `end` listeners are done, and it got no
+    /// tool since (#4862): the newest job is a completed listener, and no next
+    /// one waits on an incident. Never read from the definition, which a
+    /// migration may have changed.
     pub(super) fn adhoc_end_listeners_finished(
         &self,
         instance_key: Key,
         container_key: Key,
-        element_id: &str,
     ) -> bool {
-        let declared = self
-            .listeners_of(
-                instance_key,
-                element_id,
-                crate::model::ListenerEventType::End,
-            )
-            .len();
-        self.state.jobs_on(container_key).last().is_some_and(|j| {
-            j.state == state::JobState::Completed
-                && matches!(
-                    j.kind,
-                    state::JobKind::ExecutionListener {
-                        event_type: crate::model::ListenerEventType::End,
-                        index,
-                        ..
-                    } if index + 1 >= declared
-                )
-        })
+        self.adhoc_outputs_applied(instance_key, container_key)
+            && self.state.jobs_on(container_key).last().is_some_and(|j| {
+                j.state == state::JobState::Completed
+                    && matches!(
+                        j.kind,
+                        state::JobKind::ExecutionListener {
+                            event_type: crate::model::ListenerEventType::End,
+                            ..
+                        }
+                    )
+            })
+            && !self.end_listener_parked(instance_key, container_key)
     }
 
     /// The incident left by the parent when it refused the container's result
     /// after its `end` listeners ran (#4862). While it is active they need not
     /// run again; a tool activated since resolves it
     /// ([`Self::adhoc_refusal_superseded`]).
-    fn adhoc_refused_result(
-        &self,
-        instance_key: Key,
-        container_key: Key,
-        element_id: &str,
-    ) -> Option<Key> {
-        self.adhoc_end_listeners_finished(instance_key, container_key, element_id)
+    fn adhoc_refused_result(&self, instance_key: Key, container_key: Key) -> Option<Key> {
+        self.adhoc_end_listeners_finished(instance_key, container_key)
             .then(|| {
                 self.state.live_incidents_of(instance_key).find(|inc| {
                     inc.element_instance_key == container_key
@@ -805,10 +806,7 @@ impl Engine {
         if !self.adhoc_has_nested_end_listeners(instance_key, container_key) {
             return Vec::new();
         }
-        let Some(incident_key) = self
-            .element_id_of_instance(instance_key, container_key)
-            .and_then(|id| self.adhoc_refused_result(instance_key, container_key, &id))
-        else {
+        let Some(incident_key) = self.adhoc_refused_result(instance_key, container_key) else {
             return Vec::new();
         };
         let mut events = vec![Event::IncidentResolved {
@@ -830,13 +828,14 @@ impl Engine {
         &self,
         instance_key: Key,
         child_key: Key,
-        tool_element_id: &str,
+        (container_element_id, tool_element_id): (&str, &str),
     ) -> Option<BTreeMap<String, Value>> {
-        if !self.adhoc_has_nested_end_listeners(instance_key, child_key) {
+        if !self.adhoc_outputs_applied(instance_key, child_key) {
             return None;
         }
         let roots: BTreeSet<String> = self
-            .io_outputs(instance_key, tool_element_id)
+            .adhoc_tool_io(instance_key, container_element_id, tool_element_id)
+            .outputs
             .iter()
             .filter_map(|m| {
                 crate::engine::resolve::io_target_segments(&m.target)
@@ -2858,7 +2857,11 @@ impl Engine {
         // evaluated after the type guard — so a mixed-version cluster applying
         // the same unmarked command reaches the same state (#2906 review).
         let precomputed_ref = precomputed_output.clone();
-        let applied = self.adhoc_applied_outputs(instance_key, child_eik, &tool_element_id);
+        let applied = self.adhoc_applied_outputs(
+            instance_key,
+            child_eik,
+            (&container_element_id, &tool_element_id),
+        );
         let already_applied = applied.is_some();
         let no_updates = BTreeMap::new();
         let precomputed_output = applied.or(precomputed_output);
@@ -3362,7 +3365,11 @@ impl Engine {
             ),
         );
         let precomputed_ref = precomputed_output.clone();
-        let applied = self.adhoc_applied_outputs(instance_key, child_eik, &tool_element_id);
+        let applied = self.adhoc_applied_outputs(
+            instance_key,
+            child_eik,
+            (&container_element_id, &tool_element_id),
+        );
         let already_applied = applied.is_some();
         let no_updates = BTreeMap::new();
         let output_updates = match applied.or(precomputed_output) {
@@ -4003,7 +4010,7 @@ impl Engine {
         // request then hands the result over again without running them twice.
         let end_listeners_done = is_nested_tool
             && self
-                .adhoc_refused_result(instance_key, container_key, &element_id)
+                .adhoc_refused_result(instance_key, container_key)
                 .is_some();
 
         // The container's own output mappings (`zeebe:output`, #4222): Zeebe's

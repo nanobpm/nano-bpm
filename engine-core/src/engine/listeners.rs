@@ -457,16 +457,22 @@ impl Engine {
         element_instance_key: Key,
     ) -> bool {
         self.end_listener_job_created(element_instance_key)
-            || self.state.live_incidents_of(instance_key).any(|inc| {
-                inc.element_instance_key == element_instance_key
-                    && matches!(
-                        inc.redrive,
-                        Some(state::IoMappingRedrive::ExecutionListenerJob {
-                            event_type: crate::model::ListenerEventType::End,
-                            ..
-                        })
-                    )
-            })
+            || self.end_listener_parked(instance_key, element_instance_key)
+    }
+
+    /// Whether an `end` listener of the element instance got no job because its
+    /// expression failed, and waits on that incident.
+    pub(super) fn end_listener_parked(&self, instance_key: Key, element_instance_key: Key) -> bool {
+        self.state.live_incidents_of(instance_key).any(|inc| {
+            inc.element_instance_key == element_instance_key
+                && matches!(
+                    inc.redrive,
+                    Some(state::IoMappingRedrive::ExecutionListenerJob {
+                        event_type: crate::model::ListenerEventType::End,
+                        ..
+                    })
+                )
+        })
     }
 
     /// Whether an `end` listener of the element instance got a job. Nothing

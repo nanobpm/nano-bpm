@@ -529,3 +529,158 @@ fn a_shadowed_output_reaches_the_listeners_and_the_parent() {
         finish(&mut run);
     }
 }
+
+/// The `mapped` model as process `q`, with these listener types on `in1`.
+fn remodelled(listeners: &[&str], after: &str) -> ProcessDefinition {
+    let mut def = mapped(KIND_AND_COUNT, after);
+    def.id = "q".into();
+    let nested = def.adhoc.iter_mut().find(|c| c.container_id == "in1");
+    let declared = &mut nested.unwrap().end_listeners;
+    let template = declared[1].clone();
+    *declared = listeners
+        .iter()
+        .map(|job_type| {
+            let mut listener = template.clone();
+            listener.job_type = (*job_type).into();
+            listener
+        })
+        .collect();
+    def
+}
+
+/// Migrates the instance onto `target`, whose element ids are the same.
+fn migrate(run: &mut Run, target: ProcessDefinition, tools: &[&str]) {
+    let target_process_definition_key = run
+        .apply(Command::DeployProcess(target))
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessDeployed {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ => None,
+        })
+        .unwrap();
+    run.apply(Command::MigrateInstance {
+        instance_key: run.inst,
+        target_process_definition_key,
+        mapping_instructions: ["host", "in1"]
+            .iter()
+            .chain(tools)
+            .map(|id| ((*id).to_string(), (*id).to_string()))
+            .collect(),
+    });
+}
+
+/// `mapped`, its tools done and `n` mapped from 1 to 2: `audit` is open.
+fn mapped_run(after: &str) -> Run {
+    let mut run = Run::start(mapped(KIND_AND_COUNT, after));
+    set(&mut run, "stop", Value::Bool(false));
+    set(&mut run, "n", Value::Int(1));
+    set(&mut run, "source", Value::Str("audit".into()));
+    run.complete("A");
+    run.complete("B");
+    assert_eq!(variable(&run, "n"), Value::Int(2));
+    run
+}
+
+/// That the mappings ran is a fact of the instance, not of its definition: a
+/// migration that drops the listeners while one is open applies them no more.
+#[test]
+fn output_mappings_apply_once_when_a_migration_drops_the_open_listeners() {
+    let after = task("C", "") + r#"<bpmn:sequenceFlow id="c" sourceRef="in1" targetRef="C" />"#;
+    for after in ["", after.as_str()] {
+        let mut run = mapped_run(after);
+        migrate(&mut run, remodelled(&[], after), &[]);
+        listen(&mut run, "audit", "1");
+        assert!(run.open("second").is_empty(), "the target has none");
+        assert_eq!(variable(&run, "n"), Value::Int(2), "once: {after}");
+        if !after.is_empty() {
+            run.complete("C");
+        }
+        finish(&mut run);
+    }
+}
+
+/// The same once the parent refused the result: whatever listeners the target
+/// declares, resolving hands over the result as it stands.
+#[test]
+fn a_refused_result_survives_a_migration_that_changes_the_listeners() {
+    for listeners in [&[][..], &["x"], &["x", "y", "z"]] {
+        for by_cancel_request in [false, true] {
+            let mut run = mapped_run("");
+            let key = adhoc_key(&run, "in1");
+            results(&mut run, Value::Str("no list".into()));
+            listen(&mut run, "audit", "1");
+            listen(&mut run, "second", "2");
+            migrate(&mut run, remodelled(listeners, ""), &[]);
+            results(&mut run, Value::List(vec![]));
+            if by_cancel_request {
+                run.apply(Command::ActivateAdHocActivities {
+                    ad_hoc_instance_key: key,
+                    activate_elements: vec![],
+                    cancel_remaining: true,
+                });
+            } else {
+                resolve(&mut run);
+            }
+            assert_eq!(variable(&run, "n"), Value::Int(2), "{listeners:?}");
+            assert_eq!(counts(&run, key), (1, 1, 2), "{listeners:?}");
+            finish(&mut run);
+        }
+    }
+}
+
+/// The other way round: a refused result whose mappings never applied gets them,
+/// and the listeners of the target, once.
+#[test]
+fn a_migration_that_adds_listeners_still_applies_the_output_mappings() {
+    let mut source = remodelled(&[], "");
+    source.id = "p".into();
+    let mut run = Run::start(source);
+    set(&mut run, "stop", Value::Bool(false));
+    set(&mut run, "n", Value::Int(1));
+    set(&mut run, "source", Value::Str("audit".into()));
+    results(&mut run, Value::Str("no list".into()));
+    run.complete("A");
+    run.complete("B");
+    assert_eq!(incidents(&run).len(), 1);
+    assert_eq!(variable(&run, "n"), Value::Int(1), "not applied yet");
+    migrate(&mut run, remodelled(&["x"], ""), &[]);
+    results(&mut run, Value::List(vec![]));
+    resolve(&mut run);
+    listen(&mut run, "x", "1");
+    assert_eq!(variable(&run, "n"), Value::Int(2));
+    finish(&mut run);
+}
+
+/// A tool activated since is new work, whose completion maps again, with or
+/// without listeners in the target, and also after a failed attempt.
+#[test]
+fn a_late_tool_applies_the_output_mappings_again_after_a_migration() {
+    for listeners in [&[][..], &["x"]] {
+        for fails_first in [false, true] {
+            let mut run = mapped_run("");
+            activate_tool(&mut run, "in1", "A");
+            migrate(&mut run, remodelled(listeners, ""), &["A"]);
+            listen(&mut run, "audit", "1");
+            if fails_first {
+                results(&mut run, Value::Str("no list".into()));
+            }
+            run.complete("A");
+            if !listeners.is_empty() {
+                listen(&mut run, "x", "2");
+            }
+            if fails_first {
+                results(&mut run, Value::List(vec![]));
+                resolve(&mut run);
+            }
+            assert_eq!(
+                variable(&run, "n"),
+                Value::Int(3),
+                "{listeners:?} {fails_first}"
+            );
+            finish(&mut run);
+        }
+    }
+}

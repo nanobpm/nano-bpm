@@ -189,7 +189,9 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
   so its catalog entry holds them (`AdHocSubProcessDef::end_listeners`). They run
   after its own completion work and before the parent's tool completion. Its output
   mappings belong to that work: they apply once, before the listeners, and the
-  parent's tool completion reads them back instead of applying them again. A tool
+  parent's tool completion reads them back instead of applying them again. That
+  they applied is recorded on the container (`AdHocState::outputs_applied`), not
+  derived from the definition, so a migration may change the listeners meanwhile. A tool
   activated after the parent refused the result resolves that incident: it is new
   work, so the listeners run again when it is done. Gated by
   the `adhoc-nested-end-listeners-v1` model capability. An older binary refuses

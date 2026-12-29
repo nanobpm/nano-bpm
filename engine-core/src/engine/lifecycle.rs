@@ -1854,11 +1854,7 @@ impl Engine {
             {
                 // A nested container whose result the parent refused after its
                 // `end` listeners ran: hand it over again, without them (#4862).
-                if self.adhoc_end_listeners_finished(
-                    instance_key,
-                    element_instance_key,
-                    &element_id,
-                ) {
+                if self.adhoc_end_listeners_finished(instance_key, element_instance_key) {
                     return self.finalize_adhoc_container(
                         instance_key,
                         element_instance_key,
