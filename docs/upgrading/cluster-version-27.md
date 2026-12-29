@@ -9,6 +9,8 @@ Only definitions with such an event sub-process are affected.
   with a retryable `503`. Nothing is written, so a downgrade remains possible.
   An upgraded member also refuses it instead of forwarding it to a deployment
   leader on the previous release.
+  Before it forwards to such a leader, it also refuses what it cannot parse
+  itself (`400`), and an `.xml` resource whose process it rejects (`503`).
 - **The previous release itself has no such check.** A deployment sent to a
   member that still runs it, while such a member also leads partition 0, is
   accepted as before: the definition is stored without its event sub-process,

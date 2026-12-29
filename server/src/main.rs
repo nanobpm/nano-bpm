@@ -7461,26 +7461,45 @@ fn model_capability_unavailable_detail(cap: &str) -> String {
     )
 }
 
-/// The first model capability that `resources` need and the deploy owner
-/// behind a forward does not have (#4850), per `supports`. Such an owner may
-/// deploy the shape as something else, so the gateway must not forward to it.
-/// An owner that has them all runs the whole admission itself, so nothing is
-/// parsed for it. What does not parse needs none: the owner refuses and audits
-/// it.
-fn forward_missing_model_capability(
+/// Whether a gateway may forward `resources` to a deploy owner with the
+/// capabilities `supports` names (#4850). An owner that has every model
+/// capability runs the whole admission itself, so nothing is parsed for it.
+/// An older one may deploy a shape it does not know as something else, also
+/// where this release's parser rejects it, so what it is sent must parse here
+/// and need no capability it lacks. `Err` is `(title, detail)`, see
+/// [`deploy_error_status`].
+fn admit_deploy_forward(
     resources: &[(String, String)],
     supports: impl Fn(&str) -> bool,
-) -> Option<&'static str> {
+) -> Result<(), (&'static str, String)> {
     use nanobpmn_engine_core::model_capability::{
         MODEL_CAPABILITIES, definitions_capabilities, element_kind_capability,
     };
     if MODEL_CAPABILITIES.iter().all(|cap| supports(cap)) {
-        return None;
+        return Ok(());
     }
-    let parsed = deploy_resources::parse_deploy_resources(resources).ok()?;
-    definitions_capabilities(&parsed.processes, element_kind_capability)
+    let parsed = deploy_resources::parse_deploy_resources(resources)?;
+    if let Some(cap) = definitions_capabilities(&parsed.processes, element_kind_capability)
         .into_iter()
         .find(|cap| !supports(cap))
+    {
+        return Err((
+            DEPLOY_MODEL_CAPABILITY_UNAVAILABLE,
+            model_capability_unavailable_detail(cap),
+        ));
+    }
+    // A generic resource here, but the older owner may deploy it as a process.
+    if let Some(rejected) = parsed.rejected_xml_models.first() {
+        return Err((
+            DEPLOY_MODEL_CAPABILITY_UNAVAILABLE,
+            format!(
+                "this release does not accept a resource as a process model ({rejected}), but the \
+                 deployment leader runs an older release that may (rolling upgrade in progress); \
+                 retry once every node is upgraded"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// HTTP status for a local deploy error title: owner saturation is a
@@ -21555,7 +21574,7 @@ impl ServerImpl {
     /// deploy entry, the install records or a snapshot. Enforced on the
     /// deploy owner, so an older gateway forwarding to it is covered too; a
     /// gateway forwarding to an older owner refuses it itself
-    /// ([`forward_missing_model_capability`]). A deployment without one needs
+    /// ([`admit_deploy_forward`]). A deployment without one needs
     /// nothing; trivially ready on a single node.
     async fn receive_task_cluster_ready(
         &self,
@@ -24661,8 +24680,8 @@ impl ServerImpl {
     /// Forwards a deploy to the partition-0 owner over the Falcon protocol and
     /// decodes its deployment JSON. Used when a gateway that does not own
     /// partition 0 receives an HTTP deploy. `Err` is `(status, detail)`. An
-    /// owner lacking a model capability the deployment needs is not asked
-    /// ([`forward_missing_model_capability`]).
+    /// older owner that may misread the deployment is not asked
+    /// ([`admit_deploy_forward`]).
     async fn forward_deploy(
         &self,
         owner: u32,
@@ -24675,11 +24694,13 @@ impl ServerImpl {
                 format!("deploy-partition owner unreachable: {e}"),
             )
         })?;
-        if let Some(cap) = forward_missing_model_capability(&resources, |f| link.supports(f)) {
-            return Err((
-                deploy_error_status(DEPLOY_MODEL_CAPABILITY_UNAVAILABLE),
-                model_capability_unavailable_detail(cap),
-            ));
+        if let Err((title, detail)) = admit_deploy_forward(&resources, |f| link.supports(f)) {
+            let status = deploy_error_status(title);
+            // No engine sees a permanent refusal decided here (#2815).
+            if status == 400 {
+                self.audit_gateway_deploy_rejection();
+            }
+            return Err((status, detail));
         }
         let res = link
             .deploy(resources, Some(tenant_id))
