@@ -12217,7 +12217,7 @@ fn nested_adhoc_end_listener_process() -> nanobpmn_engine_core::ProcessDefinitio
         <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
         <bpmn:adHocSubProcess id="in"><bpmn:extensionElements><zeebe:executionListeners>
         <zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners></bpmn:extensionElements>
-        <bpmn:task id="t" /></bpmn:adHocSubProcess>
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask></bpmn:adHocSubProcess>
         </bpmn:adHocSubProcess>
         <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#,
     )

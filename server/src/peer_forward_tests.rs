@@ -1733,7 +1733,7 @@ async fn a_deployment_is_not_forwarded_to_an_owner_lacking_its_model_capability(
     let nested_listener = process(
         r#"<bpmn:adHocSubProcess id="n"><bpmn:adHocSubProcess id="in">
         <bpmn:extensionElements><zeebe:executionListeners><zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners></bpmn:extensionElements>
-        <bpmn:task id="t" /></bpmn:adHocSubProcess></bpmn:adHocSubProcess>"#,
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask></bpmn:adHocSubProcess></bpmn:adHocSubProcess>"#,
     );
     let receiving = process(r#"<bpmn:receiveTask id="n" messageRef="M" />"#);
     let baseline = process(r#"<bpmn:endEvent id="n" />"#);
