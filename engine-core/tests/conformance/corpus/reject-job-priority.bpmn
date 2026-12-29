@@ -1,0 +1,20 @@
+<!-- verdict: reject | category: InvalidJobPriorityDefinition -->
+<!-- zeebe-cells: validation:ZeebeJobPriorityDefinitionValidator:expected-priority-to-be-a-literal-integer-or-a-feel-expression-starting-with-but-got -->
+<!-- oracle: ZeebeJobPriorityDefinitionValidator: zeebe:jobPriorityDefinition priority must be a 32-bit integer or a FEEL expression (#4663). -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+  <bpmn:process id="reject_job_priority" isExecutable="true">
+    <bpmn:startEvent id="s"><bpmn:outgoing>f0</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:serviceTask id="task">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="work" />
+        <zeebe:jobPriorityDefinition priority="high" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f0</bpmn:incoming>
+      <bpmn:outgoing>f1</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="e"><bpmn:incoming>f1</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="task" />
+    <bpmn:sequenceFlow id="f1" sourceRef="task" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>

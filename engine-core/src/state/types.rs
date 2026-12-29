@@ -619,10 +619,10 @@ pub struct Job {
     /// and updated by `FailJob`. A failure that drops it to zero raises an
     /// incident and parks the job ([`JobState::Failed`]).
     pub retries: i32,
-    /// Activation priority (0..=100; default [`DEFAULT_JOB_PRIORITY`]), resolved
-    /// from the service task's `zeebe:priorityDefinition` at job creation. Higher
-    /// priority is activated first; equal priorities fall back to oldest-first
-    /// (key order). Immutable for the job's lifetime.
+    /// Activation priority (any `i32`, higher first), resolved
+    /// from the element's or the process's `zeebe:jobPriorityDefinition` at job
+    /// creation. Higher priority is activated first; equal priorities fall back
+    /// to oldest-first (key order). `UpdateJob` can change it.
     #[cfg_attr(feature = "serde", serde(default = "default_job_priority"))]
     pub priority: i32,
     /// The logical instant the job was created (the `now` carried on the creating
@@ -768,12 +768,14 @@ impl Job {
     }
 }
 
-/// Default job-activation priority when no `zeebe:priorityDefinition` is declared.
+/// The job-activation priority of a record that carries none: the default when
+/// it was written. It stays 50 so an old journal replays unchanged (#4663); a
+/// new job that declares no priority gets the engine's current default, 0 as in
+/// Camunda.
 pub const DEFAULT_JOB_PRIORITY: i32 = 50;
 
 /// serde default for [`Job::priority`] / [`crate::Event::JobCreated`] on records
 /// serialized before the field existed.
-#[cfg(feature = "serde")]
 pub fn default_job_priority() -> i32 {
     DEFAULT_JOB_PRIORITY
 }
@@ -800,7 +802,7 @@ pub fn default_true() -> bool {
 /// [`restore_instance_snapshot`]), never persisted, so widening the stored key
 /// is replay-safe.
 #[inline]
-pub(crate) fn activation_order(priority: i32, key: Key) -> (i64, Key) {
+pub fn activation_order(priority: i32, key: Key) -> (i64, Key) {
     (-i64::from(priority), key)
 }
 

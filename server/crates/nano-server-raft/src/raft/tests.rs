@@ -12180,6 +12180,34 @@ fn nested_adhoc_process(compensating: bool) -> nanobpmn_engine_core::ProcessDefi
     .remove(0)
 }
 
+/// An ad-hoc container whose tool declares a job priority (#4663).
+fn prioritised_adhoc_process() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /><zeebe:jobPriorityDefinition priority="7" /></bpmn:extensionElements></bpmn:serviceTask>
+        </bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#,
+    )
+    .unwrap()
+    .remove(0)
+}
+
+/// #4663: an entry carrying an ad-hoc tool's job priority is stamped from its
+/// first build, so an unstamped one is refused, unlike the #4730 shapes.
+#[test]
+fn a_prioritised_adhoc_tool_is_stamped_and_never_accepted_unstamped() {
+    let stamp = format!(r#","cluster_version":{CLUSTER_VERSION_JOB_PRIORITY}"#);
+    assert_eq!(stamp.len() as u64, MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES);
+    for command in commands_carrying(prioritised_adhoc_process()) {
+        let json = serde_json::to_string(&ReplicatedCommand::new(command.clone(), 1)).unwrap();
+        assert_eq!(json.matches(&stamp).count(), 1, "{json}");
+        let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.command, command);
+        assert!(serde_json::from_str::<ReplicatedCommand>(&json.replace(&stamp, "")).is_err());
+    }
+}
+
 /// #4730: every entry carrying a gated ad-hoc definition is stamped with the
 /// newest version its shapes need, past v0.30.1 (which supports 23 and checks
 /// the stamp before decoding), and reloads here; only the stamp a build before
@@ -12300,9 +12328,10 @@ fn fanout_cluster_version_is_single_sourced() {
         CLUSTER_VERSION_CALLER_ATTRIBUTION,
         CLUSTER_VERSION_FANOUT_BOUNDS + 1
     );
+    assert_eq!(SUPPORTED_CLUSTER_VERSION, CLUSTER_VERSION_JOB_PRIORITY);
     assert_eq!(
-        SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS
+        CLUSTER_VERSION_JOB_PRIORITY,
+        CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS + 1
     );
     assert_eq!(
         CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,

@@ -1736,6 +1736,7 @@ mod tests {
                         ids = Some((job_key, element_instance_key));
                         if task_listener {
                             Event::TaskListenerJobCreated {
+                                priority: 0,
                                 job_key,
                                 instance_key,
                                 element_instance_key,
@@ -1749,6 +1750,7 @@ mod tests {
                             }
                         } else {
                             Event::ExecutionListenerJobCreated {
+                                priority: 0,
                                 job_key,
                                 instance_key,
                                 element_instance_key,

@@ -227,7 +227,8 @@ jobs:
   # A third scenario (#4730) deploys an ad-hoc sub-process with compensation:
   # the newest release that does not know its fence must refuse it, and must
   # serve the same container without compensation. A fourth (#4814) does the
-  # same with an embedded sub-process tool of a nested ad-hoc sub-process.
+  # same with an embedded sub-process tool of a nested ad-hoc sub-process, and
+  # a fifth (#4663) with an ad-hoc tool that declares a job priority.
   downgrade-refusal:
     name: downgrade-refusal (previous release binary over HEAD's fenced storage)
     runs-on: ubuntu-24.04

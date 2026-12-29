@@ -32,7 +32,7 @@ use nanobpmn_engine_core::{
 };
 use tokio::sync::oneshot;
 
-use crate::coldspill::ColdIndex;
+use crate::coldspill::{ActivationRank, ColdIndex};
 use crate::projection_ledger::ProjectionLedger;
 use crate::seglog::{ActiveSegment, SegShared};
 use crate::varspill::VarSpillStore;
@@ -899,10 +899,6 @@ pub struct Journal {
     /// no record, so the exported projection never sees it. `None` until
     /// [`set_audit_store`](Self::set_audit_store) wires it.
     audit_store: Option<Arc<nanobpmn_read_model::ReadStore>>,
-    /// Per-job-type rotation cursor for cold activation candidates (#1388): the
-    /// last key whose cold row was unreadable, so the next poll starts after it
-    /// and an unreadable oldest row cannot starve healthy later instances.
-    activation_cursor: BTreeMap<String, Key>,
     /// The Raft entry currently being applied (#1405): `Some(buffer)` between
     /// [`begin_raft_entry`](Self::begin_raft_entry) and
     /// [`commit_raft_entry`](Self::commit_raft_entry) /
@@ -954,10 +950,11 @@ pub struct Journal {
 /// unreadable rows (#1388).
 const ACTIVATION_EXTRA_READS: usize = 8;
 
-/// Maximum bounded read passes one activation poll may spend paging past
-/// deferred-only cold instances (#933). Caps a single poll's cold restores at
+/// Scales the read budget of one activation poll, which it spends on cold
+/// instances that yield no activatable job (#933, #1388). Caps a single poll's
+/// cold restores at
 /// `ACTIVATION_MAX_PASSES * (max_jobs + ACTIVATION_EXTRA_READS)`, so a large
-/// deferred-only cold backlog cannot be restored wholesale by one empty poll.
+/// ineligible cold backlog cannot be restored wholesale by one empty poll.
 /// Restored rows become resident (leave the cold index), so the next poll
 /// continues past them — ready work beyond the cap is reached by later polls.
 const ACTIVATION_MAX_PASSES: usize = 4;
@@ -2160,7 +2157,6 @@ impl Journal {
             orphans: OrphanReporting::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
-            activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
             held: false,
@@ -2219,7 +2215,6 @@ impl Journal {
             orphans: OrphanReporting::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
-            activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
             held: false,
@@ -2724,7 +2719,6 @@ impl Journal {
             orphans: OrphanReporting::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
-            activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
             held: false,
@@ -2792,7 +2786,6 @@ impl Journal {
             orphans: OrphanReporting::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
-            activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
             held: false,
@@ -2868,7 +2861,6 @@ impl Journal {
             orphans: OrphanReporting::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
-            activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
             held: false,
@@ -2938,7 +2930,6 @@ impl Journal {
             orphans: OrphanReporting::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
-            activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
             held: false,
@@ -4384,13 +4375,18 @@ impl Journal {
             // healthy and an impaired replica apply the same committed entry
             // to DIFFERENT job/timer sets, so it fails closed instead (#1470).
             Command::ActivateJobs {
-                job_type, max_jobs, ..
+                job_type,
+                max_jobs,
+                now,
+                with_lease,
+                ..
             } => {
                 let (job_type, max_jobs) = (job_type.clone(), *max_jobs);
+                let (now, with_lease) = (*now, *with_lease);
                 if self.strict_cold_reads() {
                     return self.rehydrate_activation_candidates_strict(&job_type, max_jobs);
                 }
-                self.rehydrate_activation_candidates(&job_type, max_jobs);
+                self.rehydrate_activation_candidates(&job_type, max_jobs, now, with_lease);
                 return Ok(());
             }
             Command::TriggerTimers { now } => {
@@ -6557,7 +6553,7 @@ impl Journal {
             return Vec::new();
         }
         let job_type = job_type.into();
-        self.rehydrate_activation_candidates(&job_type, max_jobs);
+        self.rehydrate_activation_candidates(&job_type, max_jobs, now, false);
         if !self.note_first_activation(&job_type, max_jobs, now) {
             return Vec::new();
         }
@@ -6608,7 +6604,7 @@ impl Journal {
         if self.admit_write().is_err() {
             return Vec::new(); // see `activate_jobs_with_fetch` (#1405)
         }
-        self.rehydrate_activation_candidates(job_type, max_jobs);
+        self.rehydrate_activation_candidates(job_type, max_jobs, now, with_lease);
         self.engine
             .select_activatable_job_keys(job_type, max_jobs, now, with_lease)
     }
@@ -6645,10 +6641,7 @@ impl Journal {
         // ordering across ALL candidates, and residency differs per replica.
         // Stopping early could leave a later cold-and-unreadable candidate
         // unread on one replica while a resident copy is selected on another.
-        let candidates = cold
-            .index
-            .instances_for_job_type_rotated(job_type, None, usize::MAX);
-        for key in candidates {
+        for key in cold.index.instances_for_job_type(job_type) {
             match self.rehydrate_cold(key) {
                 ColdRehydration::Restored => {}
                 ColdRehydration::Unreadable => {
@@ -6660,88 +6653,93 @@ impl Journal {
         Ok(())
     }
 
-    fn rehydrate_activation_candidates(&mut self, job_type: &str, max_jobs: usize) {
-        // Rehydrate up to `max_jobs` cold instances holding an activatable job of
-        // this type, so a worker poll can reach a parked-then-cold backlog. Only
-        // pays a SQLite read when something of this type is actually cold.
-        //
-        // Selection rotates past the last unreadable row (#1388) under a bounded
-        // read budget, so a permanently unreadable oldest row (kept cold and
-        // routable) cannot starve healthy later instances of the same type.
-        if self.cold.is_none() {
+    /// Restores the cold instances whose jobs belong to the best `max_jobs`
+    /// activatable at `now`, so a worker poll reaches a parked-then-cold
+    /// backlog and serves it in the order it would if it were resident (#4663).
+    ///
+    /// Each pass merges the jobs the engine would select now with the cold
+    /// line and restores the owners of the cold jobs among the first
+    /// `max_jobs`. It ends when there are none: every cold job left is behind
+    /// the whole selection. A restored job the index cannot tell is ineligible
+    /// (its scope is being torn down, say) is not selected, so the next pass looks
+    /// further. An unreadable row (kept cold and routable) goes to the back of
+    /// the line (#1388) and is not tried again this poll. The read budget
+    /// bounds what one poll restores (#933); restored rows are resident, so the
+    /// next poll continues past them.
+    ///
+    /// Before that, a few unreadable rows are tried again at intervals even
+    /// when enough other jobs are ready, so a job whose row became readable
+    /// does not wait behind them for good.
+    fn rehydrate_activation_candidates(
+        &mut self,
+        job_type: &str,
+        max_jobs: usize,
+        now: u64,
+        with_lease: bool,
+    ) {
+        let mut reads_left = max_jobs
+            .saturating_add(ACTIVATION_EXTRA_READS)
+            .saturating_mul(ACTIVATION_MAX_PASSES);
+        let mut seen: BTreeSet<Key> = BTreeSet::new();
+        if max_jobs == 0 {
             return;
         }
-        let budget = max_jobs.saturating_add(ACTIVATION_EXTRA_READS);
-        let mut after = self.activation_cursor.get(job_type).copied();
-        let now = self.engine.now();
-        let mut restored = 0usize;
-        // Bounded passes (#933): instances whose jobs of this type are all still
-        // deferred by a `retryBackOff` do not count toward `max_jobs`, so a pass
-        // can exhaust its read budget on deferred-only rows while a ready row
-        // sits just beyond it. Keep paging (each pass bounded by `budget`) until
-        // the limit is filled, every cold candidate has been visited once, or
-        // the overall read budget (`ACTIVATION_MAX_PASSES` passes) is spent —
-        // so one poll can neither hide reachable ready work nor restore an
-        // unbounded deferred-only backlog.
-        let mut seen: BTreeSet<Key> = BTreeSet::new();
-        let total_budget = budget.saturating_mul(ACTIVATION_MAX_PASSES);
-        'passes: while restored < max_jobs {
-            let Some(cold) = self.cold.as_ref() else {
+        let retries = self.cold.as_mut().map_or_else(Vec::new, |cold| {
+            cold.index
+                .unreadable_rows_to_retry(job_type, now, ACTIVATION_EXTRA_READS)
+        });
+        for key in retries {
+            seen.insert(key);
+            reads_left = reads_left.saturating_sub(1);
+            self.rehydrate_cold_candidate(job_type, key);
+        }
+        loop {
+            let Some(cold) = self.cold.as_mut() else {
                 return;
             };
-            let candidates: Vec<Key> = cold
-                .index
-                .instances_for_job_type_rotated(job_type, after, budget)
-                .into_iter()
-                .filter(|key| !seen.contains(key))
-                .collect();
-            if candidates.is_empty() {
-                break;
+            let cold_jobs = cold.index.activation_line(job_type, now, &seen, max_jobs);
+            if cold_jobs.is_empty() {
+                return;
             }
-            for key in candidates {
-                if restored >= max_jobs || seen.len() >= total_budget {
-                    break 'passes;
+            let jobs = &self.engine.state().jobs;
+            let mut line: Vec<(ActivationRank, Option<Key>)> = self
+                .engine
+                .select_activatable_job_keys(job_type, max_jobs, now, with_lease)
+                .into_iter()
+                .filter_map(|key| jobs.get(&key))
+                .map(|job| (ActivationRank::new(job.priority, job.key), None))
+                .chain(cold_jobs.into_iter().map(|(rank, key)| (rank, Some(key))))
+                .collect();
+            line.sort_unstable();
+            let mut done = true;
+            for key in line.into_iter().take(max_jobs).filter_map(|(_, key)| key) {
+                if !seen.insert(key) {
+                    continue; // another job of an instance this pass restored
                 }
-                seen.insert(key);
-                after = Some(key);
-                match self.rehydrate_cold(key) {
-                    ColdRehydration::Restored => {
-                        // A restored instance whose every job of this type is
-                        // still deferred must not consume the rehydration limit
-                        // ahead of an instance with ready work.
-                        if self.instance_has_ready_job_of_type(key, job_type, now) {
-                            restored += 1;
-                        }
-                    }
-                    // Unreadable rows stay cold; their jobs are simply not
-                    // offered this poll, and the next poll starts after them.
-                    ColdRehydration::Unreadable => {
-                        self.activation_cursor.insert(job_type.to_string(), key);
-                    }
-                    ColdRehydration::NotCold | ColdRehydration::Absent => {}
+                if reads_left == 0 {
+                    return;
                 }
+                reads_left -= 1;
+                done = false;
+                self.rehydrate_cold_candidate(job_type, key);
+            }
+            if done {
+                return;
             }
         }
     }
 
-    /// Whether the (resident) instance `key` holds at least one job of
-    /// `job_type` that a poll at `now` could activate — i.e. `Created` and not
-    /// still deferred by a `retryBackOff` (#933). Used to keep a deferred-only
-    /// cold instance from consuming the activation rehydration limit ahead of
-    /// an instance with ready work.
-    fn instance_has_ready_job_of_type(&self, key: Key, job_type: &str, now: u64) -> bool {
-        self.engine
-            .state()
-            .jobs_by_instance
-            .get(&key)
-            .into_iter()
-            .flatten()
-            .filter_map(|jk| self.engine.state().jobs.get(jk))
-            .any(|job| {
-                job.job_type == job_type
-                    && job.state == nanobpmn_engine_core::JobState::Created
-                    && job.retry_backoff_until.is_none_or(|until| until <= now)
-            })
+    /// Restores one cold instance for a poll of `job_type`, or moves it to the
+    /// back of the line when that fails.
+    fn rehydrate_cold_candidate(&mut self, job_type: &str, key: Key) {
+        match self.rehydrate_cold(key) {
+            ColdRehydration::Restored => {}
+            ColdRehydration::Unreadable | ColdRehydration::NotCold | ColdRehydration::Absent => {
+                if let Some(cold) = self.cold.as_mut() {
+                    cold.index.demote(job_type, key);
+                }
+            }
+        }
     }
 
     /// Rehydrates the spilled variables every activated job needs (#1331), and
@@ -7259,6 +7257,12 @@ impl Journal {
         self.engine.set_deployment_reused_definition(enabled);
     }
 
+    /// Allows Camunda job-priority resolution (#4663) without the partition's
+    /// activation latch (see `Engine::set_camunda_job_priority`).
+    pub fn set_camunda_job_priority(&mut self, enabled: bool) {
+        self.engine.set_camunda_job_priority(enabled);
+    }
+
     /// Sets whether the next commands apply an ad-hoc sub-process's own
     /// output mappings on completion (#4222, see
     /// [`Engine::set_adhoc_container_outputs`](nanobpmn_engine_core::Engine::set_adhoc_container_outputs)):
@@ -7518,6 +7522,7 @@ impl Journal {
             self.engine.set_adhoc_container_outputs(true);
             self.engine.set_config_distribution(true);
             self.engine.set_usage_assigned_at(true);
+            self.engine.set_camunda_job_priority(true);
             // #4237 review: the activation list too, so an entry whose
             // command was rejected or deferred never lends it to a later
             // local command.
@@ -12763,6 +12768,200 @@ mod tests {
         );
     }
 
+    /// #4663 — a poll serves the highest priority first even when the jobs were
+    /// moved out of memory: a cold high-priority job of a newer instance beats
+    /// an older cold one and a resident one.
+    #[test]
+    fn cold_jobs_are_activated_in_priority_order() {
+        let mut journal = cold_journal();
+        let instances: Vec<Key> = (0..4).map(|_| deploy_and_create(&mut journal)).collect();
+        let priorities = [0, 70, -3, 90];
+        for (instance, priority) in instances.iter().zip(priorities) {
+            let job_key = *journal.engine().state().jobs_by_instance[instance]
+                .iter()
+                .next()
+                .unwrap();
+            let _ = journal
+                .apply_synced(Command::UpdateJob {
+                    job_key,
+                    retries: None,
+                    timeout: None,
+                    priority: Some(priority),
+                    lease_token: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(journal.force_cold_spill_all(), 4);
+        // A resident job of a middling priority joins the cold ones.
+        let resident = deploy_and_create(&mut journal);
+
+        let mut served = Vec::new();
+        for _ in 0..5 {
+            let jobs = journal.activate_jobs("demo-work", "w", 1, 1_000_000, 0);
+            assert_eq!(jobs.len(), 1);
+            served.push((jobs[0].instance_key, jobs[0].priority));
+            journal.force_cold_spill_all();
+        }
+        assert_eq!(served[0], (instances[3], 90));
+        assert_eq!(served[1], (instances[1], 70));
+        assert_eq!(served[2], (instances[0], 0));
+        assert_eq!(served[3], (resident, 0));
+        assert_eq!(served[4], (instances[2], -3));
+    }
+
+    /// Creates an instance of two parallel `demo-work` jobs, returning its key and
+    /// its job keys, oldest first.
+    fn create_two_job_instance(journal: &mut Journal) -> (Key, Vec<Key>) {
+        let model = ProcessBuilder::new("two-jobs")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .service_task("a", "demo-work")
+            .service_task("b", "demo-work")
+            .end_event("ea")
+            .end_event("eb")
+            .connect("s", "fork")
+            .connect("fork", "a")
+            .connect("fork", "b")
+            .connect("a", "ea")
+            .connect("b", "eb")
+            .build()
+            .unwrap();
+        let _ = journal.apply_synced(Command::DeployProcess(model)).unwrap();
+        let events = journal
+            .apply_synced(Command::create_instance("two-jobs"))
+            .unwrap();
+        let instance = events.iter().find_map(|e| e.instance_key()).unwrap();
+        let jobs = journal.engine().state().jobs_by_instance[&instance]
+            .iter()
+            .copied()
+            .collect();
+        (instance, jobs)
+    }
+
+    fn only_job_of(journal: &Journal, instance: Key) -> Key {
+        *journal.engine().state().jobs_by_instance[&instance]
+            .iter()
+            .next()
+            .unwrap()
+    }
+
+    fn set_priority(journal: &mut Journal, job_key: Key, priority: i32) {
+        let _ = journal
+            .apply_synced(Command::UpdateJob {
+                job_key,
+                retries: None,
+                timeout: None,
+                priority: Some(priority),
+                lease_token: None,
+            })
+            .unwrap();
+    }
+
+    /// Fails `job_key` back with a backoff until `now + 60_000`.
+    fn defer_job(journal: &mut Journal, job_key: Key, now: u64) {
+        let _ = journal
+            .apply_command_at(
+                Command::activate_jobs_by_key(
+                    vec![job_key],
+                    "w",
+                    1_000,
+                    now,
+                    nanobpmn_engine_core::JobActivationOptions::default(),
+                ),
+                now,
+            )
+            .unwrap();
+        let _ = journal
+            .apply_command_at(
+                Command::fail_job_with_backoff(job_key, 2, "flaky", 60_000),
+                now,
+            )
+            .unwrap();
+    }
+
+    /// #4663 (review) — a deferred high-priority job must not lend its place to
+    /// a ready low-priority one of the same cold instance: the poll serves the
+    /// best READY job across every cold instance.
+    #[test]
+    fn a_deferred_cold_job_does_not_lend_its_priority_to_a_ready_one() {
+        let mut journal = cold_journal();
+        let (_, mixed) = create_two_job_instance(&mut journal);
+        set_priority(&mut journal, mixed[0], 100);
+        set_priority(&mut journal, mixed[1], 0);
+        defer_job(&mut journal, mixed[0], 1_000);
+        let ready = deploy_and_create(&mut journal);
+        let ready_job = only_job_of(&journal, ready);
+        set_priority(&mut journal, ready_job, 90);
+        assert_eq!(journal.force_cold_spill_all(), 2);
+
+        let served: Vec<Key> = (0..2)
+            .flat_map(|_| {
+                let jobs = journal.activate_jobs("demo-work", "w", 1, 1_000_000, 2_000);
+                journal.force_cold_spill_all();
+                jobs.into_iter().map(|j| j.key)
+            })
+            .collect();
+        assert_eq!(served, [ready_job, mixed[1]]);
+    }
+
+    /// #4663 (review) — equal priorities are served by job key, also between
+    /// cold instances: an older instance whose job is the newer one waits.
+    #[test]
+    fn equal_priority_cold_jobs_are_activated_by_job_key() {
+        let mut journal = cold_journal();
+        let model = ProcessBuilder::new("two-steps")
+            .start_event("s")
+            .service_task("a", "first-work")
+            .service_task("b", "demo-work")
+            .end_event("e")
+            .connect("s", "a")
+            .connect("a", "b")
+            .connect("b", "e")
+            .build()
+            .unwrap();
+        let _ = journal.apply_synced(Command::DeployProcess(model)).unwrap();
+        let events = journal
+            .apply_synced(Command::create_instance("two-steps"))
+            .unwrap();
+        let older = events.iter().find_map(|e| e.instance_key()).unwrap();
+        let newer = deploy_and_create(&mut journal);
+        let newer_job = only_job_of(&journal, newer);
+        // The older instance reaches its `demo-work` task last.
+        let first = journal.activate_jobs("first-work", "w", 1, 1_000, 0);
+        let _ = journal
+            .apply_synced(Command::complete_job(first[0].key))
+            .unwrap();
+        let state = journal.engine().state();
+        let older_job = state.jobs_by_instance[&older]
+            .iter()
+            .copied()
+            .find(|k| state.jobs[k].job_type == "demo-work")
+            .unwrap();
+        assert!(older < newer && newer_job < older_job);
+        assert_eq!(journal.force_cold_spill_all(), 2);
+
+        let jobs = journal.activate_jobs("demo-work", "w", 1, 1_000_000, 0);
+        assert_eq!(jobs[0].key, newer_job);
+    }
+
+    /// #4663 (review) — a cold row is read only when one of its jobs could be
+    /// served: a better resident job leaves the backlog on disk.
+    #[test]
+    fn a_poll_leaves_cold_jobs_that_cannot_win_on_disk() {
+        let mut journal = cold_journal();
+        for _ in 0..3 {
+            deploy_and_create(&mut journal);
+        }
+        assert_eq!(journal.force_cold_spill_all(), 3);
+        let resident = deploy_and_create(&mut journal);
+        let job = only_job_of(&journal, resident);
+        set_priority(&mut journal, job, 10);
+        let cold = journal.cold_count();
+        let jobs = journal.activate_jobs("demo-work", "w", 1, 1_000_000, 0);
+        assert_eq!(jobs[0].key, job);
+        assert_eq!(journal.cold_count(), cold);
+    }
+
     /// #933 (review) — cold candidate selection must not let a deferred
     /// (`retryBackOff`) job consume the rehydration limit ahead of an instance
     /// with ready work. With `max_jobs = 1`, restoring a deferred-only cold
@@ -12847,37 +13046,20 @@ mod tests {
         assert_eq!(jobs[0].instance_key, ready_inst);
     }
 
-    /// #933 (review) — a deferred-only cold backlog far larger than the read
-    /// budget must not be restored wholesale by one empty poll: the poll's
-    /// cold reads are capped at `ACTIVATION_MAX_PASSES` bounded passes.
+    /// #933 (review) — a deferred-only cold backlog must not be restored by an
+    /// empty poll: the index knows the jobs are not due, so none is read.
     #[test]
-    fn deferred_only_cold_backlog_restores_at_most_the_overall_read_budget() {
+    fn deferred_only_cold_backlog_is_not_restored_by_an_empty_poll() {
         let mut journal = cold_journal();
-        let budget = (1 + ACTIVATION_EXTRA_READS) * ACTIVATION_MAX_PASSES;
-        let deferred_count = budget * 3;
-        for _ in 0..deferred_count {
-            deploy_and_create(&mut journal);
+        for _ in 0..3 {
+            let instance = deploy_and_create(&mut journal);
+            let job = only_job_of(&journal, instance);
+            defer_job(&mut journal, job, 1_000);
         }
-        let jobs = journal.activate_jobs("demo-work", "w", deferred_count, 1_000, 0);
-        assert_eq!(jobs.len(), deferred_count);
-        for job in &jobs {
-            let _ = journal
-                .apply_command_at(
-                    Command::fail_job_with_backoff(job.key, 2, "flaky", 60_000),
-                    1_000,
-                )
-                .unwrap();
-        }
-        journal.force_cold_spill_all();
-        assert_eq!(journal.cold_count(), deferred_count);
-
+        assert_eq!(journal.force_cold_spill_all(), 3);
         let jobs = journal.activate_jobs("demo-work", "w", 1, 1_000, 2_000);
         assert!(jobs.is_empty());
-        assert_eq!(
-            journal.cold_count(),
-            deferred_count - budget,
-            "one poll restores at most the overall read budget"
-        );
+        assert_eq!(journal.cold_count(), 3);
     }
 
     // Copilot on #1418: modification/migration/cancel of a parent must page in
@@ -17946,6 +18128,82 @@ mod tests {
             }
         }
         panic!("healthy cold instance starved behind an unreadable oldest row");
+    }
+
+    /// #4663 (review): a high-priority job whose cold row could not be read is
+    /// served once the row is readable again, although every poll finds enough
+    /// resident jobs.
+    #[test]
+    fn a_recovered_cold_row_is_served_under_sustained_resident_load() {
+        let path = restart_store_path("recovered-cold-4663");
+        let (mut journal, urgent) = {
+            let mut journal = Journal::in_memory();
+            let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+            journal.set_cold_spill(store, 1, 0);
+            let urgent = deploy_and_create(&mut journal);
+            let job = only_job_of(&journal, urgent);
+            set_priority(&mut journal, job, 100);
+            assert_eq!(journal.force_cold_spill_all(), 1);
+            (journal, urgent)
+        };
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let row: rusqlite::types::Value = conn
+            .query_row(
+                "SELECT snapshot FROM cold WHERE key = ?1",
+                [urgent as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        corrupt_row(&path, "cold", "snapshot", urgent);
+        let mut poll = |now: u64| {
+            deploy_and_create(&mut journal);
+            deploy_and_create(&mut journal);
+            let jobs = journal.activate_jobs("demo-work", "w", 1, 1_000_000, now);
+            assert_eq!(jobs.len(), 1);
+            jobs[0].instance_key
+        };
+        for now in 0..3 {
+            assert_ne!(poll(now), urgent, "its row is unreadable");
+        }
+        conn.execute(
+            "UPDATE cold SET snapshot = ?2 WHERE key = ?1",
+            rusqlite::params![urgent as i64, row],
+        )
+        .unwrap();
+        assert_eq!(poll(10_000), urgent);
+        drop(conn);
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// #933 / #1388: one poll spends at most the overall read budget on rows
+    /// that yield nothing. The rows it tried go to the back of the line, so the
+    /// next poll reaches the healthy instance behind them.
+    #[test]
+    fn a_poll_reads_at_most_its_budget_of_unreadable_cold_rows() {
+        let path = restart_store_path("cold-read-budget-4663");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        let budget = (1 + ACTIVATION_EXTRA_READS) * ACTIVATION_MAX_PASSES;
+        let bad: Vec<Key> = (0..budget)
+            .map(|_| deploy_and_create(&mut journal))
+            .collect();
+        let good = deploy_and_create(&mut journal);
+        assert_eq!(journal.force_cold_spill_all(), budget + 1);
+        for key in bad {
+            corrupt_row(&path, "cold", "snapshot", key);
+        }
+
+        let jobs = journal.activate_jobs("demo-work", "w", 1, 60_000, 0);
+        assert!(
+            jobs.is_empty(),
+            "the budget is spent before the healthy row"
+        );
+        let jobs = journal.activate_jobs("demo-work", "w", 1, 60_000, 0);
+        assert_eq!(jobs[0].instance_key, good);
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// Two replicas of the same state, both cold-spilled to their own file

@@ -3601,6 +3601,7 @@ async fn handle_client_frame_body(
             job_key,
             retries,
             timeout,
+            priority,
             operation_reference,
             lease_token,
             job_lease_token,
@@ -3618,8 +3619,11 @@ async fn handle_client_frame_body(
                         server
                             .update_job_core(
                                 key,
-                                retries,
-                                timeout,
+                                crate::rest::JobChanges {
+                                    retries,
+                                    timeout,
+                                    priority,
+                                },
                                 operation_reference,
                                 lease_token,
                             )
