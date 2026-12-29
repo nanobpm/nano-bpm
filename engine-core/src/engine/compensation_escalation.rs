@@ -791,9 +791,10 @@ impl Engine {
     ///
     /// Paths that ended before the capability was active are unsealed and may
     /// be older than `recent`, and must be recorded first. They exist only
-    /// while the container has no subscription recorded: recording the first
-    /// one records them all. So that one reads the whole history, and later
-    /// ones only `recent`, until a throw has taken every subscription.
+    /// while the container has no path recorded: recording the first one
+    /// records them all. So that one reads the whole history, and later ones
+    /// only `recent`, until a throw has taken every path. A subscription of
+    /// another event sub-process in the container says nothing about paths.
     fn seal_adhoc_paths(
         &mut self,
         log: &mut Vec<Event>,
@@ -807,7 +808,7 @@ impl Engine {
             .state
             .instances
             .get(&instance_key)
-            .is_some_and(|i| i.compensable.has_scope(container_key));
+            .is_some_and(|i| i.compensable.has_adhoc_path(container_key));
         if !seals.is_empty() && !caught_up && recent < usize::MAX {
             seals = self.finished_path_seals(queue, instance_key, container_key, usize::MAX);
         }

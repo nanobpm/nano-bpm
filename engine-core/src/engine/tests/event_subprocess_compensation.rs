@@ -431,6 +431,31 @@ fn paths_finished_across_the_activation_keep_their_order() {
     );
 }
 
+/// The same when another event sub-process that completed before the activation
+/// already recorded a subscription in the container: that is no recorded path.
+#[test]
+fn a_completed_event_sub_process_does_not_hide_unrecorded_paths() {
+    let inner = ["A", "B", "C", "D"].map(compensable).concat()
+        + &job_task("hold")
+        + &esp("other", false, MESSAGE, "X", &compensable("X"))
+        + &throwing_esp(false);
+    let host = adhoc(&declarative(r#"["A","B","C","D","hold"]"#), &inner);
+    let mut run = start_gated(&host);
+    for job in ["A", "B", "C"] {
+        run.complete(job);
+    }
+    run.apply(Command::correlate_message("msg", "k"));
+    run.complete("X");
+    let container = run.container();
+    let instance = run.engine.instance(run.inst).unwrap();
+    assert!(instance.compensable.has_scope(container));
+    assert!(!instance.compensable.has_adhoc_path(container));
+    activate(&mut run);
+    run.complete("D");
+    run.signal();
+    assert_eq!(triggered(&run), [["undo-A", "undo-B", "undo-C", "undo-D"]]);
+}
+
 /// Recording a path as it ends reads only the new path ends, not the
 /// container's history: `n` one-tool turns cost `O(n)`.
 #[test]
