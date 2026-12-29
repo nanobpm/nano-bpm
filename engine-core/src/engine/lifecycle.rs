@@ -1636,6 +1636,11 @@ impl Engine {
                     Some(true) => self.scope_of(instance_key, scope),
                     _ => scope,
                 };
+                // Without an `activityRef` it compensates both scopes (#4798).
+                let enclosing = match activity_ref {
+                    None => self.compensation_enclosing_scope(instance_key, scope),
+                    Some(_) => None,
+                };
                 let (more, steps) = self.trigger_compensation(
                     instance_key,
                     element_instance_key,
@@ -1644,6 +1649,7 @@ impl Engine {
                     super::compensation_escalation::CompensationScopes {
                         wait: scope,
                         plan: fanout_scope,
+                        enclosing,
                         run: fanout_scope,
                     },
                 );

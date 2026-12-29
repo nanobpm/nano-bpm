@@ -20,6 +20,17 @@ use crate::model::{ElementId, ElementKind, IncomingFlow, ProcessDefinition, Sequ
 use crate::state::start_dispatch_dedup;
 use crate::state::{self, Key, ProcessInstanceState};
 
+/// What a [`Step`] acts on ([`Engine::step_targets`]).
+pub(super) struct StepTargets {
+    pub(super) instance_key: Key,
+    /// The scope the step activates an element in.
+    pub(super) scope: Option<Key>,
+    /// The element instance the step continues.
+    pub(super) element_instance: Option<Key>,
+    /// The multi-instance body or ad-hoc container the step works for.
+    pub(super) owner: Option<Key>,
+}
+
 impl Engine {
     /// Applies a command using the engine's current clock reading (see
     /// [`Engine::apply_command_at`]). Tests and hosts that do not need accurate
@@ -6221,6 +6232,8 @@ impl Engine {
         mut cursor: usize,
         driver: &mut D,
     ) -> Option<Paused> {
+        // How much of `log` was searched for ended ad-hoc paths (#4798).
+        let mut sealed_to = cursor;
         loop {
             while let Some(step) = queue.pop_front() {
                 // A seeded join interleaves state-dependent writes with its
@@ -6294,8 +6307,9 @@ impl Engine {
                     }
                     continue;
                 }
-                let (events, followups) = self.process_step(step, &queue);
                 let emitted_from = log.len();
+                self.seal_adhoc_paths_before(log, &queue, &step);
+                let (events, followups) = self.process_step(step, &queue);
                 for event in events {
                     self.emit(log, event);
                 }
@@ -6313,6 +6327,7 @@ impl Engine {
                 for f in inline.into_iter().rev() {
                     queue.push_front(f);
                 }
+                self.seal_ended_adhoc_paths(log, &queue, &mut sealed_to);
                 // Consult the driver with exactly the events this step emitted.
                 if let Drive::Pause = driver.after_step(&log[emitted_from..]) {
                     return Some(Paused { queue, cursor });
@@ -6380,6 +6395,7 @@ impl Engine {
                 let sweep_from = log.len();
                 let followups = self.complete_drained_subprocesses(log);
                 queue.extend(followups);
+                self.seal_ended_adhoc_paths(log, &queue, &mut sealed_to);
                 // The sweep's own events (a completed scope's output mappings)
                 // may satisfy a conditional: loop to re-evaluate them.
                 swept = log.len() > sweep_from;
@@ -6859,6 +6875,7 @@ impl Engine {
                 }
             }
 
+            self.seal_adhoc_paths_before_sweep(log, instance_key, scope);
             self.emit(
                 log,
                 Event::ElementCompleted {
@@ -7027,9 +7044,97 @@ impl Engine {
     /// still-live *parent* and whose own handler already tolerates a
     /// vanished call-activity token — so only its parent-terminal check applies.
     pub(super) fn step_targets_dead_scope(&self, step: &Step) -> bool {
-        // (instance_key, activation target scope, element-instance target,
-        //  multi-instance body / ad-hoc container owner)
-        let (instance_key, scope, eik, owner) = match step {
+        let Some(StepTargets {
+            instance_key,
+            scope,
+            element_instance: eik,
+            owner,
+        }) = self.step_targets(step)
+        else {
+            return true;
+        };
+        use step_guard::{StepLiveness, Target};
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            // The whole instance is gone.
+            return step_guard::step_is_stale(StepLiveness {
+                instance_present: false,
+                instance_terminated: false,
+                scope: Target::Unchecked,
+                element_instance: Target::Unchecked,
+                owner: Target::Unchecked,
+            });
+        };
+        let target = |dead: bool| if dead { Target::Dead } else { Target::Live };
+        // A non-root activation scope that no longer exists: not an active
+        // element instance, nor a multi-instance body, nor an ad-hoc container —
+        // or one whose teardown was *decided* this drain but whose sub-process
+        // token is still active pending the post-drain completion sweep (a scoped
+        // terminate / interrupting boundary leaves it live until then, so a still-
+        // queued sibling activation must be rejected here rather than recreate a
+        // token inside the dead scope and wedge the drain).
+        // A scope inside an interrupting boundary's deferral (#3464) is frozen
+        // as well: the element is already interrupted, only its `canceling`
+        // chains may still run, and a new activation there (an intermediate
+        // catch's terminate end, say) could tear down a chain and discard the
+        // boundary's saved continuation.
+        let scope = match scope {
+            Some(scope) if scope != 0 => target(
+                self.torn_down_scopes.contains(&scope)
+                    || self.in_deferred_boundary_scope(instance_key, scope)
+                    || (!instance.active.contains_key(&scope)
+                        && !instance.multi_instances.contains_key(&scope)
+                        && !instance.adhoc_instances.contains_key(&scope)),
+            ),
+            _ => Target::Unchecked,
+        };
+        // A completion/re-drive target whose element instance teardown removed.
+        // An element (an execution-listener advance, a re-drive) inside a
+        // deferred boundary's scope is frozen too (#3464): only `canceling`
+        // task-listener chains (`AdvanceTaskListener`, unchecked here) run.
+        // A `canceling` listener job re-mint (an incident on its `type` /
+        // `retries` expression, resolved) IS the deferral's chain advancing, so
+        // it is exempt from the freeze; the element must still be active.
+        let canceling_remint = matches!(
+            step,
+            Step::MintTaskListenerJob {
+                event_type: crate::model::TaskListenerEventType::Canceling,
+                ..
+            }
+        );
+        let element_instance = match eik {
+            Some(eik) => target(
+                !instance.active.contains_key(&eik)
+                    || (!canceling_remint && self.in_deferred_boundary_scope(instance_key, eik)),
+            ),
+            None => Target::Unchecked,
+        };
+        // A multi-instance body / ad-hoc container owner teardown removed: its
+        // runtime record is gone, so a queued child activation or body/container
+        // completion would mint work into a dead loop.
+        // An owner whose completion/teardown was decided this drain (e.g. an MI
+        // body resting in COMPLETING on its end listeners) is likewise dead.
+        let owner = match owner {
+            Some(owner) => target(
+                self.torn_down_scopes.contains(&owner)
+                    || self.in_deferred_boundary_scope(instance_key, owner)
+                    || !instance.multi_instances.contains_key(&owner)
+                        && !instance.adhoc_instances.contains_key(&owner),
+            ),
+            None => Target::Unchecked,
+        };
+        step_guard::step_is_stale(StepLiveness {
+            instance_present: true,
+            instance_terminated: instance.state == ProcessInstanceState::Terminated,
+            scope,
+            element_instance,
+            owner,
+        })
+    }
+
+    /// What `step` acts on. `None` when the step is stale whatever its target's
+    /// liveness.
+    pub(super) fn step_targets(&self, step: &Step) -> Option<StepTargets> {
+        let (instance_key, scope, element_instance, owner) = match step {
             Step::Activate {
                 instance_key,
                 scope,
@@ -7237,7 +7342,7 @@ impl Engine {
                 ..
             } => {
                 if self.in_deferred_boundary_scope(*instance_key, *element_instance_key) {
-                    return true;
+                    return None;
                 }
                 (*instance_key, None, None, None)
             }
@@ -7253,82 +7358,12 @@ impl Engine {
                         (t.instance_key, None, None, None)
                     }
                     // Gone, or no longer `Created` (canceled/completed): drop it.
-                    _ => return true,
+                    _ => return None,
                 }
             }
         };
-        use step_guard::{StepLiveness, Target};
-        let Some(instance) = self.state.instances.get(&instance_key) else {
-            // The whole instance is gone.
-            return step_guard::step_is_stale(StepLiveness {
-                instance_present: false,
-                instance_terminated: false,
-                scope: Target::Unchecked,
-                element_instance: Target::Unchecked,
-                owner: Target::Unchecked,
-            });
-        };
-        let target = |dead: bool| if dead { Target::Dead } else { Target::Live };
-        // A non-root activation scope that no longer exists: not an active
-        // element instance, nor a multi-instance body, nor an ad-hoc container —
-        // or one whose teardown was *decided* this drain but whose sub-process
-        // token is still active pending the post-drain completion sweep (a scoped
-        // terminate / interrupting boundary leaves it live until then, so a still-
-        // queued sibling activation must be rejected here rather than recreate a
-        // token inside the dead scope and wedge the drain).
-        // A scope inside an interrupting boundary's deferral (#3464) is frozen
-        // as well: the element is already interrupted, only its `canceling`
-        // chains may still run, and a new activation there (an intermediate
-        // catch's terminate end, say) could tear down a chain and discard the
-        // boundary's saved continuation.
-        let scope = match scope {
-            Some(scope) if scope != 0 => target(
-                self.torn_down_scopes.contains(&scope)
-                    || self.in_deferred_boundary_scope(instance_key, scope)
-                    || (!instance.active.contains_key(&scope)
-                        && !instance.multi_instances.contains_key(&scope)
-                        && !instance.adhoc_instances.contains_key(&scope)),
-            ),
-            _ => Target::Unchecked,
-        };
-        // A completion/re-drive target whose element instance teardown removed.
-        // An element (an execution-listener advance, a re-drive) inside a
-        // deferred boundary's scope is frozen too (#3464): only `canceling`
-        // task-listener chains (`AdvanceTaskListener`, unchecked here) run.
-        // A `canceling` listener job re-mint (an incident on its `type` /
-        // `retries` expression, resolved) IS the deferral's chain advancing, so
-        // it is exempt from the freeze; the element must still be active.
-        let canceling_remint = matches!(
-            step,
-            Step::MintTaskListenerJob {
-                event_type: crate::model::TaskListenerEventType::Canceling,
-                ..
-            }
-        );
-        let element_instance = match eik {
-            Some(eik) => target(
-                !instance.active.contains_key(&eik)
-                    || (!canceling_remint && self.in_deferred_boundary_scope(instance_key, eik)),
-            ),
-            None => Target::Unchecked,
-        };
-        // A multi-instance body / ad-hoc container owner teardown removed: its
-        // runtime record is gone, so a queued child activation or body/container
-        // completion would mint work into a dead loop.
-        // An owner whose completion/teardown was decided this drain (e.g. an MI
-        // body resting in COMPLETING on its end listeners) is likewise dead.
-        let owner = match owner {
-            Some(owner) => target(
-                self.torn_down_scopes.contains(&owner)
-                    || self.in_deferred_boundary_scope(instance_key, owner)
-                    || !instance.multi_instances.contains_key(&owner)
-                        && !instance.adhoc_instances.contains_key(&owner),
-            ),
-            None => Target::Unchecked,
-        };
-        step_guard::step_is_stale(StepLiveness {
-            instance_present: true,
-            instance_terminated: instance.state == ProcessInstanceState::Terminated,
+        Some(StepTargets {
+            instance_key,
             scope,
             element_instance,
             owner,
@@ -7892,6 +7927,7 @@ impl Engine {
                 super::compensation_escalation::CompensationScopes {
                     wait: inner_key,
                     plan: path_root,
+                    enclosing: None,
                     run: inner_key,
                 },
             ),

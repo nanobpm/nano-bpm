@@ -130,6 +130,7 @@ impl Engine {
             scope_teardown_stage_cleanup: true,
             adhoc_completion_waits: true,
             adhoc_terminated_tool_release: true,
+            event_subprocess_enclosing_compensation: true,
             listener_job_error_rejection: true,
             adhoc_cancelled_end_listeners: true,
             signal_output_staging: true,
@@ -440,6 +441,16 @@ impl Engine {
     /// activation latch.
     pub fn set_adhoc_terminated_tool_release(&mut self, enabled: bool) {
         self.adhoc_terminated_tool_release = enabled;
+    }
+
+    /// Sets whether a compensation throw without an `activityRef` in an event
+    /// sub-process also compensates the enclosing scope (#4798) without the
+    /// partition having activated
+    /// [`super::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY`]. On by
+    /// default; a replicated host turns it off, so every replica switches on
+    /// the activation latch.
+    pub fn set_event_subprocess_enclosing_compensation(&mut self, enabled: bool) {
+        self.event_subprocess_enclosing_compensation = enabled;
     }
 
     /// Sets whether a BPMN error thrown from a listener job is rejected
@@ -1450,6 +1461,7 @@ impl Engine {
             scope_teardown_stage_cleanup: true,
             adhoc_completion_waits: true,
             adhoc_terminated_tool_release: true,
+            event_subprocess_enclosing_compensation: true,
             listener_job_error_rejection: true,
             adhoc_cancelled_end_listeners: true,
             signal_output_staging: true,
