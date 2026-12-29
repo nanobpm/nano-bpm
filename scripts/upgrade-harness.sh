@@ -68,6 +68,9 @@ BIN_NAME=nanobpm-gateway-rest-server
 # needs a hand-maintained pin.
 FEATURE="${NANO_UPGRADE_FEATURE:-message-correlation-ack-v1}"
 FEATURES_SRC=server/crates/nano-falcon-protocol/src/cluster_join.rs
+# Capabilities of a model shape are named here; the list above only refers to
+# their constants.
+MODEL_FEATURES_SRC=engine-core/src/model_capability.rs
 # HEAD's release version (overridable for tests), checked against the ledger.
 # Cargo.toml names the last release until the release PR bumps it, but the
 # ledger records a breaking change's boundary under the next release as soon as
@@ -127,9 +130,10 @@ ref_file_contains() {
   grep -qF "$text" <<<"$src"
 }
 
-# Whether REF's capability list names FEATURE.
+# Whether REF's capability lists name FEATURE.
 ref_has_feature() {
-  ref_file_contains "$1" "$FEATURES_SRC" "\"$2\""
+  ref_file_contains "$1" "$FEATURES_SRC" "\"$2\"" ||
+    ref_file_contains "$1" "$MODEL_FEATURES_SRC" "\"$2\""
 }
 
 # Prints the published release tags in HEAD's history, newest first. Published
