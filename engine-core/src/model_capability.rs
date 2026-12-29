@@ -23,7 +23,8 @@
 //! unknown field, so also persist it where they fail to decode, as
 //! `AdHocSubProcessDef::compensation` is (#4730). The same holds for a gated
 //! SHAPE made of released variants, as [`NESTED_ADHOC_SUBPROCESS_CAPABILITY`]
-//! is (#4814). The journal and snapshots carry no cluster version.
+//! (#4814) and [`ADHOC_EVENT_SUBPROCESS_CAPABILITY`] (#4717) are. The journal
+//! and snapshots carry no cluster version.
 //!
 //! **Audit of the pre-registry additions (#3014).** Error end events
 //! (`ErrorEndEvent`) and event sub-processes (`EventSubProcess`) shipped in
@@ -41,6 +42,7 @@ pub const MODEL_CAPABILITIES: &[&str] = &[
     RECEIVE_TASK_CAPABILITY,
     JOB_PRIORITY_CAPABILITY,
     ADHOC_COMPENSATION_CAPABILITY,
+    ADHOC_EVENT_SUBPROCESS_CAPABILITY,
     NESTED_ADHOC_SUBPROCESS_CAPABILITY,
 ];
 
@@ -61,6 +63,10 @@ pub const JOB_PRIORITY_CAPABILITY: &str = "job-priority-v1";
 /// [`crate::model::AdHocSubProcessDef::compensation`]): an older peer can
 /// neither decode its compensation-throw tool nor replay its execution paths.
 pub const ADHOC_COMPENSATION_CAPABILITY: &str = "adhoc-compensation-v1";
+
+/// An event sub-process directly inside an ad-hoc sub-process (#4717): an older
+/// peer never arms it and would complete the container around it.
+pub const ADHOC_EVENT_SUBPROCESS_CAPABILITY: &str = "adhoc-event-subprocess-v1";
 
 /// An embedded sub-process tool of a *nested* ad-hoc container (#4729): an
 /// older peer decodes the shape but takes the tool's flow scope to be the outer
@@ -174,6 +180,10 @@ pub(crate) fn adhoc_container_capabilities(
     [
         (container.has_prioritized_tool(), JOB_PRIORITY_CAPABILITY),
         (container.compensation, ADHOC_COMPENSATION_CAPABILITY),
+        (
+            def.hosts_event_subprocess(&container.container_id),
+            ADHOC_EVENT_SUBPROCESS_CAPABILITY,
+        ),
         (
             def.has_nested_subprocess_tool(container),
             NESTED_ADHOC_SUBPROCESS_CAPABILITY,
@@ -414,6 +424,7 @@ mod tests {
                 RECEIVE_TASK_CAPABILITY,
                 JOB_PRIORITY_CAPABILITY,
                 ADHOC_COMPENSATION_CAPABILITY,
+                ADHOC_EVENT_SUBPROCESS_CAPABILITY,
                 NESTED_ADHOC_SUBPROCESS_CAPABILITY
             ]
         );

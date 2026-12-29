@@ -99,6 +99,8 @@ ALL_HARNESSES=(
   compensation_target_total_and_exact
   interrupted_tool_picks_newest_dead_member
   dead_tool_release_is_consistent
+  adhoc_event_host_drains_only_when_idle
+  adhoc_closes_after_listeners_exactly_when_idle
   adhoc_drained_step_total_and_exact
   adhoc_waits_for_tools_total_and_exact
   script_result_route_follows_scope_captures

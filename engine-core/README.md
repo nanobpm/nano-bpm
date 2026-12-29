@@ -265,7 +265,9 @@ ACTIVATING -> ACTIVATED -> COMPLETING -> COMPLETED --(take outgoing flow)--> ACT
   with Zeebe's validation messages. Inside an **ad-hoc sub-process** (#633) each
   activated tool's execution path is a compensation scope of its own, nested in
   the container's: a throw in the container compensates its own path only, a throw
-  in the enclosing scope every tool of the completed container.
+  in the enclosing scope every tool of the completed container. An event
+  sub-process directly inside one is armed while the container is active and keeps
+  it open while it runs (#4717).
 - **Terminate end events** (`<endEvent>` with a `<terminateEventDefinition>`)
   don't merely consume their own token: reaching one **kills every other active
   token in its enclosing scope** — parallel-split sibling branches, pending
@@ -522,7 +524,7 @@ ACTIVATING -> ACTIVATED -> COMPLETING -> COMPLETED --(take outgoing flow)--> ACT
 > an inert throw event that is never activated), a **tool of an ad-hoc
 > sub-process** (a leaf tool is pruned and a retained embedded tool is
 > activated/completed with direct lifecycle events, both bypassing the listener
-> gate), and a sequence-flow ("take") listener. A listener on the `<process>`
+> gate; an event sub-process in the container is no tool, so its listeners run), and a sequence-flow ("take") listener. A listener on the `<process>`
 > itself is likewise rejected (the process element has no activation/completion
 > lifecycle and is never ridden by a token, so neither phase could fire).
 > Sequence-flow ("take") listeners

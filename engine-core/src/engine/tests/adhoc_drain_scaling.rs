@@ -39,9 +39,13 @@ const XML: &str = r#"
 /// Activates `n` tools in one agent turn and returns the engine with every
 /// tool job activated, plus the jobs.
 fn turn_with_tools(n: usize) -> (Engine, Vec<crate::ActivatedJob>) {
+    turn_with_tools_of(XML, n)
+}
+
+fn turn_with_tools_of(xml: &str, n: usize) -> (Engine, Vec<crate::ActivatedJob>) {
     let mut engine = Engine::new();
     engine.set_adhoc_script_tools(true);
-    let def = parse_bpmn(XML).unwrap().remove(0);
+    let def = parse_bpmn(xml).unwrap().remove(0);
     engine.apply_command(Command::DeployProcess(def)).unwrap();
     engine.apply_command(Command::create_instance("p")).unwrap();
     let agent = engine
@@ -116,6 +120,92 @@ fn draining_concurrent_adhoc_tools_is_linear() {
     assert!(
         list_clones <= 16 * N as u64,
         "the output collection must not be copied per completion: {list_clones}"
+    );
+}
+
+/// An idle event sub-process trigger on the container (#4717) keeps it linear:
+/// no completion scans the container's remaining children.
+#[test]
+fn an_idle_event_sub_process_keeps_the_drain_linear() {
+    let xml = XML
+        .replace(
+            r#"<bpmn:process id="p">"#,
+            r#"<bpmn:signal id="Sig" name="sig" /><bpmn:process id="p">"#,
+        )
+        .replace(
+            "</bpmn:adHocSubProcess>",
+            r#"<bpmn:subProcess id="esp" triggeredByEvent="true">
+                 <bpmn:startEvent id="es" isInterrupting="false"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
+                 <bpmn:endEvent id="ee" />
+                 <bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" />
+               </bpmn:subProcess></bpmn:adHocSubProcess>"#,
+        );
+    let mut per_completion = Vec::new();
+    for n in [50, 400] {
+        let (mut engine, jobs) = turn_with_tools_of(&xml, n);
+        engine.entries_examined.set(0);
+        let (visits, _) = drain(&mut engine, &jobs[..1]);
+        per_completion.push((visits, engine.entries_examined.get()));
+    }
+    assert_eq!(
+        per_completion[0], per_completion[1],
+        "one completion's work must not grow with the active sibling count"
+    );
+    const N: usize = 200;
+    let (mut engine, jobs) = turn_with_tools_of(&xml, N);
+    let (visits, _) = drain(&mut engine, &jobs);
+    assert!(visits <= 16 * N as u64, "{visits}");
+}
+
+/// Containers hosting an event sub-process complete one at a time, so that the
+/// triggers are evaluated in between (#4717). Completing many of them in one
+/// command stays linear: no pass revisits the waiting ones or rereads the log.
+#[test]
+fn completing_many_containers_with_an_idle_event_sub_process_is_linear() {
+    let xml = |tools: &str| {
+        XML.replace(
+            r#"<bpmn:process id="p">"#,
+            r#"<bpmn:signal id="Sig" name="sig" /><bpmn:process id="p">"#,
+        )
+        .replace(r#"<zeebe:taskDefinition type="agent" />"#, "")
+        .replace(
+            r#"<zeebe:adHoc "#,
+            &format!(r#"<zeebe:adHoc activeElementsCollection='={tools}' "#),
+        )
+        .replace(
+            "</bpmn:adHocSubProcess>",
+            r#"<bpmn:subProcess id="esp" triggeredByEvent="true">
+                 <bpmn:startEvent id="es" isInterrupting="false"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
+                 <bpmn:endEvent id="ee" />
+                 <bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" />
+               </bpmn:subProcess>
+               <bpmn:multiInstanceLoopCharacteristics><bpmn:extensionElements><zeebe:loopCharacteristics inputCollection="=items" inputElement="i" /></bpmn:extensionElements></bpmn:multiInstanceLoopCharacteristics></bpmn:adHocSubProcess>"#,
+        )
+    };
+    let cost = |n: i64| {
+        let mut engine = Engine::new();
+        let def = parse_bpmn(&xml("[]")).unwrap().remove(0);
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine.entries_examined.set(0);
+        reset_drain_sweep_visits();
+        let items = Value::List((0..n).map(Value::Int).collect());
+        let events = engine
+            .apply_command(Command::create_instance_with(
+                "p",
+                BTreeMap::from([("items".to_string(), items)]),
+            ))
+            .unwrap();
+        let completed = events
+            .iter()
+            .filter(|e| matches!(e, Event::AdHocCompleted { .. }))
+            .count();
+        assert_eq!(completed as i64, n, "every container completes");
+        drain_sweep_visits() + engine.entries_examined.get() as u64
+    };
+    let (small, large) = (cost(50), cost(400));
+    assert!(
+        large <= 10 * small,
+        "8 times the containers must cost about 8 times the work: {small} -> {large}"
     );
 }
 

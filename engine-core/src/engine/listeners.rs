@@ -274,6 +274,46 @@ impl Engine {
         ))
     }
 
+    /// Whether the element instance has started its `end` listeners: one of
+    /// them got a job, or the first one's failed expression left an incident
+    /// instead. Resolving that incident restarts the chain, so it is followed by
+    /// a job or by another such incident.
+    pub(super) fn end_listeners_started(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+    ) -> bool {
+        self.end_listener_job_created(element_instance_key)
+            || self.state.live_incidents_of(instance_key).any(|inc| {
+                inc.element_instance_key == element_instance_key
+                    && matches!(
+                        inc.redrive,
+                        Some(state::IoMappingRedrive::ExecutionListenerJob {
+                            event_type: crate::model::ListenerEventType::End,
+                            ..
+                        })
+                    )
+            })
+    }
+
+    /// Whether an `end` listener of the element instance got a job. Nothing
+    /// creates another job on it from then on, so its newest job says so, also
+    /// once that job is completed, cancelled or errored.
+    pub(super) fn end_listener_job_created(&self, element_instance_key: Key) -> bool {
+        self.state
+            .jobs_on(element_instance_key)
+            .last()
+            .is_some_and(|j| {
+                matches!(
+                    j.kind,
+                    state::JobKind::ExecutionListener {
+                        event_type: crate::model::ListenerEventType::End,
+                        ..
+                    }
+                )
+            })
+    }
+
     /// Dispatches the deferred completion of an element whose `end`
     /// execution-listener chain has drained (ADR 0037) to the finalizer matching
     /// the completion site that parked it. The parked element still rests in
