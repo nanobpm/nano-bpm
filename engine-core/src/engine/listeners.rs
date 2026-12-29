@@ -6,11 +6,21 @@
 
 use std::collections::BTreeMap;
 
+use super::listener_error::{unhandled_error_retry, UnhandledErrorRetry};
 use super::resolve::JobProps;
-use super::{expression, gate_activated, Engine, Step};
+use super::{expression, gate_activated, Engine, EngineError, Step};
 use crate::event::Event;
 use crate::model::{ElementKind, Value};
 use crate::state::{self, Key};
+
+/// The capability (#4839) under which a BPMN error thrown from a listener job
+/// is rejected, as in Zeebe, and resolving the incident of one a previous
+/// release accepted creates the listener's job again. A replicated partition
+/// activates it only through the generic one-way latch (#4237), so every
+/// replica switches at the same applied entry. A host no other binary
+/// replicates runs it without the latch
+/// ([`Engine::set_listener_job_error_rejection`]).
+pub const LISTENER_JOB_ERROR_REJECTION_CAPABILITY: &str = "listener-job-error-rejection-v1";
 
 impl Engine {
     /// The re-drive of a resolved execution-listener job incident
@@ -126,7 +136,32 @@ impl Engine {
                 }
             }
         }
-        // The re-minted listener 0 of an END chain resolves against the same
+        events.push(self.remint_execution_listener_job(
+            instance_key,
+            element_instance_key,
+            &element_id,
+            event_type,
+            0,
+            scope,
+            vars,
+        ));
+        events
+    }
+
+    /// Re-mints listener `index` of a parked chain, for an incident that was
+    /// resolved. `vars` is the element's variable view.
+    #[allow(clippy::too_many_arguments)]
+    fn remint_execution_listener_job(
+        &mut self,
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: &str,
+        event_type: crate::model::ListenerEventType,
+        index: usize,
+        scope: Key,
+        mut vars: BTreeMap<String, Value>,
+    ) -> Event {
+        // The re-minted listener of an END chain resolves against the same
         // aggregate view the projection used: an MI body's listener
         // `type`/`retries` expression reading the `outputCollection` sees the
         // aggregated list, not a stale body-local binding (mirrors the
@@ -141,16 +176,145 @@ impl Engine {
                 vars.extend(map);
             }
         }
-        events.push(self.execution_listener_job_event(
+        self.execution_listener_job_event(
             instance_key,
             element_instance_key,
-            &element_id,
+            element_id,
             event_type,
-            0,
+            index,
             scope,
             &vars,
-        ));
-        events
+        )
+    }
+
+    /// Enacts [`Step::MintExecutionListenerJob`]: creates the job of listener
+    /// `index` again. The listeners before it and the element's mappings
+    /// already ran, so neither runs again.
+    pub(super) fn mint_execution_listener_job(
+        &mut self,
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: &str,
+        event_type: crate::model::ListenerEventType,
+        index: usize,
+        scope: Key,
+    ) -> Event {
+        let vars = (*self.variables_for_element(instance_key, element_instance_key)).clone();
+        self.remint_execution_listener_job(
+            instance_key,
+            element_instance_key,
+            element_id,
+            event_type,
+            index,
+            scope,
+            vars,
+        )
+    }
+
+    /// Whether the listener job error rules of #4839 apply: a listener job
+    /// cannot throw a BPMN error, and resolving an incident left by one that
+    /// did creates the listener's job again. By this host's choice
+    /// ([`Self::set_listener_job_error_rejection`]) or once the partition
+    /// activated [`LISTENER_JOB_ERROR_REJECTION_CAPABILITY`].
+    pub(super) fn listener_job_error_rejection_active(&self) -> bool {
+        self.listener_job_error_rejection
+            || self
+                .state
+                .activated_capabilities
+                .contains(LISTENER_JOB_ERROR_REJECTION_CAPABILITY)
+    }
+
+    /// The rejection of a BPMN error thrown from `job`, if its kind cannot
+    /// throw one (Zeebe `JobThrowErrorProcessor.SUPPORTED_JOB_KINDS`).
+    pub(super) fn listener_job_error_rejection(&self, job: &state::Job) -> Option<EngineError> {
+        let job_kind = match job.kind {
+            state::JobKind::BpmnElement => return None,
+            state::JobKind::ExecutionListener { .. } => "EXECUTION_LISTENER",
+            state::JobKind::TaskListener { .. } => "TASK_LISTENER",
+        };
+        self.listener_job_error_rejection_active()
+            .then(|| EngineError::JobKindCannotThrowError {
+                job_key: job.key,
+                job_kind,
+                job_type: job.job_type.clone(),
+                instance_key: job.instance_key,
+            })
+    }
+
+    /// The job that threw the error of the open unhandled-error incident on
+    /// `element_instance_key`, if a job did. The incident names no job, so it is
+    /// the element instance's newest one.
+    pub(super) fn job_behind_unhandled_error(
+        &self,
+        element_instance_key: Key,
+    ) -> Option<&state::Job> {
+        self.state
+            .jobs_on(element_instance_key)
+            .last()
+            .filter(|job| job.state == state::JobState::Errored)
+    }
+
+    /// The step that retries the work behind a resolved unhandled-error
+    /// incident. Collector of [`unhandled_error_retry`].
+    pub(super) fn unhandled_error_retry_step(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: String,
+    ) -> Step {
+        let listener_step = self
+            .job_behind_unhandled_error(element_instance_key)
+            .and_then(|job| match job.kind {
+                state::JobKind::BpmnElement => None,
+                state::JobKind::ExecutionListener {
+                    event_type,
+                    index,
+                    scope,
+                } => Some(Step::MintExecutionListenerJob {
+                    instance_key,
+                    element_instance_key,
+                    element_id: element_id.clone(),
+                    event_type,
+                    index,
+                    scope,
+                }),
+                state::JobKind::TaskListener {
+                    event_type,
+                    index,
+                    user_task_key,
+                } => Some(Step::MintTaskListenerJob {
+                    instance_key,
+                    element_instance_key,
+                    user_task_key,
+                    event_type,
+                    index,
+                }),
+            });
+        let error_end_event = matches!(
+            self.element_kind(instance_key, &element_id),
+            Some(ElementKind::ErrorEndEvent { .. })
+        );
+        let retry = unhandled_error_retry(
+            self.listener_job_error_rejection_active(),
+            listener_step.is_some(),
+            error_end_event,
+        );
+        match (retry, listener_step) {
+            (UnhandledErrorRetry::ListenerJob, Some(step)) => step,
+            (UnhandledErrorRetry::ErrorEndThrow, _) => Step::RetryErrorEndThrow {
+                instance_key,
+                element_instance_key,
+                element_id,
+            },
+            // `ListenerJob` is only decided for a listener step.
+            (UnhandledErrorRetry::ListenerJob | UnhandledErrorRetry::ElementJob, _) => {
+                Step::CreateJob {
+                    instance_key,
+                    element_instance_key,
+                    element_id,
+                }
+            }
+        }
     }
 
     /// Mints execution listener `index` of `element_id`'s `event_type` chain

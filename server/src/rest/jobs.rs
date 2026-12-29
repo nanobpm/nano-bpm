@@ -803,7 +803,10 @@ impl ServerImpl {
                     format!("No job with key {job_key}."),
                 )),
             ),
-            Err(e @ EngineError::JobLeaseMismatch { .. }) => Ok(
+            Err(
+                e @ (EngineError::JobLeaseMismatch { .. }
+                | EngineError::JobKindCannotThrowError { .. }),
+            ) => Ok(
                 Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
                     ProblemKind::InvalidState,
                     e.to_string(),
