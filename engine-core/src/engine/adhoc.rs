@@ -4257,11 +4257,13 @@ impl Engine {
     /// The scope subscriptions of a completing container's finished execution
     /// paths (#633, Zeebe `AdHocSubProcessInnerInstanceProcessor`
     /// `createCompensationSubscription`): one per path that completed a
-    /// compensable activity, in the order the paths finished. Nothing can
-    /// trigger them before the container completes, so they are recorded only
-    /// then, all at once: call this only for the batch that emits the
-    /// container's `AdHocCompleted`, which removes the record read here. While
-    /// that is deferred (an incident, `end` listeners) the container can still
+    /// compensable activity, in the order the paths finished, without those
+    /// already sealed. Only a throw in an event sub-process of the container can
+    /// trigger them before the container completes, so a container that hosts
+    /// one seals each path as it ends (#4798, `seal_ended_adhoc_paths`). Any
+    /// other records them all at once: call this only for the batch that emits
+    /// the container's `AdHocCompleted`, which removes the record read here.
+    /// While that is deferred (an incident, `end` listeners) the container can still
     /// take new tools. An unfinished path is being cancelled and records
     /// none. The cost is the container's own paths, not the instance's
     /// compensation history.
@@ -4291,6 +4293,9 @@ impl Engine {
                 seen.insert(*root)
                     && !unfinished.contains(root)
                     && instance.compensable.has_scope(*root)
+                    && !instance
+                        .compensable
+                        .has_element_instance(container_key, *root)
             })
             .collect();
         finished.reverse();

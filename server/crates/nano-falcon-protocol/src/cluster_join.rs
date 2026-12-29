@@ -315,6 +315,13 @@ pub const FEATURE_ADHOC_COMPLETION_WAIT: &str =
 /// latch; a non-replicated journal always releases them.
 pub const FEATURE_ADHOC_TERMINATED_TOOL_RELEASE: &str =
     nanobpmn_engine_core::ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY;
+/// A compensation throw without an `activityRef` in an event sub-process also
+/// compensates the scope around it (#4798), where a previous release
+/// compensates only the event sub-process, so replicas would journal different
+/// events. Activated like [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through
+/// the generic one-way latch; a non-replicated journal always does so.
+pub const FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION: &str =
+    nanobpmn_engine_core::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY;
 /// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast
 /// stages an oversized recipient's output-mapping writes across commands as
 /// `SignalOutputStaged` / `SignalOutputCommitted` /
@@ -872,6 +879,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
     FEATURE_ADHOC_COMPLETION_WAIT,
     FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
+    FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_LAYOUT_GROUP,

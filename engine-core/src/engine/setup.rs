@@ -130,6 +130,7 @@ impl Engine {
             scope_teardown_stage_cleanup: true,
             adhoc_completion_waits: true,
             adhoc_terminated_tool_release: true,
+            event_subprocess_enclosing_compensation: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
@@ -438,6 +439,16 @@ impl Engine {
     /// activation latch.
     pub fn set_adhoc_terminated_tool_release(&mut self, enabled: bool) {
         self.adhoc_terminated_tool_release = enabled;
+    }
+
+    /// Sets whether a compensation throw without an `activityRef` in an event
+    /// sub-process also compensates the enclosing scope (#4798) without the
+    /// partition having activated
+    /// [`super::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY`]. On by
+    /// default; a replicated host turns it off, so every replica switches on
+    /// the activation latch.
+    pub fn set_event_subprocess_enclosing_compensation(&mut self, enabled: bool) {
+        self.event_subprocess_enclosing_compensation = enabled;
     }
 
     /// Sets whether a byte-bounded broadcast may stage an oversized signal
@@ -1430,6 +1441,7 @@ impl Engine {
             scope_teardown_stage_cleanup: true,
             adhoc_completion_waits: true,
             adhoc_terminated_tool_release: true,
+            event_subprocess_enclosing_compensation: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,

@@ -37,6 +37,7 @@ mod event_gateway_inclusive_join;
 mod event_gateway_runtime_latch;
 mod event_gateway_teardown;
 mod event_subprocess;
+mod event_subprocess_compensation;
 mod execution_order;
 mod exporting_phase;
 mod expression_failures;

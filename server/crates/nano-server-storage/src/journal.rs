@@ -7421,14 +7421,16 @@ impl Journal {
     /// journal turned replicated never keep a stale one.
     fn arm_apply_semantics(&mut self, command: &Command) {
         // The latch-only capabilities (#4055 incremental stage cleanup, #4779
-        // ad-hoc completion wait, #4761 terminated ad-hoc tools): a local
-        // journal has no leader to activate them through the log and no peer
+        // ad-hoc completion wait, #4761 terminated ad-hoc tools, #4798
+        // compensation around an event sub-process): a local journal has no leader to activate them through the log and no peer
         // to agree with, so it always runs them; a replicated one only once
         // the latch is applied.
         let local = !(self.replicated_apply || self.raft_entry.is_some());
         self.engine.set_scope_teardown_stage_cleanup(local);
         self.engine.set_adhoc_completion_waits(local);
         self.engine.set_adhoc_terminated_tool_release(local);
+        self.engine
+            .set_event_subprocess_enclosing_compensation(local);
         self.arm_local_start_admission(command);
     }
 
@@ -9388,6 +9390,52 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Event::AdHocToolCompleted { .. }));
             assert_eq!(released, !replicated, "{events:?}");
+        }
+    }
+
+    /// #4798: on a local journal a compensation throw in an event sub-process
+    /// compensates the process around it; on a replicated one only once the
+    /// partition activated the capability.
+    #[test]
+    fn local_journals_compensate_around_an_event_subprocess() {
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:signal id="Sig" name="sig" />
+          <bpmn:process id="p"><bpmn:startEvent id="s" />
+          <bpmn:manualTask id="book" />
+          <bpmn:boundaryEvent id="comp" attachedToRef="book"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+          <bpmn:serviceTask id="cancel" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="cancel" /></bpmn:extensionElements></bpmn:serviceTask>
+          <bpmn:association id="a" sourceRef="comp" targetRef="cancel" />
+          <bpmn:serviceTask id="hold"><bpmn:extensionElements><zeebe:taskDefinition type="hold" /></bpmn:extensionElements></bpmn:serviceTask>
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="book" />
+          <bpmn:sequenceFlow id="f2" sourceRef="book" targetRef="hold" />
+          <bpmn:subProcess id="esp" triggeredByEvent="true">
+            <bpmn:startEvent id="es" isInterrupting="false"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
+            <bpmn:endEvent id="undo"><bpmn:compensateEventDefinition /></bpmn:endEvent>
+            <bpmn:sequenceFlow id="f3" sourceRef="es" targetRef="undo" />
+          </bpmn:subProcess>
+          </bpmn:process></bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        for replicated in [false, true] {
+            let mut journal = Journal::in_memory();
+            journal.set_replicated_apply(replicated);
+            let mut run = |command| {
+                let (events, commit) = journal.apply_command(command).unwrap();
+                commit.detach();
+                events
+            };
+            run(Command::DeployProcess(def.clone()));
+            run(Command::create_instance_with("p", Default::default()));
+            let events = run(Command::BroadcastSignal {
+                signal_key: None,
+                signal_name: "sig".into(),
+                variables: Default::default(),
+            });
+            let compensated = events
+                .iter()
+                .any(|e| matches!(e, Event::CompensationTriggered { .. }));
+            assert_eq!(compensated, !replicated, "{events:?}");
         }
     }
 

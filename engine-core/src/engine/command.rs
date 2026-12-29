@@ -6298,8 +6298,9 @@ impl Engine {
                     }
                     continue;
                 }
-                let (events, followups) = self.process_step(step, &queue);
                 let emitted_from = log.len();
+                self.seal_adhoc_paths_before(log, &queue, &step);
+                let (events, followups) = self.process_step(step, &queue);
                 for event in events {
                     self.emit(log, event);
                 }
@@ -6317,6 +6318,7 @@ impl Engine {
                 for f in inline.into_iter().rev() {
                     queue.push_front(f);
                 }
+                self.seal_ended_adhoc_paths(log, &queue, emitted_from);
                 // Consult the driver with exactly the events this step emitted.
                 if let Drive::Pause = driver.after_step(&log[emitted_from..]) {
                     return Some(Paused { queue, cursor });
@@ -6384,6 +6386,7 @@ impl Engine {
                 let sweep_from = log.len();
                 let followups = self.complete_drained_subprocesses(log);
                 queue.extend(followups);
+                self.seal_ended_adhoc_paths(log, &queue, sweep_from);
                 // The sweep's own events (a completed scope's output mappings)
                 // may satisfy a conditional: loop to re-evaluate them.
                 swept = log.len() > sweep_from;
@@ -7873,6 +7876,7 @@ impl Engine {
                 super::compensation_escalation::CompensationScopes {
                     wait: inner_key,
                     plan: path_root,
+                    enclosing: None,
                     run: inner_key,
                 },
             ),

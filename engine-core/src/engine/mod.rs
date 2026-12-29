@@ -102,6 +102,7 @@ use command::{
     MESSAGE_DEADLINE_MARKER, MESSAGE_KEY_MARKER, MESSAGE_REMAINING_TTL_MARKER,
     MESSAGE_RETRY_MISMATCH_FIELD, MESSAGE_RETRY_MISMATCH_MARKER,
 };
+pub use compensation_escalation::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY;
 use debug::Paused;
 pub use debug::{BreakCondition, DebugSession};
 use event_subprocess::sorted_referenced_vars;
@@ -557,6 +558,13 @@ pub struct Engine {
     /// replicated host turns it off, so its replicas switch only on the
     /// generic latch. Host-set, never persisted.
     adhoc_terminated_tool_release: bool,
+    /// Whether a compensation throw without an `activityRef` in an event
+    /// sub-process also compensates the enclosing scope (#4798) although the
+    /// partition did not activate
+    /// [`EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    event_subprocess_enclosing_compensation: bool,
     /// Whether a byte-bounded broadcast may stage an oversized signal
     /// recipient's output across commands (#3611) instead of delivering it
     /// whole in one command (the previous release's emission). On by

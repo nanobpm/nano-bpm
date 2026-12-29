@@ -1551,6 +1551,13 @@ impl CompensationSubscriptions {
         self.by_scope.contains_key(&scope)
     }
 
+    /// Whether the element instance has a subscription recorded in `scope`.
+    pub fn has_element_instance(&self, scope: Key, element_instance_key: Key) -> bool {
+        self.by_scope
+            .get(&scope)
+            .is_some_and(|r| r.contains_key(&element_instance_key))
+    }
+
     /// Extends `scopes` with every scope nested in them that already completed:
     /// a completed element instance with a subscription in a scope may itself
     /// be the scope of further subscriptions, although it has left the live
