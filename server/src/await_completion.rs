@@ -2,17 +2,17 @@
 //! of `main.rs` per the line ratchet (#3380).
 //!
 //! A member that has a read-model shard of the instance's partition observes
-//! that shard. A member that has none, e.g. a voter that took the partition
-//! over from its preferred leader (#4716), observes its replica engine. An end
-//! the replica no longer knows is recovered from the preferred leader's read
-//! model: the replica keeps an end until that has projected it. A member
-//! without a replica of the partition asks the preferred leader too, and the
-//! other replicas while that does not answer.
+//! that shard. Every other member, e.g. a voter that took the partition over
+//! from its preferred leader (#4716), asks the preferred leader first: its read
+//! model decides.
 //!
-//! So the preferred leader's read model decides, and what is known here is only
-//! a shortcut to it. A replica that shows the instance running may have stopped
-//! following its partition, so it does not count as an answer either: no wait
-//! times out before the preferred leader was asked.
+//! What the replica engine here knows is only a shortcut. The replica may have
+//! stopped following its partition, so neither an instance it shows running nor
+//! an end it remembers is an answer by itself: the instance may have ended, or
+//! its history may have been deleted since. An end known here counts only if the
+//! instance existed after the wait began (this call created it, or the preferred
+//! leader showed it), or while the preferred leader does not answer. A member
+//! without a replica then asks the other replicas instead.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -25,15 +25,23 @@ use crate::*;
 /// never report an end that it skipped.
 const RECHECK: Duration = Duration::from_secs(2);
 
-/// How long the preferred leader may take to answer for a forgotten end.
+/// How long the preferred leader may take to answer.
 const OWNER_ANSWER: Duration = Duration::from_secs(2);
+
+/// The first pause before the preferred leader is asked again although an end is
+/// known here: it may not have projected the instance yet. Doubled each time.
+const FIRST_REASK: Duration = Duration::from_millis(50);
 
 /// Holds on the instance ends of the partitions this node replicates without a
 /// read-model shard, by partition. Taken before an awaited create is proposed:
 /// the instance can end, among any number of others, before the caller knows
 /// the key to watch.
 #[derive(Default)]
-pub(crate) struct HeldEnds(BTreeMap<u64, EndsHold>);
+pub(crate) struct HeldEnds {
+    ends: BTreeMap<u64, EndsHold>,
+    /// The awaiting call creates the instance itself.
+    creates: bool,
+}
 
 impl ServerImpl {
     /// Takes the [`HeldEnds`] of an awaited create; none when it is not awaited.
@@ -41,14 +49,17 @@ impl ServerImpl {
         if !await_completion {
             return HeldEnds::default();
         }
-        HeldEnds(
-            self.raft
-                .all()
-                .iter()
-                .filter(|part| !self.store.owns_partition(part.partition_id))
-                .map(|part| (part.partition_id, part.sm_engine().hold_instance_ends()))
-                .collect(),
-        )
+        let ends = self
+            .raft
+            .all()
+            .iter()
+            .filter(|part| !self.store.owns_partition(part.partition_id))
+            .map(|part| (part.partition_id, part.sm_engine().hold_instance_ends()))
+            .collect();
+        HeldEnds {
+            ends,
+            creates: true,
+        }
     }
 
     /// Waits for a created instance to reach a terminal state, returning its
@@ -93,15 +104,14 @@ impl ServerImpl {
                     .collect();
                 (vars, true)
             }
-            Ok(InstanceEnd::NotCompleted | InstanceEnd::Unknown) | Err(_) => {
-                (HashMap::new(), false)
-            }
+            Ok(InstanceEnd::NotCompleted) | Err(_) => (HashMap::new(), false),
         }
     }
 
-    /// Resolves once `instance_key` ended. Never holds an engine lock. A replica
-    /// that shows it running, or whose engine does not answer, is given `patience`,
-    /// then the preferred leader is asked as well.
+    /// Resolves once `instance_key` ended. Never holds an engine lock. Without a
+    /// shard here, every pass asks the preferred leader and watches the replica
+    /// meanwhile. A pass lasts `patience`, which is also how long the preferred
+    /// leader may take before an end known here counts without its answer.
     async fn instance_end(
         &self,
         instance_key: Key,
@@ -109,14 +119,21 @@ impl ServerImpl {
         patience: Duration,
     ) -> InstanceEnd {
         let p = partition_of(instance_key);
-        held.0.retain(|held_partition, _| *held_partition == p);
+        held.ends.retain(|held_partition, _| *held_partition == p);
         let mut watch: Option<EndedWatch> = None;
+        // An end the replica here reported, which does not count yet.
+        let mut known: Option<InstanceEnd> = None;
+        // The instance existed after this wait began.
+        let mut existed = held.creates;
+        // The preferred leader answered that it has no such instance.
+        let mut absent = false;
+        let mut pause = FIRST_REASK;
         loop {
             // Register the wake intent *before* reading, so a completion that
             // lands between the read and the await is not lost.
             let notified = self.instances_changed.notified();
             if self.store.owns_partition(p) {
-                held.0.clear();
+                held.ends.clear();
                 match self.store.process_instance(instance_key).map(|r| r.state) {
                     Some(ProcessInstanceState::Completed) => return InstanceEnd::Projected,
                     // Terminated/canceled instances never complete; stop
@@ -134,83 +151,101 @@ impl ServerImpl {
                 let _ = tokio::time::timeout(RECHECK, notified).await;
                 continue;
             }
-            // Re-registered on every pass: the replica may have been rebuilt. A
-            // busy engine keeps the earlier registration, and an end that already
-            // reached it carries over.
-            // Registering and waiting share `patience`: a stalled engine must not
-            // use up the time to ask the preferred leader.
-            let ask_at = tokio::time::Instant::now() + patience;
-            if let Some(part) = self.raft.get(p)
-                && let Ok(Ok(fresh)) = tokio::time::timeout_at(
-                    ask_at,
-                    crate::replica_read::bounded_engine_turn(part.sm_engine(), move |journal| {
-                        journal.watch_ended(instance_key)
-                    }),
-                )
-                .await
+            let pass_ends = tokio::time::Instant::now() + patience;
+            let mut asked = false;
+            let mut unanswered = false;
+            let mut again = false;
+            let mut late = false;
             {
-                watch = Some(fresh.succeeding(watch.take()));
-                held.0.clear();
-            }
-            let forgotten = if let Some(current) = watch.as_mut().filter(|w| w.resident()) {
-                match tokio::time::timeout_at(ask_at, current.ended()).await {
-                    Ok(Some(ended)) => match InstanceEnd::of(ended) {
-                        Some(end) => return end,
-                        None => true,
-                    },
-                    Ok(None) => {
-                        watch = None;
-                        continue;
+                let ask = self.ask_peers(instance_key, !absent);
+                let local = self.end_here(instance_key, &mut watch, &mut held, pass_ends);
+                tokio::pin!(ask, local);
+                let mut watching = known.is_none();
+                while !(asked && (late || again || known.is_some())) {
+                    tokio::select! {
+                        biased;
+                        answer = &mut ask, if !asked => {
+                            asked = true;
+                            match answer {
+                                Some(Answer::Ended(end)) => return end,
+                                Some(Answer::Exists) => (existed, absent) = (true, false),
+                                Some(Answer::Absent) => absent = true,
+                                None => unanswered = true,
+                            }
+                        }
+                        end = &mut local, if watching => {
+                            watching = false;
+                            match end {
+                                Some(end) => known = Some(end),
+                                None => again = true,
+                            }
+                        }
+                        () = tokio::time::sleep_until(pass_ends), if !late => late = true,
                     }
-                    Err(_) => false,
+                    let silent = unanswered || (late && !asked);
+                    if (existed || (silent && !absent))
+                        && let Some(end) = known.take()
+                    {
+                        return end;
+                    }
                 }
-            } else {
-                true
-            };
-            // No replica here, not applied here yet, retired, ended with
-            // variables that are no longer kept, or still running as far as this
-            // replica knows: recover the end, but take one that arrives meanwhile.
-            let recovery = async {
-                if let Some(end) = self.end_from_peers(instance_key).await {
-                    return end;
-                }
-                if forgotten {
-                    tokio::time::sleep(RECHECK).await;
-                }
-                InstanceEnd::Unknown
-            };
-            let arriving = async {
-                match watch.as_mut() {
-                    Some(watch) => match watch.ended().await.and_then(InstanceEnd::of) {
-                        Some(end) => end,
-                        None => std::future::pending().await,
-                    },
-                    None => std::future::pending().await,
-                }
-            };
-            let end = tokio::select! {
-                end = arriving => end,
-                end = recovery => end,
-            };
-            if !matches!(end, InstanceEnd::Unknown) {
-                return end;
+            }
+            // The preferred leader has not projected the instance yet, or it is
+            // deleted; or the replica here has just dropped the end.
+            if !late {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(patience);
             }
         }
     }
 
-    /// The end of `instance_key` from the other members of its partition. `None`
-    /// when none of them shows one.
-    async fn end_from_peers(&self, instance_key: Key) -> Option<InstanceEnd> {
+    /// The end of `instance_key` as the replica here reports it, now or later.
+    /// `None` when it ended with variables that are no longer kept here, or the
+    /// watch must be renewed. Pending without a replica that answers by `until`.
+    async fn end_here(
+        &self,
+        instance_key: Key,
+        watch: &mut Option<EndedWatch>,
+        held: &mut HeldEnds,
+        until: tokio::time::Instant,
+    ) -> Option<InstanceEnd> {
+        // Re-registered on every pass: the replica may have been rebuilt. A busy
+        // engine keeps the earlier registration, and an end that already reached
+        // it carries over.
+        if let Some(part) = self.raft.get(partition_of(instance_key))
+            && let Ok(Ok(fresh)) = tokio::time::timeout_at(
+                until,
+                crate::replica_read::bounded_engine_turn(part.sm_engine(), move |journal| {
+                    journal.watch_ended(instance_key)
+                }),
+            )
+            .await
+        {
+            *watch = Some(fresh.succeeding(watch.take()));
+            held.ends.clear();
+        }
+        let Some(current) = watch.as_mut() else {
+            return std::future::pending().await;
+        };
+        let ended = current.ended().await;
+        if ended.is_none() {
+            *watch = None;
+        }
+        ended.and_then(InstanceEnd::of)
+    }
+
+    /// What the preferred leader of the instance's partition answers. While it
+    /// does not, a node without a replica takes an end from the `others`.
+    /// `None` when nobody answers.
+    async fn ask_peers(&self, instance_key: Key, others: bool) -> Option<Answer> {
         let owner = self.remote_owner_of(instance_key)?;
-        match self.end_from_owner(owner, instance_key).await {
-            Some(InstanceEnd::Unknown) => return None,
-            Some(end) => return Some(end),
-            None => {}
+        if let Some(answer) = self.ask_owner(owner, instance_key).await {
+            return Some(answer);
         }
         let p = partition_of(instance_key);
         // A replica here keeps the same ends as the others. Asking them only
         // without one also keeps two members from asking each other.
-        if self.raft.get(p).is_some() {
+        if !others || self.raft.get(p).is_some() {
             return None;
         }
         let topology = self.engine.topology();
@@ -223,16 +258,15 @@ impl ServerImpl {
                 Self::completion_from(&link, instance_key).await
             };
             if let Ok(Some(end)) = tokio::time::timeout(OWNER_ANSWER, ask).await {
-                return Some(end);
+                return Some(Answer::Ended(end));
             }
         }
         None
     }
 
-    /// What the read model of the partition's preferred leader shows:
-    /// `Unknown` when it answers but shows no end, `None` when it does not
-    /// answer.
-    async fn end_from_owner(&self, owner: u32, instance_key: Key) -> Option<InstanceEnd> {
+    /// What the read model of the partition's preferred leader shows, `None`
+    /// when it does not answer.
+    async fn ask_owner(&self, owner: u32, instance_key: Key) -> Option<Answer> {
         let ask = async {
             let link = self.peer_link(owner).await.ok()?;
             let row = link
@@ -240,14 +274,16 @@ impl ServerImpl {
                 .await
                 .ok()?;
             if row.status == 404 {
-                return Some(InstanceEnd::Unknown);
+                return Some(Answer::Absent);
             }
             let row = Some(row).filter(|r| r.status == 200)?.body?;
             match row.get("state")?.as_str()? {
-                "TERMINATED" => Some(InstanceEnd::NotCompleted),
+                "TERMINATED" => Some(Answer::Ended(InstanceEnd::NotCompleted)),
                 // It already ended there, so this is answered at once.
-                "COMPLETED" => Self::completion_from(&link, instance_key).await,
-                _ => Some(InstanceEnd::Unknown),
+                "COMPLETED" => Self::completion_from(&link, instance_key)
+                    .await
+                    .map(Answer::Ended),
+                _ => Some(Answer::Exists),
             }
         };
         tokio::time::timeout(OWNER_ANSWER, ask).await.ok().flatten()
@@ -309,8 +345,15 @@ enum InstanceEnd {
     Fetched(serde_json::Map<String, serde_json::Value>),
     /// Terminated.
     NotCompleted,
-    /// Not known yet.
-    Unknown,
+}
+
+/// What the preferred leader of a partition answers about an instance.
+enum Answer {
+    Ended(InstanceEnd),
+    /// It has the instance, which has not ended there.
+    Exists,
+    /// It has no such instance: not projected yet, or its history was deleted.
+    Absent,
 }
 
 impl InstanceEnd {

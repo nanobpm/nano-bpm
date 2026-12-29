@@ -1997,7 +1997,7 @@ async fn handle_client_frame_body(
             // the instance (#2302): rejecting after a 200 would send a second,
             // ignored result and leave the client's await pending forever.
             let await_slot = if awaiting {
-                match reserve_await_slot(server, conn, corr) {
+                match reserve_await_slot(server, conn, corr, true) {
                     Some(slot) => Some(slot),
                     None => {
                         // The consumed submission credit produced no create: hand
@@ -2521,7 +2521,7 @@ async fn handle_client_frame_body(
                 // Reuse the same async await path as `CreateInstance{awaitCompletion}`:
                 // it resolves immediately for an already-terminal (possibly evicted)
                 // instance, since the read model is durable history.
-                let Some(slot) = reserve_await_slot(server, conn, corr) else {
+                let Some(slot) = reserve_await_slot(server, conn, corr, false) else {
                     return;
                 };
                 spawn_await_completion(
@@ -4391,11 +4391,18 @@ struct AwaitSlot {
 
 /// Reserves one per-connection in-flight wait slot (#2302), or sends the single
 /// 429 result for `corr` and returns `None` when the cap is reached.
-fn reserve_await_slot(server: &ServerImpl, conn: &Connection, corr: u64) -> Option<AwaitSlot> {
+///
+/// `creates` when the wait is for an instance that this frame creates.
+fn reserve_await_slot(
+    server: &ServerImpl,
+    conn: &Connection,
+    corr: u64,
+    creates: bool,
+) -> Option<AwaitSlot> {
     match conn.await_slots.clone().try_acquire_owned() {
         Ok(permit) => Some(AwaitSlot {
             permit,
-            held: server.hold_instance_ends(true),
+            held: server.hold_instance_ends(creates),
         }),
         Err(_) => {
             crate::metrics::record_stream_frame("rejected_await_cap");
