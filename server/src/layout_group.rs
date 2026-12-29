@@ -189,29 +189,19 @@ pub(crate) fn resolve_from_env() -> Result<Resolved, String> {
 /// identity whose layout file is gone. Without its vote in the layout group this
 /// member could vote twice, and it would compute a placement again (V4).
 fn check_layout_file(root: &Path) -> Result<(), String> {
-    let path = directory(root).join(LAYOUT_FILE);
-    let store = LayoutStore::open(directory(root))?;
-    if store.is_none() && node_identity::has_layout_file(root)? {
+    if let Some(store) = LayoutStore::open(directory(root))? {
+        let identity = node_identity::cluster_and_directory(root)?;
+        return store.check_owner(identity.as_ref().map(|(_, directory)| directory.as_str()));
+    }
+    if node_identity::has_layout_file(root)? {
         return Err(format!(
             "the cluster layout of this data directory ({}) is missing. Restore it from a backup \
              of this node, or empty the whole data directory so that the node copies its data \
              from the others",
-            path.display()
+            directory(root).join(LAYOUT_FILE).display()
         ));
     }
-    let Some(record) = store.and_then(|s| s.record()) else {
-        return Ok(());
-    };
-    let directory_id = node_identity::cluster_and_directory(root)?.map(|(_, d)| d);
-    let of_a_member = |id: &String| record.members.iter().any(|m| m.directory_id == *id);
-    if directory_id.as_ref().is_some_and(of_a_member) {
-        return Ok(());
-    }
-    Err(format!(
-        "the cluster layout ({}) does not belong to the identity of this data directory \
-         (node-identity.json). Restore both files from the same backup of this node",
-        path.display()
-    ))
+    Ok(())
 }
 
 /// Why this node keeps the cluster from storing its first layout: a partition it
@@ -239,8 +229,8 @@ pub(crate) fn check_data_dirs(
 ) -> Result<Option<Start>, String> {
     let topology = &resolved.topology;
     check_layout_file(root)?;
-    node_identity::check_or_record(root, dirs, topology, || {
-        LayoutStore::create(directory(root))
+    node_identity::check_or_record(root, dirs, topology, |directory_id| {
+        LayoutStore::create(directory(root), directory_id)
     })?;
     if topology.is_single_node() {
         return Ok(None);
@@ -506,6 +496,39 @@ mod tests {
         let e = start(dir.path(), FIRST).err().unwrap();
         assert!(e.contains("is missing"), "{e}");
         assert!(!dir.path().join(LAYOUT_FILE).exists());
+    }
+
+    /// The file has the vote of one member, so another member's file is refused
+    /// although both are in the same record, and also before there is a record.
+    #[tokio::test]
+    async fn the_layout_file_of_another_member_refuses_the_start() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let vars = [
+            with(&[("NANOBPMN_NODE_ID", "0")]),
+            with(&[("NANOBPMN_NODE_ID", "1")]),
+        ];
+        let file = |id: usize| dirs[id].path().join(LAYOUT_FILE);
+        let first = [0, 1].map(|id| start(dirs[id].path(), &vars[id]).unwrap().unwrap());
+        let ids = first.each_ref().map(|s| s.settings.directory_id.clone());
+        let [a, b] = ids;
+        let record = first[0].settings.first_layout(&[a, b, "dir-2".into()]);
+
+        for agreed in [false, true] {
+            if agreed {
+                for s in &first {
+                    s.store.agree(record.clone().unwrap()).await.unwrap();
+                }
+            }
+            let own = std::fs::read(file(0)).unwrap();
+            let other = std::fs::read(file(1)).unwrap();
+            std::fs::write(file(0), &other).unwrap();
+            let e = start(dirs[0].path(), &vars[0]).err();
+            let e = e.unwrap_or_else(|| panic!("started, agreed: {agreed}"));
+            assert!(e.contains("does not belong to the identity"), "{e}");
+            assert_eq!(std::fs::read(file(0)).unwrap(), other);
+            std::fs::write(file(0), own).unwrap();
+            assert!(start(dirs[0].path(), &vars[0]).unwrap().is_some());
+        }
     }
 
     /// The version-1 refusal of #4712: this release cannot run on a layout a

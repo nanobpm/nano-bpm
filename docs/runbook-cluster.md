@@ -306,7 +306,8 @@ After the layout is stored, the settings mean this:
 | `NANOBPMN_PARTITIONS`, `NANOBPMN_REPLICATION` | Must match the layout, or the node refuses to start |
 | `NANOBPMN_RF`, `NANOBPMN_OBSERVERS` | Ignored, with a warning if they differ |
 
-**Do not delete or edit `layout.json`.** A node whose file is missing or unreadable
+**Do not delete or edit `layout.json`, or copy it from another node.** It also holds
+the votes of its node. A node whose file is missing, unreadable or from another node
 refuses to start. Restore the whole data directory from a backup of this node, or
 empty it as in [Replace a node that lost its data](#replace-a-node-that-lost-its-data).
 A node also refuses a layout that a later release has changed. Start it with that

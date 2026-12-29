@@ -101,7 +101,7 @@ impl Cluster {
         let member = settings.topology.node_id;
         let dir = self.root.path().join(member.to_string());
         std::fs::create_dir_all(&dir).unwrap();
-        LayoutStore::create(&dir).unwrap();
+        LayoutStore::create(&dir, &settings.directory_id).unwrap();
         let store = LayoutStore::open(&dir).unwrap().unwrap();
         let group = Arc::new(LayoutGroup::new(
             settings,
