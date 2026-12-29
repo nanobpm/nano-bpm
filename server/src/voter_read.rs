@@ -44,6 +44,17 @@ tokio::task_local! {
     pub(crate) static VOTER_READ_BEFORE_RECHECK: Arc<dyn Fn(&ServerImpl) + Send + Sync>;
 }
 
+#[cfg(test)]
+type WorkerStarted = Box<dyn Fn(&VoterReads, u64)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in [`VoterReads::start_projection`] as soon as the projector
+    /// thread exists: what that thread may already have done by then.
+    static VOTER_WORKER_STARTED: std::cell::RefCell<Option<WorkerStarted>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Parses [`REPLICAS_ENV`]: whether every voter projects.
 pub(crate) fn parse_replicas(value: Option<&str>) -> Result<bool, String> {
     match value.map(str::trim) {
@@ -365,9 +376,10 @@ fn remove_files(dir: &Path, matches: impl Fn(&str) -> bool) {
     }
 }
 
-/// Whether the owned shard of `p` was rebuilt without the history that had
-/// been compacted out of the journal, or without its original dates, so only
-/// another voter still has them.
+/// Whether the owned shard of `p` lacks history for good, so only another
+/// voter still has it: the shard was rebuilt without the history compacted out
+/// of the journal or without its original dates, or this node caught up
+/// through a snapshot that skipped entries.
 /// With `accept_loss` the operator takes the store as it is, for good.
 fn misses_history(p: u64, store: &ReadStore, accept_loss: bool) -> bool {
     let incomplete = store.history_incomplete().unwrap_or_else(|e| {
@@ -380,15 +392,15 @@ fn misses_history(p: u64, store: &ReadStore, accept_loss: bool) -> bool {
     if accept_loss && store.set_history_incomplete(false).is_ok() {
         tracing::warn!(
             partition = p,
-            "NANOBPMN_READ_MODEL_LOSSY_REBUILD is set: this node's rebuilt read model counts as \
+            "NANOBPMN_READ_MODEL_LOSSY_REBUILD is set: this node's own read model counts as \
              complete although finished history may be missing from it or have new dates (#4603)"
         );
         return false;
     }
     tracing::warn!(
         partition = p,
-        "this node's own read model was rebuilt from a journal without all finished history or \
-         its dates; it is replaced by a copy of a complete voter's (#4603)"
+        "this node's own read model misses finished history or its dates, after a rebuild or a \
+         snapshot that skipped entries; it is replaced by a copy of a complete voter's (#4603)"
     );
     true
 }
@@ -554,7 +566,7 @@ impl VoterReads {
         projector
             .replace_store(Arc::clone(&store))
             .map_err(|e| e.to_string())?;
-        self.view.replace_shard(p, store);
+        self.show(p, store);
         remove_store(&generation_path(&dir, p, current));
         Ok(node)
     }
@@ -573,23 +585,31 @@ impl VoterReads {
             .map_err(|e| format!("opening the voter read model failed: {e}"))
     }
 
+    /// Makes `store` the one the view shows for `p`; returns the one before.
+    fn show(&self, p: u64, store: Arc<ReadStore>) -> Option<Arc<ReadStore>> {
+        let before = self.view.replace_shard(p, Arc::clone(&store));
+        if before.is_none() {
+            self.view.add_shard(p, store);
+        }
+        before
+    }
+
     /// Starts `shard`'s projection into `p`'s voter store and shows that
     /// store in the view.
     fn project(self: &Arc<Self>, shard: &Arc<VoterShard>) -> Result<(), String> {
-        let p = shard.partition;
-        let store = self.start_projection(shard)?;
-        if self.view.replace_shard(p, Arc::clone(&store)).is_none() {
-            self.view.add_shard(p, store);
-        }
-        Ok(())
+        self.start_projection(shard, true)
     }
 
-    /// Starts `shard`'s projection into `p`'s voter store, which the view
-    /// does not show yet.
+    /// Starts `shard`'s projection into `p`'s voter store. With `show` the
+    /// view shows that store before the projector thread starts: the thread
+    /// can fetch a copy and show that at any time, and nothing may replace the
+    /// copy afterwards. Without it the view keeps what it has until a copy
+    /// arrives.
     fn start_projection(
         self: &Arc<Self>,
         shard: &Arc<VoterShard>,
-    ) -> Result<Arc<ReadStore>, String> {
+        show: bool,
+    ) -> Result<(), String> {
         let p = shard.partition;
         let store = self.open_store(p)?;
         let mut projector = VoterProjector::new(Arc::clone(&store))
@@ -601,12 +621,26 @@ impl VoterReads {
             .restore_pause(&shard.tap)
             .map_err(|e| format!("reading the voter read model's pause failed: {e}"))?;
         shard.publish(&mut projector);
+        let before = show.then(|| self.show(p, store));
         let (worker, voter) = (Arc::clone(shard), Arc::downgrade(self));
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name(format!("voter-read-{p}"))
-            .spawn(move || worker.run(&voter, projector))
-            .map_err(|e| format!("starting the voter projection failed: {e}"))?;
-        Ok(store)
+            .spawn(move || worker.run(&voter, projector));
+        if let Err(e) = started {
+            match before {
+                Some(Some(before)) => drop(self.show(p, before)),
+                Some(None) => drop(self.view.remove_shard(p)),
+                None => {}
+            }
+            return Err(format!("starting the voter projection failed: {e}"));
+        }
+        #[cfg(test)]
+        VOTER_WORKER_STARTED.with_borrow(|ran| {
+            if let Some(ran) = ran {
+                ran(self, p);
+            }
+        });
+        Ok(())
     }
 
     /// Feeds `journal`, the replica engine of `p` that is about to start, to
@@ -707,7 +741,7 @@ impl VoterReads {
                 );
                 // The view keeps the owned shard until the copy replaces it: a
                 // read that was admitted before the gap still finds its rows.
-                if let Err(e) = voter.start_projection(&shard) {
+                if let Err(e) = voter.start_projection(&shard, false) {
                     tracing::error!(partition = p, "voter read model not started: {e}");
                 }
             });
@@ -1111,6 +1145,34 @@ mod tests {
         assert!(!shard.wait_covers(Some(2), Duration::ZERO));
         owned.export_signals(0).expect("signals").ack_paused(7);
         assert!(shard.wait_covers(Some(2), Duration::ZERO));
+    }
+
+    /// The projector thread can have a peer's copy in the view before the
+    /// caller that started it goes on. That copy must stay.
+    #[test]
+    fn a_copy_that_arrives_at_once_is_not_replaced_by_the_empty_store() {
+        for owned in [false, true] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let store = Arc::new(ReadStore::open(None).expect("opens"));
+            store.set_history_incomplete(true).expect("records");
+            let shards = if owned { vec![(1, store)] } else { Vec::new() };
+            let model = ReadModel::from_shards(shards);
+            let voter = VoterReads::new(&model, Some(dir.path().join("read-model.sqlite")));
+            let copy = Arc::new(ReadStore::open(None).expect("opens"));
+            let arrived = Arc::clone(&copy);
+            VOTER_WORKER_STARTED.set(Some(Box::new(move |voter, p| {
+                voter.show(p, Arc::clone(&arrived));
+            })));
+            let mut journal = Journal::in_memory_partition(1);
+            if owned {
+                voter.attach_owned(&mut journal);
+            } else {
+                voter.attach(1, &mut journal).expect("attaches");
+            }
+            VOTER_WORKER_STARTED.set(None);
+            let shown = voter.view().shard_for_partition(1).expect("a shard");
+            assert!(Arc::ptr_eq(&shown, &copy), "owned: {owned}");
+        }
     }
 
     /// An owned store rebuilt without the compacted history answers nothing

@@ -1774,6 +1774,17 @@ fn seek_distinct_correlation_keys(
     Ok(out)
 }
 
+/// Whether an archive (with a `meta` table) has [`CORRELATION_GC_DISABLED`].
+fn read_correlation_gc_disabled(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT 1 FROM meta WHERE k = ?1",
+        params![CORRELATION_GC_DISABLED],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|found| found.is_some())
+}
+
 /// Reads the correlation-GC floors from an archive connection; `None` when the
 /// floor was never established (the GC then deletes nothing: fail closed).
 fn read_correlation_gc_floors(
@@ -1790,15 +1801,7 @@ fn read_correlation_gc_floors(
     if !set {
         return Ok(None);
     }
-    let disabled = conn
-        .query_row(
-            "SELECT 1 FROM meta WHERE k = ?1",
-            params![CORRELATION_GC_DISABLED],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if disabled {
+    if read_correlation_gc_disabled(conn)? {
         return Ok(None);
     }
     let mut stmt = conn.prepare("SELECT k, v FROM meta WHERE k LIKE ?1")?;
@@ -9002,9 +9005,9 @@ impl ReadStore {
 
     /// Records whether this store's history may be wrong: a rebuild that could
     /// not replay the compacted part of the journal restores only what the
-    /// engine and the archive still hold, and one that replayed entries
-    /// without an instant has other dates than before (#4603). A reset clears
-    /// it.
+    /// engine and the archive still hold, one that replayed entries without an
+    /// instant has other dates than before, and an adopted Raft snapshot skips
+    /// entries (#4603). A reset clears this record.
     pub fn set_history_incomplete(&self, incomplete: bool) -> rusqlite::Result<()> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -9015,7 +9018,10 @@ impl ReadStore {
         Ok(())
     }
 
-    /// See [`Self::set_history_incomplete`].
+    /// See [`Self::set_history_incomplete`]. A store without its own record
+    /// (reconciled by an earlier release, or reset since) is incomplete when
+    /// its archive says that instances never passed through it
+    /// ([`Self::disable_correlation_gc`]).
     pub fn history_incomplete(&self) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let v: Option<i64> = conn
@@ -9025,7 +9031,28 @@ impl ReadStore {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(v.is_some_and(|v| v != 0))
+        drop(conn);
+        match v {
+            Some(v) => Ok(v != 0),
+            None => self.correlation_gc_disabled(),
+        }
+    }
+
+    /// Whether [`Self::disable_correlation_gc`] was ever called on this shard.
+    fn correlation_gc_disabled(&self) -> rusqlite::Result<bool> {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(false);
+        };
+        if !archive_present(archive)? {
+            return Ok(false);
+        }
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        if !conn.table_exists(None, "meta")? {
+            return Ok(false);
+        }
+        read_correlation_gc_disabled(&conn)
     }
 
     /// Whether the archived-correlation GC may delete anything on this shard

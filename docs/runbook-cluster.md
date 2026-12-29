@@ -250,12 +250,14 @@ copies the missing stores from a complete node before it answers from them. The
 log says `voter read model filled from node N`.
 
 **A node whose own store was rebuilt** below the journal's compaction floor may
-miss finished history. One rebuilt from a journal of an earlier release has new
-dates, because that journal has none. Such a node answers nothing from that store and copies a complete
-one. If no node has a complete store, for example because this happened on an
-owner before you turned the setting on, reads stay at 503. To accept the loss,
-restart that owner once with `NANOBPMN_READ_MODEL_LOSSY_REBUILD=1`. Its store then
-counts as complete, and the other nodes copy it. A copy that already replaced it is kept.
+miss finished history. So may one that caught up through a Raft snapshot, also
+when that was before you turned the setting on. One rebuilt from a journal of an
+earlier release has new dates, because that journal has none. Such a node
+answers nothing from that store and copies a complete one. If no node has a
+complete store, for example because this happened on an owner before you turned
+the setting on, reads stay at 503. To accept the loss, restart that owner once
+with `NANOBPMN_READ_MODEL_LOSSY_REBUILD=1`. Its store then counts as complete,
+and the other nodes copy it. A copy that already replaced it is kept.
 
 **While exporting is [paused](exporting-pause.md)** the stores of all nodes stop
 at the pause, and searches answer as of the pause. The exporting status

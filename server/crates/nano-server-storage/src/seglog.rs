@@ -5992,6 +5992,10 @@ pub fn reseed_from_adopted_state(
     // The adopted state's instances never flowed through this shard, so the
     // correlation GC can no longer prove absence (#2291 review).
     shard.disable_correlation_gc()?;
+    // #4603: what finished in the skipped entries is not in the snapshot, only
+    // in the stores of voters that applied them. Before the reconcile, so no
+    // crash can lose it.
+    shard.set_history_incomplete(true)?;
     // One transaction, deletions and tombstones included (#2278, #2589
     // review): a second transaction here could fail after the first
     // committed, and the retry would then report a zero gauge delta.
@@ -12886,6 +12890,52 @@ pub(crate) mod tests {
 
         rebuild_from_surviving_tail(&store, 2, &[&created], "tail only").unwrap();
         assert!(store.history_incomplete().unwrap(), "rebuilt from the tail");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4603: an adopted snapshot skips entries, so whatever finished in them
+    /// is on other voters only. The live exporter and a boot that finds the
+    /// adoption unfinished both record that, a reset does not undo it, and a
+    /// store an earlier release reconciled is recognized too.
+    #[test]
+    fn an_adopted_snapshot_marks_the_history_incomplete() {
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let state = nanobpmn_engine_core::State::default();
+        let dir = temp_dir("adopted-incomplete-4603");
+        fs::create_dir_all(&dir).unwrap();
+        for case in ["live", "boot", "earlier release"] {
+            let path = dir.join(format!("{case}.sqlite"));
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert!(!store.history_incomplete().unwrap(), "{case}");
+            match case {
+                "live" => {
+                    ProjectionSink::reseed_from_adopted_state(&store, &state).unwrap();
+                }
+                "boot" => {
+                    mark_reseed_pending(&dir, 0, 0, &state).unwrap();
+                    restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local)
+                        .unwrap();
+                }
+                _ => {
+                    store.disable_correlation_gc().unwrap();
+                    store.reconcile_from_engine_state(&state).unwrap();
+                }
+            }
+            assert!(store.history_incomplete().unwrap(), "{case}");
+            drop(store);
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert!(store.history_incomplete().unwrap(), "{case}: reopened");
+            store.reset().unwrap();
+            assert!(store.history_incomplete().unwrap(), "{case}: reset");
+            // An operator accepts the loss.
+            store.set_history_incomplete(false).unwrap();
+            assert!(!store.history_incomplete().unwrap(), "{case}: accepted");
+        }
+        // In memory there is no archive to remember it.
+        let store = ReadStore::open(None).unwrap();
+        reseed_from_adopted_state(&store, &state).unwrap();
+        assert!(store.history_incomplete().unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 
