@@ -7422,14 +7422,16 @@ impl Journal {
     fn arm_apply_semantics(&mut self, command: &Command) {
         // The latch-only capabilities (#4055 incremental stage cleanup, #4779
         // ad-hoc completion wait, #4761 terminated ad-hoc tools, #4839 listener
-        // job errors): a local journal has no leader to activate them through
-        // the log and no peer to agree with, so it always runs them; a
-        // replicated one only once the latch is applied.
+        // job errors, #4853 `end` listeners of a cancelled ad-hoc container): a
+        // local journal has no leader to activate them through the log and no
+        // peer to agree with, so it always runs them; a replicated one only
+        // once the latch is applied.
         let local = !(self.replicated_apply || self.raft_entry.is_some());
         self.engine.set_scope_teardown_stage_cleanup(local);
         self.engine.set_adhoc_completion_waits(local);
         self.engine.set_adhoc_terminated_tool_release(local);
         self.engine.set_listener_job_error_rejection(local);
+        self.engine.set_adhoc_cancelled_end_listeners(local);
         self.arm_local_start_admission(command);
     }
 
@@ -9428,6 +9430,51 @@ mod tests {
                 .unwrap();
             let thrown = run(Command::throw_job_error(job_key, "E", ""));
             assert_eq!(thrown.is_ok(), replicated, "{thrown:?}");
+        }
+    }
+
+    /// #4853: a local journal runs the `end` listeners of an ad-hoc container
+    /// that completes by cancelling its remaining instances; a replicated one
+    /// skips them like the previous release until the partition activated the
+    /// capability.
+    #[test]
+    fn local_journals_run_end_listeners_of_a_cancelled_adhoc_container() {
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:process id="p"><bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="host"><bpmn:extensionElements><zeebe:taskDefinition type="agent" />
+            <zeebe:executionListeners><zeebe:executionListener eventType="end" type="bye" /></zeebe:executionListeners>
+          </bpmn:extensionElements><bpmn:task id="A" /></bpmn:adHocSubProcess>
+          <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" />
+          </bpmn:process></bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        for replicated in [false, true] {
+            let mut journal = Journal::in_memory();
+            journal.set_replicated_apply(replicated);
+            let mut run = |command| {
+                let (events, commit) = journal.apply_command(command).unwrap();
+                commit.detach();
+                events
+            };
+            run(Command::DeployProcess(def.clone()));
+            let created = run(Command::create_instance_with("p", Default::default()));
+            let ad_hoc_instance_key = created
+                .iter()
+                .find_map(|e| match e {
+                    Event::AdHocActivated { container_key, .. } => Some(*container_key),
+                    _ => None,
+                })
+                .unwrap();
+            let events = run(Command::ActivateAdHocActivities {
+                ad_hoc_instance_key,
+                activate_elements: vec![],
+                cancel_remaining: true,
+            });
+            let listening = events
+                .iter()
+                .any(|e| matches!(e, Event::ExecutionListenerJobCreated { .. }));
+            assert_eq!(listening, !replicated, "{events:?}");
         }
     }
 
