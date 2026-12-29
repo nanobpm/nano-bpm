@@ -1,14 +1,15 @@
 //! Acknowledged, replicated work survives restarts and lost disks in
 //! `leader-durable` mode (#4684), on real server processes with the default
-//! settings of that mode. The three sequences are the ones the issue lost
-//! work in:
+//! settings of that mode. The three sequences are the ones the issue lost work
+//! in:
 //!
 //! - **A** a promoted survivor restarts while the owner is still down;
 //! - **B** the owner loses its disk and returns before a survivor took over;
 //! - **C** two nodes lose their disks and start before the last one does.
 //!
 //! And the full stop of #4854: only the disk of the node that led a partition
-//! holds it, so without that node the partition waits, and says for whom.
+//! holds it, so without that node the partition waits, and says for whom. Those
+//! tests shorten one wait of the boot (`SHORT_SETTLE`).
 
 #![allow(
     clippy::unwrap_used,
@@ -143,9 +144,15 @@ fn emptied_nodes_refuse_to_lead_until_the_last_holder_returns() {
     assert_whole(&mut c, &mut keys);
 }
 
-/// How long a restarted node must refuse to lead: past the boot settle wait
-/// (30 s) and the takeover grace that follows it.
-const PAST_SETTLE: Duration = Duration::from_secs(40);
+/// How long a node that starts while another is missing waits for it before it
+/// forms its Raft groups. The default (30 s) would only be idle time here, in
+/// tests that run with nothing beside them: it made the whole suite outgrow its
+/// CI budget. Sequences A and C keep the default.
+const SHORT_SETTLE: (&str, &str) = ("NANOBPMN_RAFT_SETTLE_MS", "5000");
+
+/// How long a restarted node must refuse to lead: past [`SHORT_SETTLE`] and
+/// the takeover grace that follows it, with the 10 s the default leaves.
+const PAST_SETTLE: Duration = Duration::from_secs(15);
 
 fn stop_all(c: &mut Cluster) {
     for id in c.running() {
@@ -154,9 +161,11 @@ fn stop_all(c: &mut Cluster) {
 }
 
 fn start_without(c: &mut Cluster, missing: usize) {
+    c.set_env(&[SHORT_SETTLE]);
     for id in (0..NODES).filter(|&id| id != missing) {
         c.start(id);
     }
+    c.set_env(&[]);
 }
 
 /// Every running node says that partition `p` waits for node `missing`.
@@ -303,7 +312,7 @@ fn a_survivor_gives_up_the_missing_nodes_data_only_when_told_to() {
         wait_caught_up_on(&c, p as u64, p, "before the restart");
     }
     c.kill(0);
-    c.set_env(&[("NANOBPMN_LEAD_FROM_EMPTY", "1")]);
+    c.set_env(&[SHORT_SETTLE, ("NANOBPMN_LEAD_FROM_EMPTY", "1")]);
     c.start(0);
     wait_leads(&c, 0, "the survivor told to lead from nothing");
     let mut fresh = Vec::new();
