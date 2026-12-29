@@ -275,6 +275,7 @@ shows `PAUSED` once every node has stopped. After a long pause a node may need a
 | `nanobpm_read_model_voter_complete` | `0` when entries are missing and a copy from another node is needed. |
 | `nanobpm_read_model_voter_log_overruns_total` | Log cleanup went ahead of a slow projection, after `NANOBPMN_READ_MODEL_LOG_HOLD_MS`. **Alert on any increase**: the disk of this node is too slow for the load. |
 | `nanobpm_read_model_voter_queued_events` | Events waiting for the projection. |
+| `nanobpm_read_model_voter_queued_bytes` | Their estimated size. Past 500,000 events or 256 MiB per partition the oldest are dropped, and the store needs a copy from another node. |
 | `nanobpm_read_model_voter_raft_index` | The last log entry in the store. |
 
 **Do not delete `read-model.voter.*` files by hand.** For a partition whose owner

@@ -2,10 +2,10 @@
 //!
 //! [`Journal::commit_raft_entry`](crate::journal::Journal::commit_raft_entry)
 //! pushes each applied Raft entry here, in log order, and never waits: a slow
-//! projector cannot hold back commits. The queue is bounded by events. Past
-//! the bound it drops its OLDEST entries, so the projector finds that the next
-//! entry does not follow its cursor and marks its store incomplete, instead of
-//! skipping the lost entries silently.
+//! projector cannot hold back commits. The queue is bounded by events and by
+//! bytes. Past a bound it drops its OLDEST entries, so the projector finds that
+//! the next entry does not follow its cursor and marks its store incomplete,
+//! instead of skipping the lost entries silently.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -15,6 +15,12 @@ use nanobpmn_engine_core::{Event, ExportingPhase};
 
 /// Default bound on queued events per partition.
 pub const DEFAULT_QUEUE_EVENTS: usize = 500_000;
+/// Bound on the bytes queued per partition, as [`TapEntry::bytes`] counts
+/// them. A few large variables reach it long before the event bound.
+pub const DEFAULT_QUEUE_BYTES: usize = 256 * 1024 * 1024;
+/// [`VoterTap::take`] stops at this many bytes: what the projector took is no
+/// longer in the queue's bound, and it keeps that through a pause or a gap.
+const TAKE_BYTES: usize = 16 * 1024 * 1024;
 
 /// One committed entry, as the projector takes it.
 #[derive(Clone, Debug)]
@@ -23,6 +29,9 @@ pub struct TapEntry {
     pub prev: Option<u64>,
     pub index: u64,
     pub events: Arc<Vec<Event>>,
+    /// What the entry is charged with: the size of its journal records and of
+    /// its events themselves. An estimate of the memory it keeps.
+    pub bytes: usize,
 }
 
 /// What the projector takes from the tap.
@@ -83,6 +92,7 @@ struct Watch {
 struct Queue {
     items: VecDeque<TapItem>,
     events: usize,
+    bytes: usize,
     dropped: u64,
     closed: bool,
     watch: Option<Watch>,
@@ -122,6 +132,24 @@ struct Pause {
 }
 
 impl Queue {
+    /// Counts `entry` in. Every entry in `items` is counted exactly once.
+    fn charge(&mut self, entry: &TapEntry) {
+        self.events = self.events.saturating_add(entry.events.len());
+        self.bytes = self.bytes.saturating_add(entry.bytes);
+    }
+
+    /// Counts `entry`, which left `items`, out again.
+    fn discharge(&mut self, entry: &TapEntry) {
+        self.events = self.events.saturating_sub(entry.events.len());
+        self.bytes = self.bytes.saturating_sub(entry.bytes);
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.events = 0;
+        self.bytes = 0;
+    }
+
     /// Exporting is in `phase` after entry `index`. `seen`: every entry up to
     /// it passed through here, so no resume can have gone unnoticed.
     fn set_phase(&mut self, index: Option<u64>, phase: ExportingPhase, revision: u64, seen: bool) {
@@ -156,6 +184,7 @@ pub struct VoterTap {
     queue: Mutex<Queue>,
     ready: Condvar,
     limit: usize,
+    byte_limit: usize,
 }
 
 impl VoterTap {
@@ -164,7 +193,14 @@ impl VoterTap {
             queue: Mutex::new(Queue::default()),
             ready: Condvar::new(),
             limit: limit.max(1),
+            byte_limit: DEFAULT_QUEUE_BYTES,
         }
+    }
+
+    #[cfg(test)]
+    fn with_byte_limit(mut self, byte_limit: usize) -> Self {
+        self.byte_limit = byte_limit;
+        self
     }
 
     /// A tap that queues nothing until a snapshot past `last` is adopted;
@@ -291,11 +327,24 @@ impl VoterTap {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Queues one applied entry. Drops the oldest items past the bound, but
-    /// always keeps the newest, so a lost entry shows as a gap. This also
-    /// bounds what a long hard pause keeps in memory: the partition owner's
-    /// journal keeps all of it, and a copy of the owner's store fills the gap.
-    pub fn push_entry(&self, prev: Option<u64>, index: u64, events: Arc<Vec<Event>>) {
+    /// [`Self::push_sized_entry`] for tests that do not depend on the size.
+    #[cfg(test)]
+    pub(crate) fn push_entry(&self, prev: Option<u64>, index: u64, events: Arc<Vec<Event>>) {
+        self.push_sized_entry(prev, index, events, 0);
+    }
+
+    /// Queues one applied entry, whose journal records take `record_bytes`.
+    /// Drops the oldest items past a bound, but always keeps the newest, so a
+    /// lost entry shows as a gap. This also bounds what a long hard pause keeps
+    /// in memory: the partition owner's journal keeps all of it, and a copy of
+    /// the owner's store fills the gap.
+    pub fn push_sized_entry(
+        &self,
+        prev: Option<u64>,
+        index: u64,
+        events: Arc<Vec<Event>>,
+        record_bytes: usize,
+    ) {
         let mut q = self.lock();
         if q.closed {
             return;
@@ -307,13 +356,16 @@ impl VoterTap {
             watch.last = Some(index);
             return;
         }
-        q.events = q.events.saturating_add(events.len());
-        q.items.push_back(TapItem::Entry(TapEntry {
+        let bytes = std::mem::size_of_val(events.as_slice()).saturating_add(record_bytes);
+        let entry = TapEntry {
             prev,
             index,
             events,
-        }));
-        while q.events > self.limit && q.items.len() > 1 {
+            bytes,
+        };
+        q.charge(&entry);
+        q.items.push_back(TapItem::Entry(entry));
+        while (q.events > self.limit || q.bytes > self.byte_limit) && q.items.len() > 1 {
             // Only entries go: a lost one shows as a gap, a lost
             // adoption would not.
             let Some(oldest) = q.items.iter().position(|i| matches!(i, TapItem::Entry(_))) else {
@@ -323,7 +375,7 @@ impl VoterTap {
                 break;
             }
             if let Some(TapItem::Entry(lost)) = q.items.remove(oldest) {
-                q.events = q.events.saturating_sub(lost.events.len());
+                q.discharge(&lost);
                 q.dropped = q.dropped.saturating_add(1);
             }
         }
@@ -347,8 +399,7 @@ impl VoterTap {
             }
             on_gap = Some(watch.on_gap);
         }
-        q.items.clear();
-        q.events = 0;
+        q.clear();
         q.items.push_back(TapItem::Adopted(index));
         drop(q);
         self.ready.notify_one();
@@ -357,8 +408,9 @@ impl VoterTap {
         }
     }
 
-    /// Takes up to `max_events` events' worth of items (at least one item),
-    /// waiting up to `wait` for the first. Empty on timeout or once closed.
+    /// Takes up to `max_events` events' worth of items (at least one item), or
+    /// fewer when they are large ([`TAKE_BYTES`]), waiting up to `wait` for the
+    /// first. Empty on timeout or once closed.
     pub fn take(&self, max_events: usize, wait: Duration) -> Vec<TapItem> {
         let q = self.lock();
         let (mut q, _) = self
@@ -367,13 +419,15 @@ impl VoterTap {
             .unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         let mut taken = 0usize;
-        while taken < max_events {
+        let mut taken_bytes = 0usize;
+        while taken < max_events && taken_bytes < TAKE_BYTES {
             let Some(item) = q.items.pop_front() else {
                 break;
             };
             if let TapItem::Entry(e) = &item {
                 taken = taken.saturating_add(e.events.len());
-                q.events = q.events.saturating_sub(e.events.len());
+                taken_bytes = taken_bytes.saturating_add(e.bytes);
+                q.discharge(e);
             }
             out.push(item);
         }
@@ -385,7 +439,12 @@ impl VoterTap {
         self.lock().events
     }
 
-    /// Entries dropped at the bound since start.
+    /// Bytes queued and not yet taken, as [`TapEntry::bytes`] counts them.
+    pub fn queued_bytes(&self) -> usize {
+        self.lock().bytes
+    }
+
+    /// Entries dropped at a bound since start.
     pub fn dropped_entries(&self) -> u64 {
         self.lock().dropped
     }
@@ -394,8 +453,7 @@ impl VoterTap {
     pub fn close(&self) {
         let mut q = self.lock();
         q.closed = true;
-        q.items.clear();
-        q.events = 0;
+        q.clear();
         drop(q);
         self.ready.notify_all();
     }
@@ -494,6 +552,53 @@ mod tests {
         assert_eq!(follows(None, first.prev, first.index), Follows::Gap);
     }
 
+    /// 4,096 entries of 1 MiB are far below the event bound. Every way out of
+    /// the queue gives the bytes back.
+    #[test]
+    fn large_entries_are_bounded_by_bytes_and_the_loss_shows_as_a_gap() {
+        const MIB: usize = 1024 * 1024;
+        let push = |tap: &VoterTap, range: std::ops::RangeInclusive<u64>| {
+            for i in range {
+                tap.push_sized_entry(i.checked_sub(1).filter(|p| *p > 0), i, events(1), MIB);
+            }
+        };
+        let tap = VoterTap::new(DEFAULT_QUEUE_EVENTS);
+        push(&tap, 1..=4096);
+        assert!(tap.queued_bytes() <= DEFAULT_QUEUE_BYTES);
+        assert!(tap.dropped_entries() > 0);
+
+        // What the projector takes at once is bounded too.
+        let mut taken = 0;
+        let mut first = None;
+        loop {
+            let items = tap.take(usize::MAX, Duration::ZERO);
+            let Some(TapItem::Entry(head)) = items.first() else {
+                break;
+            };
+            first.get_or_insert((head.prev, head.index));
+            assert!(items.len() * MIB <= TAKE_BYTES, "{} entries", items.len());
+            taken += items.len();
+        }
+        assert_eq!(taken as u64 + tap.dropped_entries(), 4096);
+        let (prev, index) = first.expect("the newest entries are kept");
+        assert_eq!(follows(Some(1), prev, index), Follows::Gap);
+        assert_eq!((tap.queued_events(), tap.queued_bytes()), (0, 0));
+
+        let tap = VoterTap::new(100).with_byte_limit(3 * MIB);
+        push(&tap, 1..=2);
+        tap.push_adopted(Some(9), ExportingPhase::Exporting, 0);
+        assert_eq!(tap.queued_bytes(), 0);
+        push(&tap, 10..=14);
+        let kept = indices(&tap.take(usize::MAX, Duration::ZERO));
+        assert_eq!(kept, [9, 13, 14], "an adoption is never dropped");
+        // The newest entry is delivered even when it alone is too large.
+        tap.push_sized_entry(Some(14), 15, events(1), 9 * MIB);
+        assert_eq!(indices(&tap.take(1, Duration::ZERO)), [15]);
+        push(&tap, 16..=17);
+        tap.close();
+        assert_eq!(tap.queued_bytes(), 0);
+    }
+
     #[test]
     fn a_hard_pause_holds_what_follows_it_until_resume() {
         let set = |phase, revision| Arc::new(vec![Event::ExportingPhaseSet { phase, revision }]);
@@ -577,12 +682,14 @@ mod tests {
         let mut journal = crate::journal::Journal::in_memory_partition(1);
         let tap = Arc::new(VoterTap::new(100));
         assert_eq!(journal.set_voter_tap(Arc::clone(&tap)), None);
+        let state = "s".repeat(10_000);
         for index in [2, 5] {
             journal.begin_raft_entry();
             let _ = journal
-                .commit_raft_entry(index, String::new())
+                .commit_raft_entry(index, state.clone())
                 .expect("the entry commits");
         }
+        assert!(tap.queued_bytes() > 2 * state.len(), "their content counts");
         let steps: Vec<_> = tap
             .take(usize::MAX, Duration::ZERO)
             .iter()

@@ -376,6 +376,26 @@ fn remove_files(dir: &Path, matches: impl Fn(&str) -> bool) {
     }
 }
 
+/// Refuses the copy at `path` unless it holds everything up to its cursor and
+/// closes the gap `missing`. The source proved its store complete before it
+/// wrote the copy, but its engine can adopt a snapshot in between. Its exporter
+/// then moves the cursor on, over the entries it skipped, so only the store's
+/// own record, which is in the copy, tells.
+fn check_copy(path: &Path, missing: MissingEntries) -> Result<(), String> {
+    let copy = ReadStore::open(Some(path)).map_err(|e| format!("it does not open: {e}"))?;
+    if copy.history_incomplete().map_err(|e| e.to_string())? {
+        return Err("it misses finished history".to_string());
+    }
+    let cursor = copy.raft_cursor().map_err(|e| e.to_string())?;
+    if cursor < Some(missing.needed) {
+        return Err(format!(
+            "it ends at entry {cursor:?}, entry {} is needed",
+            missing.needed
+        ));
+    }
+    Ok(())
+}
+
 /// Whether the owned shard of `p` lacks history for good, so only another
 /// voter still has it: the shard was rebuilt without the history compacted out
 /// of the journal or without its original dates, or this node caught up
@@ -539,27 +559,35 @@ impl VoterReads {
         let dir = self
             .dir()
             .ok_or("this node keeps its read models in memory")?;
-        let current = newest_generation(&dir, p).unwrap_or(0);
         let incoming = dir.join(format!("read-model.voter.p{p}.incoming"));
         // A failed attempt's write-ahead log must not apply to the new file.
         remove_store(&incoming);
         let node = running
             .runtime
             .block_on(running.server.fetch_read_model(p, &incoming))?;
-        let copy = ReadStore::open(Some(&incoming))
-            .map_err(|e| format!("node {node}'s copy does not open: {e}"))?;
-        let cursor = copy.raft_cursor().map_err(|e| e.to_string())?;
-        drop(copy);
-        if cursor < Some(missing.needed) {
-            remove_store(&incoming);
-            return Err(format!(
-                "node {node}'s copy ends at entry {cursor:?}, entry {} is needed",
-                missing.needed
-            ));
+        self.adopt_copy(p, missing, projector, &dir, &incoming)
+            .map_err(|e| format!("node {node}'s copy is not used: {e}"))?;
+        Ok(node)
+    }
+
+    /// Replaces the projector's store with the copy at `incoming`, if that is
+    /// complete, and shows it in the view.
+    fn adopt_copy(
+        &self,
+        p: u64,
+        missing: MissingEntries,
+        projector: &mut VoterProjector,
+        dir: &Path,
+        incoming: &Path,
+    ) -> Result<(), String> {
+        if let Err(e) = check_copy(incoming, missing) {
+            remove_store(incoming);
+            return Err(e);
         }
-        let path = generation_path(&dir, p, current + 1);
-        std::fs::rename(&incoming, &path).map_err(|e| e.to_string())?;
-        remove_store(&incoming);
+        let current = newest_generation(dir, p).unwrap_or(0);
+        let path = generation_path(dir, p, current + 1);
+        std::fs::rename(incoming, &path).map_err(|e| e.to_string())?;
+        remove_store(incoming);
         let store = ReadStore::open(Some(&path))
             .map(Arc::new)
             .map_err(|e| e.to_string())?;
@@ -567,8 +595,8 @@ impl VoterReads {
             .replace_store(Arc::clone(&store))
             .map_err(|e| e.to_string())?;
         self.show(p, store);
-        remove_store(&generation_path(&dir, p, current));
-        Ok(node)
+        remove_store(&generation_path(dir, p, current));
+        Ok(())
     }
 
     /// Opens `p`'s newest voter store, or an empty one.
@@ -774,7 +802,7 @@ impl VoterReads {
     /// The `/metrics` lines of this node's voter read models.
     fn metrics(&self) -> String {
         use std::fmt::Write as _;
-        let mut lines: [(&str, &str, &str, String); 5] = [
+        let mut lines: [(&str, &str, &str, String); 6] = [
             (
                 "complete",
                 "gauge",
@@ -804,6 +832,13 @@ impl VoterReads {
                 String::new(),
             ),
             (
+                "queued_bytes",
+                "gauge",
+                "Estimated bytes of the applied events waiting for the \
+              partition's projection.",
+                String::new(),
+            ),
+            (
                 "log_overruns_total",
                 "counter",
                 "Times log cleanup went ahead of the partition's \
@@ -818,6 +853,7 @@ impl VoterReads {
                 u64::from(shard.is_verified()),
                 progress.cursor.unwrap_or(0),
                 shard.tap.queued_events() as u64,
+                shard.tap.queued_bytes() as u64,
                 shard.tap.overruns(),
             ];
             for ((name, _, _, out), value) in lines.iter_mut().zip(values) {
@@ -1273,6 +1309,40 @@ mod tests {
             assert!(shard.wait_covers(Some(10), Duration::ZERO));
             assert_eq!(voter.pause_acknowledged(1), Some(7));
         }
+    }
+
+    /// The source's engine adopts a snapshot after the source proved its store
+    /// and before it writes the copy. Its exporter then moves the cursor on.
+    #[test]
+    fn a_copy_that_misses_history_never_replaces_the_store() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let db = Some(dir.path().join("read-model.sqlite"));
+        let voter = VoterReads::new(&ReadModel::from_shards(Vec::new()), db);
+        let mut projector = VoterProjector::new(voter.open_store(1).expect("opens"))
+            .expect("reads the store's cursor");
+        projector.await_copy_if_empty();
+        let missing = projector.missing().expect("it waits for a copy");
+        let source = ReadStore::open(Some(&dir.path().join("source.sqlite"))).expect("opens");
+        let incoming = dir.path().join("read-model.voter.p1.incoming");
+        let adopt = |projector: &mut VoterProjector| {
+            assert!(source.copy_to(&incoming).expect("copies"));
+            let adopted = voter.adopt_copy(1, missing, projector, dir.path(), &incoming);
+            assert!(!incoming.exists());
+            adopted
+        };
+        assert!(adopt(&mut projector).is_err(), "it ends before the gap");
+
+        source.set_history_incomplete(true).expect("records");
+        source.cover_raft_index(9).expect("records");
+        assert!(adopt(&mut projector).is_err());
+        assert_eq!(projector.missing(), Some(missing), "it still asks for one");
+        assert!(voter.view().shard_for_partition(1).is_none());
+        assert_eq!(newest_generation(dir.path(), 1), Some(1));
+
+        source.set_history_incomplete(false).expect("records");
+        adopt(&mut projector).expect("a complete copy is used");
+        assert_eq!((projector.cursor(), projector.missing()), (Some(9), None));
+        assert!(voter.view().owns_partition(1));
     }
 
     /// Replaying the log gives other dates than a store an earlier release

@@ -5882,13 +5882,12 @@ impl Journal {
         });
         let events = Arc::new(events);
         let shared_backed = self.shared_exporter.is_some();
+        let mut record_bytes = 0;
         let commit = if self.writer.is_some() {
             let compress = self.seg.as_ref().is_some_and(|s| s.compress);
-            let frame = crate::seglog::frame_atomic(
-                &self.serialize_events(&events, &refs),
-                events.len() as u64,
-                compress,
-            )?;
+            let records = self.serialize_events(&events, &refs);
+            record_bytes = records.len();
+            let frame = crate::seglog::frame_atomic(&records, events.len() as u64, compress)?;
             if !shared_backed && self.exporter.is_some() {
                 let batch = self.local_export_batch(&events);
                 if let Some(exporter) = self.exporter.as_ref() {
@@ -5899,13 +5898,15 @@ impl Journal {
         } else {
             // In-memory journal: nothing to frame, but the exporter still sees
             // the entry exactly as `persist` would forward it.
-            let _ = refs;
+            if self.voter_tap.is_some() {
+                record_bytes = self.serialize_events(&events, &refs).len();
+            }
             self.persist(&events)
                 .map_err(|e| io::Error::other(e.to_string()))?
         };
         if let Some(tap) = &self.voter_tap {
             let prev = self.engine.raft_applied().map(|(i, _)| *i);
-            tap.push_entry(prev, index, Arc::clone(&events));
+            tap.push_sized_entry(prev, index, Arc::clone(&events), record_bytes);
         }
         self.engine.set_raft_applied(index, raft_state);
         let ledger = self.projection_ledger_at(index);
