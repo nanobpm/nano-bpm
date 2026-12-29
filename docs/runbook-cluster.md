@@ -240,7 +240,9 @@ have caught up. Every such read needs the stores of all partitions on one node:
 parent instances can be on any partition, and a definition is in every store. If no reachable node can
 answer completely, the read gets HTTP 503, never a shorter result. Audit log
 reads work as without the setting, because a refused command is recorded only
-on the node that refused it. The console and the MCP tools still read the owner
+on the node that refused it. Job statistics (`/v2/jobs/statistics/...`) also work
+as without the setting: each node counts only the completed and failed jobs and the
+errors it handled itself, in memory. The console and the MCP tools still read the owner
 only (https://github.com/nanobpm/nano-bpm/issues/4808).
 
 **Turn it on** one node at a time, as in a [rolling upgrade](#rolling-upgrade).

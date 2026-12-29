@@ -147,15 +147,15 @@ impl VoterProjector {
     }
 
     /// Continues on `store` (a copy of a complete voter's), from the entries
-    /// kept since the gap.
-    pub fn replace_store(&mut self, store: Arc<ReadStore>) -> rusqlite::Result<()> {
+    /// kept since the gap. Returns the store it had.
+    pub fn replace_store(&mut self, store: Arc<ReadStore>) -> rusqlite::Result<Arc<ReadStore>> {
         self.cursor = store.raft_cursor()?;
-        self.store = store;
+        let before = std::mem::replace(&mut self.store, store);
         self.missing = None;
         self.held = None;
         self.recorded_pause = None;
         self.durable = Durable::default();
-        Ok(())
+        Ok(before)
     }
 
     /// Projects up to about `max_events` events, waiting up to `wait` for the

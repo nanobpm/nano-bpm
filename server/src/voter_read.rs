@@ -355,18 +355,6 @@ fn newest_generation(dir: &Path, p: u64) -> Option<u64> {
         .max()
 }
 
-/// Deletes a store: its file and its history archive, each with its
-/// write-ahead log.
-fn remove_store(path: &Path) {
-    for file in [path, &ReadStore::terminal_archive_path(path)] {
-        for suffix in ["", "-wal", "-shm"] {
-            let mut name = file.as_os_str().to_owned();
-            name.push(suffix);
-            let _ = std::fs::remove_file(PathBuf::from(name));
-        }
-    }
-}
-
 /// Deletes the files of `dir` whose name `matches`.
 fn remove_files(dir: &Path, matches: impl Fn(&str) -> bool) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -561,7 +549,7 @@ impl VoterReads {
             .ok_or("this node keeps its read models in memory")?;
         let incoming = dir.join(format!("read-model.voter.p{p}.incoming"));
         // A failed attempt's write-ahead log must not apply to the new file.
-        remove_store(&incoming);
+        ReadStore::delete_files(&incoming);
         let node = running
             .runtime
             .block_on(running.server.fetch_read_model(p, &incoming))?;
@@ -581,21 +569,24 @@ impl VoterReads {
         incoming: &Path,
     ) -> Result<(), String> {
         if let Err(e) = check_copy(incoming, missing) {
-            remove_store(incoming);
+            ReadStore::delete_files(incoming);
             return Err(e);
         }
         let current = newest_generation(dir, p).unwrap_or(0);
         let path = generation_path(dir, p, current + 1);
         std::fs::rename(incoming, &path).map_err(|e| e.to_string())?;
-        remove_store(incoming);
-        let store = ReadStore::open(Some(&path))
-            .map(Arc::new)
-            .map_err(|e| e.to_string())?;
-        projector
-            .replace_store(Arc::clone(&store))
-            .map_err(|e| e.to_string())?;
+        ReadStore::delete_files(incoming);
+        let store = ReadStore::open(Some(&path)).map(Arc::new).map_err(|e| {
+            ReadStore::delete_files(&path);
+            e.to_string()
+        })?;
+        let before = projector.replace_store(Arc::clone(&store)).map_err(|e| {
+            store.delete_files_on_drop();
+            e.to_string()
+        })?;
         self.show(p, store);
-        remove_store(&generation_path(dir, p, current));
+        // A read admitted before this may still hold the old store.
+        before.delete_files_on_drop();
         Ok(())
     }
 
@@ -604,7 +595,7 @@ impl VoterReads {
         let path = self.dir().map(|dir| {
             let newest = newest_generation(&dir, p).unwrap_or(1);
             for old in 0..newest {
-                remove_store(&generation_path(&dir, p, old));
+                ReadStore::delete_files(&generation_path(&dir, p, old));
             }
             generation_path(&dir, p, newest)
         });
@@ -715,7 +706,7 @@ impl VoterReads {
             "NANOBPMN_READ_MODEL_LOSSY_REBUILD is set and no copy ever arrived: this node's own \
              read model answers again (#4603)"
         );
-        remove_store(&path);
+        ReadStore::delete_files(&path);
         false
     }
 
@@ -1345,6 +1336,49 @@ mod tests {
         assert!(voter.view().owns_partition(1));
     }
 
+    /// A read over several shards takes its stores first and opens each one's
+    /// reader when it gets there. A copy can replace a store in between.
+    #[test]
+    fn a_read_that_holds_a_replaced_store_can_still_open_it() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let db = Some(dir.path().join("read-model.sqlite"));
+        let voter = VoterReads::new(&ReadModel::from_shards(Vec::new()), db);
+        let source = ReadStore::open(Some(&dir.path().join("source.sqlite"))).expect("opens");
+        source.cover_raft_index(9).expect("records");
+        let missing = MissingEntries {
+            cursor: None,
+            needed: 5,
+        };
+        let mut projectors: Vec<_> = [1, 2]
+            .into_iter()
+            .map(|p| {
+                let store = voter.open_store(p).expect("opens");
+                voter.show(p, Arc::clone(&store));
+                VoterProjector::new(store).expect("reads the store's cursor")
+            })
+            .collect();
+        let read = voter.view().shards();
+        for (p, projector) in [1, 2].into_iter().zip(&mut projectors) {
+            let incoming = dir.path().join(format!("read-model.voter.p{p}.incoming"));
+            assert!(source.copy_to(&incoming).expect("copies"));
+            voter
+                .adopt_copy(p, missing, projector, dir.path(), &incoming)
+                .expect("a complete copy is used");
+        }
+        for (p, store) in &read {
+            store
+                .with_read_conn(|_| Ok(()))
+                .unwrap_or_else(|e| panic!("the read of partition {p} fails: {e}"));
+        }
+        drop(read);
+        for p in [1, 2] {
+            let old = generation_path(dir.path(), p, 1);
+            assert!(!old.exists(), "its last reader deletes it");
+            assert!(!ReadStore::terminal_archive_path(&old).exists());
+            assert!(generation_path(dir.path(), p, 2).exists());
+        }
+    }
+
     /// Replaying the log gives other dates than a store an earlier release
     /// filled from its own clock, so an empty store starts from a copy.
     #[test]
@@ -1403,7 +1437,7 @@ mod tests {
         assert!(files() > 1, "the store has an archive");
         assert_eq!(newest_generation(dir.path(), 1), Some(3));
         drop(store);
-        remove_store(&path);
+        ReadStore::delete_files(&path);
         assert_eq!(files(), 0);
     }
 }

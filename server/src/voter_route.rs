@@ -94,11 +94,16 @@ fn is_projected_read(method: &Method, path: &str) -> bool {
         return false;
     };
     let mut segments = path.trim_end_matches('/').split('/');
-    if !segments.next().is_some_and(|r| PROJECTED.contains(&r)) {
+    let resource = segments.next().unwrap_or_default();
+    if !PROJECTED.contains(&resource) {
         return false;
     }
     let rest: Vec<&str> = segments.collect();
-    if rest.contains(&"audit-logs") {
+    // Job statistics count completions, failures and errors in the memory of
+    // the node that handled them (`ServerImpl::job_statistics`), so only the
+    // node that was asked can answer for itself.
+    let job_statistics = resource == "jobs" && rest.first() == Some(&"statistics");
+    if job_statistics || rest.contains(&"audit-logs") {
         return false;
     }
     // The router answers `HEAD` with the `GET` route.
@@ -412,7 +417,13 @@ mod tests {
         for (method, path, op) in crate::optional_body_guard::spec_operations(false) {
             let read =
                 method == Method::GET || op.starts_with("search") || path.contains("/statistics");
-            if !read || is_projected_read(&method, &path) || path.contains("audit-logs") {
+            let node_local =
+                path.contains("audit-logs") || path.starts_with("/v2/jobs/statistics/");
+            assert!(
+                !node_local || !is_projected_read(&method, &path),
+                "{method} {path} ({op}) is answered by the node that was asked"
+            );
+            if !read || node_local || is_projected_read(&method, &path) {
                 continue;
             }
             let family = path.split('/').nth(2).unwrap_or_default();
@@ -439,7 +450,7 @@ mod tests {
             assert!(is_projected_read(&Method::HEAD, path), "HEAD {path}");
             assert!(!is_projected_read(&Method::PATCH, path), "PATCH {path}");
         }
-        let statistics = "/v2/jobs/statistics/global";
+        let statistics = "/v2/process-definitions/statistics/process-instances";
         assert!(is_projected_read(&Method::HEAD, statistics));
         // Decoded, these are not keys.
         for key in ["%61bc", "1%2F2", "%zz1", "%"] {
@@ -476,8 +487,7 @@ mod tests {
         )));
         assert!(post(format!("/v2/user-tasks/{key}/variables/search")));
         assert!(post("/v2/process-instances/search".into()));
-        assert!(post("/v2/jobs/statistics/by-types".into()));
-        assert!(get("/v2/jobs/statistics/global".into()));
+        assert!(post("/v2/jobs/search".into()));
         assert!(post(format!(
             "/v2/process-definitions/{key}/statistics/element-instances"
         )));
@@ -488,6 +498,12 @@ mod tests {
         assert!(!get(format!("/v2/audit-logs/{key}")));
         assert!(!post("/v2/audit-logs/search".into()));
         assert!(!post(format!("/v2/user-tasks/{key}/audit-logs/search")));
+        // Completions, failures and errors of jobs are counted in memory by
+        // the node that handled them: a peer has other numbers, or none.
+        assert!(!get("/v2/jobs/statistics/global".into()));
+        for statistic in ["by-types", "by-workers", "time-series", "errors"] {
+            assert!(!post(format!("/v2/jobs/statistics/{statistic}")));
+        }
         assert!(!post("/v2/users/search".into()));
         assert!(!get("/v2/topology".into()));
         assert!(!get("/v2/process-instances/abc".into()));

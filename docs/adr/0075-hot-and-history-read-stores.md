@@ -244,7 +244,9 @@ turns it on. How it works:
   a copy from a complete voter. This includes a partition's owner that received a snapshot. A copy whose store records
   that it misses history is refused, because its source can receive a snapshot while it hands the copy out.
 - A read goes to this node if its stores of all partitions are proven current for that read, else to a peer, else it is refused with 503.
-  Audit reads keep their old routing: refused commands are audited outside the log, on one node.
+  Audit reads keep their old routing: refused commands are audited outside the log, on one node. Job statistics keep
+  theirs too, which each node counts in memory for the jobs it handled.
+- A copy replaces a store while reads may still use the old one, so the old files are deleted when the last read ends.
 - An empty store is filled from a copy, not from the log, so that dates taken from a node's clock are the same everywhere.
   An owner that had to rebuild its store from log entries without an instant (an earlier release wrote them) needs a copy too.
 - Only entries of the partition's log reach a voter's store. Under Raft that includes every deployment.

@@ -8684,6 +8684,22 @@ pub struct ReadStore {
     /// The `-wal` file SQLite keeps for the shared connection ([`wal_file_for`]).
     #[cfg(feature = "native")]
     wal_file: Option<PathBuf>,
+    /// Declared last on purpose: it deletes the files once every connection
+    /// above is closed.
+    delete_on_drop: DeleteOnDrop,
+}
+
+/// Set once a store's files have no further use
+/// ([`ReadStore::delete_files_on_drop`]): deletes them when it drops.
+#[derive(Default)]
+struct DeleteOnDrop(std::sync::OnceLock<PathBuf>);
+
+impl Drop for DeleteOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.get() {
+            ReadStore::delete_files(path);
+        }
+    }
 }
 
 /// [`ReadStore::export_clock_tail`]'s snapshot (#4331).
@@ -8841,6 +8857,29 @@ impl ReadStore {
         base.with_file_name(name)
     }
 
+    /// Deletes the store at `path`: its file and its history archive, each
+    /// with its write-ahead log. Nothing may still read it: a reader that opens
+    /// its connection later fails. For an open store use
+    /// [`Self::delete_files_on_drop`].
+    pub fn delete_files(path: &Path) {
+        for file in [path, &Self::terminal_archive_path(path)] {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut name = file.as_os_str().to_owned();
+                name.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(name));
+            }
+        }
+    }
+
+    /// Deletes this store's files when its last user drops it (#4603). Reads
+    /// that already hold the store open their connections lazily, so its files
+    /// must stay until those reads are done. An in-memory store has none.
+    pub fn delete_files_on_drop(&self) {
+        if let Some(path) = &self.path {
+            let _ = self.delete_on_drop.0.set(path.clone());
+        }
+    }
+
     /// Opens the read store. When `with_archive` and the store is file-backed, a
     /// co-located durable terminal-audit archive is opened once (creating/migrating
     /// its schema — it shares [`SCHEMA`], so it benefits from the same additive
@@ -8893,6 +8932,7 @@ impl ReadStore {
             search_file,
             #[cfg(feature = "native")]
             wal_file,
+            delete_on_drop: DeleteOnDrop::default(),
         };
         store.ensure_schema()?;
         // A persistent store whose schema already matched is opened without any
