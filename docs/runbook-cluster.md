@@ -641,19 +641,40 @@ workers keep files there and pass references in process variables.
 ## If the cluster runs leader-durable
 
 `leader-durable` is the plugin's default. A single node confirms each write, which
-changes several rules above. The drills **permanently lost confirmed work** in
-these cases ([#4684](https://github.com/nanobpm/nano-bpm/issues/4684)):
+changes several rules above.
 
-| Do not | Result in the drill |
-|---|---|
-| Restart a node that took over a partition while the partition's owner is still down | All 154 writes made to that partition during the outage lost |
-| Start an emptied node before another node leads its partition | 111 of 333 instances lost |
-| Start two emptied nodes while the remaining node is off | 197 of 298 instances lost |
-| Give a lost machine a new address by restarting the other two | 97 of 282 instances lost |
+A node does not lead a partition while a node it can reach holds more of it, and a
+node that took a partition over still has it after its own restart
+([#4684](https://github.com/nanobpm/nano-bpm/issues/4684)). Up to server 0.30.1
+neither was true, and the drills **permanently lost confirmed work**. If you run
+one of those versions, upgrade, or avoid all four of these:
 
-- **While any node is down, do not restart the other two.** Bring the missing node
-  back first, at its **old** address. To move it, wait until all are caught up and
-  use the full stop.
+| Do not | Result in the drill, up to 0.30.1 | Now |
+|---|---|---|
+| Restart a node that took over a partition while the partition's owner is still down | All 154 writes made to that partition during the outage lost | Kept |
+| Start an emptied node before another node leads its partition | 111 of 333 instances lost | Kept, if they had been replicated |
+| Start two emptied nodes while the remaining node is off | 197 of 298 instances lost | Kept: the emptied nodes wait for the remaining one |
+| Give a lost machine a new address by restarting the other two | 97 of 282 instances lost | Not tested again: still avoid it |
+
+**A partition that no node leads.** An emptied node refuses to lead while a node
+that may hold the data does not answer. This also applies to the first start of a
+new cluster: start all its nodes. `/debug/raft` on the refusing node says why:
+
+```text
+lineage_gate=held partition=1 node=1 reason="this node holds no data for it and node 2, which may, does not answer; ..."
+```
+
+Start the node it names. If that node's data is gone for good, start the refusing
+node once with `NANOBPMN_LEAD_FROM_EMPTY=1`. **This gives up whatever only the
+missing node held.** Remove the setting afterwards.
+
+- **Bring a missing node back at its old address.** To move it, wait until all are
+  caught up and use the full stop.
+- **A node that is off cannot be asked.** An owner with older data of its own still
+  starts leading when every node that holds more is off. When such a node returns
+  it follows the current leader, and its own copy is kept in its data directory as
+  `raft/p<N>.diverged-<epoch>-<n>`, not deleted. Start the nodes that were
+  running last first.
 - **After two nodes fail, the last one keeps confirming writes.** Those writes have
   a single copy until another node returns.
 - **A network split can confirm writes on both sides.** When it heals, one side's

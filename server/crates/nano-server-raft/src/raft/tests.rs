@@ -9321,6 +9321,10 @@ async fn retire_reclaims_a_volatile_snapshot_dir_but_never_a_durable_one() {
     durable.retire().await.expect("retire the durable member");
     assert!(durable.is_retired());
     assert!(
+        durable.log_is_closed(),
+        "no log flush may outlive the retirement: a rebuild replaces the directory (#4684)"
+    );
+    assert!(
         durable_snap_dir.exists(),
         "a durable snapshot dir is a recovery point — never reclaimed on retire"
     );

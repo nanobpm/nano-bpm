@@ -15,6 +15,7 @@ mod legacy_member_gates_rf3;
 mod message_delivery_rf3;
 mod mixed_version_active_read_rf3;
 mod observer_rf3;
+mod received_progress_rf3;
 mod resource_deletion_fence_rf3;
 mod rf3_harness;
 mod signal_broadcast_rf3;
