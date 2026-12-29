@@ -8,6 +8,7 @@ mod deferred_history_failover_rf3;
 mod engine_enforcement_rf3;
 mod exporting_pause_rf3;
 mod exporting_replica_rf3;
+mod inbound_raft_rf3;
 mod instance_less_forward_rf3;
 mod legacy_member_gates_rf3;
 mod message_delivery_rf3;
@@ -20,6 +21,7 @@ mod staged_install_rf3;
 mod start_dispatch_rf3;
 mod subscription_process_id_envelope_rf3;
 mod subscription_process_id_snapshot_rf3;
+mod survivor_instance_read_rf3;
 mod usage_metrics_rf3;
 
 // Generous poll budget for cluster-test *preconditions* that gate on
@@ -19679,6 +19681,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS,
             nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
             nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_COMPLETION_WAIT,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
         ])
     );

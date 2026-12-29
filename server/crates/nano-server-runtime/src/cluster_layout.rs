@@ -2,7 +2,7 @@
 //!
 //! Placement is computed today ([`crate::cluster::Topology`]). ADR 0076 stores
 //! it instead, as a versioned layout. This module holds the slice-1 shape of
-//! that layout and two pure kernels:
+//! that layout and three pure kernels:
 //!
 //! - [`genesis_placement`]: today's computed placement becomes version 1 of
 //!   generation 1. Nothing moves. It is tied to `Topology` by an exhaustive
@@ -10,11 +10,13 @@
 //! - [`may_start_on_layout`]: a node runs only on version 1 of the first
 //!   generation without an excluded member (ADR 0076 section 7). This refusal
 //!   must ship one release before the first layout change is possible.
+//! - [`first_layout_voters`]: who votes first in the Raft group that stores the
+//!   layout (#4714, `nano-server-raft::layout_group`).
 //!
-//! Both kernels take plain, dense inputs (no `Topology`, no maps, no strings)
-//! and are total, so Kani proves them directly (`proofs` below). Nothing is
-//! persisted or wired into startup yet: the layout group and the switch of
-//! every placement question to the layout are later parts of #4655.
+//! The kernels take plain, dense inputs (no `Topology`, no maps, no strings)
+//! and are total, so Kani proves them directly (`proofs` below). The start
+//! check and the switch of every placement question to the stored layout are
+//! not wired in yet: they are later parts of #4655.
 
 /// The generation of the first layout. A forced recovery (a later slice)
 /// raises it; slice 1 never does.
@@ -24,7 +26,8 @@ pub const FIRST_GENERATION: u64 = 1;
 pub const GENESIS_VERSION: u64 = 1;
 
 /// Whether a member votes or only observes (ADR 0072).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum MemberRole {
     /// May be a voter of a partition.
     Voting,
@@ -34,7 +37,8 @@ pub enum MemberRole {
 
 /// A member's lifecycle state (ADR 0076 section 1). Slice 1 only produces
 /// `Active`; the other states exist so the start check can refuse them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum MemberState {
     Joining,
     Active,
@@ -53,7 +57,8 @@ pub struct LayoutMember {
 
 /// Where one partition lives. The preferred leader and the projectors are
 /// separate (ADR 0076 section 1), even though version 1 makes them agree.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PartitionPlacement {
     /// Members allowed to vote (in `leader-durable` mode: to take over).
     pub voters: Vec<u32>,
@@ -171,6 +176,81 @@ pub fn genesis_placement(is_observer: &[bool], num_partitions: u32, rf: u32) -> 
         members,
         partitions,
     })
+}
+
+/// The layout group has at most this many voters (ADR 0076 section 2). Every
+/// other member is a learner of it.
+pub const MAX_LAYOUT_VOTERS: usize = 5;
+
+/// One member's part in forming the layout group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutStance {
+    /// An observer: never a voter, and not counted in the majority.
+    Observer,
+    /// A voting member that takes part in forming the group.
+    Agreed,
+    /// A voting member that has not agreed (it is down, or on an old release).
+    Silent,
+    /// A voting member the operator excluded (a later slice). It still counts in
+    /// the majority, but never votes.
+    Excluded,
+}
+
+/// The first voters of the layout group. A fixed array, not a `Vec`: the heap
+/// model alone takes the proof past its time box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstVoters {
+    ids: [u32; MAX_LAYOUT_VOTERS],
+    len: usize,
+}
+
+impl FirstVoters {
+    /// The voters, in ascending id order.
+    pub fn as_slice(&self) -> &[u32] {
+        self.ids.get(..self.len).unwrap_or(&self.ids)
+    }
+}
+
+/// Whether `count` of `total` is a majority. Any two majorities share a member.
+/// Pure and total.
+pub fn is_majority(count: usize, total: usize) -> bool {
+    count > total / 2
+}
+
+/// The first voters of the layout group: the lowest [`MAX_LAYOUT_VOTERS`] ids of
+/// the voting members that agreed. Member `i` has stance `stances[i]`.
+///
+/// `None` unless the members that agreed are a majority of **all** voting
+/// members, the silent and excluded ones included, so two groups can never form
+/// (V1). Pure and total.
+pub fn first_layout_voters(stances: &[LayoutStance]) -> Option<FirstVoters> {
+    let mut voters = FirstVoters {
+        ids: [0; MAX_LAYOUT_VOTERS],
+        len: 0,
+    };
+    let mut voting: usize = 0;
+    let mut agreed: usize = 0;
+    let mut i: usize = 0;
+    while i < stances.len() {
+        match stances.get(i).copied()? {
+            LayoutStance::Observer => {}
+            LayoutStance::Silent | LayoutStance::Excluded => voting = voting.saturating_add(1),
+            LayoutStance::Agreed => {
+                voting = voting.saturating_add(1);
+                agreed = agreed.saturating_add(1);
+                if let Some(slot) = voters.ids.get_mut(voters.len) {
+                    *slot = u32::try_from(i).ok()?;
+                    voters.len = voters.len.saturating_add(1);
+                }
+            }
+        }
+        i += 1;
+    }
+    if is_majority(agreed, voting) {
+        Some(voters)
+    } else {
+        None
+    }
 }
 
 /// Whether this release may run on a stored layout (ADR 0076 section 7).
@@ -313,6 +393,51 @@ mod tests {
         assert_eq!(genesis_placement(&[false], 0, 1), None);
     }
 
+    const STANCES: [LayoutStance; 4] = [
+        LayoutStance::Observer,
+        LayoutStance::Agreed,
+        LayoutStance::Silent,
+        LayoutStance::Excluded,
+    ];
+
+    fn voters_of(stances: &[LayoutStance]) -> Option<Vec<u32>> {
+        first_layout_voters(stances).map(|v| v.as_slice().to_vec())
+    }
+
+    /// Every cluster of up to 7 members with every combination of stances.
+    #[test]
+    fn first_layout_voters_is_exact_for_all_small_clusters() {
+        let mut formed = 0u32;
+        for n in 0u32..=7 {
+            for code in 0..4usize.pow(n) {
+                let stances: Vec<LayoutStance> =
+                    (0..n).map(|i| STANCES[code / 4usize.pow(i) % 4]).collect();
+                let agreed: Vec<u32> = (0..n)
+                    .filter(|&i| stances[i as usize] == LayoutStance::Agreed)
+                    .collect();
+                let voting = stances
+                    .iter()
+                    .filter(|&&s| s != LayoutStance::Observer)
+                    .count();
+                let want = (2 * agreed.len() > voting)
+                    .then(|| agreed.iter().copied().take(5).collect::<Vec<_>>());
+                assert_eq!(voters_of(&stances), want, "{stances:?}");
+                formed += u32::from(want.is_some());
+            }
+        }
+        assert!(formed > 0);
+    }
+
+    /// The example of ADR 0076 section 7: nine voting members, four of them dead.
+    #[test]
+    fn dead_members_never_take_a_layout_vote() {
+        let mut stances = vec![LayoutStance::Excluded; 4];
+        stances.extend([LayoutStance::Agreed; 5]);
+        assert_eq!(voters_of(&stances), Some(vec![4, 5, 6, 7, 8]));
+        stances[8] = LayoutStance::Silent;
+        assert_eq!(voters_of(&stances), None);
+    }
+
     #[test]
     fn may_start_on_layout_is_exact() {
         for generation in 0u64..=3 {
@@ -400,6 +525,46 @@ mod proofs {
         kani::cover!(parts == 0 || layout.is_some());
         // Dropping the nested vectors adds nothing to the property.
         core::mem::forget(layout);
+    }
+
+    fn any_stance() -> LayoutStance {
+        match kani::any::<u8>() {
+            0 => LayoutStance::Observer,
+            1 => LayoutStance::Agreed,
+            2 => LayoutStance::Silent,
+            _ => LayoutStance::Excluded,
+        }
+    }
+
+    /// `first_layout_voters` on any cluster of 7 members: a voter is always a
+    /// member that agreed (never an excluded, silent or observing one), listed
+    /// once and in ascending order, at most five, and there is an answer exactly
+    /// when those that agreed are a majority of all voting members (V1).
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn first_layout_voters_only_from_an_agreeing_majority() {
+        const N: usize = 7;
+        let stances: [LayoutStance; N] = core::array::from_fn(|_| any_stance());
+        let mut agreed = 0usize;
+        let mut voting = 0usize;
+        for s in stances {
+            agreed += usize::from(s == LayoutStance::Agreed);
+            voting += usize::from(s != LayoutStance::Observer);
+        }
+        let voters = first_layout_voters(&stances);
+        assert!(voters.is_some() == (2 * agreed > voting));
+        if let Some(v) = &voters {
+            let v = v.as_slice();
+            assert!(v.len() == agreed.min(MAX_LAYOUT_VOTERS));
+            let i: usize = kani::any();
+            kani::assume(i < v.len());
+            assert!((v[i] as usize) < N && stances[v[i] as usize] == LayoutStance::Agreed);
+            assert!(i == 0 || v[i - 1] < v[i]);
+            kani::cover!(agreed > MAX_LAYOUT_VOTERS);
+            kani::cover!(agreed < voting);
+        } else {
+            kani::cover!(agreed > 0);
+        }
     }
 
     /// `may_start_on_layout` runs exactly on version 1 of the first generation

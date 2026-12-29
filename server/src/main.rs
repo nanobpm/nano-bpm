@@ -28,6 +28,7 @@ macro_rules! page_or_400 {
 mod archive_target;
 mod backlog_shed;
 mod base_copy_trigger;
+mod boot_redelivery;
 mod capability_latches;
 mod config_file;
 #[cfg(feature = "console")]
@@ -43,7 +44,9 @@ mod instance_collection;
 #[cfg(test)]
 mod instance_collection_tests;
 mod instance_statistics;
+mod journal_compaction;
 mod keep_alive;
+mod layout_group;
 #[cfg(any(test, feature = "console"))]
 mod owner_incident_lookup;
 #[cfg(test)]
@@ -2323,9 +2326,14 @@ type DurableHandoffReceivers = std::collections::HashMap<
     ),
 >;
 
+/// A closure a test seam runs once.
+#[cfg(test)]
+type TestHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
+    pub(crate) layout_group: layout_group::Slot,
     /// The engine enforcement setting and whether it is in force here (#4092).
     pub(crate) engine_enforcement: Arc<engine_enforcement::Status>,
     /// Leader-side outcomes of forwarded evaluations by forward id (#3692).
@@ -2621,6 +2629,10 @@ pub struct ServerImpl {
     /// production `deleteHistory` path's use of the fence is pinned.
     #[cfg(test)]
     owned_partitions_raft_fence_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test seam (#4706 review): runs once, on the engine thread, inside the next
+    /// feature probe an engine starts ([`Self::required_cluster_features`]).
+    #[cfg(test)]
+    feature_probe_hook: Arc<std::sync::Mutex<Option<TestHook>>>,
     /// Test seam (#3626 review): when set, [`Self::owned_partitions_raft_fence`]
     /// never completes, modelling a stalled owner, so the statistics deadline
     /// over the clustered fact-collection wait is pinned.
@@ -3668,6 +3680,7 @@ impl ServerImpl {
         );
         let server = Self {
             engine,
+            layout_group: Arc::default(),
             engine_enforcement: Arc::default(),
             forwarded_evaluations: Arc::default(),
             store,
@@ -3715,6 +3728,8 @@ impl ServerImpl {
             )),
             #[cfg(test)]
             owned_partitions_raft_fence_fault: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            feature_probe_hook: Arc::default(),
             #[cfg(test)]
             owned_partitions_raft_fence_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -5009,18 +5024,27 @@ impl ServerImpl {
         // #1933: inflate + parse runs on the blocking pool for large payloads so
         // the codec CPU never stalls the async workers other partitions'
         // replication needs; the stage timings attribute deadline misses.
-        let decode_timer = crate::metrics::RaftRpcStageTimer::start("follower", "decode");
-        let req = decode_timer.finish(
-            crate::raft_net::decode_request_offloaded(rpc.to_owned(), zip)
-                .await
-                .map_err(|e| (400u16, format!("malformed raft rpc: {e}"))),
-        )?;
+        // #4706 review: a large payload takes its slot before it queues there,
+        // and keeps it until the core has answered.
         let part = self.raft.get(partition).ok_or_else(|| {
             (
                 404u16,
                 format!("no raft group for partition {partition} on this node"),
             )
         })?;
+        let decode_timer = crate::metrics::RaftRpcStageTimer::start("follower", "decode");
+        let (req, _large_slot) =
+            decode_timer.finish(part.decode_inbound(rpc, zip).await.map_err(|e| match e {
+                crate::raft_net::DecodeError::Refused => (
+                    503u16,
+                    "too many large inbound raft rpcs are outstanding".to_string(),
+                ),
+                crate::raft_net::DecodeError::Malformed(e) => {
+                    (400u16, format!("malformed raft rpc: {e}"))
+                }
+            }))?;
+        // #4706 review: before anything queues on the core, and until it answers.
+        let _slot = part.admit_inbound(&req).map_err(|e| (503u16, e))?;
         // #1661: lenient state can reach this node over the wire, and a later
         // leadership change could ship it onward (AppendEntries or, once the
         // enabling entry is compacted, InstallSnapshot) before the periodic
@@ -5853,25 +5877,6 @@ fn build_server(
     server
 }
 
-/// Ships partition `pid`'s boot-staged unacknowledged tail (#2634) through its
-/// projection `sink`. Called by the exporter thread before it consumes its
-/// first live batch, so the tail precedes every new batch in log order. Like a
-/// live batch, the tail is never dropped: a failing export (e.g. the remote
-/// sink unavailable) is retried with capped backoff. Returns the export's
-/// outcome; the caller applies its in-flight delta and retires its terminal
-/// keys exactly as for a live batch.
-///
-/// Must run on a plain OS thread (the exporter thread): the HTTP transport
-/// hands batches over with `blocking_send`, which panics in an async context.
-fn redeliver_boot_tail(
-    pid: u64,
-    base: Option<u64>,
-    tail: Vec<Event>,
-    sink: &dyn ProjectionSink,
-) -> ExportOutcome {
-    redeliver_boot_tail_windowed(pid, base, tail, sink, BOOT_TAIL_WINDOW)
-}
-
 /// The absolute journal position before the first event of a drained run of
 /// exporter batches (#3611), derived from the positions the journal stamped
 /// (`(event count, end position)` per batch, in order). `None` when no batch
@@ -5891,105 +5896,6 @@ fn export_batch_base(batches: impl IntoIterator<Item = (u64, Option<u64>)>) -> O
         }
     }
     base
-}
-
-/// Upper bound on events handed to one `sink.export` call during boot-tail
-/// redelivery (#2634 review): the remote sink serializes a whole export call
-/// before sending its first chunk, so exporting an arbitrarily large tail at
-/// once would hold a second, serialized copy of the entire backlog in memory.
-/// Windows keep that copy bounded and let consumed events be freed as
-/// delivery progresses.
-const BOOT_TAIL_WINDOW: usize = 1024;
-
-/// `base` is the journal position before the tail's first event, when known
-/// (#3611); each window is exported at its own position.
-///
-/// A window never ends inside a Raft entry: the record that closes the entry
-/// carries the instant that dates its events (#4603), so a window grows to the
-/// end of its last entry.
-fn redeliver_boot_tail_windowed(
-    pid: u64,
-    mut base: Option<u64>,
-    tail: Vec<Event>,
-    sink: &dyn ProjectionSink,
-    window: usize,
-) -> ExportOutcome {
-    let mut total = ExportOutcome {
-        terminal_keys: Vec::new(),
-        inflight_delta: 0,
-    };
-    if tail.is_empty() {
-        return total;
-    }
-    let window = window.max(1);
-    // A VecDeque drains its front in O(window) without relocating the
-    // untouched suffix (a Vec front-drain would make redelivery quadratic).
-    // `From<Vec>` reuses the allocation, so the conversion is O(1).
-    let mut tail: std::collections::VecDeque<Event> = tail.into();
-    tracing::info!(
-        partition = pid,
-        events = tail.len(),
-        window,
-        "read-model exporter: re-shipping the unacknowledged journal tail through the remote sink"
-    );
-    let mut entries_left = true;
-    while !tail.is_empty() {
-        let mut n = window.min(tail.len());
-        if entries_left {
-            let end = tail
-                .iter()
-                .skip(n - 1)
-                .position(|e| matches!(e, Event::RaftEntryApplied { .. }));
-            match end {
-                Some(more) => n += more,
-                // Not looked for again: a tail without entries stays linear.
-                None => entries_left = false,
-            }
-        }
-        // Take the next window in log order and release it from the tail.
-        let batch: Vec<Event> = tail.drain(..n).collect();
-        if let Some(target) = boot_tail_shrink_target(tail.len(), tail.capacity()) {
-            tail.shrink_to(target);
-        }
-        let refs: Vec<&Event> = batch.iter().collect();
-        let window_base = base;
-        base = base.map(|b| b.saturating_add(n as u64));
-        let outcome = retry_until_ok(
-            || sink.export_at(window_base, &refs),
-            |attempt, e| {
-                crate::metrics::record_read_model_export_retry();
-                if attempt == 1 || attempt.is_multiple_of(64) {
-                    tracing::warn!(
-                        partition = pid,
-                        attempt,
-                        "read-model boot-tail redelivery failed ({e}); retrying \
-                         (the tail is never dropped)"
-                    );
-                }
-            },
-            std::thread::sleep,
-        );
-        total.inflight_delta = total.inflight_delta.saturating_add(outcome.inflight_delta);
-        total.terminal_keys.extend(outcome.terminal_keys);
-    }
-    total
-}
-
-/// Shrink policy for the draining boot tail (#2756). Shrinking to `2 * len`
-/// on every window reallocated and copied the whole remaining suffix each
-/// time (capacity `2 * old_len` always exceeds `2 * new_len`), making
-/// redelivery of a large tail quadratic in copies. Instead shrink only once
-/// the live length falls to a quarter of the capacity, halving it: each
-/// shrink copies at most a quarter of the previous buffer, so the total copy
-/// work over the whole drain is bounded by the tail length while freed
-/// memory is still returned geometrically.
-fn boot_tail_shrink_target(len: usize, capacity: usize) -> Option<usize> {
-    if len <= capacity / 4 {
-        let target = len.saturating_mul(2);
-        (target < capacity).then_some(target)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -6340,7 +6246,7 @@ fn spawn_exporter(
                 // #3611: the gate may split the boot tail around a held
                 // suffix, so its journal position is not carried here; the
                 // tail continues the sink's cursor.
-                let boot = redeliver_boot_tail(partition, None, tail, store.as_ref());
+                let boot = boot_redelivery::redeliver_boot_tail(partition, None, tail, store.as_ref());
                 let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
                 if delta != 0 {
                     apply_inflight(&inflight, inflight_fence.as_deref(), delta);
@@ -11908,9 +11814,8 @@ impl ServerImpl {
         if result.is_none()
             && let Some(node) = self.read_route(key)
         {
-            let (status, body) = self
-                .forward_get(node, crate::falcon::ReadKind::ProcessInstance, key)
-                .await;
+            // The owner, or a survivor while it is unreachable (#4165, #4616).
+            let (status, body) = self.forward_instance_get(node, key).await;
             return Ok(match (status, body) {
                 (200, Some(b)) => match decode_peer_body::<models::ProcessInstanceResult>(b) {
                     Ok(r) if !visible.admits(&r.process_definition_id) => forbidden(),
@@ -11925,36 +11830,15 @@ impl ServerImpl {
                         format!("No process instance with key {key}."),
                     ))
                 }
-                (s, _) => match self.process_instance_from_replica(key).await {
-                    // #2704: the replica row is authorized like a local one.
-                    Some(chain) if !visible.admits(&chain[0].process_definition_id) => forbidden(),
-                    // The projecting owner is unreachable (a failover, #4165):
-                    // serve the instance from this node's Raft replica engine.
-                    // Ancestors come from the same replica engine (the read
-                    // model has none of the partition's rows), falling back to
-                    // the local store for a cross-partition parent.
-                    Some(chain) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
-                        process_instance_result(
-                            &chain[0],
-                            &readstore::RootResolver::new(|k| {
-                                chain
-                                    .iter()
-                                    .find(|r| r.key == k)
-                                    .cloned()
-                                    .or_else(|| self.store.process_instance(k))
-                            }),
-                        ),
-                    ),
-                    // No replica copy to answer from: the instance may exist on
-                    // the unreachable owner, so the answer is a retryable 503
-                    // (lifted from the 500 variant by `engine_forbidden::guard`).
-                    None => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                            ProblemKind::Unavailable,
-                            format!("peer node {node} returned status {s}"),
-                        ))
-                    }
-                },
+                // No member could answer: the instance may exist on the
+                // unreachable owner, so the answer is a retryable 503
+                // (lifted from the 500 variant by `engine_forbidden::guard`).
+                (s, _) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Unavailable,
+                        format!("peer node {node} returned status {s}"),
+                    ))
+                }
             });
         }
         // #3732: a local miss on a promoted partition asks its engine.
@@ -12388,7 +12272,7 @@ impl ServerImpl {
             return false;
         }
         matches!(
-            tokio::time::timeout(budget, part.raft.ensure_linearizable()).await,
+            tokio::time::timeout(budget, part.ensure_linearizable()).await,
             Ok(Ok(_))
         )
     }
@@ -15719,6 +15603,8 @@ impl ServerImpl {
     /// re-elected (#2130). A follower owner keeps projecting the committed
     /// entries it applies, so its read model stays current; while the owner
     /// is down the forward fails rather than claiming the instance is absent.
+    /// A process-instance read then falls back to the surviving members
+    /// ([`Self::forward_instance_get`]).
     /// The one exception is a manually promoted observer (#3732), which
     /// projects every partition it leads into its own shard
     /// ([`Self::projects_promoted_partition`]).
@@ -20898,11 +20784,8 @@ impl ServerImpl {
                 return !self.deploys_through_raft();
             };
             matches!(
-                tokio::time::timeout(
-                    DEPLOYMENT_LOG_BARRIER_TIMEOUT,
-                    part.raft.ensure_linearizable()
-                )
-                .await,
+                tokio::time::timeout(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable())
+                    .await,
                 Ok(Ok(_))
             )
         };
@@ -20999,8 +20882,8 @@ impl ServerImpl {
             Ok(Ok(())) => Ok(()),
             Ok(Err(())) => Err((
                 503,
-                "the read model cannot confirm its projection (exporter stopped or partition \
-                 engine unavailable); retry later"
+                "the read model cannot confirm its projection (exporter stopped or \
+                 hard-paused, or partition engine unavailable); retry later"
                     .to_string(),
             )),
             Err(_) => Err((
@@ -21152,7 +21035,7 @@ impl ServerImpl {
         if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
             return Err(format!("this node does not lead partition {partition}"));
         }
-        match tokio::time::timeout(budget, part.raft.get_read_log_id()).await {
+        match tokio::time::timeout(budget, part.read_log_id()).await {
             Ok(Ok((read_log_id, _applied))) => {
                 // The lineage the index belongs to (#3479 review): the
                 // asking follower compares it with its own, so an index from
@@ -29442,8 +29325,9 @@ impl ServerImpl {
     /// recorded the v2 latch (its log then carries v2 ack output).
     ///
     /// `None` = UNKNOWN: some partition's engine actor is dead or did not answer
-    /// within [`ENGINE_HEALTH_PROBE_BOUND`]. The probe is bounded and uses
-    /// `try_with` (never the panicking `with`), because it runs on the
+    /// within [`ENGINE_HEALTH_PROBE_BOUND`], or too many abandoned probes are
+    /// still queued on it (#4706 review). The probe is bounded and uses
+    /// `try_probe_within` (never the panicking `with`), because it runs on the
     /// partition-recovery path (`raft_transport_for_start`) BEFORE a failed
     /// actor is replaced — a panic there would unwind the recovery supervisor,
     /// a wedged actor would block it. Callers that admit peers must fail closed
@@ -29536,9 +29420,17 @@ impl ServerImpl {
                 unknown = true;
                 continue;
             }
-            match tokio::time::timeout(
-                ENGINE_HEALTH_PROBE_BOUND,
-                handle.try_with(|journal| {
+            #[cfg(test)]
+            let hook = Arc::clone(&self.feature_probe_hook);
+            match handle
+                .try_probe_within(ENGINE_HEALTH_PROBE_BOUND, move |journal| {
+                    #[cfg(test)]
+                    {
+                        let hook = hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
                     let engine = journal.engine();
                     let flags = [
                         engine.replicated_lenient_completion(),
@@ -29680,11 +29572,10 @@ impl ServerImpl {
                         activated,
                         unknown_activated,
                     )
-                }),
-            )
-            .await
+                })
+                .await
             {
-                Ok(Some((flags, caps, latched, unknown_activated))) => {
+                Some((flags, caps, latched, unknown_activated)) => {
                     if unknown_activated {
                         unknown = true;
                     }
@@ -29710,7 +29601,7 @@ impl ServerImpl {
                         }
                     }
                 }
-                Ok(None) | Err(_) => unknown = true,
+                None => unknown = true,
             }
         }
         // The order is canonical (FEATURES order) regardless of discovery order.
@@ -31120,11 +31011,7 @@ impl ServerImpl {
             return false;
         };
         matches!(
-            tokio::time::timeout(
-                DEPLOYMENT_LOG_BARRIER_TIMEOUT,
-                part.raft.ensure_linearizable()
-            )
-            .await,
+            tokio::time::timeout(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable()).await,
             Ok(Ok(_))
         )
     }
@@ -35473,7 +35360,9 @@ impl ServerImpl {
         // Each hop resolves through its key's owner (#3206 review): a call
         // activity's parent can live on another partition, so a local-only
         // walk would 404 or truncate the chain on a cluster.
-        let first = match self.call_hierarchy_node(key).await {
+        // #4706 review: an owner that failed one hop is not waited on again.
+        let mut owners_down = std::collections::BTreeSet::new();
+        let first = match self.call_hierarchy_node(key, &mut owners_down).await {
             Ok(Some(node)) => node,
             Ok(None) => {
                 return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
@@ -35497,7 +35386,7 @@ impl ServerImpl {
             if chain.iter().any(|n| n.key == parent_key) {
                 break;
             }
-            match self.call_hierarchy_node(parent_key).await {
+            match self.call_hierarchy_node(parent_key, &mut owners_down).await {
                 Ok(Some(parent)) if !visible.admits(&parent.process_definition_id) => break,
                 Ok(Some(parent)) => chain.push(parent),
                 // A parent whose history is gone ends the chain at the
@@ -35531,11 +35420,17 @@ impl ServerImpl {
 
     /// One call-hierarchy hop (#3206 review): `key`'s instance from this
     /// node's read model, or from its owner's ([`Self::read_route`]) over the
-    /// existing `GetByKey { ProcessInstance }` read. `Ok(None)` = unknown
+    /// existing `GetByKey { ProcessInstance }` read, or a survivor's fenced
+    /// answer: a lagging row could name the process the instance migrated
+    /// away from, and so expose the chain (#4706 review). `Ok(None)` = unknown
     /// instance; `Err` = the owner could not answer (never shown as absent).
     /// Definitions are replicated to every node, so the gateway resolves the
     /// definition name itself.
-    async fn call_hierarchy_node(&self, key: u64) -> Result<Option<CallHierarchyNode>, String> {
+    async fn call_hierarchy_node(
+        &self,
+        key: u64,
+        owners_down: &mut std::collections::BTreeSet<u32>,
+    ) -> Result<Option<CallHierarchyNode>, String> {
         let Some(owner) = self.read_route(key) else {
             return Ok(self
                 .store
@@ -35548,7 +35443,7 @@ impl ServerImpl {
                 }));
         };
         let (status, body) = self
-            .forward_get(owner, crate::falcon::ReadKind::ProcessInstance, key)
+            .forward_instance_get_with(owner, key, owners_down, replica_read::LegacyLeader::Refused)
             .await;
         call_hierarchy_node_from_owner(owner, status, body)
     }
@@ -42727,9 +42622,11 @@ async fn main() {
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
     // Another member's directory (ADR 0076), the read model's included, is
     // refused before anything below opens or changes a file in it.
+    let mut layout_start = None;
     if let Some(root) = journal_path.as_deref().and_then(Path::parent) {
         let topology = topology_from_env_or_refuse(partition_count_from_env() as u64);
-        node_identity::check_or_record(root, &data_dirs, &topology)
+        let (stores, mode) = ([journal, db], replication_mode_from_env());
+        layout_start = layout_group::check_data_dirs(root, &data_dirs, &stores, &topology, mode)
             .unwrap_or_else(|e| refuse_to_start(&e));
     }
     // Not before those checks: they refuse a node whose documents are gone.
@@ -43285,16 +43182,18 @@ async fn main() {
                         // as well as the snapshot.
                         // ...and by a standby's segment hold (#4331), which
                         // releases itself past its byte budget.
-                        let watermark = covered
-                            .min(store.compaction_watermark())
-                            .min(standby::compaction_floor(&shared));
+                        let bound = covered.min(standby::compaction_floor(&shared));
                         // Compaction archives (decodes + deflates) whole sealed
                         // segments: blocking file I/O that can run for minutes
                         // under a large backlog, so it runs on the blocking pool,
                         // never on an async runtime worker (#3270).
+                        // So does the sync that makes the read model's position
+                        // durable first (#4694).
                         let compact_shared = Arc::clone(&shared);
+                        let compact_store = store.clone();
                         let (removed, pruned) = tokio::task::spawn_blocking(move || {
-                            let removed = seglog::compact(&compact_shared, watermark);
+                            let removed =
+                                journal_compaction::compact(&compact_shared, &compact_store, bound);
                             // Prune the cold archive one generation back now that
                             // a fresh in-format snapshot is durable. Bounded disk:
                             // net cold size ≈ one generation.
@@ -43309,7 +43208,7 @@ async fn main() {
                         });
                         if removed > 0 {
                             tracing::debug!(
-                                "journal compaction removed {removed} sealed segment(s) (watermark {watermark})"
+                                "journal compaction removed {removed} sealed segment(s) (covered {covered})"
                             );
                         }
                         if pruned > 0 {
@@ -43537,16 +43436,6 @@ async fn main() {
                             // one needs the prefix the new one covers (#4066).
                             continue;
                         }
-                        let exported = store.exported_watermarks(num_partitions as usize);
-                        // Compaction may delete a sealed segment only once every
-                        // partition has projected it (read model) AND, in lean mode,
-                        // its variables are durable in the var store — hence the
-                        // per-partition min of the two watermarks.
-                        let gate: Vec<u64> = exported
-                            .iter()
-                            .zip(var_position.iter())
-                            .map(|(e, v)| (*e).min(*v))
-                            .collect();
                         // Prune the shared cold journal archive one generation back
                         // now that a fresh in-format combined snapshot is durable,
                         // then advance the window. The floor is the previous tick's
@@ -43557,10 +43446,14 @@ async fn main() {
                         // Both are blocking file I/O (archiving deflates whole
                         // segments), so they run on the blocking pool (#3270).
                         let compact_shared = Arc::clone(&shared);
-                        let compact_covered = covered.clone();
+                        let compact_store = store.clone();
                         let (removed, pruned) = tokio::task::spawn_blocking(move || {
-                            let removed =
-                                seglog::compact_multi(&compact_shared, &compact_covered, &gate);
+                            let removed = journal_compaction::compact_multi(
+                                &compact_shared,
+                                &compact_store,
+                                &covered,
+                                &var_position,
+                            );
                             let pruned =
                                 seglog::prune_cold_archive(&compact_shared.dir, prev_floor);
                             (removed, pruned)
@@ -43574,7 +43467,7 @@ async fn main() {
                         });
                         if removed > 0 {
                             tracing::debug!(
-                                "multi-partition journal compaction removed {removed} sealed segment(s) (exported {exported:?})"
+                                "multi-partition journal compaction removed {removed} sealed segment(s)"
                             );
                         }
                         if pruned > 0 {
@@ -43774,6 +43667,7 @@ async fn main() {
     // Env-gated (NANOBPMN_RAFT): bring up this node's per-partition Raft groups
     // over the Falcon protocol and form the ones it leads. No-op by default.
     server.spawn_raft_bootstrap();
+    server.start_layout_group(layout_start);
 
     // #933: re-arm the process-local `retryBackOff` wakes a restart dropped.
     // The deadline is journaled on the `JobFailed` event (so replay restores
@@ -43999,6 +43893,7 @@ async fn main() {
     let mcp_server = server.clone();
     let alias_server = server.clone();
     let engine_enforcement_status = std::sync::Arc::clone(&server.engine_enforcement);
+    let layout_router = layout_group::router(server.layout_group.clone());
     // The console's read-only MCP processes view (issue #1612) reads the same
     // tool catalog the `/mcp/processes` server lists.
     #[cfg(feature = "console")]
@@ -44009,6 +43904,7 @@ async fn main() {
         voter_route::ReadRouted::new(server),
     )
     .merge(cs_router)
+    .merge(layout_router)
     .merge(default_tenant_public_alias_router(alias_server))
     .route(
         "/debug/raft",

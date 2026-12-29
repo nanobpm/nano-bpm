@@ -20,6 +20,7 @@ use crate::state::{self, Key, ProcessInstanceState, State};
 
 mod ack_outcome;
 mod adhoc;
+mod adhoc_completion;
 mod adhoc_tool_boundary;
 mod agent_behavior;
 mod agent_instance;
@@ -86,7 +87,9 @@ mod timers_catch;
 #[cfg(any(test, kani))]
 mod token_flow;
 mod user_task;
-pub use adhoc::{adhoc_inner_instance_id, ADHOC_INNER_INSTANCE_ID_POSTFIX};
+pub use adhoc::{
+    adhoc_inner_instance_id, ADHOC_COMPLETION_WAIT_CAPABILITY, ADHOC_INNER_INSTANCE_ID_POSTFIX,
+};
 use api::job_activatable;
 pub use api::{ActivatedJob, ColdTopology, NoColdTopology};
 use call_activity::MAX_CALL_ACTIVITY_DEPTH;
@@ -542,6 +545,12 @@ pub struct Engine {
     /// replicated host turns it off, so its replicas switch only on the
     /// generic latch. Host-set, never persisted.
     scope_teardown_stage_cleanup: bool,
+    /// Whether every ad-hoc container waits for its running tools before it
+    /// completes (#4779) although the partition did not activate
+    /// [`ADHOC_COMPLETION_WAIT_CAPABILITY`]. On by default; a replicated host
+    /// turns it off, so its replicas switch only on the generic latch.
+    /// Host-set, never persisted.
+    adhoc_completion_waits: bool,
     /// Whether a modification releases the ad-hoc tools it terminates (#4761)
     /// although the partition did not activate
     /// [`ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY`]. On by default; a

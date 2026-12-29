@@ -464,7 +464,8 @@ async fn an_active_search_reads_the_active_rows_and_reports_its_cost() {
 
 /// An `ACTIVE` search filtered by `incidentKey` still narrows the fallback to
 /// the state index: the fallback has no incident-key pushdown, so suppressing
-/// the state there would read the whole completed history.
+/// the state there would read the whole completed history. A pinned instance
+/// narrows it too (#4182): one instance can have a long history.
 #[test]
 fn fallback_pushes_state_with_an_incident_key() {
     let f: models::ElementInstanceFilter =
@@ -476,5 +477,124 @@ fn fallback_pushes_state_with_an_incident_key() {
     let pinned: models::ElementInstanceFilter =
         serde_json::from_value(serde_json::json!({"state": "ACTIVE", "processInstanceKey": "7"}))
             .unwrap();
-    assert_eq!(fallback_pushdown(Some(&pinned)).element_states, None);
+    assert_eq!(
+        fallback_pushdown(Some(&pinned)).element_states,
+        Some(vec![nanobpmn_read_model::ElementInstanceState::Active])
+    );
+}
+
+/// One instance with `history` completed elements and one active one.
+fn instance_with_history(history: u64) -> ServerImpl {
+    let server = ServerImpl::default();
+    let mut events = vec![Event::ProcessInstanceCreated {
+        instance_key: 7,
+        process_id: "p".to_string(),
+        variables: std::collections::BTreeMap::new(),
+        created_at: 0,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 0,
+        version: 0,
+        parent_process_instance_key: None,
+        parent_element_instance_key: None,
+    }];
+    for k in 0..=history {
+        let element_id = if k == history { "last" } else { "loop" };
+        events.push(Event::ElementActivated {
+            instance_key: 7,
+            element_instance_key: 100 + k,
+            element_id: element_id.into(),
+            scope: 0,
+        });
+        if k < history {
+            events.push(Event::ElementCompleted {
+                instance_key: 7,
+                element_instance_key: 100 + k,
+                element_id: element_id.into(),
+            });
+        }
+    }
+    server.store.shards()[0]
+        .1
+        .export(&events.iter().collect::<Vec<_>>())
+        .unwrap();
+    server
+}
+
+/// #4182: `processInstanceKey` with an `elementId` equality or a `state` costs
+/// its matches, not the instance's history, on the predicates the REST request
+/// itself compiles to, on the layer and on the in-memory fallback alike.
+#[tokio::test]
+async fn instance_pair_searches_do_not_scale_with_the_instance_history() {
+    let cases = [
+        (serde_json::json!({"elementId": "none"}), 0),
+        (serde_json::json!({"elementId": {"$eq": "none"}}), 0),
+        (serde_json::json!({"elementId": {"$eq": "last"}}), 1),
+        (
+            serde_json::json!({"elementId": {"$in": ["last", "none"]}}),
+            1,
+        ),
+        (serde_json::json!({"elementId": {"$in": []}}), 0),
+        // The part SQL does not take still filters.
+        (
+            serde_json::json!({"elementId": {"$eq": "last", "$like": "x*"}}),
+            0,
+        ),
+        (
+            serde_json::json!({"elementId": "last", "state": "COMPLETED"}),
+            0,
+        ),
+        (serde_json::json!({"state": "ACTIVE"}), 1),
+        (serde_json::json!({"state": "TERMINATED"}), 0),
+        (
+            serde_json::json!({"state": "ACTIVE", "hasIncident": false}),
+            1,
+        ),
+        (
+            serde_json::json!({"state": "ACTIVE", "elementId": "none"}),
+            0,
+        ),
+        // The running element is no `loop`, whose history is long.
+        (
+            serde_json::json!({"state": "ACTIVE", "elementId": "loop"}),
+            0,
+        ),
+    ];
+    let small = instance_with_history(500);
+    let large = instance_with_history(2_000);
+    let mut grows = Vec::new();
+    for (mut filter, matches) in cases {
+        filter["processInstanceKey"] = "7".into();
+        let q: Option<models::ElementInstanceSearchQuery> = Some(
+            serde_json::from_value(serde_json::json!({
+                "filter": filter, "page": {"limit": 50}
+            }))
+            .unwrap(),
+        );
+        for fallback in [false, true] {
+            let mut steps = Vec::new();
+            for server in [&small, &large] {
+                let recorder = hold::WaitRecorder::new("searchElementInstances");
+                let response = super::super::recorded(&recorder, async {
+                    if fallback {
+                        server.search_element_instances_fallback(&q, &ReadScope::All)
+                    } else {
+                        server.search_element_instances_impl(&q).await
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    result_json(&response).pointer("/page/totalItems"),
+                    Some(&serde_json::json!(matches)),
+                    "{filter}"
+                );
+                steps.push(recorder.stats().unwrap().vm_steps);
+            }
+            if steps[1] > steps[0] + steps[0] / 10 {
+                grows.push(format!("fallback {fallback} {filter}: {steps:?}"));
+            }
+        }
+    }
+    assert!(grows.is_empty(), "{grows:#?}");
 }

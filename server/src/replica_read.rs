@@ -1,8 +1,45 @@
 //! By-key process-instance reads served from this node's Raft replica
-//! engine when the projecting owner is unreachable (#4165). Kept out of
+//! engine, or another member's, when the projecting owner is unreachable
+//! (#4165, #4616). Kept out of
 //! `main.rs` per the line ratchet (#3380).
 
 use crate::*;
+
+/// How long a member may take to answer an instance read for a partition whose
+/// projecting owner is unreachable, over ALL its steps: leader fence, engine
+/// lookup and promoted history (#4706 review). The asking node waits longer
+/// than this ([`survivor_probe_timeout`]), so it never gives up on an answer
+/// the member is still allowed to produce.
+pub(crate) const REPLICA_READ_BOUND: std::time::Duration = ENGINE_HEALTH_PROBE_BOUND;
+
+/// How long this node waits for another member's answer to an instance read:
+/// that member's whole budget plus the usual allowance for one peer round trip.
+fn survivor_probe_timeout() -> std::time::Duration {
+    REPLICA_READ_BOUND.saturating_add(crate::peer::fast_forward_timeout())
+}
+
+/// `answer` bounded by [`REPLICA_READ_BOUND`]; `None` once it is spent. Boxed,
+/// so the fence's debug-build poll frames stay off the caller's stack.
+async fn within_replica_read_bound<T>(answer: impl Future<Output = Option<T>>) -> Option<T> {
+    tokio::time::timeout(REPLICA_READ_BOUND, Box::pin(answer))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Whether a replica answer may do without a leader-confirmed position when
+/// the partition's live leader predates `raft-read-index-v1` and can never
+/// give one (a rolling upgrade).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyLeader {
+    /// An ACTIVE row of this node's own replica, for its own caller's direct
+    /// instance get.
+    Excused,
+    /// An answer to a peer (#4706 review): `fenced-instance-read-v1` promises
+    /// it is leader-confirmed, so an unconfirmed ACTIVE row is refused. Also a
+    /// call-hierarchy hop, whose row authorizes more than itself.
+    Refused,
+}
 
 impl ServerImpl {
     /// Instance `key` read straight from the engine of the Raft member this
@@ -13,28 +50,82 @@ impl ServerImpl {
     /// instance neither resident nor cold (e.g. evicted once terminal), a cold
     /// row is unreadable, its actor is dead, or its
     /// journal is fenced (an aborted raft entry may have left partial,
-    /// non-durable effects that recovery discards), or the row reads ACTIVE
-    /// but the member cannot confirm it past a leader-confirmed apply fence. The first row is `key`'s,
+    /// non-durable effects that recovery discards), or the member cannot
+    /// confirm it applied through a leader-confirmed position taken before
+    /// the read (whatever the row's state, #4706 review). The first row is `key`'s,
     /// followed by its ancestors held by the same engine.
     pub(crate) async fn process_instance_from_replica(
         &self,
         key: u64,
+        legacy_leader: LegacyLeader,
     ) -> Option<Vec<readstore::ProcessInstanceRow>> {
+        // #4706 review: EVERY replica answer, not only an ACTIVE one, must
+        // be at least as new as a leader-confirmed position: a lagging member
+        // could otherwise report SUSPENDED after a committed resume, or a
+        // terminal state after a committed history deletion. The fence runs
+        // BEFORE the read, so the read observes every entry committed before
+        // the request; a member that cannot confirm one answers nothing and
+        // the caller tries the next survivor (or a retryable 503).
+        let p = partition_of(key);
+        // #4706 review: the member is captured BEFORE the fence, so a
+        // receiver rebuild that installs a successor after the fence passed
+        // is caught by the identity check after the lookup: the successor's
+        // row is never accepted on the predecessor's confirmation.
+        let part = self.raft.get(p);
+        let excused = if self.raft_replicated() {
+            match Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND)).await {
+                Ok(()) => None,
+                // Rolling upgrade: see `owner_active_row_current`.
+                Err(ReadFenceError::LeaderPredatesReadIndex { led, .. })
+                    if legacy_leader == LegacyLeader::Excused =>
+                {
+                    Some(led)
+                }
+                Err(_) => return None,
+            }
+        } else {
+            None
+        };
         let chain = self
             .process_instance_lookup_from_replica(key)
             .await
             .ok()
             .flatten()?;
-        // #4503 review: the replica engine may not have applied a committed
-        // completion another member already served, so an ACTIVE answer
-        // passes the same leader-confirmed apply fence and member-validity
-        // check as the owner's ACTIVE row (#4502); otherwise no answer (503).
-        if chain[0].state == ProcessInstanceState::Active
-            && !self.owner_active_row_current(key).await
-        {
-            return None;
+        if !self.raft_replicated() {
+            return Some(chain);
         }
-        Some(chain)
+        self.fenced_replica_chain(p, &part?, key, excused, chain)
+            .await
+    }
+
+    /// The second half of
+    /// [`process_instance_from_replica`](Self::process_instance_from_replica):
+    /// whether `chain`, looked up after `part` (captured before the fence)
+    /// passed it, may be served. `part` must still be the installed, caught-up
+    /// member. Without a read index (`excused`, a leader older than
+    /// `raft-read-index-v1`) only an ACTIVE row keeps the legacy behaviour; a
+    /// non-ACTIVE row is refused so the caller asks another member (#4706
+    /// review: the catch-up latch does not prove a committed resume applied).
+    pub(crate) async fn fenced_replica_chain(
+        &self,
+        p: u64,
+        part: &Arc<crate::raft::RaftPartition>,
+        key: u64,
+        excused: Option<LedLineage>,
+        chain: Vec<readstore::ProcessInstanceRow>,
+    ) -> Option<Vec<readstore::ProcessInstanceRow>> {
+        let active = chain.first()?.state == ProcessInstanceState::Active;
+        if active {
+            // The engine re-check also proves the member was not replaced.
+            return self
+                .fenced_member_runs_instance(p, part, key, excused)
+                .await
+                .then_some(chain);
+        }
+        let replaced = self.promotion_adoption_pending(p)
+            || !self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, part));
+        replica_answer_servable(replaced, part.awaiting_leader_state(), excused.is_some())
+            .then_some(chain)
     }
 
     /// [`process_instance_from_replica`](Self::process_instance_from_replica)
@@ -82,6 +173,211 @@ impl ServerImpl {
         })
         .await
         .and_then(|r| r)
+    }
+}
+
+/// Whether a non-ACTIVE replica answer may be served (#4706 review): the
+/// member that took the leader-confirmed fence must still be the installed
+/// one, caught up, and the fence must have produced a read index (an
+/// `excused` legacy-leader pass proves nothing about a committed resume or
+/// deletion). Pure and total.
+pub(crate) fn replica_answer_servable(
+    member_replaced: bool,
+    member_awaiting_leader: bool,
+    excused: bool,
+) -> bool {
+    !member_replaced && !member_awaiting_leader && !excused
+}
+
+/// Whether a by-key forward to an instance's owner failed in transport (no
+/// link, or the request itself failed), as opposed to the owner answering a
+/// status for this one key (#4706 review). Only a transport failure marks
+/// the owner down for the rest of a multi-read request: an owner that
+/// answered 503 for one stale ACTIVE row may still answer for its parent.
+pub(crate) fn owner_down_after(reached: bool) -> bool {
+    !reached
+}
+
+/// The members a by-key instance read asks once neither the projecting
+/// `owner` nor this node (`me`) answered (#4616): every other member of the
+/// partition, its current `leader` first. Every member keeps an ended
+/// instance until the projecting member has projected it (#4517), but each
+/// reaps on its own schedule, a member of an older release evicts as it
+/// applies the completion, and one may be rebuilding or behind. So any single
+/// member may be the only one able to answer, and all are asked.
+pub(crate) fn instance_read_fallbacks(
+    members: &[u32],
+    me: u32,
+    owner: u32,
+    leader: Option<u32>,
+) -> Vec<u32> {
+    let mut nodes: Vec<u32> = members
+        .iter()
+        .copied()
+        .filter(|&n| n != me && n != owner)
+        .collect();
+    nodes.sort_by_key(|&n| Some(n) != leader);
+    nodes
+}
+
+impl ServerImpl {
+    /// A by-key process-instance read for a key this node's read model does
+    /// not hold, answered like [`forward_get`](Self::forward_get): by the
+    /// projecting `owner`, whose `200` or `404` is final. While it cannot
+    /// answer, a surviving member of the partition does: this node's own
+    /// replica engine first (#4165), then the other members' (#4616). A
+    /// member without the instance proves nothing about the owner's history,
+    /// so if none has it the owner's failure status is returned.
+    pub(crate) async fn forward_instance_get(
+        &self,
+        owner: u32,
+        key: u64,
+    ) -> (u16, Option<serde_json::Value>) {
+        self.forward_instance_get_with(
+            owner,
+            key,
+            &mut std::collections::BTreeSet::new(),
+            LegacyLeader::Excused,
+        )
+        .await
+    }
+
+    /// [`forward_instance_get`](Self::forward_instance_get) for one hop of a
+    /// multi-read request (#4706 review): an owner in `owners_down` already
+    /// failed earlier in the request, so it is not waited on again, and an
+    /// owner that fails now is added. A walk over one partition then pays the
+    /// owner's timeout once, not once per hop. `legacy_leader` says whether
+    /// this node's own replica may answer without a leader-confirmed position.
+    pub(crate) async fn forward_instance_get_with(
+        &self,
+        owner: u32,
+        key: u64,
+        owners_down: &mut std::collections::BTreeSet<u32>,
+        legacy_leader: LegacyLeader,
+    ) -> (u16, Option<serde_json::Value>) {
+        use crate::falcon::ReadKind;
+        let (status, body) = if owners_down.contains(&owner) {
+            (503, None)
+        } else {
+            let (status, body, reached) = self
+                .forward_get_reached(
+                    owner,
+                    ReadKind::ProcessInstance,
+                    key,
+                    crate::peer::fast_forward_timeout(),
+                    None,
+                )
+                .await;
+            if owner_down_after(reached) {
+                owners_down.insert(owner);
+            }
+            (status, body)
+        };
+        if matches!(status, 200 | 404) || !self.raft_replicated() {
+            return (status, body);
+        }
+        let p = partition_of(key);
+        let topology = self.engine.topology();
+        let leader = self
+            .raft
+            .get(p)
+            .and_then(|part| live_current_leader(&part.raft.metrics().borrow()))
+            .and_then(|l| u32::try_from(l).ok());
+        let nodes =
+            instance_read_fallbacks(&topology.members_of(p), topology.node_id, owner, leader);
+        // #4706 review: this node's own replica and every other survivor are
+        // asked concurrently, so neither a slow local fence nor a stalled
+        // peer can spend the client's deadline before the member that holds
+        // the instance answers; every probe is bounded, so the fallback
+        // costs one timeout, not one each. A member proves its row fresh
+        // before it answers, so it is given its whole read budget rather
+        // than the shorter fast-forward timeout. Only a 200 counts. A
+        // member of an older release is not asked: a promoted observer there
+        // answers from a projection that may lag a committed resume.
+        use futures_util::future::Either;
+        use nano_falcon_protocol::cluster_join::FEATURE_FENCED_INSTANCE_READ;
+        let mut probes: futures_util::stream::FuturesUnordered<_> = std::iter::once(Either::Left(
+            within_replica_read_bound(self.replica_instance_body(key, legacy_leader)),
+        ))
+        .chain(nodes.into_iter().map(|node| {
+            Either::Right(async move {
+                match self
+                    .forward_get_reached(
+                        node,
+                        ReadKind::ProcessInstance,
+                        key,
+                        survivor_probe_timeout(),
+                        Some(FEATURE_FENCED_INSTANCE_READ),
+                    )
+                    .await
+                {
+                    (200, Some(found), _) => Some(found),
+                    _ => None,
+                }
+            })
+        }))
+        .collect();
+        while let Some(answer) = futures_util::StreamExt::next(&mut probes).await {
+            if let Some(found) = answer {
+                return (200, Some(found));
+            }
+        }
+        (status, body)
+    }
+
+    /// [`forward_get`](Self::forward_get), waiting at most `timeout` for the
+    /// answer, that also tells whether `node` was reached (it answered a
+    /// status) or the transport failed. A node that does not advertise
+    /// `requires` is not asked; that counts as a `503` it answered.
+    async fn forward_get_reached(
+        &self,
+        node: u32,
+        kind: crate::falcon::ReadKind,
+        key: u64,
+        timeout: std::time::Duration,
+        requires: Option<&str>,
+    ) -> (u16, Option<serde_json::Value>, bool) {
+        match self.peer_link(node).await {
+            Ok(link) if requires.is_some_and(|f| !link.supports(f)) => (503, None, true),
+            Ok(link) => match link.get_by_key_within(kind, key, timeout).await {
+                Ok(r) => (r.status, r.body, true),
+                Err(e) => (e.http_status(), None, false),
+            },
+            Err((s, _)) => (s, None, false),
+        }
+    }
+
+    /// `key`'s instance from this node's replica engine, as the wire entity a
+    /// `GetByKey { ProcessInstance }` answer carries.
+    async fn replica_instance_body(
+        &self,
+        key: u64,
+        legacy_leader: LegacyLeader,
+    ) -> Option<serde_json::Value> {
+        let chain = self
+            .process_instance_from_replica(key, legacy_leader)
+            .await?;
+        serde_json::to_value(self.replica_instance_result(&chain)).ok()
+    }
+
+    /// The REST entity of `chain[0]`, a non-empty replica row chain. Ancestors
+    /// come from the same replica engine (the read model has none of the
+    /// partition's rows), falling back to the local store for a
+    /// cross-partition parent.
+    pub(crate) fn replica_instance_result(
+        &self,
+        chain: &[readstore::ProcessInstanceRow],
+    ) -> models::ProcessInstanceResult {
+        process_instance_result(
+            &chain[0],
+            &readstore::RootResolver::new(|k| {
+                chain
+                    .iter()
+                    .find(|r| r.key == k)
+                    .cloned()
+                    .or_else(|| self.store.process_instance(k))
+            }),
+        )
     }
 }
 
@@ -190,13 +486,31 @@ impl ServerImpl {
     /// read-model answer of [`read_by_key_local`](Self::read_by_key_local),
     /// except that an instance row reading ACTIVE the Raft member's engine
     /// does not confirm is answered `503` instead (#4502, see
-    /// [`owner_active_row_servable`]).
+    /// [`owner_active_row_servable`]). For a partition this node does not own
+    /// it answers an instance read from its replica engine, then from its
+    /// promoted history ([`promoted_history_body`](Self::promoted_history_body)):
+    /// a peer asks that while the owner is unreachable (#4616). A miss there is `503`, not
+    /// `404`: only the owner can tell that the instance does not exist.
     pub(crate) async fn read_by_key_owner(
         &self,
         kind: crate::falcon::ReadKind,
         key: u64,
     ) -> (u16, Option<serde_json::Value>) {
         use crate::falcon::ReadKind;
+        // #4706 review: a promoted shard's row is never served as it stands
+        // for a partition this node does not own: its exporter may lag the
+        // engine, or the shard may be a former leader's. The fenced engine
+        // answers, then proven promoted history for an evicted instance.
+        if kind == ReadKind::ProcessInstance && self.remote_owner_of(key).is_some() {
+            let found = within_replica_read_bound(async {
+                match self.replica_instance_body(key, LegacyLeader::Refused).await {
+                    Some(found) => Some(found),
+                    None => self.promoted_history_body(key).await,
+                }
+            })
+            .await;
+            return found.map_or((503, None), |b| (200, Some(b)));
+        }
         let (status, body) = self.read_by_key_local(kind, key);
         let instance_read = matches!(
             kind,
@@ -350,7 +664,7 @@ impl ServerImpl {
         if leader == Some(me) {
             let before = self.local_read_lineage(&part, p);
             let adopting_before = self.promotion_adoption_pending(p);
-            match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
+            match tokio::time::timeout(timeout, part.ensure_linearizable()).await {
                 Ok(Ok(_)) => {
                     // #3479 review: the barrier only proves this group's
                     // own log. A promotion adopted (or a rebuild) around
@@ -484,7 +798,9 @@ impl ServerImpl {
 /// One engine-actor turn on `handle`, bounded by
 /// [`ENGINE_HEALTH_PROBE_BOUND`] for BOTH lifecycle acquisition and dispatch,
 /// cancel-before-start (#3732 review): a job that times out never runs later.
-/// `Err` when the lifecycle is busy, or the actor is gone or stalled.
+/// `Err` when the lifecycle is busy, or the actor is gone, stalled or already
+/// has [`MAX_QUEUED_BOUNDED_JOBS`](crate::deepthi::MAX_QUEUED_BOUNDED_JOBS)
+/// such turns queued.
 pub(crate) async fn bounded_engine_turn<R, F>(handle: &DeepthiHandle, f: F) -> Result<R, String>
 where
     F: FnOnce(&mut Journal) -> R + Send + 'static,
