@@ -529,7 +529,12 @@ impl Engine {
                 self.emit(log, event);
             }
             let members = self.event_subprocess_scope_members(instance_key, scope_eik);
+            // Read before the teardown drops the state it is derived from.
+            let interruption = self.adhoc_interruption_events(instance_key, scope_eik);
             for event in self.element_teardown_events(instance_key, &members, None) {
+                self.emit(log, event);
+            }
+            for event in interruption {
                 self.emit(log, event);
             }
             // A still-queued activation inside a torn-down nested scope must
@@ -549,6 +554,12 @@ impl Engine {
                     Step::Activate { instance_key: ik, scope, .. }
                     | Step::ActivateSeededJoin { instance_key: ik, scope, .. }
                         if *ik == instance_key && *scope == scope_eik
+                ) || matches!(
+                    &step,
+                    Step::ActivateAdHocTool { instance_key: ik, container_key, .. }
+                    | Step::ReleaseAdHocTool { instance_key: ik, container_key, .. }
+                    | Step::CompleteAdHoc { instance_key: ik, container_key, .. }
+                        if *ik == instance_key && *container_key == scope_eik
                 );
                 if in_host {
                     for event in self.revoke_dropped_join_arrival(&step) {

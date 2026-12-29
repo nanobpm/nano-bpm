@@ -1,11 +1,11 @@
-//! The ad-hoc container completion decisions as pure kernels (#4779): what a
-//! drained container does next, and whether a natural completion must wait.
+//! The ad-hoc container completion decisions as pure kernels: what a drained
+//! container does next, whether a natural completion must wait (#4779), and
+//! when a container that hosts an event sub-process may complete (#4717).
 //!
 //! This module is the *decision* half; the *gathering* half (reading the
-//! container's record, jobs, incidents and the wait's activation) stays in
-//! `Engine::adhoc_drained_step` and `Engine::adhoc_waits_for_tools`. Keep it
-//! dependency-free and in the subset Aeneas extracts (see AGENTS.md, "Write
-//! Provable Code").
+//! container's record, children, jobs, incidents and the wait's activation)
+//! stays in the `Engine` methods of `adhoc.rs`. Keep it dependency-free and in
+//! the subset Aeneas extracts (see AGENTS.md, "Write Provable Code").
 
 /// What a container does once every tool of its turn has drained.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,6 +48,53 @@ pub(crate) fn waits_for_tools(
     blocked_by_incident: bool,
 ) -> bool {
     paths_open || (wait_active && tools_active) || (tracked && blocked_by_incident)
+}
+
+/// What may still drive a container that hosts an event sub-process.
+///
+/// Every fact but `fulfilled` only ever holds the container open, so a caller
+/// may stop gathering once the facts it has (the others `false`) say it waits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct HostFacts {
+    /// The completion condition was met: no further agent turn is needed.
+    pub fulfilled: bool,
+    /// A tool or an event sub-process is running in the container.
+    pub live_child: bool,
+    /// The container's own (agent) job is open.
+    pub live_agent_job: bool,
+    /// The job of one of the container's listeners is open.
+    pub live_listener_job: bool,
+    /// An active incident is parked on the container.
+    pub incident: bool,
+    /// Outstanding work holds back any natural completion ([`waits_for_tools`]).
+    pub outstanding: bool,
+    /// The scope is frozen by a deferred boundary or a staged teardown.
+    pub halted: bool,
+}
+
+/// Whether the container has nothing left to do. An open agent job does not
+/// count once the completion condition was met: the container completes without
+/// another turn, and cancels it. A listener's job always does.
+pub(crate) fn event_host_drained(f: HostFacts) -> bool {
+    let agent_turn_pending = f.live_agent_job && !f.fulfilled;
+    !f.live_child
+        && !agent_turn_pending
+        && !f.live_listener_job
+        && !f.incident
+        && !f.outstanding
+        && !f.halted
+}
+
+/// Whether a container whose `end` listeners finished closes now. One that
+/// completes naturally waits for a tool ([`waits_for_tools`]) or an event
+/// sub-process started while they ran, whose end completes it again; a
+/// cancelled one never waits.
+pub(crate) fn closes_after_listeners(
+    cancelled: bool,
+    tools_outstanding: bool,
+    live_event_subprocess: bool,
+) -> bool {
+    cancelled || (!tools_outstanding && !live_event_subprocess)
 }
 
 #[cfg(test)]
