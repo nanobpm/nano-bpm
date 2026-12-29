@@ -29,6 +29,10 @@ struct StoredIdentity {
     cluster_id: Uuid,
     member_id: u32,
     directory_id: Uuid,
+    /// Whether this directory has a cluster layout file, so that a lost one is
+    /// noticed. A release that does not know the field ignores it.
+    #[serde(default)]
+    layout_file: bool,
 }
 
 fn path(root: &Path) -> PathBuf {
@@ -93,16 +97,15 @@ fn read(root: &Path) -> Result<Option<StoredIdentity>, String> {
         .map_err(|e| unusable(&e))
 }
 
-/// Whether `dir` holds no identity and needs one. An `Err` is the reason to
-/// refuse the start: `dir` belongs to another member, or its identity is
-/// unreadable.
-fn needs_identity(dir: &Path, topology: &Topology) -> Result<bool, String> {
+/// The identity in `dir`, if it has one. An `Err` is the reason to refuse the
+/// start: `dir` belongs to another member, or its identity is unreadable.
+fn checked(dir: &Path, topology: &Topology) -> Result<Option<StoredIdentity>, String> {
     let configured = topology.node_id;
     let clustered = !topology.is_single_node();
-    let stored = read(dir)?.map(|s| s.member_id);
+    let identity = read(dir)?;
+    let stored = identity.as_ref().map(|s| s.member_id);
     match identity_at_start(stored, configured, clustered) {
-        IdentityStart::Run => Ok(false),
-        IdentityStart::Record => Ok(true),
+        IdentityStart::Run | IdentityStart::Record => Ok(identity),
         IdentityStart::RefuseOtherMember => {
             let member = stored.unwrap_or(configured);
             let setting = if clustered {
@@ -126,38 +129,47 @@ pub(crate) fn cluster_and_directory(root: &Path) -> Result<Option<(String, Strin
     Ok(read(root)?.map(|s| (s.cluster_id.to_string(), s.directory_id.to_string())))
 }
 
+/// Whether the directory `root` must have a cluster layout file.
+pub(crate) fn has_layout_file(root: &Path) -> Result<bool, String> {
+    Ok(read(root)?.is_some_and(|s| s.layout_file))
+}
+
 /// Checks the identity of the data directory `root` against the settings, and
 /// writes it on a clustered node's first start. `dirs` are all directories the
 /// node opens store files in ([`crate::serving_lock_dirs`]): `NANOBPMN_READ_DB`
 /// or a symlink can put one in another member's directory, so each is checked.
 /// Only `root` gets an identity, so another directory without one is accepted.
 ///
-/// `topology` must come from valid settings ([`Topology::try_from_config`]), so
+/// `topology` must come from valid settings ([`ClusterSettings::try_from_config`](nano_server_runtime::cluster::ClusterSettings::try_from_config))
+/// or from a layout, so
 /// that its node id is the configured one. An `Err` is the reason to refuse the
 /// start; nothing was written then, unless the write itself failed.
-/// `before_record` runs after the checks on a first start, before the write.
+/// `create_layout_file` runs after the checks when the directory of a clustered
+/// node is not known to have a layout file, before that is recorded.
 pub(crate) fn check_or_record(
     root: &Path,
     dirs: &[PathBuf],
     topology: &Topology,
-    before_record: impl FnOnce() -> Result<(), String>,
+    create_layout_file: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let record = needs_identity(root, topology)?;
+    let stored = checked(root, topology)?;
     for dir in dirs {
-        needs_identity(dir, topology)?;
+        checked(dir, topology)?;
     }
-    if !record {
+    if topology.is_single_node() || stored.as_ref().is_some_and(|s| s.layout_file) {
         // A crash may have come between the rename and its sync.
         return sync_dir(root)
             .map_err(|e| format!("cannot sync the data directory {}: {e}", root.display()));
     }
-    before_record()?;
-    let identity = StoredIdentity {
+    create_layout_file()?;
+    let mut identity = stored.unwrap_or_else(|| StoredIdentity {
         format: FORMAT,
         cluster_id: initial_cluster_id(&topology.peers),
         member_id: topology.node_id,
         directory_id: Uuid::new_v4(),
-    };
+        layout_file: false,
+    });
+    identity.layout_file = true;
     let path = path(root);
     serde_json::to_vec_pretty(&identity)
         .map_err(std::io::Error::other)
@@ -179,10 +191,13 @@ pub(crate) fn check_or_record(
 
 #[cfg(test)]
 mod tests {
+    use nano_server_runtime::cluster::ClusterSettings;
+
     use super::*;
 
     fn topology(nodes: &str, id: &str) -> Topology {
-        Topology::try_from_config(3, Some(nodes), Some(id), "", Some("3"))
+        ClusterSettings::try_from_config(3, Some(nodes), Some(id), "", Some("3"))
+            .map(Topology::genesis)
             .unwrap_or_else(|(_, e)| panic!("{e}"))
     }
 
@@ -210,6 +225,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stored(dir.path()), first);
+    }
+
+    /// The identity of a release without layouts keeps its ids and gains the
+    /// flag, once.
+    #[test]
+    fn an_older_identity_learns_of_the_layout_file() {
+        let dir = tempfile::tempdir().unwrap();
+        check(dir.path(), NODES, "1").unwrap();
+        let first = stored(dir.path());
+        let mut old = serde_json::to_value(&first).unwrap();
+        old.as_object_mut().unwrap().remove("layoutFile");
+        std::fs::write(path(dir.path()), old.to_string()).unwrap();
+        assert!(!has_layout_file(dir.path()).unwrap());
+        let mut created = 0;
+        for _ in 0..2 {
+            check_or_record(dir.path(), &[], &topology(NODES, "1"), || {
+                created += 1;
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!((created, stored(dir.path())), (1, first));
     }
 
     #[test]

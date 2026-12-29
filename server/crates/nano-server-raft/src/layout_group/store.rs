@@ -14,6 +14,7 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use nano_server_runtime::cluster_layout::StartDecision;
 use nano_server_storage::basecopy_transfer::write_atomic_proven;
 use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{
@@ -92,8 +93,7 @@ fn is_genesis(entry: &Entry<LayoutConfig>) -> bool {
 }
 
 impl LayoutStore {
-    /// Creates the empty layout file in `dir`, unless there is one. It marks a
-    /// data directory that takes part in forming a layout group.
+    /// Creates the empty layout file in `dir`, unless there is one.
     pub fn create(dir: &Path) -> Result<(), String> {
         if Self::open(dir)?.is_some() {
             return Ok(());
@@ -104,7 +104,8 @@ impl LayoutStore {
 
     /// Opens the layout file in `dir`, or `None` when there is none. An
     /// unreadable file is an error: without its vote this member could vote
-    /// twice in one term.
+    /// twice in one term. So is a layout this release cannot run on
+    /// (ADR 0076 section 7).
     pub fn open(dir: &Path) -> Result<Option<Self>, String> {
         let path = dir.join(LAYOUT_FILE);
         let unusable = |e: &dyn std::fmt::Display| {
@@ -139,6 +140,23 @@ impl LayoutStore {
             ));
         }
         let doc: Doc = serde_json::from_slice(&bytes).map_err(|e| unusable(&e))?;
+        if let Some(layout) = &doc.layout {
+            let reason = match layout.start_decision() {
+                StartDecision::Run => None,
+                StartDecision::RefuseGeneration => Some("it was made by a forced recovery"),
+                StartDecision::RefuseChangedLayout => Some("it was changed"),
+                StartDecision::RefuseExclusion => Some("it excludes a member"),
+            };
+            if let Some(reason) = reason {
+                return Err(format!(
+                    "this release cannot run on the cluster layout in {} (generation {}, version \
+                     {}): {reason}. Start this node with the release that wrote it",
+                    path.display(),
+                    layout.generation,
+                    layout.version
+                ));
+            }
+        }
         Ok(Some(Self(Arc::new(Shared {
             dir: dir.to_path_buf(),
             writer: Mutex::new(false),
@@ -245,6 +263,14 @@ impl LayoutStore {
     #[cfg(test)]
     pub(super) fn log_len(&self) -> usize {
         self.doc().log.len()
+    }
+
+    /// The layout this member takes its placement from: the committed one, or
+    /// before that the one it agreed to, which is the same.
+    pub fn placement(&self) -> Option<ClusterLayout> {
+        let doc = self.doc();
+        let agreed = || doc.record.as_ref().and_then(Genesis::layout);
+        doc.layout.clone().or_else(agreed)
     }
 
     /// The committed layout, as far as this member has applied the log.

@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use nano_server_runtime::cluster::ClusterSettings;
+
 use super::*;
 
 fn settings(nodes: u32, observers: &[u32], member: u32) -> LayoutSettings {
@@ -7,7 +9,7 @@ fn settings(nodes: u32, observers: &[u32], member: u32) -> LayoutSettings {
         cluster_id: "cluster".into(),
         directory_id: format!("dir-{member}"),
         replication_mode: "leader-durable".into(),
-        topology: Topology {
+        topology: Topology::genesis(ClusterSettings {
             node_id: member,
             peers: (0..nodes)
                 .map(|i| format!("http://n{i}.example.com"))
@@ -15,7 +17,9 @@ fn settings(nodes: u32, observers: &[u32], member: u32) -> LayoutSettings {
             num_partitions: 3,
             replication_factor: 2,
             observers: observers.to_vec(),
-        },
+        }),
+        differences: Vec::new(),
+        blocked: Arc::new(|| None),
     }
 }
 
@@ -341,51 +345,71 @@ async fn the_group_survives_restarts_and_an_emptied_member_stays_out() {
     assert_eq!(c.group(1).store.layout(), before);
 }
 
-/// A member with other settings holds the record back only for itself.
+/// Adoption: no layout is made while a member has other settings, because the
+/// members then place partitions differently. The reason names the setting, and
+/// a corrected member completes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_member_with_other_settings_does_not_agree() {
-    let mut c = Cluster::new(3, &[]);
-    c.start(0);
-    c.start(1);
-    let mut other = settings(3, &[], 2);
-    other.topology.num_partitions = 9;
-    c.start_with(other);
-    c.wait("0 and 1 store the layout", |c| c.stored(&[0, 1]))
+async fn a_member_with_other_settings_blocks_the_layout() {
+    type Change = fn(&mut LayoutSettings);
+    let change: [(&str, u32, Change); 5] = [
+        ("NANOBPMN_PARTITIONS is 3 here and 9 there", 2, |s| {
+            s.topology.num_partitions = 9;
+        }),
+        ("NANOBPMN_RF is 2 here and 3 there", 1, |s| {
+            s.topology.replication_factor = 3;
+        }),
+        ("NANOBPMN_REPLICATION is leader-durable here", 2, |s| {
+            s.replication_mode = "quorum".into();
+        }),
+        ("NANOBPMN_OBSERVERS is empty here and 2 there", 2, |s| {
+            s.topology.observers = vec![2];
+        }),
+        ("NANOBPMN_NODES is not the same list", 2, |s| {
+            s.topology.peers[1] = "http://moved.example.com".into();
+        }),
+    ];
+    for (reason, member, change) in change {
+        let mut c = Cluster::new(3, &[]);
+        let mut other = settings(3, &[], member);
+        change(&mut other);
+        c.start_with(other);
+        c.start(0);
+        c.start(3 - member);
+        c.wait(reason, |c| {
+            c.group(0).status()["waitingFor"]
+                .as_str()
+                .is_some_and(|w| w.contains(reason) && w.contains(&format!("member {member}")))
+        })
         .await;
-    c.wait("2 says why it does not", |c| {
-        c.group(2).status()["waitingFor"]
-            .as_str()
-            .is_some_and(|w| w.contains("settings"))
-    })
-    .await;
-    assert!(!c.stored(&[2]));
+        assert!((0..3).all(|m| c.group(m).store.record().is_none()));
+        c.stop(member).await;
+        c.start(member);
+        c.wait("all store the layout", |c| c.stored(&[0, 1, 2]))
+            .await;
+    }
 }
 
-/// Members 1, 2 and 3 of seven have other settings. The other four are a
-/// majority, so they alone are the first voters: a group with voters that cannot
-/// take part would have no quorum. A corrected member joins as a learner.
+/// A member can hold the layout back, for example a promoted observer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_members_that_agree_are_first_voters() {
-    let mut c = Cluster::new(7, &[]);
-    for m in 0..7 {
-        let mut s = settings(7, &[], m);
-        if (1..=3).contains(&m) {
-            s.topology.replication_factor = 3;
-        }
-        c.start_with(s);
-    }
-    c.wait("those that agree store the layout", |c| {
-        c.stored(&[0, 4, 5, 6])
+async fn a_blocked_member_holds_the_layout_back() {
+    let mut c = Cluster::new(3, &[2]);
+    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut observer = settings(3, &[2], 2);
+    let flag = blocked.clone();
+    observer.blocked = Arc::new(move || {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| "it was promoted".into())
+    });
+    c.start_with(observer);
+    c.start(0);
+    c.start(1);
+    c.wait("0 says who blocks it", |c| {
+        c.group(0).status()["waitingFor"] == "member 2: it was promoted"
     })
     .await;
-    assert_eq!(
-        c.group(0).store.layout().unwrap().layout_voters,
-        [0, 4, 5, 6]
-    );
-    assert!(!c.stored(&[1]));
-    c.stop(1).await;
-    c.start(1);
-    c.wait("the corrected member stores it", |c| c.stored(&[1]))
+    assert!((0..3).all(|m| c.group(m).store.record().is_none()));
+    blocked.store(false, std::sync::atomic::Ordering::SeqCst);
+    c.wait("all store the layout", |c| c.stored(&[0, 1, 2]))
         .await;
 }
 
@@ -485,26 +509,4 @@ fn every_choice_of_first_voters_is_accepted() {
         assert_eq!(settings(8, &[1], 6).objection(&r), None, "{mask:b}");
     }
     assert!(made > 0);
-}
-
-/// The first member does not seal a record that no majority can agree to.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_first_member_with_other_settings_makes_no_record() {
-    let mut c = Cluster::new(3, &[]);
-    let mut other = settings(3, &[], 0);
-    other.topology.num_partitions = 9;
-    c.start_with(other);
-    c.start(1);
-    c.start(2);
-    c.wait("0 says why it waits", |c| {
-        c.group(0).status()["waitingFor"]
-            .as_str()
-            .is_some_and(|w| w.contains("no majority"))
-    })
-    .await;
-    assert!(c.group(0).store.record().is_none());
-    c.stop(0).await;
-    c.start(0);
-    c.wait("all store the layout", |c| c.stored(&[0, 1, 2]))
-        .await;
 }

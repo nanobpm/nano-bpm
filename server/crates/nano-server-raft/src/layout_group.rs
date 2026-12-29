@@ -6,11 +6,16 @@
 //! to five voting members vote in it, and every other member is a learner, so
 //! each member has the layout on its own disk.
 //!
-//! **Nothing reads placement from it yet.** Votes, leadership and writes of the
+//! At start a member takes its placement from the layout, or from the record it
+//! agreed to ([`LayoutStore::placement`]). Votes, leadership and writes of the
 //! partitions come from their own Raft groups (V3), and they do not wait for
 //! this group (V5).
 //!
-//! # How a fresh cluster forms it
+//! # How a cluster forms it
+//!
+//! A new cluster and one that ran before there were layouts do the same. The
+//! second kind works from the placement its settings give until then, and version
+//! 1 says exactly that, so nothing moves.
 //!
 //! Members exchange [`Hello`]s until the group is complete. Each has the member's
 //! data directory id, and either the *record* it agreed to or, before that, what
@@ -19,9 +24,10 @@
 //! voters.
 //!
 //! 1. The lowest voting member makes the record, once **every** member has
-//!    answered and none holds one. It needs all of them for their directory ids.
-//!    The first voters are members with the same settings, which must be a
-//!    majority of the voting members.
+//!    answered and none holds one. It needs all of them for their directory ids,
+//!    and to know that all have the same settings: they place partitions by them
+//!    now, and version 1 can describe only one placement. An older release does
+//!    not answer. A member can also block the record ([`LayoutSettings::blocked`]).
 //! 2. A member agrees to a record if it computes the same one from its own
 //!    settings and the record names its own directory. It writes the record to
 //!    disk first, and never agrees to another one.
@@ -49,8 +55,8 @@ use std::time::Duration;
 
 use nano_server_runtime::cluster::Topology;
 use nano_server_runtime::cluster_layout::{
-    LayoutStance, MAX_LAYOUT_VOTERS, MemberRole, MemberState, PartitionPlacement,
-    first_layout_voters, genesis_placement, is_majority,
+    Layout, LayoutMember, LayoutStance, MAX_LAYOUT_VOTERS, MemberRole, MemberState,
+    PartitionPlacement, StartDecision, first_layout_voters, genesis_placement, is_majority,
 };
 use openraft::error::{InstallSnapshotError, PayloadTooLarge, RPCError, RaftError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
@@ -99,7 +105,7 @@ const MAX_MESSAGE_BYTES: usize = MIN_CLUSTER_WS_MESSAGE_BYTES - 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LayoutEntry {
-    /// Version 1 of a fresh cluster.
+    /// Version 1.
     Genesis(Genesis),
 }
 
@@ -158,6 +164,52 @@ impl Genesis {
         })
     }
 
+    /// The settings in which `other` differs. The addresses may have credentials,
+    /// so they are not repeated.
+    fn differences(&self, other: &Genesis) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut compare = |setting: &str, own: String, others: String| {
+            if own != others {
+                out.push(format!("{setting} is {own} here and {others} there"));
+            }
+        };
+        let observers = |g: &Genesis| {
+            let ids: Vec<String> = g
+                .by_id()
+                .filter(|(_, m)| m.role == MemberRole::Observer)
+                .map(|(id, _)| id.to_string())
+                .collect();
+            match ids.is_empty() {
+                true => "empty".to_string(),
+                false => ids.join(","),
+            }
+        };
+        compare(
+            "NANOBPMN_PARTITIONS",
+            self.num_partitions.to_string(),
+            other.num_partitions.to_string(),
+        );
+        compare(
+            "NANOBPMN_RF",
+            self.replication_factor.to_string(),
+            other.replication_factor.to_string(),
+        );
+        compare(
+            "NANOBPMN_REPLICATION",
+            self.replication_mode.clone(),
+            other.replication_mode.clone(),
+        );
+        compare("NANOBPMN_OBSERVERS", observers(self), observers(other));
+        let addresses =
+            |g: &Genesis| -> Vec<String> { g.members.iter().map(|m| m.address.clone()).collect() };
+        if addresses(self) != addresses(other) {
+            out.push("NANOBPMN_NODES is not the same list".into());
+        } else if self.cluster_id != other.cluster_id {
+            out.push("the data directories are from different clusters".into());
+        }
+        out
+    }
+
     /// The members with their ids.
     fn by_id(&self) -> impl Iterator<Item = (u32, &GenesisMember)> + Clone {
         (0u32..).zip(&self.members)
@@ -211,13 +263,59 @@ pub struct ClusterLayout {
     pub layout_voters: Vec<u32>,
 }
 
+impl ClusterLayout {
+    fn kernel_layout(&self) -> Layout {
+        Layout {
+            generation: self.generation,
+            version: self.version,
+            members: self
+                .members
+                .iter()
+                .map(|m| LayoutMember {
+                    id: m.id,
+                    role: m.role,
+                    state: m.state,
+                })
+                .collect(),
+            partitions: self.partitions.clone(),
+        }
+    }
+
+    /// Whether this release can run on this layout.
+    pub fn start_decision(&self) -> StartDecision {
+        self.kernel_layout().start_decision()
+    }
+
+    /// The cluster as member `node_id` sees it. `peers` are the addresses of the
+    /// members, by id.
+    pub fn topology(&self, node_id: u32, peers: Vec<String>) -> Topology {
+        Topology::from_layout(
+            node_id,
+            peers,
+            self.replication_factor,
+            self.kernel_layout(),
+        )
+    }
+
+    pub fn addresses(&self) -> Vec<String> {
+        self.members.iter().map(|m| m.address.clone()).collect()
+    }
+}
+
+/// Says why version 1 must not be made now, if so.
+pub type Blocked = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// This member and the settings version 1 is computed from.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LayoutSettings {
     pub cluster_id: String,
     pub directory_id: String,
     pub replication_mode: String,
     pub topology: Topology,
+    /// How the settings of this member differ from the layout, for the status.
+    pub differences: Vec<String>,
+    /// Asked before this member takes part in making version 1.
+    pub blocked: Blocked,
 }
 
 impl LayoutSettings {
@@ -258,14 +356,20 @@ impl LayoutSettings {
         })
     }
 
+    /// The record all members make when they have these settings, and
+    /// `directories` by id.
+    pub fn first_layout(&self, directories: &[String]) -> Option<Genesis> {
+        self.genesis(directories, |_| true)
+    }
+
     /// Everything version 1 takes from the settings alone. Members with an equal
     /// draft agree to the same record.
     fn draft(&self) -> Option<Genesis> {
-        self.genesis(&vec![String::new(); self.topology.peers.len()], |_| true)
+        self.first_layout(&vec![String::new(); self.topology.peers.len()])
     }
 
     /// Why this member cannot agree to `record`, if it cannot.
-    fn objection(&self, record: &Genesis) -> Option<&'static str> {
+    fn objection(&self, record: &Genesis) -> Option<String> {
         let directories: Vec<String> = record
             .members
             .iter()
@@ -278,9 +382,14 @@ impl LayoutSettings {
         let full = voters.len() == MAX_LAYOUT_VOTERS;
         let agrees = |id| voters.contains(&id) || (full && voters.iter().all(|&v| v < id));
         if record.directory_of(self.topology.node_id) != Some(self.directory_id.as_str()) {
-            Some("the cluster layout knows another data directory for this member")
+            Some("the cluster layout knows another data directory for this member".into())
         } else if self.genesis(&directories, agrees).as_ref() != Some(record) {
-            Some("the settings of this member differ from those the cluster layout was made from")
+            let differs = self.draft().map(|own| own.differences(record));
+            Some(format!(
+                "the settings of this member differ from those the cluster layout was made \
+                 from: {}",
+                differs.unwrap_or_default().join(", ")
+            ))
         } else {
             None
         }
@@ -296,6 +405,9 @@ pub struct Hello {
     /// The [`LayoutSettings::draft`] of its settings, until it has a record.
     pub draft: Option<Genesis>,
     pub record: Option<Genesis>,
+    /// Why no record may be made now.
+    #[serde(default)]
+    pub blocked: Option<String>,
 }
 
 impl Hello {
@@ -472,6 +584,37 @@ impl RaftNetwork<LayoutConfig> for Connection {
     }
 }
 
+/// What the group waits for.
+struct Waiting {
+    reason: String,
+    /// Waiting does not help: the operator must change something.
+    operator: bool,
+}
+
+impl Waiting {
+    fn operator(reason: String) -> Self {
+        Self {
+            reason,
+            operator: true,
+        }
+    }
+}
+
+impl From<String> for Waiting {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            operator: false,
+        }
+    }
+}
+
+impl From<&str> for Waiting {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
 /// This member's part in the layout group.
 pub struct LayoutGroup {
     settings: LayoutSettings,
@@ -515,10 +658,15 @@ impl LayoutGroup {
         }
     }
 
-    fn report(&self, now: Option<String>) {
+    fn report(&self, now: Option<Waiting>) {
         let mut last = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let operator = now.as_ref().is_some_and(|w| w.operator);
+        let now = now.map(|w| w.reason);
         if *last != now {
             match &now {
+                Some(reason) if operator => {
+                    tracing::error!("the cluster layout cannot be completed: {reason}");
+                }
                 Some(reason) => tracing::info!("the cluster layout is not complete: {reason}"),
                 None => tracing::info!("the cluster layout is stored on this member"),
             }
@@ -532,7 +680,12 @@ impl LayoutGroup {
 
     fn hello(&self) -> Hello {
         let record = self.store.record();
+        let blocked = match record {
+            Some(_) => None,
+            None => (self.settings.blocked)(),
+        };
         Hello {
+            blocked,
             member: self.member(),
             directory_id: self.settings.directory_id.clone(),
             draft: match record {
@@ -544,7 +697,7 @@ impl LayoutGroup {
     }
 
     /// Does what is possible now. `Err` says what the group still waits for.
-    async fn step(&self) -> Result<(), String> {
+    async fn step(&self) -> Result<(), Waiting> {
         let hellos = self.exchange_hellos().await?;
         if self.store.record().is_none() {
             for record in hellos.iter().filter_map(|h| h.record.as_ref()) {
@@ -568,7 +721,7 @@ impl LayoutGroup {
         if missing.is_empty() {
             Ok(())
         } else {
-            Err(format!("members {missing:?} do not have it yet"))
+            Err(format!("members {missing:?} do not have it yet").into())
         }
     }
 
@@ -600,23 +753,48 @@ impl LayoutGroup {
     }
 
     /// Agrees to another member's record, unless this member has one.
-    async fn agree(&self, record: &Genesis) -> Result<(), String> {
+    async fn agree(&self, record: &Genesis) -> Result<(), Waiting> {
         if self.store.record().is_some() {
             return Ok(());
         }
         if let Some(objection) = self.settings.objection(record) {
-            return Err(objection.into());
+            return Err(Waiting::operator(objection));
+        }
+        if let Some(reason) = (self.settings.blocked)() {
+            return Err(Waiting::operator(reason));
         }
         self.store
             .agree(record.clone())
             .await
-            .map_err(|e| format!("cannot write the cluster layout: {e}"))
+            .map_err(|e| format!("cannot write the cluster layout: {e}").into())
     }
 
-    /// Makes the record, if this is the lowest voting member and every member
-    /// answered. None of them holds a record then: the caller agreed to it.
-    async fn make_record(&self, hellos: &[Hello]) -> Result<(), String> {
+    /// Makes the record, if this is the lowest voting member, and every member
+    /// answered and has the same settings. None of them holds a record then: the
+    /// caller agreed to it.
+    async fn make_record(&self, hellos: &[Hello]) -> Result<(), Waiting> {
         let topology = &self.settings.topology;
+        let draft = self
+            .settings
+            .draft()
+            .ok_or("these settings describe no layout")?;
+        let own = self.hello();
+        for h in hellos.iter().chain([&own]) {
+            if let Some(reason) = &h.blocked {
+                return Err(Waiting::operator(format!("member {}: {reason}", h.member)));
+            }
+            // It has a record this member could not see yet.
+            let Some(other) = &h.draft else {
+                return Err(format!("member {} has not sent its settings", h.member).into());
+            };
+            if *other != draft {
+                return Err(Waiting::operator(format!(
+                    "member {} has other settings: {}",
+                    h.member,
+                    draft.differences(other).join(", ")
+                )));
+            }
+        }
         let mut directories = Vec::with_capacity(topology.peers.len());
         let mut silent = Vec::new();
         for id in (0u32..).take(topology.peers.len()) {
@@ -629,7 +807,7 @@ impl LayoutGroup {
             }
         }
         if !silent.is_empty() {
-            return Err(format!("members {silent:?} have not answered"));
+            return Err(format!("members {silent:?} have not answered").into());
         }
         let first = (0u32..)
             .take(topology.peers.len())
@@ -637,24 +815,14 @@ impl LayoutGroup {
         if first != Some(self.member()) {
             return Err("the first member has not proposed it".into());
         }
-        let draft = self
-            .settings
-            .draft()
-            .ok_or("these settings describe no layout")?;
-        let agrees = |id| {
-            id == self.member()
-                || hellos
-                    .iter()
-                    .any(|h| h.member == id && h.draft.as_ref() == Some(&draft))
-        };
         let record = self
             .settings
-            .genesis(&directories, agrees)
-            .ok_or("no majority of the voting members has the settings of this member")?;
+            .first_layout(&directories)
+            .ok_or("these settings describe no layout")?;
         self.store
             .agree(record)
             .await
-            .map_err(|e| format!("cannot write the cluster layout: {e}"))
+            .map_err(|e| format!("cannot write the cluster layout: {e}").into())
     }
 
     /// Remembers who holds `record`, and returns the members that do not.
@@ -811,6 +979,7 @@ impl LayoutGroup {
             "member": self.member(),
             "directoryId": self.settings.directory_id,
             "waitingFor": waiting,
+            "settingsDiffer": self.settings.differences,
             "leader": null,
             "term": null,
             "millisSinceQuorumAck": null,

@@ -178,7 +178,7 @@ async fn large_rpcs_to_a_stalled_follower_are_bounded() {
 #[tokio::test]
 async fn abandoned_feature_probes_of_a_stalled_engine_are_bounded() {
     use nano_server_runtime::deepthi::MAX_QUEUED_BOUNDED_JOBS;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -187,7 +187,7 @@ async fn abandoned_feature_probes_of_a_stalled_engine_are_bounded() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![Journal::in_memory()], topology);
     let handle = server.engine_handle_for(0).expect("partition 0 hosted");
     let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
@@ -233,7 +233,7 @@ async fn abandoned_feature_probes_of_a_stalled_engine_are_bounded() {
 /// the bound cannot elapse while the probe is still queued.
 #[tokio::test]
 async fn a_feature_probe_that_stalls_while_running_is_unknown() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -242,7 +242,7 @@ async fn a_feature_probe_that_stalls_while_running_is_unknown() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![Journal::in_memory()], topology);
     let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
     let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();

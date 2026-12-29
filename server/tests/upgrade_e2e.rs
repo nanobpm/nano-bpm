@@ -111,11 +111,12 @@ fn envelope_field() -> &'static str {
 
 /// `NANO_UPGRADE_FEATURE` values that select a scenario but name no capability
 /// latch, so the generic latch test skips them.
-const NOT_A_LATCH: [&str; 4] = [
+const NOT_A_LATCH: [&str; 5] = [
     ENFORCEMENT_FEATURE,
     DELEGATION_FEATURE,
     SEQUENCE_FLOW_IDS_FEATURE,
     STANDBY_ATTACH_FEATURE,
+    LAYOUT_ADOPTION_FEATURE,
 ];
 
 /// [`envelope_field`] of `feature`; `None` when it is no supported latch.
@@ -7185,4 +7186,153 @@ fn a_standby_attach_from_an_old_release_resumes_after_every_kill() {
         );
     }
     drop(source);
+}
+
+// ---------------------------------------------------------------------------
+// #4715: a cluster older than the stored cluster layout adopts one across a
+// REAL rolling upgrade (ADR 0076 section 7).
+// ---------------------------------------------------------------------------
+
+const LAYOUT_ADOPTION_FEATURE: &str = "cluster-layout-adoption";
+
+/// The partitions member `id` runs, each with whether it is only a learner, as
+/// its Raft groups report them.
+fn hosted(c: &Cluster, id: usize) -> Option<Vec<(u64, bool)>> {
+    let (200, body) = request(c.port(id), "GET", "/debug/raft", None)? else {
+        return None;
+    };
+    let mut out: Vec<(u64, bool)> = body
+        .lines()
+        .filter_map(|l| {
+            let field = |k: &str| l.split_whitespace().find_map(|kv| kv.strip_prefix(k));
+            Some((
+                field("partition=")?.parse().ok()?,
+                field("state=")? == "Learner",
+            ))
+        })
+        .collect();
+    out.sort_unstable();
+    Some(out)
+}
+
+/// Waits until every member runs exactly the partitions it had at first, in the
+/// same role, and each has a leader.
+fn await_unmoved(c: &Cluster, expected: &[Vec<(u64, bool)>], phase: &str) {
+    let views = || {
+        (0..c.members.len())
+            .map(|id| hosted(c, id))
+            .collect::<Vec<_>>()
+    };
+    let same =
+        |v: &[Option<Vec<(u64, bool)>>]| v.iter().zip(expected).all(|(v, e)| v.as_ref() == Some(e));
+    let settled = holds_within(Duration::from_secs(90), || {
+        same(&views()) && knows_every_leader(c, OBSERVER)
+    });
+    assert!(
+        settled,
+        "{phase}: the members run {:?}, expected {expected:?}\n{}",
+        views(),
+        tail(&c.all_logs())
+    );
+}
+
+/// The cluster layout file of member `id`.
+fn layout_file(c: &Cluster, id: usize) -> Option<serde_json::Value> {
+    let bytes = std::fs::read(c.members[id].data.join("layout.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// RF=2 on three voters and one observer: every member runs another set of
+/// partitions, so a moved one shows.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_cluster_adopts_its_layout_across_a_real_rolling_upgrade() {
+    if feature() != LAYOUT_ADOPTION_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={LAYOUT_ADOPTION_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    assert!(
+        !binary_carries_feature(&old, "layout.json"),
+        "harness precondition: the old binary already stores a cluster layout"
+    );
+    let mut c = Cluster::with_observer("layout-adoption");
+    c.env.push(("NANOBPMN_RF", "2"));
+    let members = c.members.len();
+    for id in 0..members {
+        c.start(id, Bin::Old);
+    }
+    let placement = [
+        vec![(0, false), (2, false)],
+        vec![(0, false), (1, false)],
+        vec![(1, false), (2, false)],
+        vec![(0, true), (1, true), (2, true)],
+    ];
+    await_unmoved(&c, &placement, "on the all-old cluster");
+    deploy_resource(&c, OBSERVER, "parked.bpmn", &parked_bpmn("parked"));
+    let mut keys = create_on_every_partition(&c, OBSERVER, "parked");
+
+    for id in 0..members {
+        c.kill(id);
+        // No member may make a layout while another runs the old release.
+        for j in 0..id {
+            let file = layout_file(&c, j).expect("an upgraded member has a layout file");
+            assert!(
+                file["record"].is_null() && file["layout"].is_null(),
+                "node {j} has a layout before node {id} was upgraded: {file}"
+            );
+        }
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        await_unmoved(&c, &placement, &format!("after upgrading node {id}"));
+        keys.extend(create_on_every_partition(&c, OBSERVER, "parked"));
+        c.assert_no_divergence(&format!("after upgrading node {id}"));
+    }
+
+    wait_for(
+        "every member to store the layout",
+        Duration::from_secs(90),
+        || (0..members).all(|id| layout_file(&c, id).is_some_and(|f| !f["layout"].is_null())),
+        &c,
+    );
+    let layout = layout_file(&c, 0).unwrap()["layout"].clone();
+    assert_eq!(
+        (&layout["generation"], &layout["version"]),
+        (&1.into(), &1.into())
+    );
+    for (p, voters) in [[0, 1], [1, 2], [2, 0]].into_iter().enumerate() {
+        let stored = &layout["partitions"][p];
+        assert_eq!(stored["voters"], serde_json::json!(voters), "partition {p}");
+        assert_eq!(stored["preferredLeader"], voters[0], "partition {p}");
+        assert_eq!(
+            stored["learners"],
+            serde_json::json!([OBSERVER]),
+            "partition {p}"
+        );
+    }
+
+    // From now on the settings do not place anything (V4).
+    c.env.push(("NANOBPMN_RF", "3"));
+    c.env.push(("NANOBPMN_OBSERVERS", ""));
+    for id in 0..members {
+        c.kill(id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        await_unmoved(&c, &placement, &format!("after restarting node {id}"));
+        assert_eq!(layout_file(&c, id).unwrap()["layout"], layout, "node {id}");
+    }
+    keys.extend(create_on_every_partition(&c, OBSERVER, "parked"));
+    for key in &keys {
+        wait_for(
+            &format!("instance {key} to be active"),
+            Duration::from_secs(90),
+            || (0..members).any(|id| instance_state(&c, id, key) == Some("ACTIVE".into())),
+            &c,
+        );
+    }
+    c.assert_no_divergence("at the end");
 }

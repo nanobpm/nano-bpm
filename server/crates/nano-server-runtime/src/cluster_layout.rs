@@ -1,12 +1,12 @@
 //! The persisted cluster layout of ADR 0076, slice 1(a) (#4712, part of #4655).
 //!
-//! Placement is computed today ([`crate::cluster::Topology`]). ADR 0076 stores
-//! it instead, as a versioned layout. This module holds the slice-1 shape of
+//! ADR 0076 stores where each partition is, as a versioned layout, and
+//! [`crate::cluster::Topology`] answers from it. This module holds the slice-1 shape of
 //! that layout and three pure kernels:
 //!
-//! - [`genesis_placement`]: today's computed placement becomes version 1 of
-//!   generation 1. Nothing moves. It is tied to `Topology` by an exhaustive
-//!   equivalence test over every small cluster.
+//! - [`genesis_placement`]: the placement that was computed before there was a
+//!   layout becomes version 1 of generation 1. Nothing moves: an exhaustive test
+//!   ties it to the old formula over every small cluster.
 //! - [`may_start_on_layout`]: a node runs only on version 1 of the first
 //!   generation without an excluded member (ADR 0076 section 7). This refusal
 //!   must ship one release before the first layout change is possible.
@@ -14,9 +14,7 @@
 //!   layout (#4714, `nano-server-raft::layout_group`).
 //!
 //! The kernels take plain, dense inputs (no `Topology`, no maps, no strings)
-//! and are total, so Kani proves them directly (`proofs` below). The start
-//! check and the switch of every placement question to the stored layout are
-//! not wired in yet: they are later parts of #4655.
+//! and are total, so Kani proves them directly (`proofs` below).
 
 /// The generation of the first layout. A forced recovery (a later slice)
 /// raises it; slice 1 never does.
@@ -300,7 +298,7 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::Topology;
+    use crate::cluster::{ClusterSettings, Topology};
 
     fn topology(
         node_id: u32,
@@ -309,7 +307,7 @@ mod tests {
         parts: u64,
         rf: u32,
     ) -> Topology {
-        Topology {
+        Topology::genesis(ClusterSettings {
             node_id,
             peers: (0..num_nodes)
                 .map(|i| format!("http://n{i}.example.com"))
@@ -317,13 +315,23 @@ mod tests {
             num_partitions: parts,
             replication_factor: rf,
             observers,
-        }
+        })
+    }
+
+    /// The formula that placed partitions before there was a layout. Existing
+    /// clusters have their data where it says, so version 1 must agree with it.
+    fn old_replicas(num_nodes: u32, observers: &[u32], p: u64, rf: u32) -> Vec<u32> {
+        let voters: Vec<u32> = (0..num_nodes).filter(|n| !observers.contains(n)).collect();
+        let count = voters.len() as u64;
+        (0..u64::from(rf).clamp(1, count))
+            .map(|k| voters[((p + k) % count) as usize])
+            .collect()
     }
 
     /// The evidence ADR 0076 assigns to `genesis_placement`: for every cluster
     /// of up to 5 nodes, every observer set that leaves a voter, 1..=6
-    /// partitions and RF 0..=6, version 1 is exactly today's computed
-    /// placement, on every node.
+    /// partitions and RF 0..=6, version 1 is exactly the old computed
+    /// placement, and every node's `Topology` says the same.
     #[test]
     fn genesis_placement_equals_topology_for_all_small_clusters() {
         let mut checked = 0u32;
@@ -353,7 +361,11 @@ mod tests {
                             }
                             for (p, pl) in layout.partitions.iter().enumerate() {
                                 let p = p as u64;
-                                assert_eq!(pl.voters, t.replicas_of(p), "voters n={n} p={p}");
+                                let old = old_replicas(n, &observers, p, rf);
+                                assert_eq!(pl.voters, old, "voters n={n} p={p}");
+                                assert_eq!(pl.preferred_leader, old[0]);
+                                assert_eq!(pl.learners, observers);
+                                assert_eq!(pl.voters, t.replicas_of(p));
                                 assert_eq!(pl.learners, t.learners_of(p));
                                 assert_eq!(pl.preferred_leader, t.owner_of(p));
                                 assert_eq!(pl.preferred_leader, t.leader_of(p));
