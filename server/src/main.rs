@@ -7452,6 +7452,37 @@ const DEPLOY_MODEL_CAPABILITY_UNAVAILABLE: &str = "Deployment model capability u
 /// Default cap on queued + running deploy owners (#1932).
 const DEFAULT_DEPLOY_OWNER_CAP: usize = 64;
 
+/// The detail of a [`DEPLOY_MODEL_CAPABILITY_UNAVAILABLE`] refusal.
+fn model_capability_unavailable_detail(cap: &str) -> String {
+    format!(
+        "the deployment uses a model element that needs cluster capability `{cap}`, which a \
+         peer does not support yet (rolling upgrade in progress) or is unreachable; retry once \
+         every node is upgraded"
+    )
+}
+
+/// The first model capability that `resources` need and the deploy owner
+/// behind a forward does not have (#4850), per `supports`. Such an owner may
+/// deploy the shape as something else, so the gateway must not forward to it.
+/// An owner that has them all runs the whole admission itself, so nothing is
+/// parsed for it. What does not parse needs none: the owner refuses and audits
+/// it.
+fn forward_missing_model_capability(
+    resources: &[(String, String)],
+    supports: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    use nanobpmn_engine_core::model_capability::{
+        MODEL_CAPABILITIES, definitions_capabilities, element_kind_capability,
+    };
+    if MODEL_CAPABILITIES.iter().all(|cap| supports(cap)) {
+        return None;
+    }
+    let parsed = deploy_resources::parse_deploy_resources(resources).ok()?;
+    definitions_capabilities(&parsed.processes, element_kind_capability)
+        .into_iter()
+        .find(|cap| !supports(cap))
+}
+
 /// HTTP status for a local deploy error title: owner saturation is a
 /// retryable 503, every other local deploy failure is a client 400.
 fn deploy_error_status(title: &str) -> u16 {
@@ -21522,9 +21553,10 @@ impl ServerImpl {
     /// [`FEATURE_RECEIVE_TASK`](nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK),
     /// because a previous release cannot deserialize the variant in the
     /// deploy entry, the install records or a snapshot. Enforced on the
-    /// deploy owner, so an older gateway forwarding to it is covered too. A
-    /// deployment without one needs nothing; trivially ready on a single
-    /// node.
+    /// deploy owner, so an older gateway forwarding to it is covered too; a
+    /// gateway forwarding to an older owner refuses it itself
+    /// ([`forward_missing_model_capability`]). A deployment without one needs
+    /// nothing; trivially ready on a single node.
     async fn receive_task_cluster_ready(
         &self,
         processes: &[ProcessDefinition],
@@ -22242,11 +22274,7 @@ impl ServerImpl {
             capability_of,
         ) {
             if !self.peers.all_peers_support(cap).await {
-                return Err(format!(
-                    "the deployment uses a model element that needs cluster capability \
-                     `{cap}`, which a peer does not support yet (rolling upgrade in progress) \
-                     or is unreachable; retry once every node is upgraded"
-                ));
+                return Err(model_capability_unavailable_detail(cap));
             }
         }
         Ok(())
@@ -24632,7 +24660,9 @@ impl ServerImpl {
 
     /// Forwards a deploy to the partition-0 owner over the Falcon protocol and
     /// decodes its deployment JSON. Used when a gateway that does not own
-    /// partition 0 receives an HTTP deploy. `Err` is `(status, detail)`.
+    /// partition 0 receives an HTTP deploy. `Err` is `(status, detail)`. An
+    /// owner lacking a model capability the deployment needs is not asked
+    /// ([`forward_missing_model_capability`]).
     async fn forward_deploy(
         &self,
         owner: u32,
@@ -24645,6 +24675,12 @@ impl ServerImpl {
                 format!("deploy-partition owner unreachable: {e}"),
             )
         })?;
+        if let Some(cap) = forward_missing_model_capability(&resources, |f| link.supports(f)) {
+            return Err((
+                deploy_error_status(DEPLOY_MODEL_CAPABILITY_UNAVAILABLE),
+                model_capability_unavailable_detail(cap),
+            ));
+        }
         let res = link
             .deploy(resources, Some(tenant_id))
             .await

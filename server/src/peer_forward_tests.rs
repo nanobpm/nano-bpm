@@ -1702,6 +1702,74 @@ async fn adhoc_event_subprocess_stays_off_while_a_peer_only_has_job_priority() {
         .expect("admitted once every peer supports it");
 }
 
+/// #4850: a gateway that is not the deploy owner forwards the raw resources,
+/// and an owner on an older release would deploy a shape it does not know as
+/// something else instead of refusing it. So the gateway refuses before it
+/// forwards to such an owner, for every gated shape. It forwards everything
+/// else, also what does not parse: the owner refuses and audits that.
+#[tokio::test]
+async fn a_deployment_is_not_forwarded_to_an_owner_lacking_its_model_capability() {
+    use nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES;
+    use nanobpmn_engine_core::model_capability::{
+        ADHOC_EVENT_SUBPROCESS_CAPABILITY, MODEL_CAPABILITIES, RECEIVE_TASK_CAPABILITY,
+    };
+    let process = |body: &str| {
+        format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:signal id="Sig" name="sig" />
+            <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+            <bpmn:process id="p"><bpmn:startEvent id="s" />{body}
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="n" /></bpmn:process></bpmn:definitions>"#
+        )
+    };
+    let hosting = process(
+        r#"<bpmn:adHocSubProcess id="n"><bpmn:task id="t" />
+        <bpmn:subProcess id="esp" triggeredByEvent="true">
+        <bpmn:startEvent id="es"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
+        <bpmn:endEvent id="ee" /><bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" /></bpmn:subProcess>
+        </bpmn:adHocSubProcess>"#,
+    );
+    let receiving = process(r#"<bpmn:receiveTask id="n" messageRef="M" />"#);
+    let baseline = process(r#"<bpmn:endEvent id="n" />"#);
+    let mut topology = cluster_topology(vec!["http://n0".into(), "http://n1".into()]);
+    topology.node_id = 1;
+    let gateway =
+        crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(1)], topology);
+    // The seeded link has no socket: whatever is forwarded fails without
+    // naming a capability.
+    let forward = async |lacks: &str, xml: &str| {
+        let features: Vec<&str> = LOCAL_CLUSTER_FEATURES
+            .iter()
+            .copied()
+            .filter(|f| *f != lacks)
+            .collect();
+        gateway.peers.seed_link_with_features(0, &features).await;
+        gateway
+            .forward_deploy(0, vec![("p.bpmn".into(), xml.into())], "<default>".into())
+            .await
+            .expect_err("refused, or the link has no socket")
+    };
+    for (cap, xml) in [
+        (ADHOC_EVENT_SUBPROCESS_CAPABILITY, &hosting),
+        (RECEIVE_TASK_CAPABILITY, &receiving),
+    ] {
+        let (status, detail) = forward(cap, xml).await;
+        assert_eq!(status, 503, "{detail}");
+        assert!(detail.contains(cap), "{detail}");
+        for (lacks, xml) in [
+            ("", xml.as_str()),
+            (cap, baseline.as_str()),
+            (cap, "<not-bpmn"),
+        ] {
+            let (_, detail) = forward(lacks, xml).await;
+            assert!(
+                !MODEL_CAPABILITIES.iter().any(|c| detail.contains(c)),
+                "forwarded: {detail}"
+            );
+        }
+    }
+}
+
 /// #2803 review: the non-Raft startup seed restores the sticky
 /// identity-revision requirement before any peer link is used, so a cached
 /// link to an identity-v1-only peer is dropped (and its redial refused)
