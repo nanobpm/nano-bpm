@@ -2869,14 +2869,35 @@ pub enum Event {
         instance_key: Key,
         container_key: Key,
     },
+    /// An interrupting event sub-process fired in the container (#4717): from
+    /// now until it closes the container accepts no more tools, also once the
+    /// event sub-process has ended and only `end` listeners or an incident keep
+    /// the container open (Zeebe: an interrupted flow scope activates no
+    /// children). Durable so replay rejects the same activations.
+    AdHocInterrupted {
+        instance_key: Key,
+        container_key: Key,
+    },
     /// The container's completion was due, but a tool activated meanwhile keeps
-    /// it open (#4779). Durable so the tool's end completes the container
-    /// instead of asking its agent for another turn. A replicated partition
-    /// emits it only once it activated `adhoc-completion-wait-v1`: a previous
-    /// release cannot decode it.
+    /// it open (#4779), or it hosts an event sub-process, whose triggers are
+    /// evaluated before it completes (#4717). Durable so the tool's end
+    /// completes the container instead of asking its agent for another turn. A
+    /// previous release cannot decode it: a replicated partition emits it only
+    /// once it activated `adhoc-completion-wait-v1`, or for a container hosting
+    /// an event sub-process, which that release refuses anyway.
+    ///
+    /// `cancelled`: the completion cancelled the remaining instances and now
+    /// waits for the container's `end` listeners (#4853). Durable so the
+    /// eventual [`Event::AdHocCompleted`] still reports it. Set only once
+    /// `adhoc-cancelled-end-listeners-v1` is active.
     AdHocCompletionDeferred {
         instance_key: Key,
         container_key: Key,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        cancelled: bool,
     },
     /// An ad-hoc container completed (the agent signalled completion, or no tools
     /// remained and none were requested, or a cancel was requested). Its runtime
@@ -3649,6 +3670,7 @@ impl Event {
             | Event::AdHocToolCompleted { instance_key, .. }
             | Event::AdHocIterated { instance_key, .. }
             | Event::AdHocCompletionConditionFulfilled { instance_key, .. }
+            | Event::AdHocInterrupted { instance_key, .. }
             | Event::AdHocCompletionDeferred { instance_key, .. }
             | Event::AdHocCompleted { instance_key, .. }
             | Event::MessageSubscriptionClosing { instance_key, .. }
@@ -4408,6 +4430,7 @@ impl Event {
             Event::AdHocActivated { container_key, .. }
             | Event::AdHocIterated { container_key, .. }
             | Event::AdHocCompletionConditionFulfilled { container_key, .. }
+            | Event::AdHocInterrupted { container_key, .. }
             | Event::AdHocCompletionDeferred { container_key, .. }
             | Event::AdHocCompleted { container_key, .. } => m = m.max(*container_key),
             Event::AdHocToolActivated {

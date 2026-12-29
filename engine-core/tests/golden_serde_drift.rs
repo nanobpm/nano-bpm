@@ -1306,10 +1306,12 @@ fn build_event_witnesses() -> Vec<Event> {
             canceled_at: 1_700_000_000_042,
         },
         // The #4779 deferred completion of an ad-hoc container a running tool
-        // keeps open. The executed corpus never defers one.
+        // keeps open, or (#4853) one that cancelled its remaining instances
+        // and runs its `end` listeners. The executed corpus never defers one.
         Event::AdHocCompletionDeferred {
             instance_key: 126,
             container_key: 127,
+            cancelled: true,
         },
         // The #1555 event sub-process held payload (a correlated payload
         // parked until the container's start event activates).
@@ -1563,6 +1565,11 @@ fn build_event_witnesses() -> Vec<Event> {
             subscription_key: 21,
             instance_key: 23,
             generation: 2,
+        },
+        // #4717 interrupted ad-hoc container (additive variant).
+        Event::AdHocInterrupted {
+            instance_key: 23,
+            container_key: 24,
         },
         // #1949 activation latch record (additive variant).
         // The #2700 caller attribution: a command's lead record. One

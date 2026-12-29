@@ -13,6 +13,8 @@ mod large_append;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
 
+mod promotion_crash;
+
 use nanobpmn_engine_core::ProcessBuilder;
 
 use super::*;
@@ -9280,6 +9282,10 @@ async fn retire_reclaims_a_volatile_snapshot_dir_but_never_a_durable_one() {
     durable.retire().await.expect("retire the durable member");
     assert!(durable.is_retired());
     assert!(
+        durable.log_is_closed(),
+        "no log flush may outlive the retirement: a rebuild replaces the directory (#4684)"
+    );
+    assert!(
         durable_snap_dir.exists(),
         "a durable snapshot dir is a recovery point — never reclaimed on retire"
     );
@@ -9541,18 +9547,18 @@ async fn a_crash_drains_a_paused_snapshot_chunk_write_and_refuses_later_ones() {
         std::fs::File::create(&held_path).expect("create the held body"),
         held_path.clone(),
         InFlightSnapshot::register(&Arc::default(), &held_path),
-        member.receive_gate(),
+        &member.snapshot_gate(),
     );
     held.write_all(b"live").await.expect("a live member writes");
     held.flush().await.expect("a live member writes");
 
     // Pause a chunk write inside the member's gate; the RPC's next chunk is
-    // acknowledged and queues behind it.
+    // acknowledged meanwhile.
     let (entered_tx, entered) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
-    let gate = member.receive_gate();
+    let handle = held.handle();
     let paused = std::thread::spawn(move || {
-        gate.write(|| {
+        handle.with(|_| {
             entered_tx.send(()).expect("signal");
             released.recv().expect("release");
             Ok(())
@@ -9612,7 +9618,7 @@ async fn a_received_body_writes_at_the_sought_offset() {
         std::fs::File::create(&path).expect("create"),
         path.clone(),
         InFlightSnapshot::register(&Arc::default(), &path),
-        Arc::default(),
+        &super::halt::SnapshotGate::default(),
     );
     let mut expected: Vec<u8> = (0..5 * 1024 * 1024_u32).map(|i| (i % 251) as u8).collect();
     body.write_all(&expected).await.expect("write");
@@ -9627,6 +9633,47 @@ async fn a_received_body_writes_at_the_sought_offset() {
     let (file, _, _in_flight) = body.into_parts().await.expect("into parts");
     drop(file);
     assert!(std::fs::read(&path).expect("read") == expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A served body reads like the plain file across seeks, including one made
+/// with bytes read ahead and one relative to them.
+#[tokio::test]
+async fn a_served_body_reads_at_the_sought_offset() {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let dir = unique_log_dir("4828-gated-read");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("snap-1.bin");
+    let expected: Vec<u8> = (0..5 * 1024 * 1024_u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &expected).expect("write");
+    let file = tokio::fs::File::open(&path).await.expect("open");
+    let gate = super::halt::SnapshotGate::default();
+    let mut body = SnapshotFile::open(file, path, &gate).await;
+    let mut all = Vec::new();
+    body.read_to_end(&mut all).await.expect("read");
+    assert!(all == expected);
+
+    let from = std::io::SeekFrom::Start(100);
+    assert_eq!(body.seek(from).await.expect("seek"), 100);
+    // A cancelled read: its bytes are read ahead of the reader.
+    let mut buf = [0u8; 64];
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut lost = tokio::io::ReadBuf::new(&mut buf);
+    let polled = tokio::io::AsyncRead::poll_read(Pin::new(&mut body), &mut cx, &mut lost);
+    if polled.is_pending() {
+        assert_eq!(body.stream_position().await.expect("position"), 100);
+        let by = std::io::SeekFrom::Current(10);
+        assert_eq!(body.seek(by).await.expect("seek"), 110);
+    } else {
+        let to = std::io::SeekFrom::Start(110);
+        body.seek(to).await.expect("seek");
+    }
+    let mut next = [0u8; 20];
+    body.read_exact(&mut next).await.expect("read");
+    assert_eq!(next, expected[110..130]);
+    gate.close();
+    assert!(body.read_u8().await.is_err(), "closed with its member");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -12189,6 +12236,23 @@ fn prioritised_adhoc_process() -> nanobpmn_engine_core::ProcessDefinition {
     .remove(0)
 }
 
+/// An ad-hoc container with an event sub-process directly inside it (#4717).
+fn adhoc_event_subprocess_process() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:signal id="Sig" name="sig" />
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:subProcess id="esp" triggeredByEvent="true">
+        <bpmn:startEvent id="es" isInterrupting="false"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
+        <bpmn:endEvent id="ee" /><bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" /></bpmn:subProcess>
+        </bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#,
+    )
+    .unwrap()
+    .remove(0)
+}
+
 /// #4663: an entry carrying an ad-hoc tool's job priority is stamped from its
 /// first build, so an unstamped one is refused, unlike the #4730 shapes.
 #[test]
@@ -12201,6 +12265,36 @@ fn a_prioritised_adhoc_tool_is_stamped_and_never_accepted_unstamped() {
         let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
         assert_eq!(back.command, command);
         assert!(serde_json::from_str::<ReplicatedCommand>(&json.replace(&stamp, "")).is_err());
+    }
+}
+
+/// #4717: an entry carrying an event sub-process inside an ad-hoc container is
+/// stamped past the nested-tool version, whole and as fragments, and only that
+/// stamp is accepted: this shape was stamped from its first build, so there is
+/// no unstamped legacy form.
+#[test]
+fn adhoc_event_subprocess_entries_are_stamped_and_accept_no_other_stamp() {
+    let version = CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS;
+    let current = format!(r#","cluster_version":{version}"#);
+    assert_eq!(
+        current.len() as u64,
+        MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
+    );
+    for command in commands_carrying(adhoc_event_subprocess_process()) {
+        let json = serde_json::to_string(&ReplicatedCommand::new(command.clone(), 1)).unwrap();
+        assert_eq!(json.matches(&current).count(), 1, "{json}");
+        let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.command, command);
+        let forged = (1..=SUPPORTED_CLUSTER_VERSION + 1)
+            .filter(|v| *v != version)
+            .map(|v| json.replace(&current, &format!(r#","cluster_version":{v}"#)))
+            .chain([json.replace(&current, "")]);
+        for entry in forged {
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&entry).is_err(),
+                "{entry}"
+            );
+        }
     }
 }
 
@@ -12324,7 +12418,14 @@ fn fanout_cluster_version_is_single_sourced() {
         CLUSTER_VERSION_CALLER_ATTRIBUTION,
         CLUSTER_VERSION_FANOUT_BOUNDS + 1
     );
-    assert_eq!(SUPPORTED_CLUSTER_VERSION, CLUSTER_VERSION_JOB_PRIORITY);
+    assert_eq!(
+        SUPPORTED_CLUSTER_VERSION,
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS
+    );
+    assert_eq!(
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS,
+        CLUSTER_VERSION_JOB_PRIORITY + 1
+    );
     assert_eq!(
         CLUSTER_VERSION_JOB_PRIORITY,
         CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS + 1

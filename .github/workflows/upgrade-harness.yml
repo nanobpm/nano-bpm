@@ -102,6 +102,18 @@ jobs:
           - feature: standby-attach-upgrade
             allow-unreleased: ''
             tag: v0.30.1
+          # #4715 (ADR 0076 section 7): a cluster without a stored layout is
+          # upgraded one node at a time and adopts its placement as version 1.
+          # Not a capability: pin the last release without layouts. The test
+          # checks that on the binary.
+          - feature: cluster-layout-adoption
+            allow-unreleased: ''
+            tag: v0.30.1
+          # #4850 (RELEASE.md section 1e2): an event sub-process directly
+          # inside an ad-hoc sub-process (#4717, cluster version 27): refused
+          # while an old member remains, then deployed, fired and restarted.
+          - feature: adhoc-event-subprocess-v1
+            allow-unreleased: '1'
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -227,8 +239,10 @@ jobs:
   # A third scenario (#4730) deploys an ad-hoc sub-process with compensation:
   # the newest release that does not know its fence must refuse it, and must
   # serve the same container without compensation. A fourth (#4814) does the
-  # same with an embedded sub-process tool of a nested ad-hoc sub-process, and
-  # a fifth (#4663) with an ad-hoc tool that declares a job priority.
+  # same with an embedded sub-process tool of a nested ad-hoc sub-process, a
+  # fifth (#4663) with an ad-hoc tool that declares a job priority, and a
+  # seventh (#4717) with an event sub-process directly inside an ad-hoc
+  # sub-process, whose interruption record that release must also refuse.
   downgrade-refusal:
     name: downgrade-refusal (previous release binary over HEAD's fenced storage)
     runs-on: ubuntu-24.04

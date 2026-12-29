@@ -408,7 +408,7 @@ async fn the_guarded_policy_waits_for_every_peer() {
         FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD, LOCAL_CLUSTER_FEATURES,
     };
     use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -417,7 +417,7 @@ async fn the_guarded_policy_waits_for_every_peer() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let legacy: Vec<&str> = LOCAL_CLUSTER_FEATURES
         .iter()
         .copied()
@@ -492,7 +492,7 @@ async fn the_caller_retention_fence_holds_inbound_and_outbound_for_observers_too
         FEATURE_AUTHZ_CALLER_RETENTION as RETENTION, LOCAL_CLUSTER_FEATURES,
     };
     const OBSERVER: u32 = 3;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -503,7 +503,7 @@ async fn the_caller_retention_fence_holds_inbound_and_outbound_for_observers_too
         num_partitions: 1,
         replication_factor: 3,
         observers: vec![OBSERVER],
-    };
+    });
     let legacy: Vec<&str> = LOCAL_CLUSTER_FEATURES
         .iter()
         .copied()

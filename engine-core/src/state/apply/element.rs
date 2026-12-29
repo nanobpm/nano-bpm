@@ -688,6 +688,8 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                         path_roots: std::collections::BTreeMap::new(),
                         path_ends: Vec::new(),
                         completing: false,
+                        cancelled: false,
+                        interrupted: false,
                     },
                 );
             }
@@ -795,10 +797,23 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             }
         }
 
+        // An interrupting event sub-process took the container over (#4717).
+        Event::AdHocInterrupted {
+            instance_key,
+            container_key,
+        } => {
+            if let Some(instance) = state.instances.get_mut(instance_key) {
+                if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
+                    adhoc.interrupted = true;
+                }
+            }
+        }
+
         // The container completes once the tools that hold it open drain.
         Event::AdHocCompletionDeferred {
             instance_key,
             container_key,
+            cancelled,
         } => {
             if let Some(adhoc) = state
                 .instances
@@ -806,6 +821,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                 .and_then(|i| i.adhoc_instances.get_mut(container_key))
             {
                 adhoc.completing = true;
+                adhoc.cancelled |= *cancelled;
             }
         }
 

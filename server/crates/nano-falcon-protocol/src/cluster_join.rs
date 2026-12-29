@@ -320,6 +320,21 @@ pub const FEATURE_ADHOC_COMPLETION_WAIT: &str =
 /// latch; a non-replicated journal always releases them.
 pub const FEATURE_ADHOC_TERMINATED_TOOL_RELEASE: &str =
     nanobpmn_engine_core::ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY;
+/// A BPMN error thrown from a listener job is rejected, and resolving the
+/// incident of one a previous release accepted creates the listener's job again
+/// (#4839). A previous release accepts the command and journals other events,
+/// so replicas would diverge. Activated like
+/// [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through the generic one-way
+/// latch; a non-replicated journal always rejects.
+pub const FEATURE_LISTENER_JOB_ERROR_REJECTION: &str =
+    nanobpmn_engine_core::LISTENER_JOB_ERROR_REJECTION_CAPABILITY;
+/// An ad-hoc container that completes by cancelling its remaining instances
+/// runs its `end` listeners (#4853), where a previous release completes at
+/// once, so replicas would journal different events. Activated like
+/// [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through the generic one-way
+/// latch; a non-replicated journal always runs them.
+pub const FEATURE_ADHOC_CANCELLED_END_LISTENERS: &str =
+    nanobpmn_engine_core::ADHOC_CANCELLED_END_LISTENERS_CAPABILITY;
 /// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast
 /// stages an oversized recipient's output-mapping writes across commands as
 /// `SignalOutputStaged` / `SignalOutputCommitted` /
@@ -675,6 +690,11 @@ pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
 /// read index before it lists `deleteHistory` history; a leader that does
 /// not advertise it is never asked, so the follower fails closed (503).
 pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
+/// Replica lineage report (#4684): this binary answers the intra-cluster
+/// `ReplicaLineage` frame with how much of each partition it holds. A
+/// leader-durable node asks before it leads; a peer that does not advertise
+/// it counts as one that did not answer.
+pub const FEATURE_REPLICA_LINEAGE: &str = "replica-lineage-v1";
 /// The layout group (#4714, ADR 0076): this binary answers the intra-cluster
 /// `LayoutGroup` frame. While a member does not advertise it, a fresh cluster
 /// does not form the group; the partitions run as before.
@@ -723,6 +743,12 @@ pub const FEATURE_JOB_PRIORITY: &str =
 /// and join gating follow from the model-capability registry (#2750).
 pub const FEATURE_ADHOC_COMPENSATION: &str =
     nanobpmn_engine_core::model_capability::ADHOC_COMPENSATION_CAPABILITY;
+
+/// Event sub-processes directly inside an ad-hoc sub-process (#4717): this
+/// binary arms them with the container and keeps it open while one runs.
+/// Gated through the model-capability registry like the features above.
+pub const FEATURE_ADHOC_EVENT_SUBPROCESS: &str =
+    nanobpmn_engine_core::model_capability::ADHOC_EVENT_SUBPROCESS_CAPABILITY;
 
 /// Embedded sub-process tools of a nested ad-hoc container (#4729): this binary
 /// resolves such a tool's flow scope to the nested container. Gated like
@@ -867,6 +893,8 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
     FEATURE_ADHOC_COMPLETION_WAIT,
     FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
+    FEATURE_LISTENER_JOB_ERROR_REJECTION,
+    FEATURE_ADHOC_CANCELLED_END_LISTENERS,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_LAYOUT_GROUP,
@@ -876,8 +904,10 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
     FEATURE_SUBSCRIPTION_PROCESS_ID,
     FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
+    FEATURE_REPLICA_LINEAGE,
     FEATURE_FENCED_INSTANCE_READ,
     FEATURE_ADHOC_COMPENSATION,
+    FEATURE_ADHOC_EVENT_SUBPROCESS,
     FEATURE_NESTED_ADHOC_SUBPROCESS,
 ];
 

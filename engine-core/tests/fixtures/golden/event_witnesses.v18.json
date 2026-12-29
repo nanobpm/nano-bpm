@@ -8,6 +8,7 @@
   },
   {
     "AdHocCompletionDeferred": {
+      "cancelled": true,
       "container_key": 127,
       "instance_key": 126
     }
@@ -310,6 +311,12 @@
       "generation": 2,
       "instance_key": 23,
       "subscription_key": 21
+    }
+  },
+  {
+    "AdHocInterrupted": {
+      "container_key": 24,
+      "instance_key": 23
     }
   },
   {

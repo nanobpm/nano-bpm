@@ -1014,9 +1014,11 @@ impl ProcessAcc {
         // joins. Checked pre-pruning (leaf tools are removed just below) and only
         // for the tool ITSELF: listeners on deeper elements inside a retained
         // sub-process tool's body run by ordinary token flow and DO fire, so they
-        // are left alone. Document order keeps the error deterministic.
+        // are left alone. An event sub-process is no tool and runs by ordinary
+        // token flow too (#4717). Document order keeps the error deterministic.
         if let Some(bad) = self.nodes.iter().find(|n| {
             (!n.start_listeners.is_empty() || !n.end_listeners.is_empty())
+                && !n.is_event_subprocess
                 && !wired_handler_ids.contains(&n.id)
                 && n.parent.as_deref().is_some_and(|p| adhoc_ids.contains(p))
         }) {
@@ -1158,8 +1160,24 @@ impl ProcessAcc {
                 })
                 .map(|n| n.id.clone())
                 .collect();
-            // Is `id` a retained element: a subProcess tool or a wired
-            // compensation handler (#633), or part of the body of one? The
+            // Event sub-processes directly inside an ad-hoc container (#4717):
+            // never a tool the agent activates, but armed on the container's
+            // scope while it is active (Zeebe parity). Like a subProcess tool
+            // they and their body stay in the executable graph; unlike one they
+            // get no catalog entry.
+            let event_subprocess_ids: std::collections::BTreeSet<String> = self
+                .nodes
+                .iter()
+                .filter(|n| {
+                    matches!(n.kind, NodeKind::SubProcess)
+                        && n.is_event_subprocess
+                        && n.parent.as_deref().is_some_and(|p| adhoc_ids.contains(p))
+                })
+                .map(|n| n.id.clone())
+                .collect();
+            // Is `id` a retained element: a subProcess tool, an event
+            // sub-process (#4717) or a wired compensation handler (#633), or
+            // part of the body of one? The
             // nearest enclosing ad-hoc container decides first: its content is
             // its tool catalog, also when the container is itself a handler.
             let in_subprocess_tool = |id: &str| -> bool {
@@ -1168,7 +1186,10 @@ impl ProcessAcc {
                     if c != id && adhoc_ids.contains(c) {
                         return false;
                     }
-                    if subprocess_tool_ids.contains(c) || wired_handler_ids.contains(c) {
+                    if subprocess_tool_ids.contains(c)
+                        || event_subprocess_ids.contains(c)
+                        || wired_handler_ids.contains(c)
+                    {
                         return true;
                     }
                     cur = parent_of.get(c).copied();
@@ -1187,27 +1208,38 @@ impl ProcessAcc {
             // an escalation throw's side effect (its boundary handler would
             // never fire), so reject the placement at deploy. A compensation
             // throw directly in the container is a real tool
-            // (`AdHocToolKind::CompensationThrow`, #633); one nested in a
-            // pruned event sub-process never runs, so it is rejected as well.
-            // Document order keeps the error deterministic.
-            if let Some(bad) = self.nodes.iter().find(|n| {
-                pruned.contains(&n.id)
-                    && (n.is_escalation_throw
-                        || (n.is_compensation_throw
-                            && !n.parent.as_deref().is_some_and(|p| adhoc_ids.contains(p))))
-            }) {
-                let construct = if bad.is_escalation_throw {
-                    "escalation throw event"
-                } else {
-                    "compensation throw event nested in an event sub-process"
-                };
+            // (`AdHocToolKind::CompensationThrow`, #633), and a throw inside an
+            // event sub-process runs by token flow (#4717). Document order
+            // keeps the error deterministic.
+            if let Some(bad) = self
+                .nodes
+                .iter()
+                .find(|n| pruned.contains(&n.id) && n.is_escalation_throw)
+            {
                 return Err(ParseError::InvalidProcess {
                     process_id: self.id.clone(),
                     reason: format!(
-                        "ad-hoc sub-process must not contain a {construct} ({}); \
+                        "ad-hoc sub-process must not contain an escalation throw event ({}); \
                          nano cannot execute it as an ad-hoc tool, so it would be \
                          silently dropped",
                         bad.id
+                    ),
+                });
+            }
+
+            // An event sub-process is started by its trigger only. The general
+            // check runs after pruning, when a flow between it and a pruned
+            // tool is already gone (#4717).
+            if let Some(bad) = self.flows.iter().find_map(|f| {
+                [f.source.as_deref(), f.target.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .find(|id| event_subprocess_ids.contains(*id))
+            }) {
+                return Err(ParseError::InvalidProcess {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "event sub-process {bad} must not be the source or target of a sequenceFlow"
                     ),
                 });
             }

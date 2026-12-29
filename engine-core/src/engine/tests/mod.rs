@@ -9,10 +9,12 @@ use crate::ActivateElementInstruction;
 // Per-concern test submodules (slice 7 of #1201): each test moved verbatim
 // into the file matching its concern; shared helpers stay here.
 mod adhoc;
+mod adhoc_cancelled_end_listeners;
 mod adhoc_compensation;
 mod adhoc_completion_wait;
 mod adhoc_container_outputs;
 mod adhoc_drain_scaling;
+mod adhoc_event_subprocess;
 mod adhoc_modify;
 mod adhoc_nested_subprocess;
 mod agent_scan_guard;
@@ -55,6 +57,7 @@ mod job_single_delivery;
 mod jobs;
 mod join_scopes;
 mod lifecycle;
+mod listener_job_error;
 mod listeners;
 mod message_buffering;
 mod message_cardinality;

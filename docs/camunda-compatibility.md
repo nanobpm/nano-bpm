@@ -172,8 +172,7 @@ container therefore compensates only its own execution path, and a throw in the
 enclosing scope reaches every tool once the container has completed. Cancelled
 paths, and an interrupted container, drop their subscriptions. An
 `isForCompensation` activity wired to a compensation boundary is a handler, not a
-tool: it cannot be activated by id. A compensation throw nested in an event
-sub-process directly inside the container is rejected at deploy. During a rolling
+tool: it cannot be activated by id. During a rolling
 upgrade, a definition using any of this is refused with a retryable `503` until
 every member advertises `adhoc-compensation-v1`, and a downgraded binary refuses
 storage that holds one ([cluster version 24](upgrading/cluster-version-24.md)). Pinned by
@@ -185,6 +184,28 @@ accepts it: the container waits for the new tool, then runs its `end` listeners
 again before it completes (#4779). In a replicated group this holds once
 every member advertises `adhoc-completion-wait-v1`. Pinned by
 `engine/tests/adhoc_completion_wait.rs`.
+
+An event sub-process directly inside an ad-hoc sub-process is **executed**
+(https://github.com/nanobpm/nano-bpm/issues/4717). As in Camunda it is not a tool:
+neither it nor its body can be activated by id. Its trigger is armed while the
+container is active, per multi-instance child, and a running one keeps the
+container open. A non-interrupting one runs next to the agent and the tools; an
+interrupting one cancels the container's job and tools and resolves their
+incidents, and the container completes when it ends. Errors and escalations of
+the tools reach it before the container's own boundary events. It catches nothing
+once the container's `end` listeners have started. Its own `start` and `end`
+listeners run. Cancelling the
+remaining instances (the default when the completion condition is met) cancels a
+running one too. Compensation and escalation throws are allowed inside it.
+As in Camunda, a compensation throw in it whose `activityRef` names a completed
+tool runs no handler: the tool's subscription is in its own inner instance.
+**Deviation:** as in any event sub-process, a compensation throw without an
+`activityRef` does not reach the activities completed in the enclosing scope, here
+the finished tools (https://github.com/nanobpm/nano-bpm/issues/4798). During a
+rolling upgrade, such a definition needs every member to advertise
+`adhoc-event-subprocess-v1`, and a downgraded binary refuses storage that holds
+one ([cluster version 27](upgrading/cluster-version-27.md)). Pinned by
+`engine/tests/adhoc_event_subprocess.rs`.
 
 | Element | Status | Evidence |
 |---|---|---|
@@ -302,6 +323,29 @@ For a leased job, completion, failure, and error commands require its matching
 updates may omit the token for operator updates, but a supplied token is checked.
 Expiry alone does not supersede the token: the previous worker can finish until
 a subsequent activation replaces it.
+
+**A listener job cannot throw a BPMN error (#4839).** As in Camunda, throwing an
+error for an execution or task listener job is rejected with `INVALID_STATE`
+(HTTP 409), and no boundary event or event sub-process catches it. The job keeps
+its lock and retries, so the worker can still complete or fail it. In a
+replicated group this holds once every member advertises
+`listener-job-error-rejection-v1`; see the
+[upgrade note](upgrading/listener-job-errors.md). Pinned by
+`engine/tests/listener_job_error.rs`.
+
+**`end` listeners of a cancelling ad-hoc sub-process (#4853).** As in Camunda, an
+ad-hoc sub-process that completes by cancelling its remaining instances (the
+agent reports `completionConditionFulfilled`, the completion condition is met, or
+`cancelRemainingInstances` is requested) runs its `end` execution listeners
+before the next element starts. **Deviation:** Camunda rejects a cancel request
+once the sub-process is completing. Nano accepts it: an open `end` listener job
+keeps running if nothing else is left, otherwise the rest is cancelled and the
+`end` listeners start again. **Gap:** an ad-hoc sub-process nested as a tool of
+another one does not run its `end` listeners on any completion
+(https://github.com/nanobpm/nano-bpm/issues/4862). In a replicated group this
+holds once every member advertises `adhoc-cancelled-end-listeners-v1`; see the
+[upgrade note](upgrading/adhoc-cancelled-end-listeners.md). Pinned by
+`engine/tests/adhoc_cancelled_end_listeners.rs`.
 
 **Lease-token parity and idempotent settlement replay (#1181).** Since #1137,
 Nano mints an opaque, deadline-independent `nano-lease:<hex>` token per leased

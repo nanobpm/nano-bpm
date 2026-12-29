@@ -1314,22 +1314,11 @@ impl ActiveSegment {
     }
 }
 
-/// Syncs `file`, or the directory it is a handle of. Every durability barrier
-/// of the journal directory goes through here, so that the power-loss tests
-/// see it ([`crate::powerloss`]).
-pub(crate) fn sync_file(file: &File) -> io::Result<()> {
-    #[cfg(all(test, unix))]
-    crate::powerloss::check_sync(file)?;
-    file.sync_all()?;
-    #[cfg(all(test, unix))]
-    crate::powerloss::synced(file);
-    Ok(())
-}
-
 /// The directory barrier of a rename, create or remove in the journal
 /// directory. A failure is an error: the caller must not rely on a name that a
 /// power loss may still drop.
 pub(crate) use crate::durable_fs::sync_dir as fsync_dir;
+pub(crate) use crate::durable_fs::sync_file;
 
 /// Atomically replaces a boundary file, contents synced before the rename, so a
 /// power loss leaves the old or the new contents, never an empty file. The new

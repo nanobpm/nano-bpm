@@ -48,6 +48,12 @@
 //! is upgraded, the result survives snapshot recovery, and the old binary
 //! refuses the upgraded data.
 //!
+//! `an_event_subprocess_in_an_adhoc_subprocess_survives_a_real_rolling_upgrade`
+//! (#4850) covers cluster version 27 (`adhoc-event-subprocess-v1`): an upgraded
+//! member refuses such a deployment with a `503` and writes nothing while an old
+//! member remains; afterwards an interrupting event sub-process fires, before
+//! and after every member restarts, and the old binary refuses the storage.
+//!
 //! `a_promoted_observer_admits_no_ungranted_caller_after_a_real_rolling_upgrade`
 //! (#4304) adds an observer (ADR 0072) that lags the roll of an enforcing
 //! cluster: once the voters delegate to the engine its links carry no command,
@@ -111,11 +117,15 @@ fn envelope_field() -> &'static str {
 
 /// `NANO_UPGRADE_FEATURE` values that select a scenario but name no capability
 /// latch, so the generic latch test skips them.
-const NOT_A_LATCH: [&str; 4] = [
+const NOT_A_LATCH: [&str; 6] = [
     ENFORCEMENT_FEATURE,
     DELEGATION_FEATURE,
     SEQUENCE_FLOW_IDS_FEATURE,
     STANDBY_ATTACH_FEATURE,
+    LAYOUT_ADOPTION_FEATURE,
+    // A capability that gates a deployment, not a latch: its entries carry a
+    // cluster version but no envelope field.
+    EVENT_SUBPROCESS_FEATURE,
 ];
 
 /// [`envelope_field`] of `feature`; `None` when it is no supported latch.
@@ -724,6 +734,8 @@ fn batch_item_kinds(normal: &serde_json::Value) -> Vec<String> {
 /// Every replicated command in a member's Raft log, each carrying its batch's
 /// replicated fields (see [`LoggedItem::batch`]).
 fn raft_items(data: &Path, partition: u64) -> Vec<LoggedItem> {
+    // A scenario without a latch has no envelope field, so no stamped item.
+    let field = (!NOT_A_LATCH.contains(&feature().as_str())).then(envelope_field);
     let mut out = Vec::new();
     for (index, normal) in raft_batches(data, partition) {
         let mut batch = normal.clone();
@@ -736,10 +748,10 @@ fn raft_items(data: &Path, partition: u64) -> Vec<LoggedItem> {
                 index,
                 // A mark is `true`, or a non-empty list of capability names
                 // (`activate_capabilities`).
-                stamped: match &item[envelope_field()] {
+                stamped: field.is_some_and(|field| match &item[field] {
                     serde_json::Value::Array(names) => !names.is_empty(),
                     mark => mark.as_bool() == Some(true),
-                },
+                }),
                 payload: item.to_string(),
                 batch: batch.clone(),
             });
@@ -3811,6 +3823,361 @@ fn adhoc_container_outputs_survive_a_real_rolling_upgrade() {
     keys.extend(create_instances(&c, 0, 2));
     c.kill(2);
     c.assert_no_divergence("after the rollback attempts");
+}
+
+// ---------------------------------------------------------------------------
+// #4850: event sub-processes directly inside an ad-hoc sub-process (#4717).
+// ---------------------------------------------------------------------------
+
+/// The capability of cluster version 27 (#4717).
+const EVENT_SUBPROCESS_FEATURE: &str =
+    nanobpmn_engine_core::model_capability::ADHOC_EVENT_SUBPROCESS_CAPABILITY;
+const EVENT_SUBPROCESS_PROCESS: &str = "upgrade-adhoc-esp";
+const EVENT_SUBPROCESS_SIGNAL: &str = "upgrade-adhoc-esp-signal";
+/// Job types of the container's tool and of the event sub-process's body.
+const EVENT_SUBPROCESS_TOOL: &str = "upgrade-adhoc-esp-tool";
+const EVENT_SUBPROCESS_HANDLER: &str = "upgrade-adhoc-esp-handler";
+const VERSION_27_STAMP: &str = "\"cluster_version\":27";
+/// The stored container's fence, which the previous release cannot decode.
+const EVENT_SUBPROCESS_FENCE: &str = "EventSubProcessHost";
+/// The journal record of an interruption, unknown to the previous release too.
+const INTERRUPTED_RECORD: &str = "AdHocInterrupted";
+
+/// `start -> ad-hoc container -> end`, with DI. The container starts its tool
+/// at once and directly holds an interrupting signal event sub-process with one
+/// service task. The container ends when that event sub-process does.
+fn event_subprocess_bpmn() -> String {
+    let id = EVENT_SUBPROCESS_PROCESS;
+    let signal = EVENT_SUBPROCESS_SIGNAL;
+    let tool = EVENT_SUBPROCESS_TOOL;
+    let handler = EVENT_SUBPROCESS_HANDLER;
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{id}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:signal id="sig" name="{signal}" />
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:adHocSubProcess id="host">
+      <bpmn:extensionElements><zeebe:adHoc activeElementsCollection="=[&quot;tool&quot;]" /></bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming>
+      <bpmn:outgoing>f2</bpmn:outgoing>
+      <bpmn:serviceTask id="tool">
+        <bpmn:extensionElements><zeebe:taskDefinition type="{tool}" /></bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:subProcess id="esp" triggeredByEvent="true">
+        <bpmn:startEvent id="esp_start" isInterrupting="true">
+          <bpmn:outgoing>e1</bpmn:outgoing>
+          <bpmn:signalEventDefinition signalRef="sig" />
+        </bpmn:startEvent>
+        <bpmn:serviceTask id="handler">
+          <bpmn:extensionElements><zeebe:taskDefinition type="{handler}" /></bpmn:extensionElements>
+          <bpmn:incoming>e1</bpmn:incoming>
+          <bpmn:outgoing>e2</bpmn:outgoing>
+        </bpmn:serviceTask>
+        <bpmn:endEvent id="esp_end"><bpmn:incoming>e2</bpmn:incoming></bpmn:endEvent>
+        <bpmn:sequenceFlow id="e1" sourceRef="esp_start" targetRef="handler" />
+        <bpmn:sequenceFlow id="e2" sourceRef="handler" targetRef="esp_end" />
+      </bpmn:subProcess>
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="host" />
+    <bpmn:sequenceFlow id="f2" sourceRef="host" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{id}">
+    <bpmndi:BPMNPlane id="pl-{id}" bpmnElement="{id}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="242" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="host_di" bpmnElement="host" isExpanded="true"><dc:Bounds x="200" y="80" width="440" height="360" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="tool_di" bpmnElement="tool"><dc:Bounds x="240" y="110" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="esp_di" bpmnElement="esp" isExpanded="true"><dc:Bounds x="240" y="220" width="360" height="180" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="esp_start_di" bpmnElement="esp_start"><dc:Bounds x="270" y="292" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="handler_di" bpmnElement="handler"><dc:Bounds x="360" y="270" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="esp_end_di" bpmnElement="esp_end"><dc:Bounds x="520" y="292" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="700" y="242" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="260" /><di:waypoint x="200" y="260" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="640" y="260" /><di:waypoint x="700" y="260" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="e1_di" bpmnElement="e1"><di:waypoint x="306" y="310" /><di:waypoint x="360" y="310" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="e2_di" bpmnElement="e2"><di:waypoint x="460" y="310" /><di:waypoint x="520" y="310" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+/// `start -> receive task -> end`, with DI: a shape behind the older
+/// `receive-task-v1` gate, which the previous release advertises.
+fn receive_task_bpmn(id: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{id}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:message id="msg" name="{id}-message"><bpmn:extensionElements><zeebe:subscription correlationKey="=&quot;k&quot;" /></bpmn:extensionElements></bpmn:message>
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:receiveTask id="receive" messageRef="msg"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:receiveTask>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="receive" />
+    <bpmn:sequenceFlow id="f2" sourceRef="receive" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{id}">
+    <bpmndi:BPMNPlane id="pl-{id}" bpmnElement="{id}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="122" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="receive_di" bpmnElement="receive"><dc:Bounds x="200" y="100" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="360" y="122" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="140" /><di:waypoint x="200" y="140" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="300" y="140" /><di:waypoint x="360" y="140" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+/// Upgraded member `via` refuses the probe with a `503` naming the capability.
+/// The same gate reports an unreachable peer the same way, so a receive task
+/// (which needs a capability every member has) is accepted through it first.
+fn assert_event_subprocess_refused(c: &Cluster, via: usize, phase: &str) {
+    let control = format!("upgrade-receive-{phase}-{via}");
+    deploy_resource(
+        c,
+        via,
+        &format!("{control}.bpmn"),
+        &receive_task_bpmn(&control),
+    );
+    let answer = deploy_attempt(c, via, "adhoc-esp.bpmn", &event_subprocess_bpmn());
+    assert!(
+        answer
+            .as_ref()
+            .is_some_and(|(status, raw)| *status == 503 && raw.contains(EVENT_SUBPROCESS_FEATURE)),
+        "node {via} did not refuse the event sub-process with a 503 naming \
+         {EVENT_SUBPROCESS_FEATURE} while an old member is present: {answer:?}\n{}",
+        tail(&c.all_logs())
+    );
+}
+
+/// Whether member `m`'s Raft log of partition `p` holds the probe's definition
+/// in an entry stamped with cluster version 27.
+fn logged_event_subprocess(m: &Member, p: u64) -> bool {
+    raft_items(&m.data, p)
+        .iter()
+        .any(|i| i.payload.contains(EVENT_SUBPROCESS_FENCE) && i.payload.contains(VERSION_27_STAMP))
+}
+
+/// No member holds any trace of the refused deployment: not in a Raft log, a
+/// journal or a snapshot. [`logged_event_subprocess`] and [`journal_mentions`]
+/// find it once it is accepted, so this is not vacuous.
+fn assert_event_subprocess_unwritten(c: &Cluster, phase: &str) {
+    for m in &c.members {
+        assert!(
+            !journal_mentions(&m.data, EVENT_SUBPROCESS_PROCESS),
+            "{phase}: node {} stored the refused deployment",
+            m.id
+        );
+        for p in 0..PARTITIONS {
+            for item in raft_items(&m.data, p) {
+                assert!(
+                    !item.payload.contains(EVENT_SUBPROCESS_PROCESS)
+                        && !item.payload.contains(VERSION_27_STAMP),
+                    "{phase}: node {} partition {p} logged the refused deployment: {item:?}",
+                    m.id
+                );
+            }
+        }
+    }
+}
+
+/// Waits until `n` distinct `job_type` jobs were activated. None is completed.
+fn await_jobs(c: &Cluster, job_type: &str, n: usize, phase: &str) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut via = 0;
+    wait_for(
+        &format!("{n} {job_type} job(s) {phase}"),
+        Duration::from_secs(120),
+        || {
+            seen.extend(
+                activate_jobs(c, via, job_type, "none")
+                    .into_iter()
+                    .map(|j| j.0),
+            );
+            via = (via + 1) % NODES;
+            seen.len() >= n
+        },
+        c,
+    );
+}
+
+/// Broadcasts the probe's signal until the owner of each instance in `keys` has
+/// journaled its container's interruption. A container is interrupted once,
+/// whatever the number of broadcasts.
+fn interrupt_containers(c: &Cluster, via: usize, keys: &[String], phase: &str) {
+    let body = format!(r#"{{"signalName":"{EVENT_SUBPROCESS_SIGNAL}"}}"#);
+    let mut last: Option<Instant> = None;
+    wait_for(
+        &format!("{} container interruption(s) {phase}", keys.len()),
+        Duration::from_secs(120),
+        || {
+            if last.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                let answer = request(c.port(via), "POST", "/v2/signals/broadcast", Some(&body));
+                eprintln!("[upgrade] signal broadcast {phase}: {answer:?}");
+                last = Some(Instant::now());
+            }
+            keys.iter().all(|key| {
+                let p = nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap());
+                let owner = &c.members[journal_owner(c, p)];
+                let record = format!(r#""{INTERRUPTED_RECORD}":{{"instance_key":{key},"#);
+                journal_mentions(&owner.data, &record)
+            })
+        },
+        c,
+    );
+}
+
+/// #4850 (RELEASE.md section 1e2): an event sub-process directly inside an
+/// ad-hoc sub-process (`adhoc-event-subprocess-v1`, cluster version 27) on a
+/// real 3-node, RF=3 cluster rolled from the previous release onto HEAD:
+///
+/// 1. **mixed cluster**: with two and with one old member left, every upgraded
+///    member refuses the deployment with a retryable `503`, and no member
+///    writes any of it;
+/// 2. **fully upgraded**: the same deployment is accepted (a version-27 entry
+///    on every member), and a signal interrupts a running container on every
+///    partition;
+/// 3. **restart**: every member in turn restarts from a journal snapshot plus a
+///    tail, with interrupted and still armed containers, and agrees with its
+///    peers. Then the armed ones are interrupted too, and all complete;
+/// 4. **rollback refusal**: the previous release refuses a member's storage.
+///
+/// Only upgraded members are asked in phase 1: the gate is theirs. With two old
+/// members left, partition 0 is led by one of them (node 0 just restarted), so
+/// the upgraded member must refuse instead of forwarding to a leader that would
+/// deploy the shape without its event sub-process.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn an_event_subprocess_in_an_adhoc_subprocess_survives_a_real_rolling_upgrade() {
+    if feature() != EVENT_SUBPROCESS_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs an old build \
+             lacking {EVENT_SUBPROCESS_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    assert_old_binary_predates_feature();
+    let mut c = Cluster::new("adhoc-esp");
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // ---- Phase 1: rolling upgrade.
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_all_partitions_led(&c);
+        let old_left = NODES - 1 - id;
+        if old_left > 0 {
+            let phase = format!("{old_left}-old");
+            for via in 0..=id {
+                assert_event_subprocess_refused(&c, via, &phase);
+            }
+            // Entries committed after the refusals, applied by every member.
+            keys.extend(create_on_every_partition(&c, id, "demo"));
+            assert_visible_everywhere(&mut c, &keys);
+            assert_event_subprocess_unwritten(&c, &phase);
+        }
+        c.assert_no_divergence(&format!("after upgrading node {id}"));
+    }
+
+    // ---- Phase 2: fully upgraded.
+    deploy_resource(&c, 0, "adhoc-esp.bpmn", &event_subprocess_bpmn());
+    wait_for(
+        "every member to log and journal the version-27 deployment",
+        Duration::from_secs(60),
+        || {
+            c.members.iter().all(|m| {
+                (0..PARTITIONS).all(|p| logged_event_subprocess(m, p))
+                    && journal_mentions(&m.data, EVENT_SUBPROCESS_PROCESS)
+            })
+        },
+        &c,
+    );
+    let mut probes = create_on_every_partition(&c, 1, EVENT_SUBPROCESS_PROCESS);
+    await_jobs(&c, EVENT_SUBPROCESS_TOOL, probes.len(), "after the upgrade");
+    interrupt_containers(&c, 2, &probes, "after the upgrade");
+    await_jobs(
+        &c,
+        EVENT_SUBPROCESS_HANDLER,
+        probes.len(),
+        "after the upgrade",
+    );
+    // These stay armed across the restarts.
+    let armed = create_on_every_partition(&c, 1, EVENT_SUBPROCESS_PROCESS);
+    probes.extend(armed.iter().cloned());
+    assert_visible_everywhere(&mut c, &probes);
+    assert_same_engine_states(&c, "after the first interruptions");
+    c.assert_no_divergence("after the first interruptions");
+
+    // ---- Phase 3: every member restarts from a snapshot and a journal tail.
+    for id in 0..NODES {
+        let checkpoint = force_journal_snapshot(&c, id);
+        let applied_at_checkpoint = raft_status(&c, id).expect("node answers /debug/raft");
+        grow_tail_past_checkpoint(&c, id, &checkpoint, &applied_at_checkpoint, &mut keys);
+        let before = log_heads(&c);
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        assert_recovered_from_checkpoint(&c, id, &checkpoint);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
+        assert_fresh_digest_claims(&c, &before, id, &mut keys);
+        assert_visible_everywhere(&mut c, &keys);
+        assert_visible_everywhere(&mut c, &probes);
+        assert_same_engine_states(&c, &format!("after restarting node {id}"));
+        c.assert_no_divergence(&format!("after restarting node {id}"));
+    }
+    interrupt_containers(&c, 0, &armed, "after the restarts");
+    // The tools never complete, so an instance ends only because its container
+    // was interrupted and its event sub-process then ended.
+    let mut via = 0;
+    wait_for(
+        "every interrupted container to complete",
+        Duration::from_secs(180),
+        || {
+            for (key, _) in activate_jobs(&c, via, EVENT_SUBPROCESS_HANDLER, "none") {
+                let path = format!("/v2/jobs/{key}/completion");
+                let _ = request(c.port(via), "POST", &path, Some("{}"));
+            }
+            via = (via + 1) % NODES;
+            probes
+                .iter()
+                .all(|k| instance_state(&c, via, k).as_deref() == Some("COMPLETED"))
+        },
+        &c,
+    );
+    assert_state_on(&mut c, &[0, 1, 2], &probes, "COMPLETED");
+    assert_same_engine_states(&c, "after the last interruptions");
+    c.assert_no_divergence("after the last interruptions");
+
+    // ---- Phase 4: rollback refusal.
+    c.kill(2);
+    c.start(2, Bin::Old);
+    await_rollback_refusal(&mut c, 2, "an event sub-process in an ad-hoc sub-process");
+    let log = strip_ansi(&c.log_of_boot(2, c.last_boot(2)));
+    // Either record of this capability may be the first one replay meets: the
+    // forced snapshot can have compacted the deployment out of the journal that
+    // is replayed first, which leaves the later interruption.
+    assert!(
+        [EVENT_SUBPROCESS_FENCE, INTERRUPTED_RECORD]
+            .iter()
+            .any(|v| log.contains(&format!("unknown variant `{v}`"))),
+        "the previous release did not refuse a record of {EVENT_SUBPROCESS_FEATURE}\n{}",
+        tail(&log)
+    );
+    keys.extend(create_instances(&c, 0, 2));
+    c.assert_no_divergence("after the rollback attempt");
 }
 
 /// The capability of cluster version 23 (#4237): the generic one-way latch
@@ -7185,4 +7552,157 @@ fn a_standby_attach_from_an_old_release_resumes_after_every_kill() {
         );
     }
     drop(source);
+}
+
+// ---------------------------------------------------------------------------
+// #4715: a cluster older than the stored cluster layout adopts one across a
+// REAL rolling upgrade (ADR 0076 section 7).
+// ---------------------------------------------------------------------------
+
+const LAYOUT_ADOPTION_FEATURE: &str = "cluster-layout-adoption";
+
+/// The partitions member `id` runs, each with whether it is only a learner, as
+/// its Raft groups report them.
+fn hosted(c: &Cluster, id: usize) -> Option<Vec<(u64, bool)>> {
+    let (200, body) = request(c.port(id), "GET", "/debug/raft", None)? else {
+        return None;
+    };
+    let mut out: Vec<(u64, bool)> = body
+        .lines()
+        .filter_map(|l| {
+            let field = |k: &str| l.split_whitespace().find_map(|kv| kv.strip_prefix(k));
+            Some((
+                field("partition=")?.parse().ok()?,
+                field("state=")? == "Learner",
+            ))
+        })
+        .collect();
+    out.sort_unstable();
+    Some(out)
+}
+
+/// Waits until every member runs exactly the partitions it had at first, in the
+/// same role, and each has a leader.
+fn await_unmoved(c: &Cluster, expected: &[Vec<(u64, bool)>], phase: &str) {
+    let views = || {
+        (0..c.members.len())
+            .map(|id| hosted(c, id))
+            .collect::<Vec<_>>()
+    };
+    let same =
+        |v: &[Option<Vec<(u64, bool)>>]| v.iter().zip(expected).all(|(v, e)| v.as_ref() == Some(e));
+    let settled = holds_within(Duration::from_secs(90), || {
+        same(&views()) && knows_every_leader(c, OBSERVER)
+    });
+    assert!(
+        settled,
+        "{phase}: the members run {:?}, expected {expected:?}\n{}",
+        views(),
+        tail(&c.all_logs())
+    );
+}
+
+/// The cluster layout file of member `id`.
+fn layout_file(c: &Cluster, id: usize) -> Option<serde_json::Value> {
+    let bytes = std::fs::read(c.members[id].data.join("layout.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// RF=2 on three voters and one observer: every member runs another set of
+/// partitions, so a moved one shows.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_cluster_adopts_its_layout_across_a_real_rolling_upgrade() {
+    if feature() != LAYOUT_ADOPTION_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={LAYOUT_ADOPTION_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    assert!(
+        !binary_carries_feature(&old, "layout.json"),
+        "harness precondition: the old binary already stores a cluster layout"
+    );
+    let mut c = Cluster::with_observer("layout-adoption");
+    c.env.push(("NANOBPMN_RF", "2"));
+    let members = c.members.len();
+    for id in 0..members {
+        c.start(id, Bin::Old);
+    }
+    let placement = [
+        vec![(0, false), (2, false)],
+        vec![(0, false), (1, false)],
+        vec![(1, false), (2, false)],
+        vec![(0, true), (1, true), (2, true)],
+    ];
+    await_unmoved(&c, &placement, "on the all-old cluster");
+    deploy_resource(&c, OBSERVER, "parked.bpmn", &parked_bpmn("parked"));
+    let mut keys = create_on_every_partition(&c, OBSERVER, "parked");
+
+    // The observer goes first: it does not hold back a capability latch, so once
+    // every voter is new, an old observer can be refused until it is upgraded
+    // (`envelope_gate_agrees_with_admission_on_observers` in `peer.rs`).
+    let order = [OBSERVER, 0, 1, 2];
+    for (upgraded, id) in order.into_iter().enumerate() {
+        c.kill(id);
+        // No member may make a layout while another runs the old release.
+        for &j in &order[..upgraded] {
+            let file = layout_file(&c, j).expect("an upgraded member has a layout file");
+            assert!(
+                file["record"].is_null() && file["layout"].is_null(),
+                "node {j} has a layout before node {id} was upgraded: {file}"
+            );
+        }
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        await_unmoved(&c, &placement, &format!("after upgrading node {id}"));
+        keys.extend(create_on_every_partition(&c, OBSERVER, "parked"));
+        c.assert_no_divergence(&format!("after upgrading node {id}"));
+    }
+
+    wait_for(
+        "every member to store the layout",
+        Duration::from_secs(90),
+        || (0..members).all(|id| layout_file(&c, id).is_some_and(|f| !f["layout"].is_null())),
+        &c,
+    );
+    let layout = layout_file(&c, 0).unwrap()["layout"].clone();
+    assert_eq!(
+        (&layout["generation"], &layout["version"]),
+        (&1.into(), &1.into())
+    );
+    for (p, voters) in [[0, 1], [1, 2], [2, 0]].into_iter().enumerate() {
+        let stored = &layout["partitions"][p];
+        assert_eq!(stored["voters"], serde_json::json!(voters), "partition {p}");
+        assert_eq!(stored["preferredLeader"], voters[0], "partition {p}");
+        assert_eq!(
+            stored["learners"],
+            serde_json::json!([OBSERVER]),
+            "partition {p}"
+        );
+    }
+
+    // From now on the settings do not place anything (V4).
+    c.env.push(("NANOBPMN_RF", "3"));
+    c.env.push(("NANOBPMN_OBSERVERS", ""));
+    for id in 0..members {
+        c.kill(id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        await_unmoved(&c, &placement, &format!("after restarting node {id}"));
+        assert_eq!(layout_file(&c, id).unwrap()["layout"], layout, "node {id}");
+    }
+    keys.extend(create_on_every_partition(&c, OBSERVER, "parked"));
+    for key in &keys {
+        wait_for(
+            &format!("instance {key} to be active"),
+            Duration::from_secs(90),
+            || (0..members).any(|id| instance_state(&c, id, key) == Some("ACTIVE".into())),
+            &c,
+        );
+    }
+    c.assert_no_divergence("at the end");
 }

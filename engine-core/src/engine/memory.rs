@@ -226,6 +226,8 @@ impl Engine {
             scope_teardown_stage_cleanup: true,
             adhoc_completion_waits: true,
             adhoc_terminated_tool_release: true,
+            listener_job_error_rejection: true,
+            adhoc_cancelled_end_listeners: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,

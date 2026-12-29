@@ -29,11 +29,11 @@
 #                                                     # (server/tests/cluster_tls_interop_e2e.rs, #2742)
 #   scripts/upgrade-harness.sh downgrade-ref [VARIANT] # newest v* tag whose Event lacks VARIANT
 #   scripts/upgrade-harness.sh adoption-ref           # newest v* tag without staged bases (#4563)
-#   scripts/upgrade-harness.sh adhoc-ref              # newest v* tag without the ad-hoc fences (#4730, #4814)
+#   scripts/upgrade-harness.sh adhoc-ref              # newest v* tag without the ad-hoc fences (#4730, #4814, #4717)
 #   scripts/upgrade-harness.sh downgrade-run OUTDIR [REF [ADOPTION_REF [ADHOC_REF]]]
 #                                                     # build them + downgrade refusal
 #                                                     # (server/tests/downgrade_refusal_e2e.rs,
-#                                                     # #4005, #4563, #4730, #4814)
+#                                                     # #4005, #4563, #4730, #4814, #4717)
 #   scripts/upgrade-harness.sh standby-ref            # newest v* tag, if it can be a standby's source
 #                                                     # (empty: it has no standby source side yet)
 #   scripts/upgrade-harness.sh standby-run OUTDIR     # build it + upgrade through a standby
@@ -68,6 +68,9 @@ BIN_NAME=nanobpm-gateway-rest-server
 # needs a hand-maintained pin.
 FEATURE="${NANO_UPGRADE_FEATURE:-message-correlation-ack-v1}"
 FEATURES_SRC=server/crates/nano-falcon-protocol/src/cluster_join.rs
+# Capabilities of a model shape are named here; the list above only refers to
+# their constants.
+MODEL_FEATURES_SRC=engine-core/src/model_capability.rs
 # HEAD's release version (overridable for tests), checked against the ledger.
 # Cargo.toml names the last release until the release PR bumps it, but the
 # ledger records a breaking change's boundary under the next release as soon as
@@ -127,9 +130,10 @@ ref_file_contains() {
   grep -qF "$text" <<<"$src"
 }
 
-# Whether REF's capability list names FEATURE.
+# Whether REF's capability lists name FEATURE.
 ref_has_feature() {
-  ref_file_contains "$1" "$FEATURES_SRC" "\"$2\""
+  ref_file_contains "$1" "$FEATURES_SRC" "\"$2\"" ||
+    ref_file_contains "$1" "$MODEL_FEATURES_SRC" "\"$2\""
 }
 
 # Prints the published release tags in HEAD's history, newest first. Published
@@ -409,10 +413,11 @@ STAGED_BASE_SRC=server/crates/nano-server-storage/src/seglog.rs
 STAGED_BASE_MARK='const STAGED_BASE_PREFIX'
 cmd_adoption_ref() { newest_release_without "$STAGED_BASE_SRC" "$STAGED_BASE_MARK"; }
 
-# The previous release for the ad-hoc compensation (#4730) and nested
-# sub-process tool (#4814) scenarios: the newest v* release tag in HEAD's
-# history that does not know the compensation fence. `main` had both
-# capabilities before it had that fence, so this release knows neither.
+# The previous release for the ad-hoc compensation (#4730), nested sub-process
+# tool (#4814) and event sub-process (#4717) scenarios: the newest v* release tag
+# in HEAD's history that does not know the compensation fence. `main` had the
+# first two capabilities before it had that fence, and the third came after, so
+# this release knows none of them.
 ADHOC_FENCE_SRC=engine-core/src/model.rs
 ADHOC_FENCE_MARK='Compensating('
 cmd_adhoc_ref() { newest_release_without "$ADHOC_FENCE_SRC" "$ADHOC_FENCE_MARK"; }

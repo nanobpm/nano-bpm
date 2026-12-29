@@ -1824,6 +1824,7 @@ async fn handle_client_frame_body(
         ClientFrame::AwaitPendingOpens { .. } => "await_pending_opens",
         ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
         ClientFrame::RaftReadIndex { .. } => "raft_read_index",
+        ClientFrame::ReplicaLineage { .. } => "replica_lineage",
         ClientFrame::LayoutGroup { .. } => "layout_group",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
@@ -3233,6 +3234,19 @@ async fn handle_client_frame_body(
                     corr,
                     status: if confirmed { 200 } else { 503 },
                     body: None,
+                });
+            });
+        }
+        // How much of each partition this node holds (#4684). Spawned: it asks
+        // each Raft core, bounded, which must not stall the reader loop.
+        ClientFrame::ReplicaLineage { corr, seal } => {
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(server.replica_lineage_report(seal).await),
                 });
             });
         }

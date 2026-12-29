@@ -1926,6 +1926,24 @@ impl PeerLink {
         .await
     }
 
+    /// Asks this peer how much of each partition it holds (#4684), within
+    /// `budget`. With `seal`, it first stops taking replication for that
+    /// partition. On the Raft lane, which never queues behind app requests.
+    pub async fn replica_lineage(
+        &self,
+        budget: Duration,
+        seal: Option<nano_falcon_protocol::LineageSeal>,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_on(
+            &self.out_raft,
+            &self.pending_raft,
+            &self.raft_connected,
+            budget,
+            |corr| ClientFrame::ReplicaLineage { corr, seal },
+        )
+        .await
+    }
+
     /// Sends a layout-group request (ADR 0076) on the Raft lane, like
     /// [`raft_read_index`](Self::raft_read_index).
     pub async fn layout_group(
@@ -4060,16 +4078,18 @@ mod tests {
     #[tokio::test]
     async fn unreachable_observer_does_not_block_capability_admission() {
         const F: &str = "some-feature";
-        let topology = |observers: Vec<u32>| crate::cluster::Topology {
-            node_id: 0,
-            peers: vec![
-                "http://self-unused".to_string(),
-                "http://127.0.0.1:1".to_string(),
-                "http://127.0.0.1:1".to_string(),
-            ],
-            num_partitions: 4,
-            replication_factor: 2,
-            observers,
+        let topology = |observers: Vec<u32>| {
+            crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
+                node_id: 0,
+                peers: vec![
+                    "http://self-unused".to_string(),
+                    "http://127.0.0.1:1".to_string(),
+                    "http://127.0.0.1:1".to_string(),
+                ],
+                num_partitions: 4,
+                replication_factor: 2,
+                observers,
+            })
         };
         // Voter 1 supports F; observer 2 is unreachable (dead port).
         let peers = PeerSet::new(topology(vec![2]));
@@ -4103,16 +4123,18 @@ mod tests {
     #[tokio::test]
     async fn envelope_gate_agrees_with_admission_on_observers() {
         const F: &str = "some-feature";
-        let topology = |observers: Vec<u32>| crate::cluster::Topology {
-            node_id: 0,
-            peers: vec![
-                "http://self-unused".to_string(),
-                "http://127.0.0.1:1".to_string(),
-                "http://127.0.0.1:1".to_string(),
-            ],
-            num_partitions: 4,
-            replication_factor: 2,
-            observers,
+        let topology = |observers: Vec<u32>| {
+            crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
+                node_id: 0,
+                peers: vec![
+                    "http://self-unused".to_string(),
+                    "http://127.0.0.1:1".to_string(),
+                    "http://127.0.0.1:1".to_string(),
+                ],
+                num_partitions: 4,
+                replication_factor: 2,
+                observers,
+            })
         };
         // Observer 2: unlinked, or linked without F — never gates.
         for linked in [false, true] {
@@ -4167,17 +4189,19 @@ mod tests {
     /// Two-node topology whose peer node 1 points at a dead port, for exercising
     /// the reachability circuit-breaker without a live peer.
     fn peers_with_dead_peer() -> PeerSet {
-        PeerSet::new(crate::cluster::Topology {
-            node_id: 0,
-            // Port 1 is unused → connect refuses fast (ECONNREFUSED).
-            peers: vec![
-                "http://self-unused".to_string(),
-                "http://127.0.0.1:1".to_string(),
-            ],
-            num_partitions: 4,
-            replication_factor: 1,
-            observers: Vec::new(),
-        })
+        PeerSet::new(crate::cluster::Topology::genesis(
+            crate::cluster::ClusterSettings {
+                node_id: 0,
+                // Port 1 is unused → connect refuses fast (ECONNREFUSED).
+                peers: vec![
+                    "http://self-unused".to_string(),
+                    "http://127.0.0.1:1".to_string(),
+                ],
+                num_partitions: 4,
+                replication_factor: 1,
+                observers: Vec::new(),
+            },
+        ))
     }
 
     /// The first dial to a dead peer really dials (and fails); an immediate second

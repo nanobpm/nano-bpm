@@ -1,6 +1,7 @@
 //! Equivalence of the extracted kernels with the pre-extraction inline
 //! derivations of `Engine::adhoc_path_drained` / `adhoc_completion_due` and
-//! `Engine::adhoc_waits_for_tools`, over every input.
+//! `Engine::adhoc_waits_for_tools`, and of those for a container hosting an event
+//! sub-process (#4717), over every input.
 use super::*;
 
 /// The `N` lowest bits of `bits` as booleans.
@@ -46,4 +47,95 @@ fn waits_for_tools_matches_pre_extraction_exhaustively() {
     }
     // 16 with an open path; without one, 7 of 16 (3 x 3 do not wait).
     assert_eq!(waits, 16 + 7);
+}
+
+fn all_facts() -> impl Iterator<Item = HostFacts> {
+    (0u32..128).map(|bits| {
+        let b = |i: u32| bits & (1 << i) != 0;
+        HostFacts {
+            fulfilled: b(0),
+            live_child: b(1),
+            live_agent_job: b(2),
+            live_listener_job: b(3),
+            incident: b(4),
+            outstanding: b(5),
+            halted: b(6),
+        }
+    })
+}
+
+/// The pre-extraction body of `Engine::adhoc_event_host_drained`, over the same
+/// facts: `jobs` holds, per live job, whether it is the agent's.
+fn pre_extraction(f: HostFacts) -> bool {
+    if f.live_child {
+        return false;
+    }
+    let mut jobs = Vec::new();
+    if f.live_agent_job {
+        jobs.push(true);
+    }
+    if f.live_listener_job {
+        jobs.push(false);
+    }
+    !jobs.iter().any(|&agent| !(f.fulfilled && agent)) && !f.incident && !f.outstanding && !f.halted
+}
+
+#[test]
+fn drained_matches_the_pre_extraction_derivation_exhaustively() {
+    for f in all_facts() {
+        assert_eq!(event_host_drained(f), pre_extraction(f), "{f:?}");
+    }
+}
+
+/// The collector asks twice: with the cheap facts alone, then with all.
+#[test]
+fn stopping_after_the_cheap_facts_never_changes_the_answer() {
+    for f in all_facts() {
+        let cheap = HostFacts {
+            incident: false,
+            outstanding: false,
+            halted: false,
+            ..f
+        };
+        let staged = event_host_drained(cheap) && event_host_drained(f);
+        assert_eq!(staged, event_host_drained(f), "{f:?}");
+    }
+}
+
+#[test]
+fn closing_after_listeners_matches_the_pre_extraction_derivation_exhaustively() {
+    for bits in 0u32..8 {
+        let b = |i: u32| bits & (1 << i) != 0;
+        let (cancelled, outstanding, live) = (b(0), b(1), b(2));
+        let waits = !cancelled && (outstanding || live);
+        assert_eq!(closes_after_listeners(cancelled, outstanding, live), !waits);
+    }
+}
+
+#[test]
+fn running_end_listeners_matches_the_pre_extraction_gate_exhaustively() {
+    for bits in 0..1 << 3 {
+        let [cancel, active, none_declared] = flags(bits);
+        // The pre-extraction gate, verbatim over the same facts.
+        let pre = (!cancel || active) && !none_declared;
+        assert_eq!(
+            runs_end_listeners(cancel, active, !none_declared),
+            pre,
+            "{bits:03b}"
+        );
+    }
+}
+
+#[test]
+fn a_cancel_request_keeps_the_listener_as_pre_extraction_exhaustively() {
+    let mut keeps = 0;
+    for bits in 0..1 << 5 {
+        let [active, open, no_tools, blocked, no_event_subprocess] = flags(bits);
+        // The pre-extraction predicate, verbatim over the same facts.
+        let pre = active && open && no_tools && !blocked && no_event_subprocess;
+        let got = cancel_keeps_end_listener(active, open, !no_tools, !no_event_subprocess, blocked);
+        assert_eq!(got, pre, "{bits:05b}");
+        keeps += u32::from(got);
+    }
+    assert_eq!(keeps, 1);
 }
