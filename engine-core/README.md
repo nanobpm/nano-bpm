@@ -253,7 +253,8 @@ ACTIVATING -> ACTIVATED -> COMPLETING -> COMPLETED --(take outgoing flow)--> ACT
   in one batch so they run concurrently, each handler activity a normal job;
   the throw rests until every handler completes (`CompensationHandlerCompleted`)
   before routing its own token onward. With nothing to compensate the throw is a
-  pass-through. A throw whose `compensateEventDefinition` carries an
+  pass-through. A throw directly in an **event sub-process** compensates the event
+  sub-process and the scope around it together (#4798). A throw whose `compensateEventDefinition` carries an
   **`activityRef`** is a **targeted** throw
   (`ElementKind::CompensationActivityThrowEvent`, #2709, Zeebe parity): it
   compensates only the referenced activity — every completed instance of it
