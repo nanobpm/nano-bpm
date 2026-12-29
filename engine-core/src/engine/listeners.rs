@@ -206,7 +206,9 @@ impl Engine {
         };
         match props {
             Ok(JobProps {
-                job_type, retries, ..
+                job_type,
+                retries,
+                priority,
             }) => Event::ExecutionListenerJobCreated {
                 job_key: self.mint_key(),
                 instance_key,
@@ -218,6 +220,7 @@ impl Engine {
                 scope,
                 created_at: self.now,
                 retries,
+                priority,
             },
             // #1390: a failed listener job-type expression parks the element on
             // an EXTRACT_VALUE_ERROR incident — no job.
@@ -530,7 +533,9 @@ impl Engine {
         // a failed `type` / `retries` is an EXTRACT_VALUE_ERROR incident on the
         // user task, never a job of the literal expression text (#1398).
         let JobProps {
-            job_type, retries, ..
+            job_type,
+            retries,
+            priority,
         } = match self.resolve_job_props(
             listener_vars,
             &listener.job_type,
@@ -564,6 +569,7 @@ impl Engine {
             listener_index: index,
             created_at: self.now,
             retries,
+            priority,
         }
     }
 

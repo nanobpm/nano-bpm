@@ -19,12 +19,91 @@ use std::collections::{BTreeMap, BTreeSet};
 use nanobpmn_engine_core::{
     Command, IncidentState, InstanceSnapshot, JobState, Key, MessageSubscriptionKind,
     MessageSubscriptionState, ProcessInstanceState, TimerKind, TimerState, UserTaskState,
+    activation_order,
 };
 
 /// Whether a subscription of `kind` is an event sub-process start: a scope
 /// trigger armed for the enclosing scope's life, not a token-holding wait.
 fn is_scope_trigger(kind: &MessageSubscriptionKind) -> bool {
     matches!(kind, MessageSubscriptionKind::EventSubProcess { .. })
+}
+
+/// A job's place in the line of its type (#4663): jobs in readable rows first,
+/// then the engine's own [`activation_order`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ActivationRank {
+    /// `0` for a job whose row is not known to be unreadable. An activation
+    /// that cannot read a row moves its jobs to the back of the line (#1388)
+    /// with the next number of [`ColdIndex::demotions`], so such rows are
+    /// retried in turn.
+    demoted: u64,
+    order: (i64, Key),
+}
+
+impl ActivationRank {
+    /// The place of a job that is resident or in a readable row.
+    pub fn new(priority: i32, job_key: Key) -> Self {
+        Self {
+            demoted: 0,
+            order: activation_order(priority, job_key),
+        }
+    }
+}
+
+/// A cold job that is, or at a known time becomes, activatable.
+#[derive(Debug, Clone, Copy)]
+struct ColdJob {
+    /// When an activation may take it: `0` for a waiting job, else the end of
+    /// its `retryBackOff` or of its lock.
+    ready_at: u64,
+    rank: ActivationRank,
+}
+
+/// The cold jobs of one type. Like the engine's own indexes, the deferred ones
+/// are kept apart by deadline. A poll moves the due ones to `ready` once, so it
+/// never sorts or walks a due backlog to serve its first few jobs.
+#[derive(Default)]
+struct ColdLine {
+    ready: BTreeSet<(ActivationRank, Key)>,
+    deferred: BTreeSet<(u64, ActivationRank, Key)>,
+    /// When rows known to be unreadable were last offered by
+    /// [`ColdIndex::unreadable_rows_to_retry`].
+    retried_at: Option<u64>,
+}
+
+/// The least time between two reserved retries of a type's unreadable rows.
+const UNREADABLE_RETRY_INTERVAL_MS: u64 = 1_000;
+
+impl ColdLine {
+    fn insert(&mut self, job: ColdJob, instance: Key) {
+        if job.ready_at == 0 {
+            self.ready.insert((job.rank, instance));
+        } else {
+            self.deferred.insert((job.ready_at, job.rank, instance));
+        }
+    }
+
+    /// Moves the deferred jobs due at `now` to `ready`: each one once, in
+    /// logarithmic time. If the clock then steps back, a poll may restore such
+    /// a job early; the engine still decides whether it is activatable.
+    fn promote_due(&mut self, now: u64) {
+        while let Some(&(ready_at, rank, instance)) = self.deferred.first() {
+            if ready_at > now {
+                break;
+            }
+            self.deferred.pop_first();
+            self.ready.insert((rank, instance));
+        }
+    }
+
+    fn remove(&mut self, job: ColdJob, instance: Key) {
+        self.ready.remove(&(job.rank, instance));
+        self.deferred.remove(&(job.ready_at, job.rank, instance));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ready.is_empty() && self.deferred.is_empty()
+    }
 }
 
 /// The routing facets of one cold instance, retained so its reverse-index
@@ -38,8 +117,8 @@ struct ColdFacets {
     /// key-targeted commands (`CompleteJob`, `FailJob`, `UpdateJobRetries`,
     /// ...), the state for the same histogram as `state`.
     jobs: Vec<(Key, JobState)>,
-    /// Job type of each *activatable* (`Created`) job, for worker activation.
-    activatable_job_types: Vec<String>,
+    /// The `Created` and `Activated` jobs by type, for worker activation.
+    activatable_jobs: BTreeMap<String, Vec<ColdJob>>,
     /// (message name, correlation key) of each *open* subscription, for
     /// `CorrelateMessage`.
     messages: Vec<(String, String)>,
@@ -85,7 +164,10 @@ pub struct ColdIndex {
     /// Ordered by key for deterministic iteration.
     instances: BTreeMap<Key, ColdFacets>,
     by_job: BTreeMap<Key, Key>,
-    by_job_type: BTreeMap<String, BTreeSet<Key>>,
+    by_job_type: BTreeMap<String, ColdLine>,
+    /// Number of [`ColdIndex::demote`] calls, the source of
+    /// [`ActivationRank::demoted`].
+    demotions: u64,
     by_message: BTreeMap<(String, String), BTreeSet<Key>>,
     /// Signal name -> instance key -> its open subscription keys. The
     /// subscription keys let a `ContinueFanout` chunk page in only the
@@ -118,12 +200,24 @@ impl ColdIndex {
             if job.state == JobState::Failed {
                 facets.pending_work = true;
             }
-            if matches!(job.state, JobState::Created | JobState::Activated) {
-                self.by_job_type
-                    .entry(job.job_type.clone())
-                    .or_default()
-                    .insert(key);
-                facets.activatable_job_types.push(job.job_type.clone());
+            let ready_at = match job.state {
+                JobState::Created => job.retry_backoff_until.unwrap_or(0),
+                JobState::Activated => job.deadline.unwrap_or(u64::MAX),
+                _ => continue,
+            };
+            facets
+                .activatable_jobs
+                .entry(job.job_type.clone())
+                .or_default()
+                .push(ColdJob {
+                    ready_at,
+                    rank: ActivationRank::new(job.priority, job.key),
+                });
+        }
+        for (job_type, jobs) in &facets.activatable_jobs {
+            let line = self.by_job_type.entry(job_type.clone()).or_default();
+            for job in jobs {
+                line.insert(*job, key);
             }
         }
         // #2178 review: an event sub-process start (message / signal /
@@ -182,7 +276,7 @@ impl ColdIndex {
         // #2178: conditional subscriptions have no routing entry in the
         // index, but an open one is still a wait.
         facets.waits = blocking_wait
-            || !facets.activatable_job_types.is_empty()
+            || !facets.activatable_jobs.is_empty()
             || !facets.user_tasks.is_empty()
             || snapshot
                 .conditional_subscriptions
@@ -223,10 +317,12 @@ impl ColdIndex {
         for (job, _) in facets.jobs {
             self.by_job.remove(&job);
         }
-        for job_type in facets.activatable_job_types {
-            if let Some(set) = self.by_job_type.get_mut(&job_type) {
-                set.remove(&key);
-                if set.is_empty() {
+        for (job_type, jobs) in facets.activatable_jobs {
+            if let Some(line) = self.by_job_type.get_mut(&job_type) {
+                for job in jobs {
+                    line.remove(job, key);
+                }
+                if line.is_empty() {
                     self.by_job_type.remove(&job_type);
                 }
             }
@@ -560,35 +656,97 @@ impl ColdIndex {
         self.by_scope.get(&scope_key).copied()
     }
 
-    /// Up to `limit` cold instances with an activatable job of `job_type`, oldest
-    /// (lowest key) first — the ones a worker poll for that type must rehydrate.
-    pub fn instances_for_job_type(&self, job_type: &str, limit: usize) -> Vec<Key> {
-        match self.by_job_type.get(job_type) {
-            Some(set) => set.iter().take(limit).copied().collect(),
-            None => Vec::new(),
-        }
+    /// Every cold instance with a `Created` or `Activated` job of `job_type`,
+    /// ascending: a set that does not depend on this replica's read history.
+    pub fn instances_for_job_type(&self, job_type: &str) -> BTreeSet<Key> {
+        let Some(line) = self.by_job_type.get(job_type) else {
+            return BTreeSet::new();
+        };
+        let ready = line.ready.iter().map(|(_, key)| *key);
+        ready
+            .chain(line.deferred.iter().map(|(_, _, key)| *key))
+            .collect()
     }
 
-    /// Up to `limit` cold instances with an activatable job of `job_type`,
-    /// starting strictly after `after` and wrapping around (#1388), so a caller
-    /// can rotate past a row it could not read.
-    pub fn instances_for_job_type_rotated(
-        &self,
+    /// The first `limit` cold jobs of `job_type` that an activation at `now`
+    /// may take, each with the instance that owns it, leaving out the
+    /// instances in `skip`. A job still waiting out its `retryBackOff` or its
+    /// lock is left out, so it cannot lend its place to another job of its
+    /// instance.
+    pub fn activation_line(
+        &mut self,
         job_type: &str,
-        after: Option<Key>,
+        now: u64,
+        skip: &BTreeSet<Key>,
         limit: usize,
-    ) -> Vec<Key> {
-        let Some(set) = self.by_job_type.get(job_type) else {
+    ) -> Vec<(ActivationRank, Key)> {
+        let Some(line) = self.by_job_type.get_mut(job_type) else {
             return Vec::new();
         };
-        match after {
-            None => set.iter().take(limit).copied().collect(),
-            Some(after) => set
-                .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
-                .chain(set.range(..=after))
-                .take(limit)
-                .copied()
-                .collect(),
+        line.promote_due(now);
+        line.ready
+            .iter()
+            .filter(|(_, key)| !skip.contains(key))
+            .take(limit)
+            .copied()
+            .collect()
+    }
+
+    /// Up to `limit` instances with a due job of `job_type` whose rows could
+    /// not be read, the longest untried first. They stand behind every
+    /// readable job, so a steady supply of those would otherwise keep a row
+    /// from being read again after the fault clears. Empty until
+    /// [`UNREADABLE_RETRY_INTERVAL_MS`] after the last call that returned any,
+    /// so a row that stays unreadable costs a busy type little.
+    pub fn unreadable_rows_to_retry(&mut self, job_type: &str, now: u64, limit: usize) -> Vec<Key> {
+        let Some(line) = self.by_job_type.get_mut(job_type) else {
+            return Vec::new();
+        };
+        if line
+            .retried_at
+            .is_some_and(|at| at.abs_diff(now) < UNREADABLE_RETRY_INTERVAL_MS)
+        {
+            return Vec::new();
+        }
+        line.promote_due(now);
+        let first_demoted = ActivationRank {
+            demoted: 1,
+            order: (i64::MIN, Key::MIN),
+        };
+        let mut rows: Vec<Key> = Vec::new();
+        // One demotion covers all of an instance's jobs, so they are adjacent.
+        for (_, key) in line.ready.range((first_demoted, Key::MIN)..) {
+            if rows.last() == Some(key) {
+                continue;
+            }
+            if rows.len() >= limit {
+                break;
+            }
+            rows.push(*key);
+        }
+        if !rows.is_empty() {
+            line.retried_at = Some(now);
+        }
+        rows
+    }
+
+    /// Moves the jobs of the still-cold instance `key` to the back of the line
+    /// for `job_type` because its row could not be read, so it cannot starve
+    /// the healthy ones (#1388).
+    pub fn demote(&mut self, job_type: &str, key: Key) {
+        let Some(jobs) = self
+            .instances
+            .get_mut(&key)
+            .and_then(|facets| facets.activatable_jobs.get_mut(job_type))
+        else {
+            return;
+        };
+        self.demotions = self.demotions.saturating_add(1);
+        let line = self.by_job_type.entry(job_type.to_string()).or_default();
+        for job in jobs {
+            line.remove(*job, key);
+            job.rank.demoted = self.demotions;
+            line.insert(*job, key);
         }
     }
 
@@ -1037,6 +1195,135 @@ mod tests {
         }
     }
 
+    /// The owners of the first `limit` jobs of the `job_type` line at `now`.
+    fn line(idx: &mut ColdIndex, job_type: &str, now: u64, limit: usize) -> Vec<Key> {
+        idx.activation_line(job_type, now, &BTreeSet::new(), limit)
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect()
+    }
+
+    /// #4663: the cold line follows the engine's activation order: highest
+    /// priority first, then the lowest JOB key, whatever the instance keys.
+    #[test]
+    fn job_type_line_follows_the_activation_order() {
+        let with = |key: Key, jobs: &[(Key, i32)]| {
+            let mut snapshot = snapshot_with_job(key, key + 1, "payment");
+            snapshot.jobs = jobs
+                .iter()
+                .map(|&(job_key, priority)| Job {
+                    priority,
+                    ..job(job_key, key, "payment")
+                })
+                .collect();
+            snapshot
+        };
+        let mut idx = ColdIndex::default();
+        idx.insert(&with(100, &[(900, 0)]));
+        idx.insert(&with(200, &[(201, -5), (902, 80)]));
+        idx.insert(&with(300, &[(301, 80), (302, 0)]));
+        idx.insert(&with(400, &[(401, i32::MAX)]));
+        idx.insert(&with(500, &[(501, i32::MIN)]));
+        let want = [400, 300, 200, 300, 100, 200, 500];
+        assert_eq!(line(&mut idx, "payment", 0, 10), want);
+        assert_eq!(line(&mut idx, "payment", 0, 2), want[..2]);
+        let skipped = idx.activation_line("payment", 0, &BTreeSet::from([400, 300]), 1);
+        assert_eq!(skipped[0].1, 200);
+        for key in [100, 200, 300, 400, 500] {
+            idx.remove(key);
+        }
+        assert!(idx.by_job_type.is_empty());
+    }
+
+    /// #4663 (review): a job waiting out its `retryBackOff` or its lock is in
+    /// the line only once it is due, and then at its own priority.
+    #[test]
+    fn job_type_line_holds_only_due_jobs() {
+        let mut snapshot = snapshot_with_job(100, 101, "payment");
+        snapshot.jobs = vec![
+            Job {
+                priority: 100,
+                retry_backoff_until: Some(50),
+                ..job(101, 100, "payment")
+            },
+            Job {
+                priority: 95,
+                state: JobState::Activated,
+                deadline: Some(70),
+                ..job(102, 100, "payment")
+            },
+            job(103, 100, "payment"),
+        ];
+        let mut idx = ColdIndex::default();
+        idx.insert(&snapshot);
+        idx.insert(&snapshot_with_job(200, 201, "payment"));
+        let keys = |idx: &mut ColdIndex, now| -> Vec<Key> {
+            idx.activation_line("payment", now, &BTreeSet::new(), 10)
+                .into_iter()
+                .map(|(rank, _)| rank.order.1)
+                .collect()
+        };
+        assert_eq!(keys(&mut idx, 49), [103, 201]);
+        assert_eq!(keys(&mut idx, 50), [101, 103, 201]);
+        assert_eq!(keys(&mut idx, 70), [101, 102, 103, 201]);
+        // The strict path still sees the instance, due or not.
+        assert_eq!(
+            idx.instances_for_job_type("payment"),
+            BTreeSet::from([100, 200])
+        );
+        idx.demote("payment", 100);
+        assert_eq!(keys(&mut idx, 70), [201, 101, 102, 103]);
+        idx.remove(100);
+        idx.remove(200);
+        assert!(idx.by_job_type.is_empty());
+    }
+
+    /// #4663 (review): a poll moves each due job to the ordered line once, so
+    /// a large backlog whose backoffs expired is not collected and sorted again
+    /// by every restore pass.
+    #[test]
+    fn due_jobs_leave_the_deferred_set_once() {
+        let mut idx = ColdIndex::default();
+        for i in 0..50 {
+            let mut snapshot = snapshot_with_job(1_000 + i, 2_000 + i, "payment");
+            snapshot.jobs[0].retry_backoff_until = Some(if i < 40 { 50 } else { 90 });
+            idx.insert(&snapshot);
+        }
+        assert_eq!(line(&mut idx, "payment", 50, 1), [1_000]);
+        let held = |idx: &ColdIndex| {
+            let line = &idx.by_job_type["payment"];
+            (line.ready.len(), line.deferred.len())
+        };
+        assert_eq!(held(&idx), (40, 10));
+        for i in 0..50 {
+            idx.remove(1_000 + i);
+        }
+        assert!(idx.by_job_type.is_empty());
+    }
+
+    /// #4663 (review): unreadable rows are offered again in turn, whatever
+    /// readable work stands before them, and at most once per interval.
+    #[test]
+    fn unreadable_rows_are_offered_again_in_turn() {
+        let mut idx = ColdIndex::default();
+        for key in [100, 200, 300] {
+            idx.insert(&snapshot_with_job(key, key + 1, "payment"));
+        }
+        assert!(idx.unreadable_rows_to_retry("payment", 0, 8).is_empty());
+        idx.demote("payment", 200);
+        idx.demote("payment", 100);
+        assert_eq!(idx.unreadable_rows_to_retry("payment", 5, 1), [200]);
+        idx.demote("payment", 200);
+        let next = 5 + UNREADABLE_RETRY_INTERVAL_MS;
+        assert!(
+            idx.unreadable_rows_to_retry("payment", next - 1, 8)
+                .is_empty()
+        );
+        assert_eq!(idx.unreadable_rows_to_retry("payment", next, 8), [100, 200]);
+        // A clock that stepped back does not stop the retries.
+        assert_eq!(idx.unreadable_rows_to_retry("payment", 0, 8), [100, 200]);
+    }
+
     #[test]
     fn routes_jobs_and_job_types_then_clears_on_remove() {
         let mut idx = ColdIndex::default();
@@ -1046,37 +1333,25 @@ mod tests {
         assert_eq!(idx.instance_for_job(101), Some(100));
         assert_eq!(idx.instance_for_job(201), Some(200));
         // Oldest-first, limit-respecting.
-        assert_eq!(idx.instances_for_job_type("payment", 1), vec![100]);
-        assert_eq!(idx.instances_for_job_type("payment", 10), vec![100, 200]);
-        assert!(idx.instances_for_job_type("other", 10).is_empty());
-        // Rotation (#1388): start strictly after the cursor, wrapping around,
-        // so an unreadable oldest row cannot starve later instances.
-        assert_eq!(
-            idx.instances_for_job_type_rotated("payment", Some(100), 1),
-            vec![200]
-        );
-        assert_eq!(
-            idx.instances_for_job_type_rotated("payment", Some(100), 10),
-            vec![200, 100]
-        );
-        assert_eq!(
-            idx.instances_for_job_type_rotated("payment", Some(200), 1),
-            vec![100]
-        );
-        assert_eq!(
-            idx.instances_for_job_type_rotated("payment", None, 1),
-            vec![100]
-        );
-        assert!(
-            idx.instances_for_job_type_rotated("other", Some(1), 10)
-                .is_empty()
-        );
+        assert_eq!(line(&mut idx, "payment", 0, 1), vec![100]);
+        assert_eq!(line(&mut idx, "payment", 0, 10), vec![100, 200]);
+        assert!(line(&mut idx, "other", 0, 10).is_empty());
+        // An unreadable row goes to the back (#1388), so an unreadable oldest
+        // row cannot starve later instances; several are retried in turn.
+        idx.demote("payment", 100);
+        assert_eq!(line(&mut idx, "payment", 0, 10), vec![200, 100]);
+        idx.demote("payment", 200);
+        assert_eq!(line(&mut idx, "payment", 0, 1), vec![100]);
+        idx.demote("other", 100);
+        idx.demote("payment", 999);
+        assert_eq!(line(&mut idx, "payment", 0, 10), vec![100, 200]);
+        assert!(line(&mut idx, "other", 0, 10).is_empty());
 
         idx.remove(100);
         assert_eq!(idx.instance_for_job(101), None);
-        assert_eq!(idx.instances_for_job_type("payment", 10), vec![200]);
+        assert_eq!(line(&mut idx, "payment", 0, 10), vec![200]);
         idx.remove(200);
-        assert!(idx.instances_for_job_type("payment", 10).is_empty());
+        assert!(line(&mut idx, "payment", 0, 10).is_empty());
         assert_eq!(idx.len(), 0);
     }
 

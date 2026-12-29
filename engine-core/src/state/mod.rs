@@ -16,8 +16,6 @@ pub(crate) mod types;
 pub mod usage;
 
 pub use apply::{apply, apply_reporting};
-#[cfg(test)]
-pub(crate) use types::activation_order;
 pub use types::*;
 pub use usage::{
     coverage_bound, json_str_len, OversizedUsagePage, UsageBucket, UsageLedger, UsageRecord,

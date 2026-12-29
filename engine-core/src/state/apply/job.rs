@@ -61,6 +61,7 @@ pub(super) fn apply_job(state: &mut State, event: &Event) {
             scope,
             created_at,
             retries,
+            priority,
         } => {
             state.put_job(Job {
                 key: *job_key,
@@ -77,7 +78,7 @@ pub(super) fn apply_job(state: &mut State, event: &Event) {
                 durable_activation: false,
                 activated: false,
                 retries: *retries,
-                priority: DEFAULT_JOB_PRIORITY,
+                priority: *priority,
                 created_at: *created_at,
                 kind: JobKind::ExecutionListener {
                     event_type: *event_type,
@@ -111,6 +112,7 @@ pub(super) fn apply_job(state: &mut State, event: &Event) {
             listener_index,
             created_at,
             retries,
+            priority,
         } => {
             state.put_job(Job {
                 key: *job_key,
@@ -127,7 +129,7 @@ pub(super) fn apply_job(state: &mut State, event: &Event) {
                 durable_activation: false,
                 activated: false,
                 retries: *retries,
-                priority: DEFAULT_JOB_PRIORITY,
+                priority: *priority,
                 created_at: *created_at,
                 kind: JobKind::TaskListener {
                     event_type: *event_type,
@@ -415,6 +417,20 @@ pub(super) fn apply_job(state: &mut State, event: &Event) {
             // lock deadline moves out. Index membership is unchanged.
             if let Some(job) = state.jobs.get_mut(job_key) {
                 job.deadline = Some(*deadline);
+            }
+        }
+
+        Event::JobPriorityUpdated {
+            job_key, priority, ..
+        } => {
+            if let Some(job) = state.jobs.get_mut(job_key) {
+                let previous = job.priority;
+                job.priority = *priority;
+                let job_type = job.job_type.clone();
+                // The activatable index is ordered by priority: drop the slot
+                // the old priority names, then file the job under the new one.
+                state.deindex_job(&job_type, *job_key, previous);
+                resync_job_index(state, *job_key);
             }
         }
 

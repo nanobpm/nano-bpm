@@ -1778,9 +1778,10 @@ async fn batch_operations_execute_and_stamp_operation_reference() {
     })
     .await;
 
-    // --- Non-zero priority batch: every item FAILS, jobs unchanged. ---
+    // --- Priority batch (#4663): applied to every job, and to nothing else.
+    // Any 32-bit integer is valid, so one outside 0..=100 is used. ---
     let mut changeset = models::JobChangeset::new();
-    changeset.priority = Some(types::Nullable::Present(5));
+    changeset.priority = Some(types::Nullable::Present(-250));
     let apis::job::UpdateJobsBatchOperationResponse::Status200_TheBatchOperationWasCreated(created) =
         server
             .update_jobs_batch_operation_impl(&models::JobBatchUpdateRequest::new(
@@ -1793,10 +1794,9 @@ async fn batch_operations_execute_and_stamp_operation_reference() {
         panic!("priority batch must be created");
     };
     let priority_key = created.batch_operation_key;
-    assert_ne!(
+    assert_eq!(
         settle(priority_key.clone()).await,
-        models::BatchOperationStateEnum::Completed,
-        "an unsupported priority must not report success"
+        models::BatchOperationStateEnum::Completed
     );
     let GetResp::Status200_TheBatchOperationWasFound(priority_batch) = server
         .get_batch_operation_impl(&models::GetBatchOperationPathParams {
@@ -1808,17 +1808,17 @@ async fn batch_operations_execute_and_stamp_operation_reference() {
         panic!("priority batch must be found");
     };
     assert_eq!(priority_batch.operations_total_count, 2);
-    assert_eq!(priority_batch.operations_failed_count, 2);
-    assert_eq!(priority_batch.operations_completed_count, 0);
-    assert!(
+    assert_eq!(priority_batch.operations_failed_count, 0);
+    assert_eq!(priority_batch.operations_completed_count, 2);
+    eventually("every job carries the batch's priority", || {
         server
             .store
             .jobs()
             .iter()
             .filter(|j| instances.contains(&j.instance_key))
-            .all(|j| j.retries == 7),
-        "a failed priority batch leaves job properties unchanged"
-    );
+            .all(|j| j.priority == Some(-250) && j.retries == 7)
+    })
+    .await;
 
     // --- Resolve-incident batch: the open incident is resolved. ---
     const RESOLVE_REF: i64 = 0x0018_6302;
@@ -1894,8 +1894,8 @@ async fn batch_operations_execute_and_stamp_operation_reference() {
     assert_eq!(timeout_state, models::BatchOperationStateEnum::Completed);
     assert_eq!(timeout_batch.operations_total_count, 2);
 
-    // --- Priority-0-only batch: an effective no-op still runs the single-
-    // job eligibility check per item, so a terminal (COMPLETED) job FAILS
+    // --- Priority-only batch: each item runs the single-job update's
+    // eligibility check per item, so a terminal (COMPLETED) job FAILS
     // with the same reason as `PATCH /v2/jobs/{key}` while an eligible job
     // completes — never a blanket success over every matched job. ---
     let first_job = server

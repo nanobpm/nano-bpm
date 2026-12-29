@@ -7,7 +7,7 @@ Date: 2026-07-17.
 Relates to: ADR 0020 (two-tier admission compression), ADR 0013 (SLA modes &
 the compressor/limiter model), ADR 0017 (worker-concurrency governor),
 `engine-core/src/state.rs` (`activation_order`), `engine-core/src/bpmn.rs`
-(`priorityDefinition` / `job_priority`), `engine-core/src/command.rs`
+(`jobPriorityDefinition` / `job_priority`), `engine-core/src/command.rs`
 (`priority`), `server/src/backpressure.rs` (Tier-2 `W_target` band),
 `createProcessInstance` admission path in `server/src/main.rs`.
 
@@ -16,8 +16,9 @@ the compressor/limiter model), ADR 0017 (worker-concurrency governor),
 We already ship **three separate actuators** that all decide *whose work matters
 under contention* — and each is reaching, piecemeal, for the same missing input:
 
-1. **Job priority** (`zeebe:priorityDefinition`). Parsed in `bpmn.rs` as a FEEL
-   expression or literal (default `DEFAULT_JOB_PRIORITY = 50`); at activation, jobs
+1. **Job priority** (`zeebe:jobPriorityDefinition`, on the element or as a process
+   default; #4663). Parsed in `bpmn.rs` as a FEEL
+   expression or literal (0 when neither declares one); at activation, jobs
    of a type are ordered `(−priority, key)` — highest priority activated first,
    equal priorities oldest-first (`engine-core/src/state.rs::activation_order`). It
    is a **work-conserving scheduling** lever: it reorders *which* job a worker gets
@@ -60,7 +61,7 @@ sourced with the same **definition-default + instance-override** layering that j
 priority already uses:
 
 - **Definition-declared default**: a model extension on the process (mirroring how
-  `zeebe:priorityDefinition` sits on a task), giving a per-definition `target` and
+  `zeebe:jobPriorityDefinition` sits on a task or a process), giving a per-definition `target` and
   `importance`.
 - **Per-instance override**: an optional `sla` field on `createProcessInstance`
   (target and/or importance), evaluated at creation like a runtime priority.
