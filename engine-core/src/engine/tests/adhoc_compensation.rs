@@ -65,7 +65,7 @@ pub(super) fn activating(tools: &str) -> String {
 /// An engine that journals everything, to check replay against.
 pub(super) struct Run {
     pub(super) engine: Engine,
-    log: Vec<Event>,
+    pub(super) log: Vec<Event>,
     pub(super) inst: Key,
 }
 
@@ -207,10 +207,11 @@ fn cancel_remaining(run: &mut Run, ad_hoc_instance_key: Key) {
     });
 }
 
-/// Cancelling a container that waits on an `end` listener takes the listener's
-/// job with it, whichever way the cancellation is triggered.
+/// Cancelling a container that waits on an `end` listener leaves exactly one
+/// listener job, whichever way the cancellation is triggered (#4853): the open
+/// one if nothing else is left to cancel, a new one after another tool ran.
 #[test]
-fn cancelling_a_completing_container_cancels_its_end_listener() {
+fn cancelling_a_completing_container_keeps_one_end_listener() {
     for by_condition in [false, true] {
         let host = format!(
             r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["A"]' />{END_LISTENER}</bpmn:extensionElements><bpmn:completionCondition>=stop = true</bpmn:completionCondition>"#
@@ -225,6 +226,7 @@ fn cancelling_a_completing_container_cancels_its_end_listener() {
         run.complete("A");
         let key = adhoc_key(&run, "host");
         assert_eq!(container_jobs(&run, key), ["audit"]);
+        let before = run.open("audit");
         if by_condition {
             activate_tool(&mut run, "host", "B");
             run.apply(Command::SetVariables {
@@ -236,7 +238,9 @@ fn cancelling_a_completing_container_cancels_its_end_listener() {
         } else {
             cancel_remaining(&mut run, key);
         }
-        assert!(container_jobs(&run, key).is_empty(), "{by_condition}");
+        assert_eq!(container_jobs(&run, key), ["audit"], "{by_condition}");
+        assert_eq!(run.open("audit") != before, by_condition);
+        run.complete("audit");
         run.complete("next");
         if by_condition {
             run.complete("undo-B");
