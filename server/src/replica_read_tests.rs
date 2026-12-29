@@ -43,13 +43,13 @@ fn instance_read_fallbacks_ask_the_leader_first_then_every_other_member() {
 }
 
 fn one_partition_server() -> ServerImpl {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://127.0.0.1:1".into()],
         num_partitions: 1,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     build_server_in_memory(vec![Journal::in_memory_partition(0)], topology)
 }
 

@@ -1,20 +1,26 @@
-//! The gateway side of the layout group (#4714, ADR 0076 section 2): which data
-//! directories take part, and the settings the first layout is made from. The
+//! The gateway side of the cluster layout (#4714, #4715, ADR 0076 section 2):
+//! where this node's placement comes from at start, what the settings still
+//! decide then, and which data directories take part in the layout group. The
 //! group itself is in `nano_server_raft::layout_group`.
 //!
-//! A clustered node takes part when its data directory was new at its first
-//! start. Adoption of the layout by an existing cluster is a later slice, so an
-//! existing directory has no layout file and starts no group. A single node, and
-//! a node without a data directory, never have one.
+//! [`resolve`] is the only place that turns settings into a placement, and only
+//! while the data directory holds no layout. Every clustered node with a data
+//! directory takes part in the group, also one whose directory is older than
+//! layouts: its cluster adopts the placement it has. A single node, and a node
+//! without a data directory, have no layout.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use nano_server_raft::layout_group::{LayoutGroup, LayoutSettings, LayoutStore};
-use nano_server_runtime::cluster::Topology;
+use nano_server_raft::layout_group::{
+    ClusterLayout, LAYOUT_FILE, LayoutGroup, LayoutSettings, LayoutStore,
+};
+use nano_server_runtime::cluster::{
+    ClusterSettings, Topology, observers_header, parse_node_id, parse_nodes, parse_observers,
+};
 use serde_json::{Value, json};
 
-use crate::{ReplicationMode, ServerImpl, node_identity};
+use crate::{ReplicationMode, ServerImpl, node_identity, promoted_lineage};
 
 /// Set once the node starts its part of the group. Empty on a single node.
 pub(crate) type Slot = Arc<OnceLock<Arc<LayoutGroup>>>;
@@ -23,6 +29,14 @@ pub(crate) type Slot = Arc<OnceLock<Arc<LayoutGroup>>>;
 pub(crate) struct Start {
     store: LayoutStore,
     settings: LayoutSettings,
+}
+
+/// The cluster as this node starts with it.
+#[derive(Clone, Debug)]
+pub(crate) struct Resolved {
+    pub(crate) topology: Topology,
+    /// How the settings differ from the layout. The layout wins.
+    pub(crate) differences: Vec<String>,
 }
 
 /// The directory of `root`: an empty path means the current one.
@@ -34,44 +48,174 @@ fn directory(root: &Path) -> &Path {
     }
 }
 
-/// Whether a store of an earlier run is next to `path` (the journal or the read
-/// model). Partitions and segments add suffixes to its name.
-fn has_store(path: &Path) -> std::io::Result<bool> {
-    let Some(stem) = path.file_stem() else {
-        return Ok(false);
-    };
-    let stem = stem.to_string_lossy();
-    let entries = match std::fs::read_dir(directory(path.parent().unwrap_or(Path::new("")))) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    for entry in entries {
-        let name = entry?.file_name();
-        let name = name.to_string_lossy();
-        if name == "raft" || name.starts_with(stem.as_ref()) {
-            return Ok(true);
-        }
+fn mode_name(mode: ReplicationMode) -> &'static str {
+    match mode {
+        ReplicationMode::Quorum => "quorum",
+        ReplicationMode::LeaderDurable => "leader-durable",
     }
-    Ok(false)
 }
 
-/// Creates the layout file on the first start of a clustered node, unless its
-/// stores are older than that. Called before the identity is written, so a crash
-/// in between is repeated, and never leaves a new directory without the file.
-fn create_if_new(root: &Path, stores: &[&Path]) -> Result<(), String> {
-    for store in stores {
-        let used = has_store(store)
-            .map_err(|e| format!("cannot list the directory of {}: {e}", store.display()))?;
-        if used {
-            tracing::info!(
-                "this data directory is older than the stored cluster layout; the node runs \
-                 without one"
-            );
-            return Ok(());
+/// The address of each member. `NANOBPMN_NODES` may name a new address of a
+/// member (at its id), but it may also be short, or in another order: it only
+/// finds the cluster. So an entry replaces the address in the layout only when
+/// the list no longer has that address, and the entry is not the address of
+/// another member.
+fn addresses(layout: &ClusterLayout, nodes: &[String]) -> Vec<String> {
+    let known = layout.addresses();
+    let complete = nodes.len() >= known.len();
+    let moved = |id: usize, old: &String| {
+        nodes
+            .get(id)
+            .filter(|new| complete && !nodes.contains(old) && !known.contains(new))
+            .cloned()
+    };
+    known
+        .iter()
+        .enumerate()
+        .map(|(id, old)| moved(id, old).unwrap_or_else(|| old.clone()))
+        .collect()
+}
+
+/// The cluster from a stored layout. The settings only name this node and find
+/// the others (ADR 0076 section 2). An `Err` is a setting that must match.
+fn from_layout(
+    layout: &ClusterLayout,
+    var: &dyn Fn(&str) -> Option<String>,
+    partitions: u64,
+    mode: ReplicationMode,
+) -> Result<Resolved, String> {
+    let stored = u64::try_from(layout.partitions.len()).unwrap_or(u64::MAX);
+    let must_match = [
+        (
+            "NANOBPMN_PARTITIONS",
+            partitions.to_string(),
+            stored.to_string(),
+        ),
+        (
+            "NANOBPMN_REPLICATION",
+            mode_name(mode).to_string(),
+            layout.replication_mode.clone(),
+        ),
+    ];
+    for (setting, own, stored) in must_match {
+        if own != stored {
+            return Err(format!(
+                "{setting} is {own}, but the stored cluster layout has {stored}. It cannot change \
+                 after the first start: set {setting}={stored}"
+            ));
         }
     }
-    LayoutStore::create(directory(root))
+    let nodes = var("NANOBPMN_NODES").as_deref().map(parse_nodes);
+    let nodes = nodes.unwrap_or_default();
+    let known = layout.addresses();
+    let size = u32::try_from(known.len()).unwrap_or(u32::MAX);
+    let node_id = var("NANOBPMN_NODE_ID");
+    let node_id = parse_node_id(node_id.as_deref(), size, "the stored cluster layout")?;
+    let topology = layout.topology(node_id, addresses(layout, &nodes));
+
+    let mut differences = Vec::new();
+    // The addresses may have credentials, so they are not repeated.
+    if nodes != known {
+        differences.push(
+            "NANOBPMN_NODES is not the list of members in the cluster layout; it is used only to \
+             find them"
+                .to_string(),
+        );
+    }
+    let observers = var("NANOBPMN_OBSERVERS").unwrap_or_default();
+    if parse_observers(&observers, size).as_ref() != Ok(&topology.observers) {
+        differences.push(format!(
+            "NANOBPMN_OBSERVERS is ignored: it is {:?}, and the observers in the cluster layout \
+             are {:?}",
+            observers.trim(),
+            observers_header(&topology.observers)
+        ));
+    }
+    let rf = var("NANOBPMN_RF").and_then(|v| v.trim().parse::<u32>().ok());
+    let rf = rf.unwrap_or(1).clamp(1, topology.num_voters());
+    if rf != layout.replication_factor {
+        differences.push(format!(
+            "NANOBPMN_RF is ignored: it is {rf}, and the cluster layout was made with {}",
+            layout.replication_factor
+        ));
+    }
+    Ok(Resolved {
+        topology,
+        differences,
+    })
+}
+
+/// Where the partitions are: what the layout stored in `root` says, or the
+/// placement of the settings if there is none. It only reads.
+fn resolve(
+    root: Option<&Path>,
+    var: &dyn Fn(&str) -> Option<String>,
+    partitions: u64,
+    mode: ReplicationMode,
+) -> Result<Resolved, String> {
+    let store = match root {
+        Some(root) => LayoutStore::open(directory(root))?,
+        None => None,
+    };
+    if let Some(layout) = store.and_then(|s| s.placement()) {
+        return from_layout(&layout, var, partitions, mode);
+    }
+    ClusterSettings::try_from_config(
+        partitions,
+        var("NANOBPMN_NODES").as_deref(),
+        var("NANOBPMN_NODE_ID").as_deref(),
+        var("NANOBPMN_OBSERVERS").as_deref().unwrap_or_default(),
+        var("NANOBPMN_RF").as_deref(),
+    )
+    .map(|settings| Resolved {
+        topology: Topology::genesis(settings),
+        differences: Vec::new(),
+    })
+    .map_err(|(_, e)| e)
+}
+
+/// [`resolve`] for this process.
+pub(crate) fn resolve_from_env() -> Result<Resolved, String> {
+    let (journal, _) = crate::data_paths_from_env();
+    resolve(
+        journal.as_deref().and_then(Path::parent),
+        &|name| std::env::var(name).ok(),
+        crate::partition_count_from_env() as u64,
+        crate::replication_mode_from_env(),
+    )
+}
+
+/// Refuses a layout file that does not belong to the identity in `root`, and an
+/// identity whose layout file is gone. Without its vote in the layout group this
+/// member could vote twice, and it would compute a placement again (V4).
+fn check_layout_file(root: &Path) -> Result<(), String> {
+    if let Some(store) = LayoutStore::open(directory(root))? {
+        let identity = node_identity::cluster_and_directory(root)?;
+        return store.check_owner(identity.as_ref().map(|(_, directory)| directory.as_str()));
+    }
+    if node_identity::has_layout_file(root)? {
+        return Err(format!(
+            "the cluster layout of this data directory ({}) is missing. Restore it from a backup \
+             of this node, or empty the whole data directory so that the node copies its data \
+             from the others",
+            directory(root).join(LAYOUT_FILE).display()
+        ));
+    }
+    Ok(())
+}
+
+/// Why this node keeps the cluster from storing its first layout: a partition it
+/// leads as a promoted observer (ADR 0072), which version 1 would not describe.
+fn promoted_observer(root: &Path) -> Option<String> {
+    match promoted_lineage::read_marker(root) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(
+            "this observer was promoted and leads partitions. Hand the votes back to the voting \
+             nodes first"
+                .into(),
+        ),
+        Err(e) => Some(e),
+    }
 }
 
 /// Checks the identity of the data directories at start, and opens the layout
@@ -80,12 +224,14 @@ fn create_if_new(root: &Path, stores: &[&Path]) -> Result<(), String> {
 pub(crate) fn check_data_dirs(
     root: &Path,
     dirs: &[PathBuf],
-    stores: &[Option<&Path>],
-    topology: &Topology,
+    resolved: &Resolved,
     mode: ReplicationMode,
 ) -> Result<Option<Start>, String> {
-    let stores: Vec<&Path> = stores.iter().flatten().copied().collect();
-    node_identity::check_or_record(root, dirs, topology, || create_if_new(root, &stores))?;
+    let topology = &resolved.topology;
+    check_layout_file(root)?;
+    node_identity::check_or_record(root, dirs, topology, |directory_id| {
+        LayoutStore::create(directory(root), directory_id)
+    })?;
     if topology.is_single_node() {
         return Ok(None);
     }
@@ -95,17 +241,16 @@ pub(crate) fn check_data_dirs(
     let Some(store) = LayoutStore::open(directory(root))? else {
         return Ok(None);
     };
-    let replication_mode = match mode {
-        ReplicationMode::Quorum => "quorum",
-        ReplicationMode::LeaderDurable => "leader-durable",
-    };
+    let marker_root = root.to_path_buf();
     Ok(Some(Start {
         store,
         settings: LayoutSettings {
             cluster_id,
             directory_id,
-            replication_mode: replication_mode.into(),
+            replication_mode: mode_name(mode).into(),
             topology: topology.clone(),
+            differences: resolved.differences.clone(),
+            blocked: Arc::new(move || promoted_observer(&marker_root)),
         },
     }))
 }
@@ -153,75 +298,262 @@ pub(crate) fn router(slot: Slot) -> axum::Router {
 
 #[cfg(test)]
 mod tests {
-    use nano_server_raft::layout_group::LAYOUT_FILE;
-
     use super::*;
 
-    fn topology(nodes: Option<&str>) -> Topology {
-        Topology::try_from_config(3, nodes, Some("0"), "", Some("2"))
-            .unwrap_or_else(|(_, e)| panic!("{e}"))
+    const NODES: &str = "http://a.example.com,http://b.example.com,http://c.example.com";
+
+    type Vars<'a> = &'a [(&'a str, &'a str)];
+
+    fn resolve_with(root: &Path, vars: Vars) -> Result<Resolved, String> {
+        let var = |name: &str| {
+            let value = vars.iter().find(|(k, _)| *k == name);
+            value.map(|(_, v)| v.to_string())
+        };
+        let partitions = var("NANOBPMN_PARTITIONS").map_or(3, |v| v.parse().unwrap());
+        let mode = match var("NANOBPMN_REPLICATION") {
+            Some(_) => ReplicationMode::LeaderDurable,
+            None => ReplicationMode::Quorum,
+        };
+        resolve(Some(root), &var, partitions, mode)
     }
 
-    const NODES: Option<&str> = Some("http://a.example.com,http://b.example.com");
+    fn start(root: &Path, vars: Vars) -> Result<Option<Start>, String> {
+        let dirs = [root.to_path_buf()];
+        let resolved = resolve_with(root, vars)?;
+        check_data_dirs(root, &dirs, &resolved, ReplicationMode::Quorum)
+    }
 
-    fn check(root: &Path, nodes: Option<&str>) -> Option<Start> {
-        let (journal, db) = (root.join("journal.jsonl"), root.join("read-model.sqlite"));
-        check_data_dirs(
-            root,
-            &[root.to_path_buf()],
-            &[Some(&journal), Some(&db)],
-            &topology(nodes),
-            ReplicationMode::Quorum,
-        )
-        .unwrap()
+    const FIRST: Vars = &[
+        ("NANOBPMN_NODES", NODES),
+        ("NANOBPMN_NODE_ID", "1"),
+        ("NANOBPMN_RF", "2"),
+        ("NANOBPMN_OBSERVERS", "2"),
+    ];
+
+    /// `FIRST` with other values.
+    fn with<'a>(changes: Vars<'a>) -> Vec<(&'a str, &'a str)> {
+        let kept = FIRST
+            .iter()
+            .filter(|(k, _)| !changes.iter().any(|(c, _)| c == k));
+        kept.chain(changes).copied().collect()
+    }
+
+    /// The data directory of member 1 after its cluster agreed on a layout.
+    async fn with_layout() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let start = start(dir.path(), FIRST).unwrap().unwrap();
+        let id = start.settings.directory_id.clone();
+        let record = start
+            .settings
+            .first_layout(&["dir-0".into(), id, "dir-2".into()])
+            .unwrap();
+        start.store.agree(record).await.unwrap();
+        dir
+    }
+
+    fn placement(t: &Topology) -> Vec<(u32, Vec<u32>, Vec<u32>)> {
+        (0..t.num_partitions)
+            .map(|p| (t.owner_of(p), t.replicas_of(p), t.learners_of(p)))
+            .collect()
+    }
+
+    /// V4: no setting changes a placement that is stored, and each difference is
+    /// reported.
+    #[tokio::test]
+    async fn the_settings_never_change_a_stored_placement() {
+        let dir = with_layout().await;
+        let first = resolve_with(dir.path(), FIRST).unwrap();
+        assert_eq!(first.differences, Vec::<String>::new());
+        assert_eq!(first.topology.peers, parse_nodes(NODES));
+
+        for (setting, value) in [
+            ("NANOBPMN_RF", "1"),
+            ("NANOBPMN_OBSERVERS", ""),
+            ("NANOBPMN_OBSERVERS", "0"),
+            // Refused on a first start.
+            ("NANOBPMN_OBSERVERS", "0,1,2"),
+            ("NANOBPMN_NODES", ""),
+            ("NANOBPMN_NODES", "http://a.example.com"),
+            (
+                "NANOBPMN_NODES",
+                "http://a.example.com,http://b.example.com,http://c.example.com,http://d.example.com",
+            ),
+        ] {
+            let r = resolve_with(dir.path(), &with(&[(setting, value)])).unwrap();
+            assert_eq!(placement(&r.topology), placement(&first.topology));
+            assert_eq!(r.topology.observers, [2]);
+            assert_eq!(r.topology.node_id, 1);
+            assert_eq!(r.topology.peers, first.topology.peers, "{setting}={value}");
+            assert_eq!(r.differences.len(), 1, "{:?}", r.differences);
+            assert!(r.differences[0].starts_with(setting), "{:?}", r.differences);
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_that_must_match_refuse_the_start() {
+        let dir = with_layout().await;
+        for (setting, value, reason) in [
+            ("NANOBPMN_PARTITIONS", "4", "set NANOBPMN_PARTITIONS=3"),
+            (
+                "NANOBPMN_REPLICATION",
+                "leader-durable",
+                "set NANOBPMN_REPLICATION=quorum",
+            ),
+            ("NANOBPMN_NODE_ID", "3", "from 0 to 2"),
+            ("NANOBPMN_NODE_ID", "0", "belongs to cluster member 1"),
+        ] {
+            let e = start(dir.path(), &with(&[(setting, value)])).err().unwrap();
+            assert!(e.contains(reason), "{e}");
+        }
+        assert!(start(dir.path(), FIRST).unwrap().is_some());
+    }
+
+    /// The list is a new address only where it is not something else.
+    #[tokio::test]
+    async fn the_node_list_gives_a_moved_member_its_new_address() {
+        let dir = with_layout().await;
+        let n = |x: &str| format!("http://{x}.example.com");
+        for (list, expected) in [
+            (["a", "b", "d"], ["a", "b", "d"]),
+            (["c", "a", "b"], ["a", "b", "c"]),
+            (["b", "c", "d"], ["a", "b", "c"]),
+        ] {
+            let nodes = list.map(n).join(",");
+            let r = resolve_with(dir.path(), &with(&[("NANOBPMN_NODES", &nodes)])).unwrap();
+            assert_eq!(r.topology.peers, expected.map(n), "{list:?}");
+        }
     }
 
     #[test]
     fn a_new_clustered_directory_takes_part_also_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let start = check(dir.path(), NODES).unwrap();
-        // The stores of its first run do not make it an old directory.
-        std::fs::write(dir.path().join("journal.jsonl"), "").unwrap();
-        let again = check(dir.path(), NODES).unwrap();
-        assert_eq!(start.settings.directory_id, again.settings.directory_id);
+        let first = start(dir.path(), FIRST).unwrap().unwrap();
+        let again = start(dir.path(), FIRST).unwrap().unwrap();
+        assert_eq!(first.settings.directory_id, again.settings.directory_id);
+    }
+
+    /// Adoption: a directory older than layouts takes part, with the placement
+    /// its settings gave until now.
+    #[test]
+    fn an_existing_directory_takes_part() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("journal.p1.jsonl"), "").unwrap();
+        let old = resolve_with(dir.path(), FIRST).unwrap().topology;
+        let start = start(dir.path(), FIRST).unwrap().unwrap();
+        assert_eq!(placement(&start.settings.topology), placement(&old));
+        assert!(dir.path().join(LAYOUT_FILE).exists());
     }
 
     #[test]
-    fn an_existing_directory_gets_no_layout() {
-        for old in [
-            "journal.jsonl",
-            "journal.p1.jsonl",
-            "read-model.sqlite",
-            "raft",
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join(old), "").unwrap();
-            assert!(check(dir.path(), NODES).is_none(), "{old}");
-            // Nor at the next start, when it has an identity.
-            assert!(check(dir.path(), NODES).is_none(), "{old}");
-            assert!(!dir.path().join(LAYOUT_FILE).exists());
-        }
+    fn a_promoted_observer_blocks_the_first_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = start(dir.path(), FIRST).unwrap().unwrap();
+        assert_eq!((start.settings.blocked)(), None);
+        let marker = promoted_lineage::PromotionMarker {
+            node: 2,
+            generation: 1,
+            partitions: vec![promoted_lineage::PromotedPartition {
+                partition: 0,
+                epoch: 1,
+            }],
+        };
+        std::fs::create_dir(promoted_lineage::raft_dir(dir.path())).unwrap();
+        promoted_lineage::commit_marker(dir.path(), &marker).unwrap();
+        assert!((start.settings.blocked)().unwrap().contains("promoted"));
+        std::fs::write(promoted_lineage::marker_path(dir.path()), "{").unwrap();
+        assert!((start.settings.blocked)().is_some());
     }
 
     #[test]
     fn a_single_node_has_no_layout() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(check(dir.path(), None).is_none());
+        assert!(start(dir.path(), &[]).unwrap().is_none());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn an_unreadable_layout_refuses_the_start() {
         let dir = tempfile::tempdir().unwrap();
-        check(dir.path(), NODES).unwrap();
+        start(dir.path(), FIRST).unwrap();
         std::fs::write(dir.path().join(LAYOUT_FILE), "{").unwrap();
-        let e = check_data_dirs(
-            dir.path(),
-            &[],
-            &[],
-            &topology(NODES),
-            ReplicationMode::Quorum,
-        );
-        assert!(e.err().unwrap().contains("cannot read the cluster layout"));
+        let e = start(dir.path(), FIRST).err().unwrap();
+        assert!(e.contains("cannot read the cluster layout"), "{e}");
+    }
+
+    /// Without the file the node would compute its placement again.
+    #[tokio::test]
+    async fn a_lost_layout_or_identity_refuses_the_start() {
+        let dir = with_layout().await;
+        let identity = dir.path().join("node-identity.json");
+        let kept = std::fs::read(&identity).unwrap();
+        std::fs::remove_file(&identity).unwrap();
+        let e = start(dir.path(), FIRST).err().unwrap();
+        assert!(e.contains("does not belong to the identity"), "{e}");
+        assert!(!identity.exists());
+
+        std::fs::write(&identity, kept).unwrap();
+        std::fs::remove_file(dir.path().join(LAYOUT_FILE)).unwrap();
+        let e = start(dir.path(), FIRST).err().unwrap();
+        assert!(e.contains("is missing"), "{e}");
+        assert!(!dir.path().join(LAYOUT_FILE).exists());
+    }
+
+    /// The file has the vote of one member, so another member's file is refused
+    /// although both are in the same record, and also before there is a record.
+    #[tokio::test]
+    async fn the_layout_file_of_another_member_refuses_the_start() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let vars = [
+            with(&[("NANOBPMN_NODE_ID", "0")]),
+            with(&[("NANOBPMN_NODE_ID", "1")]),
+        ];
+        let file = |id: usize| dirs[id].path().join(LAYOUT_FILE);
+        let first = [0, 1].map(|id| start(dirs[id].path(), &vars[id]).unwrap().unwrap());
+        let ids = first.each_ref().map(|s| s.settings.directory_id.clone());
+        let [a, b] = ids;
+        let record = first[0].settings.first_layout(&[a, b, "dir-2".into()]);
+
+        for agreed in [false, true] {
+            if agreed {
+                for s in &first {
+                    s.store.agree(record.clone().unwrap()).await.unwrap();
+                }
+            }
+            let own = std::fs::read(file(0)).unwrap();
+            let other = std::fs::read(file(1)).unwrap();
+            std::fs::write(file(0), &other).unwrap();
+            let e = start(dirs[0].path(), &vars[0]).err();
+            let e = e.unwrap_or_else(|| panic!("started, agreed: {agreed}"));
+            assert!(e.contains("does not belong to the identity"), "{e}");
+            assert_eq!(std::fs::read(file(0)).unwrap(), other);
+            std::fs::write(file(0), own).unwrap();
+            assert!(start(dirs[0].path(), &vars[0]).unwrap().is_some());
+        }
+    }
+
+    /// The version-1 refusal of #4712: this release cannot run on a layout a
+    /// later one changed.
+    #[tokio::test]
+    async fn a_changed_layout_refuses_the_start() {
+        let dir = with_layout().await;
+        let path = dir.path().join(LAYOUT_FILE);
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let record = LayoutStore::open(dir.path()).unwrap().unwrap().record();
+        let layout = record.and_then(|r| r.layout());
+        let layout = serde_json::to_value(layout.unwrap()).unwrap();
+        for (field, value, reason) in [
+            ("version", json!(1), None),
+            ("version", json!(2), Some("it was changed")),
+            ("generation", json!(2), Some("forced recovery")),
+        ] {
+            doc["layout"] = layout.clone();
+            doc["layout"][field] = value;
+            std::fs::write(&path, doc.to_string()).unwrap();
+            let result = start(dir.path(), FIRST).err();
+            match reason {
+                None => assert_eq!(result, None),
+                Some(reason) => assert!(result.unwrap().contains(reason)),
+            }
+        }
     }
 }

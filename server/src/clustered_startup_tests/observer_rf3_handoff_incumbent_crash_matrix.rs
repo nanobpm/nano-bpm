@@ -101,13 +101,13 @@ async fn boot_pair() -> Pair {
         .collect();
     let mut nodes: Vec<ServerImpl> = (0..2u32)
         .map(|node_id| {
-            let topology = cluster::Topology {
+            let topology = cluster::Topology::genesis(cluster::ClusterSettings {
                 node_id,
                 peers: urls.clone(),
                 num_partitions: 2,
                 replication_factor: 1,
                 observers: vec![],
-            };
+            });
             let journals: Vec<Journal> = topology
                 .local_partitions()
                 .iter()

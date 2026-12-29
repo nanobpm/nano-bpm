@@ -770,13 +770,13 @@ mod tests {
         // #1305 review: a node hosting no partition must yield a recoverable
         // `None`, not the modulo-by-zero panic of round-robin selection.
         // Node 1 of 2 with a single partition owns nothing locally.
-        let topology = Topology {
+        let topology = Topology::genesis(crate::cluster::ClusterSettings {
             node_id: 1,
             peers: vec!["http://n0".into(), "http://n1".into()],
             num_partitions: 1,
             replication_factor: 1,
             observers: Vec::new(),
-        };
+        });
         assert!(topology.local_partitions().is_empty());
         let parts = Partitions::with_topology(topology, Vec::new());
         assert!(parts.try_for_create().is_none());
@@ -832,13 +832,13 @@ mod tests {
         // #3593 review: an observer owns no partition, so the out-of-range
         // fallback must go through partition 0's ownership slot rather than
         // index the empty local list.
-        let topology = Topology {
+        let topology = Topology::genesis(crate::cluster::ClusterSettings {
             node_id: 3,
             peers: vec!["a".into(), "b".into(), "c".into(), "d".into()],
             num_partitions: 3,
             replication_factor: 3,
             observers: vec![3],
-        };
+        });
         assert!(topology.local_partitions().is_empty());
         let parts = Partitions::with_topology(topology, Vec::new());
         for p in [0u64, 9, u64::MAX] {
@@ -938,13 +938,13 @@ mod tests {
         // Node 0 of a 2-node, 4-partition cluster owns partitions 0 and 2; it
         // holds engine handles only for those. Partitions 1 and 3 must resolve
         // Remote(node 1); 0 and 2 must resolve Local.
-        let topology = Topology {
+        let topology = Topology::genesis(crate::cluster::ClusterSettings {
             node_id: 0,
             peers: vec!["http://n0".into(), "http://n1".into()],
             num_partitions: 4,
             replication_factor: 1,
             observers: Vec::new(),
-        };
+        });
         let owned = topology.local_partitions();
         assert_eq!(owned, vec![0, 2]);
         let handles: Vec<DeepthiHandle> = owned
