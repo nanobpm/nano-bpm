@@ -547,6 +547,33 @@ async fn assert_no_write_is_acknowledged(node: &ServerImpl) {
     }
 }
 
+/// A file in the copy node 1 held before it promoted itself.
+const OLD_COPY: &str = "old-copy";
+
+/// A process killed now restarts on the copy the promotion set aside, whole
+/// and in place: the recovered member wrote only to the lineage that is dropped.
+fn assert_a_restart_finds_the_old_copy(dir: &std::path::Path) {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).expect("mkdir");
+        for entry in std::fs::read_dir(from).expect("read").flatten() {
+            let to = to.join(entry.file_name());
+            match entry.file_type().expect("a type").is_dir() {
+                true => copy(&entry.path(), &to),
+                false => drop(std::fs::copy(entry.path(), to).expect("copy")),
+            }
+        }
+    }
+    let killed = tempfile::tempdir().expect("tempdir");
+    copy(dir.parent().expect("a parent"), killed.path());
+    let dir = killed.path().join(dir.file_name().expect("a name"));
+    let found = crate::self_promotion::inspect(&dir, false).expect("inspect");
+    assert_eq!(found.kind, crate::self_promotion::LocalKind::Original);
+    let old = std::fs::read_to_string(dir.join(OLD_COPY)).expect("the old copy");
+    assert_eq!(old, "old");
+    let again = crate::self_promotion::inspect(&dir, false).expect("inspect");
+    assert_eq!(again, found, "nothing is left to undo");
+}
+
 /// Node 1 promoted itself but cannot commit its lineage. Its core shuts down
 /// and is recovered in-process, on the directory a restart still discards. The
 /// recovered member must accept no write and tell no peer that it leads, until
@@ -557,6 +584,10 @@ async fn a_recovered_promotion_waits_for_its_stamp(retried: bool) {
     let _roots = gate_lineages([&node0, &node1, &node2]).await;
     let mut keys = vec![create(&node0).await];
     same_progress([&node0, &node1, &node2]).await;
+    // The members of this fixture are in memory: give node 1 an old copy.
+    let old_copy = node1.raft_member_dir(0).expect("its directory");
+    std::fs::create_dir_all(&old_copy).expect("mkdir");
+    std::fs::write(old_copy.join(OLD_COPY), "old").expect("write");
     shut_down(&node0).await;
     handles[0].abort();
     node1.peers.fail_node(0).await;
@@ -599,6 +630,7 @@ async fn a_recovered_promotion_waits_for_its_stamp(retried: bool) {
         None,
         "a restart goes back to the copy it replaced"
     );
+    assert_a_restart_finds_the_old_copy(&dir);
 
     commit_fails.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut released = false;
