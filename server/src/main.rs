@@ -743,32 +743,41 @@ impl ServerImpl {
     /// The engine actor whose replicated state serves cluster-wide reads
     /// (cluster variables, identity, deployed definitions): the authoritative
     /// partition 0 when owned or replicated here, else any owned partition
-    /// (each holds the fanned-out copy), else a lazily built partition-0
-    /// Raft replica. An
-    /// observer (ADR 0072) owns no partition, so it always lands on the
+    /// (each holds the fanned-out copy), else the Raft replica of the
+    /// [lowest hosted partition](Self::lowest_raft_partition). An
+    /// observer (ADR 0072) owns no partition, so it always lands on a
     /// replica; during its boot window the replica may not be built yet, so
     /// this retries (building it lazily) instead of indexing an empty owned
     /// set. The single canonical resolver: never index `engine.all()[0]`.
     pub(crate) async fn state_read_handle(&self) -> DeepthiHandle {
         let mut warned = false;
         loop {
-            if let Some(h) = self.engine_handle_for(0) {
+            if self.engine.all().is_empty() {
+                let hosted = self.lowest_raft_partition();
+                if let Some(h) = self.replica_engine_for(hosted).await {
+                    return h;
+                }
+            } else if let Some(h) = self.engine_handle_for(0) {
                 return h;
-            }
-            if let Some(h) = self.engine.all().first() {
+            } else if let Some(h) = self.engine.all().first() {
                 return h.clone();
             }
-            if let Some(h) = self.replica_engine_for(0).await {
-                return h;
-            }
             if !warned {
-                tracing::warn!(
-                    "cluster-wide read waiting for the partition-0 replica engine (boot window)"
-                );
+                tracing::warn!("cluster-wide read waiting for a replica engine (boot window)");
                 warned = true;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+    }
+
+    /// The lowest partition with a Raft member on this node; 0 while none is
+    /// registered yet (boot). Asks the registry, not `raft_replicas`: a replica
+    /// built for a partition this node does not host is fed by no log and stays
+    /// empty (#4716).
+    fn lowest_raft_partition(&self) -> u64 {
+        (0..self.engine.topology().num_partitions)
+            .find(|&p| self.raft.get(p).is_some())
+            .unwrap_or(0)
     }
 
     /// The cluster-wide process-definition metadata for statistics responses
@@ -25828,11 +25837,7 @@ impl ServerImpl {
     /// One pass of [`Self::spawn_definition_mirror`]: rebuilds the
     /// mirror when the replica's deployment set differs from `last`.
     async fn sync_observer_definition_mirror(&self, last: &mut Option<u64>) {
-        let partitions = 0..self.engine.topology().num_partitions;
-        let Some(handle) = partitions
-            .into_iter()
-            .find_map(|p| self.engine_handle_for(p))
-        else {
+        let Some(handle) = self.engine_handle_for(self.lowest_raft_partition()) else {
             return;
         };
         // Only the cheap token is computed on the engine actor unless it moved,
