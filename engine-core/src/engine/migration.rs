@@ -1668,11 +1668,9 @@ impl Engine {
             .filter(|&host| {
                 // A failed listener expression is in `hosts_not_armable_now`.
                 self.end_listener_job_created(host)
-                    // The incident names no job, so it is the host's newest one.
                     || (unhandled_errors.contains(&host)
-                        && self.state.jobs_on(host).last().is_some_and(|j| {
-                            j.state == state::JobState::Errored
-                                && matches!(j.kind, state::JobKind::ExecutionListener { .. })
+                        && self.job_behind_unhandled_error(host).is_some_and(|j| {
+                            matches!(j.kind, state::JobKind::ExecutionListener { .. })
                         }))
             })
             .collect()
