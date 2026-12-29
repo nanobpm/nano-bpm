@@ -158,7 +158,10 @@ container is active, per multi-instance child, and a running one keeps the
 container open. A non-interrupting one runs next to the agent and the tools; an
 interrupting one cancels the container's job and tools and resolves their
 incidents, and the container completes when it ends. Errors and escalations of
-the tools reach it before the container's own boundary events. Cancelling the
+the tools reach it before the container's own boundary events. It catches nothing
+once the container's `end` listeners have started: their errors go to the
+container's boundary events and the outer catches. Its own `start` and `end`
+listeners run. Cancelling the
 remaining instances (the default when the completion condition is met) cancels a
 running one too. Compensation and escalation throws are allowed inside it.
 As in Camunda, a compensation throw in it whose `activityRef` names a completed

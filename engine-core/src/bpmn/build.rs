@@ -943,9 +943,11 @@ impl ProcessAcc {
         // joins. Checked pre-pruning (leaf tools are removed just below) and only
         // for the tool ITSELF: listeners on deeper elements inside a retained
         // sub-process tool's body run by ordinary token flow and DO fire, so they
-        // are left alone. Document order keeps the error deterministic.
+        // are left alone. An event sub-process is no tool and runs by ordinary
+        // token flow too (#4717). Document order keeps the error deterministic.
         if let Some(bad) = self.nodes.iter().find(|n| {
             (!n.start_listeners.is_empty() || !n.end_listeners.is_empty())
+                && !n.is_event_subprocess
                 && !wired_handler_ids.contains(&n.id)
                 && n.parent.as_deref().is_some_and(|p| adhoc_ids.contains(p))
         }) {

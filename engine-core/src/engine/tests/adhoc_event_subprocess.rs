@@ -909,6 +909,40 @@ fn migration_arms_nothing_in_a_container_whose_listener_threw() {
     }
 }
 
+/// The triggers stay gone when the `end` listeners are done and only a tool
+/// activated meanwhile keeps the container open.
+#[test]
+fn migration_arms_nothing_in_a_container_whose_end_listeners_are_done() {
+    let host = |inner: &str| {
+        adhoc(
+            &declarative(r#"["A"]"#).replace(
+                "</bpmn:extensionElements>",
+                &format!("{END_LISTENER}</bpmn:extensionElements>"),
+            ),
+            &(job_task("A") + &job_task("B") + inner),
+        )
+    };
+    let handler = handler_esp(true, NON_INTERRUPTING_SIGNAL);
+    let mut run = Run::start(parse(&host("")));
+    run.complete("A");
+    let ad_hoc_instance_key = run.container();
+    run.apply(Command::ActivateAdHocActivities {
+        ad_hoc_instance_key,
+        activate_elements: vec![crate::model::AdHocActivateElement {
+            element_id: "B".into(),
+            variables: BTreeMap::new(),
+        }],
+        cancel_remaining: false,
+    });
+    run.complete("bye");
+    assert_eq!(run.open("B").len(), 1);
+    run.migrate(&host(&handler), &["host", "B"]);
+    assert_eq!(run.armed_signals(), 0);
+    run.complete("B");
+    run.complete("bye");
+    run.finish();
+}
+
 /// Without an event sub-process in the container a migration keeps the released
 /// behaviour: no model capability holds such a command back in a rolling
 /// upgrade, so every replica must journal the same events for it.
@@ -1365,5 +1399,117 @@ fn a_start_listener_error_reaches_the_catches_around_the_container() {
         assert!(run.engine.instance(run.inst).unwrap().incidents.is_empty());
         run.complete("caught");
         assert!(run.engine.is_completed(run.inst));
+    }
+}
+
+/// From its `end` listeners on a container has cancelled its triggers, so its
+/// error handler does not catch either: it would run in a completing container,
+/// whose `end` listeners would then start again.
+#[test]
+fn an_end_listener_error_starts_no_handler_of_a_completing_container() {
+    let mut run = listener_throws("");
+    run.complete("A");
+    throw_e1(&mut run, "bye");
+    assert_unhandled(&run);
+}
+
+/// The same for the second listener of the chain.
+#[test]
+fn a_later_end_listeners_error_starts_no_handler_either() {
+    let ext = declarative(r#"["A"]"#).replace(
+        "</bpmn:extensionElements>",
+        r#"<zeebe:executionListeners><zeebe:executionListener eventType="end" type="bye" /><zeebe:executionListener eventType="end" type="bye2" /></zeebe:executionListeners></bpmn:extensionElements>"#,
+    );
+    let inner = job_task("A") + &esp("err", true, ERROR, "X", &job_task("X"));
+    let mut run = Run::start(parse(&adhoc(&ext, &inner)));
+    run.complete("A");
+    run.complete("bye");
+    throw_e1(&mut run, "bye2");
+    assert_unhandled(&run);
+}
+
+/// The catches outside the completing container still get that error.
+#[test]
+fn an_end_listener_error_reaches_the_catches_around_a_completing_container() {
+    let boundary = format!(
+        r#"<bpmn:boundaryEvent id="b" attachedToRef="host">{ERROR}</bpmn:boundaryEvent>
+           {}<bpmn:endEvent id="b-e" />
+           <bpmn:sequenceFlow id="b1" sourceRef="b" targetRef="caught" />
+           <bpmn:sequenceFlow id="b2" sourceRef="caught" targetRef="b-e" />"#,
+        job_task("caught")
+    );
+    let outer = esp("outer", true, ERROR, "caught", &job_task("caught"));
+    for around in [boundary, outer] {
+        let mut run = listener_throws(&around);
+        run.complete("A");
+        throw_e1(&mut run, "bye");
+        assert!(run.open("X").is_empty());
+        assert!(run.engine.instance(run.inst).unwrap().incidents.is_empty());
+        run.complete("caught");
+        assert!(run.engine.is_completed(run.inst));
+    }
+}
+
+/// A tool activated from outside while the `end` listeners run finds the
+/// handlers disarmed too, for an error and for an escalation.
+#[test]
+fn a_late_tool_beside_the_end_listeners_starts_no_handler() {
+    let throw = r#"<bpmn:subProcess id="T"><bpmn:startEvent id="t-s" />
+        <bpmn:intermediateThrowEvent id="t-x"><bpmn:escalationEventDefinition escalationRef="Esc" /></bpmn:intermediateThrowEvent>
+        <bpmn:endEvent id="t-e" />
+        <bpmn:sequenceFlow id="t1" sourceRef="t-s" targetRef="t-x" />
+        <bpmn:sequenceFlow id="t2" sourceRef="t-x" targetRef="t-e" /></bpmn:subProcess>"#;
+    let ext = declarative(r#"["A"]"#).replace(
+        "</bpmn:extensionElements>",
+        &format!("{END_LISTENER}</bpmn:extensionElements>"),
+    );
+    let escalation = r#"<bpmn:escalationEventDefinition escalationRef="Esc" />"#;
+    let inner = job_task("A")
+        + &job_task("B")
+        + throw
+        + &esp("err", true, ERROR, "X", &job_task("X"))
+        + &esp("esc", false, escalation, "Y", &job_task("Y"));
+    for tool in ["B", "T"] {
+        let mut run = Run::start(parse(&adhoc(&ext, &inner)));
+        run.complete("A");
+        let ad_hoc_instance_key = run.container();
+        run.apply(Command::ActivateAdHocActivities {
+            ad_hoc_instance_key,
+            activate_elements: vec![crate::model::AdHocActivateElement {
+                element_id: tool.into(),
+                variables: BTreeMap::new(),
+            }],
+            cancel_remaining: false,
+        });
+        if tool == "B" {
+            throw_e1(&mut run, "B");
+            assert_unhandled(&run);
+        } else {
+            assert!(run.open("Y").is_empty(), "the escalation is not caught");
+            run.complete("bye");
+            run.finish();
+        }
+    }
+}
+
+/// It is no tool, so its own execution listeners run like those of any event
+/// sub-process, and the container waits for them.
+#[test]
+fn its_own_execution_listeners_run() {
+    let listeners = r#"triggeredByEvent="true"><bpmn:extensionElements><zeebe:executionListeners><zeebe:executionListener eventType="start" type="hi" /><zeebe:executionListener eventType="end" type="bye" /></zeebe:executionListeners></bpmn:extensionElements>"#;
+    for interrupting in [false, true] {
+        let handler = handler_esp(interrupting, NON_INTERRUPTING_SIGNAL)
+            .replace(r#"triggeredByEvent="true">"#, listeners);
+        let host = adhoc(&declarative(r#"["A"]"#), &(job_task("A") + &handler));
+        let mut run = Run::start(parse(&host));
+        run.signal();
+        if !interrupting {
+            run.complete("A");
+        }
+        for job in ["hi", "H", "bye"] {
+            assert!(run.open("next").is_empty(), "{job} keeps it open");
+            run.complete(job);
+        }
+        run.finish();
     }
 }

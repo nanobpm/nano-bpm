@@ -810,7 +810,7 @@ impl Engine {
         let hosts: BTreeMap<Key, ElementId> = active.iter().cloned().collect();
         let mut armed_by_host = self.armed_triggers_on(instance_key, &hosts, source);
         let mut not_armable = self.hosts_not_armable_now(instance_key, &hosts);
-        not_armable.extend(self.adhoc_event_hosts_parked_by_a_listener(
+        not_armable.extend(self.adhoc_event_hosts_outside_active_phase(
             instance_key,
             &hosts,
             source,
@@ -1631,16 +1631,17 @@ impl Engine {
         blocked
     }
 
-    /// The ad-hoc containers among `hosts` that an uncaught error of their own
-    /// execution listener parks (#4717). Its job is over, but the container is
-    /// still where that listener ran, before its activation body or after its
-    /// triggers were cancelled, so a migration must arm nothing on it.
+    /// The ad-hoc containers among `hosts` whose own execution listeners keep them
+    /// out of their active phase without a live listener job (#4717), so a
+    /// migration must arm nothing on them: an uncaught error parks one where its
+    /// `start` listener ran, before its activation body, and from its `end`
+    /// listeners on its triggers are cancelled, however those listeners ended.
     ///
     /// Only for a container that hosts an event sub-process in the source or the
     /// target. Any other host keeps the released behaviour: no model capability
     /// holds its migration back in a rolling upgrade, so an older replica would
     /// journal other events for the same command.
-    fn adhoc_event_hosts_parked_by_a_listener(
+    fn adhoc_event_hosts_outside_active_phase(
         &self,
         instance_key: Key,
         hosts: &BTreeMap<Key, ElementId>,
@@ -1651,22 +1652,27 @@ impl Engine {
         let is_event_host = |def: &ProcessDefinition, id: &str| {
             is_adhoc_container(def, id) && def.hosts_event_subprocess(id)
         };
-        self.state
+        let unhandled_errors: BTreeSet<Key> = self
+            .state
             .live_incidents_of(instance_key)
             .filter(|inc| inc.kind == state::IncidentKind::UnhandledError)
             .map(|inc| inc.element_instance_key)
-            .filter(|host| {
-                hosts.get(host).is_some_and(|id| {
-                    is_event_host(source, id)
-                        || mapped.get(id).is_some_and(|t| is_event_host(target, t))
-                })
+            .collect();
+        hosts
+            .iter()
+            .filter(|(_, id)| {
+                is_event_host(source, id)
+                    || mapped.get(*id).is_some_and(|t| is_event_host(target, t))
             })
-            // The incident names no job, so it is the host's newest one.
+            .map(|(&host, _)| host)
             .filter(|&host| {
-                self.state.jobs_on(host).last().is_some_and(|j| {
-                    j.state == state::JobState::Errored
-                        && matches!(j.kind, state::JobKind::ExecutionListener { .. })
-                })
+                self.end_listeners_started(host)
+                    // The incident names no job, so it is the host's newest one.
+                    || (unhandled_errors.contains(&host)
+                        && self.state.jobs_on(host).last().is_some_and(|j| {
+                            j.state == state::JobState::Errored
+                                && matches!(j.kind, state::JobKind::ExecutionListener { .. })
+                        }))
             })
             .collect()
     }

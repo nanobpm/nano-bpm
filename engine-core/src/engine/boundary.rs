@@ -809,15 +809,17 @@ impl Engine {
             return Vec::new();
         }
         // An ad-hoc container opens its scope, and arms its event sub-processes,
-        // only once its `start` listeners are done. An error from one of those
-        // finds no container state a handler could run in (#4717).
+        // only once its `start` listeners are done, and disarms them when its
+        // `end` listeners start. An error outside that window finds no handler:
+        // there is no container state yet, or the container is completing (#4717).
         if scope_element.is_some_and(|id| {
             self.adhoc_def_ref(instance_key, id).is_some()
-                && !self
-                    .state
-                    .instances
-                    .get(&instance_key)
-                    .is_some_and(|i| i.adhoc_instances.contains_key(&scope_eik))
+                && (self.end_listeners_started(scope_eik)
+                    || !self
+                        .state
+                        .instances
+                        .get(&instance_key)
+                        .is_some_and(|i| i.adhoc_instances.contains_key(&scope_eik)))
         }) {
             return Vec::new();
         }
