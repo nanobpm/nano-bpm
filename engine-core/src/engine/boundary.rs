@@ -808,6 +808,21 @@ impl Engine {
         if scope_eik != 0 && self.is_multi_instance_body(instance_key, scope_eik) {
             return Vec::new();
         }
+        // An ad-hoc container opens its scope, and arms its event sub-processes,
+        // only once its `start` listeners are done, and disarms them when its
+        // `end` listeners start. An error outside that window finds no handler:
+        // there is no container state yet, or the container is completing (#4717).
+        if scope_element.is_some_and(|id| {
+            self.adhoc_def_ref(instance_key, id).is_some()
+                && (self.end_listeners_started(instance_key, scope_eik)
+                    || !self
+                        .state
+                        .instances
+                        .get(&instance_key)
+                        .is_some_and(|i| i.adhoc_instances.contains_key(&scope_eik)))
+        }) {
+            return Vec::new();
+        }
         // An interrupting event sub-process already running in the scope has
         // disabled the scope's other triggers (Zeebe: the flow scope is
         // *interrupted*), so none of the scope's event sub-processes can catch
@@ -831,11 +846,16 @@ impl Engine {
     /// Whether an **interrupting** event sub-process instance is live directly
     /// in scope `scope_eik` (`0` = the process root) of `instance_key`.
     /// Derived from the live element instances, so it holds across replay.
+    /// An ad-hoc container stays interrupted until it closes, also once its
+    /// handler has ended (an `end` listener or an incident keeps it open).
     pub(crate) fn scope_interrupted_by_event_subprocess(
         &self,
         instance_key: Key,
         scope_eik: Key,
     ) -> bool {
+        if self.adhoc_is_interrupted(instance_key, scope_eik) {
+            return true;
+        }
         let Some(instance) = self.state.instances.get(&instance_key) else {
             return false;
         };

@@ -724,6 +724,12 @@ pub const FEATURE_JOB_PRIORITY: &str =
 pub const FEATURE_ADHOC_COMPENSATION: &str =
     nanobpmn_engine_core::model_capability::ADHOC_COMPENSATION_CAPABILITY;
 
+/// Event sub-processes directly inside an ad-hoc sub-process (#4717): this
+/// binary arms them with the container and keeps it open while one runs.
+/// Gated through the model-capability registry like the features above.
+pub const FEATURE_ADHOC_EVENT_SUBPROCESS: &str =
+    nanobpmn_engine_core::model_capability::ADHOC_EVENT_SUBPROCESS_CAPABILITY;
+
 /// Embedded sub-process tools of a nested ad-hoc container (#4729): this binary
 /// resolves such a tool's flow scope to the nested container. Gated like
 /// [`FEATURE_ADHOC_COMPENSATION`].
@@ -878,6 +884,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_REPLICA_LINEAGE,
     FEATURE_FENCED_INSTANCE_READ,
     FEATURE_ADHOC_COMPENSATION,
+    FEATURE_ADHOC_EVENT_SUBPROCESS,
     FEATURE_NESTED_ADHOC_SUBPROCESS,
 ];
 

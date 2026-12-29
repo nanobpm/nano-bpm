@@ -6,7 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::adhoc_completion::{drained_step, waits_for_tools, DrainedStep};
+use super::adhoc_completion::{
+    closes_after_listeners, drained_step, event_host_drained, waits_for_tools, DrainedStep,
+    HostFacts,
+};
 use super::resolve::{JobProps, ResolvedUserTask};
 use super::{boundary, expression, Engine, EngineError, IoMappingFailure, Step};
 use crate::event::Event;
@@ -74,6 +77,7 @@ impl Engine {
                     teardown_idx,
                 ));
             }
+            events.extend(self.cancel_adhoc_event_subprocesses(instance_key, child, teardown_idx));
             if let Some(job_key) = self.active_job_with(child, teardown_idx) {
                 events.push(Event::JobCanceled {
                     job_key,
@@ -84,6 +88,8 @@ impl Engine {
             }
             events.extend(self.cancel_all_timers_with(child, teardown_idx));
             events.extend(self.cancel_all_subscriptions_with(child, teardown_idx));
+            events.extend(self.cancel_all_signal_subscriptions_with(child, teardown_idx));
+            events.extend(self.cancel_all_conditional_subscriptions_with(child, teardown_idx));
             // Resolve any incident parked on the nested container ROOT itself
             // (a failed agent job's `JobNoRetries`, an ioMapping failure) before
             // completing it — same root-incident gap as `cancel_mi_child_events`:
@@ -246,6 +252,7 @@ impl Engine {
             .instances
             .get(&instance_key)
             .map(|i| {
+                self.count_entries_examined(i.scopes.len());
                 i.scopes
                     .iter()
                     .filter(|(_, p)| **p == scope)
@@ -253,6 +260,195 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The event sub-processes running directly in the ad-hoc container
+    /// `container_key` (#4717). They are children of the container itself, not
+    /// tools: they never enter its `active` set, but keep it open like one.
+    pub(super) fn adhoc_live_event_subprocesses(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+    ) -> Vec<Key> {
+        if !self.adhoc_hosts_event_subprocess(instance_key, container_key) {
+            return Vec::new();
+        }
+        self.direct_scope_children(instance_key, container_key)
+            .into_iter()
+            .filter(|k| {
+                self.element_id_of_instance(instance_key, *k)
+                    .and_then(|id| self.element_kind(instance_key, &id))
+                    .is_some_and(|kind| matches!(kind, ElementKind::EventSubProcess { .. }))
+            })
+            .collect()
+    }
+
+    /// Whether the definition of the live container `container_key` contains an
+    /// event sub-process directly (#4717).
+    pub(super) fn adhoc_hosts_event_subprocess(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+    ) -> bool {
+        self.state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .zip(self.process_of_instance(instance_key))
+            .is_some_and(|(a, p)| p.hosts_event_subprocess(&a.element_id))
+    }
+
+    /// Whether an interrupting event sub-process fired in the container: it
+    /// accepts no more tools then, until it closes (Zeebe: an interrupted flow
+    /// scope activates no children).
+    pub(super) fn adhoc_is_interrupted(&self, instance_key: Key, container_key: Key) -> bool {
+        self.state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .is_some_and(|a| a.interrupted)
+    }
+
+    /// Cancels the event sub-processes running in the container with everything
+    /// inside them: the full scope teardown, so no descendant keeps a
+    /// subscription, a multi-instance / ad-hoc record or compensation state.
+    fn cancel_adhoc_event_subprocesses(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        teardown_idx: Option<&boundary::TeardownIndex<'_>>,
+    ) -> Vec<Event> {
+        let running = self.adhoc_live_event_subprocesses(instance_key, container_key);
+        if running.is_empty() {
+            return Vec::new();
+        }
+        let built = teardown_idx
+            .is_none()
+            .then(|| self.teardown_index(instance_key));
+        let index = teardown_idx.or(built.as_ref());
+        let mut events = Vec::new();
+        for esp in running {
+            let mut members = self.scope_descendants(instance_key, esp);
+            members.push(esp);
+            members.sort_unstable();
+            events.extend(self.element_teardown_events(instance_key, &members, index));
+            self.push_scoped_compensation_cleared(&mut events, instance_key, esp, &members);
+        }
+        events
+    }
+
+    /// The ad-hoc containers of `instance_key` hosting an event sub-process
+    /// that the current sweep window may have drained (#4717). The drain sweep,
+    /// which runs once every armed trigger had its chance to fire, completes
+    /// those that are [`Self::adhoc_event_host_drained`]: such a container never
+    /// completes from a queued step (see [`Self::complete_adhoc_container`]).
+    ///
+    /// Like the sub-process sweep (#3075) this visits only what the window
+    /// touched.
+    pub(super) fn adhoc_event_host_candidates(&self, instance_key: Key) -> Vec<Key> {
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return Vec::new();
+        };
+        let targeted = self.drain_watch.bounded() && self.drain_watch.tracks(instance_key);
+        let mut containers: Vec<Key> = if targeted {
+            self.drain_watch.candidates_of(instance_key)
+        } else {
+            instance.adhoc_instances.keys().copied().collect()
+        };
+        self.count_entries_examined(containers.len());
+        containers.retain(|&c| self.adhoc_hosts_event_subprocess(instance_key, c));
+        containers
+    }
+
+    /// Whether the live container `container_key`, which hosts an event
+    /// sub-process, has nothing left to do (#4717): gathers the facts for
+    /// [`event_host_drained`], which decides.
+    pub(super) fn adhoc_event_host_drained(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+    ) -> bool {
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return false;
+        };
+        let Some(adhoc) = instance.adhoc_instances.get(&container_key) else {
+            return false;
+        };
+        let mut facts = HostFacts {
+            fulfilled: adhoc.completion_condition_fulfilled,
+            live_child: self
+                .drain_watch
+                .children_of(instance_key, &instance.scopes)
+                .has_child(container_key),
+            ..HostFacts::default()
+        };
+        for job in self.state.jobs_on(container_key) {
+            if job.state.is_live() {
+                match job.kind {
+                    state::JobKind::BpmnElement => facts.live_agent_job = true,
+                    _ => facts.live_listener_job = true,
+                }
+            }
+        }
+        // The other facts cost scans and can only hold the container open too.
+        if !event_host_drained(facts) {
+            return false;
+        }
+        facts.incident = self.adhoc_container_blocked_by_incident(instance_key, container_key);
+        facts.outstanding = self.adhoc_waits_for_tools(instance_key, container_key);
+        facts.halted = self.in_deferred_boundary_scope(instance_key, container_key)
+            || self.scope_teardown_halts(instance_key, container_key);
+        event_host_drained(facts)
+    }
+
+    /// What an interrupting event sub-process ends in its ad-hoc container
+    /// besides the container's children (#4717): the container's own job (its
+    /// agent), its incidents, its tools' places in the `active` set and the
+    /// compensation of the paths it cuts short. The container then holds only
+    /// the event sub-process and completes with it. Empty for any other scope.
+    pub(super) fn adhoc_interruption_events(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+    ) -> Vec<Event> {
+        let Some(adhoc) = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+        else {
+            return Vec::new();
+        };
+        let mut events = vec![Event::AdHocInterrupted {
+            instance_key,
+            container_key,
+        }];
+        // Jobs first: resolving an incident would resurrect a failed one.
+        events.extend(
+            self.state
+                .jobs_on(container_key)
+                .filter(|j| j.state.is_live())
+                .map(|j| Event::JobCanceled {
+                    job_key: j.key,
+                    instance_key,
+                    canceled_at: self.now,
+                    deadline: None, // stamped centrally in `emit` (#1440)
+                }),
+        );
+        events.extend(self.resolve_incidents_on(instance_key, container_key));
+        events.extend(self.adhoc_live_path_compensation_cleared(instance_key, container_key));
+        events.extend(
+            adhoc
+                .active
+                .iter()
+                .map(|&child_key| Event::AdHocToolCompleted {
+                    instance_key,
+                    container_key,
+                    child_key,
+                    output: None,
+                }),
+        );
+        events
     }
 
     /// The ad-hoc catalog entry for `element_id` in `instance_key`'s definition,
@@ -1528,6 +1724,29 @@ impl Engine {
                     variables: BTreeMap::from([(name, Value::List(Vec::new()))]),
                 });
             }
+            // The nested container's scope opens: arm its event sub-processes
+            // (#4717). A trigger expression failure is the same clean-retry
+            // incident as every other tool activation failure.
+            match self.arm_event_subprocesses(
+                instance_key,
+                child_key,
+                Some(&element_id),
+                &child_vars,
+            ) {
+                Ok(armed) => events.extend(armed),
+                Err(failure) => {
+                    return self.adhoc_tool_incident(
+                        instance_key,
+                        container_key,
+                        container_element_id,
+                        element_id,
+                        redrive_seed,
+                        path_root,
+                        failure,
+                        key_mark,
+                    );
+                }
+            }
             if nested_def.impl_type == crate::model::AdHocImplementationType::BpmnTask {
                 // Declarative nested container: activate the ids named by its
                 // `activeElementsCollection` directly (no agent job), completing
@@ -1961,7 +2180,13 @@ impl Engine {
         // fulfilment is recorded now, and the incident's resolution re-drives
         // the tool whose completion then completes the container on the latched
         // condition.
-        if others == 0 && !self.adhoc_container_blocked_by_incident(instance_key, container_key) {
+        // A container hosting an event sub-process always latches (#4717): a
+        // running one is outstanding work, and an armed one may still fire
+        // before the drain sweep completes the container.
+        if others == 0
+            && !self.adhoc_container_blocked_by_incident(instance_key, container_key)
+            && !self.adhoc_hosts_event_subprocess(instance_key, container_key)
+        {
             return Ok(AdHocPostTool::Complete { cancel: false });
         }
         let fulfilled_event = (!already_fulfilled).then(|| {
@@ -3288,9 +3513,10 @@ impl Engine {
     /// for a container that takes part in compensation (#633); for any other
     /// (#4779), once the host setting
     /// ([`Self::set_adhoc_completion_waits`]) or the partition's activation of
-    /// [`ADHOC_COMPLETION_WAIT_CAPABILITY`] says so.
+    /// [`ADHOC_COMPLETION_WAIT_CAPABILITY`] says so, or if it hosts an event
+    /// sub-process (#4717).
     pub(super) fn adhoc_tracks_completion(&self, instance_key: Key, container_key: Key) -> bool {
-        self.adhoc_completion_wait_active()
+        self.adhoc_completion_wait_active(instance_key, container_key)
             || self
                 .state
                 .instances
@@ -3300,13 +3526,16 @@ impl Engine {
                 .is_some_and(|d| d.compensation)
     }
 
-    /// Whether this host or partition runs the completion wait (#4779).
-    fn adhoc_completion_wait_active(&self) -> bool {
+    /// Whether the container runs the completion wait (#4779): by this host's or
+    /// partition's choice, or because it hosts an event sub-process (#4717). No
+    /// release without the wait runs such a definition, so it needs no latch.
+    fn adhoc_completion_wait_active(&self, instance_key: Key, container_key: Key) -> bool {
         self.adhoc_completion_waits
             || self
                 .state
                 .activated_capabilities
                 .contains(ADHOC_COMPLETION_WAIT_CAPABILITY)
+            || self.adhoc_hosts_event_subprocess(instance_key, container_key)
     }
 
     /// Gathers the inputs of [`drained_step`]. An agent that ended its loop
@@ -3339,7 +3568,7 @@ impl Engine {
         drained_step(
             declarative,
             marked,
-            self.adhoc_completion_wait_active(),
+            self.adhoc_completion_wait_active(instance_key, container_key),
             end_listener_open,
         )
     }
@@ -3355,7 +3584,7 @@ impl Engine {
             .get(&instance_key)
             .and_then(|i| i.adhoc_instances.get(&container_key))
             .is_some_and(|a| !a.completing);
-        if unmarked && self.adhoc_completion_wait_active() {
+        if unmarked && self.adhoc_completion_wait_active(instance_key, container_key) {
             vec![Event::AdHocCompletionDeferred {
                 instance_key,
                 container_key,
@@ -3396,11 +3625,32 @@ impl Engine {
             .unwrap_or(false)
     }
 
+    /// Completes an ad-hoc container ([`Self::complete_adhoc_container_now`]).
+    /// The natural completion of one that hosts an event sub-process is left to
+    /// the drain sweep (#4717): completing disarms the triggers, so it must wait
+    /// until each had its chance to fire (a condition that already holds, a
+    /// buffered message, outputs just written) and no handler runs.
+    pub(super) fn complete_adhoc_container(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        cancel: bool,
+    ) -> (Vec<Event>, Vec<Step>) {
+        if !cancel && self.adhoc_hosts_event_subprocess(instance_key, container_key) {
+            self.drain_watch.note(instance_key, container_key);
+            return (
+                self.adhoc_completion_deferred(instance_key, container_key),
+                Vec::new(),
+            );
+        }
+        self.complete_adhoc_container_now(instance_key, container_key, cancel)
+    }
+
     /// Completes an ad-hoc container (ADR 0023 seam 2): when `cancel`, cancels any
     /// tool children still running; writes the aggregated `outputCollection` into
     /// the enclosing (flow) scope; drops the container's runtime state; and takes
     /// the container's outgoing flow so the parent token continues.
-    pub(super) fn complete_adhoc_container(
+    pub(super) fn complete_adhoc_container_now(
         &mut self,
         instance_key: Key,
         container_key: Key,
@@ -3586,6 +3836,11 @@ impl Engine {
                 // would otherwise stay active against the removed container —
                 // a later external resolve would re-drive a retry whose state
                 // is gone. No-op when the container carries no incident.
+                events.extend(self.cancel_adhoc_event_subprocesses(
+                    instance_key,
+                    container_key,
+                    teardown_idx.as_ref(),
+                ));
                 events.extend(self.cancel_container_jobs(instance_key, container_key, true));
                 events.extend(self.resolve_incidents_on(instance_key, container_key));
                 events
@@ -3630,6 +3885,11 @@ impl Engine {
             // otherwise stay active against the removed container — a later
             // external resolve would re-drive a retry whose state is gone.
             // No-op when the container carries no incident.
+            events.extend(self.cancel_adhoc_event_subprocesses(
+                instance_key,
+                container_key,
+                teardown_idx.as_ref(),
+            ));
             events.extend(self.cancel_container_jobs(instance_key, container_key, true));
             events.extend(self.resolve_incidents_on(instance_key, container_key));
             events.extend(self.adhoc_live_path_compensation_cleared(instance_key, container_key));
@@ -3797,6 +4057,7 @@ impl Engine {
                 // COMPLETING window the end chain opens (defensive/symmetric with
                 // the sub-process path; a no-op when the container carries none).
                 events.extend(self.disarm_boundaries_on(container_key));
+                events.extend(self.disarm_event_subprocess_events(instance_key, container_key));
                 // A tool that ran while a chain was open completes the
                 // container again: the fresh chain sees its result.
                 events.extend(self.cancel_container_jobs(instance_key, container_key, false));
@@ -3904,7 +4165,7 @@ impl Engine {
         // container's incident.
         waits_for_tools(
             !adhoc.path_roots.is_empty(),
-            self.adhoc_completion_wait_active(),
+            self.adhoc_completion_wait_active(instance_key, container_key),
             !adhoc.active.is_empty(),
             self.adhoc_tracks_completion(instance_key, container_key),
             self.adhoc_container_blocked_by_incident(instance_key, container_key),
@@ -3976,19 +4237,19 @@ impl Engine {
     }
 
     /// What every batch emitting a container's `AdHocCompleted` records first:
-    /// the jobs it leaves behind are cancelled (a `cancel` teardown already did,
-    /// ahead of its incidents) and its finished paths are sealed (#633).
+    /// the event sub-processes it armed are disarmed (#4717), the jobs it leaves
+    /// behind are cancelled (a `cancel` teardown already did, ahead of its
+    /// incidents) and its finished paths are sealed (#633).
     fn adhoc_closing_events(
         &self,
         instance_key: Key,
         container_key: Key,
         cancel: bool,
     ) -> Vec<Event> {
-        let mut events = if cancel {
-            Vec::new()
-        } else {
-            self.cancel_container_jobs(instance_key, container_key, false)
-        };
+        let mut events = self.disarm_event_subprocess_events(instance_key, container_key);
+        if !cancel {
+            events.extend(self.cancel_container_jobs(instance_key, container_key, false));
+        }
         events.extend(self.adhoc_path_seal_events(instance_key, container_key));
         events
     }
@@ -4122,8 +4383,16 @@ impl Engine {
             None => return (Vec::new(), Vec::new()),
         };
         // A tool activated while the listeners ran keeps the container open; the
-        // last tool to finish completes it again (#633, #4779).
-        if !cancelled && self.adhoc_waits_for_tools(instance_key, container_key) {
+        // last tool to finish completes it again (#633, #4779). So does a
+        // running event sub-process (#4717). Neither is looked up for a
+        // cancelled one, which never waits.
+        let tools_outstanding =
+            !cancelled && self.adhoc_waits_for_tools(instance_key, container_key);
+        let live_event_subprocess = !cancelled
+            && !self
+                .adhoc_live_event_subprocesses(instance_key, container_key)
+                .is_empty();
+        if !closes_after_listeners(cancelled, tools_outstanding, live_event_subprocess) {
             return (
                 self.adhoc_completion_deferred(instance_key, container_key),
                 Vec::new(),

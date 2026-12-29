@@ -1912,6 +1912,13 @@ pub struct AdHocState {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub completing: bool,
+    /// An interrupting event sub-process fired in the container (#4717): it
+    /// accepts no more tools until it closes, also after that handler ended.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub interrupted: bool,
 }
 
 /// Why an incident was raised. Maps to a recovery story and to the REST

@@ -1845,7 +1845,7 @@ pub struct AdHocSubProcessDef {
     /// definition instead (#4730, `adhoc_wire`).
     ///
     /// The container is serialized only as part of its [`ProcessDefinition`]:
-    /// whether it needs the second fence depends on the element graph (#4814).
+    /// whether it needs the other fences depends on the element graph (#4814).
     pub compensation: bool,
 }
 
@@ -1866,7 +1866,7 @@ impl AdHocSubProcessDef {
     }
 }
 
-/// The persisted form of [`AdHocSubProcessDef`] (#4730, #4814, #4663).
+/// The persisted form of [`AdHocSubProcessDef`] (#4730, #4814, #4663, #4717).
 ///
 /// A release that predates in-container compensation ignores an unknown
 /// field, so a plain `compensation: true` would let a downgraded binary reload
@@ -1882,10 +1882,14 @@ impl AdHocSubProcessDef {
 /// to be the outer container. That shape has no flag. Its fence is derived
 /// while writing from the predicate behind the `adhoc-nested-subprocess-v1`
 /// capability, and only unwrapped while reading. A tool that declares a job
-/// priority (#4663), which such a binary would drop, fences its container in
-/// the same derived way. A container that needs no fence keeps the previous form byte for byte.
+/// priority (#4663), which such a binary would drop, and an event sub-process
+/// directly inside the container (#4717), which it would never arm, fence the
+/// container in the same derived way. A container that needs no fence keeps the
+/// previous form byte for byte.
 #[cfg(feature = "serde")]
 mod adhoc_wire {
+    use std::collections::BTreeSet;
+
     use super::{
         AdHocImplementationType, AdHocInnerFlow, AdHocSubProcessDef, AdHocTool, ElementId,
         ProcessDefinition,
@@ -1900,8 +1904,11 @@ mod adhoc_wire {
         /// The container is nested and has an embedded sub-process tool
         /// (#4814). Inside `Compensating` when both apply.
         NestedSubProcessTool(Box<ImplType>),
-        /// A tool declares a job priority (#4663). Inside the other two.
+        /// A tool declares a job priority (#4663). Inside the two above.
         PrioritizedTool(Box<ImplType>),
+        /// An event sub-process sits directly in the container (#4717).
+        /// Innermost when another fence applies too.
+        EventSubProcessHost(Box<ImplType>),
     }
 
     impl Default for ImplType {
@@ -1925,7 +1932,9 @@ mod adhoc_wire {
                 Self::JobWorker => (AdHocImplementationType::JobWorker, false),
                 Self::BpmnTask => (AdHocImplementationType::BpmnTask, false),
                 Self::Compensating(inner) => (inner.unfence().0, true),
-                Self::NestedSubProcessTool(inner) | Self::PrioritizedTool(inner) => inner.unfence(),
+                Self::NestedSubProcessTool(inner)
+                | Self::PrioritizedTool(inner)
+                | Self::EventSubProcessHost(inner) => inner.unfence(),
             }
         }
     }
@@ -1957,15 +1966,30 @@ mod adhoc_wire {
 
     /// The persisted form of `process`'s containers.
     pub fn containers(process: &ProcessDefinition) -> Vec<Def> {
+        if process.adhoc.is_empty() {
+            return Vec::new();
+        }
+        // Collected once: every write of the definition passes here.
+        let hosts: BTreeSet<&str> = process.event_subprocess_hosts().collect();
         process
             .adhoc
             .iter()
-            .map(|c| Def::new(c.clone(), process.has_nested_subprocess_tool(c)))
+            .map(|c| {
+                Def::new(
+                    c.clone(),
+                    process.has_nested_subprocess_tool(c),
+                    hosts.contains(c.container_id.as_str()),
+                )
+            })
             .collect()
     }
 
     impl Def {
-        fn new(def: AdHocSubProcessDef, nested_subprocess_tool: bool) -> Self {
+        fn new(
+            def: AdHocSubProcessDef,
+            nested_subprocess_tool: bool,
+            hosts_event_subprocess: bool,
+        ) -> Self {
             let prioritized_tool = def.has_prioritized_tool();
             let AdHocSubProcessDef {
                 container_id,
@@ -1980,6 +2004,9 @@ mod adhoc_wire {
                 compensation,
             } = def;
             let mut impl_type = ImplType::plain(impl_type);
+            if hosts_event_subprocess {
+                impl_type = ImplType::EventSubProcessHost(Box::new(impl_type));
+            }
             if prioritized_tool {
                 impl_type = ImplType::PrioritizedTool(Box::new(impl_type));
             }
@@ -2395,6 +2422,22 @@ impl ProcessDefinition {
             .collect();
         matched.sort_by(|a, b| a.0.cmp(b.0));
         matched.into_iter()
+    }
+
+    /// The scope each event sub-process sits directly in; none for one at the
+    /// process level.
+    fn event_subprocess_hosts(&self) -> impl Iterator<Item = &str> {
+        self.elements
+            .values()
+            .filter(|e| matches!(e.kind, ElementKind::EventSubProcess { .. }))
+            .filter_map(|e| e.parent.as_deref())
+    }
+
+    /// Whether an event sub-process sits directly in `scope`. For an ad-hoc
+    /// container this is what needs the `adhoc-event-subprocess-v1` capability
+    /// and the fence in the stored form (#4717).
+    pub fn hosts_event_subprocess(&self, scope: &str) -> bool {
+        self.event_subprocess_hosts().any(|host| host == scope)
     }
 
     /// Upgrades the historical agent-only model shape without changing event
@@ -3790,7 +3833,11 @@ impl ProcessBuilder {
 
         // Apply sub-process containment.
         for (child, parent) in &self.parents {
-            if !elements.contains_key(parent) {
+            // A nested ad-hoc container lives only in the tool catalog of the
+            // container around it; what stays in the graph below it (an event
+            // sub-process, #4717) still names it as its scope.
+            let is_container = || self.adhoc.iter().any(|d| d.container_id == *parent);
+            if !elements.contains_key(parent) && !is_container() {
                 return Err(BuildError::UnknownParent {
                     child: child.clone(),
                     parent: parent.clone(),
