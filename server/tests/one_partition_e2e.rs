@@ -22,12 +22,19 @@ mod server_guard;
 
 use std::time::{Duration, Instant};
 
+use futures_util::{SinkExt, StreamExt};
 use raft_cluster::{Cluster, request, request_within, service_task_bpmn, wait_for};
 
 const NODES: usize = 3;
 
 fn started() -> Cluster {
-    let mut c = Cluster::new::<NODES>(1, &[("NANOBPMN_REPLICATION", "quorum".to_string())]);
+    started_with(&[])
+}
+
+fn started_with(extra: &[(&str, String)]) -> Cluster {
+    let mut env = vec![("NANOBPMN_REPLICATION", "quorum".to_string())];
+    env.extend(extra.iter().cloned());
+    let mut c = Cluster::new::<NODES>(1, &env);
     for id in 0..NODES {
         c.start(id);
     }
@@ -289,6 +296,99 @@ fn an_awaited_create_completes_without_the_preferred_leader() {
         assert_eq!(done["processCompleted"], true, "through node {via}: {done}");
         assert_eq!(done["variables"], serde_json::json!({"x": 7}));
     }
+}
+
+/// More ends than a member without a shard keeps once they are projected.
+const FORGETTING: usize = 600;
+
+/// Asks for the end of `key` with `AwaitInstance` over a fresh stream, as a
+/// client does after a reconnect.
+fn await_instance(port: u16, key: &str) -> serde_json::Value {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let answer = async {
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/falcon"))
+            .await
+            .expect("connect");
+        let ask = serde_json::json!({
+            "type": "awaitInstance",
+            "corr": 7,
+            "processInstanceKey": key,
+            "fetchVariables": ["x"],
+            "requestTimeout": 30_000,
+        });
+        ws.send(tokio_tungstenite::tungstenite::Message::text(
+            ask.to_string(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            let frame = ws.next().await.expect("open stream").expect("ws frame");
+            let Ok(text) = frame.to_text() else { continue };
+            let Ok(frame) = serde_json::from_str::<serde_json::Value>(text) else {
+                continue;
+            };
+            if frame["corr"] == 7 {
+                return frame;
+            }
+        }
+    };
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(60), answer).await })
+        .expect("an answer to awaitInstance")
+}
+
+/// Completes one awaited instance through node 1, then enough others to push
+/// its end out of memory.
+fn complete_and_forget(c: &Cluster) -> String {
+    let done = create_awaited(c.port(1), "auto");
+    assert_eq!(done["processCompleted"], true, "{done}");
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..FORGETTING / 8 {
+                    c.try_create(1, "auto").unwrap();
+                }
+            });
+        }
+    });
+    done["processInstanceKey"].as_str().unwrap().to_string()
+}
+
+fn assert_recovered(c: &Cluster, key: &str) {
+    for via in [1, 2] {
+        let end = await_instance(c.port(via), key);
+        assert_eq!(end["type"], "instanceCompleted", "node {via}: {end}");
+        assert_eq!(end["processCompleted"], true, "node {via}: {end}");
+        assert_eq!(end["variables"], serde_json::json!({"x": 7}), "node {via}");
+    }
+}
+
+#[test]
+fn a_forgotten_end_is_recovered_without_the_preferred_leader() {
+    let mut c = started();
+    c.deploy(0, "auto", &auto_bpmn("auto"));
+    c.stop(0);
+    leader(&c, "the survivors to elect a leader");
+    create_via_each(&c, "auto");
+    let key = complete_and_forget(&c);
+    assert_recovered(&c, &key);
+}
+
+/// Once projected, only the preferred leader's read model still holds the end.
+#[test]
+fn a_forgotten_end_is_recovered_from_the_preferred_leader() {
+    let c = started_with(&[("NANOBPMN_SNAPSHOT_INTERVAL_MS", "1000".to_string())]);
+    c.deploy(0, "auto", &auto_bpmn("auto"));
+    create_via_each(&c, "auto");
+    let key = complete_and_forget(&c);
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(1_100));
+        create_via_each(&c, "auto");
+    }
+    assert_recovered(&c, &key);
 }
 
 #[cfg(unix)]

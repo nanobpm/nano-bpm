@@ -3,7 +3,9 @@
 //!
 //! A member that has a read-model shard of the instance's partition observes
 //! that shard. A member that has none, e.g. a voter that took the partition
-//! over from its preferred leader (#4716), observes its replica engine.
+//! over from its preferred leader (#4716), observes its replica engine. An end
+//! the replica no longer knows is recovered from the preferred leader's read
+//! model: the replica keeps an end until that has projected it.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -15,6 +17,9 @@ use crate::*;
 /// partition: a promotion adds a shard, and a rebuilt or re-based replica may
 /// never report an end that it skipped.
 const RECHECK: Duration = Duration::from_secs(2);
+
+/// How long the preferred leader may take to answer for a forgotten end.
+const OWNER_ANSWER: Duration = Duration::from_secs(2);
 
 /// Holds on the instance ends of the partitions this node replicates without a
 /// read-model shard, by partition. Taken before an awaited create is proposed:
@@ -43,9 +48,9 @@ impl ServerImpl {
     /// root-scope variables (filtered by `fetch_variables` when non-empty) and
     /// whether it completed. On timeout it returns `(empty, false)`: the caller
     /// still gets a 200 with the key. An instance whose completion is known but
-    /// whose variables are not is reported the same way, never as completed
-    /// without variables. `held` was taken before the create, and is released
-    /// once the wait can no longer miss the end.
+    /// whose variables cannot be recovered in time is reported the same way,
+    /// never as completed without variables. `held` was taken before the create,
+    /// and is released once the wait can no longer miss the end.
     pub(crate) async fn await_process_completion(
         &self,
         instance_key: Key,
@@ -72,7 +77,17 @@ impl ServerImpl {
                     .collect();
                 (vars, true)
             }
-            Ok(InstanceEnd::NotCompleted) | Err(_) => (HashMap::new(), false),
+            Ok(InstanceEnd::Fetched(vars)) => {
+                let vars = vars
+                    .into_iter()
+                    .filter(|(name, _)| wanted(name))
+                    .map(|(name, value)| (name, types::Object(value)))
+                    .collect();
+                (vars, true)
+            }
+            Ok(InstanceEnd::NotCompleted | InstanceEnd::Unknown) | Err(_) => {
+                (HashMap::new(), false)
+            }
         }
     }
 
@@ -121,25 +136,90 @@ impl ServerImpl {
                 tokio::time::sleep(RECHECK).await;
                 continue;
             };
-            match tokio::time::timeout(RECHECK, current.ended()).await {
-                Ok(Some(Ended {
-                    completed: true,
-                    variables: Some(vars),
-                })) => return InstanceEnd::Applied(vars),
-                Ok(Some(Ended { completed, .. })) => {
-                    if completed {
-                        tracing::warn!(
-                            instance_key,
-                            "awaited instance completed, but its final variables are no longer \
-                             held by this replica; reported as not completed (#4716)"
-                        );
+            let forgotten = if current.resident() {
+                match tokio::time::timeout(RECHECK, current.ended()).await {
+                    Ok(Some(ended)) => match InstanceEnd::of(ended) {
+                        Some(end) => return end,
+                        None => true,
+                    },
+                    Ok(None) => {
+                        watch = None;
+                        false
                     }
-                    return InstanceEnd::NotCompleted;
+                    Err(_) => false,
                 }
-                Ok(None) => watch = None,
-                Err(_) => {}
+            } else {
+                true
+            };
+            if !forgotten {
+                continue;
+            }
+            // Not applied here yet, retired, or ended with variables that are no
+            // longer kept: recover the end, but take one that arrives meanwhile.
+            let recovery = async {
+                if let Some(end) = self.end_from_owner(instance_key).await {
+                    return end;
+                }
+                tokio::time::sleep(RECHECK).await;
+                InstanceEnd::Unknown
+            };
+            let arriving = async {
+                match watch.as_mut() {
+                    Some(watch) => match watch.ended().await.and_then(InstanceEnd::of) {
+                        Some(end) => end,
+                        None => std::future::pending().await,
+                    },
+                    None => std::future::pending().await,
+                }
+            };
+            let end = tokio::select! {
+                end = arriving => end,
+                end = recovery => end,
+            };
+            if !matches!(end, InstanceEnd::Unknown) {
+                return end;
             }
         }
+    }
+
+    /// The end of `instance_key` from the read model of its partition's
+    /// preferred leader. `None` when that does not show an end or does not answer.
+    async fn end_from_owner(&self, instance_key: Key) -> Option<InstanceEnd> {
+        let owner = self.remote_owner_of(instance_key)?;
+        let ask = async {
+            let link = self.peer_link(owner).await.ok()?;
+            let row = link
+                .get_by_key(crate::falcon::ReadKind::ProcessInstance, instance_key)
+                .await
+                .ok()
+                .filter(|r| r.status == 200)?
+                .body?;
+            match row.get("state")?.as_str()? {
+                "TERMINATED" => return Some(InstanceEnd::NotCompleted),
+                "COMPLETED" => {}
+                _ => return None,
+            }
+            // It already ended there, so this is answered at once.
+            let answer = link
+                .request_within(OWNER_ANSWER, |corr| {
+                    crate::falcon::ClientFrame::AwaitInstance {
+                        corr,
+                        process_instance_key: instance_key.to_string(),
+                        fetch_variables: None,
+                        request_timeout: Some(OWNER_ANSWER.as_millis() as i64),
+                    }
+                })
+                .await
+                .ok()
+                .filter(|r| r.status == 200)?
+                .body?;
+            if answer.get("processCompleted")?.as_bool()? {
+                let vars = answer.get("variables")?.as_object()?.clone();
+                return Some(InstanceEnd::Fetched(vars));
+            }
+            None
+        };
+        tokio::time::timeout(OWNER_ANSWER, ask).await.ok().flatten()
     }
 
     /// The root-scope variables of an instance from the read model whose names
@@ -169,6 +249,21 @@ enum InstanceEnd {
     Projected,
     /// Completed on a partition without a local shard, with these variables.
     Applied(Arc<BTreeMap<String, Value>>),
-    /// Terminated, or completed with variables this node no longer knows.
+    /// Completed; the preferred leader's shard answered with these variables.
+    Fetched(serde_json::Map<String, serde_json::Value>),
+    /// Terminated.
     NotCompleted,
+    /// Not known yet.
+    Unknown,
+}
+
+impl InstanceEnd {
+    /// `None` when the instance completed with variables no longer kept.
+    fn of(ended: Ended) -> Option<Self> {
+        match (ended.completed, ended.variables) {
+            (true, Some(vars)) => Some(Self::Applied(vars)),
+            (true, None) => None,
+            (false, _) => Some(Self::NotCompleted),
+        }
+    }
 }

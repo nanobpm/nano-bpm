@@ -10,8 +10,12 @@
 //! An auto-completing create ends before its caller knows the key to watch, and
 //! one Raft entry can end more instances than the bounded recent ends hold. So
 //! an awaited create takes an [`EndsHold`] first: no end recorded under a hold
-//! is dropped until the caller has registered its watch. Without a hold, only
-//! the bounded recent ends are kept.
+//! is dropped until the caller has registered its watch.
+//!
+//! A later caller (a client that reconnects) has no hold. Once the preferred
+//! leader has projected an end, its read model answers for it, and only a few
+//! recent ones are kept here. Until then this is the only place the variables
+//! are, so an unprojected end is kept up to a much larger byte bound.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,11 +24,16 @@ use nanobpmn_engine_core::EndedInstance;
 use nanobpmn_engine_core::{Key, Value};
 use tokio::sync::oneshot;
 
-/// Recent ends kept per partition.
+/// Recent ends kept per partition once they are projected.
 const MAX_RECENT: usize = 512;
-/// Approximate variable bytes kept per partition. The newest end is always
-/// kept, whatever its size.
+/// Approximate bytes of ends kept per partition once they are projected. The
+/// newest end is always kept, whatever its size.
 const MAX_RECENT_BYTES: u64 = 4 * 1024 * 1024;
+/// Approximate bytes of ends kept per partition while the oldest awaits
+/// projection, so a long absence of the preferred leader cannot exhaust memory.
+const MAX_UNPROJECTED_BYTES: u64 = 64 * 1024 * 1024;
+/// Approximate bytes an end takes besides its variables.
+const END_OVERHEAD: u64 = 256;
 
 /// How an instance ended.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,9 +44,19 @@ pub struct Ended {
     pub variables: Option<Arc<BTreeMap<String, Value>>>,
 }
 
+struct Recent {
+    key: Key,
+    ended: Ended,
+    bytes: u64,
+    /// The preferred leader's read model has it.
+    projected: bool,
+}
+
 #[derive(Default)]
 struct Inner {
-    recent: VecDeque<(Key, Ended, u64)>,
+    recent: VecDeque<Recent>,
+    /// The position of each recent end among all recorded ends.
+    positions: BTreeMap<Key, u64>,
     recent_bytes: u64,
     /// Ends ever dropped from the front of `recent`: the position of its first
     /// entry among all recorded ends.
@@ -51,15 +70,29 @@ impl Inner {
     /// Drops the oldest ends over the bounds, up to the oldest live hold.
     fn trim(&mut self) {
         let held_from = self.holds.keys().next().copied().unwrap_or(u64::MAX);
-        while self.recent.len() > 1
-            && self.dropped < held_from
-            && (self.recent.len() > MAX_RECENT || self.recent_bytes > MAX_RECENT_BYTES)
-        {
-            if let Some((_, _, freed)) = self.recent.pop_front() {
-                self.recent_bytes = self.recent_bytes.saturating_sub(freed);
+        while self.recent.len() > 1 && self.dropped < held_from {
+            let Some(oldest) = self.recent.front() else {
+                return;
+            };
+            let over = if oldest.projected {
+                self.recent.len() > MAX_RECENT || self.recent_bytes > MAX_RECENT_BYTES
+            } else {
+                self.recent_bytes > MAX_UNPROJECTED_BYTES
+            };
+            if !over {
+                return;
+            }
+            if let Some(gone) = self.recent.pop_front() {
+                self.recent_bytes = self.recent_bytes.saturating_sub(gone.bytes);
+                self.positions.remove(&gone.key);
                 self.dropped = self.dropped.saturating_add(1);
             }
         }
+    }
+
+    fn recent_mut(&mut self, key: Key) -> Option<&mut Recent> {
+        let index = self.positions.get(&key)?.checked_sub(self.dropped)?;
+        self.recent.get_mut(usize::try_from(index).ok()?)
     }
 }
 
@@ -88,16 +121,47 @@ impl EndedInstances {
             for waiter in inner.waiters.remove(&end.instance_key).unwrap_or_default() {
                 let _ = waiter.send(ended.clone());
             }
-            let bytes = ended.variables.as_ref().map_or(0, |vars| {
-                vars.iter().fold(0u64, |sum, (name, value)| {
+            let bytes = ended.variables.as_ref().map_or(END_OVERHEAD, |vars| {
+                vars.iter().fold(END_OVERHEAD, |sum, (name, value)| {
                     sum.saturating_add(name.len() as u64)
                         .saturating_add(value.approx_bytes())
                 })
             });
             inner.recent_bytes = inner.recent_bytes.saturating_add(bytes);
-            inner.recent.push_back((end.instance_key, ended, bytes));
+            let position = inner.dropped.saturating_add(inner.recent.len() as u64);
+            inner.positions.insert(end.instance_key, position);
+            inner.recent.push_back(Recent {
+                key: end.instance_key,
+                ended,
+                bytes,
+                projected: false,
+            });
             inner.trim();
         }
+    }
+
+    /// The preferred leader's read model has the ends of `keys`.
+    pub(crate) fn projected(&self, keys: &[Key]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        for key in keys {
+            if let Some(end) = inner.recent_mut(*key) {
+                end.projected = true;
+            }
+        }
+        inner.trim();
+    }
+
+    /// Every end `awaits` does not name is projected: the engine was replaced,
+    /// so its instances were not reaped one by one.
+    pub(crate) fn projected_unless(&self, awaits: impl Fn(Key) -> bool) {
+        let mut inner = self.lock();
+        for end in &mut inner.recent {
+            end.projected |= !awaits(end.key);
+        }
+        inner.trim();
     }
 
     /// Keeps every end recorded from now on until the hold is dropped. Take it
@@ -120,11 +184,8 @@ impl EndedInstances {
         let (tx, rx) = oneshot::channel();
         let mut inner = this.lock();
         let known = inner
-            .recent
-            .iter()
-            .rev()
-            .find(|(k, _, _)| *k == key)
-            .map(|(_, ended, _)| ended.clone())
+            .recent_mut(key)
+            .map(|end| end.ended.clone())
             .or_else(|| {
                 shell.map(|completed| Ended {
                     completed,
@@ -142,6 +203,7 @@ impl EndedInstances {
             ends: Arc::clone(this),
             key,
             rx,
+            resident: true,
         }
     }
 }
@@ -170,12 +232,24 @@ pub struct EndedWatch {
     ends: Arc<EndedInstances>,
     key: Key,
     rx: oneshot::Receiver<Ended>,
+    /// Whether the engine held the instance when the watch was registered. If
+    /// not, it is not applied here yet, or it ended and was retired.
+    pub(crate) resident: bool,
 }
 
 impl EndedWatch {
+    /// Whether the replica held the instance when this watch was registered.
+    pub fn resident(&self) -> bool {
+        self.resident
+    }
+
     /// The end, once it is applied here. `None` when it was already returned.
     /// Cancel-safe.
     pub async fn ended(&mut self) -> Option<Ended> {
+        // A oneshot panics when it is polled again after its value.
+        if self.rx.is_terminated() {
+            return None;
+        }
         (&mut self.rx).await.ok()
     }
 
@@ -244,6 +318,7 @@ mod tests {
         let mut watch = EndedInstances::watch(&ends, 7, Some(false));
         let got = watch.ended().await.unwrap();
         assert_eq!((got.completed, got.variables), (false, None));
+        assert_eq!(watch.ended().await, None, "returned once");
     }
 
     #[test]
@@ -260,13 +335,47 @@ mod tests {
     fn recent_ends_are_bounded_by_count_and_bytes() {
         let ends = EndedInstances::default();
         ends.record((0..2_000).map(|k| end(k, 1)).collect());
+        assert_eq!(ends.lock().recent.len(), 2_000, "none is projected yet");
+        ends.projected(&(0..2_000).collect::<Vec<_>>());
         assert_eq!(ends.lock().recent.len(), MAX_RECENT);
         let big = usize::try_from(MAX_RECENT_BYTES).unwrap();
         ends.record(vec![end(3_000, big), end(3_001, big)]);
+        ends.projected(&[3_000, 3_001]);
         let inner = ends.lock();
-        let keys: Vec<Key> = inner.recent.iter().map(|(k, _, _)| *k).collect();
+        let keys: Vec<Key> = inner.recent.iter().map(|end| end.key).collect();
         assert_eq!(keys, vec![3_001], "the newest end always stays");
-        assert_eq!(inner.recent_bytes, inner.recent[0].2);
+        assert_eq!(inner.recent_bytes, inner.recent[0].bytes);
+        assert_eq!(inner.positions.len(), 1);
+    }
+
+    #[test]
+    fn unprojected_ends_are_bounded_by_bytes() {
+        let ends = EndedInstances::default();
+        let big = usize::try_from(MAX_RECENT_BYTES).unwrap();
+        ends.record((0..40).map(|k| end(k, big)).collect());
+        let inner = ends.lock();
+        assert!(inner.recent_bytes <= MAX_UNPROJECTED_BYTES);
+        assert_eq!(inner.recent.len(), 15);
+        assert_eq!(inner.recent.back().map(|end| end.key), Some(39));
+    }
+
+    /// #4716 review: a client that reconnects after many later completions
+    /// still gets the variables, until the preferred leader can answer.
+    #[tokio::test]
+    async fn an_end_is_kept_until_it_is_projected() {
+        let mut journal = auto_completing();
+        let first = create_in_entry(&mut journal, 1);
+        let later = u64::try_from(MAX_RECENT).unwrap() + 10;
+        for index in 2..2 + later {
+            create_in_entry(&mut journal, index);
+        }
+        let got = journal.watch_ended(first).ended().await.unwrap();
+        assert_eq!(got.variables.expect("kept")["x"], Value::Int(1));
+
+        journal.retire_projected(Some(1 + later), 0, usize::MAX);
+        let watch = journal.watch_ended(first);
+        assert!(!watch.resident());
+        assert_eq!(journal.ended_instances().lock().recent.len(), MAX_RECENT);
     }
 
     #[tokio::test]
@@ -277,6 +386,7 @@ mod tests {
         let second = EndedInstances::hold(&ends);
         let count = Key::try_from(MAX_RECENT).unwrap() * 3;
         ends.record((1_000..1_000 + count).map(|k| end(k, 1)).collect());
+        ends.projected_unless(|_| false);
         drop(first);
         assert_eq!(ends.lock().recent.len(), MAX_RECENT * 3);
         let mut watch = EndedInstances::watch(&ends, 1_000, Some(true));
@@ -289,6 +399,7 @@ mod tests {
         let hold = EndedInstances::hold(&ends);
         let big = usize::try_from(MAX_RECENT_BYTES).unwrap();
         ends.record((5_000..5_003).map(|k| end(k, big)).collect());
+        ends.projected_unless(|_| false);
         assert_eq!(ends.lock().recent.len(), 3);
         drop(hold);
         assert_eq!(ends.lock().recent.len(), 1);
@@ -302,6 +413,7 @@ mod tests {
         // The end leaves the recent ones before the watch is renewed.
         let count = Key::try_from(MAX_RECENT).unwrap();
         ends.record((1_000..1_000 + count).map(|k| end(k, 1)).collect());
+        ends.projected_unless(|_| false);
         let mut new = EndedInstances::watch(&ends, 7, Some(true)).succeeding(Some(old));
         assert_eq!(new.ended().await.unwrap().variables, end(7, 1).variables);
 
@@ -359,13 +471,12 @@ mod tests {
 
     fn create_in_entry(journal: &mut Journal, index: u64) -> Key {
         journal.begin_raft_entry();
-        let events = journal
-            .apply_synced(Command::create_instance_with(
-                "auto",
-                BTreeMap::from([("x".to_string(), Value::Int(1))]),
-            ))
-            .unwrap();
-        let (_, commit) = journal.commit_raft_entry(index, String::new()).unwrap();
+        let command = Command::create_instance_with(
+            "auto",
+            BTreeMap::from([("x".to_string(), Value::Int(1))]),
+        );
+        let _ = journal.apply_command_at(command, 0).unwrap();
+        let (events, commit) = journal.commit_raft_entry(index, String::new()).unwrap();
         commit.blocking_wait();
         events
             .iter()

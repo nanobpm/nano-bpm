@@ -2349,6 +2349,9 @@ impl Journal {
         }
         self.engine = Engine::from_snapshot(snapshot);
         self.projection_ledger = None;
+        let instances = &self.engine.state().instances;
+        self.ended
+            .projected_unless(|key| instances.contains_key(&key));
         self.engine.set_legacy_lenient_completion(legacy);
         self.engine
             .set_enforcement_policy_fence_inline(self.enforcement_policy_fence_inline);
@@ -2616,6 +2619,9 @@ impl Journal {
         // replay; only the pre-cutover legacy host flag is re-applied.
         self.engine = engine;
         self.projection_ledger = None;
+        let instances = &self.engine.state().instances;
+        self.ended
+            .projected_unless(|key| instances.contains_key(&key));
         self.engine
             .set_legacy_lenient_completion(self.legacy_lenient_completion);
         self.engine
@@ -5033,6 +5039,7 @@ impl Journal {
     pub fn acknowledge_backfill(&mut self) {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
         self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
+        self.ended.projected_unless(|_| false);
     }
 
     /// The projection ledger (#4517), seeded at applied index `index` from the
@@ -5129,6 +5136,7 @@ impl Journal {
     /// replica actor). Returns how many were reaped.
     fn forget_reaped(&mut self, reaped: Vec<Key>) -> usize {
         let n = reaped.len();
+        self.ended.projected(&reaped);
         // A reaped instance is no longer resident, so it no longer awaits
         // projection here (#4517); dropping it keeps the ledger pruned without
         // a full scan per tick.
@@ -5832,7 +5840,13 @@ impl Journal {
                 ProcessInstanceState::Terminated => Some(false),
                 _ => None,
             });
-        crate::ended_watch::EndedInstances::watch(&self.ended, instance_key, shell)
+        let mut watch = crate::ended_watch::EndedInstances::watch(&self.ended, instance_key, shell);
+        watch.resident = self.engine.instance(instance_key).is_some()
+            || self
+                .cold
+                .as_ref()
+                .is_some_and(|cold| cold.index.contains(instance_key));
+        watch
     }
 
     /// Journals the armed Raft entry as ONE atomic frame (#1405): every

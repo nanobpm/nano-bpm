@@ -119,6 +119,12 @@ Two other views are easy to misread:
   With fewer partitions than nodes, a node that is the preferred leader of none
   reports 0, although it holds a full copy and can take over
   ([#4603](https://github.com/nanobpm/nano-bpm/issues/4603)).
+- Such a node answers a client that reconnects to await an instance from the ends
+  it keeps until the preferred leader has projected them, and after that from the
+  preferred leader. It keeps about 64 MiB of unprojected ends per partition. If the
+  preferred leader stays away for longer than that covers, or is down when an older
+  end is asked for, the await times out with `processCompleted: false`: ask again
+  once the preferred leader is back.
 
 ## Take one node down and up
 
