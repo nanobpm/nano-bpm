@@ -778,10 +778,10 @@ pub struct RaftLogStore {
     /// Test-only: offloaded appends and reads whose blocking task has started.
     #[cfg(test)]
     offloaded_started: Arc<AtomicU64>,
-    /// Test-only: the log directory, readable without the store mutex, which the
-    /// read under test may be waiting for.
+    /// Test-only: the log directory, so that [`append_gate`] can tell whether it
+    /// holds this store without taking `inner`, which a test may hold (#4838).
     #[cfg(test)]
-    log_dir: Arc<Path>,
+    gate_dir: Arc<Path>,
 }
 
 /// The stop-and-join handshake of a store's background flusher (#4497).
@@ -986,13 +986,7 @@ impl RaftLogStore {
         #[cfg(test)]
         {
             append_thread_probe::note_append_on_this_thread();
-            let dir = self
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .dir
-                .clone();
-            append_gate::wait(&dir);
+            append_gate::wait(&self.gate_dir);
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut added = 0i64;
@@ -1396,7 +1390,7 @@ impl RaftLogStore {
         let entries = log.len() as i64;
         let fence = Arc::new(FlusherStop::default());
         #[cfg(test)]
-        let log_dir = Arc::from(dir.as_path());
+        let gate_dir = Arc::from(dir.as_path());
         let store = Self {
             inner: Arc::new(Mutex::new(Inner {
                 fence: Arc::clone(&fence),
@@ -1430,7 +1424,7 @@ impl RaftLogStore {
             #[cfg(test)]
             offloaded_started: Arc::default(),
             #[cfg(test)]
-            log_dir,
+            gate_dir,
         };
         crate::metrics::raft_log_delta(entries, log_bytes as i64);
         crate::metrics::raft_log_ram_delta(ram_total as i64);
@@ -1718,7 +1712,7 @@ impl RaftLogReader<RaftConfig> for RaftLogStore {
         // instead of blocking its worker on the store mutex.
         let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
         #[cfg(test)]
-        append_gate::wait_to_read(self).await;
+        append_gate::wait_to_read(&self.gate_dir).await;
         self.offload(move |store| store.read_planned(store.plan_read(&bounds)))
             .await
             .map_err(io_err)
@@ -2033,12 +2027,15 @@ mod tests {
         assert_slow_read_leaves_the_async_worker_free("cancelled-read-vote", true).await;
     }
 
-    /// The read hold is process-wide: one test holding its own store's reads must
-    /// not stall another store's read, even while that store's mutex is taken.
+    /// #4838: the tests of one process share the gates, so a gate must hold only
+    /// its own log directory. A read held for another store used to hold this
+    /// store's read too while its mutex was taken.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_read_hold_on_another_store_does_not_stall_a_read() {
-        let _held = append_gate::hold_reads(Path::new("another-store"));
-        assert_slow_read_leaves_the_async_worker_free("unrelated-hold", true).await;
+    async fn reads_held_for_another_store_do_not_hold_this_one() {
+        let other = tmp_dir("held-reads-other");
+        let _reads = super::append_gate::hold_reads(&other);
+        assert_slow_read_leaves_the_async_worker_free("held-reads-own", false).await;
+        let _ = std::fs::remove_dir_all(&other);
     }
 
     /// #2302 review: a restart with a reduced RPC cap must see the exact
@@ -3246,8 +3243,8 @@ pub(crate) mod append_gate {
         }
     }
 
-    pub(super) async fn wait_to_read(store: &super::RaftLogStore) {
-        while reads_held().iter().any(|dir| **dir == *store.log_dir) {
+    pub(super) async fn wait_to_read(dir: &Path) {
+        while reads_held().iter().any(|held| held == dir) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
