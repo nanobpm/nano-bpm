@@ -32531,7 +32531,9 @@ impl ServerImpl {
                 Err((409, format!("Job {job_key} is not active.")))
             }
             Err(
-                e @ (EngineError::JobNotActivated { .. } | EngineError::JobLeaseMismatch { .. }),
+                e @ (EngineError::JobNotActivated { .. }
+                | EngineError::JobLeaseMismatch { .. }
+                | EngineError::JobKindCannotThrowError { .. }),
             ) => Err((409, e.to_string())),
             Err(e @ EngineError::JobUpdateInvalid { .. }) => Err((400, e.to_string())),
             Err(e) => Err((
