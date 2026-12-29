@@ -642,66 +642,105 @@ impl Engine {
         .then(|| self.scope_of(instance_key, scope))
     }
 
-    /// Before `step` runs: when it activates an element in an event sub-process
-    /// directly inside an ad-hoc container, seals the container's finished
-    /// paths. A path that ended before the capability was active is still
-    /// unsealed then, and `step` may be a throw.
+    /// Before `step` runs: when it works on an element directly in an event
+    /// sub-process of an ad-hoc container, seals the container's finished
+    /// paths. One that ended before the capability was active is still unsealed
+    /// then. Any step counts, not only an activation: a throw's body also runs
+    /// when its listeners finish or its incident is resolved, and an activity
+    /// that completes must be recorded after the paths that ended before it.
+    ///
+    /// This reads the container's whole path history, so only for an event
+    /// sub-process with a throw that needs it, which reads the subscriptions
+    /// anyway.
     pub(super) fn seal_adhoc_paths_before(
         &mut self,
         log: &mut Vec<Event>,
         queue: &VecDeque<Step>,
         step: &Step,
     ) {
-        let Step::Activate {
-            instance_key,
-            scope,
-            ..
-        } = step
+        if !self.event_subprocess_enclosing_compensation_active() {
+            return;
+        }
+        let Some(targets) = self.step_targets(step) else {
+            return;
+        };
+        let instance_key = targets.instance_key;
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return;
+        };
+        if instance.adhoc_instances.is_empty() {
+            return;
+        }
+        let Some(scope) = targets
+            .element_instance
+            .or(targets.owner)
+            .map(|key| self.scope_of(instance_key, key))
+            .or(targets.scope)
         else {
             return;
         };
-        if self
-            .state
-            .instances
-            .get(instance_key)
-            .is_none_or(|i| i.adhoc_instances.is_empty())
+        let container_key = self.scope_of(instance_key, scope);
+        if instance.adhoc_instances.contains_key(&container_key)
+            && self.is_enclosing_compensating_event_subprocess(instance_key, scope)
         {
-            return;
-        }
-        if let Some(container_key) = self.compensation_enclosing_scope(*instance_key, *scope) {
-            self.seal_adhoc_paths(log, queue, *instance_key, container_key);
+            self.seal_adhoc_paths(log, queue, instance_key, container_key, usize::MAX);
         }
     }
 
-    /// Seals the execution paths that ended in `log[from..]` (#4798), in a
-    /// container that hosts an event sub-process: Zeebe records a path's scope
-    /// subscription when its inner instance completes, so a throw in the event
-    /// sub-process finds it. Any other container's paths are only reachable
-    /// once it completes, and are sealed then (`adhoc_path_seal_events`).
+    /// Whether `scope` is an event sub-process with a compensation throw without
+    /// an `activityRef` directly in it.
+    fn is_enclosing_compensating_event_subprocess(&self, instance_key: Key, scope: Key) -> bool {
+        self.element_id_of_instance(instance_key, scope)
+            .filter(|id| self.is_event_subprocess(instance_key, id))
+            .zip(self.process_of_instance(instance_key))
+            .is_some_and(|(id, process)| {
+                process.elements.values().any(|e| {
+                    matches!(e.kind, ElementKind::CompensationThrowEvent)
+                        && e.parent.as_deref() == Some(id.as_str())
+                })
+            })
+    }
+
+    /// Seals the execution paths that ended in `log[*from..]` (#4798), in a
+    /// container that hosts an event sub-process, and moves `from` to the end:
+    /// Zeebe records a path's scope subscription when its inner instance
+    /// completes, so a throw in the event sub-process finds it. Any other
+    /// container's paths are only reachable once it completes, and are sealed
+    /// then (`adhoc_path_seal_events`).
     pub(super) fn seal_ended_adhoc_paths(
         &mut self,
         log: &mut Vec<Event>,
         queue: &VecDeque<Step>,
-        from: usize,
+        from: &mut usize,
     ) {
+        let start = std::mem::replace(from, log.len());
         if !self.event_subprocess_enclosing_compensation_active() {
             return;
         }
-        let ended: BTreeSet<Key> = log
-            .iter()
-            .skip(from)
-            .filter_map(|e| match e {
+        // Per instance, how many element instances ended, which bounds how many
+        // path ends are new, and whether an inner instance completed.
+        let mut ended: BTreeMap<Key, (usize, bool)> = BTreeMap::new();
+        for event in log.iter().skip(start) {
+            let (instance_key, inner_completed) = match event {
                 Event::ElementCompleted {
                     instance_key,
                     element_id,
                     ..
-                } if element_id.ends_with(super::ADHOC_INNER_INSTANCE_ID_POSTFIX) => {
-                    Some(*instance_key)
-                }
-                _ => None,
-            })
-            .collect();
-        for instance_key in ended {
+                } => (
+                    *instance_key,
+                    element_id.ends_with(super::ADHOC_INNER_INSTANCE_ID_POSTFIX),
+                ),
+                Event::ElementTerminated { instance_key, .. } => (*instance_key, false),
+                _ => continue,
+            };
+            let entry = ended.entry(instance_key).or_default();
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 |= inner_completed;
+        }
+        for (instance_key, (recent, inner_completed)) in ended {
+            if !inner_completed {
+                continue;
+            }
             let containers: Vec<Key> = self
                 .state
                 .instances
@@ -710,22 +749,24 @@ impl Engine {
                 .unwrap_or_default();
             for container_key in containers {
                 if self.adhoc_hosts_event_subprocess(instance_key, container_key) {
-                    self.seal_adhoc_paths(log, queue, instance_key, container_key);
+                    self.seal_adhoc_paths(log, queue, instance_key, container_key, recent);
                 }
             }
         }
+        *from = log.len();
     }
 
-    /// Records the scope subscriptions of the container's finished, unsealed
-    /// paths. A path whose next tool is still queued has not finished.
+    /// Records the scope subscriptions of the finished, unsealed paths among the
+    /// container's `recent` newest path ends. A path whose next tool is still queued has not finished.
     fn seal_adhoc_paths(
         &mut self,
         log: &mut Vec<Event>,
         queue: &VecDeque<Step>,
         instance_key: Key,
         container_key: Key,
+        recent: usize,
     ) {
-        for event in self.adhoc_path_seal_events(instance_key, container_key) {
+        for event in self.adhoc_recent_path_seal_events(instance_key, container_key, recent) {
             let continues = matches!(&event, Event::CompensationSubscriptionCreated {
                     element_instance_key, ..
                 } if queue.iter().any(|s| matches!(s, Step::ActivateAdHocTool {

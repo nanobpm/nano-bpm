@@ -4272,32 +4272,47 @@ impl Engine {
         instance_key: Key,
         container_key: Key,
     ) -> Vec<Event> {
+        self.adhoc_recent_path_seal_events(instance_key, container_key, usize::MAX)
+    }
+
+    /// [`Self::adhoc_path_seal_events`] of the paths among the container's
+    /// `recent` newest path ends, without reading the older ones: sealing each
+    /// path as it ends must not cost the container's whole history (#4798).
+    pub(super) fn adhoc_recent_path_seal_events(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        recent: usize,
+    ) -> Vec<Event> {
         let Some(instance) = self.state.instances.get(&instance_key) else {
             return Vec::new();
         };
         let Some(adhoc) = instance.adhoc_instances.get(&container_key) else {
             return Vec::new();
         };
-        if adhoc.path_ends.is_empty() {
-            return Vec::new();
-        }
-        let unfinished = self.adhoc_unfinished_paths(instance, adhoc, container_key);
         // Newest first, so a path is met at its last end.
         let mut seen: BTreeSet<Key> = BTreeSet::new();
         let mut finished: Vec<Key> = adhoc
             .path_ends
             .iter()
             .rev()
+            .take(recent)
             .copied()
             .filter(|root| {
+                #[cfg(test)]
+                PATH_END_VISITS.with(|c| c.set(c.get() + 1));
                 seen.insert(*root)
-                    && !unfinished.contains(root)
                     && instance.compensable.has_scope(*root)
                     && !instance
                         .compensable
                         .has_element_instance(container_key, *root)
             })
             .collect();
+        if finished.is_empty() {
+            return Vec::new();
+        }
+        let unfinished = self.adhoc_unfinished_paths(instance, adhoc, container_key);
+        finished.retain(|root| !unfinished.contains(root));
         finished.reverse();
         finished
             .into_iter()
@@ -4811,6 +4826,12 @@ fn adhoc_tool_activation_events(
     }
     events.push(activated);
     events
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Path ends read to find unsealed paths (#4798), for the scaling test.
+    pub(super) static PATH_END_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The postfix Zeebe appends to an ad-hoc sub-process id to form its

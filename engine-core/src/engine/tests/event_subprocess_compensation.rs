@@ -289,22 +289,16 @@ fn a_replicated_host_switches_only_once_activated() {
         &["A", "hold"],
         &(compensable("A") + &job_task("hold") + &throwing_esp(false)),
     );
-    let in_adhoc = adhoc(
-        &declarative(r#"["A","hold"]"#),
-        &(compensable("A") + &job_task("hold") + &throwing_esp(false)),
-    );
-    for (host, job) in [(process, "host"), (embedded, "A"), (in_adhoc, "A")] {
+    for (host, job) in [
+        (process, "host"),
+        (embedded, "A"),
+        (holding_adhoc(&throwing_esp(false)), "A"),
+    ] {
         for activated in [false, true] {
-            let mut run = Run::start(parse(&host));
-            run.engine
-                .set_event_subprocess_enclosing_compensation(false);
+            let mut run = start_gated(&host);
             run.complete(job);
             if activated {
-                run.engine.set_capability_activation_envelope(vec![
-                    crate::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY.into(),
-                ]);
-                // Any entry carries the activation; it applies from the next one.
-                run.apply(Command::set_variables(run.inst, BTreeMap::new()));
+                activate(&mut run);
             }
             run.signal();
             assert_eq!(
@@ -314,4 +308,105 @@ fn a_replicated_host_switches_only_once_activated() {
             );
         }
     }
+}
+
+/// Runs with the capability off until [`activate`].
+fn start_gated(host: &str) -> Run {
+    let mut run = Run::start(parse(host));
+    run.engine
+        .set_event_subprocess_enclosing_compensation(false);
+    run
+}
+
+fn activate(run: &mut Run) {
+    run.engine.set_capability_activation_envelope(vec![
+        crate::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY.into(),
+    ]);
+    // Any entry carries the activation; it applies from the next one.
+    run.apply(Command::set_variables(run.inst, BTreeMap::new()));
+}
+
+/// An ad-hoc container with `A` (compensable), `hold` and `esp`.
+fn holding_adhoc(esp: &str) -> String {
+    adhoc(
+        &declarative(r#"["A","hold"]"#),
+        &(compensable("A") + &job_task("hold") + esp),
+    )
+}
+
+/// The throw was already waiting when the capability was activated: its body
+/// runs when the wait ends, not on an activation step, and still compensates a
+/// path that finished before the activation.
+#[test]
+fn a_throw_resumed_after_the_activation_compensates_earlier_paths() {
+    let extended = |ext: &str| {
+        throwing_esp(false).replace(
+            r#"<bpmn:intermediateThrowEvent id="undo">"#,
+            &format!(
+                r#"<bpmn:intermediateThrowEvent id="undo"><bpmn:extensionElements>{ext}</bpmn:extensionElements>"#
+            ),
+        )
+    };
+    let listener = extended(
+        r#"<zeebe:executionListeners><zeebe:executionListener eventType="start" type="wait" /></zeebe:executionListeners>"#,
+    );
+    let mapping = extended(
+        r#"<zeebe:ioMapping><zeebe:input source="=assert(ok, ok != null)" target="in" /></zeebe:ioMapping>"#,
+    );
+    for (esp, has_listener) in [(listener, true), (mapping, false)] {
+        let mut run = start_gated(&holding_adhoc(&esp));
+        run.complete("A");
+        run.signal();
+        assert!(triggered(&run).is_empty());
+        activate(&mut run);
+        if has_listener {
+            run.complete("wait");
+        } else {
+            run.apply(Command::set_variables(
+                run.inst,
+                BTreeMap::from([("ok".to_string(), Value::Bool(true))]),
+            ));
+            let incidents = &run.engine.instance(run.inst).unwrap().incidents;
+            assert_eq!(incidents.len(), 1);
+            let incident = *incidents.iter().next().unwrap();
+            run.apply(Command::resolve_incident(incident));
+        }
+        assert_eq!(triggered(&run), [["undo-A"]], "listener: {has_listener}");
+        run.complete("undo-A");
+        run.complete("hold");
+        run.finish();
+    }
+}
+
+/// A path that finished before the activation is recorded ahead of what the
+/// event sub-process completes after it, although nothing is activated there
+/// in between.
+#[test]
+fn an_earlier_path_keeps_its_place_across_the_activation() {
+    let mut run = start_gated(&holding_adhoc(&working_esp()));
+    run.signal();
+    run.complete("A");
+    activate(&mut run);
+    run.complete("C");
+    assert_eq!(triggered(&run), [["undo-A", "undo-C"]]);
+}
+
+/// Recording a path as it ends reads only the new path ends, not the
+/// container's history: `n` one-tool turns cost `O(n)`.
+#[test]
+fn recording_finished_paths_does_not_rescan_the_history() {
+    use crate::engine::adhoc::PATH_END_VISITS;
+    let inner = compensable("A") + &throwing_esp(false);
+    let mut run = Run::start(parse(&adhoc(AGENT, &inner)));
+    let mut costs = Vec::new();
+    for _ in 0..12 {
+        run.turn(&["A"]);
+        PATH_END_VISITS.with(|c| c.set(0));
+        run.complete("A");
+        costs.push(PATH_END_VISITS.with(std::cell::Cell::get));
+    }
+    // The first turn has only its own path end to read; from the second on the
+    // cost is constant.
+    assert!(costs[0] > 0, "the probe measures something: {costs:?}");
+    assert!(costs[1..].iter().all(|c| *c == costs[1]), "{costs:?}");
 }
