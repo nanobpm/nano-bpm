@@ -3170,10 +3170,11 @@ impl ServerImpl {
         store: Arc<ReadModel>,
         topology: cluster::Topology,
     ) -> Self {
-        // An observer (ADR 0072) owns no partition, so it runs with no local
-        // journal: its engines are the Raft replica engines it hosts.
+        // A cluster member may own no partition: an observer (ADR 0072), or a
+        // voter that only follows (ADR 0076). It runs with no local journal: its
+        // engines are the Raft replica engines it hosts.
         assert!(
-            !journals.is_empty() || topology.is_local_observer(),
+            !journals.is_empty() || !topology.is_single_node(),
             "at least one partition is required"
         );
         // Teach every owned partition the cluster-wide partition count so the
@@ -15203,12 +15204,22 @@ impl ServerImpl {
         T: CreateOutcome + Send + 'static,
         E: From<(u16, String)> + Send + 'static,
     {
-        let engine = self.engine.for_create().clone();
+        // A node that owns no partition has no actor to create on: placement sends
+        // its creates to an owner, and only a cluster that refused them all
+        // falls through to here (#4716).
+        let Some(engine) = self.engine.try_for_create().cloned() else {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(Err(E::from((
+                503,
+                "this node owns no partition and no owner accepted the create; retry".to_string(),
+            ))));
+            return rx;
+        };
         self.submit_create_detached_on(accounting, engine, apply, operation_reference)
     }
 
     /// [`Self::submit_create_detached`] onto a caller-chosen create actor.
-    /// Production picks the actor via `for_create()` (round-robin); the
+    /// Production picks the actor via `try_for_create()` (round-robin); the
     /// partition-pinned form exists so a test can park a barrier on the SAME
     /// partition the create will land on, deterministically ordering the create
     /// behind the barrier on that actor's queue.
@@ -15545,12 +15556,27 @@ impl ServerImpl {
         self.remote_owner_of(key)
     }
 
-    /// Remote node ids this gateway forwards to (every peer that owns at least one
-    /// partition this node does not). Empty on a single-node cluster, so the
-    /// dispatcher's job-aggregation fan-out is a no-op and the hot path is
-    /// byte-identical to the pre-cluster build.
-    pub(crate) fn peer_nodes(&self) -> Vec<u32> {
-        self.engine.peer_nodes()
+    /// The peers this gateway asks for jobs: every peer that owns a partition,
+    /// and every peer that may lead one (#4716). A partition is led by a voter
+    /// that owns none once its owner is gone, and then only that voter hands
+    /// out its jobs. A partition with no member here has no leader known here,
+    /// so all its voters are asked. Empty on a single-node cluster, so the
+    /// dispatcher's job-aggregation fan-out is a no-op there.
+    pub(crate) fn job_peers(&self) -> Vec<u32> {
+        let topology = self.engine.topology();
+        let mut nodes = self.engine.peer_nodes();
+        if self.raft_replicated() {
+            for p in 0..topology.num_partitions {
+                match self.raft.get(p) {
+                    Some(_) => nodes.push(self.partition_write_node(p)),
+                    None => nodes.extend(topology.replicas_of(p)),
+                }
+            }
+            nodes.retain(|&n| n != topology.node_id);
+            nodes.sort_unstable();
+            nodes.dedup();
+        }
+        nodes
     }
 
     /// Acquires the uplink to peer `node`, mapping a connect failure to its canonical `PeerError::http_status` (503, #1931).
@@ -16740,7 +16766,13 @@ impl ServerImpl {
     fn next_create_placement_weighted(&self, tried: &[u32]) -> Option<u32> {
         let n = self.engine.partition_count();
         if n <= 1 {
-            return None;
+            // One partition leaves nothing to weigh. Under Raft the local path
+            // finds its leader; without it, the owner takes the create (#4716).
+            return if self.raft_replicated() {
+                None
+            } else {
+                self.engine.next_create_placement_avoiding(tried)
+            };
         }
         let owners: Vec<Option<u32>> = (0..n as u64).map(|p| self.create_target_of(p)).collect();
         let local_weight = crate::placement::placement_weight(self.create_load_index());
@@ -25850,13 +25882,15 @@ impl ServerImpl {
         })
     }
 
-    /// ADR 0072 (#3620): an observer owns no read-model shard, so definition
+    /// A node that owns no partition has no read-model shard, so definition
     /// reads (process/decision definition search, get-by-key, XML) would see
-    /// nothing. Every second, project the deployments its partition-0 replica
-    /// engine holds (delivered through the Raft log like on every member) into
-    /// the read model's definition mirror. No-op on a voting node.
-    fn spawn_observer_definition_mirror(&self) {
-        if !self.engine.topology().is_local_observer() {
+    /// nothing: an observer (ADR 0072, #3620), and a voter that is the
+    /// preferred leader of no partition (ADR 0076, #4716). Every second,
+    /// project the deployments its partition-0 replica engine holds (delivered
+    /// through the Raft log like on every member) into the read model's
+    /// definition mirror. No-op on a node that owns a partition.
+    fn spawn_definition_mirror(&self) {
+        if !self.engine.topology().local_partitions().is_empty() {
             return;
         }
         let server = self.clone();
@@ -25869,7 +25903,7 @@ impl ServerImpl {
         });
     }
 
-    /// One pass of [`Self::spawn_observer_definition_mirror`]: rebuilds the
+    /// One pass of [`Self::spawn_definition_mirror`]: rebuilds the
     /// mirror when the replica's deployment set differs from `last`.
     async fn sync_observer_definition_mirror(&self, last: &mut Option<u64>) {
         let Some(handle) = self.engine_handle_for(0) else {
@@ -42904,12 +42938,6 @@ async fn main() {
                 // are reached by forwarding (handled by the routing seam), not
                 // replayed here.
                 let owned = topology.local_partitions();
-                assert!(
-                    !owned.is_empty() || topology.is_local_observer(),
-                    "clustered node {} owns no partitions (NANOBPMN_PARTITIONS={} must exceed node count, or fix NANOBPMN_NODE_ID)",
-                    topology.node_id,
-                    partitions,
-                );
                 if seglog::segmented_enabled() {
                     // Bounded-disk segmented clustered path: like the single-node
                     // multi-partition path, but this node owns only a SUBSET of
@@ -43661,7 +43689,7 @@ async fn main() {
     // in every other configuration (single node / RF=1 / quorum mode).
     server.spawn_leader_durable_recovery();
     server.spawn_observer_learner_reconcile();
-    server.spawn_observer_definition_mirror();
+    server.spawn_definition_mirror();
     server.spawn_deployment_log_reconciler();
     server.spawn_distribution_resumer();
     match engine_enforcement::resolve_setting(

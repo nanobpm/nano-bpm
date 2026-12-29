@@ -1670,17 +1670,17 @@ impl ServerImpl {
             })
             .flatten();
 
-        // Remote nodes to draw the shortfall from once local partitions are
-        // drained (REST job aggregation, the analog of the stream dispatcher's
-        // peer pull). Empty on a single-node cluster ⇒ the whole peer path is
-        // skipped and this method is byte-identical to the pre-cluster long poll.
-        let peers = self.peer_nodes();
         let with_lease = matches!(
             body.with_lease.as_ref(),
             Some(types::Nullable::Present(true))
         );
 
         loop {
+            // Remote nodes to draw the shortfall from once local partitions are
+            // drained (REST job aggregation, the analog of the stream dispatcher's
+            // peer pull). Empty on a single-node cluster ⇒ the whole peer path is
+            // skipped. Read on every pass: a long poll may outlive a leader (#4716).
+            let peers = self.job_peers();
             let mut jobs = self
                 .try_activate(
                     &job_type,

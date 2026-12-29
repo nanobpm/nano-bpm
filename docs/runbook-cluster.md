@@ -116,6 +116,9 @@ Two other views are easy to misread:
   To check versions, ask each node itself.
 - A process-instance search counts only the partitions of the node you ask. In
   one drill the three nodes reported 33, 30 and 27 of 90 instances. Add them up.
+  With fewer partitions than nodes, a node that is the preferred leader of none
+  reports 0, although it holds a full copy and can take over
+  ([#4603](https://github.com/nanobpm/nano-bpm/issues/4603)).
 
 ## Take one node down and up
 

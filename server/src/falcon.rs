@@ -4750,7 +4750,7 @@ async fn dispatch_to_connection(
     // Remote nodes to draw jobs from once the local pool is drained (job
     // aggregation). Empty on a single-node cluster ⇒ the peer-pull loop never
     // runs and this pass is byte-identical to the pre-cluster dispatcher.
-    let peers = server.peer_nodes();
+    let peers = server.job_peers();
     for (job_type, sub) in work {
         // #2800: activate as the subscriber, not as no one.
         nano_server_raft::caller::scope(
