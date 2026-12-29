@@ -1702,6 +1702,173 @@ async fn adhoc_event_subprocess_stays_off_while_a_peer_only_has_job_priority() {
         .expect("admitted once every peer supports it");
 }
 
+/// #4850: a gateway that is not the deploy owner forwards the raw resources,
+/// and an owner on an older release would deploy a shape it does not know as
+/// something else instead of refusing it. So the gateway refuses before it
+/// forwards to such an owner, for every gated shape. It forwards everything
+/// else.
+#[tokio::test]
+async fn a_deployment_is_not_forwarded_to_an_owner_lacking_its_model_capability() {
+    use nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES;
+    use nanobpmn_engine_core::model_capability::{
+        ADHOC_EVENT_SUBPROCESS_CAPABILITY, MODEL_CAPABILITIES, RECEIVE_TASK_CAPABILITY,
+    };
+    let process = |body: &str| {
+        format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:signal id="Sig" name="sig" />
+            <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+            <bpmn:process id="p"><bpmn:startEvent id="s" />{body}
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="n" /></bpmn:process></bpmn:definitions>"#
+        )
+    };
+    let hosting = process(
+        r#"<bpmn:adHocSubProcess id="n"><bpmn:task id="t" />
+        <bpmn:subProcess id="esp" triggeredByEvent="true">
+        <bpmn:startEvent id="es"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
+        <bpmn:endEvent id="ee" /><bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" /></bpmn:subProcess>
+        </bpmn:adHocSubProcess>"#,
+    );
+    let receiving = process(r#"<bpmn:receiveTask id="n" messageRef="M" />"#);
+    let baseline = process(r#"<bpmn:endEvent id="n" />"#);
+    let mut topology = cluster_topology(vec!["http://n0".into(), "http://n1".into()]);
+    topology.node_id = 1;
+    let gateway =
+        crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(1)], topology);
+    // The seeded link has no socket: whatever is forwarded fails without
+    // naming a capability.
+    let forward = async |lacks: &str, xml: &str| {
+        let features: Vec<&str> = LOCAL_CLUSTER_FEATURES
+            .iter()
+            .copied()
+            .filter(|f| *f != lacks)
+            .collect();
+        gateway.peers.seed_link_with_features(0, &features).await;
+        gateway
+            .forward_deploy(0, vec![("p.bpmn".into(), xml.into())], "<default>".into())
+            .await
+            .expect_err("refused, or the link has no socket")
+    };
+    for (cap, xml) in [
+        (ADHOC_EVENT_SUBPROCESS_CAPABILITY, &hosting),
+        (RECEIVE_TASK_CAPABILITY, &receiving),
+    ] {
+        let (status, detail) = forward(cap, xml).await;
+        assert_eq!(status, 503, "{detail}");
+        assert!(detail.contains(cap), "{detail}");
+        for (lacks, xml) in [("", xml.as_str()), (cap, baseline.as_str())] {
+            let (_, detail) = forward(lacks, xml).await;
+            assert!(
+                !MODEL_CAPABILITIES.iter().any(|c| detail.contains(c)),
+                "forwarded: {detail}"
+            );
+        }
+    }
+}
+
+/// #4850 review: an older owner may accept what this release's parser rejects.
+/// The previous release prunes an event sub-process inside an ad-hoc
+/// sub-process before it validates the trigger, so it would deploy the
+/// definition without the handler. So the gateway answers a parse failure
+/// itself with a `400` and audits it, also in a bundle that needs a missing
+/// capability. An `.xml` that is rejected as a process model is a generic
+/// resource here but may be a process there: `503` until the owner is upgraded.
+#[tokio::test]
+async fn what_does_not_parse_here_is_not_forwarded_to_an_older_owner() {
+    use nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES;
+    use nanobpm_gateway_rest::{apis, models, types};
+    use nanobpmn_engine_core::CallerClaims;
+    use nanobpmn_engine_core::model_capability::ADHOC_EVENT_SUBPROCESS_CAPABILITY;
+    let hosting = |trigger: &str| {
+        format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+            <bpmn:signal id="Sig" name="sig" />
+            <bpmn:process id="p"><bpmn:startEvent id="s" />
+            <bpmn:adHocSubProcess id="n"><bpmn:task id="t" />
+            <bpmn:subProcess id="esp" triggeredByEvent="true">
+            <bpmn:startEvent id="es">{trigger}</bpmn:startEvent>
+            <bpmn:endEvent id="ee" /><bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" /></bpmn:subProcess>
+            </bpmn:adHocSubProcess>
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="n" /></bpmn:process></bpmn:definitions>"#
+        )
+    };
+    let valid = hosting(r#"<bpmn:signalEventDefinition signalRef="Sig" />"#);
+    let untyped = hosting("");
+    let mut topology = cluster_topology(vec!["http://n0".into(), "http://n1".into()]);
+    topology.node_id = 1;
+    let gateway =
+        crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(1)], topology);
+    let old: Vec<&str> = LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != ADHOC_EVENT_SUBPROCESS_CAPABILITY)
+        .collect();
+    let forward = async |features: &[&str], resources: &[(&str, &str)]| {
+        gateway.peers.seed_link_with_features(0, features).await;
+        let resources = resources
+            .iter()
+            .map(|(name, xml)| (name.to_string(), xml.to_string()))
+            .collect();
+        nano_server_storage::caller_scope::scope(
+            Some(CallerClaims::user("alice")),
+            gateway.forward_deploy(0, resources, "<default>".into()),
+        )
+        .await
+        .expect_err("refused, or the link has no socket")
+    };
+    let refused: [(&str, &[(&str, &str)]); 4] = [
+        ("untyped.bpmn", &[("untyped.bpmn", &untyped)]),
+        ("broken.bpmn", &[("broken.bpmn", "<not-bpmn")]),
+        (
+            "broken.bpmn",
+            &[("valid.bpmn", &valid), ("broken.bpmn", "<not-bpmn")],
+        ),
+        (
+            "broken.dmn",
+            &[("broken.dmn", "<not-dmn"), ("valid.bpmn", &valid)],
+        ),
+    ];
+    for (name, resources) in refused {
+        let (status, detail) = forward(&old, resources).await;
+        assert_eq!(status, 400, "{name}: {detail}");
+        assert!(detail.contains(name), "{detail}");
+    }
+    let (status, detail) = forward(&old, &[("untyped.xml", &untyped)]).await;
+    assert_eq!(status, 503, "{detail}");
+    assert!(detail.contains("untyped.xml"), "{detail}");
+    // An up-to-date owner decides for itself, and an XML document without a
+    // process is a generic resource on every release: both are forwarded.
+    let forwarded: [(&[&str], (&str, &str)); 3] = [
+        (LOCAL_CLUSTER_FEATURES, ("untyped.bpmn", &untyped)),
+        (LOCAL_CLUSTER_FEATURES, ("untyped.xml", &untyped)),
+        (&old, ("data.xml", "<data />")),
+    ];
+    for (features, resource) in forwarded {
+        let (_, detail) = forward(features, &[resource]).await;
+        assert!(!detail.contains(resource.0), "forwarded: {detail}");
+    }
+    // Only the refusals decided here are audited, each once.
+    let search = async || {
+        let resp = gateway.search_audit_logs_impl(&None).await.expect("search");
+        let apis::audit_log::SearchAuditLogsResponse::Status200_TheAuditLogsSearchResult(r) = resp
+        else {
+            panic!("search must succeed: {resp:?}");
+        };
+        r.items
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut items = search().await;
+    while items.len() < refused.len() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        items = search().await;
+    }
+    assert_eq!(items.len(), refused.len(), "{items:?}");
+    for item in &items {
+        assert_eq!(item.result, models::AuditLogResultEnum::Fail);
+        assert_eq!(item.actor_id, types::Nullable::Present("alice".to_string()));
+    }
+}
+
 /// #2803 review: the non-Raft startup seed restores the sticky
 /// identity-revision requirement before any peer link is used, so a cached
 /// link to an identity-v1-only peer is dropped (and its redial refused)

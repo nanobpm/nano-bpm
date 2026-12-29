@@ -22,6 +22,9 @@ pub(crate) struct ParsedDeploy {
     pub(crate) generic_resources: Vec<nanobpmn_engine_core::GenericResource>,
     /// Deprecated constructs the BPMN resources use, for the log.
     pub(crate) warnings: Vec<String>,
+    /// Why each `.xml` resource that does contain a process was rejected as
+    /// BPMN, and so became a generic resource. Another release may accept it.
+    pub(crate) rejected_xml_models: Vec<String>,
 }
 
 /// Parses every deployment resource up front so a deploy is all-or-nothing.
@@ -47,6 +50,7 @@ pub(crate) fn parse_deploy_resources(
     let mut forms = Vec::new();
     let mut generic_resources = Vec::new();
     let mut warnings = Vec::new();
+    let mut rejected_xml_models = Vec::new();
     // The one BPMN parse of a deployment: it keeps the deprecation warnings of
     // a resource that parses.
     let mut parse_model = |resource_name: &str, xml: &str| {
@@ -127,14 +131,18 @@ pub(crate) fn parse_deploy_resources(
         }
         // `.xml` is BPMN iff it parses as valid BPMN; otherwise it falls through
         // to generic-resource handling below.
-        if lower.ends_with(".xml")
-            && let Ok(defs) = parse_model(resource_name, xml)
-        {
-            for def in defs {
-                process_resource_names.insert(def.id.clone(), resource_name.clone());
-                processes.push(def);
+        if lower.ends_with(".xml") {
+            match parse_model(resource_name, xml) {
+                Ok(defs) => {
+                    for def in defs {
+                        process_resource_names.insert(def.id.clone(), resource_name.clone());
+                        processes.push(def);
+                    }
+                    continue;
+                }
+                Err(nanobpmn_engine_core::bpmn::ParseError::NoProcess) => {}
+                Err(e) => rejected_xml_models.push(format!("'{resource_name}': {e}")),
             }
-            continue;
         }
         // Generic resource: the filename is the resource id (Zeebe parity).
         generic_resources.push(nanobpmn_engine_core::GenericResource {
@@ -155,5 +163,6 @@ pub(crate) fn parse_deploy_resources(
         forms,
         generic_resources,
         warnings,
+        rejected_xml_models,
     })
 }
