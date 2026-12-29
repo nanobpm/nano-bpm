@@ -322,6 +322,14 @@ pub const FEATURE_ADHOC_TERMINATED_TOOL_RELEASE: &str =
 /// the generic one-way latch; a non-replicated journal always does so.
 pub const FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION: &str =
     nanobpmn_engine_core::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY;
+/// A BPMN error thrown from a listener job is rejected, and resolving the
+/// incident of one a previous release accepted creates the listener's job again
+/// (#4839). A previous release accepts the command and journals other events,
+/// so replicas would diverge. Activated like
+/// [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through the generic one-way
+/// latch; a non-replicated journal always rejects.
+pub const FEATURE_LISTENER_JOB_ERROR_REJECTION: &str =
+    nanobpmn_engine_core::LISTENER_JOB_ERROR_REJECTION_CAPABILITY;
 /// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast
 /// stages an oversized recipient's output-mapping writes across commands as
 /// `SignalOutputStaged` / `SignalOutputCommitted` /
@@ -880,6 +888,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_ADHOC_COMPLETION_WAIT,
     FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
     FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION,
+    FEATURE_LISTENER_JOB_ERROR_REJECTION,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_LAYOUT_GROUP,

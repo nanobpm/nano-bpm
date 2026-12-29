@@ -57,6 +57,7 @@ mod job_single_delivery;
 mod jobs;
 mod join_scopes;
 mod lifecycle;
+mod listener_job_error;
 mod listeners;
 mod message_buffering;
 mod message_cardinality;

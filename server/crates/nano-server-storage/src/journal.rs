@@ -7422,8 +7422,9 @@ impl Journal {
     fn arm_apply_semantics(&mut self, command: &Command) {
         // The latch-only capabilities (#4055 incremental stage cleanup, #4779
         // ad-hoc completion wait, #4761 terminated ad-hoc tools, #4798
-        // compensation around an event sub-process): a local journal has no leader to activate them through the log and no peer
-        // to agree with, so it always runs them; a replicated one only once
+        // compensation around an event sub-process, #4839 listener job errors):
+        // a local journal has no leader to activate them through the log and no
+        // peer to agree with, so it always runs them; a replicated one only once
         // the latch is applied.
         let local = !(self.replicated_apply || self.raft_entry.is_some());
         self.engine.set_scope_teardown_stage_cleanup(local);
@@ -7431,6 +7432,7 @@ impl Journal {
         self.engine.set_adhoc_terminated_tool_release(local);
         self.engine
             .set_event_subprocess_enclosing_compensation(local);
+        self.engine.set_listener_job_error_rejection(local);
         self.arm_local_start_admission(command);
     }
 
@@ -9436,6 +9438,45 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Event::CompensationTriggered { .. }));
             assert_eq!(compensated, !replicated, "{events:?}");
+        }
+    }
+
+    /// #4839: a local journal rejects a BPMN error thrown from a listener job; a
+    /// replicated one accepts it like the previous release until the partition
+    /// activated the capability.
+    #[test]
+    fn local_journals_reject_listener_job_errors() {
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:process id="p"><bpmn:startEvent id="s" />
+          <bpmn:serviceTask id="A"><bpmn:extensionElements><zeebe:taskDefinition type="A" />
+            <zeebe:executionListeners><zeebe:executionListener eventType="start" type="hi" /></zeebe:executionListeners>
+          </bpmn:extensionElements></bpmn:serviceTask>
+          <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="A" />
+          </bpmn:process></bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        for replicated in [false, true] {
+            let mut journal = Journal::in_memory();
+            journal.set_replicated_apply(replicated);
+            let mut run = |command| {
+                journal.apply_command(command).map(|(events, commit)| {
+                    commit.detach();
+                    events
+                })
+            };
+            run(Command::DeployProcess(def.clone())).unwrap();
+            run(Command::create_instance_with("p", Default::default())).unwrap();
+            let job_key = run(Command::activate_jobs("hi", "w", 1, 60_000, 0))
+                .unwrap()
+                .iter()
+                .find_map(|e| match e {
+                    Event::JobActivated { job_key, .. } => Some(*job_key),
+                    _ => None,
+                })
+                .unwrap();
+            let thrown = run(Command::throw_job_error(job_key, "E", ""));
+            assert_eq!(thrown.is_ok(), replicated, "{thrown:?}");
         }
     }
 

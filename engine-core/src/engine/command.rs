@@ -2083,6 +2083,11 @@ impl Engine {
                 let worker = Self::terminal_worker(job, attribution.as_ref());
 
                 Self::validate_job_lease(job, lease_token.as_deref(), true)?;
+                // #4839: nothing is journaled, so the job keeps its lock and
+                // retries and can still be completed or failed.
+                if let Some(rejection) = self.listener_job_error_rejection(job) {
+                    return Err(rejection);
+                }
                 // The job is consumed by the thrown error either way.
                 self.record_settlement(
                     &mut log,
@@ -2691,24 +2696,15 @@ impl Engine {
                     // event (#1592) owns no job — its throw runs at completion — so
                     // resolving re-runs ONLY the catch walk (`RetryErrorEndThrow`)
                     // against the (possibly migrated) model: its outputs and end
-                    // listeners already ran before the incident was raised.
+                    // listeners already ran before the incident was raised. An
+                    // error a previous release accepted from a LISTENER job
+                    // creates that job again (#4839).
                     state::IncidentKind::UnhandledError => {
-                        if matches!(
-                            self.element_kind(instance_key, &element_id),
-                            Some(ElementKind::ErrorEndEvent { .. })
-                        ) {
-                            queue.push_back(Step::RetryErrorEndThrow {
-                                instance_key,
-                                element_instance_key,
-                                element_id,
-                            });
-                        } else {
-                            queue.push_back(Step::CreateJob {
-                                instance_key,
-                                element_instance_key,
-                                element_id,
-                            });
-                        }
+                        queue.push_back(self.unhandled_error_retry_step(
+                            instance_key,
+                            element_instance_key,
+                            element_id,
+                        ));
                     }
                     // A `zeebe:ioMapping` failure (input or output, any element
                     // type) or a job-type extraction failure (#1390, Zeebe
@@ -7203,6 +7199,11 @@ impl Engine {
                 element_instance_key,
                 ..
             }
+            | Step::MintExecutionListenerJob {
+                instance_key,
+                element_instance_key,
+                ..
+            }
             | Step::RerunActivationBody {
                 instance_key,
                 element_instance_key,
@@ -7573,6 +7574,24 @@ impl Engine {
                     event_type,
                     scope,
                 ),
+                Vec::new(),
+            ),
+            Step::MintExecutionListenerJob {
+                instance_key,
+                element_instance_key,
+                element_id,
+                event_type,
+                index,
+                scope,
+            } => (
+                vec![self.mint_execution_listener_job(
+                    instance_key,
+                    element_instance_key,
+                    &element_id,
+                    event_type,
+                    index,
+                    scope,
+                )],
                 Vec::new(),
             ),
             Step::MintTaskListenerJob {

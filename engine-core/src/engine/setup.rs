@@ -131,6 +131,7 @@ impl Engine {
             adhoc_completion_waits: true,
             adhoc_terminated_tool_release: true,
             event_subprocess_enclosing_compensation: true,
+            listener_job_error_rejection: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
@@ -449,6 +450,15 @@ impl Engine {
     /// the activation latch.
     pub fn set_event_subprocess_enclosing_compensation(&mut self, enabled: bool) {
         self.event_subprocess_enclosing_compensation = enabled;
+    }
+
+    /// Sets whether a BPMN error thrown from a listener job is rejected
+    /// (#4839) without the partition having activated
+    /// [`super::LISTENER_JOB_ERROR_REJECTION_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so every replica switches on the
+    /// activation latch.
+    pub fn set_listener_job_error_rejection(&mut self, enabled: bool) {
+        self.listener_job_error_rejection = enabled;
     }
 
     /// Sets whether a byte-bounded broadcast may stage an oversized signal
@@ -1442,6 +1452,7 @@ impl Engine {
             adhoc_completion_waits: true,
             adhoc_terminated_tool_release: true,
             event_subprocess_enclosing_compensation: true,
+            listener_job_error_rejection: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
