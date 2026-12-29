@@ -1,4 +1,4 @@
-use super::parse_deploy_resources;
+use crate::deploy_resources::parse_deploy_resources;
 
 const MINIMAL_BPMN: &str = r#"
       <bpmn:definitions
