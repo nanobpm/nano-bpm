@@ -1969,6 +1969,11 @@ pub enum ClientFrame {
         retries: Option<i32>,
         #[serde(default)]
         timeout: Option<i64>,
+        /// New activation priority (#4663). A peer that does not advertise
+        /// [`cluster_join::FEATURE_JOB_PRIORITY`] would ignore it, so a frame
+        /// carrying it is sent only to a peer that does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<i32>,
         #[serde(default)]
         operation_reference: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

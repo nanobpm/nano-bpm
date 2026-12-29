@@ -10,6 +10,7 @@ mod exporting_pause_rf3;
 mod exporting_replica_rf3;
 mod inbound_raft_rf3;
 mod instance_less_forward_rf3;
+mod job_priority_rf3;
 mod legacy_member_gates_rf3;
 mod message_delivery_rf3;
 mod mixed_version_active_read_rf3;
@@ -19680,6 +19681,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION,
             nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS,
             nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
+            nano_falcon_protocol::cluster_join::FEATURE_JOB_PRIORITY,
             nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_COMPLETION_WAIT,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
@@ -26507,19 +26509,13 @@ async fn rest_batch_update_jobs_validates_and_mints_a_batch_key() {
         "an empty changeset must be rejected"
     );
 
-    // Out-of-range values are 400s: priority outside 0..=100, and — since the
-    // upstream schema types them as signed — negative retries/timeout.
-    let mut bad_priority = models::JobChangeset::new();
-    bad_priority.priority = Some(types::Nullable::Present(200));
+    // Out-of-range values are 400s: negative retries/timeout, which the
+    // upstream schema types as signed. Any 32-bit priority is valid (#4663).
     let mut bad_retries = models::JobChangeset::new();
     bad_retries.retries = Some(types::Nullable::Present(-1));
     let mut bad_timeout = models::JobChangeset::new();
     bad_timeout.timeout = Some(types::Nullable::Present(-1));
-    for (what, changeset) in [
-        ("priority", bad_priority),
-        ("retries", bad_retries),
-        ("timeout", bad_timeout),
-    ] {
+    for (what, changeset) in [("retries", bad_retries), ("timeout", bad_timeout)] {
         assert!(
             rejected(
                 server
@@ -26529,6 +26525,15 @@ async fn rest_batch_update_jobs_validates_and_mints_a_batch_key() {
             ),
             "an out-of-range {what} must be rejected"
         );
+    }
+    for priority in [i32::MIN, -1, 101, i32::MAX] {
+        let mut changeset = models::JobChangeset::new();
+        changeset.priority = Some(types::Nullable::Present(priority));
+        let answer = server
+            .update_jobs_batch_operation_impl(&request(changeset))
+            .await
+            .unwrap();
+        assert!(!rejected(answer), "priority {priority} is valid");
     }
 }
 
@@ -26575,7 +26580,6 @@ async fn rest_batch_update_jobs_rejects_empty_and_unevaluated_filters() {
         ("worker", serde_json::json!("w")),
         ("processDefinitionId", serde_json::json!("p")),
         ("tenantId", serde_json::json!("<default>")),
-        ("priority", serde_json::json!(0)),
         ("deniedReason", serde_json::json!("x")),
         ("isDenied", serde_json::json!(true)),
     ] {
@@ -26598,6 +26602,14 @@ async fn rest_batch_update_jobs_rejects_empty_and_unevaluated_filters() {
             Resp::Status200_TheBatchOperationWasCreated(_)
         ),
         "an evaluated dimension is accepted"
+    );
+    // So is the priority (#4663).
+    assert!(
+        matches!(
+            run(serde_json::json!({ "priority": 0 })).await,
+            Resp::Status200_TheBatchOperationWasCreated(_)
+        ),
+        "`priority` is an evaluated dimension"
     );
     // An explicit `deadline: null` is a real (evaluated) dimension.
     assert!(
@@ -27506,6 +27518,7 @@ fn job_sort_processdefinitionkey_is_numeric_not_lexicographic() {
             job_type: "worker".to_string(),
             state: nanobpmn_engine_core::JobState::Created,
             retries: 3,
+            priority: Some(0),
             worker: None,
             deadline_ms: None,
             process_definition_id: "proc".to_string(),
@@ -27546,6 +27559,30 @@ fn job_sort_processdefinitionkey_is_numeric_not_lexicographic() {
             rows.iter().map(|j| j.key).collect::<Vec<_>>(),
             vec![300, 301]
         );
+    }
+
+    // A job without a stored priority sorts last in both directions (#4663,
+    // `spec/jobs.yaml`), also behind the 0 it is returned with.
+    let rows: Vec<readstore::JobRow> = [None, Some(-5), Some(0), Some(5)]
+        .into_iter()
+        .zip(400..)
+        .map(|(priority, key)| readstore::JobRow {
+            priority,
+            ..job_row_with_def_key(key, "1")
+        })
+        .collect();
+    for (descending, want) in [(false, [401, 402, 403, 400]), (true, [403, 402, 401, 400])] {
+        let mut rows: Vec<&readstore::JobRow> = rows.iter().collect();
+        query::sort_items(
+            &mut rows,
+            &[query::SortKey {
+                field: "priority".to_string(),
+                descending,
+            }],
+            |job, field| job_sort_val(job, field),
+            |job| job.key,
+        );
+        assert_eq!(rows.iter().map(|j| j.key).collect::<Vec<_>>(), want);
     }
 
     let two = job_row_with_def_key(100, "2");

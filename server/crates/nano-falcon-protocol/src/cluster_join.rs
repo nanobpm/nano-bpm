@@ -704,6 +704,19 @@ pub const FEATURE_INSTALL_DEPLOYMENT_TRANSFER: &str = "install-deployment-transf
 pub const FEATURE_RECEIVE_TASK: &str =
     nanobpmn_engine_core::model_capability::RECEIVE_TASK_CAPABILITY;
 
+/// Camunda job priority (#4663): this binary resolves a job without a
+/// declared priority to 0 (a previous release: 50), refuses an out-of-range
+/// one instead of clamping it, and applies a priority update of an existing
+/// job. Each decision is journalled in the job's record, so members that
+/// decide differently would diverge. A partition therefore switches only when
+/// it activates this capability through the generic one-way latch
+/// ([`FEATURE_CAPABILITY_ACTIVATION_LATCH`]); an entry needs no mark of its
+/// own, because a previous release refuses the activating entry (an unknown
+/// name fails its decode closed). It is also the model-shape capability of an
+/// ad-hoc tool that declares a priority.
+pub const FEATURE_JOB_PRIORITY: &str =
+    nanobpmn_engine_core::model_capability::JOB_PRIORITY_CAPABILITY;
+
 /// Compensation inside an ad-hoc sub-process (#633): this binary decodes a
 /// compensation-throw ad-hoc tool and replays the execution paths of a
 /// container that takes part in compensation. Deploy admission, replication
@@ -843,6 +856,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FANOUT_BYTE_BOUNDS,
     FEATURE_DEPLOYMENT_REUSED_DEFINITION,
     FEATURE_ADHOC_CONTAINER_OUTPUTS,
+    FEATURE_JOB_PRIORITY,
     FEATURE_CAPABILITY_ACTIVATION_LATCH,
     FEATURE_PAGED_COLLECTION,
     FEATURE_PAGED_INSTANCE_FACTS,

@@ -575,6 +575,14 @@
     }
   },
   {
+    "JobPriorityUpdated": {
+      "instance_key": 41,
+      "job_key": 47,
+      "operation_reference": 9,
+      "priority": -7
+    }
+  },
+  {
     "FanoutTeardownForced": {
       "key": 41,
       "partition": 0
