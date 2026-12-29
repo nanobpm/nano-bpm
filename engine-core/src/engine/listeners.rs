@@ -112,6 +112,15 @@ impl Engine {
                 match projected {
                     Ok(updates) => {
                         vars.extend(updates.clone());
+                        // A nested ad-hoc container hands these values over
+                        // from its own view (#4862).
+                        if self.adhoc_has_nested_end_listeners(instance_key, element_instance_key) {
+                            events.extend(self.adhoc_shadowed_outputs(
+                                instance_key,
+                                element_instance_key,
+                                &updates,
+                            ));
+                        }
                         events.extend(self.propagated_updates(
                             instance_key,
                             scope,

@@ -61,6 +61,33 @@ fn counts(run: &Run, key: Key) -> (usize, usize, usize) {
     )
 }
 
+/// The active incidents of the instance.
+fn incidents(run: &Run) -> Vec<Key> {
+    run.engine
+        .state()
+        .live_incidents_of(run.inst)
+        .map(|i| i.key)
+        .collect()
+}
+
+/// Sets the parent's output collection.
+fn results(run: &mut Run, value: Value) {
+    let scope_key = adhoc_key(run, "host");
+    run.apply(Command::SetVariables {
+        scope_key,
+        variables: vars(&[("results", value)]),
+        local: true,
+    });
+}
+
+fn resolve(run: &mut Run) {
+    let open = incidents(run);
+    assert_eq!(open.len(), 1);
+    run.apply(Command::ResolveIncident {
+        incident_key: open[0],
+    });
+}
+
 fn finish(run: &mut Run) {
     run.complete("next");
     assert!(run.done());
@@ -245,9 +272,8 @@ fn a_late_tool_keeps_the_nested_container_open() {
         listen(&mut run, "second", "2");
         if refused {
             activate_tool(&mut run, "in1", "A");
+            assert!(incidents(&run).is_empty(), "the refusal is superseded");
             results(&mut run, Value::List(vec![]));
-            let incident_key = run.engine.instance(run.inst).unwrap().incidents[0];
-            run.apply(Command::ResolveIncident { incident_key });
         }
         assert_eq!(counts(&run, key).1, 0, "A still runs");
         run.complete("A");
@@ -258,6 +284,247 @@ fn a_late_tool_keeps_the_nested_container_open() {
             run.engine.instance(run.inst).unwrap().variables["results"],
             Value::List(vec![Value::Str("4".into())]),
             "{refused}"
+        );
+        finish(&mut run);
+    }
+}
+
+/// A tool that starts after the parent refused the result is new work: however
+/// it ends, and before the operator touches anything, the listeners run again.
+/// A second refusal then behaves like the first.
+#[test]
+fn a_tool_finished_after_a_refusal_runs_the_end_listeners_again() {
+    for end in ["drained", "condition", "cancel request"] {
+        let mut run = start(false);
+        let key = adhoc_key(&run, "in1");
+        results(&mut run, Value::Str("no list".into()));
+        run.complete("A");
+        run.complete("B");
+        listen(&mut run, "first", "1");
+        listen(&mut run, "second", "2");
+        assert_eq!(incidents(&run).len(), 1, "refused");
+
+        activate_tool(&mut run, "in1", "A");
+        match end {
+            "cancel request" => {
+                run.apply(Command::ActivateAdHocActivities {
+                    ad_hoc_instance_key: key,
+                    activate_elements: vec![],
+                    cancel_remaining: true,
+                });
+            }
+            _ => {
+                set(&mut run, "stop", Value::Bool(end == "condition"));
+                run.complete("A");
+            }
+        }
+        listen(&mut run, "first", "3");
+        listen(&mut run, "second", "4");
+        assert_eq!(counts(&run, key).1, 0, "{end}: refused again");
+        results(&mut run, Value::List(vec![]));
+        resolve(&mut run);
+        assert!(run.open("first").is_empty(), "{end}: not a third time");
+        assert_eq!(
+            run.engine.instance(run.inst).unwrap().variables["results"],
+            Value::List(vec![Value::Str("4".into())]),
+            "{end}"
+        );
+        finish(&mut run);
+    }
+}
+
+/// The same for an agent's container: it is completing, so the drained tool
+/// asks the agent for no further turn.
+#[test]
+fn a_tool_finished_after_a_refusal_asks_the_agent_for_no_turn() {
+    let agent = in1().replace(
+        r#"<zeebe:adHoc activeElementsCollection='=["A","B"]' />"#,
+        r#"<zeebe:taskDefinition type="agent" />"#,
+    );
+    let mut run = Run::start(model("p", HOST, &agent, ""));
+    set(&mut run, "stop", Value::Bool(false));
+    results(&mut run, Value::Str("no list".into()));
+    let job = run.engine.activate_jobs("agent", "w", 1, 60_000, 0)[0].key;
+    run.apply(Command::complete_job_with_result(
+        job,
+        BTreeMap::new(),
+        crate::model::AdHocJobResult {
+            completion_condition_fulfilled: true,
+            ..Default::default()
+        },
+    ));
+    listen(&mut run, "first", "1");
+    listen(&mut run, "second", "2");
+    activate_tool(&mut run, "in1", "A");
+    run.complete("A");
+    assert!(run.open("agent").is_empty());
+    results(&mut run, Value::List(vec![]));
+    listen(&mut run, "first", "3");
+    listen(&mut run, "second", "4");
+    finish(&mut run);
+}
+
+/// `in1` with output mappings, whose first listener's type is a mapped value.
+fn mapped(outputs: &str, after: &str) -> ProcessDefinition {
+    let inner = in1()
+        .replacen(r#"type="first""#, r#"type="=kind""#, 1)
+        .replacen(
+            "<zeebe:executionListeners>",
+            &format!("<zeebe:ioMapping>{outputs}</zeebe:ioMapping><zeebe:executionListeners>"),
+            1,
+        );
+    model(
+        "p",
+        &HOST.replace("=got", "=[n, got]"),
+        &(inner + after),
+        "",
+    )
+}
+
+const KIND_AND_COUNT: &str =
+    r#"<zeebe:output source="=source" target="kind" /><zeebe:output source="=n + 1" target="n" />"#;
+
+fn variable(run: &Run, name: &str) -> Value {
+    run.engine.instance(run.inst).unwrap().variables[name].clone()
+}
+
+/// Output mappings apply before the `end` listeners (ADR 0037), once: neither
+/// the hand-over to the parent nor its retry applies them again.
+#[test]
+fn output_mappings_apply_once_before_the_end_listeners() {
+    for cancel in [false, true] {
+        let mut run = Run::start(mapped(KIND_AND_COUNT, ""));
+        set(&mut run, "stop", Value::Bool(cancel));
+        set(&mut run, "n", Value::Int(1));
+        set(&mut run, "source", Value::Str("audit".into()));
+        results(&mut run, Value::Str("no list".into()));
+        run.complete("A");
+        if !cancel {
+            run.complete("B");
+        }
+        assert!(incidents(&run).is_empty(), "{cancel}");
+        assert_eq!(variable(&run, "n"), Value::Int(2), "before the listeners");
+        listen(&mut run, "audit", "1");
+        listen(&mut run, "second", "2");
+        results(&mut run, Value::List(vec![]));
+        resolve(&mut run);
+        assert_eq!(variable(&run, "n"), Value::Int(2), "{cancel}: once");
+        assert_eq!(
+            variable(&run, "results"),
+            Value::List(vec![Value::List(vec![
+                Value::Int(2),
+                Value::Str("2".into())
+            ])])
+        );
+        finish(&mut run);
+    }
+}
+
+/// A tool that follows the nested container on its path reads the mapped
+/// values, applied once as well.
+#[test]
+fn output_mappings_apply_once_on_a_continued_path() {
+    let after = task("C", "") + r#"<bpmn:sequenceFlow id="c" sourceRef="in1" targetRef="C" />"#;
+    let mut run = Run::start(mapped(KIND_AND_COUNT, &after));
+    set(&mut run, "stop", Value::Bool(true));
+    set(&mut run, "n", Value::Int(1));
+    set(&mut run, "source", Value::Str("audit".into()));
+    run.complete("A");
+    listen(&mut run, "audit", "1");
+    listen(&mut run, "second", "2");
+    assert_eq!(variable(&run, "n"), Value::Int(2));
+    run.complete("C");
+    finish(&mut run);
+}
+
+/// A mapping that fails parks the container before its listeners; a mapped
+/// value that is no valid listener type is mapped again once corrected.
+#[test]
+fn a_failed_output_mapping_or_listener_type_is_retried() {
+    for (outputs, bad) in [
+        (
+            r#"<zeebe:output source="=assert(source, source != null)" target="kind" />"#,
+            Value::Null,
+        ),
+        (
+            r#"<zeebe:output source="=source" target="kind" />"#,
+            Value::Int(7),
+        ),
+    ] {
+        for cancel in [false, true] {
+            let mut run = Run::start(mapped(outputs, ""));
+            let key = adhoc_key(&run, "in1");
+            set(&mut run, "stop", Value::Bool(cancel));
+            set(&mut run, "n", Value::Int(1));
+            set(&mut run, "source", bad.clone());
+            run.complete("A");
+            if !cancel {
+                run.complete("B");
+            }
+            assert!(run.open("second").is_empty());
+            set(&mut run, "source", Value::Str("audit".into()));
+            resolve(&mut run);
+            listen(&mut run, "audit", "1");
+            listen(&mut run, "second", "2");
+            assert_eq!(counts(&run, key), (1, 1, 2), "{bad:?} {cancel}");
+            finish(&mut run);
+        }
+    }
+}
+
+/// A variable of the container's own that shadows a mapped one takes the mapped
+/// value, also when the listeners start again after a bad listener type. The
+/// parent's completion condition reads the parent's value, not that copy.
+#[test]
+fn a_shadowed_output_reaches_the_listeners_and_the_parent() {
+    for bad_type in [false, true] {
+        let io = format!(
+            r#"<zeebe:input source="=n" target="n" />{}"#,
+            KIND_AND_COUNT.replace("=n + 1", "=if n = null then 2 else n + 1")
+        );
+        let inner = in1()
+            .replacen(
+                r#"type="first""#,
+                r#"type="=if n > 1 then kind else null""#,
+                1,
+            )
+            .replacen(
+                "<zeebe:executionListeners>",
+                &format!("<zeebe:ioMapping>{io}</zeebe:ioMapping><zeebe:executionListeners>"),
+                1,
+            );
+        let mut run = Run::start(model(
+            "p",
+            &HOST
+                .replace("=got", "=[n, got]")
+                .replace(r#"["in1"]"#, r#"["in1","D"]"#),
+            &(inner
+                + &task("D", "")
+                + "<bpmn:completionCondition>=n = 50</bpmn:completionCondition>"),
+            "",
+        ));
+        set(&mut run, "stop", Value::Bool(true));
+        let source = if bad_type {
+            Value::Int(7)
+        } else {
+            Value::Str("audit".into())
+        };
+        set(&mut run, "source", source);
+        run.complete("A");
+        if bad_type {
+            set(&mut run, "source", Value::Str("audit".into()));
+            resolve(&mut run);
+        }
+        // Resolving re-applies the mappings (ADR 0037), so `n` rises again.
+        let n = variable(&run, "n");
+        listen(&mut run, "audit", "1");
+        set(&mut run, "n", Value::Int(50));
+        listen(&mut run, "second", "2");
+        assert!(run.open("D").is_empty(), "the condition holds");
+        assert_eq!(
+            variable(&run, "results"),
+            Value::List(vec![Value::List(vec![n, Value::Str("2".into())])]),
+            "{bad_type}"
         );
         finish(&mut run);
     }

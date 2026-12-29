@@ -187,9 +187,11 @@ every member advertises `adhoc-completion-wait-v1`. Pinned by
 
 The `end` execution listeners of a nested ad-hoc sub-process are **executed**
 (https://github.com/nanobpm/nano-bpm/issues/4862). As in Camunda they run before
-its result reaches the outer one, also when it cancels its remaining instances.
-If the outer `outputCollection` is not a list, the incident is raised after them,
-and resolving it does not run them again. **Gap:** a `start` listener on a nested
+its result reaches the outer one, and after its output mappings, also when it
+cancels its remaining instances. If the outer `outputCollection` is not a list,
+the incident is raised after them, and resolving it does not run them again. A
+tool activated while that incident is open resolves it: once the tool is done, the
+listeners run again and the result is handed over again. **Gap:** a `start` listener on a nested
 ad-hoc sub-process is still rejected at deploy, like any listener on another tool.
 During a rolling upgrade, such a definition needs every member to advertise
 `adhoc-nested-end-listeners-v1`, and a downgraded binary refuses storage that
