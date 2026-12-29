@@ -193,8 +193,7 @@ container open. A non-interrupting one runs next to the agent and the tools; an
 interrupting one cancels the container's job and tools and resolves their
 incidents, and the container completes when it ends. Errors and escalations of
 the tools reach it before the container's own boundary events. It catches nothing
-once the container's `end` listeners have started: their errors go to the
-container's boundary events and the outer catches. Its own `start` and `end`
+once the container's `end` listeners have started. Its own `start` and `end`
 listeners run. Cancelling the
 remaining instances (the default when the completion condition is met) cancels a
 running one too. Compensation and escalation throws are allowed inside it.
@@ -324,6 +323,15 @@ For a leased job, completion, failure, and error commands require its matching
 updates may omit the token for operator updates, but a supplied token is checked.
 Expiry alone does not supersede the token: the previous worker can finish until
 a subsequent activation replaces it.
+
+**A listener job cannot throw a BPMN error (#4839).** As in Camunda, throwing an
+error for an execution or task listener job is rejected with `INVALID_STATE`
+(HTTP 409), and no boundary event or event sub-process catches it. The job keeps
+its lock and retries, so the worker can still complete or fail it. In a
+replicated group this holds once every member advertises
+`listener-job-error-rejection-v1`; see the
+[upgrade note](upgrading/listener-job-errors.md). Pinned by
+`engine/tests/listener_job_error.rs`.
 
 **Lease-token parity and idempotent settlement replay (#1181).** Since #1137,
 Nano mints an opaque, deadline-independent `nano-lease:<hex>` token per leased

@@ -19698,6 +19698,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_COMPLETION_WAIT,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
+            nano_falcon_protocol::cluster_join::FEATURE_LISTENER_JOB_ERROR_REJECTION,
         ])
     );
     assert!(
@@ -27761,6 +27762,83 @@ async fn job_search_null_deadline_filter_selects_jobs_without_a_deadline() {
         has_job(models::JobFilter::new()).await,
         "omitting the deadline filter must match a job regardless of its deadline"
     );
+}
+
+/// #4839: throwing a BPMN error for a listener job is a 409 INVALID_STATE with
+/// Camunda's message, over REST and over the stream, and is not counted.
+#[tokio::test]
+async fn a_bpmn_error_thrown_for_a_listener_job_is_a_409() {
+    let server = ServerImpl::default();
+    let listener = nanobpmn_engine_core::ExecutionListener {
+        event_type: nanobpmn_engine_core::ListenerEventType::Start,
+        job_type: "listen".into(),
+        retries: None,
+    };
+    let proc = ProcessBuilder::new("listening")
+        .start_event("s")
+        .service_task("work", "listened-work")
+        .end_event("e")
+        .connect("s", "work")
+        .connect("work", "e")
+        .with_listeners("work", vec![listener], vec![])
+        .build()
+        .expect("valid process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("listening".to_string(), "listening.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    server
+        .create_for_stream(Some("listening".into()), None, Default::default())
+        .await
+        .expect("create the instance");
+    let job_key = await_job_key(&server, "listen").await;
+    server
+        .activate_for_stream("listen", "worker-l", 10, 60_000, None)
+        .await;
+
+    use apis::job::ThrowJobErrorResponse as ThResp;
+    let before = server.job_statistics.lock_errors().len();
+    let thrown = server
+        .throw_job_error_impl(
+            &models::ThrowJobErrorPathParams {
+                job_key: job_key.to_string(),
+            },
+            &models::JobErrorRequest::new("E_BOOM".into()),
+        )
+        .await
+        .expect("throw runs");
+    let ThResp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(problem) = thrown else {
+        panic!("expected a 409, got {thrown:?}");
+    };
+    assert_eq!(problem.title, "INVALID_STATE");
+    let message = format!(
+        "Cannot throw BPMN error from EXECUTION_LISTENER job with key '{job_key}', type 'listen' and processInstanceKey '"
+    );
+    assert!(problem.detail.contains(&message), "{}", problem.detail);
+    assert_eq!(server.job_statistics.lock_errors().len(), before);
+
+    let Err((status, detail)) = server
+        .throw_error_for_stream_with_lease(
+            job_key,
+            None,
+            "E_BOOM".into(),
+            String::new(),
+            Default::default(),
+        )
+        .await
+    else {
+        panic!("the stream rejects it too");
+    };
+    assert_eq!(status, 409);
+    assert!(detail.contains(&message), "{detail}");
 }
 
 #[tokio::test]
