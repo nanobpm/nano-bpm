@@ -1,5 +1,7 @@
 # Native Windows evidence for the Raft snapshot install path (#4059) and the
-# journal checkpoint promotion and recovery it shares its barrier with (#4610).
+# journal checkpoint promotion and recovery it shares its barrier with (#4610),
+# and for the directory swap and log closing of a leader-durable promotion
+# (#4828): NTFS refuses to move a directory while a file in it is open.
 #
 # `cargo xwin clippy` (ci.yml) only type-checks the Windows code: it cannot show
 # that NTFS accepts FlushFileBuffers on a directory handle, that FILE_ID_INFO
@@ -19,6 +21,7 @@ on:
       - '.github/workflows/raft-windows.yml'
       - 'server/crates/nano-server-raft/**'
       - 'server/crates/nano-server-storage/src/durable_fs.rs'
+      - 'server/crates/nano-server-storage/src/marker_files.rs'
       - 'server/crates/nano-server-storage/src/seglog.rs'
       - 'server/crates/nano-server-storage/src/snapstream.rs'
 
@@ -59,6 +62,19 @@ jobs:
             snapshot_captures_compact_state_and_installs_into_a_fresh_replica
             an_installed_snapshot_is_read_back_after_a_restart
             durable_log_survives_restart_and_replays
+            promotion_crash::a_promotion_killed_at_any_stage_restarts_on_one_copy
+            promotion_crash::a_retired_member_with_late_owners_leaves_a_movable_directory
+          PROMOTION_TESTS: >-
+            self_promotion::tests::a_begin_stopped_anywhere_leaves_the_old_copy
+            self_promotion::tests::an_owner_stopped_anywhere_in_begin_still_has_the_old_copy
+            self_promotion::tests::a_commit_stopped_anywhere_leaves_the_old_or_the_new_copy
+            self_promotion::tests::a_copy_being_set_aside_survives_a_stop_anywhere
+            self_promotion::tests::a_marked_copy_survives_a_discard_stopped_anywhere
+            self_promotion::tests::marking_a_copy_stopped_anywhere_leaves_it_in_place
+            self_promotion::tests::a_discard_stopped_anywhere_is_finished_by_the_next
+            raft_logstore::tests::a_closed_store_flushes_once_and_never_writes_to_a_successor
+            raft_logstore::tests::a_closed_store_drains_its_reads_and_opens_no_file_again
+            raft_logstore::tests::closing_a_dropped_store_keeps_its_last_flush
           STORAGE_TESTS: >-
             snapstream::tests::sync_dir_of_maps_bare_filename_to_current_dir
             snapstream::tests::swapped_staging_path_is_not_promoted
@@ -69,9 +85,12 @@ jobs:
             seglog::tests::repeated_dir_sync_failures_do_not_accumulate_checkpoints
             seglog::tests::an_overwrite_then_an_advance_keep_at_most_two_checkpoints
             snapstream::tests::an_unidentifiable_staging_file_is_removed_before_it_has_a_body
+            marker_files::tests::a_member_directory_needs_a_proven_directory_sync
+            marker_files::tests::the_directory_barrier_is_never_skipped
         run: |
           set -euo pipefail
           read -ra raft <<<"$TESTS"
+          read -ra promotion <<<"$PROMOTION_TESTS"
           read -ra storage <<<"$STORAGE_TESTS"
           # Neither crate needs generated code: stub it (no Java / uv).
           run() {
@@ -84,4 +103,4 @@ jobs:
               { echo "::error::expected exactly $# $pkg tests to run and pass"; exit 1; }
           }
           run nano-server-storage "${storage[@]}"
-          run nano-server-raft "${raft[@]/#/raft::tests::}"
+          run nano-server-raft "${raft[@]/#/raft::tests::}" "${promotion[@]}"

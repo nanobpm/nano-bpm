@@ -5,6 +5,18 @@
 
 use std::path::Path;
 
+/// Syncs `file`, or the directory it is a handle of. Every durability barrier
+/// of the journal, the Raft log and snapshots, and the lineage directories goes
+/// through here, so that the power-loss tests see it (`powerloss`).
+pub fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(all(any(test, feature = "test-hooks"), unix))]
+    crate::powerloss::check_sync(file)?;
+    file.sync_all()?;
+    #[cfg(all(any(test, feature = "test-hooks"), unix))]
+    crate::powerloss::synced(file);
+    Ok(())
+}
+
 /// Fsyncs `dir` so a rename/unlink in it is durable. Failures propagate.
 ///
 /// Unix: `fsync` on a directory handle. Windows: `FlushFileBuffers` on a
@@ -14,7 +26,7 @@ use std::path::Path;
 /// (MS-FSA Appendix A); a caller that must not rely on anything less uses
 /// [`sync_dir_proven`].
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    check_and_sync_dir(dir, |_| Ok(()), crate::seglog::sync_file)
+    check_and_sync_dir(dir, |_| Ok(()), sync_file)
 }
 
 /// [`sync_dir`], refusing a Windows filesystem not known to persist directory
@@ -27,7 +39,49 @@ pub fn sync_dir_proven(dir: &Path) -> std::io::Result<()> {
     let check = |handle: &std::fs::File| ensure_directory_persisting_fs(handle, dir);
     #[cfg(not(windows))]
     let check = |_: &std::fs::File| Ok(());
-    check_and_sync_dir(dir, check, crate::seglog::sync_file)
+    check_and_sync_dir(dir, check, sync_file)
+}
+
+/// Creates `dir` with every missing directory above it, durably, using `sync`
+/// as the directory barrier. Always syncs all the parents: an attempt that was
+/// killed, or whose sync failed, leaves its directories behind for the next one
+/// to find.
+///
+/// A parent is synced before anything is created in it. One that this process
+/// can never sync (say, it may not read it) therefore holds nothing it created,
+/// and is left as it is when the next directory down exists.
+pub fn create_dirs_with(
+    dir: &Path,
+    sync: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported};
+    let mut children: Vec<&Path> = dir.ancestors().collect();
+    children.pop();
+    for child in children.into_iter().rev() {
+        let parent = match child.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let synced = sync(parent).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("syncing {}: {e}", parent.display()))
+        });
+        if !child.is_dir() {
+            synced?;
+            match std::fs::create_dir(child) {
+                Err(_) if child.is_dir() => {}
+                created => created?,
+            }
+            sync(parent)?;
+        } else if let Err(e) = synced
+            && !matches!(
+                e.kind(),
+                PermissionDenied | InvalidInput | Unsupported | ReadOnlyFilesystem
+            )
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Opens `dir` once and runs `check`, then `sync`, on that one handle: a path

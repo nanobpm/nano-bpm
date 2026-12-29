@@ -285,7 +285,7 @@ promoted survivor's log was in memory only. Both lost replicated work.
   asks the other replicas what they hold (`ReplicaLineage`, a cluster-only frame).
   It yields to a peer that leads or holds more, waits for one that is still reading
   its disk, and, if it holds nothing itself, refuses while a replica is silent.
-  The decision is the pure kernel `server/src/lineage_gate.rs`.
+  The decision is the pure kernel `server/crates/nano-server-raft/src/lineage_gate.rs`.
 - **Received, not applied.** `entries` counts what the member received of a sole
   voter's log, whether or not its engine has applied it: the dead leader may have
   acknowledged it. The chosen node applies all of it before it claims an epoch,

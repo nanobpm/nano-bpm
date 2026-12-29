@@ -1448,9 +1448,9 @@ impl RaftPartition {
     /// [`DeepthiHandle::lifecycle_enter`]), so retirement is just:
     ///
     /// 1. Shut the Raft core down (no new state-machine work is dispatched).
-    /// 2. Close the member's snapshot-receive gate (#4497): chunk writes run on
-    ///    the inbound RPC's task, not under the lifecycle lock, so a started
-    ///    write is drained and every later one is refused.
+    /// 2. Close the member's snapshot files (#4497, #4828): openraft receives and
+    ///    sends snapshots on tasks it does not join, outside the lifecycle lock,
+    ///    so a started read or write is drained and every later one is refused.
     /// 3. Take the engine's lifecycle lock EXCLUSIVE (steps 2 and 3 share the
     ///    [`RETIRE_DRAIN_BOUND`]). Acquiring it retires this member's epoch and
     ///    waits until no shared holder is in flight; any operation that starts
@@ -1474,8 +1474,8 @@ impl RaftPartition {
     /// [`retire`](Self::retire) with an explicit drain bound.
     ///
     /// Also closes the durable log (#4684): what it still deferred is flushed
-    /// and its background flusher joined, so the caller may move, replace or
-    /// reopen the member directory.
+    /// and its background flusher joined. No file in the member directory is open
+    /// afterwards (#4828), so the caller may move, replace or reopen it.
     pub async fn retire_within(
         &self,
         bound: std::time::Duration,
@@ -1497,10 +1497,10 @@ impl RaftPartition {
     ) -> std::io::Result<LifecycleExclusive> {
         self.orphan_stop.stop();
         self.raft.shutdown().await.ok();
-        let gate = self.sm_halt.receive_gate();
+        let gate = self.sm_halt.snapshot_gate();
         let drain = async {
-            // The chunk writes of a snapshot being received run on the RPC's
-            // task, outside the lifecycle lock: refuse and drain them first.
+            // Snapshots are received and sent on openraft's own tasks, outside
+            // the lifecycle lock: drain and close their files first.
             tokio::task::spawn_blocking(move || gate.close())
                 .await
                 .map_err(std::io::Error::other)?;
@@ -1568,6 +1568,13 @@ impl RaftPartition {
         self.log_flusher.as_ref().is_some_and(|f| f.is_stopped())
     }
 
+    /// TEST-ONLY (#4828): one more owner of the durable log, as a replication
+    /// task that outlives the shutdown is.
+    #[cfg(test)]
+    pub(super) fn log_owner_for_test(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.log_flusher.as_ref()?.owner_for_test()
+    }
+
     /// TEST-ONLY (#4497): arms a one-shot barrier this member's next snapshot
     /// install reaches after deserializing the body and before publishing it.
     /// [`crash`](Self::crash) releases a parked install into a refusal.
@@ -1586,10 +1593,10 @@ impl RaftPartition {
         self.sm_engine.lifecycle_epoch() != self.sm_epoch
     }
 
-    /// Test-only: the gate this member's snapshot-receive writes run under.
+    /// Test-only: the gate that owns this member's open snapshot files.
     #[cfg(test)]
-    pub(crate) fn receive_gate(&self) -> Arc<super::halt::ReceiveGate> {
-        self.sm_halt.receive_gate()
+    pub(crate) fn snapshot_gate(&self) -> Arc<super::halt::SnapshotGate> {
+        self.sm_halt.snapshot_gate()
     }
 
     /// Test-only: this member's snapshot directory (for the volatile-reclaim

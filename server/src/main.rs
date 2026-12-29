@@ -85,7 +85,6 @@ mod engine_forbidden;
 mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;
-mod lineage_gate;
 use engine_forbidden::{correlate_rejection, engine_problem, forwarded_problem};
 use handoff_requester::discard_member_dir;
 mod error_parity;
@@ -103,7 +102,6 @@ mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
 mod promotion_lineage_discovery;
-mod self_promotion;
 mod self_promotion_server;
 use mark_origin::{PromotionRegister, promotion_lineage};
 use promoted_projection::{
@@ -181,7 +179,9 @@ use http::StatusCode;
 // `crate::deepthi::…` / `crate::raft::…` path in this binary keeps resolving
 // unchanged. (The falcon wire frames live in `nano-falcon-protocol` and are
 // re-exported inside `falcon.rs` itself.)
-pub(crate) use nano_server_raft::{fence, peer, raft, raft_logstore, raft_net};
+pub(crate) use nano_server_raft::{
+    fence, lineage_gate, peer, raft, raft_logstore, raft_net, self_promotion,
+};
 use nano_server_runtime::command_admission::OVERLOADED_DETAIL;
 pub(crate) use nano_server_runtime::{
     backlog_cap, backpressure, cluster, cmd_profile, deepthi, drain_guard, partition, placement,
@@ -45612,7 +45612,9 @@ fn record_assigned_promotion_epoch(
         // A readable marker is not proof of durability: an earlier attempt may
         // have renamed it into place and then failed the directory sync. Re-run
         // that sync before reporting success (#3479 review).
-        return sync_marker_parent_dir(marker.and_then(Path::parent));
+        return nano_server_storage::marker_files::sync_marker_parent_dir(
+            marker.and_then(Path::parent),
+        );
     }
     match marker {
         Some(marker) => persist_promotion_formed_epoch(marker, target),
@@ -45624,9 +45626,7 @@ fn record_assigned_promotion_epoch(
 /// temp write + fsync + atomic rename + directory fsync.
 fn persist_promotion_formed_epoch(marker: &Path, epoch: u64) -> std::io::Result<()> {
     use std::io::Write as _;
-    if let Some(parent) = marker.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    nano_server_storage::marker_files::create_members_dir(marker)?;
     let mut tmp_name = marker.as_os_str().to_owned();
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
@@ -45636,7 +45636,7 @@ fn persist_promotion_formed_epoch(marker: &Path, epoch: u64) -> std::io::Result<
         file.sync_all()?;
     }
     std::fs::rename(&tmp, marker)?;
-    sync_marker_parent_dir(marker.parent())
+    nano_server_storage::marker_files::sync_marker_parent_dir(marker.parent())
 }
 
 /// The marker file that records a partition-0 Raft member directory as
@@ -45715,9 +45715,7 @@ fn write_deploy_raft_log_marker_staged(dir: &Path, rename: bool) -> std::io::Res
     if read_deploy_raft_log_marker(dir) == MarkerState::Valid {
         return Ok(());
     }
-    if let Some(parent) = marker.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    nano_server_storage::marker_files::create_members_dir(&marker)?;
     let tmp = deploy_raft_log_marker_tmp(dir);
     {
         let mut file = std::fs::File::create(&tmp)?;
@@ -45728,23 +45726,7 @@ fn write_deploy_raft_log_marker_staged(dir: &Path, rename: bool) -> std::io::Res
         return Ok(());
     }
     std::fs::rename(&tmp, &marker)?;
-    sync_marker_parent_dir(marker.parent())
-}
-
-/// Makes the marker's directory entry durable. On Unix this is a directory
-/// fsync, and a failure propagates (fail closed). Windows cannot flush a
-/// directory handle (`FlushFileBuffers` on one opened read-only returns
-/// `ERROR_ACCESS_DENIED`) and NTFS journals the entry with the file's own
-/// `sync_all`, so there it is a no-op: propagating that error would fence
-/// partition 0 on every Windows boot.
-fn sync_marker_parent_dir(parent: Option<&Path>) -> std::io::Result<()> {
-    #[cfg(unix)]
-    if let Some(parent) = parent {
-        std::fs::File::open(parent)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    let _ = parent;
-    Ok(())
+    nano_server_storage::marker_files::sync_marker_parent_dir(marker.parent())
 }
 
 /// The local partition whose durable journal holds this node's legacy
