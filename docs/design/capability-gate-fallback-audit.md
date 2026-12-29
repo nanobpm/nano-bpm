@@ -65,7 +65,10 @@ Resolved by https://github.com/nanobpm/nano-bpm/pull/4256 (cluster version
   activated. A non-replicated journal has no peer to agree with and always
   runs them, without the latch. `adhoc-terminated-tool-release-v1`
   (https://github.com/nanobpm/nano-bpm/issues/4761: a modification releases
-  the ad-hoc tools it terminates and registers those it activates) and
+  the ad-hoc tools it terminates and registers those it activates),
+  `event-subprocess-enclosing-compensation-v1`
+  (https://github.com/nanobpm/nano-bpm/issues/4798: a compensation throw in an
+  event sub-process also compensates the enclosing scope) and
   `listener-job-error-rejection-v1`
   (https://github.com/nanobpm/nano-bpm/issues/4839: a listener job cannot throw
   a BPMN error) work the same way, as does `adhoc-cancelled-end-listeners-v1`

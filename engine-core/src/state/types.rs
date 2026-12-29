@@ -1504,6 +1504,9 @@ pub struct CompensationSubscriptions {
     /// Scope -> element instances that recorded a subscription in it -> how
     /// many each recorded. Never holds an empty map or a zero.
     by_scope: BTreeMap<Key, BTreeMap<Key, usize>>,
+    /// Ad-hoc container -> how many of its execution paths recorded their scope
+    /// subscription in it (#4798). Never holds a zero.
+    adhoc_paths: BTreeMap<Key, usize>,
 }
 
 impl CompensationSubscriptions {
@@ -1515,12 +1518,16 @@ impl CompensationSubscriptions {
             .or_default()
             .entry(subscription.element_instance_key)
             .or_default() += 1;
+        if subscription.is_adhoc_path() {
+            *self.adhoc_paths.entry(subscription.scope).or_default() += 1;
+        }
         self.items.push(subscription);
     }
 
     /// Keeps only the subscriptions `keep` accepts, preserving order.
     pub fn retain(&mut self, mut keep: impl FnMut(&CompensationSubscription) -> bool) {
         let by_scope = &mut self.by_scope;
+        let adhoc_paths = &mut self.adhoc_paths;
         self.items.retain(|c| {
             let kept = keep(c);
             if !kept {
@@ -1535,6 +1542,14 @@ impl CompensationSubscriptions {
                         by_scope.remove(&c.scope);
                     }
                 }
+                if c.is_adhoc_path() {
+                    if let Some(n) = adhoc_paths.get_mut(&c.scope) {
+                        *n -= 1;
+                        if *n == 0 {
+                            adhoc_paths.remove(&c.scope);
+                        }
+                    }
+                }
             }
             kept
         });
@@ -1544,11 +1559,26 @@ impl CompensationSubscriptions {
     pub fn clear(&mut self) {
         self.items.clear();
         self.by_scope.clear();
+        self.adhoc_paths.clear();
     }
 
     /// Whether any subscription was recorded in `scope` (no scan).
     pub fn has_scope(&self, scope: Key) -> bool {
         self.by_scope.contains_key(&scope)
+    }
+
+    /// Whether an execution path of the ad-hoc container recorded its scope
+    /// subscription in it (no scan). Unlike [`Self::has_scope`], not true for
+    /// what an event sub-process of the container recorded there.
+    pub fn has_adhoc_path(&self, container: Key) -> bool {
+        self.adhoc_paths.contains_key(&container)
+    }
+
+    /// Whether the element instance has a subscription recorded in `scope`.
+    pub fn has_element_instance(&self, scope: Key, element_instance_key: Key) -> bool {
+        self.by_scope
+            .get(&scope)
+            .is_some_and(|r| r.contains_key(&element_instance_key))
     }
 
     /// Extends `scopes` with every scope nested in them that already completed:
@@ -1640,6 +1670,40 @@ mod compensation_subscriptions_tests {
                 .or_default() += 1;
         }
         assert_eq!(subs.by_scope, expected);
+        let mut paths: BTreeMap<Key, usize> = BTreeMap::new();
+        for c in subs.iter().filter(|c| c.is_adhoc_path()) {
+            *paths.entry(c.scope).or_default() += 1;
+        }
+        assert_eq!(subs.adhoc_paths, paths);
+    }
+
+    /// Only an ad-hoc path's scope subscription counts as a recorded path, not
+    /// that of another completed scope in the same container.
+    #[test]
+    fn adhoc_path_index_ignores_other_scope_subscriptions() {
+        let scope_sub = |key, element_id: &str| CompensationSubscription {
+            element_id: element_id.to_string(),
+            handler: String::new(),
+            scope_subscription: true,
+            ..sub(key, 1)
+        };
+        let path = crate::adhoc_inner_instance_id("host");
+        let mut subs: CompensationSubscriptions = vec![scope_sub(10, "esp")].into();
+        assert_index_consistent(&subs);
+        assert!(subs.has_scope(1) && !subs.has_adhoc_path(1));
+        subs.push(scope_sub(11, &path));
+        subs.push(scope_sub(12, &path));
+        for (gone, left) in [(11, true), (12, false)] {
+            assert!(subs.has_adhoc_path(1));
+            subs.retain(|c| c.element_instance_key != gone);
+            assert_index_consistent(&subs);
+            assert_eq!(subs.has_adhoc_path(1), left);
+        }
+        assert!(subs.has_scope(1));
+        subs.push(scope_sub(13, &path));
+        subs.clear();
+        assert_index_consistent(&subs);
+        assert!(!subs.has_adhoc_path(1));
     }
 
     #[test]
@@ -1744,6 +1808,17 @@ pub struct CompensationSubscription {
     /// unchanged through migration.
     #[cfg_attr(feature = "serde", serde(default))]
     pub multi_instance_body: Option<bool>,
+}
+
+impl CompensationSubscription {
+    /// Whether this is the scope subscription of an ad-hoc container's
+    /// execution path (#633), recorded in the container.
+    pub fn is_adhoc_path(&self) -> bool {
+        self.scope_subscription
+            && self
+                .element_id
+                .ends_with(crate::ADHOC_INNER_INSTANCE_ID_POSTFIX)
+    }
 }
 
 /// A compensation throw event's outstanding wait: the handler activities it

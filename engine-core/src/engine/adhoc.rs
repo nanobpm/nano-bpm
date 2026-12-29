@@ -4562,11 +4562,13 @@ impl Engine {
     /// The scope subscriptions of a completing container's finished execution
     /// paths (#633, Zeebe `AdHocSubProcessInnerInstanceProcessor`
     /// `createCompensationSubscription`): one per path that completed a
-    /// compensable activity, in the order the paths finished. Nothing can
-    /// trigger them before the container completes, so they are recorded only
-    /// then, all at once: call this only for the batch that emits the
-    /// container's `AdHocCompleted`, which removes the record read here. While
-    /// that is deferred (an incident, `end` listeners) the container can still
+    /// compensable activity, in the order the paths finished, without those
+    /// already sealed. Only a throw in an event sub-process of the container can
+    /// trigger them before the container completes, so a container that hosts
+    /// one seals each path as it ends (#4798, `seal_ended_adhoc_paths`). Any
+    /// other records them all at once: call this only for the batch that emits
+    /// the container's `AdHocCompleted`, which removes the record read here.
+    /// While that is deferred (an incident, `end` listeners) the container can still
     /// take new tools. An unfinished path is being cancelled and records
     /// none. The cost is the container's own paths, not the instance's
     /// compensation history.
@@ -4575,29 +4577,47 @@ impl Engine {
         instance_key: Key,
         container_key: Key,
     ) -> Vec<Event> {
+        self.adhoc_recent_path_seal_events(instance_key, container_key, usize::MAX)
+    }
+
+    /// [`Self::adhoc_path_seal_events`] of the paths among the container's
+    /// `recent` newest path ends, without reading the older ones: sealing each
+    /// path as it ends must not cost the container's whole history (#4798).
+    pub(super) fn adhoc_recent_path_seal_events(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        recent: usize,
+    ) -> Vec<Event> {
         let Some(instance) = self.state.instances.get(&instance_key) else {
             return Vec::new();
         };
         let Some(adhoc) = instance.adhoc_instances.get(&container_key) else {
             return Vec::new();
         };
-        if adhoc.path_ends.is_empty() {
-            return Vec::new();
-        }
-        let unfinished = self.adhoc_unfinished_paths(instance, adhoc, container_key);
         // Newest first, so a path is met at its last end.
         let mut seen: BTreeSet<Key> = BTreeSet::new();
         let mut finished: Vec<Key> = adhoc
             .path_ends
             .iter()
             .rev()
+            .take(recent)
             .copied()
             .filter(|root| {
+                #[cfg(test)]
+                PATH_END_VISITS.with(|c| c.set(c.get() + 1));
                 seen.insert(*root)
-                    && !unfinished.contains(root)
                     && instance.compensable.has_scope(*root)
+                    && !instance
+                        .compensable
+                        .has_element_instance(container_key, *root)
             })
             .collect();
+        if finished.is_empty() {
+            return Vec::new();
+        }
+        let unfinished = self.adhoc_unfinished_paths(instance, adhoc, container_key);
+        finished.retain(|root| !unfinished.contains(root));
         finished.reverse();
         finished
             .into_iter()
@@ -5133,6 +5153,12 @@ fn adhoc_tool_activation_events(
     }
     events.push(activated);
     events
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Path ends read to find unsealed paths (#4798), for the scaling test.
+    pub(super) static PATH_END_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The postfix Zeebe appends to an ad-hoc sub-process id to form its

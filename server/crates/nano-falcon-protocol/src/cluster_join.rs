@@ -315,6 +315,13 @@ pub const FEATURE_ADHOC_COMPLETION_WAIT: &str =
 /// latch; a non-replicated journal always releases them.
 pub const FEATURE_ADHOC_TERMINATED_TOOL_RELEASE: &str =
     nanobpmn_engine_core::ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY;
+/// A compensation throw without an `activityRef` in an event sub-process also
+/// compensates the scope around it (#4798), where a previous release
+/// compensates only the event sub-process, so replicas would journal different
+/// events. Activated like [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through
+/// the generic one-way latch; a non-replicated journal always does so.
+pub const FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION: &str =
+    nanobpmn_engine_core::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY;
 /// A BPMN error thrown from a listener job is rejected, and resolving the
 /// incident of one a previous release accepted creates the listener's job again
 /// (#4839). A previous release accepts the command and journals other events,
@@ -893,6 +900,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
     FEATURE_ADHOC_COMPLETION_WAIT,
     FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
+    FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION,
     FEATURE_LISTENER_JOB_ERROR_REJECTION,
     FEATURE_ADHOC_CANCELLED_END_LISTENERS,
     FEATURE_SIGNAL_OUTPUT_STAGING,

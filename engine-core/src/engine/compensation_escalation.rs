@@ -4,7 +4,7 @@
 //! a private `impl Engine` block. Pure movement of whole methods; no logic
 //! change.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{boundary, completion_step, Engine, Step};
 use crate::event::Event;
@@ -458,6 +458,7 @@ impl Engine {
         self.plan_compensation_fanout(
             instance_key,
             scopes.plan,
+            scopes.enclosing,
             activity_ref.as_deref(),
             &mut handlers,
             &mut handler_keys,
@@ -606,6 +607,237 @@ impl Engine {
     }
 }
 
+/// The capability (#4798) under which a compensation throw without an
+/// `activityRef` in an event sub-process also compensates the scope around the
+/// event sub-process. A replicated partition activates it only through the
+/// generic one-way latch (#4237), so every replica switches at the same applied
+/// entry. A host no other binary replicates runs it without the latch
+/// ([`Engine::set_event_subprocess_enclosing_compensation`]).
+pub const EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY: &str =
+    "event-subprocess-enclosing-compensation-v1";
+
+impl Engine {
+    /// Whether [`EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY`] is on, by
+    /// this host's choice or the partition's durable activation.
+    fn event_subprocess_enclosing_compensation_active(&self) -> bool {
+        self.event_subprocess_enclosing_compensation
+            || self
+                .state
+                .activated_capabilities
+                .contains(EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY)
+    }
+
+    /// The second scope a whole-scope throw running in `scope` compensates
+    /// (#4798, Zeebe `getCompensationScopeKeys`): the one around `scope`, when
+    /// `scope` is an event sub-process.
+    pub(super) fn compensation_enclosing_scope(
+        &self,
+        instance_key: Key,
+        scope: Key,
+    ) -> Option<Key> {
+        (self.event_subprocess_enclosing_compensation_active()
+            && self
+                .element_id_of_instance(instance_key, scope)
+                .is_some_and(|id| self.is_event_subprocess(instance_key, &id)))
+        .then(|| self.scope_of(instance_key, scope))
+    }
+
+    /// Before `step` runs: when it works on an element directly in an event
+    /// sub-process of an ad-hoc container, seals the container's finished
+    /// paths. One that ended before the capability was active is still unsealed
+    /// then. Any step counts, not only an activation: a throw's body also runs
+    /// when its listeners finish or its incident is resolved, and an activity
+    /// that completes must be recorded after the paths that ended before it.
+    ///
+    /// This reads the container's whole path history, so only for an event
+    /// sub-process with a throw that needs it, which reads the subscriptions
+    /// anyway.
+    pub(super) fn seal_adhoc_paths_before(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &VecDeque<Step>,
+        step: &Step,
+    ) {
+        if !self.event_subprocess_enclosing_compensation_active() {
+            return;
+        }
+        let Some(targets) = self.step_targets(step) else {
+            return;
+        };
+        let instance_key = targets.instance_key;
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return;
+        };
+        if instance.adhoc_instances.is_empty() {
+            return;
+        }
+        let Some(scope) = targets
+            .element_instance
+            .or(targets.owner)
+            .map(|key| self.scope_of(instance_key, key))
+            .or(targets.scope)
+        else {
+            return;
+        };
+        self.seal_adhoc_paths_around(log, queue, instance_key, scope);
+    }
+
+    /// Before the drain sweep, which completes a sub-process without a step,
+    /// completes one in `scope`: as [`Self::seal_adhoc_paths_before`], so that
+    /// the sub-process is recorded after the paths that ended before it. The
+    /// sweep only runs with no step queued.
+    pub(super) fn seal_adhoc_paths_before_sweep(
+        &mut self,
+        log: &mut Vec<Event>,
+        instance_key: Key,
+        scope: Key,
+    ) {
+        if self.event_subprocess_enclosing_compensation_active() {
+            self.seal_adhoc_paths_around(log, &VecDeque::new(), instance_key, scope);
+        }
+    }
+
+    /// Seals all finished paths of the ad-hoc container around `scope`, when
+    /// `scope` is an event sub-process with a throw that needs them.
+    fn seal_adhoc_paths_around(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &VecDeque<Step>,
+        instance_key: Key,
+        scope: Key,
+    ) {
+        let container_key = self.scope_of(instance_key, scope);
+        let in_container = self
+            .state
+            .instances
+            .get(&instance_key)
+            .is_some_and(|i| i.adhoc_instances.contains_key(&container_key));
+        if in_container && self.is_enclosing_compensating_event_subprocess(instance_key, scope) {
+            self.seal_adhoc_paths(log, queue, instance_key, container_key, usize::MAX);
+        }
+    }
+
+    /// Whether `scope` is an event sub-process with a compensation throw without
+    /// an `activityRef` directly in it.
+    fn is_enclosing_compensating_event_subprocess(&self, instance_key: Key, scope: Key) -> bool {
+        self.element_id_of_instance(instance_key, scope)
+            .filter(|id| self.is_event_subprocess(instance_key, id))
+            .zip(self.process_of_instance(instance_key))
+            .is_some_and(|(id, process)| {
+                process.elements.values().any(|e| {
+                    matches!(e.kind, ElementKind::CompensationThrowEvent)
+                        && e.parent.as_deref() == Some(id.as_str())
+                })
+            })
+    }
+
+    /// Seals the execution paths that ended in `log[*from..]` (#4798), in a
+    /// container that hosts an event sub-process, and moves `from` to the end:
+    /// Zeebe records a path's scope subscription when its inner instance
+    /// completes, so a throw in the event sub-process finds it. Any other
+    /// container's paths are only reachable once it completes, and are sealed
+    /// then (`adhoc_path_seal_events`).
+    pub(super) fn seal_ended_adhoc_paths(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &VecDeque<Step>,
+        from: &mut usize,
+    ) {
+        let start = std::mem::replace(from, log.len());
+        if !self.event_subprocess_enclosing_compensation_active() {
+            return;
+        }
+        // Per instance, how many element instances ended, which bounds how many
+        // path ends are new, and whether an inner instance completed.
+        let mut ended: BTreeMap<Key, (usize, bool)> = BTreeMap::new();
+        for event in log.iter().skip(start) {
+            let (instance_key, inner_completed) = match event {
+                Event::ElementCompleted {
+                    instance_key,
+                    element_id,
+                    ..
+                } => (
+                    *instance_key,
+                    element_id.ends_with(super::ADHOC_INNER_INSTANCE_ID_POSTFIX),
+                ),
+                Event::ElementTerminated { instance_key, .. } => (*instance_key, false),
+                _ => continue,
+            };
+            let entry = ended.entry(instance_key).or_default();
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 |= inner_completed;
+        }
+        for (instance_key, (recent, inner_completed)) in ended {
+            if !inner_completed {
+                continue;
+            }
+            let containers: Vec<Key> = self
+                .state
+                .instances
+                .get(&instance_key)
+                .map(|i| i.adhoc_instances.keys().copied().collect())
+                .unwrap_or_default();
+            for container_key in containers {
+                if self.adhoc_hosts_event_subprocess(instance_key, container_key) {
+                    self.seal_adhoc_paths(log, queue, instance_key, container_key, recent);
+                }
+            }
+        }
+        *from = log.len();
+    }
+
+    /// Records the scope subscriptions of the finished, unsealed paths among the
+    /// container's `recent` newest path ends.
+    ///
+    /// Paths that ended before the capability was active are unsealed and may
+    /// be older than `recent`, and must be recorded first. They exist only
+    /// while the container has no path recorded: recording the first one
+    /// records them all. So that one reads the whole history, and later ones
+    /// only `recent`, until a throw has taken every path. A subscription of
+    /// another event sub-process in the container says nothing about paths.
+    fn seal_adhoc_paths(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &VecDeque<Step>,
+        instance_key: Key,
+        container_key: Key,
+        recent: usize,
+    ) {
+        let mut seals = self.finished_path_seals(queue, instance_key, container_key, recent);
+        let caught_up = self
+            .state
+            .instances
+            .get(&instance_key)
+            .is_some_and(|i| i.compensable.has_adhoc_path(container_key));
+        if !seals.is_empty() && !caught_up && recent < usize::MAX {
+            seals = self.finished_path_seals(queue, instance_key, container_key, usize::MAX);
+        }
+        for event in seals {
+            self.emit(log, event);
+        }
+    }
+
+    /// [`Self::adhoc_recent_path_seal_events`] without the paths whose next
+    /// tool is still queued: those have not finished.
+    fn finished_path_seals(
+        &self,
+        queue: &VecDeque<Step>,
+        instance_key: Key,
+        container_key: Key,
+        recent: usize,
+    ) -> Vec<Event> {
+        let mut seals = self.adhoc_recent_path_seal_events(instance_key, container_key, recent);
+        seals.retain(|event| {
+            !matches!(event, Event::CompensationSubscriptionCreated {
+                    element_instance_key, ..
+                } if queue.iter().any(|s| matches!(s, Step::ActivateAdHocTool {
+                    path_root: Some(root), ..
+                } if *root == *element_instance_key)))
+        });
+        seals
+    }
+}
+
 /// The scopes a compensation throw works in. They coincide for an ordinary
 /// throw; a throw targeting its event sub-process's enclosing scope, and one
 /// run as an ad-hoc tool (#633), differ.
@@ -615,6 +847,9 @@ pub(super) struct CompensationScopes {
     pub(super) wait: Key,
     /// The scope whose subscriptions are triggered.
     pub(super) plan: Key,
+    /// The scope around the throw's event sub-process, whose subscriptions are
+    /// triggered as well, in one creation order with those of `plan` (#4798).
+    pub(super) enclosing: Option<Key>,
     /// The live scope the boundaries and handlers run in.
     pub(super) run: Key,
 }
