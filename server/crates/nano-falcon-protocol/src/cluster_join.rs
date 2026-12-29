@@ -675,6 +675,10 @@ pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
 /// leader-durable node asks before it leads; a peer that does not advertise
 /// it counts as one that did not answer.
 pub const FEATURE_REPLICA_LINEAGE: &str = "replica-lineage-v1";
+/// The layout group (#4714, ADR 0076): this binary answers the intra-cluster
+/// `LayoutGroup` frame. While a member does not advertise it, a fresh cluster
+/// does not form the group; the partitions run as before.
+pub const FEATURE_LAYOUT_GROUP: &str = "layout-group-v1";
 /// Confirmed leadership hand-off (#3479 review): this binary, as the
 /// returning owner, sends the intra-cluster `HandoffReserved` frame once it
 /// has durably reserved the hand-off promotion epoch, and, as the incumbent,
@@ -850,6 +854,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
+    FEATURE_LAYOUT_GROUP,
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
     FEATURE_HANDOFF_RESERVATION,
