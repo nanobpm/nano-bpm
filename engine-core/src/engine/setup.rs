@@ -86,6 +86,8 @@ impl Engine {
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
             track_dirty_vars: false,
+            track_ended_vars: false,
+            ended_vars: Vec::new(),
             retire_cursor: 0,
             dirty_vars: BTreeSet::new(),
             forgotten_vars: BTreeSet::new(),
@@ -1417,6 +1419,8 @@ impl Engine {
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
             track_dirty_vars: false,
+            track_ended_vars: false,
+            ended_vars: Vec::new(),
             retire_cursor: 0,
             dirty_vars: BTreeSet::new(),
             forgotten_vars: BTreeSet::new(),

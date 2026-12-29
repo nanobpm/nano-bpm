@@ -743,32 +743,41 @@ impl ServerImpl {
     /// The engine actor whose replicated state serves cluster-wide reads
     /// (cluster variables, identity, deployed definitions): the authoritative
     /// partition 0 when owned or replicated here, else any owned partition
-    /// (each holds the fanned-out copy), else a lazily built partition-0
-    /// Raft replica. An
-    /// observer (ADR 0072) owns no partition, so it always lands on the
+    /// (each holds the fanned-out copy), else the Raft replica of the
+    /// [lowest hosted partition](Self::lowest_raft_partition). An
+    /// observer (ADR 0072) owns no partition, so it always lands on a
     /// replica; during its boot window the replica may not be built yet, so
     /// this retries (building it lazily) instead of indexing an empty owned
     /// set. The single canonical resolver: never index `engine.all()[0]`.
     pub(crate) async fn state_read_handle(&self) -> DeepthiHandle {
         let mut warned = false;
         loop {
-            if let Some(h) = self.engine_handle_for(0) {
+            if self.engine.all().is_empty() {
+                let hosted = self.lowest_raft_partition();
+                if let Some(h) = self.replica_engine_for(hosted).await {
+                    return h;
+                }
+            } else if let Some(h) = self.engine_handle_for(0) {
                 return h;
-            }
-            if let Some(h) = self.engine.all().first() {
+            } else if let Some(h) = self.engine.all().first() {
                 return h.clone();
             }
-            if let Some(h) = self.replica_engine_for(0).await {
-                return h;
-            }
             if !warned {
-                tracing::warn!(
-                    "cluster-wide read waiting for the partition-0 replica engine (boot window)"
-                );
+                tracing::warn!("cluster-wide read waiting for a replica engine (boot window)");
                 warned = true;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+    }
+
+    /// The lowest partition with a Raft member on this node; 0 while none is
+    /// registered yet (boot). Asks the registry, not `raft_replicas`: a replica
+    /// built for a partition this node does not host is fed by no log and stays
+    /// empty (#4716).
+    fn lowest_raft_partition(&self) -> u64 {
+        (0..self.engine.topology().num_partitions)
+            .find(|&p| self.raft.get(p).is_some())
+            .unwrap_or(0)
     }
 
     /// The cluster-wide process-definition metadata for statistics responses
@@ -3170,10 +3179,11 @@ impl ServerImpl {
         store: Arc<ReadModel>,
         topology: cluster::Topology,
     ) -> Self {
-        // An observer (ADR 0072) owns no partition, so it runs with no local
-        // journal: its engines are the Raft replica engines it hosts.
+        // A cluster member may own no partition: an observer (ADR 0072), or a
+        // voter that only follows (ADR 0076). It runs with no local journal: its
+        // engines are the Raft replica engines it hosts.
         assert!(
-            !journals.is_empty() || topology.is_local_observer(),
+            !journals.is_empty() || !topology.is_single_node(),
             "at least one partition is required"
         );
         // Teach every owned partition the cluster-wide partition count so the
@@ -10439,8 +10449,14 @@ impl ServerImpl {
         // 200 with the instance key and processCompleted=false (a deliberate
         // deviation from Camunda's 504, so callers can poll by key).
         let (variables_out, process_completed) = if await_completion {
-            self.await_process_completion(instance_key, fetch_variables, request_timeout)
-                .await
+            // Not replicated: this node's own shard shows the end.
+            self.await_process_completion(
+                instance_key,
+                fetch_variables,
+                request_timeout,
+                HeldEnds::default(),
+            )
+            .await
         } else {
             (std::collections::HashMap::new(), sync_completed)
         };
@@ -10459,85 +10475,6 @@ impl ServerImpl {
             process_completed,
         );
         Ok(Resp::Status200_TheProcessInstanceWasCreated(result))
-    }
-
-    /// Waits for a created instance to reach a terminal state, returning its
-    /// root-scope variables (filtered by `fetch_variables` when non-empty) and
-    /// whether it completed. Never holds the engine lock: it observes the read
-    /// model and is woken by the exporter via `instances_changed`. On timeout it
-    /// returns `(empty, false)` — the caller still gets a 200 with the key.
-    async fn await_process_completion(
-        &self,
-        instance_key: nanobpmn_engine_core::Key,
-        fetch_variables: Option<&Vec<String>>,
-        request_timeout: Option<i64>,
-    ) -> (std::collections::HashMap<String, types::Object>, bool) {
-        // requestTimeout is in ms; 0 / absent / negative => server default.
-        let timeout_ms = match request_timeout {
-            Some(ms) if ms > 0 => ms as u64,
-            _ => DEFAULT_AWAIT_COMPLETION_TIMEOUT_MS,
-        };
-
-        let wait = async {
-            loop {
-                // Register the wake intent *before* reading, so a completion that
-                // lands between the read and the await is not lost.
-                let notified = self.instances_changed.notified();
-                if let Some(row) = self.store.process_instance(instance_key) {
-                    match row.state {
-                        ProcessInstanceState::Completed => return true,
-                        // Terminated/canceled instances never complete; stop
-                        // waiting and report not-completed. A `Terminating`
-                        // instance (a canceling task-listener chain draining) is
-                        // on its way to `Terminated`, so it won't complete either.
-                        ProcessInstanceState::Terminated | ProcessInstanceState::Terminating => {
-                            return false;
-                        }
-                        // A suspended instance is still in-flight — it may resume
-                        // and complete later — so keep waiting, exactly as Active.
-                        ProcessInstanceState::Active | ProcessInstanceState::Suspended => {}
-                    }
-                }
-                notified.await;
-            }
-        };
-
-        let completed = matches!(
-            tokio::time::timeout(Duration::from_millis(timeout_ms), wait).await,
-            Ok(true)
-        );
-
-        let variables = if completed {
-            self.root_scope_variables(instance_key, fetch_variables)
-        } else {
-            std::collections::HashMap::new()
-        };
-        (variables, completed)
-    }
-
-    /// Builds the root-scope variable map for an instance from the read model,
-    /// optionally restricted to the names in `fetch_variables` (when non-empty).
-    fn root_scope_variables(
-        &self,
-        instance_key: nanobpmn_engine_core::Key,
-        fetch_variables: Option<&Vec<String>>,
-    ) -> std::collections::HashMap<String, types::Object> {
-        let wanted: Option<std::collections::HashSet<&str>> = match fetch_variables {
-            Some(names) if !names.is_empty() => Some(names.iter().map(String::as_str).collect()),
-            _ => None,
-        };
-        self.store
-            .instance_variables(instance_key)
-            .into_iter()
-            // Only the root scope (scope == the instance itself) is "visible in
-            // the root scope" per the API contract.
-            .filter(|v| v.scope_key == instance_key)
-            .filter(|v| wanted.as_ref().is_none_or(|w| w.contains(v.name.as_str())))
-            .map(|v| {
-                let value = serde_json::from_str(&v.value).unwrap_or(serde_json::Value::Null);
-                (v.name, types::Object(value))
-            })
-            .collect()
     }
 
     /// `POST /v2/process-instances/{processInstanceKey}/cancellation` — cancel a
@@ -15253,12 +15190,22 @@ impl ServerImpl {
         T: CreateOutcome + Send + 'static,
         E: From<(u16, String)> + Send + 'static,
     {
-        let engine = self.engine.for_create().clone();
+        // A node that owns no partition has no actor to create on: placement sends
+        // its creates to an owner, and only a cluster that refused them all
+        // falls through to here (#4716).
+        let Some(engine) = self.engine.try_for_create().cloned() else {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(Err(E::from((
+                503,
+                "this node owns no partition and no owner accepted the create; retry".to_string(),
+            ))));
+            return rx;
+        };
         self.submit_create_detached_on(accounting, engine, apply, operation_reference)
     }
 
     /// [`Self::submit_create_detached`] onto a caller-chosen create actor.
-    /// Production picks the actor via `for_create()` (round-robin); the
+    /// Production picks the actor via `try_for_create()` (round-robin); the
     /// partition-pinned form exists so a test can park a barrier on the SAME
     /// partition the create will land on, deterministically ordering the create
     /// behind the barrier on that actor's queue.
@@ -15595,12 +15542,27 @@ impl ServerImpl {
         self.remote_owner_of(key)
     }
 
-    /// Remote node ids this gateway forwards to (every peer that owns at least one
-    /// partition this node does not). Empty on a single-node cluster, so the
-    /// dispatcher's job-aggregation fan-out is a no-op and the hot path is
-    /// byte-identical to the pre-cluster build.
-    pub(crate) fn peer_nodes(&self) -> Vec<u32> {
-        self.engine.peer_nodes()
+    /// The peers this gateway asks for jobs: every peer that owns a partition,
+    /// and every peer that may lead one (#4716). A partition is led by a voter
+    /// that owns none once its owner is gone, and then only that voter hands
+    /// out its jobs. A partition with no member here has no leader known here,
+    /// so all its voters are asked. Empty on a single-node cluster, so the
+    /// dispatcher's job-aggregation fan-out is a no-op there.
+    pub(crate) fn job_peers(&self) -> Vec<u32> {
+        let topology = self.engine.topology();
+        let mut nodes = self.engine.peer_nodes();
+        if self.raft_replicated() {
+            for p in 0..topology.num_partitions {
+                match self.raft.get(p) {
+                    Some(_) => nodes.push(self.partition_write_node(p)),
+                    None => nodes.extend(topology.replicas_of(p)),
+                }
+            }
+            nodes.retain(|&n| n != topology.node_id);
+            nodes.sort_unstable();
+            nodes.dedup();
+        }
+        nodes
     }
 
     /// Acquires the uplink to peer `node`, mapping a connect failure to its canonical `PeerError::http_status` (503, #1931).
@@ -16475,6 +16437,7 @@ impl ServerImpl {
         // instance would not survive this node's failure. Route it through the
         // shared Raft create core (durability is awaited inside the propose, so
         // the returned commit is already ready).
+        let held = self.hold_instance_ends(await_completion);
         let (process_id, created) = if self.raft_replicated() {
             let (process_id, version, definition_key, instance_key, sync_completed, routable) =
                 self.raft_create_core(
@@ -16559,8 +16522,13 @@ impl ServerImpl {
         // correlates.
         self.signal_jobs_available();
         let (variables_out, process_completed) = if await_completion {
-            self.await_process_completion(instance_key, fetch_variables.as_ref(), request_timeout)
-                .await
+            self.await_process_completion(
+                instance_key,
+                fetch_variables.as_ref(),
+                request_timeout,
+                held,
+            )
+            .await
         } else {
             (std::collections::HashMap::new(), sync_completed)
         };
@@ -16790,7 +16758,13 @@ impl ServerImpl {
     fn next_create_placement_weighted(&self, tried: &[u32]) -> Option<u32> {
         let n = self.engine.partition_count();
         if n <= 1 {
-            return None;
+            // One partition leaves nothing to weigh. Under Raft the local path
+            // finds its leader; without it, the owner takes the create (#4716).
+            return if self.raft_replicated() {
+                None
+            } else {
+                self.engine.next_create_placement_avoiding(tried)
+            };
         }
         let owners: Vec<Option<u32>> = (0..n as u64).map(|p| self.create_target_of(p)).collect();
         let local_weight = crate::placement::placement_weight(self.create_load_index());
@@ -25907,13 +25881,16 @@ impl ServerImpl {
         })
     }
 
-    /// ADR 0072 (#3620): an observer owns no read-model shard, so definition
+    /// A node that owns no partition has no read-model shard, so definition
     /// reads (process/decision definition search, get-by-key, XML) would see
-    /// nothing. Every second, project the deployments its partition-0 replica
-    /// engine holds (delivered through the Raft log like on every member) into
-    /// the read model's definition mirror. No-op on a voting node.
-    fn spawn_observer_definition_mirror(&self) {
-        if !self.engine.topology().is_local_observer() {
+    /// nothing: an observer (ADR 0072, #3620), and a voter that is the
+    /// preferred leader of no partition (ADR 0076, #4716). Every second,
+    /// project the deployments its replica engine of the lowest hosted partition
+    /// holds (every partition's Raft log carries every deployment, and a voter
+    /// may not host partition 0) into the read model's definition mirror. No-op
+    /// on a node that owns a partition.
+    fn spawn_definition_mirror(&self) {
+        if !self.engine.topology().local_partitions().is_empty() {
             return;
         }
         let server = self.clone();
@@ -25926,10 +25903,10 @@ impl ServerImpl {
         });
     }
 
-    /// One pass of [`Self::spawn_observer_definition_mirror`]: rebuilds the
+    /// One pass of [`Self::spawn_definition_mirror`]: rebuilds the
     /// mirror when the replica's deployment set differs from `last`.
     async fn sync_observer_definition_mirror(&self, last: &mut Option<u64>) {
-        let Some(handle) = self.engine_handle_for(0) else {
+        let Some(handle) = self.engine_handle_for(self.lowest_raft_partition()) else {
             return;
         };
         // Only the cheap token is computed on the engine actor unless it moved,
@@ -33101,6 +33078,7 @@ impl ServerImpl {
                 .await;
         }
 
+        let held = self.hold_instance_ends(await_completion);
         let core = self
             .raft_create_core(
                 by_id.clone(),
@@ -33118,6 +33096,8 @@ impl ServerImpl {
                 // Stale leadership / leads-nothing-now: forward to the current
                 // leader rather than surface a retryable error.
                 Err(e) if Self::create_should_forward(&e) => {
+                    // The leader waits for the end, not this node.
+                    drop(held);
                     if !CreatePlacement::Cluster.pinned_to(by_version).may_forward() {
                         return version_pinned_unplaceable();
                     }
@@ -33160,8 +33140,13 @@ impl ServerImpl {
         self.signal_jobs_available();
 
         let (variables_out, process_completed) = if await_completion {
-            self.await_process_completion(instance_key, fetch_variables.as_ref(), request_timeout)
-                .await
+            self.await_process_completion(
+                instance_key,
+                fetch_variables.as_ref(),
+                request_timeout,
+                held,
+            )
+            .await
         } else {
             (std::collections::HashMap::new(), sync_completed)
         };
@@ -34580,8 +34565,9 @@ impl ServerImpl {
         instance_key: nanobpmn_engine_core::Key,
         fetch_variables: Option<&Vec<String>>,
         request_timeout: Option<i64>,
+        held: HeldEnds,
     ) -> (std::collections::HashMap<String, types::Object>, bool) {
-        self.await_process_completion(instance_key, fetch_variables, request_timeout)
+        self.await_process_completion(instance_key, fetch_variables, request_timeout, held)
             .await
     }
 
@@ -41622,7 +41608,8 @@ fn voters_without_observers(
 /// The cluster this node starts in: from its stored layout, or from the settings
 /// when it has none. Refuses to start on settings that are invalid or that must
 /// match the layout, and on observers without Raft: an observer is a Raft
-/// learner, so without Raft it would receive nothing.
+/// learner, so without Raft it would receive nothing. Also refuses a node that
+/// would hold no partition.
 fn cluster_or_refuse() -> layout_group::Resolved {
     let resolved = layout_group::resolve_from_env().unwrap_or_else(|e| refuse_to_start(&e));
     for difference in &resolved.differences {
@@ -41632,6 +41619,9 @@ fn cluster_or_refuse() -> layout_group::Resolved {
         refuse_to_start(
             &"NANOBPMN_OBSERVERS requires Raft replication (NANOBPMN_RAFT=1): an observer is a Raft learner",
         );
+    }
+    if let Err(e) = resolved.topology.check_holds_a_partition(raft_enabled()) {
+        refuse_to_start(&e);
     }
     resolved
 }
@@ -42963,12 +42953,6 @@ async fn main() {
                 // are reached by forwarding (handled by the routing seam), not
                 // replayed here.
                 let owned = topology.local_partitions();
-                assert!(
-                    !owned.is_empty() || topology.is_local_observer(),
-                    "clustered node {} owns no partitions (NANOBPMN_PARTITIONS={} must exceed node count, or fix NANOBPMN_NODE_ID)",
-                    topology.node_id,
-                    partitions,
-                );
                 if seglog::segmented_enabled() {
                     // Bounded-disk segmented clustered path: like the single-node
                     // multi-partition path, but this node owns only a SUBSET of
@@ -43720,7 +43704,7 @@ async fn main() {
     // in every other configuration (single node / RF=1 / quorum mode).
     server.spawn_leader_durable_recovery();
     server.spawn_observer_learner_reconcile();
-    server.spawn_observer_definition_mirror();
+    server.spawn_definition_mirror();
     server.spawn_deployment_log_reconciler();
     server.spawn_distribution_resumer();
     match engine_enforcement::resolve_setting(
@@ -46239,6 +46223,8 @@ mod provisioning_endpoint_tests;
 #[cfg(test)]
 mod no_direct_engine_apply_guard;
 
+mod await_completion;
+use await_completion::HeldEnds;
 #[cfg(test)]
 mod bare_spawn_caller_guard;
 
