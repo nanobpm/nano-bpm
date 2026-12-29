@@ -35,7 +35,7 @@ Placement is computed, not stored. `Topology::owner_of` (`server/crates/nano-ser
 - Editing the node list moves the owners of existing partitions, with no handover.
 - A clustered node that owned no partition panicked at startup unless it was an observer, so one partition could not
   have three voters. Fixed in slice 1 ([#4716](https://github.com/nanobpm/nano-bpm/issues/4716)): such a voter starts
-  and follows every partition it holds.
+  and follows every partition it holds. A node that would hold none still refuses to start.
 - "Owner" means three things: the preferred leader, the node that forms the Raft group, and the only node with a
   searchable copy. `read_route` therefore sends by-key reads to the owner even when another node leads, and they fail
   while it is down.

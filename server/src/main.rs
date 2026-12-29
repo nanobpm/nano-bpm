@@ -41608,7 +41608,8 @@ fn voters_without_observers(
 /// The cluster this node starts in: from its stored layout, or from the settings
 /// when it has none. Refuses to start on settings that are invalid or that must
 /// match the layout, and on observers without Raft: an observer is a Raft
-/// learner, so without Raft it would receive nothing.
+/// learner, so without Raft it would receive nothing. Also refuses a node that
+/// would hold no partition.
 fn cluster_or_refuse() -> layout_group::Resolved {
     let resolved = layout_group::resolve_from_env().unwrap_or_else(|e| refuse_to_start(&e));
     for difference in &resolved.differences {
@@ -41618,6 +41619,9 @@ fn cluster_or_refuse() -> layout_group::Resolved {
         refuse_to_start(
             &"NANOBPMN_OBSERVERS requires Raft replication (NANOBPMN_RAFT=1): an observer is a Raft learner",
         );
+    }
+    if let Err(e) = resolved.topology.check_holds_a_partition(raft_enabled()) {
+        refuse_to_start(&e);
     }
     resolved
 }

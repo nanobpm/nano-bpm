@@ -100,8 +100,8 @@ impl ServerImpl {
     }
 
     /// Resolves once `instance_key` ended. Never holds an engine lock. A replica
-    /// that shows it running is trusted for `patience`, then the preferred leader
-    /// is asked as well.
+    /// that shows it running, or whose engine does not answer, is given `patience`,
+    /// then the preferred leader is asked as well.
     async fn instance_end(
         &self,
         instance_key: Key,
@@ -137,18 +137,23 @@ impl ServerImpl {
             // Re-registered on every pass: the replica may have been rebuilt. A
             // busy engine keeps the earlier registration, and an end that already
             // reached it carries over.
+            // Registering and waiting share `patience`: a stalled engine must not
+            // use up the time to ask the preferred leader.
+            let ask_at = tokio::time::Instant::now() + patience;
             if let Some(part) = self.raft.get(p)
-                && let Ok(fresh) =
+                && let Ok(Ok(fresh)) = tokio::time::timeout_at(
+                    ask_at,
                     crate::replica_read::bounded_engine_turn(part.sm_engine(), move |journal| {
                         journal.watch_ended(instance_key)
-                    })
-                    .await
+                    }),
+                )
+                .await
             {
                 watch = Some(fresh.succeeding(watch.take()));
                 held.0.clear();
             }
             let forgotten = if let Some(current) = watch.as_mut().filter(|w| w.resident()) {
-                match tokio::time::timeout(patience, current.ended()).await {
+                match tokio::time::timeout_at(ask_at, current.ended()).await {
                     Ok(Some(ended)) => match InstanceEnd::of(ended) {
                         Some(end) => return end,
                         None => true,

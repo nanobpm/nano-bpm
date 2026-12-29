@@ -61,5 +61,29 @@ async fn an_await_on_a_stalled_replica_asks_the_preferred_leader() {
             Some(&serde_json::json!(7))
         );
     }
+
+    // An engine that is busy for the whole wait does not use up the time to ask.
+    let (started, busy) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let engine = stalled.sm_engine().clone();
+    let blocked = tokio::spawn(async move {
+        engine
+            .with(move |_| {
+                let _ = started.send(());
+                let _ = released.recv();
+            })
+            .await;
+    });
+    busy.await.expect("the engine is busy");
+    let (variables, completed) = n2
+        .await_process_completion(key, None, Some(1_500), HeldEnds::default())
+        .await;
+    drop(release);
+    blocked.await.expect("the engine is released");
+    assert!(completed, "asked while the engine is busy");
+    assert_eq!(
+        variables.get("x").map(|x| &x.0),
+        Some(&serde_json::json!(7))
+    );
     parity_shutdown(nodes, serve).await;
 }

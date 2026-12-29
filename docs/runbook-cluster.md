@@ -128,6 +128,9 @@ Two other views are easy to misread:
   end is asked for, the await times out with `processCompleted: false`: ask again
   once the preferred leader is back. A node without a copy of the instance's
   partition asks the preferred leader, and the other copies while that is down.
+- A node that would hold no copy of any partition refuses to start, because nothing
+  would ever reach it. With one partition and `NANOBPMN_RF=3`, that is every voting
+  node after the third. Without Raft, a node must own a partition.
 
 ## Take one node down and up
 

@@ -518,6 +518,24 @@ fn a_voter_without_partition_0_finds_definitions() {
     );
 }
 
+/// Four voters, one partition, RF=3: node 3 would hold no partition. Nothing would
+/// ever reach it, so its definition searches would stay empty.
+#[test]
+fn a_voter_that_would_hold_no_partition_refuses_to_start() {
+    let env = [
+        ("NANOBPMN_REPLICATION", "quorum".to_string()),
+        ("NANOBPMN_RF", "3".to_string()),
+    ];
+    let mut c = Cluster::new::<4>(1, &env);
+    c.start(3);
+    wait_for("node 3 to exit", Duration::from_secs(60), || {
+        let guard = c.members[3].guard.as_mut().unwrap();
+        guard.exited().is_some_and(|status| !status.success())
+    });
+    let log = c.members[3].log_tail(40);
+    assert!(log.contains("node 3 would hold no partition"), "{log}");
+}
+
 /// Node 3 holds no replica of partition 0, so it asks that partition's members,
 /// with and without the preferred leader.
 #[test]
