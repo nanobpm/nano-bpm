@@ -124,7 +124,8 @@ Two other views are easy to misread:
   preferred leader. It keeps about 64 MiB of unprojected ends per partition. If the
   preferred leader stays away for longer than that covers, or is down when an older
   end is asked for, the await times out with `processCompleted: false`: ask again
-  once the preferred leader is back.
+  once the preferred leader is back. A node without a copy of the instance's
+  partition asks the preferred leader, and the other copies while that is down.
 
 ## Take one node down and up
 

@@ -5,7 +5,9 @@
 //! that shard. A member that has none, e.g. a voter that took the partition
 //! over from its preferred leader (#4716), observes its replica engine. An end
 //! the replica no longer knows is recovered from the preferred leader's read
-//! model: the replica keeps an end until that has projected it.
+//! model: the replica keeps an end until that has projected it. A member
+//! without a replica of the partition asks the preferred leader too, and the
+//! other replicas while that does not answer.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -132,11 +134,7 @@ impl ServerImpl {
                 watch = Some(fresh.succeeding(watch.take()));
                 held.0.clear();
             }
-            let Some(current) = watch.as_mut() else {
-                tokio::time::sleep(RECHECK).await;
-                continue;
-            };
-            let forgotten = if current.resident() {
+            let forgotten = if let Some(current) = watch.as_mut().filter(|w| w.resident()) {
                 match tokio::time::timeout(RECHECK, current.ended()).await {
                     Ok(Some(ended)) => match InstanceEnd::of(ended) {
                         Some(end) => return end,
@@ -154,10 +152,11 @@ impl ServerImpl {
             if !forgotten {
                 continue;
             }
-            // Not applied here yet, retired, or ended with variables that are no
-            // longer kept: recover the end, but take one that arrives meanwhile.
+            // No replica here, not applied here yet, retired, or ended with
+            // variables that are no longer kept: recover the end, but take one
+            // that arrives meanwhile.
             let recovery = async {
-                if let Some(end) = self.end_from_owner(instance_key).await {
+                if let Some(end) = self.end_from_peers(instance_key).await {
                     return end;
                 }
                 tokio::time::sleep(RECHECK).await;
@@ -182,44 +181,84 @@ impl ServerImpl {
         }
     }
 
-    /// The end of `instance_key` from the read model of its partition's
-    /// preferred leader. `None` when that does not show an end or does not answer.
-    async fn end_from_owner(&self, instance_key: Key) -> Option<InstanceEnd> {
+    /// The end of `instance_key` from the other members of its partition. `None`
+    /// when none of them shows one.
+    async fn end_from_peers(&self, instance_key: Key) -> Option<InstanceEnd> {
         let owner = self.remote_owner_of(instance_key)?;
+        match self.end_from_owner(owner, instance_key).await {
+            Some(InstanceEnd::Unknown) => return None,
+            Some(end) => return Some(end),
+            None => {}
+        }
+        let p = partition_of(instance_key);
+        // A replica here keeps the same ends as the others. Asking them only
+        // without one also keeps two members from asking each other.
+        if self.raft.get(p).is_some() {
+            return None;
+        }
+        let topology = self.engine.topology();
+        for node in topology.replicas_of(p) {
+            if node == owner || node == topology.node_id {
+                continue;
+            }
+            let ask = async {
+                let link = self.peer_link(node).await.ok()?;
+                Self::completion_from(&link, instance_key).await
+            };
+            if let Ok(Some(end)) = tokio::time::timeout(OWNER_ANSWER, ask).await {
+                return Some(end);
+            }
+        }
+        None
+    }
+
+    /// What the read model of the partition's preferred leader shows:
+    /// `Unknown` when it answers but shows no end, `None` when it does not
+    /// answer.
+    async fn end_from_owner(&self, owner: u32, instance_key: Key) -> Option<InstanceEnd> {
         let ask = async {
             let link = self.peer_link(owner).await.ok()?;
             let row = link
                 .get_by_key(crate::falcon::ReadKind::ProcessInstance, instance_key)
                 .await
-                .ok()
-                .filter(|r| r.status == 200)?
-                .body?;
+                .ok()?;
+            if row.status == 404 {
+                return Some(InstanceEnd::Unknown);
+            }
+            let row = Some(row).filter(|r| r.status == 200)?.body?;
             match row.get("state")?.as_str()? {
-                "TERMINATED" => return Some(InstanceEnd::NotCompleted),
-                "COMPLETED" => {}
-                _ => return None,
+                "TERMINATED" => Some(InstanceEnd::NotCompleted),
+                // It already ended there, so this is answered at once.
+                "COMPLETED" => Self::completion_from(&link, instance_key).await,
+                _ => Some(InstanceEnd::Unknown),
             }
-            // It already ended there, so this is answered at once.
-            let answer = link
-                .request_within(OWNER_ANSWER, |corr| {
-                    crate::falcon::ClientFrame::AwaitInstance {
-                        corr,
-                        process_instance_key: instance_key.to_string(),
-                        fetch_variables: None,
-                        request_timeout: Some(OWNER_ANSWER.as_millis() as i64),
-                    }
-                })
-                .await
-                .ok()
-                .filter(|r| r.status == 200)?
-                .body?;
-            if answer.get("processCompleted")?.as_bool()? {
-                let vars = answer.get("variables")?.as_object()?.clone();
-                return Some(InstanceEnd::Fetched(vars));
-            }
-            None
         };
         tokio::time::timeout(OWNER_ANSWER, ask).await.ok().flatten()
+    }
+
+    /// The completion of `instance_key`, awaited briefly on the peer at `link`.
+    async fn completion_from(
+        link: &crate::peer::PeerLink,
+        instance_key: Key,
+    ) -> Option<InstanceEnd> {
+        let answer = link
+            .request_within(OWNER_ANSWER, |corr| {
+                crate::falcon::ClientFrame::AwaitInstance {
+                    corr,
+                    process_instance_key: instance_key.to_string(),
+                    fetch_variables: None,
+                    request_timeout: Some(OWNER_ANSWER.as_millis() as i64),
+                }
+            })
+            .await
+            .ok()
+            .filter(|r| r.status == 200)?
+            .body?;
+        if !answer.get("processCompleted")?.as_bool()? {
+            return None;
+        }
+        let vars = answer.get("variables")?.as_object()?.clone();
+        Some(InstanceEnd::Fetched(vars))
     }
 
     /// The root-scope variables of an instance from the read model whose names

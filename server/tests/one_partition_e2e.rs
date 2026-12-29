@@ -304,6 +304,10 @@ const FORGETTING: usize = 600;
 /// Asks for the end of `key` with `AwaitInstance` over a fresh stream, as a
 /// client does after a reconnect.
 fn await_instance(port: u16, key: &str) -> serde_json::Value {
+    await_instance_within(port, key, 30_000)
+}
+
+fn await_instance_within(port: u16, key: &str, timeout_ms: u64) -> serde_json::Value {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -317,7 +321,7 @@ fn await_instance(port: u16, key: &str) -> serde_json::Value {
             "corr": 7,
             "processInstanceKey": key,
             "fetchVariables": ["x"],
-            "requestTimeout": 30_000,
+            "requestTimeout": timeout_ms,
         });
         ws.send(tokio_tungstenite::tungstenite::Message::text(
             ask.to_string(),
@@ -391,6 +395,33 @@ fn a_forgotten_end_is_recovered_from_the_preferred_leader() {
     assert_recovered(&c, &key);
 }
 
+/// A deleted instance is not answered from the ends a voter remembers.
+#[test]
+fn a_deleted_instance_is_not_recovered() {
+    let c = started();
+    c.deploy(0, "auto", &auto_bpmn("auto"));
+    create_via_each(&c, "auto");
+    let done = create_awaited(c.port(1), "auto");
+    let key = done["processInstanceKey"].as_str().unwrap().to_string();
+    assert_recovered(&c, &key);
+    let path = format!("/v2/process-instances/{key}");
+    let deletion = format!("{path}/deletion");
+    wait_for("the deletion", Duration::from_secs(30), || {
+        request(c.port(0), "POST", &deletion, Some("{}")).is_some_and(|(s, _)| s == 204)
+    });
+    for via in [0, 1, 2] {
+        wait_for("the instance to be gone", Duration::from_secs(30), || {
+            request(c.port(via), "GET", &path, None).is_some_and(|(s, _)| s == 404)
+        });
+    }
+    for via in [1, 2] {
+        wait_for("the voter to forget it", Duration::from_secs(30), || {
+            let end = await_instance_within(c.port(via), &key, 3_000);
+            end["processCompleted"] == false && end["variables"] == serde_json::json!({})
+        });
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_long_poll_follows_the_leadership_to_another_member() {
@@ -440,8 +471,7 @@ fn a_long_poll_follows_the_leadership_to_another_member() {
 
 /// Four voters, two partitions, RF=3: node 3 owns none and hosts only
 /// partition 1.
-#[test]
-fn a_voter_without_partition_0_finds_definitions() {
+fn started_without_partition_0() -> Cluster {
     let env = [
         ("NANOBPMN_REPLICATION", "quorum".to_string()),
         ("NANOBPMN_RF", "3".to_string()),
@@ -450,6 +480,12 @@ fn a_voter_without_partition_0_finds_definitions() {
     for id in 0..4 {
         c.start(id);
     }
+    c
+}
+
+#[test]
+fn a_voter_without_partition_0_finds_definitions() {
+    let c = started_without_partition_0();
     c.deploy(0, "demo", &service_task_bpmn("demo"));
     let filter = r#"{"filter":{"processDefinitionId":"demo"}}"#;
     wait_answer(
@@ -459,4 +495,31 @@ fn a_voter_without_partition_0_finds_definitions() {
         Some(filter),
         |b| b.contains(r#""processDefinitionId":"demo""#),
     );
+}
+
+/// Node 3 holds no replica of partition 0, so it asks that partition's members,
+/// with and without the preferred leader.
+#[test]
+fn a_voter_without_partition_0_recovers_its_ends() {
+    let mut c = started_without_partition_0();
+    c.deploy(0, "auto", &auto_bpmn("auto"));
+    let on_partition_0 = || {
+        for _ in 0..50 {
+            let done = create_awaited(c.port(0), "auto");
+            let key = done["processInstanceKey"].as_str().unwrap().to_string();
+            if raft_cluster::partition_of(key.parse().unwrap()) == 0 {
+                return key;
+            }
+        }
+        panic!("no instance on partition 0");
+    };
+    let key = on_partition_0();
+    let recovered = |c: &Cluster| {
+        let end = await_instance(c.port(3), &key);
+        assert_eq!(end["processCompleted"], true, "{end}");
+        assert_eq!(end["variables"], serde_json::json!({"x": 7}));
+    };
+    recovered(&c);
+    c.stop(0);
+    recovered(&c);
 }

@@ -17,7 +17,7 @@
 //! recent ones are kept here. Until then this is the only place the variables
 //! are, so an unprojected end is kept up to a much larger byte bound.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nanobpmn_engine_core::EndedInstance;
@@ -34,6 +34,8 @@ const MAX_RECENT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_UNPROJECTED_BYTES: u64 = 64 * 1024 * 1024;
 /// Approximate bytes an end takes besides its variables.
 const END_OVERHEAD: u64 = 256;
+/// Approximate bytes an end takes per ancestor.
+const ANCESTOR_BYTES: u64 = 32;
 
 /// How an instance ended.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +48,7 @@ pub struct Ended {
 
 struct Recent {
     key: Key,
+    ancestors: Vec<Key>,
     ended: Ended,
     bytes: u64,
     /// The preferred leader's read model has it.
@@ -54,13 +57,15 @@ struct Recent {
 
 #[derive(Default)]
 struct Inner {
-    recent: VecDeque<Recent>,
-    /// The position of each recent end among all recorded ends.
+    /// The recent ends by their position among all recorded ends.
+    recent: BTreeMap<u64, Recent>,
+    /// The position of each recent end.
     positions: BTreeMap<Key, u64>,
+    /// `(ancestor, descendant)` of each recent end that has ancestors.
+    descendants: BTreeSet<(Key, Key)>,
     recent_bytes: u64,
-    /// Ends ever dropped from the front of `recent`: the position of its first
-    /// entry among all recorded ends.
-    dropped: u64,
+    /// The position of the next end.
+    next: u64,
     /// Live holds by the position of the first end each protects.
     holds: BTreeMap<u64, usize>,
     waiters: BTreeMap<Key, Vec<oneshot::Sender<Ended>>>,
@@ -70,8 +75,8 @@ impl Inner {
     /// Drops the oldest ends over the bounds, up to the oldest live hold.
     fn trim(&mut self) {
         let held_from = self.holds.keys().next().copied().unwrap_or(u64::MAX);
-        while self.recent.len() > 1 && self.dropped < held_from {
-            let Some(oldest) = self.recent.front() else {
+        while self.recent.len() > 1 {
+            let Some((&position, oldest)) = self.recent.first_key_value() else {
                 return;
             };
             let over = if oldest.projected {
@@ -79,20 +84,31 @@ impl Inner {
             } else {
                 self.recent_bytes > MAX_UNPROJECTED_BYTES
             };
-            if !over {
+            if !over || position >= held_from {
                 return;
             }
-            if let Some(gone) = self.recent.pop_front() {
-                self.recent_bytes = self.recent_bytes.saturating_sub(gone.bytes);
-                self.positions.remove(&gone.key);
-                self.dropped = self.dropped.saturating_add(1);
-            }
+            let key = oldest.key;
+            self.remove(key);
+        }
+    }
+
+    /// Removes the end of `key` and every index entry of it.
+    fn remove(&mut self, key: Key) {
+        let Some(gone) = self
+            .positions
+            .remove(&key)
+            .and_then(|position| self.recent.remove(&position))
+        else {
+            return;
+        };
+        self.recent_bytes = self.recent_bytes.saturating_sub(gone.bytes);
+        for ancestor in gone.ancestors {
+            self.descendants.remove(&(ancestor, key));
         }
     }
 
     fn recent_mut(&mut self, key: Key) -> Option<&mut Recent> {
-        let index = self.positions.get(&key)?.checked_sub(self.dropped)?;
-        self.recent.get_mut(usize::try_from(index).ok()?)
+        self.recent.get_mut(self.positions.get(&key)?)
     }
 }
 
@@ -121,21 +137,33 @@ impl EndedInstances {
             for waiter in inner.waiters.remove(&end.instance_key).unwrap_or_default() {
                 let _ = waiter.send(ended.clone());
             }
-            let bytes = ended.variables.as_ref().map_or(END_OVERHEAD, |vars| {
-                vars.iter().fold(END_OVERHEAD, |sum, (name, value)| {
+            let own = (end.ancestors.len() as u64)
+                .saturating_mul(ANCESTOR_BYTES)
+                .saturating_add(END_OVERHEAD);
+            let bytes = ended.variables.as_ref().map_or(own, |vars| {
+                vars.iter().fold(own, |sum, (name, value)| {
                     sum.saturating_add(name.len() as u64)
                         .saturating_add(value.approx_bytes())
                 })
             });
+            inner.remove(end.instance_key);
             inner.recent_bytes = inner.recent_bytes.saturating_add(bytes);
-            let position = inner.dropped.saturating_add(inner.recent.len() as u64);
+            let position = inner.next;
+            inner.next = position.saturating_add(1);
             inner.positions.insert(end.instance_key, position);
-            inner.recent.push_back(Recent {
-                key: end.instance_key,
-                ended,
-                bytes,
-                projected: false,
-            });
+            for ancestor in &end.ancestors {
+                inner.descendants.insert((*ancestor, end.instance_key));
+            }
+            inner.recent.insert(
+                position,
+                Recent {
+                    key: end.instance_key,
+                    ancestors: end.ancestors,
+                    ended,
+                    bytes,
+                    projected: false,
+                },
+            );
             inner.trim();
         }
     }
@@ -154,21 +182,51 @@ impl EndedInstances {
         inner.trim();
     }
 
-    /// Every end `awaits` does not name is projected: the engine was replaced,
-    /// so its instances were not reaped one by one.
-    pub(crate) fn projected_unless(&self, awaits: impl Fn(Key) -> bool) {
+    /// The preferred leader's read model has every end recorded so far.
+    pub(crate) fn all_projected(&self) {
         let mut inner = self.lock();
-        for end in &mut inner.recent {
-            end.projected |= !awaits(end.key);
+        for end in inner.recent.values_mut() {
+            end.projected = true;
         }
         inner.trim();
+    }
+
+    /// The history of `root` was deleted: drops its end and those of the
+    /// instances it called, held or not.
+    pub(crate) fn forget(&self, root: Key) {
+        let mut inner = self.lock();
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(key) = stack.pop() {
+            if !seen.insert(key) {
+                continue;
+            }
+            let below = inner.descendants.range((key, Key::MIN)..=(key, Key::MAX));
+            stack.extend(below.map(|(_, descendant)| *descendant));
+            inner.remove(key);
+        }
+    }
+
+    /// The engine was replaced: drops the end of every instance it no longer
+    /// has, as given by `resident`.
+    pub(crate) fn retain(&self, resident: impl Fn(Key) -> bool) {
+        let mut inner = self.lock();
+        let gone: Vec<Key> = inner
+            .positions
+            .keys()
+            .copied()
+            .filter(|&key| !resident(key))
+            .collect();
+        for key in gone {
+            inner.remove(key);
+        }
     }
 
     /// Keeps every end recorded from now on until the hold is dropped. Take it
     /// before proposing an awaited create, drop it once the watch is registered.
     pub fn hold(this: &Arc<Self>) -> EndsHold {
         let mut inner = this.lock();
-        let from = inner.dropped.saturating_add(inner.recent.len() as u64);
+        let from = inner.next;
         *inner.holds.entry(from).or_default() += 1;
         drop(inner);
         EndsHold {
@@ -290,6 +348,7 @@ mod tests {
     fn end(key: Key, payload: usize) -> EndedInstance {
         EndedInstance {
             instance_key: key,
+            ancestors: Vec::new(),
             completed: true,
             variables: Some(Arc::new(BTreeMap::from([(
                 "v".to_string(),
@@ -342,9 +401,9 @@ mod tests {
         ends.record(vec![end(3_000, big), end(3_001, big)]);
         ends.projected(&[3_000, 3_001]);
         let inner = ends.lock();
-        let keys: Vec<Key> = inner.recent.iter().map(|end| end.key).collect();
+        let keys: Vec<Key> = inner.recent.values().map(|end| end.key).collect();
         assert_eq!(keys, vec![3_001], "the newest end always stays");
-        assert_eq!(inner.recent_bytes, inner.recent[0].bytes);
+        assert_eq!(inner.recent_bytes, inner.recent[&2_001].bytes);
         assert_eq!(inner.positions.len(), 1);
     }
 
@@ -356,7 +415,7 @@ mod tests {
         let inner = ends.lock();
         assert!(inner.recent_bytes <= MAX_UNPROJECTED_BYTES);
         assert_eq!(inner.recent.len(), 15);
-        assert_eq!(inner.recent.back().map(|end| end.key), Some(39));
+        assert_eq!(inner.positions.keys().last(), Some(&39));
     }
 
     /// #4716 review: a client that reconnects after many later completions
@@ -386,7 +445,7 @@ mod tests {
         let second = EndedInstances::hold(&ends);
         let count = Key::try_from(MAX_RECENT).unwrap() * 3;
         ends.record((1_000..1_000 + count).map(|k| end(k, 1)).collect());
-        ends.projected_unless(|_| false);
+        ends.all_projected();
         drop(first);
         assert_eq!(ends.lock().recent.len(), MAX_RECENT * 3);
         let mut watch = EndedInstances::watch(&ends, 1_000, Some(true));
@@ -399,7 +458,7 @@ mod tests {
         let hold = EndedInstances::hold(&ends);
         let big = usize::try_from(MAX_RECENT_BYTES).unwrap();
         ends.record((5_000..5_003).map(|k| end(k, big)).collect());
-        ends.projected_unless(|_| false);
+        ends.all_projected();
         assert_eq!(ends.lock().recent.len(), 3);
         drop(hold);
         assert_eq!(ends.lock().recent.len(), 1);
@@ -413,7 +472,7 @@ mod tests {
         // The end leaves the recent ones before the watch is renewed.
         let count = Key::try_from(MAX_RECENT).unwrap();
         ends.record((1_000..1_000 + count).map(|k| end(k, 1)).collect());
-        ends.projected_unless(|_| false);
+        ends.all_projected();
         let mut new = EndedInstances::watch(&ends, 7, Some(true)).succeeding(Some(old));
         assert_eq!(new.ended().await.unwrap().variables, end(7, 1).variables);
 
@@ -453,6 +512,113 @@ mod tests {
             assert_eq!(got.variables.expect("kept")["x"], Value::Int(x));
         }
         drop(hold);
+    }
+
+    fn known(journal: &Journal, key: Key) -> bool {
+        let mut watch = journal.watch_ended(key);
+        watch.rx.try_recv().is_ok()
+    }
+
+    fn apply_in_entry(journal: &mut Journal, index: u64, commands: Vec<Command>) {
+        journal.begin_raft_entry();
+        for command in commands {
+            let _ = journal.apply_command_at(command, 0).unwrap();
+        }
+        let (_, commit) = journal.commit_raft_entry(index, String::new()).unwrap();
+        commit.blocking_wait();
+    }
+
+    /// #4716 review: a deleted instance's variables must not be answered from
+    /// the recent ends, even while they are held.
+    #[test]
+    fn a_deleted_history_is_forgotten() {
+        let mut journal = auto_completing();
+        let deleted = create_in_entry(&mut journal, 1);
+        let kept = create_in_entry(&mut journal, 2);
+        let _hold = EndedInstances::hold(journal.ended_instances());
+        let held = create_in_entry(&mut journal, 3);
+        assert!(known(&journal, deleted) && known(&journal, held));
+        let delete = |instance_key| Command::DeleteProcessInstanceHistory { instance_key };
+        apply_in_entry(&mut journal, 4, vec![delete(deleted), delete(held)]);
+        assert!(!known(&journal, deleted));
+        assert!(!known(&journal, held));
+        assert!(known(&journal, kept));
+        let ends = Arc::clone(journal.ended_instances());
+        let inner = ends.lock();
+        assert_eq!(inner.recent.len(), 1);
+        assert_eq!(inner.recent_bytes, inner.recent[&1].bytes);
+    }
+
+    /// Cancelling a caller ends it before the instances it called, so its own
+    /// end can leave the recent ones first. Deleting it still deletes theirs.
+    #[test]
+    fn a_deleted_history_takes_the_called_instances_along() {
+        let caller = |id: &str, callee: &str| {
+            ProcessBuilder::new(id)
+                .start_event("s")
+                .call_activity("c", callee)
+                .end_event("e")
+                .connect("s", "c")
+                .connect("c", "e")
+                .build()
+                .unwrap()
+        };
+        let parked = ProcessBuilder::new("leaf")
+            .start_event("s")
+            .service_task("t", "work")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        for forget_callers in [false, true] {
+            let mut journal = auto_completing();
+            for process in [parked.clone(), caller("mid", "leaf"), caller("top", "mid")] {
+                journal
+                    .apply_synced(Command::DeployProcess(process))
+                    .unwrap();
+            }
+            apply_in_entry(&mut journal, 1, vec![Command::create_instance("top")]);
+            let tree: Vec<Key> = journal.engine().state().instances.keys().copied().collect();
+            assert_eq!(tree.len(), 3);
+            let top = tree[0];
+            let cancel = Command::cancel_instance(top);
+            apply_in_entry(&mut journal, 2, vec![cancel]);
+            assert!(tree.iter().all(|&key| known(&journal, key)));
+            if forget_callers {
+                let mut inner = journal.ended_instances().lock();
+                inner.remove(tree[0]);
+                inner.remove(tree[1]);
+            }
+            let delete = Command::DeleteProcessInstanceHistory { instance_key: top };
+            apply_in_entry(&mut journal, 3, vec![delete]);
+            assert!(!tree.iter().any(|&key| known(&journal, key)));
+            let inner = journal.ended_instances().lock();
+            assert!(inner.recent.is_empty() && inner.descendants.is_empty());
+            assert_eq!(inner.recent_bytes, 0);
+        }
+    }
+
+    /// A snapshot can cover the entry that deleted an instance, which this
+    /// replica then never applies.
+    #[test]
+    fn a_replaced_engine_forgets_the_ends_it_does_not_hold() {
+        let mut journal = auto_completing();
+        let deleted = create_in_entry(&mut journal, 1);
+        let kept = create_in_entry(&mut journal, 2);
+        let before = journal.engine().snapshot();
+        let delete = Command::DeleteProcessInstanceHistory {
+            instance_key: deleted,
+        };
+        let mut ahead = nanobpmn_engine_core::Engine::from_snapshot(before);
+        ahead.apply_command(delete).unwrap();
+        journal
+            .restore_engine_from_snapshot(ahead.snapshot())
+            .unwrap();
+        assert!(!known(&journal, deleted));
+        assert!(known(&journal, kept));
+        let ends = journal.ended_instances().lock();
+        assert_eq!(ends.positions.len(), 1);
     }
 
     fn auto_completing() -> Journal {

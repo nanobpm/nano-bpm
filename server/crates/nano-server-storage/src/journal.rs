@@ -2350,8 +2350,9 @@ impl Journal {
         self.engine = Engine::from_snapshot(snapshot);
         self.projection_ledger = None;
         let instances = &self.engine.state().instances;
-        self.ended
-            .projected_unless(|key| instances.contains_key(&key));
+        // The rest were projected and reaped, or their history was deleted in
+        // the entries this engine skipped: only the read model can tell.
+        self.ended.retain(|key| instances.contains_key(&key));
         self.engine.set_legacy_lenient_completion(legacy);
         self.engine
             .set_enforcement_policy_fence_inline(self.enforcement_policy_fence_inline);
@@ -2620,8 +2621,9 @@ impl Journal {
         self.engine = engine;
         self.projection_ledger = None;
         let instances = &self.engine.state().instances;
-        self.ended
-            .projected_unless(|key| instances.contains_key(&key));
+        // The rest were projected and reaped, or their history was deleted in
+        // the entries this engine skipped: only the read model can tell.
+        self.ended.retain(|key| instances.contains_key(&key));
         self.engine
             .set_legacy_lenient_completion(self.legacy_lenient_completion);
         self.engine
@@ -5039,7 +5041,7 @@ impl Journal {
     pub fn acknowledge_backfill(&mut self) {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
         self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
-        self.ended.projected_unless(|_| false);
+        self.ended.all_projected();
     }
 
     /// The projection ledger (#4517), seeded at applied index `index` from the
@@ -5900,6 +5902,12 @@ impl Journal {
                 .map_err(|e| io::Error::other(e.to_string()))?
         };
         self.ended.record(self.engine.take_ended_vars());
+        // Only an ended instance can be deleted, so a deletion follows its end.
+        for event in events.iter() {
+            if let Event::ProcessInstanceHistoryDeleted { instance_key } = event {
+                self.ended.forget(*instance_key);
+            }
+        }
         self.engine.set_raft_applied(index, raft_state);
         let ledger = self.projection_ledger_at(index);
         ledger.record(

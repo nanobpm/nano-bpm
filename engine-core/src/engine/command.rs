@@ -8288,8 +8288,19 @@ impl Engine {
             | Event::ProcessInstanceTerminated { instance_key } = &event
             {
                 if let Some(instance) = self.state.instances.get(instance_key) {
+                    let mut ancestors = Vec::new();
+                    let mut parent = instance.parent_process_instance_key;
+                    while let Some(key) = parent {
+                        ancestors.push(key);
+                        parent = self
+                            .state
+                            .instances
+                            .get(&key)
+                            .and_then(|i| i.parent_process_instance_key);
+                    }
                     self.ended_vars.push(super::EndedInstance {
                         instance_key: *instance_key,
+                        ancestors,
                         completed: matches!(event, Event::ProcessInstanceCompleted { .. }),
                         variables: (!instance.variables_spilled)
                             .then(|| std::sync::Arc::clone(&instance.variables)),

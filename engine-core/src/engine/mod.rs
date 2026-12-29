@@ -175,6 +175,9 @@ impl StepDriver for RunToCompletion {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EndedInstance {
     pub instance_key: Key,
+    /// The instances that called it, nearest first, as far as they were
+    /// resident: deleting the history of any of them deletes this one's too.
+    pub ancestors: Vec<Key>,
     /// `true` when it completed, `false` when it was terminated.
     pub completed: bool,
     /// `None` when the payload was spilled off heap at the end.
