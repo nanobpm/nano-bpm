@@ -617,6 +617,54 @@ fn lost_events_are_withdrawn_and_reused_positions_are_newer() {
     rig.check("new lineage, restarted");
 }
 
+/// create, complete, delete, lose all of it, and use the key again. The copy of
+/// the lost instance is still in its file, or removed; the hot store is lost
+/// after that, or not.
+#[test]
+fn a_deletion_the_log_lost_does_not_hide_the_next_instance_with_that_key() {
+    for case in 0..8 {
+        let [removed, lost_hot, twice] = [1, 2, 4].map(|bit| case & bit != 0);
+        let context = format!("removed: {removed}, hot store lost: {lost_hot}, twice: {twice}");
+        let mut rig = Rig::new();
+        run(&mut rig, 1..=2);
+        rig.push([deleted(2)]);
+        let kept = rig.log.len();
+        for value in 0..=i64::from(twice) {
+            rig.push([created(3, None), updated(3, 7 + value), completed(3)]);
+            rig.drain();
+            rig.push([deleted(3)]);
+            if removed {
+                rig.drain();
+            }
+            rig.log.truncate(kept);
+            rig.rebuild().unwrap();
+            rig.check(&format!("{context}, after the loss"));
+        }
+        rig.push([created(3, None), updated(3, 9)]);
+        rig.check(&format!("{context}, running again"));
+        rig.push([completed(3)]);
+        rig.drain();
+        assert_eq!(rig.places()[&3], Place::History, "{context}");
+        if lost_hot {
+            rig.lose_hot();
+        }
+        rig.crash();
+        rig.drain();
+        // Instance 2 stays deleted: the log still has that.
+        rig.check(&format!("{context}, moved"));
+        rig.rebuild().unwrap();
+        rig.check(&format!("{context}, rebuilt"));
+        // The new instance can be deleted like any other.
+        rig.push([deleted(3)]);
+        rig.drain();
+        if lost_hot {
+            rig.lose_hot();
+        }
+        rig.crash();
+        rig.check(&format!("{context}, deleted again"));
+    }
+}
+
 #[test]
 fn an_intact_log_keeps_the_epoch_and_history_older_than_the_log() {
     let mut rig = Rig::new();
@@ -1379,6 +1427,80 @@ fn what_only_the_archive_holds_is_kept_apart_until_a_user_deletes_it() {
             assert!(n >= 4, "only {n} steps");
             assert_eq!(renamed, 2, "stopped after the rename, and not at all");
             break;
+        }
+    }
+}
+
+#[test]
+fn lost_incomplete_records_never_look_like_none() {
+    let mut start = with_archive(SplitConfig::default());
+    start.open().unwrap();
+    start.drain();
+    start.store = None;
+    let file = |rig: &Rig| super::incomplete::path_beside(&rig.path());
+    // The mirror says so too when the hot store is lost as well.
+    for lost_hot in [false, true] {
+        let mut rig = start.fork_closed();
+        std::fs::remove_file(file(&rig)).unwrap();
+        if lost_hot {
+            rig.lose_hot();
+        }
+        // Refusing changes nothing: the next start refuses too.
+        for _ in 0..2 {
+            match rig.open() {
+                Err(HistoryError::OwnershipUnproven(why)) => {
+                    assert!(why.contains(".incomplete.sqlite is missing"), "{why}");
+                }
+                other => panic!("hot store lost: {lost_hot}: {other:?}"),
+            }
+        }
+        rig.config.accept_loss = true;
+        rig.open().unwrap();
+        assert_eq!(incomplete(&rig), 0);
+        // Accepted once is enough.
+        rig.config.accept_loss = false;
+        rig.open().unwrap();
+    }
+    // While the store is open, whatever needs the file says so.
+    let rig = start.fork();
+    std::fs::remove_file(file(&rig)).unwrap();
+    assert!(matches!(
+        rig.store().incomplete_records(),
+        Err(HistoryError::Unreadable { .. })
+    ));
+    let barrier = rig.store().copy_barrier();
+    assert!(rig.store().split_files(&barrier).is_err());
+}
+
+#[test]
+fn a_crash_while_the_incomplete_records_expire_is_not_a_loss() {
+    let config = SplitConfig {
+        retention: RetentionMode::Drop,
+        max_bytes: 0,
+        ..SplitConfig::default()
+    };
+    let mut start = with_archive(config);
+    start.open().unwrap();
+    start.drain();
+    start.store = None;
+    for lost_hot in [false, true] {
+        for n in 0.. {
+            let mut rig = start.fork();
+            rig.crash_at(n);
+            let finished = rig.store().enforce_retention(None).is_ok();
+            rig.store = None;
+            if lost_hot {
+                rig.lose_hot();
+            }
+            rig.open().unwrap();
+            let there = super::incomplete::path_beside(&rig.path()).exists();
+            assert_eq!(incomplete(&rig), if there { 2 } else { 0 }, "step {n}");
+            rig.store().enforce_retention(None).unwrap();
+            assert_eq!(incomplete(&rig), 0, "step {n}");
+            if finished {
+                assert!(!there && n >= 3, "only {n} steps");
+                break;
+            }
         }
     }
 }

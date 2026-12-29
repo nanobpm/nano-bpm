@@ -152,6 +152,10 @@ leaves the search results once it has moved.
 - A missing or unreadable history file is an error, never an expiry. The node
   does not replace it with an empty one. A history file of another shard or node
   is refused too, and never deleted.
+- The ownership record says whether the old terminal archive
+  (`<read model>.incomplete.sqlite`) must be there. The node refuses to start
+  when that file is missing and retention did not delete it. Restore the file,
+  or set `NANOBPMN_HISTORY_SPLIT_ACCEPT_LOSS`.
 - Back up and restore the read model, its history files and its ownership record
   (`<read model>.history.ledger.sqlite`) together. The node refuses to start with
   a read model that is older than its ownership record.

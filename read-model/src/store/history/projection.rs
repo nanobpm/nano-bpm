@@ -37,6 +37,9 @@ pub(in crate::store) struct SplitBatch<'a> {
     /// Positions up to here may be a replay.
     high: u64,
     queued: bool,
+    /// The log lost events before: a new instance may have the key of a
+    /// deleted one.
+    keys_reused: bool,
     /// During a rebuild: consumptions after this position need an answer, also
     /// when their instance is not here yet.
     unanswered_after: Option<u64>,
@@ -63,6 +66,7 @@ impl<'a> SplitBatch<'a> {
             queued: conn
                 .prepare_cached("SELECT 1 FROM split_changes")?
                 .exists([])?,
+            keys_reused: hot::control(conn, "epoch")? > 1,
             unanswered_after: if hot::control(conn, "rebuilding")? != 0 {
                 Some(hot::control(conn, hot::ANSWERED)? as u64)
             } else {
@@ -156,7 +160,11 @@ impl<'a> SplitBatch<'a> {
         }
         // A key is new when its creation is: nothing to look up, which keeps
         // the common path free of the history.
-        if self.is_hot(conn, key)? || (created && position > self.high) {
+        let new = created && position > self.high;
+        if new && self.keys_reused {
+            hot::revoke_tombstone(conn, key)?;
+        }
+        if new || self.is_hot(conn, key)? {
             self.track(key, position, created);
             return Ok(Route::Project);
         }

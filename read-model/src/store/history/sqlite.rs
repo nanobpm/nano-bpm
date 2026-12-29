@@ -540,6 +540,7 @@ impl HistoryStore for SqliteHistory {
             ("high_position", own.high_position as i64),
             ("safe_position", own.safe_position as i64),
             ("log_bound", own.log_bound as i64),
+            (super::hot::INCOMPLETE, i64::from(own.incomplete)),
         ] {
             put(&tx, "ledger", k, v)?;
         }
@@ -579,9 +580,13 @@ impl HistoryStore for SqliteHistory {
                 ],
             )?;
         }
+        for k in &own.revoked_tombstones {
+            tx.execute("DELETE FROM tombstones WHERE key = ?1", [*k as i64])?;
+        }
         for (k, v) in &own.tombstones {
+            // Again when it was revoked and deleted since the last time.
             tx.execute(
-                "INSERT OR IGNORE INTO tombstones VALUES (?1, ?2)",
+                "INSERT OR REPLACE INTO tombstones VALUES (?1, ?2)",
                 params![*k as i64, *v as i64],
             )?;
         }
@@ -629,6 +634,7 @@ impl HistoryStore for SqliteHistory {
             high_position: num("high_position")? as u64,
             safe_position: num("safe_position")? as u64,
             log_bound: num("log_bound")? as u64,
+            incomplete: num(super::hot::INCOMPLETE)? != 0,
             segments: segments
                 .into_iter()
                 .filter(|s| !dropping.contains(&(s.id as i64)))
@@ -643,6 +649,7 @@ impl HistoryStore for SqliteHistory {
                     Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
                 })?
                 .collect::<rusqlite::Result<_>>()?,
+            revoked_tombstones: Vec::new(),
             expired: conn
                 .prepare("SELECT * FROM expired")?
                 .query_map([], expired_row)?

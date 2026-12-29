@@ -85,7 +85,7 @@ impl ReadStore {
         // No two deletions share a version, so a page may end after any.
         let deleted: Vec<(Key, u64)> = page(
             conn.prepare_cached(
-                "SELECT key, version FROM split_tombstones WHERE version > ?1 \
+                "SELECT key, version FROM split_tombstones WHERE version > ?1 AND revoked = 0 \
                  ORDER BY version LIMIT ?2",
             )?
             .query_map(params![since, limit as i64], |r| {

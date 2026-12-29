@@ -14,7 +14,7 @@ use nanobpmn_engine_core::Key;
 use rusqlite::{Connection, OpenFlags};
 
 use super::split::Split;
-use super::{HistoryError, hot, recovery, sqlite};
+use super::{HistoryError, Ownership, hot, recovery, sqlite};
 use crate::store::{
     ReadStore, archive_present, attach_archive, delete_archived_history, detach_archive,
 };
@@ -170,21 +170,86 @@ pub(super) fn parents(base: &Path) -> Result<HashMap<Key, Key>, HistoryError> {
     Ok(links)
 }
 
+/// The error for a file that must be there.
+pub(super) fn missing(file: &Path) -> HistoryError {
+    HistoryError::Unreadable {
+        segment: file.display().to_string(),
+        reason: "the file with the incomplete records does not exist".to_string(),
+    }
+}
+
 fn count(path: &Path) -> Result<u64, HistoryError> {
     let Some(conn) = open(path)? else {
         return Ok(0);
     };
+    count_in(&conn)
+}
+
+fn count_in(conn: &Connection) -> Result<u64, HistoryError> {
     let n: i64 = conn.query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))?;
     Ok(n as u64)
 }
 
 impl ReadStore {
+    /// Whether the file with the incomplete records is there. Refuses a store
+    /// whose ownership record says that it must be, unless that loss is
+    /// accepted. `recovered`: the record, when the hot store is lost.
+    pub(super) fn find_incomplete(
+        &self,
+        split: &Split,
+        recovered: Option<&Ownership>,
+    ) -> Result<bool, HistoryError> {
+        let (_, path) = self.split_on()?;
+        let file = path_beside(path);
+        if archive_present(&file)? {
+            return Ok(true);
+        }
+        let expected = match recovered {
+            Some(own) => own.incomplete,
+            None => self.incomplete_expected()?,
+        };
+        if expected && !split.config.accept_loss {
+            return Err(HistoryError::OwnershipUnproven(format!(
+                "{} is missing, and it was not deleted by retention: it holds the instances \
+                 only the old terminal archive had",
+                file.display()
+            )));
+        }
+        if expected {
+            tracing::warn!(
+                file = %file.display(),
+                "the operator accepted the loss of the incomplete records"
+            );
+        }
+        Ok(false)
+    }
+
+    fn incomplete_expected(&self) -> Result<bool, HistoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(hot::is_split(&conn)? && hot::control(&conn, hot::INCOMPLETE)? != 0)
+    }
+
+    /// The incomplete records; `None` when there are none. A file that is
+    /// missing although it did not expire is an error. The record is read
+    /// second: an expiry clears it before it deletes the file.
+    pub(super) fn open_incomplete(&self) -> Result<Option<Connection>, HistoryError> {
+        let (_, path) = self.split_on()?;
+        let file = path_beside(path);
+        let conn = open(&file)?;
+        if conn.is_none() && self.incomplete_expected()? {
+            return Err(missing(&file));
+        }
+        Ok(conn)
+    }
+
     /// How many incomplete records are kept, and the bytes they take.
     pub fn incomplete_records(&self) -> Result<(u64, u64), HistoryError> {
         let (_, path) = self.split_on()?;
-        let path = path_beside(path);
-        let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
-        Ok((count(&path)?, bytes))
+        let Some(conn) = self.open_incomplete()? else {
+            return Ok((0, 0));
+        };
+        let bytes = std::fs::metadata(path_beside(path)).map_or(0, |m| m.len());
+        Ok((count_in(&conn)?, bytes))
     }
 
     /// Carries out user deletions in the incomplete records.
@@ -193,6 +258,8 @@ impl ReadStore {
         let (keys, version) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let done = hot::control(&conn, "incomplete_applied")?;
+            // Revoked ones too: the records are older than the instance that has
+            // the key now.
             let keys: Vec<i64> = conn
                 .prepare_cached("SELECT key FROM split_tombstones WHERE version > ?1")?
                 .query_map([done], |r| r.get(0))?
@@ -220,6 +287,8 @@ impl ReadStore {
                 delete_archived_history(&tx, &tree, usize::MAX)?;
             }
             tx.commit()?;
+        } else if self.incomplete_expected()? {
+            return Err(missing(&file));
         }
         split.step("incomplete records deleted, not recorded")?;
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -239,6 +308,15 @@ impl ReadStore {
             "retention deletes the incomplete records of the old terminal archive first"
         );
         split.step("incomplete records about to expire")?;
+        {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::set(&conn, hot::INCOMPLETE, 0)?;
+        }
+        // Both records say so before the file goes. If it stays after all, the
+        // next start expects it again.
+        self.confirm_split(split)?;
+        split.step("incomplete records expired, not deleted")?;
         std::fs::remove_file(&file).map_err(|e| io_error("delete", &file, &e))?;
         sqlite::sync_parent(&file)?;
         Ok(n)

@@ -85,7 +85,7 @@ impl ReadStore {
             &mut |row| rows.push(row),
         )?;
         let (_, path) = self.split_on()?;
-        if let Some(conn) = incomplete::open(&incomplete::path_beside(path))? {
+        if let Some(conn) = self.open_incomplete()? {
             let found: Vec<ProcessInstanceRow> = conn
                 .prepare(&sql)?
                 .query_map(params_from_iter(&args), map_instance)?

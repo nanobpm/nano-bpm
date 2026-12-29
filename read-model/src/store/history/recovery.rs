@@ -80,7 +80,7 @@ impl ReadStore {
         // decides whether that loses anything.
         let store = Self::open_for_split(path, split)?;
         let (split, _) = store.split_on()?;
-        store.join_history(split)?;
+        store.join_history(split, archive.is_some())?;
         // Only now: the copies it gives up are the only ones left if the hot
         // store is lost while no ownership record says that it was there.
         if let Some(archive) = &archive {
@@ -89,8 +89,9 @@ impl ReadStore {
         Ok(store)
     }
 
-    /// Brings the hot store and the history into one proven state.
-    fn join_history(&self, split: &Split) -> Result<(), HistoryError> {
+    /// Brings the hot store and the history into one proven state. `archive`:
+    /// the old terminal archive is still to become the incomplete records.
+    fn join_history(&self, split: &Split, archive: bool) -> Result<(), HistoryError> {
         let known = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             if hot::is_split(&conn)? {
@@ -151,6 +152,7 @@ impl ReadStore {
             // The mirror is written again below, from the primary record.
             (_, None) => None,
         };
+        let incomplete = archive || self.find_incomplete(split, recovered.as_ref())?;
         {
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -165,6 +167,8 @@ impl ReadStore {
                 if partition as u64 != split.config.partition {
                     return Err(unproven(format!("the store is partition {partition}'s")));
                 }
+                // Mirrored below, and so before the archive is renamed.
+                hot::set(tx, hot::INCOMPLETE, i64::from(incomplete))?;
                 hot::mark_format(tx)?;
                 Ok(())
             })?;
@@ -589,7 +593,7 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
     }
     for (k, v) in &own.tombstones {
         tx.execute(
-            "INSERT INTO split_tombstones VALUES (?1, ?2)",
+            "INSERT INTO split_tombstones VALUES (?1, ?2, 0)",
             params![*k as i64, *v as i64],
         )?;
         tx.execute(
@@ -674,7 +678,7 @@ fn adopt_existing(tx: &Connection, split: &Split) -> Result<(), HistoryError> {
     complete_lineage(tx, None)?;
     tx.execute_batch(
         "INSERT INTO split_tombstones
-             SELECT key, ROW_NUMBER() OVER (ORDER BY key) FROM deleted_process_instances;",
+             SELECT key, ROW_NUMBER() OVER (ORDER BY key), 0 FROM deleted_process_instances;",
     )?;
     let version: i64 = tx.query_row(
         "SELECT MAX(1, COALESCE(MAX(version), 0)) FROM split_tombstones",
@@ -748,7 +752,13 @@ fn retract_lost(tx: &Connection, split: &Split, log: LogRange) -> Result<(), His
     let own = hot::ownership(tx, None)?;
     let view = split.store.view(&own, Scope::All)?;
     for h in view.units()? {
-        if h.revision <= log.end || !is_visible(tx, &own, &h)? {
+        if h.revision <= log.end || !is_owned(&own, &h) {
+            continue;
+        }
+        if !is_visible(tx, &own, &h)? {
+            // Deleted. The deletion stops counting when the log gives the key
+            // to another instance, and must not show this copy then.
+            hot::purge(tx, h.id, PurgeReason::Retracted)?;
             continue;
         }
         // The replay rebuilds the instance as the log now has it, if the log

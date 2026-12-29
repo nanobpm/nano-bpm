@@ -71,7 +71,7 @@ impl ReadStore {
         let Ok((split, path)) = self.split_on() else {
             return Ok(Vec::new());
         };
-        let listed = {
+        let (listed, expected) = {
             // Its own connection: with several partitions the journal writer is
             // paused here, so this must not wait for a query on the store's.
             let conn = open_for_digest(path)?;
@@ -79,12 +79,18 @@ impl ReadStore {
             if hot::control(&conn, "rebuilding")? != 0 {
                 return Err(HistoryError::Rebuilding);
             }
-            hot::segments(&conn)?
+            (
+                hot::segments(&conn)?,
+                hot::control(&conn, hot::INCOMPLETE)? != 0,
+            )
         };
         let mut out = split.store.local_files(&listed);
         let incomplete = incomplete::path_beside(path);
         if archive_present(&incomplete)? {
             out.push((".incomplete.sqlite".to_string(), incomplete));
+        } else if expected {
+            // The copy would look like one without such records.
+            return Err(incomplete::missing(&incomplete));
         }
         Ok(out)
     }

@@ -234,12 +234,18 @@ pub struct Ownership {
     pub safe_position: u64,
     /// The log may be compacted up to here.
     pub log_bound: u64,
+    /// Whether there must be a file with incomplete records beside the hot
+    /// store (L4). Only this tells that it expired from that it is lost.
+    pub incomplete: bool,
     /// The catalogue. Only it proves that a segment expired (L1).
     pub segments: Vec<Segment>,
     /// Voided copies not yet removed everywhere.
     pub purges: Vec<Purge>,
     /// Deleted instances, with the version of the deletion.
     pub tombstones: BTreeMap<Key, u64>,
+    /// Keys whose deletion no longer counts: the log lost the deleted instance
+    /// and gave its key to another one. The mirror forgets those deletions.
+    pub revoked_tombstones: Vec<Key>,
     /// Units that expired: the proof that a missing one is not lost.
     pub expired: Vec<Expired>,
     /// Definitions received for remote correlations not yet handed off (H7).

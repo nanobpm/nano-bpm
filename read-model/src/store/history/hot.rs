@@ -27,7 +27,10 @@ CREATE TABLE IF NOT EXISTS split_ancestors (
     key INTEGER NOT NULL, ancestor INTEGER NOT NULL, PRIMARY KEY (key, ancestor)
 );
 CREATE INDEX IF NOT EXISTS idx_split_ancestors ON split_ancestors(ancestor);
-CREATE TABLE IF NOT EXISTS split_tombstones (key INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+-- `revoked`: the log lost that instance, and another one has its key now.
+CREATE TABLE IF NOT EXISTS split_tombstones (
+    key INTEGER PRIMARY KEY, version INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+);
 -- Unique: a reader that takes the deletions in pages goes on after a version.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_split_tombstones ON split_tombstones(version);
 -- One row per unit retention dropped. Never pruned: only this tells an expired
@@ -92,6 +95,10 @@ CREATE TABLE IF NOT EXISTS split_peers (partition INTEGER PRIMARY KEY, version I
 /// Control: every consumption the log has up to here was answered, or its answer
 /// is in `split_answers_out`. Kept from before a rebuild until its end.
 pub(super) const ANSWERED: &str = "answered_position";
+
+/// Control: `1` while there must be a file with incomplete records. Set before
+/// the takeover makes it, cleared before retention deletes it.
+pub(super) const INCOMPLETE: &str = "incomplete";
 
 /// What lives on read-model tables, which every rebuild drops.
 fn triggers() -> String {
@@ -291,7 +298,7 @@ pub(in crate::store) fn after_wipe(conn: &Connection) -> rusqlite::Result<()> {
     set(conn, "rebuilding", 1)?;
     conn.execute(
         "INSERT OR IGNORE INTO deleted_process_instances (key, deleted_at_ms) \
-         SELECT key, 0 FROM split_tombstones",
+         SELECT key, 0 FROM split_tombstones WHERE revoked = 0",
         [],
     )?;
     mark_format(conn)
@@ -463,6 +470,7 @@ pub(super) fn ownership_in_batch(
         high_position: n("high_position")?.max(cursor),
         safe_position: if unknown || recovering { 0 } else { needed },
         log_bound: if recovering || rebuilding { 0 } else { needed },
+        incomplete: n(INCOMPLETE)? != 0,
         segments: segments(conn)?,
         purges: conn
             .prepare_cached("SELECT * FROM split_purges")?
@@ -470,12 +478,23 @@ pub(super) fn ownership_in_batch(
             .collect::<rusqlite::Result<_>>()?,
         tombstones: match since {
             Some(v) => conn
-                .prepare_cached("SELECT key, version FROM split_tombstones WHERE version > ?1")?
+                .prepare_cached(
+                    "SELECT key, version FROM split_tombstones WHERE version > ?1 AND revoked = 0",
+                )?
                 .query_map([v as i64], |r| {
                     Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
                 })?
                 .collect::<rusqlite::Result<_>>()?,
             None => Default::default(),
+        },
+        revoked_tombstones: match since {
+            Some(v) => conn
+                .prepare_cached(
+                    "SELECT key FROM split_tombstones WHERE version > ?1 AND revoked = 1",
+                )?
+                .query_map([v as i64], |r| r.get::<_, i64>(0).map(|k| k as Key))?
+                .collect::<rusqlite::Result<_>>()?,
+            None => Vec::new(),
         },
         expired: match since {
             Some(v) => conn
@@ -541,7 +560,8 @@ pub(super) fn ancestors(conn: &Connection, key: Key) -> rusqlite::Result<Vec<Key
 
 /// Whether `key` or one of its `ancestors` was deleted.
 pub(super) fn tombstoned(conn: &Connection, key: Key, ancestors: &[Key]) -> rusqlite::Result<bool> {
-    let mut stmt = conn.prepare_cached("SELECT 1 FROM split_tombstones WHERE key = ?1")?;
+    let mut stmt =
+        conn.prepare_cached("SELECT 1 FROM split_tombstones WHERE key = ?1 AND revoked = 0")?;
     for k in std::iter::once(&key).chain(ancestors) {
         if stmt.exists([*k as i64])? {
             return Ok(true);
@@ -606,7 +626,7 @@ pub(super) fn revoke_lost_expiries(conn: &Connection, end: u64) -> rusqlite::Res
 pub(super) fn removals_pending(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM split_purges) OR EXISTS ( \
-           SELECT 1 FROM split_tombstones WHERE version > \
+           SELECT 1 FROM split_tombstones WHERE revoked = 0 AND version > \
            (SELECT COALESCE(MIN(applied), ?1) FROM split_segments))",
         [i64::MAX],
         |r| r.get(0),
@@ -620,10 +640,29 @@ pub(super) fn tombstone(conn: &Connection, key: Key) -> rusqlite::Result<bool> {
     }
     let version = bump_version(conn)?;
     conn.execute(
-        "INSERT INTO split_tombstones VALUES (?1, ?2)",
+        "INSERT INTO split_tombstones VALUES (?1, ?2, 0) \
+         ON CONFLICT(key) DO UPDATE SET version = excluded.version, revoked = 0",
         params![key as i64, version as i64],
     )?;
     Ok(true)
+}
+
+/// The log creates `key` at a position it never had before in this lineage: a
+/// deletion recorded for that key was of an instance the log lost. The copies
+/// of that one were withdrawn when the lineage started.
+pub(super) fn revoke_tombstone(conn: &Connection, key: Key) -> rusqlite::Result<()> {
+    if tombstoned(conn, key, &[])? {
+        let version = bump_version(conn)?;
+        conn.execute(
+            "UPDATE split_tombstones SET revoked = 1, version = ?2 WHERE key = ?1",
+            params![key as i64, version as i64],
+        )?;
+        conn.execute(
+            "DELETE FROM deleted_process_instances WHERE key = ?1",
+            [key as i64],
+        )?;
+    }
+    Ok(())
 }
 
 /// Removes the rows `key`'s deletion reaches here: its own, its descendants',
