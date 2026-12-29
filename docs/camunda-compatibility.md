@@ -130,7 +130,8 @@ event) — are rejected at deploy.
 - A job that ended before the upgrade has no stored priority. `searchJobs` returns
   0 for it, sorts it last by `priority` in both directions, and a `priority`
   filter does not match it. A rebuild of the read model gives it the priority the
-  journal or snapshot holds, usually 50.
+  journal or snapshot holds, usually 50. A job that threw an error can still be
+  updated while its process instance runs, so it keeps its real priority.
 
 The same scenario runs on the Nano server (`server/tests/job_priority_e2e.rs`) and
 on live Camunda (`formal/parity/runtime/job-priority.live.test.mjs`).

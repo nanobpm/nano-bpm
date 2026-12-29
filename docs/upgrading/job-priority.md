@@ -11,18 +11,23 @@ The full behaviour is in
   the upgrade keep 50, so they are served before new undeclared jobs. If some
   models declare priorities between 0 and 50, those jobs were served after
   undeclared ones and are now served before them.
-- **Out-of-range values are errors.** Any 32-bit integer is accepted and used as
-  written, where values were clamped to 0..=100 before. A literal that is not a
+- **Out-of-range values are errors.** A declared priority outside the 32-bit
+  integer range was clamped into it before. Now a literal that is not a
   32-bit integer is rejected at deploy, and an expression that yields one raises
-  an incident.
+  an incident. Declared priorities inside the range, including those above 100 or
+  below 0, keep their value.
+- **Batch job updates accept any 32-bit priority.** `updateJobsBatchOperation`
+  rejected values outside 0 to 100 before.
 - **`zeebe:priorityDefinition` on a job-based task is deprecated.** It still
   works and logs a warning at deploy. Replace it with
   `zeebe:jobPriorityDefinition`; Camunda reads the old one on user tasks only.
-- **The read model gains a `priority` column** (schema version 60). Live jobs are
-  filled in at the first start. Jobs that already ended have no stored priority:
-  search returns 0 for them, sorts them last by `priority` in both directions,
-  and a `priority` filter does not match them. If the read model is rebuilt, a
-  rebuilt job takes the priority the journal or snapshot holds, usually 50.
+- **The read model gains a `priority` column** (schema version 60). Jobs that can
+  still be updated are filled in at the first start, including a job that threw
+  an error while its process instance still runs. Other ended jobs have no stored
+  priority: search returns 0 for them, sorts them last by `priority` in both
+  directions, and a `priority` filter does not match them. If the read model is
+  rebuilt, a rebuilt job takes the priority the journal or snapshot holds,
+  usually 50.
 
 **Rolling upgrade**
 
@@ -32,7 +37,11 @@ A partition switches to the new rules once every member supports
 
 - jobs get the priority the previous release would give them;
 - a request to change a job's priority is refused with `503` (retry it after the
-  upgrade), because an older member would ignore the change.
+  upgrade), because an older member would ignore the change;
+- a batch job update that sets a priority still returns `200` with a batch
+  operation key, and each refused job becomes a failed item. Check the items with
+  `POST /v2/batch-operation-items/search`, and submit the failed updates again
+  after the upgrade.
 
 After the switch a member that is down does not turn the rules off, and a member
 on a previous release cannot rejoin. Finish the upgrade before you deploy models

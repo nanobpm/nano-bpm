@@ -154,11 +154,11 @@ const DECISION_INSTANCE_KEY_SCHEMA_VERSION: i64 = 53;
 /// column (#4236); its migration backfills every existing row.
 const PROCESS_DEFINITION_IS_LATEST_SCHEMA_VERSION: i64 = 54;
 /// The schema version that added `jobs.priority` (#4663). A store migrated
-/// across it holds jobs whose priority was never projected (`NULL`); the live
-/// ones are filled from the engine state at boot
-/// ([`JOB_PRIORITY_BACKFILL_KEY`]), and the ended ones stay `NULL`.
+/// across it holds jobs whose priority was never projected (`NULL`); those
+/// the engine can still update are filled from its state at boot
+/// ([`JOB_PRIORITY_BACKFILL_KEY`]), and the others stay `NULL`.
 const JOB_PRIORITY_SCHEMA_VERSION: i64 = 60;
-/// `meta` key flagging that the live jobs' `priority` awaits an engine-state
+/// `meta` key flagging that the `priority` of migrated jobs awaits an engine-state
 /// backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const JOB_PRIORITY_BACKFILL_KEY: &str = "job_priority_backfill_pending";
 /// v39 added `sequence_flows_taken` (#3206). A store migrated across it
@@ -6569,22 +6569,20 @@ fn endtimeless_terminal_job_predicate(column: &str) -> String {
     format!("{column} IN ({failed}, {errored})")
 }
 
-/// The codes of the job states that are not live ([`JobState::is_live`]).
-const ENDED_JOB_STATE_CODES: [i64; 3] = [
-    job_state_code(JobState::Errored),
-    job_state_code(JobState::Completed),
-    job_state_code(JobState::Canceled),
-];
+/// The job states in which the engine refuses a priority update. An `Errored`
+/// job is not one of them: its priority can still change while its instance
+/// runs, so the engine's value for it is current, never historical (#4663).
+const PRIORITY_FINAL_JOB_STATES: [JobState; 2] = [JobState::Completed, JobState::Canceled];
 
 /// The SQL that every write to an EXISTING `jobs` row uses for its `priority`:
 /// `value`, unless the row has no priority and `state` (the row's state after
-/// the write) is an ended one. Such a job ended before the column existed
-/// (#4663) and stays unknown (`NULL`), whether a snapshot or a replayed event
-/// reaches it.
+/// the write) is one of [`PRIORITY_FINAL_JOB_STATES`]. Such a job ended before
+/// the column existed (#4663) and stays unknown (`NULL`), whether a snapshot or
+/// a replayed event reaches it.
 fn known_job_priority_sql(state: &str, value: &str) -> String {
-    let [errored, completed, canceled] = ENDED_JOB_STATE_CODES;
+    let [completed, canceled] = PRIORITY_FINAL_JOB_STATES.map(job_state_code);
     format!(
-        "CASE WHEN jobs.priority IS NULL AND {state} IN ({errored}, {completed}, {canceled}) \
+        "CASE WHEN jobs.priority IS NULL AND {state} IN ({completed}, {canceled}) \
          THEN NULL ELSE {value} END"
     )
 }
@@ -11098,7 +11096,7 @@ impl ReadStore {
     }
 
     /// Backfills `event_waits` (and, independently, `message_start_subscriptions`
-    /// and the live jobs' `priority`)
+    /// and the `priority` of jobs that can still be updated)
     /// from the boot engine `state` if this store was migrated from a schema
     /// predating it (see [`Self::ensure_schema_on`]), then clears the pending
     /// flag(s). Call it BEFORE replaying the journal tail
@@ -11159,7 +11157,11 @@ impl ReadStore {
         )? > 0;
         if priority_pending {
             // A running instance keeps its ended jobs too; those stay unknown.
-            for job in state.jobs.values().filter(|j| j.state.is_live()) {
+            for job in state
+                .jobs
+                .values()
+                .filter(|j| !PRIORITY_FINAL_JOB_STATES.contains(&j.state))
+            {
                 tx.cexecute(
                     "UPDATE jobs SET priority = ?2 WHERE key = ?1 AND priority IS NULL",
                     params![job.key as i64, job.priority],

@@ -45,6 +45,16 @@ fn completed(job_key: Key) -> Event {
     }
 }
 
+fn errored(job_key: Key) -> Event {
+    Event::JobErrorThrown {
+        job_key,
+        instance_key: 7_000,
+        error_code: "E".into(),
+        worker: None,
+        error_message: None,
+    }
+}
+
 fn job(key: Key, priority: i32) -> Job {
     Job {
         key,
@@ -188,7 +198,10 @@ fn no_write_gives_a_priority_to_a_job_that_ended_without_one() {
         JobState::Completed,
         JobState::Canceled,
     ] {
-        let want = row_state.is_live().then_some(50);
+        // The engine still accepts a priority update for an errored job, so its
+        // value is current there; only these two are history.
+        let ended = matches!(row_state, JobState::Completed | JobState::Canceled);
+        let want = (!ended).then_some(50);
         let row = || {
             let store = ReadStore::open(None).unwrap();
             store.export(&[&created(1, 5)]).unwrap();
@@ -227,6 +240,37 @@ fn no_write_gives_a_priority_to_a_job_that_ended_without_one() {
     }
 }
 
+/// An errored job whose instance still runs accepts a priority update. The
+/// update reaches the store as an event, or inside an adopted snapshot when
+/// the shard missed the event.
+#[test]
+fn an_update_reaches_an_errored_job_that_had_no_priority() {
+    let row = || {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created(1, 50), &errored(1)]).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE jobs SET priority = NULL", [])
+            .unwrap();
+        assert_eq!(job_row(&store, 1).state, JobState::Errored);
+        store
+    };
+    let store = row();
+    apply_at(&store, &updated(1, 80), 2_000);
+    let got = job_row(&store, 1);
+    assert_eq!((got.priority, got.last_update_ms), (Some(80), Some(2_000)));
+
+    let mut errored_job = job(1, 80);
+    errored_job.state = JobState::Errored;
+    let mut state = State::default();
+    state.jobs.insert(1, errored_job);
+    let store = row();
+    store.reconcile_from_engine_state(&state).unwrap();
+    assert_eq!(job_row(&store, 1).priority, Some(80), "snapshot");
+}
+
 #[test]
 fn an_upgraded_store_fills_live_jobs_and_leaves_ended_ones_unknown() {
     let path = std::env::temp_dir().join(format!(
@@ -245,6 +289,8 @@ fn an_upgraded_store_fills_live_jobs_and_leaves_ended_ones_unknown() {
             &completed(2),
             &created(3, 5),
             &created(4, 5),
+            &created(5, 5),
+            &errored(5),
         ])
         .unwrap();
     // Wind it back to the version before the column existed.
@@ -269,19 +315,27 @@ fn an_upgraded_store_fills_live_jobs_and_leaves_ended_ones_unknown() {
         (2, JobState::Completed),
         (3, JobState::Failed),
         (4, JobState::Canceled),
+        (5, JobState::Errored),
     ] {
         let mut job = job(key, 50);
         job.state = job_state;
         state.jobs.insert(key, job);
     }
+    let filled = [
+        (1, Some(50)),
+        (2, None),
+        (3, Some(50)),
+        (4, None),
+        (5, Some(50)),
+    ];
     assert!(store.backfill_pending_event_waits(&state).unwrap());
-    for (key, want) in [(1, Some(50)), (2, None), (3, Some(50)), (4, None)] {
+    for (key, want) in filled {
         assert_eq!(job_row(&store, key).priority, want, "job {key}");
     }
     assert!(!store.backfill_pending_event_waits(&state).unwrap(), "once");
     // A snapshot adopted later still retains the ended jobs.
     store.reconcile_from_engine_state(&state).unwrap();
-    for (key, want) in [(1, Some(50)), (2, None), (3, Some(50)), (4, None)] {
+    for (key, want) in filled {
         assert_eq!(job_row(&store, key).priority, want, "adopted, job {key}");
     }
     drop(store);
