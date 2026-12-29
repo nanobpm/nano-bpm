@@ -583,17 +583,40 @@ one of those versions, upgrade, or avoid all four of these:
 | Start two emptied nodes while the remaining node is off | 197 of 298 instances lost | Kept: the emptied nodes wait for the remaining one |
 | Give a lost machine a new address by restarting the other two | 97 of 282 instances lost | Not tested again: still avoid it |
 
-**A partition that no node leads.** An emptied node refuses to lead while a node
-that may hold the data does not answer. This also applies to the first start of a
-new cluster: start all its nodes. `/debug/raft` on the refusing node says why:
+**A partition that no node leads.** A node that holds nothing of a partition
+refuses to lead it while a node that may hold the data does not answer. This applies
+to an emptied node, to the first start of a new cluster (start all its nodes), and to
+a full stop: only the node that led a partition has it on disk, the others keep their
+copy in memory. So if you stop all nodes and start them without one:
+
+- Partitions the missing node did not lead come back by themselves, 30 to 40 seconds
+  after the start.
+- Partitions it led have no leader until it is back, however long that takes.
+  Requests for the instances they hold answer 503; new instances start on the other
+  partitions. They recover by themselves within seconds of its return, with
+  everything they held.
+
+`/v2/topology` and `/health` do not show this: they still report the missing node as
+a healthy leader. From about 30 seconds after the start, the log and `/debug/raft` on
+the waiting nodes name the node they wait for:
 
 ```text
 lineage_gate=held partition=1 node=1 reason="this node holds no data for it and node 2, which may, does not answer; ..."
 ```
 
-Start the node it names. If that node's data is gone for good, start the refusing
-node once with `NANOBPMN_LEAD_FROM_EMPTY=1`. **This gives up whatever only the
-missing node held.** Remove the setting afterwards.
+Start the node it names. If that node never returns, either:
+
+- start an empty replacement at its old address. It leads the partition once every
+  other node answers that it holds nothing; or
+- restart **one** of the waiting nodes with `NANOBPMN_LEAD_FROM_EMPTY=1`, and remove
+  the setting afterwards. **Before that restart, let the other nodes catch up:** in
+  `/debug/raft`, every partition that node leads must show the same `applied` on each
+  running node. After a full stop the others copy those partitions again from nothing.
+  If the leader goes down before that is done, another node takes over with an
+  incomplete copy and confirmed work is lost.
+
+**Both give up whatever only the missing node held.** If it returns after the second
+option, it follows, and its own copy is kept as described below.
 
 - **Bring a missing node back at its old address.** To move it, wait until all are
   caught up and use the full stop.
