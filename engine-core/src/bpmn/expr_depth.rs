@@ -273,14 +273,8 @@ impl Check {
         if let Some(mi) = multi_instance {
             self.multi_instance(id, mi);
         }
-        for ExecutionListener {
-            event_type: _,
-            job_type,
-            retries,
-        } in start_listeners.iter().chain(end_listeners)
-        {
-            self.field(id, job_type, Feel::Marked);
-            self.opt(id, retries, Feel::Marked);
+        for listener in start_listeners.iter().chain(end_listeners) {
+            self.listener(id, listener);
         }
         for TaskListener {
             event_type: _,
@@ -302,6 +296,16 @@ impl Check {
         }
     }
 
+    fn listener(&mut self, id: &str, listener: &ExecutionListener) {
+        let ExecutionListener {
+            event_type: _,
+            job_type,
+            retries,
+        } = listener;
+        self.field(id, job_type, Feel::Marked);
+        self.opt(id, retries, Feel::Marked);
+    }
+
     fn adhoc(&mut self, def: &AdHocSubProcessDef) {
         let AdHocSubProcessDef {
             container_id,
@@ -314,7 +318,11 @@ impl Check {
             tools,
             inner_flows,
             compensation: _,
+            end_listeners,
         } = def;
+        for listener in end_listeners {
+            self.listener(container_id, listener);
+        }
         self.opt(container_id, completion_condition, Feel::Always);
         self.opt(container_id, active_elements_collection, Feel::Always);
         self.opt(container_id, output_element, Feel::Always);

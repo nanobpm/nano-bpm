@@ -99,6 +99,22 @@ pub(super) fn apply_job(state: &mut State, event: &Event) {
                 .entry(*instance_key)
                 .or_default()
                 .insert(*job_key);
+            // The first `end` listener opens right after the output mappings
+            // applied. Only a nested ad-hoc container records it (#4862).
+            if *listener_index == 0 && *event_type == crate::model::ListenerEventType::End {
+                if let Some(instance) = state.instances.get_mut(instance_key) {
+                    let nested = instance
+                        .adhoc_tool_container_of(*element_instance_key)
+                        .is_some();
+                    if let Some(adhoc) = instance
+                        .adhoc_instances
+                        .get_mut(element_instance_key)
+                        .filter(|_| nested)
+                    {
+                        adhoc.outputs_applied = true;
+                    }
+                }
+            }
         }
 
         Event::TaskListenerJobCreated {

@@ -611,7 +611,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`ClusterVersionLatches::stamp`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -782,7 +782,13 @@ pub const CLUSTER_VERSION_JOB_PRIORITY: u32 = 26;
 /// otherwise decode it, never arm the event sub-process and complete the
 /// container around it. Content-derived like that version.
 pub const CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS: u32 = 27;
-/// Serialized size of `,"cluster_version":27` (#4730): charged whenever an
+/// The cluster version of an entry carrying a definition whose nested ad-hoc
+/// container has `end` execution listeners (#4862). A binary supporting at most
+/// [`CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS`] would otherwise decode it and
+/// complete the container without running them. Content-derived like that
+/// version.
+pub const CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS: u32 = 28;
+/// Serialized size of `,"cluster_version":28` (#4730): charged whenever an
 /// entry carries a stamped model shape, an upper bound whatever other latch is
 /// set.
 pub(super) const MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
@@ -797,7 +803,8 @@ pub(super) const MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 pub fn model_capability_cluster_version(capability: &str) -> Option<u32> {
     use nanobpmn_engine_core::model_capability::{
         ADHOC_COMPENSATION_CAPABILITY, ADHOC_EVENT_SUBPROCESS_CAPABILITY, JOB_PRIORITY_CAPABILITY,
-        NESTED_ADHOC_SUBPROCESS_CAPABILITY, RECEIVE_TASK_CAPABILITY,
+        NESTED_ADHOC_END_LISTENERS_CAPABILITY, NESTED_ADHOC_SUBPROCESS_CAPABILITY,
+        RECEIVE_TASK_CAPABILITY,
     };
     match capability {
         RECEIVE_TASK_CAPABILITY => Some(CLUSTER_VERSION_RECEIVE_TASK),
@@ -805,6 +812,7 @@ pub fn model_capability_cluster_version(capability: &str) -> Option<u32> {
         NESTED_ADHOC_SUBPROCESS_CAPABILITY => Some(CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS),
         JOB_PRIORITY_CAPABILITY => Some(CLUSTER_VERSION_JOB_PRIORITY),
         ADHOC_EVENT_SUBPROCESS_CAPABILITY => Some(CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS),
+        NESTED_ADHOC_END_LISTENERS_CAPABILITY => Some(CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS),
         _ => None,
     }
 }

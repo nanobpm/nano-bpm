@@ -1015,9 +1015,11 @@ impl ProcessAcc {
         // for the tool ITSELF: listeners on deeper elements inside a retained
         // sub-process tool's body run by ordinary token flow and DO fire, so they
         // are left alone. An event sub-process is no tool and runs by ordinary
-        // token flow too (#4717). Document order keeps the error deterministic.
+        // token flow too (#4717). A nested ad-hoc sub-process runs its `end`
+        // listeners (#4862), read from the catalog, but no `start` listeners.
+        // Document order keeps the error deterministic.
         if let Some(bad) = self.nodes.iter().find(|n| {
-            (!n.start_listeners.is_empty() || !n.end_listeners.is_empty())
+            (!n.start_listeners.is_empty() || (!n.end_listeners.is_empty() && !n.is_adhoc))
                 && !n.is_event_subprocess
                 && !wired_handler_ids.contains(&n.id)
                 && n.parent.as_deref().is_some_and(|p| adhoc_ids.contains(p))
@@ -1025,11 +1027,17 @@ impl ProcessAcc {
             return Err(ParseError::UnsupportedExecutionListener {
                 process_id: self.id.clone(),
                 element_id: bad.id.clone(),
-                reason: "an execution listener on a tool of an ad-hoc sub-process is not \
-                         supported: a leaf tool is pruned and a retained embedded tool is \
-                         activated/completed with direct lifecycle events, both bypassing the \
-                         listener gate, so the listener could never fire"
-                    .to_string(),
+                reason: if bad.is_adhoc {
+                    "a `start` execution listener on an ad-hoc sub-process nested in another \
+                     one is not supported: it is activated with direct lifecycle events, \
+                     bypassing the listener gate, so the listener could never fire"
+                } else {
+                    "an execution listener on a tool of an ad-hoc sub-process is not \
+                     supported: a leaf tool is pruned and a retained embedded tool is \
+                     activated/completed with direct lifecycle events, both bypassing the \
+                     listener gate, so the listener could never fire"
+                }
+                .to_string(),
             });
         }
         // Reject a **task listener** declared on a *tool* of an ad-hoc sub-process
@@ -1469,6 +1477,11 @@ impl ProcessAcc {
                     tools: Vec::new(),
                     inner_flows: Vec::new(),
                     compensation: compensating.contains(n.id.as_str()),
+                    end_listeners: if pruned.contains(&n.id) {
+                        n.end_listeners.clone()
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
             // Assign each pruned tool — and each retained embedded-subProcess

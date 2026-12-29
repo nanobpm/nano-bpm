@@ -690,6 +690,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                         completing: false,
                         cancelled: false,
                         interrupted: false,
+                        outputs_applied: false,
                     },
                 );
             }
@@ -739,6 +740,8 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                     .insert(*child_key, local_variables.clone());
                 if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
                     adhoc.active.insert(*child_key);
+                    // New work: the container's outputs are due again.
+                    adhoc.outputs_applied = false;
                 }
             }
         }
