@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::adhoc_completion::{
-    closes_after_listeners, drained_step, event_host_drained, waits_for_tools, DrainedStep,
-    HostFacts,
+    cancel_keeps_end_listener, closes_after_listeners, drained_step, event_host_drained,
+    runs_end_listeners, waits_for_tools, DrainedStep, HostFacts,
 };
 use super::resolve::{JobProps, ResolvedUserTask};
 use super::{boundary, expression, Engine, EngineError, IoMappingFailure, Step};
@@ -651,6 +651,9 @@ impl Engine {
         cancel_remaining: bool,
     ) {
         if cancel_remaining {
+            if self.adhoc_only_end_listeners_left(instance_key, container_key) {
+                return;
+            }
             queue.push_back(Step::CompleteAdHoc {
                 instance_key,
                 container_key,
@@ -687,6 +690,57 @@ impl Engine {
                 cancel: false,
             });
         }
+    }
+
+    /// Whether a cancel request finds nothing to cancel because the container is
+    /// completing already (#4853): an `end` listener's job is open and no tool,
+    /// event sub-process or incident is left. The listener then keeps running
+    /// (Zeebe rejects the request on a completing container). With anything
+    /// left, the request cancels it and the `end` listeners start again.
+    fn adhoc_only_end_listeners_left(&self, instance_key: Key, container_key: Key) -> bool {
+        let Some(adhoc) = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+        else {
+            return false;
+        };
+        cancel_keeps_end_listener(
+            self.adhoc_cancelled_end_listeners_active(),
+            self.adhoc_end_listener_open(container_key),
+            !adhoc.active.is_empty(),
+            !self
+                .adhoc_live_event_subprocesses(instance_key, container_key)
+                .is_empty(),
+            self.adhoc_container_blocked_by_incident(instance_key, container_key),
+        )
+    }
+
+    /// Whether a container that cancels its remaining instances runs its `end`
+    /// listeners (#4853): by this host's choice
+    /// ([`Self::set_adhoc_cancelled_end_listeners`]) or once the partition
+    /// activated [`ADHOC_CANCELLED_END_LISTENERS_CAPABILITY`].
+    fn adhoc_cancelled_end_listeners_active(&self) -> bool {
+        self.adhoc_cancelled_end_listeners
+            || self
+                .state
+                .activated_capabilities
+                .contains(ADHOC_CANCELLED_END_LISTENERS_CAPABILITY)
+    }
+
+    /// Whether a job of one of the container's `end` listeners is live.
+    fn adhoc_end_listener_open(&self, container_key: Key) -> bool {
+        self.state.jobs_on(container_key).any(|j| {
+            j.state.is_live()
+                && matches!(
+                    j.kind,
+                    state::JobKind::ExecutionListener {
+                        event_type: crate::model::ListenerEventType::End,
+                        ..
+                    }
+                )
+        })
     }
 
     /// The `zeebe:ioMapping` of one tool inside an ad-hoc container, read from the
@@ -3480,7 +3534,9 @@ impl Engine {
     /// first (#633). A job whose completion led here is already terminal.
     ///
     /// While [`Self::adhoc_tracks_completion`] is off, only a `Failed` job is
-    /// cancelled, and only by a cancel-remaining teardown (`cancel`). In both
+    /// cancelled, and only by a cancel-remaining teardown (`cancel`), unless
+    /// that teardown may start `end` listeners (#4853), which must not run
+    /// beside the container's agent job or an earlier listener's. In all
     /// cases this must precede [`Self::resolve_incidents_on`], which would
     /// resurrect the failed job.
     fn cancel_container_jobs(
@@ -3489,7 +3545,8 @@ impl Engine {
         container_key: Key,
         cancel: bool,
     ) -> Vec<Event> {
-        let tracked = self.adhoc_tracks_completion(instance_key, container_key);
+        let tracked = self.adhoc_tracks_completion(instance_key, container_key)
+            || (cancel && self.adhoc_cancelled_end_listeners_active());
         self.state
             .jobs_on(container_key)
             .filter(|j| {
@@ -3555,16 +3612,7 @@ impl Engine {
             .get(&instance_key)
             .and_then(|i| i.adhoc_instances.get(&container_key))
             .is_some_and(|a| a.completing);
-        let end_listener_open = self.state.jobs_on(container_key).any(|j| {
-            j.state.is_live()
-                && matches!(
-                    j.kind,
-                    state::JobKind::ExecutionListener {
-                        event_type: crate::model::ListenerEventType::End,
-                        ..
-                    }
-                )
-        });
+        let end_listener_open = self.adhoc_end_listener_open(container_key);
         drained_step(
             declarative,
             marked,
@@ -3588,6 +3636,7 @@ impl Engine {
             vec![Event::AdHocCompletionDeferred {
                 instance_key,
                 container_key,
+                cancelled: false,
             }]
         } else {
             Vec::new()
@@ -3656,7 +3705,10 @@ impl Engine {
         container_key: Key,
         cancel: bool,
     ) -> (Vec<Event>, Vec<Step>) {
-        let (element_id, output_collection, active) = match self
+        // `reported_cancelled`: an earlier completion cancelled the remaining
+        // instances and was held open past its `end` listeners (#4853). It only
+        // reaches `AdHocCompleted`; `cancel` alone decides the teardown.
+        let (element_id, output_collection, active, reported_cancelled) = match self
             .state
             .instances
             .get(&instance_key)
@@ -3666,6 +3718,7 @@ impl Engine {
                 a.element_id.clone(),
                 a.output_collection.clone(),
                 a.active.iter().copied().collect::<Vec<Key>>(),
+                cancel || a.cancelled,
             ),
             None => return (Vec::new(), Vec::new()),
         };
@@ -3852,7 +3905,7 @@ impl Engine {
             events.push(Event::AdHocCompleted {
                 instance_key,
                 container_key,
-                cancelled: cancel,
+                cancelled: reported_cancelled,
             });
             let (mi_events, mi_followups) =
                 self.complete_mi_child(instance_key, container_key, element_id, scope, None);
@@ -3987,7 +4040,7 @@ impl Engine {
                 events.push(Event::AdHocCompleted {
                     instance_key,
                     container_key,
-                    cancelled: cancel,
+                    cancelled: reported_cancelled,
                 });
             }
             return (events, tool_followups);
@@ -4002,19 +4055,21 @@ impl Engine {
         // End-listener gate (ADR 0037): fires the container's `end` listeners at
         // the container boundary once its tools have drained.
         // `finalize_adhoc_container` emits the parked `ElementCompleted` +
-        // `AdHocCompleted` + outgoing flows. Only the natural completion is gated;
-        // a cancel-remaining-instances completion (`cancel`) stays inline — its
-        // `cancelled` flag cannot be re-derived at drain time, and running end
-        // listeners on an aborted container is not meaningful.
-        if !cancel
-            && !self
-                .listeners_of(
-                    instance_key,
-                    &element_id,
-                    crate::model::ListenerEventType::End,
-                )
-                .is_empty()
-        {
+        // `AdHocCompleted` + outgoing flows. A completion that cancelled the
+        // remaining instances (`cancel`) runs them too, as in Zeebe (#4853);
+        // until that is active it stays inline, like the previous release.
+        let has_end_listeners = !self
+            .listeners_of(
+                instance_key,
+                &element_id,
+                crate::model::ListenerEventType::End,
+            )
+            .is_empty();
+        if runs_end_listeners(
+            cancel,
+            self.adhoc_cancelled_end_listeners_active(),
+            has_end_listeners,
+        ) {
             let mut listener_vars =
                 (*self.variables_for_element(instance_key, container_key)).clone();
             if let Some(map) = &collection_map {
@@ -4058,9 +4113,31 @@ impl Engine {
                 // the sub-process path; a no-op when the container carries none).
                 events.extend(self.disarm_boundaries_on(container_key));
                 events.extend(self.disarm_event_subprocess_events(instance_key, container_key));
-                // A tool that ran while a chain was open completes the
-                // container again: the fresh chain sees its result.
-                events.extend(self.cancel_container_jobs(instance_key, container_key, false));
+                if cancel {
+                    // The record outlives this teardown, so the cancelled tools
+                    // leave its active set here, and the cancellation is
+                    // recorded for the eventual `AdHocCompleted`.
+                    events.extend(active.iter().map(|&child_key| Event::AdHocToolCompleted {
+                        instance_key,
+                        container_key,
+                        child_key,
+                        output: None,
+                    }));
+                    events.push(Event::AdHocCompletionDeferred {
+                        instance_key,
+                        container_key,
+                        cancelled: true,
+                    });
+                    // Steps already queued for the container (an activation, a
+                    // second tool that met the completion condition) are dead,
+                    // as they are when the container completes at once.
+                    self.torn_down_scopes.insert(container_key);
+                } else {
+                    // A tool that ran while a chain was open completes the
+                    // container again: the fresh chain sees its result. (A
+                    // cancelling teardown already cancelled the open job.)
+                    events.extend(self.cancel_container_jobs(instance_key, container_key, false));
+                }
                 events.push(job);
                 return (events, Vec::new());
             }
@@ -4075,7 +4152,7 @@ impl Engine {
         events.push(Event::AdHocCompleted {
             instance_key,
             container_key,
-            cancelled: cancel,
+            cancelled: reported_cancelled,
         });
         let (more, followups) =
             self.leave_adhoc_container(instance_key, container_key, &element_id, scope);
@@ -4393,13 +4470,13 @@ impl Engine {
         container_key: Key,
         cancelled: bool,
     ) -> (Vec<Event>, Vec<Step>) {
-        let element_id = match self
+        let (element_id, remaining_cancelled) = match self
             .state
             .instances
             .get(&instance_key)
             .and_then(|i| i.adhoc_instances.get(&container_key))
         {
-            Some(a) => a.element_id.clone(),
+            Some(a) => (a.element_id.clone(), a.cancelled),
             None => return (Vec::new(), Vec::new()),
         };
         // A tool activated while the listeners ran keeps the container open; the
@@ -4429,7 +4506,7 @@ impl Engine {
             Event::AdHocCompleted {
                 instance_key,
                 container_key,
-                cancelled,
+                cancelled: cancelled || remaining_cancelled,
             },
         ]);
         let (more, followups) =
@@ -4788,6 +4865,14 @@ pub(super) enum AdHocPostTool {
 /// replicates runs it without the latch
 /// ([`Engine::set_adhoc_completion_waits`]).
 pub const ADHOC_COMPLETION_WAIT_CAPABILITY: &str = "adhoc-completion-wait-v1";
+
+/// The capability (#4853) under which an ad-hoc container that completes by
+/// cancelling its remaining instances runs its `end` listeners, as in Zeebe. A
+/// replicated partition activates it only through the generic one-way latch
+/// (#4237), so every replica switches at the same applied entry. A host no
+/// other binary replicates runs it without the latch
+/// ([`Engine::set_adhoc_cancelled_end_listeners`]).
+pub const ADHOC_CANCELLED_END_LISTENERS_CAPABILITY: &str = "adhoc-cancelled-end-listeners-v1";
 
 /// The records activating an ad-hoc tool: its `#innerInstance` `(key, id)`,
 /// the tool beneath it, and `activated`, its [`Event::AdHocToolActivated`].

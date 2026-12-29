@@ -71,7 +71,9 @@ Resolved by https://github.com/nanobpm/nano-bpm/pull/4256 (cluster version
   event sub-process also compensates the enclosing scope) and
   `listener-job-error-rejection-v1`
   (https://github.com/nanobpm/nano-bpm/issues/4839: a listener job cannot throw
-  a BPMN error) work the same way.
+  a BPMN error) work the same way, as does `adhoc-cancelled-end-listeners-v1`
+  (https://github.com/nanobpm/nano-bpm/issues/4853: an ad-hoc sub-process that
+  cancels its remaining instances runs its `end` listeners).
 - **The dedicated latches** (MESSAGE_CORRELATION_ACK, EVENT_GATEWAY_RUNTIME,
   BOUNDARY_CANCELING_LISTENERS, SUBSCRIPTION_PROCESS_ID_ENVELOPE,
   MESSAGE_CORRELATION_ACK_V2, START_DISPATCH_ACK, ADHOC_CONTAINER_OUTPUTS)

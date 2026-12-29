@@ -132,6 +132,7 @@ impl Engine {
             adhoc_terminated_tool_release: true,
             event_subprocess_enclosing_compensation: true,
             listener_job_error_rejection: true,
+            adhoc_cancelled_end_listeners: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
@@ -459,6 +460,15 @@ impl Engine {
     /// activation latch.
     pub fn set_listener_job_error_rejection(&mut self, enabled: bool) {
         self.listener_job_error_rejection = enabled;
+    }
+
+    /// Sets whether an ad-hoc container that cancels its remaining instances
+    /// runs its `end` listeners (#4853) without the partition having activated
+    /// [`super::ADHOC_CANCELLED_END_LISTENERS_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so every replica switches on the
+    /// activation latch.
+    pub fn set_adhoc_cancelled_end_listeners(&mut self, enabled: bool) {
+        self.adhoc_cancelled_end_listeners = enabled;
     }
 
     /// Sets whether a byte-bounded broadcast may stage an oversized signal
@@ -1453,6 +1463,7 @@ impl Engine {
             adhoc_terminated_tool_release: true,
             event_subprocess_enclosing_compensation: true,
             listener_job_error_rejection: true,
+            adhoc_cancelled_end_listeners: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,

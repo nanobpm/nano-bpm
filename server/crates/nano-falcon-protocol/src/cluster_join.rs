@@ -330,6 +330,13 @@ pub const FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION: &str =
 /// latch; a non-replicated journal always rejects.
 pub const FEATURE_LISTENER_JOB_ERROR_REJECTION: &str =
     nanobpmn_engine_core::LISTENER_JOB_ERROR_REJECTION_CAPABILITY;
+/// An ad-hoc container that completes by cancelling its remaining instances
+/// runs its `end` listeners (#4853), where a previous release completes at
+/// once, so replicas would journal different events. Activated like
+/// [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through the generic one-way
+/// latch; a non-replicated journal always runs them.
+pub const FEATURE_ADHOC_CANCELLED_END_LISTENERS: &str =
+    nanobpmn_engine_core::ADHOC_CANCELLED_END_LISTENERS_CAPABILITY;
 /// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast
 /// stages an oversized recipient's output-mapping writes across commands as
 /// `SignalOutputStaged` / `SignalOutputCommitted` /
@@ -889,6 +896,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
     FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION,
     FEATURE_LISTENER_JOB_ERROR_REJECTION,
+    FEATURE_ADHOC_CANCELLED_END_LISTENERS,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_LAYOUT_GROUP,

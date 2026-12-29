@@ -89,7 +89,8 @@ mod timers_catch;
 mod token_flow;
 mod user_task;
 pub use adhoc::{
-    adhoc_inner_instance_id, ADHOC_COMPLETION_WAIT_CAPABILITY, ADHOC_INNER_INSTANCE_ID_POSTFIX,
+    adhoc_inner_instance_id, ADHOC_CANCELLED_END_LISTENERS_CAPABILITY,
+    ADHOC_COMPLETION_WAIT_CAPABILITY, ADHOC_INNER_INSTANCE_ID_POSTFIX,
 };
 use api::job_activatable;
 pub use api::{ActivatedJob, ColdTopology, NoColdTopology};
@@ -573,6 +574,12 @@ pub struct Engine {
     /// replicated host turns it off, so its replicas switch only on the
     /// generic latch. Host-set, never persisted.
     listener_job_error_rejection: bool,
+    /// Whether an ad-hoc container that cancels its remaining instances runs
+    /// its `end` listeners (#4853) although the partition did not activate
+    /// [`ADHOC_CANCELLED_END_LISTENERS_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    adhoc_cancelled_end_listeners: bool,
     /// Whether a byte-bounded broadcast may stage an oversized signal
     /// recipient's output across commands (#3611) instead of delivering it
     /// whole in one command (the previous release's emission). On by

@@ -1,4 +1,4 @@
-//! Kani harnesses for the pure ad-hoc completion kernels (#4779, #4717). See
+//! Kani harnesses for the pure ad-hoc completion kernels (#4779, #4717, #4853). See
 //! `formal/kani/README.md`.
 use super::*;
 
@@ -117,4 +117,47 @@ fn adhoc_closes_after_listeners_exactly_when_idle() {
     kani::cover!(closes && cancelled && live);
     kani::cover!(closes && !cancelled);
     kani::cover!(!closes && !outstanding);
+}
+
+/// Over every input: a container without `end` listeners never runs any; one
+/// that completes naturally always runs them; one that cancels its remaining
+/// instances runs them exactly once that rule is active.
+#[kani::proof]
+fn adhoc_runs_end_listeners_total_and_exact() {
+    let (cancelling, after_cancel, has): (bool, bool, bool) =
+        (kani::any(), kani::any(), kani::any());
+    let runs = runs_end_listeners(cancelling, after_cancel, has);
+    if !has {
+        assert!(!runs);
+    } else if cancelling {
+        assert_eq!(runs, after_cancel);
+    } else {
+        assert!(runs);
+    }
+    kani::cover!(runs && cancelling);
+    kani::cover!(runs && !after_cancel);
+    kani::cover!(!runs && has);
+}
+
+/// Over every input: a cancel request is dropped only while an `end` listener
+/// is open and the rule is active, never around anything it could cancel, and
+/// always when the listener is all that is left.
+#[kani::proof]
+fn adhoc_cancel_keeps_end_listener_total_and_exact() {
+    let after_cancel: bool = kani::any();
+    let open: bool = kani::any();
+    let tools: bool = kani::any();
+    let live: bool = kani::any();
+    let blocked: bool = kani::any();
+    let keeps = cancel_keeps_end_listener(after_cancel, open, tools, live, blocked);
+    if !after_cancel || !open || tools || live || blocked {
+        assert!(!keeps);
+    } else {
+        assert!(keeps);
+    }
+    kani::cover!(keeps);
+    kani::cover!(!keeps && after_cancel && open && tools && !live && !blocked);
+    kani::cover!(!keeps && after_cancel && open && !tools && live && !blocked);
+    kani::cover!(!keeps && after_cancel && open && !tools && !live && blocked);
+    kani::cover!(!keeps && !after_cancel && open && !tools && !live && !blocked);
 }

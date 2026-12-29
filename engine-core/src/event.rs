@@ -2885,9 +2885,19 @@ pub enum Event {
     /// previous release cannot decode it: a replicated partition emits it only
     /// once it activated `adhoc-completion-wait-v1`, or for a container hosting
     /// an event sub-process, which that release refuses anyway.
+    ///
+    /// `cancelled`: the completion cancelled the remaining instances and now
+    /// waits for the container's `end` listeners (#4853). Durable so the
+    /// eventual [`Event::AdHocCompleted`] still reports it. Set only once
+    /// `adhoc-cancelled-end-listeners-v1` is active.
     AdHocCompletionDeferred {
         instance_key: Key,
         container_key: Key,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        cancelled: bool,
     },
     /// An ad-hoc container completed (the agent signalled completion, or no tools
     /// remained and none were requested, or a cancel was requested). Its runtime
