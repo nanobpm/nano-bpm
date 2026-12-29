@@ -724,7 +724,7 @@ impl Engine {
     /// nested one: no release without the rule runs such a definition (#4862).
     fn adhoc_cancelled_end_listeners_active(&self, instance_key: Key, container_key: Key) -> bool {
         self.adhoc_cancelled_end_listeners
-            || self.adhoc_has_nested_end_listeners(instance_key, container_key)
+            || self.adhoc_uses_nested_end_listeners(instance_key, container_key)
             || self
                 .state
                 .activated_capabilities
@@ -744,6 +744,17 @@ impl Engine {
             .and_then(|i| i.adhoc_instances.get(&container_key))
             .and_then(|a| self.adhoc_def_ref(instance_key, &a.element_id))
             .is_some_and(|d| !d.end_listeners.is_empty())
+    }
+
+    /// Whether the live container is nested in another one and has `end`
+    /// listeners (#4862): it declares them, or opened one before a migration
+    /// dropped them. No release without the rules for these runs either.
+    fn adhoc_uses_nested_end_listeners(&self, instance_key: Key, container_key: Key) -> bool {
+        self.adhoc_has_nested_end_listeners(instance_key, container_key)
+            || (self.end_listener_job_created(container_key)
+                && self
+                    .adhoc_tool_container_of(instance_key, container_key)
+                    .is_some())
     }
 
     /// Whether the nested container applied its output mappings, opened its
@@ -803,9 +814,6 @@ impl Engine {
     /// and the container, still due to complete, runs its `end` listeners again
     /// once the tool is done.
     fn adhoc_refusal_superseded(&self, instance_key: Key, container_key: Key) -> Vec<Event> {
-        if !self.adhoc_has_nested_end_listeners(instance_key, container_key) {
-            return Vec::new();
-        }
         let Some(incident_key) = self.adhoc_refused_result(instance_key, container_key) else {
             return Vec::new();
         };
@@ -3775,7 +3783,7 @@ impl Engine {
                 .activated_capabilities
                 .contains(ADHOC_COMPLETION_WAIT_CAPABILITY)
             || self.adhoc_hosts_event_subprocess(instance_key, container_key)
-            || self.adhoc_has_nested_end_listeners(instance_key, container_key)
+            || self.adhoc_uses_nested_end_listeners(instance_key, container_key)
     }
 
     /// Gathers the inputs of [`drained_step`]. An agent that ended its loop
@@ -4891,22 +4899,10 @@ impl Engine {
         instance_key: Key,
         element_instance_key: Key,
     ) -> Option<(Key, Key)> {
-        let inner_key = self.scope_of(instance_key, element_instance_key);
-        if inner_key == 0 {
-            return None;
-        }
-        let container_key = self.scope_of(instance_key, inner_key);
-        if container_key == 0 {
-            return None;
-        }
-        let is_tool = self
-            .state
+        self.state
             .instances
-            .get(&instance_key)
-            .and_then(|i| i.adhoc_instances.get(&container_key))
-            .map(|a| a.active.contains(&element_instance_key))
-            .unwrap_or(false);
-        is_tool.then_some((container_key, inner_key))
+            .get(&instance_key)?
+            .adhoc_tool_container_of(element_instance_key)
     }
 
     /// Whether an ad-hoc tool's catalog entry propagates all child variables

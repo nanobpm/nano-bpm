@@ -1352,6 +1352,19 @@ pub struct MigratedIdentity<'a> {
 }
 
 impl ProcessInstance {
+    /// The ad-hoc container that lists `element_instance_key` as an active tool,
+    /// and the tool's inner instance: `(container, inner instance)`. Two lookups
+    /// up the scope chain, so its cost does not grow with the other containers.
+    pub(crate) fn adhoc_tool_container_of(&self, element_instance_key: Key) -> Option<(Key, Key)> {
+        let inner_key = *self.scopes.get(&element_instance_key)?;
+        let container_key = *self.scopes.get(&inner_key)?;
+        self.adhoc_instances
+            .get(&container_key)?
+            .active
+            .contains(&element_instance_key)
+            .then_some((container_key, inner_key))
+    }
+
     /// Records a migration from the instance's CURRENT identity to
     /// `(target_process_id, target_definition_key)` that re-homed the `rows`
     /// `(key, mapped element id)` and left the `kept` rows `(key, element id)`

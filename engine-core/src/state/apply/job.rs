@@ -104,9 +104,8 @@ pub(super) fn apply_job(state: &mut State, event: &Event) {
             if *listener_index == 0 && *event_type == crate::model::ListenerEventType::End {
                 if let Some(instance) = state.instances.get_mut(instance_key) {
                     let nested = instance
-                        .adhoc_instances
-                        .values()
-                        .any(|parent| parent.active.contains(element_instance_key));
+                        .adhoc_tool_container_of(*element_instance_key)
+                        .is_some();
                     if let Some(adhoc) = instance
                         .adhoc_instances
                         .get_mut(element_instance_key)

@@ -18,6 +18,28 @@ fn in1() -> String {
     )
 }
 
+/// `inner` with an agent job on `in1` instead of its activation collection.
+fn agentic(inner: &str) -> String {
+    inner.replacen(
+        r#"<zeebe:adHoc activeElementsCollection='=["A","B"]' />"#,
+        r#"<zeebe:taskDefinition type="agent" />"#,
+        1,
+    )
+}
+
+/// The agent says that it is done.
+fn agent_is_done(run: &mut Run) {
+    let job = run.engine.activate_jobs("agent", "w", 1, 60_000, 0)[0].key;
+    run.apply(Command::complete_job_with_result(
+        job,
+        BTreeMap::new(),
+        crate::model::AdHocJobResult {
+            completion_condition_fulfilled: true,
+            ..Default::default()
+        },
+    ));
+}
+
 pub(super) fn nested() -> ProcessDefinition {
     model("p", HOST, &in1(), "")
 }
@@ -337,22 +359,10 @@ fn a_tool_finished_after_a_refusal_runs_the_end_listeners_again() {
 /// asks the agent for no further turn.
 #[test]
 fn a_tool_finished_after_a_refusal_asks_the_agent_for_no_turn() {
-    let agent = in1().replace(
-        r#"<zeebe:adHoc activeElementsCollection='=["A","B"]' />"#,
-        r#"<zeebe:taskDefinition type="agent" />"#,
-    );
-    let mut run = Run::start(model("p", HOST, &agent, ""));
+    let mut run = Run::start(model("p", HOST, &agentic(&in1()), ""));
     set(&mut run, "stop", Value::Bool(false));
     results(&mut run, Value::Str("no list".into()));
-    let job = run.engine.activate_jobs("agent", "w", 1, 60_000, 0)[0].key;
-    run.apply(Command::complete_job_with_result(
-        job,
-        BTreeMap::new(),
-        crate::model::AdHocJobResult {
-            completion_condition_fulfilled: true,
-            ..Default::default()
-        },
-    ));
+    agent_is_done(&mut run);
     listen(&mut run, "first", "1");
     listen(&mut run, "second", "2");
     activate_tool(&mut run, "in1", "A");
@@ -366,7 +376,11 @@ fn a_tool_finished_after_a_refusal_asks_the_agent_for_no_turn() {
 
 /// `in1` with output mappings, whose first listener's type is a mapped value.
 fn mapped(outputs: &str, after: &str) -> ProcessDefinition {
-    let inner = in1()
+    mapped_in(&in1(), outputs, after)
+}
+
+fn mapped_in(inner: &str, outputs: &str, after: &str) -> ProcessDefinition {
+    let inner = inner
         .replacen(r#"type="first""#, r#"type="=kind""#, 1)
         .replacen(
             "<zeebe:executionListeners>",
@@ -532,7 +546,10 @@ fn a_shadowed_output_reaches_the_listeners_and_the_parent() {
 
 /// The `mapped` model as process `q`, with these listener types on `in1`.
 fn remodelled(listeners: &[&str], after: &str) -> ProcessDefinition {
-    let mut def = mapped(KIND_AND_COUNT, after);
+    relisten(mapped(KIND_AND_COUNT, after), listeners)
+}
+
+fn relisten(mut def: ProcessDefinition, listeners: &[&str]) -> ProcessDefinition {
     def.id = "q".into();
     let nested = def.adhoc.iter_mut().find(|c| c.container_id == "in1");
     let declared = &mut nested.unwrap().end_listeners;
@@ -683,4 +700,89 @@ fn a_late_tool_applies_the_output_mappings_again_after_a_migration() {
             finish(&mut run);
         }
     }
+}
+
+/// Whether a refusal is superseded is a fact of the instance too: a late tool
+/// resolves it even if a migration dropped the listeners since. The agent of a
+/// completing container is asked for no turn, whatever the wait's setting.
+#[test]
+fn a_late_tool_supersedes_a_refusal_after_a_migration_dropped_the_listeners() {
+    for agent in [false, true] {
+        for repaired in [false, true] {
+            for waits in [false, true] {
+                let mut run = refused_run(agent, waits);
+                migrate(&mut run, dropped(agent), &[]);
+                activate_tool(&mut run, "in1", "A");
+                assert!(incidents(&run).is_empty(), "the refusal is superseded");
+                if repaired {
+                    results(&mut run, Value::List(vec![]));
+                }
+                run.complete("A");
+                assert!(run.open("agent").is_empty(), "no further turn");
+                if !repaired {
+                    results(&mut run, Value::List(vec![]));
+                    resolve(&mut run);
+                }
+                assert_eq!(variable(&run, "n"), Value::Int(3), "mapped again, once");
+                finish(&mut run);
+            }
+        }
+    }
+}
+
+/// A tool that runs while a retained listener finishes keeps the container open
+/// after the same migration.
+#[test]
+fn a_late_tool_outlives_a_retained_listener_after_a_migration() {
+    for agent in [false, true] {
+        for waits in [false, true] {
+            let mut run = completing_run(agent, waits);
+            activate_tool(&mut run, "in1", "A");
+            migrate(&mut run, dropped(agent), &["A"]);
+            listen(&mut run, "audit", "1");
+            assert_eq!(run.open("A").len(), 1, "A still runs");
+            run.complete("A");
+            assert!(run.open("agent").is_empty(), "no further turn");
+            assert_eq!(variable(&run, "n"), Value::Int(3));
+            finish(&mut run);
+        }
+    }
+}
+
+/// The `mapped` model, optionally with an agent's container.
+fn mapped_for(agent: bool) -> ProcessDefinition {
+    let inner = if agent { agentic(&in1()) } else { in1() };
+    mapped_in(&inner, KIND_AND_COUNT, "")
+}
+
+/// The migration target without `end` listeners.
+fn dropped(agent: bool) -> ProcessDefinition {
+    relisten(mapped_for(agent), &[])
+}
+
+/// `in1` completing, its first listener `audit` open and `n` mapped to 2.
+fn completing_run(agent: bool, waits: bool) -> Run {
+    let mut run = Run::start(mapped_for(agent));
+    run.engine.set_adhoc_completion_waits(waits);
+    set(&mut run, "stop", Value::Bool(false));
+    set(&mut run, "n", Value::Int(1));
+    set(&mut run, "source", Value::Str("audit".into()));
+    if agent {
+        agent_is_done(&mut run);
+    } else {
+        run.complete("A");
+        run.complete("B");
+    }
+    assert_eq!(variable(&run, "n"), Value::Int(2));
+    run
+}
+
+/// The same once the parent refused the result.
+fn refused_run(agent: bool, waits: bool) -> Run {
+    let mut run = completing_run(agent, waits);
+    results(&mut run, Value::Str("no list".into()));
+    listen(&mut run, "audit", "1");
+    listen(&mut run, "second", "2");
+    assert_eq!(incidents(&run).len(), 1, "refused");
+    run
 }
