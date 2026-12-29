@@ -342,6 +342,7 @@ jobs:
               - 'server/src/standby.rs'
               - 'server/src/engine_enforcement.rs'
               - 'server/crates/nano-falcon-protocol/src/cluster_join.rs'
+              - 'engine-core/src/model_capability.rs'
               - 'server/crates/nano-server-raft/src/**'
               - 'server/src/main.rs'
               - 'server/src/falcon.rs'

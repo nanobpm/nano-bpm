@@ -99,7 +99,9 @@ test("harness rejects an explicit straddling tag", () => {
 // scripts, a ledger with one boundary at 0.2.0, tag v0.1.0 lacking the feature
 // and tag v0.2.0 carrying it. Exercises cmd_old_ref's boundary filtering for
 // real instead of grepping its source.
-function harnessFixture({ bigFeatureFile = false } = {}) {
+// modelFeature: the feature is a model-shape capability, named in
+// model_capability.rs only.
+function harnessFixture({ bigFeatureFile = false, modelFeature = false } = {}) {
   const dir = mkdtempSync(resolve(tmpdir(), "ub-repo-"));
   const git = (...a) => execFileSync("git", ["-C", dir, ...a], { encoding: "utf8" });
   git("init", "-q");
@@ -123,8 +125,11 @@ function harnessFixture({ bigFeatureFile = false } = {}) {
   // bigFeatureFile: the feature name sits at the top of a file far larger than
   // a pipe buffer, so a `git show | grep -q` probe dies of SIGPIPE (#2669).
   const pad = bigFeatureFile ? "// pad\n".repeat(400_000) : "";
-  writeFileSync(feat, 'const F: &[&str] = &["feat-x"];\n' + pad);
-  git("commit", "-qam", "new");
+  const model = resolve(dir, "engine-core/src/model_capability.rs");
+  mkdirSync(dirname(model), { recursive: true });
+  writeFileSync(modelFeature ? model : feat, 'const F: &[&str] = &["feat-x"];\n' + pad);
+  git("add", "-A");
+  git("commit", "-qm", "new");
   git("tag", "v0.2.0");
   // The published releases: the harness refreshes its tags from here.
   const origin = mkdtempSync(resolve(tmpdir(), "ub-origin-"));
@@ -161,6 +166,16 @@ test("old-ref never mistakes a feature-carrying tag for one lacking it (pipefail
       assert.equal(r.status, 0, r.stderr);
       assert.equal(r.stdout.trim(), "", "a tag carrying the feature must never be the old ref");
     }
+  } finally { f.cleanup(); }
+});
+
+test("old-ref reads model-shape capabilities (#4850)", () => {
+  const f = harnessFixture({ modelFeature: true });
+  try {
+    // v0.2.0 carries feat-x; v0.1.0 straddles the 0.2.0 boundary -> no candidate.
+    const r = f.run(["old-ref"], "0.2.5");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "", "a tag carrying the feature must never be the old ref");
   } finally { f.cleanup(); }
 });
 

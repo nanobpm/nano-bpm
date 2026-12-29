@@ -109,6 +109,11 @@ jobs:
           - feature: cluster-layout-adoption
             allow-unreleased: ''
             tag: v0.30.1
+          # #4850 (RELEASE.md section 1e2): an event sub-process directly
+          # inside an ad-hoc sub-process (#4717, cluster version 27): refused
+          # while an old member remains, then deployed, fired and restarted.
+          - feature: adhoc-event-subprocess-v1
+            allow-unreleased: '1'
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
