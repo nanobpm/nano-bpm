@@ -161,7 +161,7 @@ impl ServerImpl {
             .await
         {
             Ok(part) => {
-                self.raft_registry().insert(part);
+                self.install_member(part);
                 tracing::warn!(
                     "observer promotion: node {} resumed its promoted lineage of \
                      partition {p} (epoch {epoch}) as sole voter (#3703)",
@@ -1289,8 +1289,9 @@ impl ServerImpl {
             .contains_key(&p)
     }
 
-    /// The single proposal-hold gate for every published replacement
-    /// receiver (#4246 review): each receiver publisher (boot recovery's
+    /// The single reservation-hold gate for every published replacement
+    /// receiver (#4246 review; the hold of a promotion that is not durable yet
+    /// is [`Self::install_member`]'s): each receiver publisher (boot recovery's
     /// `install_recovered_receiver`, and `publish_rebuilt_receiver` /
     /// `publish_recovered_group`, the only callers of `install_raft_group`)
     /// calls this before publishing, so no path can publish a receiver that
@@ -1637,7 +1638,7 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.bind_adopted_receiver(p, &part);
-        self.raft.insert(part);
+        self.install_member(part);
         if recovered_receiver_clears_mark(map.get(&p).copied(), epoch, leader) {
             self.promotion_adoption_pending
                 .lock()

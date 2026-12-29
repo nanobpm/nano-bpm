@@ -12007,7 +12007,7 @@ impl ServerImpl {
     /// rebuild lock was taken) is still the pending adoption. A rebuild that
     /// started before a newer adoption leaves that adoption marked.
     fn install_raft_group(&self, p: u64, part: Arc<crate::raft::RaftPartition>, observed: u64) {
-        self.raft.insert(part.clone());
+        self.install_member(part.clone());
         let mut pending = self
             .promotion_adoption_pending
             .lock()
@@ -12116,7 +12116,7 @@ impl ServerImpl {
         if map.get(&p).copied() != Some((epoch, me)) {
             return false;
         }
-        self.raft.insert(part);
+        self.install_member(part);
         self.promotion_adoption_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -25322,7 +25322,7 @@ impl ServerImpl {
                         {
                             refuse_to_start(&e);
                         }
-                        server.raft_registry().insert(Arc::new(part));
+                        server.install_member(Arc::new(part));
                         tracing::info!(
                             "raft: node {} hosting a member for partition {p}",
                             topology.node_id
@@ -25426,7 +25426,7 @@ impl ServerImpl {
                     };
                     match hosted {
                         Ok(part) => {
-                            server.raft_registry().insert(Arc::new(part));
+                            server.install_member(Arc::new(part));
                             tracing::info!(
                                 "raft: node {} hosting owned partition {p} ({})",
                                 topology.node_id,
@@ -26203,6 +26203,7 @@ impl ServerImpl {
         for p in topology.replica_partitions() {
             if let Some(view) = &view {
                 self.unseal_finished_promotions(p, view);
+                self.release_ended_promotion(p);
             }
             if let Some(view) = &view
                 && self.lineage_held(p)
@@ -29129,6 +29130,9 @@ impl ServerImpl {
                         predecessor_binding.0,
                         predecessor_binding.1,
                     );
+                }
+                if !rebuilt_fresh {
+                    self.resume_promotion(p, &part).await;
                 }
                 // #3704 / #4280 review: pin, hold, then publish (see the helper).
                 self.publish_recovered_group(

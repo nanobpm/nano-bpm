@@ -60,10 +60,11 @@ pub(crate) struct LineageState {
 /// A promotion of one partition on this node, from the moment it is reserved
 /// until its seed snapshot and its stamp are committed
 /// ([`ServerImpl::settle_durable_lineage`]). Everything that must not happen
-/// in between is derived from it: proposals stay held
-/// ([`ServerImpl::release_proposals_unless_forming`]), peers are told that a
-/// lineage is forming ([`ServerImpl::replica_lineage_report`]), and none is
-/// announced. On disk it is the intent [`self_promotion::begin`] writes.
+/// in between is derived from it: proposals stay held, on every member that is
+/// installed meanwhile ([`ServerImpl::install_member`]) and on every path that
+/// ends another hold ([`ServerImpl::release_proposals_unless_forming`]), peers
+/// are told that a lineage is forming
+/// ([`ServerImpl::replica_lineage_report`]), and none is announced. On disk it is the intent [`self_promotion::begin`] writes.
 #[derive(Clone, Copy, Debug, Default)]
 struct Promotion {
     /// `false`: the attempt was aborted; only `carried` is still of use.
@@ -998,7 +999,7 @@ impl ServerImpl {
             let me = u64::from(self.engine.topology().node_id);
             RaftPartition::bootstrap_receiver_healing(me, p, engine, transport)
                 .await
-                .map(|part| self.raft.insert(Arc::new(part)))
+                .map(|part| self.install_member(Arc::new(part)))
         };
         match receiver {
             Ok(()) => self.unhold_lineage(p),
@@ -1080,7 +1081,7 @@ impl ServerImpl {
                 Ok(part) if repin => {
                     self.install_recovered_receiver(p, Arc::new(part), theirs.epoch, leader);
                 }
-                Ok(part) => self.raft.insert(Arc::new(part)),
+                Ok(part) => self.install_member(Arc::new(part)),
                 Err(e) => {
                     self.hold_lineage(p, format!("it cannot be hosted as a receiver: {e:#}"));
                     return;
@@ -1146,7 +1147,7 @@ impl ServerImpl {
                 .ok_or_else(|| anyhow::anyhow!("its raft log awaits a repair"))??,
         };
         let part = Arc::new(part);
-        self.raft.insert(part.clone());
+        self.install_member(part.clone());
         // A resumed group keeps its membership; a first boot forms one.
         part.initialize(self.sole_voter(me)).await?;
         if local.kind == LocalKind::Stamped {
@@ -1380,6 +1381,69 @@ impl ServerImpl {
         }
     }
 
+    /// The one way a running node registers a member. While a promotion of its
+    /// partition is not durable, the member is held before anyone can propose
+    /// to it, whatever it replaces: a restart would discard what it accepts.
+    /// Decided and installed under the promotions lock, so an attempt that
+    /// starts or ends meanwhile sees either the old member or this one.
+    pub(crate) fn install_member(&self, part: Arc<RaftPartition>) {
+        let promotions = locked(&self.lineage.promotions);
+        if promotions
+            .get(&part.partition_id)
+            .is_some_and(|promotion| promotion.attempting)
+        {
+            part.hold_proposals();
+        }
+        self.raft.insert(part);
+    }
+
+    /// Shutdown recovery, before it installs `part`, resumed from the log on
+    /// disk. If a promotion retired the predecessor and was never settled, that
+    /// log is the one it formed, and a restart still discards it. This node is
+    /// its sole voter and will lead it, so the promotion goes on with `part`,
+    /// even if a later attempt gave up while no member ran.
+    pub(crate) async fn resume_promotion(&self, p: u64, part: &RaftPartition) {
+        let me = u64::from(self.engine.topology().node_id);
+        if self.carried_history(p).is_none()
+            || !matches!(part.effective_voter_ids().await, Ok(voters) if voters == [me])
+        {
+            return;
+        }
+        if let Some(promotion) = locked(&self.lineage.promotions).get_mut(&p) {
+            promotion.attempting = true;
+            promotion.installed = true;
+        }
+    }
+
+    /// Recovery tick: lifts the hold [`Self::install_member`] put on the member
+    /// of `p` when its promotion ended without a stamp (aborted, or superseded
+    /// by another node's), unless something else still needs it.
+    pub(crate) fn release_ended_promotion(&self, p: u64) {
+        let held = |part: &Arc<RaftPartition>| part.proposals_held() && !part.is_shutdown();
+        if !self.lineage_gated() || !self.raft.get(p).is_some_and(|part| held(&part)) {
+            return;
+        }
+        // Every other hold is put on and recorded under this lock. A rebuild
+        // that has it installs another member: the next tick looks again.
+        let Ok(_guard) = self.partition_rebuild_lock(p).try_lock_owned() else {
+            return;
+        };
+        if let Some(part) = self.raft.get(p).filter(held)
+            && !self.replacement_must_hold_proposals(p)
+        {
+            self.release_proposals_unless_forming(p, &part);
+        }
+    }
+
+    /// Test hook: a promotion of `p` that is reserved and not ranked yet.
+    #[cfg(test)]
+    pub(crate) fn reserve_promotion_for_test(&self, p: u64) {
+        locked(&self.lineage.promotions)
+            .entry(p)
+            .or_default()
+            .attempting = true;
+    }
+
     /// Takes leaderless `p` over at `requested` or above: reserves the
     /// promotion, ranks the copies again now that none of them can grow, and
     /// only then claims the epoch and promotes. `false`: another copy wins or
@@ -1555,7 +1619,7 @@ impl ServerImpl {
             return false;
         };
         if self.current_app_epoch(p) != epoch
-            || self.promotion_adoption_pending(p)
+            || self.adopting_a_peer(p)
             || !self.ensure_promotion_seed_snapshot(&part, p).await
         {
             return false;
@@ -1604,6 +1668,13 @@ impl ServerImpl {
         locked(&self.lineage.stamped).insert(p, epoch);
         let formed = locked(&self.lineage.promotions).remove(&p).is_some();
         if formed {
+            // An attempt that failed before its install left its own mark.
+            let me = u64::from(self.engine.topology().node_id);
+            let register = locked(&self.promotion_epoch);
+            if register.get(&p) == Some(&(epoch, me)) {
+                locked(&self.promotion_adoption_pending).remove(&p);
+            }
+            drop(register);
             part.release_proposals();
         }
         formed
@@ -1830,5 +1901,44 @@ mod tests {
             counts[order[1] as usize] += 1;
         }
         assert_eq!(counts, [2, 2, 0]);
+    }
+
+    /// Production code registers a member only through `install_member`, which
+    /// decides the hold: a direct insert would publish a member that accepts
+    /// writes a restart discards.
+    #[test]
+    fn members_are_registered_only_through_install_member() {
+        fn scan(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("a source directory") {
+                let path = entry.expect("an entry").path();
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if name.contains("tests") {
+                    continue;
+                }
+                if path.is_dir() {
+                    scan(&path, found);
+                } else if name.ends_with(".rs") {
+                    let source: String = std::fs::read_to_string(&path)
+                        .expect("a source file")
+                        .split_whitespace()
+                        .collect();
+                    // Split so that this test does not find itself.
+                    for receiver in [".raft", ".raft_registry()"] {
+                        let call = format!("{receiver}.insert(");
+                        for _ in source.matches(&call) {
+                            found.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        scan(&src, &mut found);
+        assert_eq!(
+            found,
+            ["self_promotion_server.rs"],
+            "use ServerImpl::install_member"
+        );
     }
 }

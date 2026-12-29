@@ -533,3 +533,142 @@ async fn a_returning_owner_does_not_lead_beside_a_promotion_in_preparation() {
         h.abort();
     }
 }
+
+/// Tries to write to partition 0 of `node`: none may be acknowledged.
+async fn assert_no_write_is_acknowledged(node: &ServerImpl) {
+    for _ in 0..6 {
+        let created = node
+            .create_for_stream(Some("intake".into()), None, Default::default())
+            .await;
+        assert!(
+            !matches!(created, Ok((key, _)) if nanobpmn_engine_core::partition_of(key) == 0),
+            "a write that a restart discards was acknowledged"
+        );
+    }
+}
+
+/// Node 1 promoted itself but cannot commit its lineage. Its core shuts down
+/// and is recovered in-process, on the directory a restart still discards. The
+/// recovered member must accept no write and tell no peer that it leads, until
+/// the stamp commits; then writes resume by themselves. `retried`: a takeover
+/// attempted while the core was down gave up before the recovery.
+async fn a_recovered_promotion_waits_for_its_stamp(retried: bool) {
+    let (node0, node1, node2, mut handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+    let _roots = gate_lineages([&node0, &node1, &node2]).await;
+    let mut keys = vec![create(&node0).await];
+    same_progress([&node0, &node1, &node2]).await;
+    shut_down(&node0).await;
+    handles[0].abort();
+    node1.peers.fail_node(0).await;
+    node2.peers.fail_node(0).await;
+    let commit_fails = node1.rebuild_depth_probe.fail_lineage_commit.clone();
+    commit_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut state = RecoveryState::default();
+    for _ in 0..200 {
+        node1.leader_durable_recovery_tick(1, &mut state).await;
+        if leads(&node1, 1) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let promoted = node1.raft_registry().get(0).expect("the promoted member");
+    assert!(leads(&node1, 1) && promoted.proposals_held());
+
+    promoted.raft.shutdown().await.expect("a shutdown");
+    if retried {
+        node1.abort_promotion(0);
+    }
+    assert_eq!(node1.recover_shutdown_partitions_once().await, vec![0]);
+    let recovered = node1.raft_registry().get(0).expect("a recovered member");
+    assert!(!std::sync::Arc::ptr_eq(&promoted, &recovered));
+    drop(promoted);
+    assert!(recovered.proposals_held(), "published without the hold");
+    assert!(
+        eventually(|| leads(&node1, 1)).await,
+        "the sole voter elects itself"
+    );
+    for _ in 0..5 {
+        node1.leader_durable_recovery_tick(1, &mut state).await;
+        assert!(recovered.proposals_held(), "a write could be acknowledged");
+    }
+    assert_no_write_is_acknowledged(&node1).await;
+    assert!(forming(&node1).await, "no peer may follow it yet");
+    let dir = node1.raft_member_dir(0).expect("its directory");
+    assert_eq!(
+        crate::self_promotion::stamped_epoch(&dir).expect("readable"),
+        None,
+        "a restart goes back to the copy it replaced"
+    );
+
+    commit_fails.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut released = false;
+    for _ in 0..200 {
+        node1.leader_durable_recovery_tick(1, &mut state).await;
+        if !recovered.proposals_held() {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(released, "writes resume once the lineage is durable");
+    assert!(
+        crate::self_promotion::stamped_epoch(&dir)
+            .expect("readable")
+            .is_some(),
+        "never before the stamp"
+    );
+    let same = node1.raft_registry().get(0).expect("a member");
+    assert!(std::sync::Arc::ptr_eq(&recovered, &same));
+    assert!(!forming(&node1).await);
+    keys.push(create(&node1).await);
+    assert!(holds_all(&node1, &keys).await, "every write is kept");
+
+    for node in [&node1, &node2] {
+        shut_down(node).await;
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_promotion_recovered_in_process_accepts_no_write_before_its_stamp() {
+    a_recovered_promotion_waits_for_its_stamp(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_promotion_recovered_after_a_failed_retry_accepts_no_write_before_its_stamp() {
+    a_recovered_promotion_waits_for_its_stamp(true).await;
+}
+
+/// A member installed while a takeover is only reserved is held like any
+/// other. When the attempt is given up, nothing will ever stamp it: the next
+/// recovery tick lifts the hold, not an operator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_member_installed_during_an_aborted_promotion_is_released() {
+    let (node0, node1, node2, mut handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+    let _roots = gate_lineages([&node0, &node1, &node2]).await;
+    create(&node0).await;
+    same_progress([&node0, &node1, &node2]).await;
+    let old = node1.raft_registry().get(0).expect("a member");
+    old.raft.shutdown().await.expect("a shutdown");
+    drop(old);
+    node1.reserve_promotion_for_test(0);
+    assert_eq!(node1.recover_shutdown_partitions_once().await, vec![0]);
+    let member = node1.raft_registry().get(0).expect("a recovered member");
+    assert!(member.proposals_held(), "the promotion is reserved");
+
+    node1.abort_promotion(0);
+    let mut state = RecoveryState::default();
+    node1.leader_durable_recovery_tick(1_000, &mut state).await;
+    let same = node1.raft_registry().get(0).expect("a member");
+    assert!(std::sync::Arc::ptr_eq(&member, &same));
+    assert!(!member.proposals_held(), "nothing would ever release it");
+
+    for node in [&node0, &node1, &node2] {
+        shut_down(node).await;
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
