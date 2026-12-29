@@ -15,7 +15,7 @@ const script = page.match(/```bash\n(# caught-up\.sh [\s\S]*?)```/)?.[1];
 
 const URLS = ['http://n0', 'http://n1', 'http://n2'];
 
-/** One `/debug/raft` row, in the format of `raft_debug_body` in server/src/main.rs. An `undefined` field is left out. */
+/** One `/debug/raft` row, in the format of `raft_debug_body` in server/src/raft_debug.rs. An `undefined` field is left out. */
 const row = (node, partition, over = {}) => {
   const f = {
     partition, node, state: node === partition % 3 ? 'Leader' : 'Follower', term: 3, leader: partition % 3,

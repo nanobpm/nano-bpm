@@ -51,6 +51,7 @@ mod layout_group;
 mod owner_incident_lookup;
 #[cfg(test)]
 mod owner_incident_lookup_tests;
+mod raft_debug;
 mod read_authz;
 mod standby;
 #[cfg(test)]
@@ -84,6 +85,7 @@ mod engine_forbidden;
 mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;
+mod lineage_gate;
 use engine_forbidden::{correlate_rejection, engine_problem, forwarded_problem};
 use handoff_requester::discard_member_dir;
 mod error_parity;
@@ -101,6 +103,8 @@ mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
 mod promotion_lineage_discovery;
+mod self_promotion;
+mod self_promotion_server;
 use mark_origin::{PromotionRegister, promotion_lineage};
 use promoted_projection::{
     PromotedGauge, PromotedProjections, apply_inflight, retire_terminal_keys,
@@ -2840,14 +2844,17 @@ pub struct ServerImpl {
     /// indices, so it must never reuse an epoch an earlier fresh log already
     /// carried: see [`self_promotion_epoch`].
     promotion_formed_epoch: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
-    /// Opt-in (`NANOBPMN_RECLAIM_HANDOFF=1`): on rejoin, reclaim a statically-owned
+    /// `NANOBPMN_RECLAIM_HANDOFF`: on rejoin, reclaim a statically-owned
     /// partition led by a reachable failover incumbent by REQUESTING an openraft
     /// leadership hand-off (the incumbent adds us as a learner, catches us up, then
     /// `change_membership`s leadership to us and steps down) instead of forming a
     /// competing fresh single-voter group. One raft lineage throughout, so there is
-    /// no two-group election war (the term storm) under sustained load. Off by
-    /// default -> byte-identical to the legacy self-promote reclaim.
+    /// no two-group election war (the term storm) under sustained load. On by
+    /// default in `leader-durable` with a data directory (#4684); off, the owner
+    /// reclaims by the legacy self-promotion.
     reclaim_via_handoff: bool,
+    /// The leader-durable lineage gate (#4684), see [`self_promotion_server`].
+    lineage: Arc<self_promotion_server::LineageState>,
     /// Incumbent side of an in-flight leadership hand-off: the partitions for which
     /// THIS node (the failover leader) is currently executing a hand-off to a
     /// returning owner, each mapped to its completion-pause deadline (ADR 0019).
@@ -3771,11 +3778,10 @@ impl ServerImpl {
             promotion_formed_epoch: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
-            reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
-                .ok()
-                .as_deref()
-                .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
-                .unwrap_or(false),
+            reclaim_via_handoff: self_promotion_server::reclaim_via_handoff_from_env(
+                replication_mode,
+            ),
+            lineage: Arc::default(),
             handoff_gated: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             handoff_reserved: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             handoff_reservation: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -7951,6 +7957,11 @@ pub(crate) struct RebuildDepthProbe {
     /// (#4443): its dispatcher cannot decode the frame and answers the way an
     /// older binary does, with an uncorrelated `malformed frame` 400.
     pub(crate) pre_promotion_lineages_peer: Arc<std::sync::atomic::AtomicBool>,
+    /// The disk refuses to commit a promoted lineage (#4684).
+    pub(crate) fail_lineage_commit: Arc<std::sync::atomic::AtomicBool>,
+    /// `(reached, release)` pause point of a self-promotion that retired its
+    /// predecessor and has no new member yet (#4684).
+    pub(crate) pause_promotion: ReplicaSeedGate,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
@@ -9698,45 +9709,6 @@ fn cold_spill_from_env() -> Option<(u64, u64)> {
     let low = high / 8 * 7;
     Some((high, low))
 }
-
-/// Chooses the surviving successor for a leaderless partition, given the
-/// partition's ordered replica set (`replicas`, owner first), a parallel
-/// `reachable` mask, the cluster `num_nodes`, and the partition id `p`.
-///
-/// Rules:
-/// - A reachable owner (replica-set head) is always the successor — a live owner
-///   re-assumes leadership; it is never displaced.
-/// - When the owner is down, the orphaned partition is assigned by round-robin
-///   across the *reachable* remaining replicas, keyed by the partition's index
-///   within its owner's set (`p / num_nodes`), so a dead owner's partitions fan
-///   out evenly over the survivors instead of all landing on the first reachable
-///   one (which would leave one survivor carrying the entire failover load).
-/// - Returns `None` if no replica is reachable.
-///
-/// Pure and deterministic: `replicas`, `reachable`, and `num_nodes` are identical
-/// on every node, so all survivors independently agree on the same successor with
-/// no coordination — at most one node promotes.
-fn pick_successor(replicas: &[u32], reachable: &[bool], num_nodes: u32, p: u64) -> Option<u32> {
-    // A reachable owner (replica-set head) always re-assumes leadership.
-    if let (Some(&owner), Some(&true)) = (replicas.first(), reachable.first()) {
-        return Some(owner);
-    }
-    // Owner down (or absent): reachable remaining replicas, in replica order.
-    let candidates: Vec<u32> = replicas
-        .iter()
-        .zip(reachable.iter())
-        .skip(1)
-        .filter_map(|(&n, &up)| up.then_some(n))
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    let part_index = (p / num_nodes.max(1) as u64) as usize;
-    Some(candidates[part_index % candidates.len()])
-}
-
-#[cfg(test)]
-mod successor_balance_tests;
 
 /// Resolves a create request's `(by_id, by_key, by_version)` selector against
 /// the engine state to `(process_id, selector_key, selector_version)` for a
@@ -12035,7 +12007,7 @@ impl ServerImpl {
     /// rebuild lock was taken) is still the pending adoption. A rebuild that
     /// started before a newer adoption leaves that adoption marked.
     fn install_raft_group(&self, p: u64, part: Arc<crate::raft::RaftPartition>, observed: u64) {
-        self.raft.insert(part.clone());
+        self.install_member(part.clone());
         let mut pending = self
             .promotion_adoption_pending
             .lock()
@@ -12144,7 +12116,7 @@ impl ServerImpl {
         if map.get(&p).copied() != Some((epoch, me)) {
             return false;
         }
-        self.raft.insert(part);
+        self.install_member(part);
         self.promotion_adoption_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -25187,6 +25159,12 @@ impl ServerImpl {
             // #3704: adopted lineages boot as receivers, never re-form the old
             // quorum (see `recover_adopted_lineages_at_boot`).
             let adopted = server.recover_adopted_lineages_at_boot(&topology);
+            // #4684: what this node may lead waits for its peers' answers.
+            server
+                .read_lineages_at_boot(|p| {
+                    promoted.as_ref().is_some_and(|m| m.epoch_of(p).is_some())
+                })
+                .await;
 
             // Host a member for every partition this node replicates. For a
             // partition this node OWNS, the Raft state machine drives the SAME
@@ -25209,9 +25187,10 @@ impl ServerImpl {
                 // FRESH receiver (empty log) after the probe instead; a partition
                 // with no incumbent resumes its on-disk lineage there. Followers
                 // (non-owned replicas) host now — a learner never campaigns.
-                if server.reclaim_via_handoff
-                    && topology.leader_of(p) == topology.node_id
-                    && !adopted.contains_key(&p)
+                if server.lineage_held(p)
+                    || (server.reclaim_via_handoff
+                        && topology.leader_of(p) == topology.node_id
+                        && !adopted.contains_key(&p))
                 {
                     continue;
                 }
@@ -25343,7 +25322,7 @@ impl ServerImpl {
                         {
                             refuse_to_start(&e);
                         }
-                        server.raft_registry().insert(Arc::new(part));
+                        server.install_member(Arc::new(part));
                         tracing::info!(
                             "raft: node {} hosting a member for partition {p}",
                             topology.node_id
@@ -25418,7 +25397,7 @@ impl ServerImpl {
                     // rebuild racing this path cannot slip in between the check and
                     // the insert and be overwritten while still live.
                     let _rebuild_guard = server.partition_rebuild_lock(p).lock_owned().await;
-                    if server.raft_registry().get(p).is_some() {
+                    if server.raft_registry().get(p).is_some() || server.lineage_held(p) {
                         continue;
                     }
                     let Some(engine) = server.engine.local_for_partition(p).cloned() else {
@@ -25440,39 +25419,14 @@ impl ServerImpl {
                     } else {
                         // #2241/#2284: resuming the owner's on-disk lineage takes
                         // the same legacy cutover as the non-deferred loop.
-                        match repair_partition0_or_bar_gc(
-                            raft_log_dir_for(p),
-                            true,
-                            &server.gc_recovery_incomplete,
-                        ) {
-                            P0Hosting::Host(dir) => {
-                                crate::raft::RaftPartition::bootstrap_member(
-                                    me,
-                                    p,
-                                    engine,
-                                    transport.clone(),
-                                    dir,
-                                )
-                                .await
-                            }
-                            P0Hosting::OwnerLegacy(dir) => {
-                                host_legacy_partition_owner(
-                                    me,
-                                    p,
-                                    engine,
-                                    transport.clone(),
-                                    dir,
-                                    server.legacy_deploy_source(),
-                                )
-                                .await
-                            }
-                            // The helper already barred the GC sweep (#2241).
-                            P0Hosting::Fenced => continue,
+                        match server.host_owned_from_disk(p, engine).await {
+                            Some(hosted) => hosted,
+                            None => continue,
                         }
                     };
                     match hosted {
                         Ok(part) => {
-                            server.raft_registry().insert(Arc::new(part));
+                            server.install_member(Arc::new(part));
                             tracing::info!(
                                 "raft: node {} hosting owned partition {p} ({})",
                                 topology.node_id,
@@ -25501,6 +25455,9 @@ impl ServerImpl {
                 }
             }
 
+            // #4684: host and lead what no peer leads or holds more of.
+            let led = server.resolve_lineages_at_boot().await;
+
             // Form each group this node leads from its replica set. `initialize`
             // is idempotent and does not require peers to be up (they catch up via
             // replication), but we retry to ride out a transient failure.
@@ -25521,7 +25478,7 @@ impl ServerImpl {
                 // leadership hand-off (recovery tick) instead of forming a competing
                 // group. Leave the member an uninitialized receiver.
                 // #3704: likewise an adopted lineage never forms the old group.
-                if adopted.contains_key(&p) {
+                if adopted.contains_key(&p) || led.as_ref().is_some_and(|led| !led.contains(&p)) {
                     continue;
                 }
                 if handoff_incumbents.contains(&p) {
@@ -26242,7 +26199,18 @@ impl ServerImpl {
     async fn leader_durable_recovery_tick(&self, grace_ticks: u32, state: &mut RecoveryState) {
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
+        let view = self.lineage_view().await;
         for p in topology.replica_partitions() {
+            if let Some(view) = &view {
+                self.unseal_finished_promotions(p, view);
+                self.release_ended_promotion(p);
+            }
+            if let Some(view) = &view
+                && self.lineage_held(p)
+            {
+                self.resolve_lineage(p, view).await;
+                continue;
+            }
             let leader = self
                 .raft
                 .get(p)
@@ -26254,6 +26222,11 @@ impl ServerImpl {
             if let Some(part) = self.raft.get(p) {
                 self.release_adoption_pin_once_voter(p, &part).await;
             }
+            if let Some(view) = &view {
+                self.track_lineage(p, leader, view).await;
+            }
+            // #4684: a restarted peer is reachable but no longer leads.
+            let still_leads = |node: u32| view.as_ref().is_none_or(|v| v.still_leads(node, p));
             // Any named leader (live or since-dead) proves the group was formed
             // once -> this partition is established and thus a failover candidate.
             if leader.is_some() {
@@ -26270,7 +26243,7 @@ impl ServerImpl {
             // actually absent.
             if self.replication_mode == ReplicationMode::LeaderDurable
                 && leader == Some(me)
-                && !self.observer_lineage_staged(p)
+                && !self.lineage_unpublished(p)
             {
                 // Dispatch by promotion epoch, not ownership: a reclaimed owner
                 // leads a FRESH lineage (epoch > 0) just like a failover leader,
@@ -26338,7 +26311,7 @@ impl ServerImpl {
             let leader_live = match leader {
                 Some(l) if l == me => true,
                 Some(_) if topology.is_local(p) => false,
-                Some(l) => self.peer_reachable(l as u32).await,
+                Some(l) => still_leads(l as u32) && self.peer_reachable(l as u32).await,
                 None => false,
             };
             if leader_live {
@@ -26375,7 +26348,7 @@ impl ServerImpl {
                         .map(|l| l as u32),
                 };
                 let incumbent = match candidate {
-                    Some(l) if self.peer_reachable(l).await => Some(l),
+                    Some(l) if still_leads(l) && self.peer_reachable(l).await => Some(l),
                     _ => None,
                 };
                 if let Some(inc) = incumbent {
@@ -26449,12 +26422,25 @@ impl ServerImpl {
                     None => {}
                 }
             }
-            if self.designated_successor(p).await == Some(me as u32) {
-                let next_epoch = self.next_promotion_epoch(p);
-                tracing::warn!(
-                    "leader-durable: partition {p} leaderless; node {me} self-promoting (epoch {next_epoch})"
-                );
-                self.promote_partition(p, next_epoch).await;
+            // #4684: the longest reachable history takes over, not the first.
+            let successor = match &view {
+                Some(view) => {
+                    !self.hold_if_only_on_disk(p).await && self.may_take_over(p, view).await
+                }
+                None => self.may_take_over_ungated(p).await,
+            };
+            // Before the claim: the epoch it registers is this node's rank.
+            if successor && self.apply_received_log(p).await {
+                let requested = if view.is_some() {
+                    // Claimed only once the promotion is reserved and ranked.
+                    0
+                } else {
+                    self.next_promotion_epoch(p)
+                };
+                let reclaim = !self.reclaim_via_handoff && topology.is_local(p);
+                if !self.take_over(p, requested, reclaim).await {
+                    continue;
+                }
                 state.misses.remove(&p);
                 // No reachable incumbent remained, so any stale hand-off request
                 // for `p` is moot — clear it so a later rejoin starts clean.
@@ -26497,20 +26483,6 @@ impl ServerImpl {
         // beside the live, refusing voter.
         let probe = self.peers.link_fresh_probe(node).await.map(|_link| ());
         promotion_witness_answered(&probe)
-    }
-
-    /// The deterministic surviving successor for partition `p`: probes each
-    /// replica's reachability, then delegates the (pure) choice to
-    /// [`pick_successor`]. Returns `None` if no replica is reachable (impossible
-    /// in practice: `self` is always reachable to itself).
-    async fn designated_successor(&self, p: u64) -> Option<u32> {
-        let topo = self.engine.topology();
-        let replicas = topo.replicas_of(p);
-        let mut reachable = Vec::with_capacity(replicas.len());
-        for &n in &replicas {
-            reachable.push(self.peer_reachable(n).await);
-        }
-        pick_successor(&replicas, &reachable, topo.num_nodes(), p)
     }
 
     /// Reserves the next promotion epoch for partition `p` (current max + 1) and
@@ -26612,6 +26584,14 @@ impl ServerImpl {
             .contains(&p)
     }
 
+    /// Whether no peer may hear of the lineage this node leads for `p`, or be
+    /// added to it: its promotion can still be undone, by a rollback (staged)
+    /// or by a restart (not durable yet, #4684). Everything that tells a peer
+    /// about a promotion asks this.
+    fn lineage_unpublished(&self, p: u64) -> bool {
+        self.observer_lineage_staged(p) || self.lineage_forming(p)
+    }
+
     /// Whether a completed observer promotion `report` still describes this
     /// node's live lineages (#3590 review): it leads every partition at the
     /// reported epoch. A promoted core that shut down, or a lineage a newer
@@ -26648,7 +26628,15 @@ impl ServerImpl {
             .promote_partition_local(p, requested_epoch, false)
             .await
         {
-            self.announce_promoted_partition(&part, p, epoch).await;
+            self.settle_durable_lineage(p).await;
+            // The announcement makes every other replica replace its copy: not
+            // before this one survives a restart (#4684). The recovery tick
+            // retries ([`Self::track_lineage`]).
+            if !self.lineage_unpublished(p) {
+                self.announce_promoted_partition(&part, p, epoch).await;
+            }
+        } else {
+            self.abort_promotion(p);
         }
     }
 
@@ -26697,6 +26685,10 @@ impl ServerImpl {
         }
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
+        // The one place every promotion passes before it seeds from the engine.
+        if !self.apply_received_log(p).await {
+            return None;
+        }
         let me = u64::from(self.engine.topology().node_id);
         // #3479 review: re-validate the claim now that the rebuild lock is
         // held. A peer promotion adopted while this one queued supersedes it
@@ -26762,6 +26754,9 @@ impl ServerImpl {
         // predecessor engine is reconstructed from durable state instead of
         // reusing a handle whose mailbox is never drained (which would hang the
         // rebuild) or whose journal refuses every apply (#1405).
+        if !require_seeded {
+            self.carry_lineage(p);
+        }
         let Some(engine) = self
             .retire_and_resolve_engine(p, RebuildEngineMode::Promote)
             .await
@@ -26773,13 +26768,40 @@ impl ServerImpl {
             return None;
         };
 
-        // Form a fresh single-voter group on a clean in-memory log (the engine's
-        // own journal remains the local durability source). Initialize with this
+        #[cfg(test)]
+        {
+            let gate = self
+                .rebuild_depth_probe
+                .pause_promotion
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+        }
+        // Where the lineage forms (#4684: durably); `None` is a volatile log.
+        let log_dir = if require_seeded {
+            self.raft_member_dir(p)
+        } else {
+            match self.begin_durable_promotion(p, epoch).await {
+                Ok(dir) => dir,
+                Err(e) => {
+                    tracing::error!(
+                        "leader-durable: promote partition {p} aborted: its directory cannot be \
+                         prepared: {e}; the supervisor retries (#4684)"
+                    );
+                    return None;
+                }
+            }
+        };
+        // Form a fresh single-voter group on a clean log. Initialize with this
         // node as the sole voter so it elects itself immediately, then add the
         // reachable survivors as learners so new writes ship to them.
         let transport = self.raft_transport_for_start().await;
         let built = self
-            .bootstrap_promotion_member(me, p, engine, transport, require_seeded)
+            .bootstrap_promotion_member(me, p, engine, transport, log_dir)
             .await;
         let part = match built {
             Ok(part) => Arc::new(part),
@@ -26792,7 +26814,9 @@ impl ServerImpl {
         // or background serving) until every partition is promoted and
         // published: a later partition's failure rolls this one back, which
         // must never undo an acknowledged write (#3590).
-        if require_seeded {
+        // Likewise a leader-durable one until its directory is committed
+        // ([`Self::settle_durable_lineage`], #4684).
+        if require_seeded || self.lineage_gated() {
             part.hold_proposals();
         }
         let mut members = std::collections::BTreeMap::new();
@@ -26802,6 +26826,7 @@ impl ServerImpl {
         );
         if let Err(e) = part.initialize(members).await {
             tracing::error!("leader-durable: promote partition {p} failed to initialize: {e}");
+            self_promotion_server::retire_uninstalled_member(&part).await;
             return None;
         }
         if !self.install_promoted_raft_group(p, part.clone(), epoch, me) {
@@ -26809,10 +26834,11 @@ impl ServerImpl {
                 "leader-durable: promote partition {p} (epoch {epoch}) aborted: a peer's \
                  promotion superseded it during the rebuild"
             );
-            part.raft.shutdown().await.ok();
+            self_promotion_server::retire_uninstalled_member(&part).await;
             return None;
         }
         if !require_seeded {
+            self.promotion_installed(p);
             self.clear_adoption_pin(p);
         }
         metrics::record_promote(p);
@@ -27368,7 +27394,9 @@ impl ServerImpl {
         // Only re-announce partitions we STILL raft-lead (a demoted learner must
         // not advertise itself as leader).
         // A lineage a manual observer promotion only staged (#3590) is not
-        // advertised: a later partition's failure would roll it back. Nor a
+        // advertised: a later partition's failure would roll it back. Nor one
+        // that is not durable yet (#4684): the solicitor would replace its
+        // copy. Nor a
         // reserved self-promotion whose fresh log is not installed yet
         // (#3479 review): the group we lead is still the OLD lineage, and a
         // survivor adopting the new identity from it would later ignore the
@@ -27377,7 +27405,7 @@ impl ServerImpl {
             .into_iter()
             .filter(|(p, _)| {
                 self.i_lead_raft(*p)
-                    && !self.observer_lineage_staged(*p)
+                    && !self.lineage_unpublished(*p)
                     && !self.promotion_adoption_pending(*p)
             })
             .collect();
@@ -27405,8 +27433,9 @@ impl ServerImpl {
         requester_node: u64,
         requester_addr: String,
     ) {
-        // Must genuinely lead the group to hand it off.
-        if !self.i_lead_raft(partition) {
+        // Must genuinely lead the group to hand it off, on a durable lineage
+        // (#4684): the requester empties its directory to receive it.
+        if !self.i_lead_raft(partition) || self.lineage_forming(partition) {
             self.reply_handoff_ack(requester_node, partition, 0, false)
                 .await;
             return;
@@ -28119,6 +28148,10 @@ impl ServerImpl {
         // register between this handler's decision and its rebuild, and an
         // older handler can never replace a newer receiver and still ack.
         let rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        // #4684: a vote already transferred here fences at its own epoch.
+        if !self.fence_transferred_vote(p).await {
+            return false;
+        }
         // #3703: retire a superseded lineage's marker first, under its lock.
         let (adopt, i_lead_here, adopted_generation) = {
             let marker_guard = promoted_lineage::marker_lock();
@@ -29097,6 +29130,9 @@ impl ServerImpl {
                         predecessor_binding.0,
                         predecessor_binding.1,
                     );
+                }
+                if !rebuilt_fresh {
+                    self.resume_promotion(p, &part).await;
                 }
                 // #3704 / #4280 review: pin, hold, then publish (see the helper).
                 self.publish_recovered_group(
@@ -39652,53 +39688,6 @@ const REST_LOG_BODY_PREVIEW: usize = 4096;
 /// Whether `DEBUG_REST` requests verbose REST request/response logging. Accepts
 /// the usual truthy spellings (`1`, `true`, `yes`, `on`); unset or anything
 /// else leaves it off.
-/// `GET /metrics` — Prometheus text exposition of the durability hot-path
-/// metrics (commit batch size, fsync/commit-wait latency, pipeline depth). Served
-/// unauthenticated alongside the REST API; scrape it while benchmarking to see
-/// how many writes share each fsync.
-/// Read-on-demand diagnostic dump of every hosted Raft partition's replication
-/// indices, for root-causing load-induced commit stalls. Deliberately reads the
-/// live openraft metrics watch (no sampler) so it's accurate even when the
-/// engine actor is wedged. Compare across nodes to classify a stall:
-///   - leader `last_log` flat            → propose/append stall (nothing enters the log)
-///   - follower `last_log` lags leader's → replication stall (followers not appending)
-///   - `applied` lags `last_log`         → state-machine/apply (engine-actor) stall
-#[allow(
-    clippy::expect_used,
-    reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
-)]
-fn raft_debug_body(reg: &crate::raft::RaftRegistry) -> Response {
-    use std::fmt::Write as _;
-    let mut body = String::new();
-    for part in reg.all() {
-        let m = part.raft.metrics().borrow().clone();
-        let last_log = m.last_log_index.map(|i| i as i128).unwrap_or(-1);
-        let applied = m.last_applied.map(|l| l.index as i128).unwrap_or(-1);
-        let snapshot = m.snapshot.map(|l| l.index as i128).unwrap_or(-1);
-        let purged = m.purged.map(|l| l.index as i128).unwrap_or(-1);
-        let leader = m.current_leader.map(|n| n as i128).unwrap_or(-1);
-        let _ = writeln!(
-            body,
-            "partition={} node={} state={:?} term={} leader={} last_log={} applied={} apply_lag={} snapshot={} purged={}",
-            part.partition_id,
-            part.node_id,
-            m.state,
-            m.current_term,
-            leader,
-            last_log,
-            applied,
-            last_log - applied,
-            snapshot,
-            purged,
-        );
-    }
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from(body))
-        .expect("raft debug response builds")
-}
-
 /// Diagnostic dump of this node's gossiped peer-pressure (create-load) view, plus
 /// its own locally-computed create-load index. Read-only. Answers "is a rejoining
 /// healthy peer being pinned out of create placement by a stale/expired SHED
@@ -41281,6 +41270,10 @@ fn apply_snapshot_health_tick(
     log_health_alert_transitions(health, thresholds);
 }
 
+/// `GET /metrics` — Prometheus text exposition of the durability hot-path
+/// metrics (commit batch size, fsync/commit-wait latency, pipeline depth). Served
+/// unauthenticated alongside the REST API; scrape it while benchmarking to see
+/// how many writes share each fsync.
 #[allow(
     clippy::expect_used,
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
@@ -43739,6 +43732,7 @@ async fn main() {
     // Captured for the /debug/raft diagnostic route before `server` is moved into
     // the generated router below.
     let raft_reg_dbg = server.raft_registry().clone();
+    let raft_held_dbg = server.clone();
     // Captured for the /debug/instances diagnostic route (non-terminal instance /
     // job state breakdown per led partition — used to characterize wedged
     // instances that never reach a terminal state after load drains).
@@ -43868,7 +43862,8 @@ async fn main() {
                 "/debug/raft",
                 axum::routing::get(move || {
                     let reg = raft_reg_dbg.clone();
-                    async move { raft_debug_body(&reg) }
+                    let held = raft_held_dbg.held_lineage_debug();
+                    async move { raft_debug::raft_debug_body(&reg, &held) }
                 }),
             )
             .route(

@@ -670,6 +670,11 @@ pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
 /// read index before it lists `deleteHistory` history; a leader that does
 /// not advertise it is never asked, so the follower fails closed (503).
 pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
+/// Replica lineage report (#4684): this binary answers the intra-cluster
+/// `ReplicaLineage` frame with how much of each partition it holds. A
+/// leader-durable node asks before it leads; a peer that does not advertise
+/// it counts as one that did not answer.
+pub const FEATURE_REPLICA_LINEAGE: &str = "replica-lineage-v1";
 /// The layout group (#4714, ADR 0076): this binary answers the intra-cluster
 /// `LayoutGroup` frame. While a member does not advertise it, a fresh cluster
 /// does not form the group; the partitions run as before.
@@ -870,6 +875,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
     FEATURE_SUBSCRIPTION_PROCESS_ID,
     FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
+    FEATURE_REPLICA_LINEAGE,
     FEATURE_FENCED_INSTANCE_READ,
     FEATURE_ADHOC_COMPENSATION,
     FEATURE_NESTED_ADHOC_SUBPROCESS,
