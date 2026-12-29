@@ -744,7 +744,7 @@ pub enum ElementKind {
     },
     /// A service task. On activation it creates a job of `job_type` and the token
     /// rests until the job is completed. `priority` is the *raw* (un-evaluated)
-    /// job-priority expression declared via `zeebe:priorityDefinition` (a literal
+    /// job-priority expression declared via `zeebe:jobPriorityDefinition` (a literal
     /// or a FEEL expression); it is resolved against the instance variables when
     /// the job is created and controls activation order (higher first). `None`
     /// means no declaration, which resolves to the default priority.
@@ -1674,7 +1674,17 @@ pub enum AdHocImplementationType {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AdHocToolKind {
     /// A job-based task; `job_type` is its resolved `zeebe:taskDefinition` type.
-    ServiceTask { job_type: String },
+    /// `priority` is its job-priority expression, if any (#4663): the element
+    /// is pruned, so the catalog must carry it. An older peer would drop it, so
+    /// it requires [`crate::model_capability::JOB_PRIORITY_CAPABILITY`].
+    ServiceTask {
+        job_type: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        priority: Option<String>,
+    },
     /// A native user task (human-in-the-loop tool). Carries the tool's
     /// `zeebe:assignmentDefinition`/`taskSchedule`/`priorityDefinition`
     /// expressions so activating it can create a real user task even though the
@@ -1839,7 +1849,24 @@ pub struct AdHocSubProcessDef {
     pub compensation: bool,
 }
 
-/// The persisted form of [`AdHocSubProcessDef`] (#4730, #4814, #4717).
+impl AdHocSubProcessDef {
+    /// Whether a tool declares a job priority (#4663), a field an older binary
+    /// silently drops: the single derivation behind the `job-priority-v1`
+    /// model capability and the fence in the stored form.
+    pub(crate) fn has_prioritized_tool(&self) -> bool {
+        self.tools.iter().any(|t| {
+            matches!(
+                t.kind,
+                AdHocToolKind::ServiceTask {
+                    priority: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+}
+
+/// The persisted form of [`AdHocSubProcessDef`] (#4730, #4814, #4663, #4717).
 ///
 /// A release that predates in-container compensation ignores an unknown
 /// field, so a plain `compensation: true` would let a downgraded binary reload
@@ -1854,9 +1881,10 @@ pub struct AdHocSubProcessDef {
 /// same way: such a binary decodes the shape but takes the tool's flow scope
 /// to be the outer container. That shape has no flag. Its fence is derived
 /// while writing from the predicate behind the `adhoc-nested-subprocess-v1`
-/// capability, and only unwrapped while reading. A container with an event
-/// sub-process directly inside it (#4717), which such a binary would never arm,
-/// is fenced in the same way. A container that needs no fence keeps the
+/// capability, and only unwrapped while reading. A tool that declares a job
+/// priority (#4663), which such a binary would drop, and an event sub-process
+/// directly inside the container (#4717), which it would never arm, fence the
+/// container in the same derived way. A container that needs no fence keeps the
 /// previous form byte for byte.
 #[cfg(feature = "serde")]
 mod adhoc_wire {
@@ -1876,6 +1904,8 @@ mod adhoc_wire {
         /// The container is nested and has an embedded sub-process tool
         /// (#4814). Inside `Compensating` when both apply.
         NestedSubProcessTool(Box<ImplType>),
+        /// A tool declares a job priority (#4663). Inside the two above.
+        PrioritizedTool(Box<ImplType>),
         /// An event sub-process sits directly in the container (#4717).
         /// Innermost when another fence applies too.
         EventSubProcessHost(Box<ImplType>),
@@ -1902,9 +1932,9 @@ mod adhoc_wire {
                 Self::JobWorker => (AdHocImplementationType::JobWorker, false),
                 Self::BpmnTask => (AdHocImplementationType::BpmnTask, false),
                 Self::Compensating(inner) => (inner.unfence().0, true),
-                Self::NestedSubProcessTool(inner) | Self::EventSubProcessHost(inner) => {
-                    inner.unfence()
-                }
+                Self::NestedSubProcessTool(inner)
+                | Self::PrioritizedTool(inner)
+                | Self::EventSubProcessHost(inner) => inner.unfence(),
             }
         }
     }
@@ -1960,6 +1990,7 @@ mod adhoc_wire {
             nested_subprocess_tool: bool,
             hosts_event_subprocess: bool,
         ) -> Self {
+            let prioritized_tool = def.has_prioritized_tool();
             let AdHocSubProcessDef {
                 container_id,
                 impl_type,
@@ -1975,6 +2006,9 @@ mod adhoc_wire {
             let mut impl_type = ImplType::plain(impl_type);
             if hosts_event_subprocess {
                 impl_type = ImplType::EventSubProcessHost(Box::new(impl_type));
+            }
+            if prioritized_tool {
+                impl_type = ImplType::PrioritizedTool(Box::new(impl_type));
             }
             if nested_subprocess_tool {
                 impl_type = ImplType::NestedSubProcessTool(Box::new(impl_type));

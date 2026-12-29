@@ -28,10 +28,14 @@ pub(super) struct NodeAcc {
     /// flag. `None` when the attribute is absent (defaults to `true` at build,
     /// matching Zeebe).
     pub(super) propagate_all_child_variables: Option<bool>,
-    /// For service tasks: the raw `zeebe:priorityDefinition` job-priority
-    /// expression (literal or FEEL), resolved at job creation. Controls
-    /// activation order; `None` means no declaration (default priority).
+    /// For service tasks: the raw job-priority expression (literal or FEEL),
+    /// resolved at job creation. While walking it holds the legacy
+    /// `zeebe:priorityDefinition` value; [`ProcessAcc::resolve_job_priorities`]
+    /// then lets `zeebe:jobPriorityDefinition` win and applies the process
+    /// default (#4663). `None` means no declaration (default priority).
     pub(super) job_priority: Option<String>,
+    /// Whether the element is a service, send, script or business rule task.
+    pub(super) is_job_task: bool,
     /// For timer intermediate catch events: the parsed timer duration in
     /// milliseconds (from a nested `timerEventDefinition`/`timeDuration`).
     pub(super) duration_millis: Option<u64>,
@@ -270,6 +274,16 @@ impl NodeAcc {
             && self.is_message_throw
             && self.job_type.is_some()
     }
+
+    /// Whether the element's job takes a `zeebe:jobPriorityDefinition` and the
+    /// process default (#4663): the elements Camunda transforms with its
+    /// `JobWorkerElementTransformer`. An ad-hoc sub-process and every listener
+    /// job take neither: their jobs have priority 0. Only complete once the
+    /// whole element is read, because an event's definition follows its
+    /// extension elements.
+    pub(super) fn takes_job_priority(&self) -> bool {
+        self.is_job_task || self.is_job_worker_message_event()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -400,6 +414,20 @@ pub(super) struct FlowRef {
     pub(super) flow_id: String,
 }
 
+/// Whether an element with this tag can have a job of its own that takes a
+/// priority. [`NodeAcc::takes_job_priority`] decides whether it does.
+pub(super) fn can_take_job_priority(tag: &str) -> bool {
+    matches!(
+        tag,
+        "serviceTask"
+            | "sendTask"
+            | "scriptTask"
+            | "businessRuleTask"
+            | "intermediateThrowEvent"
+            | "endEvent"
+    )
+}
+
 /// Accumulates the nodes and flows of one `<process>` as it is scanned.
 pub(super) struct ProcessAcc {
     pub(super) id: String,
@@ -442,6 +470,11 @@ pub(super) struct ProcessAcc {
     /// `<association>` `(sourceRef, targetRef)` pairs, used to wire a
     /// compensation boundary event to its `isForCompensation` handler activity.
     pub(super) associations: Vec<(String, String)>,
+    /// Every `zeebe:jobPriorityDefinition` in the process (#4663).
+    pub(super) job_priorities: Vec<crate::validate::JobPriorityCapture>,
+    /// Ids of job tasks declaring their job priority with the legacy
+    /// `zeebe:priorityDefinition` (Camunda's user-task tag).
+    pub(super) legacy_job_priorities: Vec<String>,
     /// Stack of open embedded sub-process ids, used to scope nested nodes.
     pub(super) scope_stack: Vec<String>,
 }
@@ -462,8 +495,43 @@ impl ProcessAcc {
             unmodelled: Vec::new(),
             attributes: Vec::new(),
             associations: Vec::new(),
+            job_priorities: Vec::new(),
+            legacy_job_priorities: Vec::new(),
             scope_stack: Vec::new(),
         }
+    }
+
+    /// Settles the priority expression of each job-based element (#4663): its
+    /// own `zeebe:jobPriorityDefinition` (a literal `0` included), else the
+    /// legacy `zeebe:priorityDefinition` of a job task, else the process
+    /// default. A definition on an event that has no job is unbound.
+    pub(super) fn resolve_job_priorities(&mut self) {
+        let mut process_default = None;
+        for site in &mut self.job_priorities {
+            site.node = site
+                .node
+                .filter(|&i| self.nodes.get(i).is_some_and(NodeAcc::takes_job_priority));
+            if site.owner_tag.as_ref() == "process" {
+                process_default = Some(site.priority.clone());
+            } else if let Some(node) = site.node.and_then(|i| self.nodes.get_mut(i)) {
+                node.job_priority = Some(site.priority.clone());
+            }
+        }
+        let Some(default) = process_default else {
+            return;
+        };
+        for node in &mut self.nodes {
+            if node.takes_job_priority() && node.job_priority.is_none() {
+                node.job_priority = Some(default.clone());
+            }
+        }
+    }
+
+    /// Adds a service, send, script or business rule task.
+    pub(super) fn add_job_task(&mut self, attrs: &[(String, String)]) -> Option<usize> {
+        let idx = self.add_node(attrs, NodeKind::Service)?;
+        self.nodes[idx].is_job_task = true;
+        Some(idx)
     }
 
     /// Adds a flow node; returns its index, or `None` if it had no `id`.
@@ -478,6 +546,7 @@ impl ProcessAcc {
             propagate_all_parent_variables: None,
             propagate_all_child_variables: None,
             job_priority: None,
+            is_job_task: false,
             duration_millis: None,
             message_ref: None,
             signal_ref: None,
@@ -681,6 +750,8 @@ impl ProcessAcc {
             signal_names: signals.clone(),
             declared_escalations: escalations.keys().cloned().collect(),
             task_definitions,
+            job_priorities: std::mem::take(&mut self.job_priorities),
+            legacy_job_priorities: std::mem::take(&mut self.legacy_job_priorities),
             // Moved, not cloned: `build` never reads the attribute sites, so
             // the capture takes sole ownership instead of doubling them.
             attributes: std::mem::take(&mut self.attributes),
@@ -1448,6 +1519,10 @@ impl ProcessAcc {
                         }
                         NodeKind::Service => crate::model::AdHocToolKind::ServiceTask {
                             job_type: n.job_type.clone().unwrap_or_else(|| n.id.clone()),
+                            priority: n
+                                .takes_job_priority()
+                                .then(|| n.job_priority.clone())
+                                .flatten(),
                         },
                         NodeKind::User => {
                             crate::model::AdHocToolKind::UserTask(n.user_task.clone())

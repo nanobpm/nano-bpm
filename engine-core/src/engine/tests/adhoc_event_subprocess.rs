@@ -778,10 +778,14 @@ fn only_a_container_with_one_is_stored_fenced() {
         BTreeMap::from([("host".into(), plain.clone()), ("N".into(), fenced.clone())])
     );
     // Every fence at once: the outermost names the error.
-    let all = nested(&(signal_esp.clone() + &body("") + &compensable("C")));
+    let prioritized = job_task("P").replace(
+        "</bpmn:extensionElements>",
+        r#"<zeebe:jobPriorityDefinition priority="70" /></bpmn:extensionElements>"#,
+    );
+    let all = nested(&(signal_esp.clone() + &body("") + &compensable("C") + &prioritized));
     assert_eq!(
         stored(parse(&adhoc(&own, &all)))["N"],
-        json!({"Compensating": {"NestedSubProcessTool": fenced}})
+        json!({"Compensating": {"NestedSubProcessTool": {"PrioritizedTool": fenced}}})
     );
     // An agent container keeps its own implementation type inside.
     let agent = parse(&adhoc(AGENT, &(job_task("A") + &signal_esp)));

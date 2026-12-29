@@ -771,13 +771,18 @@ pub const CLUSTER_VERSION_ADHOC_COMPENSATION: u32 = 24;
 /// decode it and resolve the tool's flow scope to the outer container.
 /// Content-derived like that version.
 pub const CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS: u32 = 25;
+/// The cluster version of an entry carrying a definition whose ad-hoc tool
+/// declares a job priority (#4663). A binary supporting at most
+/// [`CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS`] would otherwise decode it and
+/// drop the priority. Content-derived like that version.
+pub const CLUSTER_VERSION_JOB_PRIORITY: u32 = 26;
 /// The cluster version of an entry carrying a definition with an event
 /// sub-process directly inside an ad-hoc sub-process (#4717). A binary
-/// supporting at most [`CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS`] would
+/// supporting at most [`CLUSTER_VERSION_JOB_PRIORITY`] would
 /// otherwise decode it, never arm the event sub-process and complete the
 /// container around it. Content-derived like that version.
-pub const CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS: u32 = 26;
-/// Serialized size of `,"cluster_version":26` (#4730): charged whenever an
+pub const CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS: u32 = 27;
+/// Serialized size of `,"cluster_version":27` (#4730): charged whenever an
 /// entry carries a stamped model shape, an upper bound whatever other latch is
 /// set.
 pub(super) const MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
@@ -791,13 +796,14 @@ pub(super) const MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 /// name this build does not know.
 pub fn model_capability_cluster_version(capability: &str) -> Option<u32> {
     use nanobpmn_engine_core::model_capability::{
-        ADHOC_COMPENSATION_CAPABILITY, ADHOC_EVENT_SUBPROCESS_CAPABILITY,
+        ADHOC_COMPENSATION_CAPABILITY, ADHOC_EVENT_SUBPROCESS_CAPABILITY, JOB_PRIORITY_CAPABILITY,
         NESTED_ADHOC_SUBPROCESS_CAPABILITY, RECEIVE_TASK_CAPABILITY,
     };
     match capability {
         RECEIVE_TASK_CAPABILITY => Some(CLUSTER_VERSION_RECEIVE_TASK),
         ADHOC_COMPENSATION_CAPABILITY => Some(CLUSTER_VERSION_ADHOC_COMPENSATION),
         NESTED_ADHOC_SUBPROCESS_CAPABILITY => Some(CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS),
+        JOB_PRIORITY_CAPABILITY => Some(CLUSTER_VERSION_JOB_PRIORITY),
         ADHOC_EVENT_SUBPROCESS_CAPABILITY => Some(CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS),
         _ => None,
     }

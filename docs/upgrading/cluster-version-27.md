@@ -1,8 +1,8 @@
-# Cluster version 26: event sub-processes directly inside an ad-hoc sub-process (#4717)
+# Cluster version 27: event sub-processes directly inside an ad-hoc sub-process (#4717)
 
 The release that runs an event sub-process placed directly inside an
 `adHocSubProcess` (#4717, capability `adhoc-event-subprocess-v1`) bumps the
-supported cluster version to **26** (`CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS`).
+supported cluster version to **27** (`CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS`).
 Only definitions with such an event sub-process are affected.
 
 - **While any member runs the previous release**, such a deployment is refused
@@ -11,14 +11,14 @@ Only definitions with such an event sub-process are affected.
   previous release would never arm the event sub-process and would complete the
   container around it, so it refuses the storage instead:
   - A Raft log entry carrying the definition is stamped with cluster version
-    26, which the previous release refuses when it reloads its log.
+    27, which the previous release refuses when it reloads its log.
   - The container is stored with an `impl_type` value (`EventSubProcessHost`)
     that the previous release does not know. The journal, snapshots and staged
     installs all carry it, so replay or a snapshot load fails with
     ``unknown variant `EventSubProcessHost` ``. If the definition also needs
-    [cluster version 24](cluster-version-24.md) or
-    [25](cluster-version-25.md), the error may name `Compensating` or
-    `NestedSubProcessTool` instead.
+    [cluster version 24](cluster-version-24.md), [25](cluster-version-25.md) or
+    [26](job-priority.md), the error may name `Compensating`,
+    `NestedSubProcessTool` or `PrioritizedTool` instead.
   - The record of an interruption (`AdHocInterrupted`) is refused in the same
     way, never skipped.
 - **Every other definition is unaffected**: it is stored and stamped as before.

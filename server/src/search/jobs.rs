@@ -377,6 +377,9 @@ pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
         f.end_time.as_ref(),
         Absent::Sentinel(END_TIME_ABSENT),
     );
+    if !push_priority(&mut out, f.priority.as_ref()) {
+        return None;
+    }
     match &f.deadline {
         None => {}
         // An explicit `null` selects the jobs with no deadline.
@@ -441,6 +444,61 @@ fn push_opt_text(
         out.exact = false;
         // The matcher fails a `$like` on an absent value; so does a range.
         push_like_prefix(out, field, a.dollar_like.as_deref());
+    }
+    true
+}
+
+/// Whether `job` passes the `priority` filter. Any such filter, even an empty
+/// one or `$exists: false`, excludes a job stored without a priority
+/// (`spec/jobs.yaml`). [`push_priority`] is the same rule in SQL.
+pub(crate) fn match_priority(
+    filter: &Option<models::IntegerFilterProperty>,
+    priority: Option<i32>,
+) -> bool {
+    filter.is_none()
+        || (priority.is_some() && query::match_integer(filter, priority.map(i64::from)))
+}
+
+/// Pushes the `priority` filter exactly as [`match_priority`] decides it.
+/// Returns `false` when no row can match (`$exists: false`, an empty `$in`).
+fn push_priority(out: &mut JobPushdown, prop: Option<&models::IntegerFilterProperty>) -> bool {
+    let field = "priority";
+    let int = |v: i32| Value::Int(i64::from(v));
+    let a = match prop {
+        None => return true,
+        Some(models::IntegerFilterProperty::I32(v)) => {
+            out.predicates
+                .push(Predicate::new(field, Op::Eq, vec![int(*v)]));
+            return true;
+        }
+        Some(models::IntegerFilterProperty::AdvancedIntegerFilter(a)) => a,
+    };
+    if a.dollar_exists == Some(false) {
+        return false;
+    }
+    out.predicates
+        .push(Predicate::new(field, Op::IsNotNull, Vec::new()));
+    for (op, v) in [
+        (Op::Eq, a.dollar_eq),
+        (Op::Neq, a.dollar_neq),
+        (Op::Gt, a.dollar_gt),
+        (Op::Gte, a.dollar_gte),
+        (Op::Lt, a.dollar_lt),
+        (Op::Lte, a.dollar_lte),
+    ] {
+        if let Some(v) = v {
+            out.predicates.push(Predicate::new(field, op, vec![int(v)]));
+        }
+    }
+    if let Some(v) = &a.dollar_in {
+        if v.is_empty() {
+            return false;
+        }
+        out.predicates.push(Predicate::new(
+            field,
+            Op::In,
+            v.iter().copied().map(int).collect(),
+        ));
     }
     true
 }

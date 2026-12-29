@@ -1740,6 +1740,13 @@ fn build_event_witnesses() -> Vec<Event> {
         },
         // #3558: the forced-teardown replay fence, written only by a chunked
         // forced teardown the executed corpus never exceeds the cap for.
+        // #4663: the executed corpus never updates a job's priority.
+        Event::JobPriorityUpdated {
+            job_key: 47,
+            instance_key: 41,
+            priority: -7,
+            operation_reference: Some(9),
+        },
         Event::FanoutTeardownForced {
             partition: 0,
             key: 41,

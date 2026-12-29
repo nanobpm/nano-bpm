@@ -187,7 +187,9 @@ pub use event::Event;
 pub use event::EventDecodeError;
 pub use event::Record;
 #[cfg(feature = "serde")]
-pub use event::{decode_record_json, encode_record_json, may_be_loss_lifecycle_json};
+pub use event::{
+    decode_record_json, encode_record_json, event_api_json, may_be_loss_lifecycle_json,
+};
 pub use event::{
     DistributionTarget, MessageStartCorrelation, MigratedChildInstance,
     MigratedCompensationSubscription, MigratedElementInstance, MigratedSubscription,
@@ -209,7 +211,7 @@ pub use problem::{EngineProblem, ProblemKind};
 pub use read_query::ReadQuery;
 pub use state::staged_output;
 pub use state::{
-    compose_key, local_of, partition_of, restore_instance_snapshot, stable_hash,
+    activation_order, compose_key, local_of, partition_of, restore_instance_snapshot, stable_hash,
     subscription_partition, AwaitingAck, BufferedMessage, CarriedRow, ConditionalSubscription,
     DeployedProcess, DeployedResource, FanoutContinuation, Incident, IncidentKind, IncidentState,
     InstanceMigrationRecord, InstanceSnapshot, IoMappingRedrive, Job, JobKind, JobSettlement,

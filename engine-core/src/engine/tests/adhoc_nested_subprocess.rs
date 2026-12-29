@@ -456,6 +456,7 @@ fn every_model_capability_is_fenced_in_the_stored_form() {
                 super::adhoc_event_subprocess::hosting(""),
                 "EventSubProcessHost",
             ),
+            JOB_PRIORITY_CAPABILITY => (super::job_priority::prioritized_tool(), "PrioritizedTool"),
             NESTED_ADHOC_SUBPROCESS_CAPABILITY => (nested("p"), "NestedSubProcessTool"),
             other => panic!("`{other}` needs a fence in the stored form (#4814)"),
         };

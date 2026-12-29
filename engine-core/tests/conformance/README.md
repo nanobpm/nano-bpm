@@ -137,6 +137,7 @@ correspond. All Zeebe deploy rejections surface as gRPC `INVALID_ARGUMENT`
 | `InvalidEndEvent` | `EndEventValidator`: end event has outgoing flow | #856 |
 | `DuplicateStartEvent` | `ModelUtil.verifyNoDuplicate{Message,Signal}StartEvents` | #856 |
 | `InvalidTaskDefinition` | `ZeebeElementValidator.hasNonEmptyAttribute` | #856 |
+| `InvalidJobPriorityDefinition` | `ZeebeJobPriorityDefinitionValidator`: neither a 32-bit integer nor a FEEL expression | #4663 |
 | `InvalidAttributeValue` | `IntermediateThrowEventValidator` / `EndEventValidator`: compensation `waitForCompletion` must be true or not present | #2710 |
 
 ## Intentional Nano/Zeebe divergences (`verdict: diverge`)

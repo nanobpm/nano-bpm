@@ -183,7 +183,7 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
   job and sets a durable marker (`AdHocInterrupted`): the container takes no more
   tools until it closes. Gated by the `adhoc-event-subprocess-v1` model
   capability. An older binary refuses storage that holds such a definition: its
-  log entries carry cluster version 26 and its stored form an `impl_type` that
+  log entries carry cluster version 27 and its stored form an `impl_type` that
   binary does not know, as it does not know the marker.
 
 ## Phased plan

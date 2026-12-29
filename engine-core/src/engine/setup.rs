@@ -139,6 +139,7 @@ impl Engine {
             capability_activation_envelope: Vec::new(),
             legacy_config_distribution: false,
             usage_assigned_at: true,
+            camunda_job_priority: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             subscription_process_id_envelope: false,
@@ -695,6 +696,14 @@ impl Engine {
     /// `true`.
     pub fn set_usage_assigned_at(&mut self, enabled: bool) {
         self.usage_assigned_at = enabled;
+    }
+
+    /// Allows Camunda job-priority resolution (#4663) without the partition's
+    /// `job-priority-v1` activation latch. The Raft apply loop passes `false`,
+    /// so replicas on different releases mint the same jobs until every member
+    /// supports it; the latch then turns it on for good.
+    pub fn set_camunda_job_priority(&mut self, enabled: bool) {
+        self.camunda_job_priority = enabled;
     }
 
     /// The `assigned_at` a `UserTaskAssigned` emitted now carries (#3278):
@@ -1430,6 +1439,7 @@ impl Engine {
             capability_activation_envelope: Vec::new(),
             legacy_config_distribution: false,
             usage_assigned_at: true,
+            camunda_job_priority: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             subscription_process_id_envelope: false,

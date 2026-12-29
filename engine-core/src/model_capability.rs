@@ -40,6 +40,7 @@ use crate::model::{AdHocSubProcessDef, ElementKind, ProcessDefinition};
 /// source of truth the cluster handshake advertises for model shapes.
 pub const MODEL_CAPABILITIES: &[&str] = &[
     RECEIVE_TASK_CAPABILITY,
+    JOB_PRIORITY_CAPABILITY,
     ADHOC_COMPENSATION_CAPABILITY,
     ADHOC_EVENT_SUBPROCESS_CAPABILITY,
     NESTED_ADHOC_SUBPROCESS_CAPABILITY,
@@ -51,6 +52,12 @@ pub const MODEL_CAPABILITIES: &[&str] = &[
 /// name: install fragments are stamped with it like any model shape, and the
 /// sticky fragment latch keeps it required after a fragment-only recovery.
 pub const RECEIVE_TASK_CAPABILITY: &str = "receive-task-v1";
+
+/// Camunda job priority (#4663): a peer must advertise it to decode the job
+/// priority of an ad-hoc tool, and to apply a priority update. Once every
+/// member of a partition does, the generic activation latch turns on Camunda's
+/// resolution (an undeclared priority is 0, an out-of-range one an incident).
+pub const JOB_PRIORITY_CAPABILITY: &str = "job-priority-v1";
 
 /// An ad-hoc sub-process that takes part in compensation (#633,
 /// [`crate::model::AdHocSubProcessDef::compensation`]): an older peer can
@@ -171,6 +178,7 @@ pub(crate) fn adhoc_container_capabilities(
     container: &AdHocSubProcessDef,
 ) -> impl Iterator<Item = &'static str> {
     [
+        (container.has_prioritized_tool(), JOB_PRIORITY_CAPABILITY),
         (container.compensation, ADHOC_COMPENSATION_CAPABILITY),
         (
             def.hosts_event_subprocess(&container.container_id),
@@ -414,6 +422,7 @@ mod tests {
             MODEL_CAPABILITIES,
             &[
                 RECEIVE_TASK_CAPABILITY,
+                JOB_PRIORITY_CAPABILITY,
                 ADHOC_COMPENSATION_CAPABILITY,
                 ADHOC_EVENT_SUBPROCESS_CAPABILITY,
                 NESTED_ADHOC_SUBPROCESS_CAPABILITY
