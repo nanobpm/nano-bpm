@@ -17,12 +17,13 @@
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
+use nano_server_storage::marker_files::{
+    create_dir, create_members_dir, remove_dir_if_present, remove_file_if_present, rename,
+    sync_dir_if_present, write_atomic,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::lineage_gate::History;
-use crate::promoted_lineage::{
-    remove_dir_if_present, remove_file_if_present, sync_dir_if_present, write_atomic,
-};
 
 /// `lineage.json` inside a member directory: the promotion epoch of the log
 /// beside it. A directory without one holds the partition's first lineage.
@@ -41,7 +42,7 @@ struct Intent {
 
 /// What a member directory is good for at boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LocalKind {
+pub enum LocalKind {
     /// The partition's first lineage (or nothing at all).
     Original,
     /// A stamped lineage: resumable by any member, owner or not.
@@ -53,9 +54,9 @@ pub(crate) enum LocalKind {
 
 /// This node's copy of one partition on disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LocalLineage {
-    pub(crate) history: History,
-    pub(crate) kind: LocalKind,
+pub struct LocalLineage {
+    pub history: History,
+    pub kind: LocalKind,
 }
 
 fn sibling(dir: &Path, suffix: &str) -> PathBuf {
@@ -97,14 +98,14 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 }
 
 /// The promotion epoch `dir` is stamped with.
-pub(crate) fn stamped_epoch(dir: &Path) -> Result<Option<u64>> {
+pub fn stamped_epoch(dir: &Path) -> Result<Option<u64>> {
     Ok(read_json::<Stamp>(&stamp_path(dir))?.map(|s| s.epoch))
 }
 
 /// Durably records that the log in `dir` belongs to promotion `epoch`. Never
 /// lowers a stamp: one log only ever moves to newer epochs, and a new lineage
 /// starts in an empty directory.
-pub(crate) fn stamp(dir: &Path, epoch: u64) -> Result<()> {
+pub fn stamp(dir: &Path, epoch: u64) -> Result<()> {
     let epoch = stamped_epoch(dir)?.map_or(epoch, |seen| seen.max(epoch));
     let bytes = serde_json::to_vec(&Stamp { epoch }).map_err(Error::other)?;
     write_atomic(&stamp_path(dir), &bytes)
@@ -112,17 +113,15 @@ pub(crate) fn stamp(dir: &Path, epoch: u64) -> Result<()> {
 
 /// Withdraws the stamp of a lineage a newer one replaced, so this node no
 /// longer resumes it after a restart.
-pub(crate) fn unstamp(dir: &Path) -> Result<()> {
+pub fn unstamp(dir: &Path) -> Result<()> {
     remove_file_if_present(&stamp_path(dir))?;
     sync_dir_if_present(dir)
 }
 
 /// Step 1: makes `dir` free for the lineage of `epoch`, keeping what it held.
 /// `from` is the history the promotion carries over. Safe to repeat.
-pub(crate) fn begin(dir: &Path, epoch: u64, from: History) -> Result<()> {
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+pub fn begin(dir: &Path, epoch: u64, from: History) -> Result<()> {
+    create_members_dir(dir)?;
     let kept = superseded_dir(dir);
     if stamped_epoch(dir)?.is_some() {
         // A committed promotion whose cleanup was cut short.
@@ -134,16 +133,16 @@ pub(crate) fn begin(dir: &Path, epoch: u64, from: History) -> Result<()> {
         // An earlier attempt never committed: only `kept` holds history.
         remove_dir_if_present(dir)?;
     } else if dir.try_exists()? {
-        std::fs::rename(dir, &kept)?;
+        rename(dir, &kept)?;
     } else {
         // `kept` existing is what says "`dir` is the new lineage".
-        std::fs::create_dir(&kept)?;
+        create_dir(&kept)?;
     }
     sync_parent(dir)
 }
 
 /// Step 3: the lineage in `dir` is complete and durable from here on.
-pub(crate) fn commit(dir: &Path, epoch: u64) -> Result<()> {
+pub fn commit(dir: &Path, epoch: u64) -> Result<()> {
     stamp(dir, epoch)?;
     sync_parent(dir)?;
     forget_attempt(dir)?;
@@ -159,14 +158,14 @@ fn forget_keep(dir: &Path) -> Result<()> {
 /// aside, never deleted. Write it before anything that lets boot discard the
 /// directory: whoever discards it then finishes the archival
 /// ([`discard_or_keep`]).
-pub(crate) fn keep_on_discard(dir: &Path, epoch: u64) -> Result<()> {
+pub fn keep_on_discard(dir: &Path, epoch: u64) -> Result<()> {
     let bytes = serde_json::to_vec(&Stamp { epoch }).map_err(Error::other)?;
     write_atomic(&keep_path(dir), &bytes)
 }
 
 /// Discards the superseded log in `dir`, unless [`keep_on_discard`] asked for
 /// it to be set aside.
-pub(crate) fn discard_or_keep(dir: &Path) -> Result<()> {
+pub fn discard_or_keep(dir: &Path) -> Result<()> {
     if let Some(keep) = read_json::<Stamp>(&keep_path(dir))? {
         if let Some(kept) = set_aside(dir, keep.epoch)? {
             tracing::error!(
@@ -189,7 +188,7 @@ fn forget_attempt(dir: &Path) -> Result<()> {
 
 /// Removes `dir` and anything a promotion kept beside it: a live leader's
 /// lineage replaces them all.
-pub(crate) fn discard(dir: &Path) -> Result<()> {
+pub fn discard(dir: &Path) -> Result<()> {
     remove_dir_if_present(dir)?;
     sync_parent(dir)?;
     forget_attempt(dir)?;
@@ -201,7 +200,7 @@ pub(crate) fn discard(dir: &Path) -> Result<()> {
 /// already leads a different one. Returns where it went, `None` when there
 /// was nothing to keep. While a promotion is still forming, the directory it
 /// moved aside holds the history, not `dir`.
-pub(crate) fn set_aside(dir: &Path, epoch: u64) -> Result<Option<PathBuf>> {
+pub fn set_aside(dir: &Path, epoch: u64) -> Result<Option<PathBuf>> {
     let kept = superseded_dir(dir);
     let forming = stamped_epoch(dir)?.is_none() && kept.try_exists()?;
     let source = if forming { kept.as_path() } else { dir };
@@ -217,7 +216,7 @@ pub(crate) fn set_aside(dir: &Path, epoch: u64) -> Result<Option<PathBuf>> {
         }
         n += 1;
     };
-    std::fs::rename(source, &target)?;
+    rename(source, &target)?;
     sync_parent(dir)?;
     discard(dir)?;
     Ok(Some(target))
@@ -239,7 +238,7 @@ fn tip(dir: &Path, epoch: u64) -> Result<History> {
 /// `owned`: the owner's engine has its own journal, which is ahead of the
 /// directory a promotion moved aside, so it forms the lineage again. Any
 /// other member's engine was in memory: it goes back to the old directory.
-pub(crate) fn inspect(dir: &Path, owned: bool) -> Result<LocalLineage> {
+pub fn inspect(dir: &Path, owned: bool) -> Result<LocalLineage> {
     if stamped_epoch(dir)?.is_none()
         && let Some(intent) = read_json::<Intent>(&intent_path(dir))?
     {
@@ -252,7 +251,7 @@ pub(crate) fn inspect(dir: &Path, owned: bool) -> Result<LocalLineage> {
         let kept = superseded_dir(dir);
         if kept.try_exists()? {
             remove_dir_if_present(dir)?;
-            std::fs::rename(&kept, dir)?;
+            rename(&kept, dir)?;
             sync_parent(dir)?;
         }
     }
@@ -271,6 +270,8 @@ pub(crate) fn inspect(dir: &Path, owned: bool) -> Result<LocalLineage> {
 
 #[cfg(test)]
 mod tests {
+    use nano_server_storage::marker_files::faults;
+
     use super::*;
 
     fn history(epoch: u64, entries: u64) -> History {
@@ -430,5 +431,335 @@ mod tests {
         let dir = dir_with(root.path(), "old");
         std::fs::write(stamp_path(&dir), b"{").unwrap();
         assert!(inspect(&dir, false).is_err());
+    }
+
+    /// Everything a directory below `raft` holds, by its content. A directory
+    /// without the content file holds nothing usable.
+    fn copies(root: &Path) -> Vec<(String, String)> {
+        let mut found: Vec<_> = std::fs::read_dir(root.join("raft"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                content(&e.path()).map(|held| (held, name))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The directories that hold `held`.
+    fn holding(root: &Path, held: &str) -> Vec<String> {
+        let all = copies(root).into_iter();
+        all.filter(|(h, _)| h == held).map(|(_, n)| n).collect()
+    }
+
+    /// An archive of an earlier divergence, which nothing may ever delete.
+    const ARCHIVE: &str = "p0.diverged-1-0";
+
+    /// Prepares the directory an operation starts from.
+    type Arrange<'a> = &'a dyn Fn(&Path);
+
+    /// One operation of the protocol and what must hold after a restart.
+    struct Case<'a> {
+        name: &'a str,
+        arrange: Arrange<'a>,
+        act: &'a dyn Fn(&Path) -> Result<()>,
+        /// What the next process does with the directory it finds.
+        restart: &'a dyn Fn(&Path) -> Result<()>,
+        /// Checks the data root. `true`: the operation had finished, so its
+        /// result must have survived.
+        check: &'a dyn Fn(&Path, bool, &str),
+    }
+
+    impl Case<'_> {
+        fn start(&self) -> (tempfile::TempDir, PathBuf) {
+            let root = tempfile::tempdir().unwrap();
+            let archive = root.path().join("raft").join(ARCHIVE);
+            std::fs::create_dir_all(&archive).unwrap();
+            std::fs::write(archive.join("content"), "archive").unwrap();
+            let dir = root.path().join("raft").join("p0");
+            (self.arrange)(&dir);
+            (root, dir)
+        }
+
+        fn verify(&self, root: &Path, finished: bool, at: &str) {
+            let at = format!("{}: {at}", self.name);
+            assert_eq!(holding(root, "archive"), [ARCHIVE], "{at}");
+            (self.check)(root, finished, &at);
+        }
+
+        /// Kills the operation before each of its changes to the disk, and the
+        /// restart after it before each of its own.
+        fn survives_a_crash_at_every_step(&self) {
+            for killed_at in 0.. {
+                let mut finished = false;
+                for restart_killed_at in 0.. {
+                    let (root, dir) = self.start();
+                    let done = faults::stop_after(killed_at, || (self.act)(&dir));
+                    finished = done.is_some();
+                    done.transpose().unwrap();
+                    let restarted = faults::stop_after(restart_killed_at, || (self.restart)(&dir));
+                    let through = restarted.is_some();
+                    restarted.transpose().unwrap();
+                    (self.restart)(&dir).unwrap();
+                    let at = format!("killed at {killed_at}, then at {restart_killed_at}");
+                    self.verify(root.path(), finished, &at);
+                    if through {
+                        break;
+                    }
+                }
+                if finished {
+                    assert!(killed_at > 0, "{}: no crash point", self.name);
+                    return;
+                }
+            }
+        }
+
+        /// Restarts from every disk a power loss during the operation could
+        /// leave, and again from every disk one during that restart could.
+        #[cfg(unix)]
+        fn survives_a_power_loss_at_every_step(&self) {
+            use nano_server_storage::powerloss::{Image, Recorder};
+
+            let after_loss = |image: &Image, finished: bool, at: &str| {
+                let lost = tempfile::tempdir().unwrap();
+                image.restore(lost.path());
+                let recorder = Recorder::start(lost.path());
+                (self.restart)(&lost.path().join("raft").join("p0")).unwrap();
+                let images = recorder.take_images();
+                self.verify(lost.path(), finished, at);
+                images
+            };
+            let (root, dir) = self.start();
+            let recorder = Recorder::start(root.path());
+            (self.act)(&dir).unwrap();
+            recorder.step("finished");
+            let images = recorder.take_images();
+            assert!(images.len() > 3, "{}: {}", self.name, images.len());
+            for (n, image) in images.iter().enumerate() {
+                let finished = image.after.is_some();
+                let at = format!("power loss {n} ({:?})", image.loss);
+                for (m, again) in after_loss(image, finished, &at).iter().enumerate() {
+                    let at = format!("{at}, then {m} ({:?})", again.loss);
+                    after_loss(again, finished, &at);
+                }
+            }
+        }
+
+        fn run(&self) {
+            self.survives_a_crash_at_every_step();
+            #[cfg(unix)]
+            self.survives_a_power_loss_at_every_step();
+        }
+    }
+
+    fn fill(dir: &Path, content: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("content"), content).unwrap();
+    }
+
+    fn boot(dir: &Path) -> Result<()> {
+        inspect(dir, false).map(drop)
+    }
+
+    fn assert_settled(root: &Path, at: &str) {
+        let dir = root.join("raft").join("p0");
+        assert!(!superseded_dir(&dir).exists(), "{at}");
+        assert!(!intent_path(&dir).exists(), "{at}");
+    }
+
+    /// A promotion that did not commit leaves the copy it started from, and
+    /// only that one, whatever an earlier attempt or cleanup left beside it.
+    #[test]
+    fn a_begin_stopped_anywhere_leaves_the_old_copy() {
+        let first = |dir: &Path| fill(dir, "old");
+        let uncleaned = |dir: &Path| {
+            fill(dir, "older");
+            begin(dir, 2, history(0, 9)).unwrap();
+            fill(dir, "old");
+            stamp(dir, 2).unwrap();
+        };
+        let retried = |dir: &Path| {
+            fill(dir, "old");
+            begin(dir, 2, history(0, 9)).unwrap();
+            fill(dir, "partial");
+        };
+        let cases: [(&str, Arrange<'_>); 3] = [
+            ("the first lineage", &first),
+            ("over a commit cut short", &uncleaned),
+            ("a second attempt", &retried),
+        ];
+        for (name, arrange) in cases {
+            Case {
+                name,
+                arrange,
+                act: &|dir| begin(dir, 3, history(0, 9)),
+                restart: &boot,
+                check: &|root, _, at| {
+                    assert_eq!(holding(root, "old"), ["p0"], "{at}");
+                    assert_eq!(copies(root).len(), 2, "{at}: {:?}", copies(root));
+                    assert_settled(root, at);
+                },
+            }
+            .run();
+        }
+    }
+
+    /// The owner forms the lineage again from its journal; until that commits
+    /// the old copy stays where the promotion put it.
+    #[test]
+    fn an_owner_stopped_anywhere_in_begin_still_has_the_old_copy() {
+        Case {
+            name: "owner",
+            arrange: &|dir| fill(dir, "old"),
+            act: &|dir| begin(dir, 3, history(0, 9)),
+            restart: &|dir| {
+                if inspect(dir, true)?.kind == LocalKind::Forming {
+                    begin(dir, 4, history(0, 9))?;
+                }
+                Ok(())
+            },
+            check: &|root, finished, at| {
+                let held = holding(root, "old");
+                assert_eq!(held.len(), 1, "{at}: {held:?}");
+                assert!(!finished || held == ["p0.superseded"], "{at}: {held:?}");
+            },
+        }
+        .run();
+    }
+
+    /// The stamp is the one commit point: before it the old copy is back,
+    /// after it the new one stays. Never both, never neither.
+    #[test]
+    fn a_commit_stopped_anywhere_leaves_the_old_or_the_new_copy() {
+        Case {
+            name: "commit",
+            arrange: &|dir| {
+                fill(dir, "old");
+                begin(dir, 3, history(0, 9)).unwrap();
+                fill(dir, "new");
+            },
+            act: &|dir| commit(dir, 3),
+            restart: &boot,
+            check: &|root, finished, at| {
+                let stamped = stamped_epoch(&root.join("raft").join("p0")).unwrap();
+                let usable = if stamped == Some(3) { "new" } else { "old" };
+                assert!(!finished || usable == "new", "{at}: lost after the commit");
+                assert_eq!(holding(root, usable), ["p0"], "{at}");
+                assert_eq!(copies(root).len(), 2, "{at}: {:?}", copies(root));
+                assert_settled(root, at);
+            },
+        }
+        .run();
+    }
+
+    /// Setting a copy aside never loses or duplicates it, also when it is the
+    /// one an unfinished promotion moved away.
+    #[test]
+    fn a_copy_being_set_aside_survives_a_stop_anywhere() {
+        let whole = |dir: &Path| {
+            fill(dir, "old");
+            stamp(dir, 2).unwrap();
+        };
+        let forming = |dir: &Path| {
+            fill(dir, "old");
+            begin(dir, 3, history(0, 9)).unwrap();
+            fill(dir, "partial");
+        };
+        let cases: [(&str, Arrange<'_>); 2] = [("whole", &whole), ("forming", &forming)];
+        for (name, arrange) in cases {
+            Case {
+                name,
+                arrange,
+                act: &|dir| set_aside(dir, 2).map(drop),
+                restart: &boot,
+                check: &|root, finished, at| {
+                    let held = holding(root, "old");
+                    assert_eq!(held.len(), 1, "{at}: {held:?}");
+                    assert!(!finished || held == ["p0.diverged-2-0"], "{at}: {held:?}");
+                    // A rest of the unfinished lineage ranks as no lineage.
+                    let dir = root.join("raft").join("p0");
+                    let rest = stamped_epoch(&dir).unwrap().is_some();
+                    assert!(!rest || held == ["p0"], "{at}");
+                },
+            }
+            .run();
+        }
+    }
+
+    /// Once a copy is marked, whoever discards the directory and however often
+    /// that is cut short, the copy ends up in exactly one archive.
+    #[test]
+    fn a_marked_copy_survives_a_discard_stopped_anywhere() {
+        let whole = |dir: &Path| {
+            fill(dir, "newer");
+            keep_on_discard(dir, 900).unwrap();
+        };
+        let forming = |dir: &Path| {
+            fill(dir, "newer");
+            begin(dir, 3, history(0, 9)).unwrap();
+            fill(dir, "partial");
+            keep_on_discard(dir, 900).unwrap();
+        };
+        let cases: [(&str, Arrange<'_>); 2] = [("whole", &whole), ("forming", &forming)];
+        for (name, arrange) in cases {
+            Case {
+                name,
+                arrange,
+                act: &discard_or_keep,
+                restart: &discard_or_keep,
+                check: &|root, _, at| {
+                    assert_eq!(holding(root, "newer"), ["p0.diverged-900-0"], "{at}");
+                    let dir = root.join("raft").join("p0");
+                    assert!(!dir.exists() && !keep_path(&dir).exists(), "{at}");
+                },
+            }
+            .run();
+        }
+    }
+
+    /// The mark itself: writing it leaves the copy where it is.
+    #[test]
+    fn marking_a_copy_stopped_anywhere_leaves_it_in_place() {
+        Case {
+            name: "mark",
+            arrange: &|dir| fill(dir, "newer"),
+            act: &|dir| keep_on_discard(dir, 900),
+            restart: &boot,
+            check: &|root, finished, at| {
+                assert_eq!(holding(root, "newer"), ["p0"], "{at}");
+                let marked = keep_path(&root.join("raft").join("p0")).exists();
+                assert!(!finished || marked, "{at}");
+            },
+        }
+        .run();
+    }
+
+    /// A live leader's lineage replaces everything: repeating a discard that
+    /// was cut short removes the rest, and never an archive.
+    #[test]
+    fn a_discard_stopped_anywhere_is_finished_by_the_next() {
+        Case {
+            name: "discard",
+            arrange: &|dir| {
+                fill(dir, "old");
+                begin(dir, 3, history(0, 9)).unwrap();
+                fill(dir, "partial");
+            },
+            act: &discard,
+            restart: &|dir| {
+                boot(dir)?;
+                let root = dir.parent().and_then(Path::parent).unwrap();
+                assert!(copies(root).len() <= 2, "{:?}", copies(root));
+                discard(dir)
+            },
+            check: &|root, _, at| {
+                assert_eq!(copies(root).len(), 1, "{at}: {:?}", copies(root));
+                assert_settled(root, at);
+            },
+        }
+        .run();
     }
 }

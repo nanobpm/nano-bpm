@@ -24,16 +24,16 @@
     serde::Serialize,
     serde::Deserialize,
 )]
-pub(crate) struct History {
-    pub(crate) epoch: u64,
-    pub(crate) term: u64,
+pub struct History {
+    pub epoch: u64,
+    pub term: u64,
     /// Entries held: last index + 1, so 0 is an empty replica.
-    pub(crate) entries: u64,
+    pub entries: u64,
 }
 
 /// What one configured peer says about the partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PeerLineage {
+pub enum PeerLineage {
     /// No answer, or an answer this node cannot interpret.
     Unknown,
     /// Reachable, but it has not read its own disk yet, does not know how much
@@ -49,7 +49,7 @@ pub(crate) enum PeerLineage {
 
 /// The gate's decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LineageVerdict {
+pub enum LineageVerdict {
     /// This node may lead.
     Lead,
     /// Ask again: a reachable peer is still starting.
@@ -64,7 +64,7 @@ pub(crate) enum LineageVerdict {
 /// Decides whether a node holding `local` may lead, given its `peers`. Equal
 /// histories are a tie the first in line wins: `peers_first` is how many
 /// leading entries of `peers` outrank this node.
-pub(crate) fn decide(local: History, peers: &[PeerLineage], peers_first: usize) -> LineageVerdict {
+pub fn decide(local: History, peers: &[PeerLineage], peers_first: usize) -> LineageVerdict {
     let mut pending = false;
     let mut unknown: Option<usize> = None;
     let mut best: Option<(usize, History)> = None;

@@ -13,6 +13,8 @@ mod large_append;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
 
+mod promotion_crash;
+
 use nanobpmn_engine_core::ProcessBuilder;
 
 use super::*;

@@ -5,6 +5,18 @@
 
 use std::path::Path;
 
+/// Syncs `file`, or the directory it is a handle of. Every durability barrier
+/// of the journal, the Raft log and snapshots, and the lineage directories goes
+/// through here, so that the power-loss tests see it (`powerloss`).
+pub fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(all(any(test, feature = "test-hooks"), unix))]
+    crate::powerloss::check_sync(file)?;
+    file.sync_all()?;
+    #[cfg(all(any(test, feature = "test-hooks"), unix))]
+    crate::powerloss::synced(file);
+    Ok(())
+}
+
 /// Fsyncs `dir` so a rename/unlink in it is durable. Failures propagate.
 ///
 /// Unix: `fsync` on a directory handle. Windows: `FlushFileBuffers` on a
@@ -14,7 +26,7 @@ use std::path::Path;
 /// (MS-FSA Appendix A); a caller that must not rely on anything less uses
 /// [`sync_dir_proven`].
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    check_and_sync_dir(dir, |_| Ok(()), crate::seglog::sync_file)
+    check_and_sync_dir(dir, |_| Ok(()), sync_file)
 }
 
 /// [`sync_dir`], refusing a Windows filesystem not known to persist directory
@@ -27,7 +39,7 @@ pub fn sync_dir_proven(dir: &Path) -> std::io::Result<()> {
     let check = |handle: &std::fs::File| ensure_directory_persisting_fs(handle, dir);
     #[cfg(not(windows))]
     let check = |_: &std::fs::File| Ok(());
-    check_and_sync_dir(dir, check, crate::seglog::sync_file)
+    check_and_sync_dir(dir, check, sync_file)
 }
 
 /// Opens `dir` once and runs `check`, then `sync`, on that one handle: a path

@@ -923,7 +923,7 @@ pub fn peek_committed_and_purged(dir: &Path) -> (Option<LogId<NodeId>>, Option<L
 /// elapsed time even on error (the barrier still consumed disk time).
 fn timed_log_sync(file: &File) -> io::Result<()> {
     let t0 = std::time::Instant::now();
-    let r = file.sync_all();
+    let r = nano_server_storage::durable_fs::sync_file(file);
     crate::metrics::observe_raft_fsync(t0.elapsed());
     r
 }
@@ -939,7 +939,7 @@ fn atomic_write(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
             .truncate(true)
             .open(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        nano_server_storage::durable_fs::sync_file(&f)?;
     }
     fs::rename(&tmp, path)?;
     sync_dir(dir)
@@ -1382,7 +1382,8 @@ impl RaftLogStore {
     /// the purge/commit markers.
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
+        // An acknowledged entry is lost with the directory that holds it.
+        nano_server_storage::marker_files::create_member_dir(&dir)?;
 
         let vote: Option<Vote<NodeId>> = read_json(&vote_path(&dir))?;
         let state: PersistedState = read_json(&state_path(&dir))?.unwrap_or_default();
@@ -1597,7 +1598,7 @@ impl RaftLogStore {
                 .truncate(true)
                 .open(&path)
                 .map_err(io_err)?;
-            file.sync_all().map_err(io_err)?;
+            nano_server_storage::durable_fs::sync_file(&file).map_err(io_err)?;
             sync_dir(&inner.dir).map_err(io_err)?;
             inner.active_file = file;
             inner.active_bytes = 0;

@@ -781,7 +781,7 @@ impl PartitionStateMachine {
                     // review): syncing by reopening the promoted path could flush
                     // a different file swapped in at that path, leaving the body
                     // the engine adopts unsynced.
-                    f.sync_all()?;
+                    nano_server_storage::durable_fs::sync_file(&f)?;
                     Ok((snap, f))
                 },
             )
@@ -1381,7 +1381,7 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         // Durable enough to serve to a follower even across a crash: the log is
         // still the authoritative tier, but a torn snapshot must never be shipped.
         let fsync_start = std::time::Instant::now();
-        file.sync_all()
+        nano_server_storage::durable_fs::sync_file(&file)
             .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
         // Attribute the returning-owner recovery notch to snapshot-build IO: a
         // large resident SM makes this serialize + sync_all stall the shared

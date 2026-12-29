@@ -626,7 +626,7 @@ fn copy_checkpoint(from: &Path, to: &Path) -> std::io::Result<()> {
         .create_new(true)
         .open(to)?;
     std::io::copy(&mut source, &mut target)?;
-    target.sync_all()
+    crate::durable_fs::sync_file(&target)
 }
 
 /// The directory whose entry a rename of `path` lands in. `Path::parent()`

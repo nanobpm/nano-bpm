@@ -387,7 +387,7 @@ pub(super) fn write_divergence_marker(marker: &Path, d: &Divergence) -> std::io:
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
-        f.sync_all()?;
+        nano_server_storage::durable_fs::sync_file(&f)?;
     }
     std::fs::rename(&tmp, marker)?;
     sync_dir(dir)
@@ -434,12 +434,12 @@ pub(super) fn persist_divergence_fence(marker: &Path, d: &Divergence) -> std::io
         return Ok(());
     };
     let fallback = (|| {
-        std::fs::OpenOptions::new()
+        let marker_file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(marker)?
-            .sync_all()?;
+            .open(marker)?;
+        nano_server_storage::durable_fs::sync_file(&marker_file)?;
         sync_dir(marker_parent(marker)?)
     })();
     match fallback {
@@ -616,7 +616,7 @@ pub(super) fn write_snapshot_ptr(dir: &Path, stored: &StoredSnapshot) -> std::io
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
-        f.sync_all()?;
+        nano_server_storage::durable_fs::sync_file(&f)?;
     }
     std::fs::rename(&tmp, snapshot_ptr_path(dir))?;
     // fsync the directory so the rename is durable. Failures propagate: the
