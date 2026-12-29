@@ -9443,7 +9443,7 @@ mod tests {
           <bpmn:process id="p"><bpmn:startEvent id="s" />
           <bpmn:adHocSubProcess id="host"><bpmn:extensionElements><zeebe:taskDefinition type="agent" />
             <zeebe:executionListeners><zeebe:executionListener eventType="end" type="bye" /></zeebe:executionListeners>
-          </bpmn:extensionElements><bpmn:task id="A" /></bpmn:adHocSubProcess>
+          </bpmn:extensionElements><bpmn:serviceTask id="A"><bpmn:extensionElements><zeebe:taskDefinition type="A" /></bpmn:extensionElements></bpmn:serviceTask></bpmn:adHocSubProcess>
           <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" />
           </bpmn:process></bpmn:definitions>"#;
         let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)

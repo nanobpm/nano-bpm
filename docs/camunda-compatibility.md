@@ -340,8 +340,10 @@ agent reports `completionConditionFulfilled`, the completion condition is met, o
 before the next element starts. **Deviation:** Camunda rejects a cancel request
 once the sub-process is completing. Nano accepts it: an open `end` listener job
 keeps running if nothing else is left, otherwise the rest is cancelled and the
-`end` listeners start again. In a replicated group this holds once every member
-advertises `adhoc-cancelled-end-listeners-v1`; see the
+`end` listeners start again. **Gap:** an ad-hoc sub-process nested as a tool of
+another one does not run its `end` listeners on any completion
+(https://github.com/nanobpm/nano-bpm/issues/4862). In a replicated group this
+holds once every member advertises `adhoc-cancelled-end-listeners-v1`; see the
 [upgrade note](upgrading/adhoc-cancelled-end-listeners.md). Pinned by
 `engine/tests/adhoc_cancelled_end_listeners.rs`.
 
