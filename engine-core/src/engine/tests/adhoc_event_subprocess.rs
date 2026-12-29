@@ -545,7 +545,8 @@ fn a_met_completion_condition_does_not_wait_for_the_agent_job() {
                     run.complete("H");
                 }
                 assert!(run.open("agent").is_empty(), "the agent job is obsolete");
-                if listener && !cancel_remaining {
+                if listener {
+                    assert_eq!(run.armed_signals(), 0, "no trigger fires any more");
                     assert!(run.open("next").is_empty(), "the listener still runs");
                     run.complete("bye");
                 }
@@ -1275,7 +1276,10 @@ fn an_interrupted_container_admits_no_tool_until_it_closes() {
 
 const ERROR: &str = r#"<bpmn:errorEventDefinition errorRef="Err" />"#;
 
+/// A listener job can throw only while the partition has not activated the
+/// rejection of #4839, so these tests run the previous release's rules.
 fn throw_e1(run: &mut Run, job_type: &str) -> Vec<Event> {
+    run.engine.set_listener_job_error_rejection(false);
     let job_key = run.claim(job_type);
     run.apply(Command::ThrowJobError {
         job_key,

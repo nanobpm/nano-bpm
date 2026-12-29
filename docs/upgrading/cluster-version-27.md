@@ -7,6 +7,16 @@ Only definitions with such an event sub-process are affected.
 
 - **While any member runs the previous release**, such a deployment is refused
   with a retryable `503`. Nothing is written, so a downgrade remains possible.
+  An upgraded member also refuses it instead of forwarding it to a deployment
+  leader on the previous release.
+  Before it forwards to such a leader, it also refuses what it cannot parse
+  itself (`400`), and an `.xml` resource whose process it rejects (`503`).
+- **The previous release itself has no such check.** A deployment sent to a
+  member that still runs it, while such a member also leads partition 0, is
+  accepted as before: the definition is stored without its event sub-process,
+  also after the upgrade. Deploy these definitions once every member is
+  upgraded. If one was deployed earlier, deploy it again: that creates a new
+  version, which has the event sub-process.
 - **Downgrade stops being possible once such a definition is deployed.** The
   previous release would never arm the event sub-process and would complete the
   container around it, so it refuses the storage instead:

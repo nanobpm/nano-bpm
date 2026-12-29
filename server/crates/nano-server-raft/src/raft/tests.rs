@@ -13,6 +13,8 @@ mod large_append;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
 
+mod promotion_crash;
+
 use nanobpmn_engine_core::ProcessBuilder;
 
 use super::*;
@@ -9545,18 +9547,18 @@ async fn a_crash_drains_a_paused_snapshot_chunk_write_and_refuses_later_ones() {
         std::fs::File::create(&held_path).expect("create the held body"),
         held_path.clone(),
         InFlightSnapshot::register(&Arc::default(), &held_path),
-        member.receive_gate(),
+        &member.snapshot_gate(),
     );
     held.write_all(b"live").await.expect("a live member writes");
     held.flush().await.expect("a live member writes");
 
     // Pause a chunk write inside the member's gate; the RPC's next chunk is
-    // acknowledged and queues behind it.
+    // acknowledged meanwhile.
     let (entered_tx, entered) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
-    let gate = member.receive_gate();
+    let handle = held.handle();
     let paused = std::thread::spawn(move || {
-        gate.write(|| {
+        handle.with(|_| {
             entered_tx.send(()).expect("signal");
             released.recv().expect("release");
             Ok(())
@@ -9616,7 +9618,7 @@ async fn a_received_body_writes_at_the_sought_offset() {
         std::fs::File::create(&path).expect("create"),
         path.clone(),
         InFlightSnapshot::register(&Arc::default(), &path),
-        Arc::default(),
+        &super::halt::SnapshotGate::default(),
     );
     let mut expected: Vec<u8> = (0..5 * 1024 * 1024_u32).map(|i| (i % 251) as u8).collect();
     body.write_all(&expected).await.expect("write");
@@ -9631,6 +9633,47 @@ async fn a_received_body_writes_at_the_sought_offset() {
     let (file, _, _in_flight) = body.into_parts().await.expect("into parts");
     drop(file);
     assert!(std::fs::read(&path).expect("read") == expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A served body reads like the plain file across seeks, including one made
+/// with bytes read ahead and one relative to them.
+#[tokio::test]
+async fn a_served_body_reads_at_the_sought_offset() {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let dir = unique_log_dir("4828-gated-read");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("snap-1.bin");
+    let expected: Vec<u8> = (0..5 * 1024 * 1024_u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &expected).expect("write");
+    let file = tokio::fs::File::open(&path).await.expect("open");
+    let gate = super::halt::SnapshotGate::default();
+    let mut body = SnapshotFile::open(file, path, &gate).await;
+    let mut all = Vec::new();
+    body.read_to_end(&mut all).await.expect("read");
+    assert!(all == expected);
+
+    let from = std::io::SeekFrom::Start(100);
+    assert_eq!(body.seek(from).await.expect("seek"), 100);
+    // A cancelled read: its bytes are read ahead of the reader.
+    let mut buf = [0u8; 64];
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut lost = tokio::io::ReadBuf::new(&mut buf);
+    let polled = tokio::io::AsyncRead::poll_read(Pin::new(&mut body), &mut cx, &mut lost);
+    if polled.is_pending() {
+        assert_eq!(body.stream_position().await.expect("position"), 100);
+        let by = std::io::SeekFrom::Current(10);
+        assert_eq!(body.seek(by).await.expect("seek"), 110);
+    } else {
+        let to = std::io::SeekFrom::Start(110);
+        body.seek(to).await.expect("seek");
+    }
+    let mut next = [0u8; 20];
+    body.read_exact(&mut next).await.expect("read");
+    assert_eq!(next, expected[110..130]);
+    gate.close();
+    assert!(body.read_u8().await.is_err(), "closed with its member");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

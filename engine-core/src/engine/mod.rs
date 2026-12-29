@@ -57,6 +57,7 @@ pub(crate) mod join_bookkeeping;
 pub(crate) mod join_guard;
 mod lifecycle;
 mod limits;
+pub(crate) mod listener_error;
 pub(crate) mod listener_order;
 mod listeners;
 mod memory;
@@ -88,7 +89,8 @@ mod timers_catch;
 mod token_flow;
 mod user_task;
 pub use adhoc::{
-    adhoc_inner_instance_id, ADHOC_COMPLETION_WAIT_CAPABILITY, ADHOC_INNER_INSTANCE_ID_POSTFIX,
+    adhoc_inner_instance_id, ADHOC_CANCELLED_END_LISTENERS_CAPABILITY,
+    ADHOC_COMPLETION_WAIT_CAPABILITY, ADHOC_INNER_INSTANCE_ID_POSTFIX,
 };
 use api::job_activatable;
 pub use api::{ActivatedJob, ColdTopology, NoColdTopology};
@@ -117,6 +119,7 @@ pub use limits::{
     check_business_id, limit_error_message, BUSINESS_ID_MAX_CHARS, MAX_ERROR_MESSAGE_LEN,
     MAX_JOB_TYPE_LENGTH, MAX_MULTI_INSTANCE_CARDINALITY,
 };
+pub use listeners::LISTENER_JOB_ERROR_REJECTION_CAPABILITY;
 #[cfg(feature = "serde")]
 pub use memory::EngineSnapshot;
 pub use memory::{
@@ -576,6 +579,18 @@ pub struct Engine {
     /// replicated host turns it off, so its replicas switch only on the
     /// generic latch. Host-set, never persisted.
     adhoc_terminated_tool_release: bool,
+    /// Whether a BPMN error thrown from a listener job is rejected (#4839)
+    /// although the partition did not activate
+    /// [`LISTENER_JOB_ERROR_REJECTION_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    listener_job_error_rejection: bool,
+    /// Whether an ad-hoc container that cancels its remaining instances runs
+    /// its `end` listeners (#4853) although the partition did not activate
+    /// [`ADHOC_CANCELLED_END_LISTENERS_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    adhoc_cancelled_end_listeners: bool,
     /// Whether a byte-bounded broadcast may stage an oversized signal
     /// recipient's output across commands (#3611) instead of delivering it
     /// whole in one command (the previous release's emission). On by
@@ -808,8 +823,20 @@ enum Step {
         event_type: crate::model::ListenerEventType,
         scope: Key,
     },
+    /// Create the job of execution listener `index` again, after the incident
+    /// of a BPMN error thrown from it was resolved (#4839). See
+    /// [`Engine::mint_execution_listener_job`].
+    MintExecutionListenerJob {
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: String,
+        event_type: crate::model::ListenerEventType,
+        index: usize,
+        scope: Key,
+    },
     /// Re-mint the listener job of a user task's task-listener chain whose
-    /// `type` / `retries` expression raised an incident (#1398).
+    /// `type` / `retries` expression raised an incident (#1398), or which
+    /// threw a BPMN error (#4839).
     MintTaskListenerJob {
         instance_key: Key,
         element_instance_key: Key,
@@ -1214,6 +1241,14 @@ pub enum EngineError {
     /// `CompleteJob`/`FailJob` referenced a job that has never been activated. A
     /// job must be activated at least once before it can be completed or failed.
     JobNotActivated { job_key: Key },
+    /// `ThrowJobError` addressed a listener job, which cannot throw a BPMN
+    /// error (#4839; 409, INVALID_STATE). `job_kind` is Camunda's name of it.
+    JobKindCannotThrowError {
+        job_key: Key,
+        job_kind: &'static str,
+        job_type: String,
+        instance_key: Key,
+    },
     /// `CompleteJob` tried to assign a business id to a child (call-activity)
     /// process instance; only root instances accept one (409, INVALID_STATE).
     BusinessIdOnChildInstance { instance_key: Key },
@@ -1845,6 +1880,15 @@ impl std::fmt::Display for EngineError {
                     "job {job_key} must be activated before it can be completed or failed"
                 )
             }
+            EngineError::JobKindCannotThrowError {
+                job_key,
+                job_kind,
+                job_type,
+                instance_key,
+            } => write!(
+                f,
+                "Cannot throw BPMN error from {job_kind} job with key '{job_key}', type '{job_type}' and processInstanceKey '{instance_key}'"
+            ),
             EngineError::BusinessIdOnChildInstance { instance_key } => write!(
                 f,
                 "cannot assign a business id to process instance {instance_key}: it is a child process instance; a business id can only be assigned to root process instances"
@@ -2306,6 +2350,7 @@ impl EngineError {
             | EngineError::AgentHistoryInvalid { .. }
             | EngineError::StagedInstallTooLarge { .. }
             | EngineError::JobNotActivated { .. }
+            | EngineError::JobKindCannotThrowError { .. }
             | EngineError::BusinessIdOnChildInstance { .. }
             | EngineError::BusinessIdInvalid { .. }
             | EngineError::ValueTooDeep { .. }
