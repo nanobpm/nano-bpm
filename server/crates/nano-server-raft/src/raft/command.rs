@@ -611,7 +611,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`ClusterVersionLatches::stamp`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_JOB_PRIORITY;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -771,7 +771,12 @@ pub const CLUSTER_VERSION_ADHOC_COMPENSATION: u32 = 24;
 /// decode it and resolve the tool's flow scope to the outer container.
 /// Content-derived like that version.
 pub const CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS: u32 = 25;
-/// Serialized size of `,"cluster_version":25` (#4730): charged whenever an
+/// The cluster version of an entry carrying a definition whose ad-hoc tool
+/// declares a job priority (#4663). A binary supporting at most
+/// [`CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS`] would otherwise decode it and
+/// drop the priority. Content-derived like that version.
+pub const CLUSTER_VERSION_JOB_PRIORITY: u32 = 26;
+/// Serialized size of `,"cluster_version":26` (#4730): charged whenever an
 /// entry carries a stamped model shape, an upper bound whatever other latch is
 /// set.
 pub(super) const MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
@@ -785,12 +790,14 @@ pub(super) const MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 /// name this build does not know.
 pub fn model_capability_cluster_version(capability: &str) -> Option<u32> {
     use nanobpmn_engine_core::model_capability::{
-        ADHOC_COMPENSATION_CAPABILITY, NESTED_ADHOC_SUBPROCESS_CAPABILITY, RECEIVE_TASK_CAPABILITY,
+        ADHOC_COMPENSATION_CAPABILITY, JOB_PRIORITY_CAPABILITY, NESTED_ADHOC_SUBPROCESS_CAPABILITY,
+        RECEIVE_TASK_CAPABILITY,
     };
     match capability {
         RECEIVE_TASK_CAPABILITY => Some(CLUSTER_VERSION_RECEIVE_TASK),
         ADHOC_COMPENSATION_CAPABILITY => Some(CLUSTER_VERSION_ADHOC_COMPENSATION),
         NESTED_ADHOC_SUBPROCESS_CAPABILITY => Some(CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS),
+        JOB_PRIORITY_CAPABILITY => Some(CLUSTER_VERSION_JOB_PRIORITY),
         _ => None,
     }
 }

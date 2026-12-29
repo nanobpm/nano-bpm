@@ -1256,8 +1256,8 @@ impl Engine {
         // the child until it is completed (ADR 0023 v1 scopes tools =
         // service/user tasks). Any other kind passes straight through to
         // completion (feeding the loop). v1 targets single-activity tools; the
-        // catalog does not carry per-tool retries/priority for service tasks, so
-        // those default (a later refinement).
+        // catalog does not carry per-tool retries for service tasks, so those
+        // default (a later refinement).
         let tool_kind = container_element_id
             .as_deref()
             .and_then(|cid| self.adhoc_def_of(instance_key, cid))
@@ -1298,7 +1298,7 @@ impl Engine {
             // task, subProcess, callActivity, pass-through) mints no job and
             // resolves no type.
             match &tool_kind {
-                Some(crate::model::AdHocToolKind::ServiceTask { job_type }) => {
+                Some(crate::model::AdHocToolKind::ServiceTask { job_type, .. }) => {
                     Some(job_type.clone())
                 }
                 _ if self.adhoc_def_ref(instance_key, &element_id).is_some() => {
@@ -1317,6 +1317,16 @@ impl Engine {
                 Some(raw_type) => Some(self.resolve_job_type(&child_vars, raw_type)?),
                 None => None,
             };
+            // A nested container's agent job takes no declared priority (#4663).
+            let raw_priority = match &tool_kind {
+                Some(crate::model::AdHocToolKind::ServiceTask { priority, .. })
+                    if nested_def.is_none() =>
+                {
+                    priority.as_deref()
+                }
+                _ => None,
+            };
+            let priority = self.resolve_job_priority(&child_vars, raw_priority)?;
             let user_task = match &tool_kind {
                 Some(crate::model::AdHocToolKind::UserTask(props)) if nested_def.is_none() => {
                     Some(self.resolve_user_task_props(&child_vars, props)?)
@@ -1348,23 +1358,24 @@ impl Engine {
                 )),
                 _ => None,
             };
-            Ok((job_type, user_task, nested_ids, script_result))
+            Ok((job_type, priority, user_task, nested_ids, script_result))
         })();
-        let (resolved_tool_job_type, resolved_user_task, nested_ids, script_result) = match prep {
-            Ok(prep) => prep,
-            Err(failure) => {
-                return self.adhoc_tool_incident(
-                    instance_key,
-                    container_key,
-                    container_element_id,
-                    element_id,
-                    redrive_seed,
-                    path_root,
-                    failure,
-                    key_mark,
-                );
-            }
-        };
+        let (resolved_tool_job_type, tool_priority, resolved_user_task, nested_ids, script_result) =
+            match prep {
+                Ok(prep) => prep,
+                Err(failure) => {
+                    return self.adhoc_tool_incident(
+                        instance_key,
+                        container_key,
+                        container_element_id,
+                        element_id,
+                        redrive_seed,
+                        path_root,
+                        failure,
+                        key_mark,
+                    );
+                }
+            };
 
         // The script result (#2906) is written like a job result of the tool:
         // into the tool's own scope (which stands in for its
@@ -1559,11 +1570,9 @@ impl Engine {
                     unreachable!("nested agentic container resolved its job type above");
                 };
                 let job_key = self.mint_key();
-                // The catalog carries no per-tool retries / priority: the
-                // engine defaults (no expression, nothing to fail).
-                let JobProps {
-                    retries, priority, ..
-                } = JobProps::defaults(job_type.clone());
+                // The catalog carries no per-tool retries: the engine default.
+                let retries = crate::state::DEFAULT_JOB_RETRIES;
+                let priority = tool_priority;
                 events.push(Event::JobCreated {
                     job_key,
                     instance_key,
@@ -1625,11 +1634,9 @@ impl Engine {
                     unreachable!("service-task tool resolved its job type above");
                 };
                 let job_key = self.mint_key();
-                // The catalog carries no per-tool retries / priority: the
-                // engine defaults (no expression, nothing to fail).
-                let JobProps {
-                    retries, priority, ..
-                } = JobProps::defaults(job_type.clone());
+                // The catalog carries no per-tool retries: the engine default.
+                let retries = crate::state::DEFAULT_JOB_RETRIES;
+                let priority = tool_priority;
                 events.push(Event::JobCreated {
                     job_key,
                     instance_key,
@@ -3166,7 +3173,7 @@ impl Engine {
             .iter()
             .find(|t| t.element_id == container_element_id)
             .and_then(|t| match &t.kind {
-                crate::model::AdHocToolKind::ServiceTask { job_type } => Some(job_type.clone()),
+                crate::model::AdHocToolKind::ServiceTask { job_type, .. } => Some(job_type.clone()),
                 _ => None,
             })
     }

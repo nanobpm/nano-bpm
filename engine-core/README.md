@@ -109,6 +109,9 @@ ACTIVATING -> ACTIVATED -> COMPLETING -> COMPLETED --(take outgoing flow)--> ACT
   every other element expression (retries, priority, user-task assignment and
   dates, timers, message names / correlation keys, multi-instance and ad-hoc
   collections and conditions) — there is no silent fallback.
+  A job's priority comes from the element's `zeebe:jobPriorityDefinition`, then
+  the process's, then 0. Jobs of a type are activated highest priority first, then
+  oldest first, and `UpdateJob` can change the priority of an existing job.
 - A **user task** (`<bpmn:userTask>` with a `<zeebe:userTask/>`, i.e. a native
   Zeebe user task) rests in `ACTIVATED` after the engine creates the task, and
   advances only when a `CompleteUserTask` command arrives. Unlike jobs there is

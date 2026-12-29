@@ -4,6 +4,7 @@
 //! filter is exact in SQL — `totalItems`.
 
 use apis::job::SearchJobsResponse as Resp;
+use serde_json::json;
 
 use super::*;
 
@@ -292,6 +293,16 @@ fn filters(server: &ServerImpl) -> Vec<(Option<models::JobFilter>, bool)> {
         let mut f = models::JobFilter::new();
         f.error_code = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
         push(f, true);
+    }
+    for priority in [
+        json!(0),
+        json!({}),
+        json!({ "$exists": true }),
+        json!({ "$exists": false }),
+        json!({ "$gte": 0, "$neq": 1 }),
+        json!({ "$in": [] }),
+    ] {
+        push(priority_filter(priority), true);
     }
     for want in [true, false] {
         let mut f = models::JobFilter::new();
@@ -607,6 +618,45 @@ fn job_pushdown_classifies_each_filter_field() {
     let mut f = models::JobFilter::new();
     f.element_id = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
     assert!(job_pushdown(&f).is_none());
+}
+
+fn priority_filter(priority: serde_json::Value) -> models::JobFilter {
+    serde_json::from_value(json!({ "priority": priority })).expect("a job filter")
+}
+
+/// #4663 (review): any `priority` filter excludes a job stored without a
+/// priority (`spec/jobs.yaml`), in the matcher and in SQL.
+#[test]
+fn a_priority_filter_excludes_jobs_without_a_stored_priority() {
+    for (filter, matches_zero) in [
+        (json!({}), true),
+        (json!({ "$exists": true }), true),
+        (json!({ "$exists": false }), false),
+        (json!(0), true),
+        (json!({ "$neq": 0 }), false),
+        (json!({ "$neq": 1 }), true),
+        (json!({ "$in": [] }), false),
+    ] {
+        let f = priority_filter(filter.clone());
+        assert!(f.priority.is_some(), "{filter} is a filter");
+        assert!(!match_priority(&f.priority, None), "{filter}");
+        assert_eq!(
+            match_priority(&f.priority, Some(0)),
+            matches_zero,
+            "{filter}"
+        );
+        // No predicate at all would let SQL return the NULL rows.
+        if let Some(p) = job_pushdown(&f) {
+            assert!(p.exact && !p.predicates.is_empty(), "{filter}");
+            assert!(
+                p.predicates.iter().all(|p| p.op != Op::IsNull),
+                "{filter}: {:?}",
+                p.predicates
+            );
+        }
+    }
+    assert!(job_pushdown(&priority_filter(json!({ "$exists": false }))).is_none());
+    assert!(match_priority(&None, None), "no filter matches every job");
 }
 
 /// A `$like` literal prefix stops at the first wildcard, unescapes `\`,
