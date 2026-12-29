@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// The priority of a job / user task that declares none.
+/// The priority of a user task that declares none. A job's is
+/// [`Engine::default_job_priority`].
 pub(crate) const DEFAULT_PRIORITY: i32 = 50;
 
 /// A user task's evaluated assignment / scheduling / priority properties
@@ -42,18 +43,25 @@ pub(crate) enum FormLinkage {
     Miss { reason: String },
 }
 
-impl JobProps {
-    /// A job with no retries / priority expressions: the engine defaults.
-    pub(crate) fn defaults(job_type: String) -> Self {
-        JobProps {
-            job_type,
-            retries: crate::state::DEFAULT_JOB_RETRIES,
-            priority: DEFAULT_PRIORITY,
+impl Engine {
+    /// Whether this command resolves job priorities as Camunda does (#4663):
+    /// the host allows it, or the partition's one-way activation latch says
+    /// every member supports it.
+    fn camunda_job_priority_active(&self) -> bool {
+        self.camunda_job_priority
+            || self.capability_activated(crate::model_capability::JOB_PRIORITY_CAPABILITY)
+    }
+
+    /// The priority of a job that declares none: 0 (Camunda), or the previous
+    /// release's 50 until every member resolves it as 0 (#4663).
+    pub(crate) fn default_job_priority(&self) -> i32 {
+        if self.camunda_job_priority_active() {
+            0
+        } else {
+            crate::state::types::default_job_priority()
         }
     }
-}
 
-impl Engine {
     /// Resolves the correlation value a subscription captures at open time by
     /// evaluating the stored `correlation_key` FEEL expression against `vars`
     /// (a bare name like `orderId` is just a variable reference; `order.id`
@@ -1159,16 +1167,18 @@ impl Engine {
     }
 
     /// Resolves a job's priority (Zeebe `BpmnJobBehavior.evalPriorityExp`): an
-    /// integral `NUMBER`, else an `EXTRACT_VALUE_ERROR` (#1398). Absent is
-    /// [`DEFAULT_PRIORITY`].
+    /// 32-bit integral `NUMBER`, else an `EXTRACT_VALUE_ERROR` (#1398). Absent
+    /// is [`Self::default_job_priority`].
     pub(crate) fn resolve_job_priority(
         &self,
         vars: &BTreeMap<String, Value>,
         raw: Option<&str>,
     ) -> Result<i32, expression::Failure> {
         match raw {
-            None => Ok(DEFAULT_PRIORITY),
-            Some(raw) => expression::evaluate_job_priority(raw, vars),
+            None => Ok(self.default_job_priority()),
+            Some(raw) => {
+                expression::evaluate_job_priority(raw, vars, self.camunda_job_priority_active())
+            }
         }
     }
 

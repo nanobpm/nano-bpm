@@ -9,6 +9,25 @@ use nano_server_runtime::activation::activate_across;
 
 use crate::*;
 
+/// The property changes of one job update; an absent one keeps its value.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct JobChanges {
+    pub(crate) retries: Option<i32>,
+    pub(crate) timeout: Option<i64>,
+    /// Any 32-bit integer (#4663).
+    pub(crate) priority: Option<i32>,
+}
+
+/// The refusal of a priority update some member would ignore (#4663).
+fn job_priority_unavailable() -> (u16, String) {
+    (
+        503,
+        "job priority updates unavailable: a peer does not support them yet \
+         (rolling upgrade in progress) or is unreachable"
+            .to_string(),
+    )
+}
+
 impl ServerImpl {
     pub(crate) async fn complete_job_impl(
         &self,
@@ -873,15 +892,6 @@ impl ServerImpl {
                     .to_string(),
             )));
         }
-        if let Some(p) = priority
-            && !(0..=100).contains(&p)
-        {
-            return Ok(Resp::Status400_TheJobBatchUpdateOperationFailed(problem(
-                "Invalid priority",
-                400,
-                format!("Job priority must be between 0 and 100, got {p}."),
-            )));
-        }
         // The upstream `JobChangeset` types retries/timeout as signed integers,
         // so a negative value reaches the handler and must be rejected here.
         if let Some(r) = retries
@@ -961,23 +971,21 @@ impl ServerImpl {
         let operation_reference = body.operation_reference;
         let key =
             self.drive_process_instance_batch(op_type, jobs, move |server, job_key| async move {
-                // Nano models no job priority (every job projects priority 0), so a
-                // non-zero priority cannot be applied: the item FAILS with that
-                // reason instead of reporting a silent success.
-                if let Some(p) = priority
-                    && p != 0
-                {
-                    return Err(format!(
-                        "Job priority is not supported: cannot set priority {p} on job '{job_key}'."
-                    ));
-                }
-                // No no-op shortcut: even a priority-0-only changeset goes
-                // through `update_job_core`, whose engine command runs the
-                // single-job eligibility check (job exists and is not terminal)
-                // with the same error as `PATCH /v2/jobs/{key}` — so a terminal
-                // job FAILS rather than reporting a blanket success.
+                // `update_job_core`'s engine command runs the single-job
+                // eligibility check (job exists and is not terminal) with the
+                // same error as `PATCH /v2/jobs/{key}`, so a terminal job
+                // FAILS rather than reporting a blanket success.
                 server
-                    .update_job_core(job_key, retries, timeout, operation_reference, None)
+                    .update_job_core(
+                        job_key,
+                        JobChanges {
+                            retries,
+                            timeout,
+                            priority,
+                        },
+                        operation_reference,
+                        None,
+                    )
                     .await
                     .map_err(|(_, detail)| detail)
             });
@@ -1409,14 +1417,19 @@ impl ServerImpl {
             }
         };
 
-        // A changeset may carry `retries`, `timeout`, both, or neither. Each
-        // present field is applied to the job; an empty changeset is a no-op.
+        // A changeset may carry `retries`, `timeout` and `priority` (#4663), or
+        // none. Each present field is applied to the job; an empty changeset is a no-op.
         let retries = match body.changeset.retries.as_ref() {
             Some(types::Nullable::Present(r)) => Some(*r),
             _ => None,
         };
         let timeout = match body.changeset.timeout.as_ref() {
             Some(types::Nullable::Present(t)) => Some(*t),
+            _ => None,
+        };
+
+        let priority = match body.changeset.priority.as_ref() {
+            Some(types::Nullable::Present(p)) => Some(*p),
             _ => None,
         };
 
@@ -1460,7 +1473,16 @@ impl ServerImpl {
         };
 
         if let Err((status, detail)) = self
-            .update_job_core(job_key, retries, timeout, operation_reference, lease_token)
+            .update_job_core(
+                job_key,
+                JobChanges {
+                    retries,
+                    timeout,
+                    priority,
+                },
+                operation_reference,
+                lease_token,
+            )
             .await
         {
             return Ok(to_resp(status, detail));
@@ -1469,21 +1491,59 @@ impl ServerImpl {
         Ok(Resp::Status204_TheJobWasUpdatedSuccessfully)
     }
 
+    /// Rolling-upgrade gate of a priority update (#4663): refused 503
+    /// (retryable, before any proposal) until the job's partition activated
+    /// `job-priority-v1`, or every peer advertises it, because an older
+    /// replica ignores the priority and diverges. Once activated it stays
+    /// open while a member is down. Trivially ready on a single node.
+    async fn job_priority_update_ready(&self, job_key: Key) -> Result<(), (u16, String)> {
+        use nano_falcon_protocol::cluster_join::FEATURE_JOB_PRIORITY as F;
+        if !self.raft_replicated() || self.engine.topology().is_single_node() {
+            return Ok(());
+        }
+        if let Some(handle) = self.engine_handle_for(nanobpmn_engine_core::partition_of(job_key)) {
+            let activated = tokio::time::timeout(
+                ENGINE_HEALTH_PROBE_BOUND,
+                handle.try_with(|journal| journal.capability_activated(F)),
+            )
+            .await;
+            if matches!(activated, Ok(Some(true))) {
+                return Ok(());
+            }
+        }
+        if self.peers.all_peers_support(F).await {
+            return Ok(());
+        }
+        Err(job_priority_unavailable())
+    }
+
     pub(crate) async fn update_job_core(
         &self,
         job_key: Key,
-        retries: Option<i32>,
-        timeout: Option<i64>,
+        changes: JobChanges,
         operation_reference: Option<i64>,
         lease_token: Option<String>,
     ) -> Result<(), (u16, String)> {
+        let JobChanges {
+            retries,
+            timeout,
+            priority,
+        } = changes;
         if let Some(node) = self.route_by_leader(job_key) {
             let link = self.peer_link(node).await?;
+            // #4663: an older owner would acknowledge the update and drop the
+            // priority.
+            if priority.is_some()
+                && !link.supports(nano_falcon_protocol::cluster_join::FEATURE_JOB_PRIORITY)
+            {
+                return Err(job_priority_unavailable());
+            }
             let response = link
                 .update_job(
                     job_key.to_string(),
                     retries,
                     timeout,
+                    priority,
                     operation_reference,
                     lease_token,
                 )
@@ -1495,10 +1555,14 @@ impl ServerImpl {
                 Err((response.status, peer_detail(&response)))
             };
         }
+        if priority.is_some() {
+            self.job_priority_update_ready(job_key).await?;
+        }
         let command = Command::UpdateJob {
             job_key,
             retries,
             timeout,
+            priority,
             lease_token,
         };
         let commit = if !self.raft_replicated() {

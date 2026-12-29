@@ -9,57 +9,57 @@
     "activatable_jobs": {
       "cancel-job": [
         [
-          -50,
+          0,
           43
         ]
       ],
       "esp-gate": [
         [
-          -50,
+          0,
           136
         ]
       ],
       "gw-end-audit": [
         [
-          -50,
+          0,
           159
         ]
       ],
       "payment": [
         [
-          -50,
+          0,
           19
         ],
         [
-          -50,
+          0,
           93
         ],
         [
-          -50,
+          0,
           99
         ],
         [
-          -50,
+          0,
           104
         ],
         [
-          -50,
+          0,
           108
         ],
         [
-          -50,
+          0,
           113
         ]
       ],
       "sync-task": [
         [
-          -50,
+          0,
           34
         ]
       ],
       "whole-cancel-job": [
         [
-          -50,
+          0,
           55
         ]
       ]
@@ -1633,7 +1633,7 @@
         "key": 104,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1653,7 +1653,7 @@
         "key": 108,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1673,7 +1673,7 @@
         "key": 113,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1694,7 +1694,7 @@
         "key": 117,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Completed",
         "terminal_end": {
@@ -1724,7 +1724,7 @@
           }
         },
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1745,7 +1745,7 @@
         "key": 14,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 2,
         "state": "Completed",
         "terminal_end": {
@@ -1775,7 +1775,7 @@
           }
         },
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1795,7 +1795,7 @@
         "key": 19,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1815,7 +1815,7 @@
         "key": 34,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1835,7 +1835,7 @@
         "key": 43,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1855,7 +1855,7 @@
         "key": 55,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1877,7 +1877,7 @@
         "key": 88,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Errored",
         "worker": "worker-3"
@@ -1897,7 +1897,7 @@
         "key": 93,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1917,7 +1917,7 @@
         "key": 99,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null

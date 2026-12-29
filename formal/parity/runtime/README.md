@@ -200,6 +200,12 @@ called child, and final-variable readiness (variables are reported only after th
 root completed). Its fixtures are in `live/`. Without `CAMUNDA_REST_ADDRESS` it
 skips; the daily job sets `CAMUNDA_LIVE_REQUIRED=1` so it cannot skip there.
 
+It also runs `job-priority.live.test.mjs` (#4663): job priority resolution,
+activation order, and single and batch updates. The scenario is data
+(`live/job-priority.json`), and `server/tests/job_priority_e2e.rs` runs the same
+data against the real Nano server on every PR. Set `NANO_REST_ADDRESS` to run
+the file against a Nano server directly.
+
 Run it locally the same way:
 
 ```bash
