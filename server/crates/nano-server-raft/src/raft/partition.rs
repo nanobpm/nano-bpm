@@ -1721,6 +1721,36 @@ impl RaftPartition {
         }
     }
 
+    /// Starts a new snapshot when the newest one names other voters than the
+    /// committed membership, i.e. predates the hand-off that made this node the
+    /// leader (#4854): the previous leader refuses it
+    /// ([`crate::lineage_guard`]). Only queues the build, so it is cheap to
+    /// call on every recovery tick.
+    pub async fn refresh_superseded_snapshot(&self) {
+        let superseded = self
+            .raft
+            .with_raft_state(|st| {
+                let carried: Vec<NodeId> = st
+                    .snapshot_meta
+                    .last_membership
+                    .membership()
+                    .voter_ids()
+                    .collect();
+                let committed: Vec<NodeId> = st
+                    .membership_state
+                    .committed()
+                    .membership()
+                    .voter_ids()
+                    .collect();
+                crate::lineage_guard::snapshot_is_superseded(&carried, &committed)
+            })
+            .await
+            .unwrap_or(false);
+        if superseded && let Err(e) = self.raft.trigger().snapshot().await {
+            tracing::warn!("cannot replace a snapshot from before a hand-off: {e}");
+        }
+    }
+
     /// Applied-log index and the index the last local snapshot covers, for the
     /// compaction governor. `unsnapshotted = last_applied − snapshot` is the log
     /// tail a snapshot would compact away.
