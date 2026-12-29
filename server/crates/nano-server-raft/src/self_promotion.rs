@@ -186,6 +186,18 @@ fn forget_attempt(dir: &Path) -> Result<()> {
     sync_parent(dir)
 }
 
+/// Undoes a promotion that never committed: what [`begin`] moved aside goes
+/// back to `dir`, over the partial lineage there. Only for an unstamped `dir`.
+fn roll_back(dir: &Path) -> Result<()> {
+    let kept = superseded_dir(dir);
+    if kept.try_exists()? {
+        remove_dir_if_present(dir)?;
+        rename(&kept, dir)?;
+        sync_parent(dir)?;
+    }
+    Ok(())
+}
+
 /// Removes `dir` and anything a promotion kept beside it: a live leader's
 /// lineage replaces them all.
 pub fn discard(dir: &Path) -> Result<()> {
@@ -200,11 +212,17 @@ pub fn discard(dir: &Path) -> Result<()> {
 /// already leads a different one. Returns where it went, `None` when there
 /// was nothing to keep. While a promotion is still forming, the directory it
 /// moved aside holds the history, not `dir`.
+///
+/// Whatever a promotion left beside the copy is settled first, so that the
+/// rename is the one commit point: a crash before it leaves the copy in `dir`
+/// (or where [`inspect`] restores it from), one after it leaves nothing the
+/// next boot could host beside the archive.
 pub fn set_aside(dir: &Path, epoch: u64) -> Result<Option<PathBuf>> {
-    let kept = superseded_dir(dir);
-    let forming = stamped_epoch(dir)?.is_none() && kept.try_exists()?;
-    let source = if forming { kept.as_path() } else { dir };
-    if !source.try_exists()? {
+    if stamped_epoch(dir)?.is_none() {
+        roll_back(dir)?;
+    }
+    forget_attempt(dir)?;
+    if !dir.try_exists()? {
         discard(dir)?;
         return Ok(None);
     }
@@ -216,7 +234,7 @@ pub fn set_aside(dir: &Path, epoch: u64) -> Result<Option<PathBuf>> {
         }
         n += 1;
     };
-    rename(source, &target)?;
+    rename(dir, &target)?;
     sync_parent(dir)?;
     discard(dir)?;
     Ok(Some(target))
@@ -248,12 +266,7 @@ pub fn inspect(dir: &Path, owned: bool) -> Result<LocalLineage> {
                 kind: LocalKind::Forming,
             });
         }
-        let kept = superseded_dir(dir);
-        if kept.try_exists()? {
-            remove_dir_if_present(dir)?;
-            rename(&kept, dir)?;
-            sync_parent(dir)?;
-        }
+        roll_back(dir)?;
     }
     forget_attempt(dir)?;
     Ok(match stamped_epoch(dir)? {
@@ -560,6 +573,15 @@ mod tests {
         std::fs::write(dir.join("content"), content).unwrap();
     }
 
+    /// A stamped copy, `old`, whose commit had not yet removed the `older` one
+    /// it replaced.
+    fn commit_cut_short(dir: &Path) {
+        fill(dir, "older");
+        begin(dir, 2, history(0, 9)).unwrap();
+        fill(dir, "old");
+        stamp(dir, 2).unwrap();
+    }
+
     fn boot(dir: &Path) -> Result<()> {
         inspect(dir, false).map(drop)
     }
@@ -575,12 +597,6 @@ mod tests {
     #[test]
     fn a_begin_stopped_anywhere_leaves_the_old_copy() {
         let first = |dir: &Path| fill(dir, "old");
-        let uncleaned = |dir: &Path| {
-            fill(dir, "older");
-            begin(dir, 2, history(0, 9)).unwrap();
-            fill(dir, "old");
-            stamp(dir, 2).unwrap();
-        };
         let retried = |dir: &Path| {
             fill(dir, "old");
             begin(dir, 2, history(0, 9)).unwrap();
@@ -588,7 +604,7 @@ mod tests {
         };
         let cases: [(&str, Arrange<'_>); 3] = [
             ("the first lineage", &first),
-            ("over a commit cut short", &uncleaned),
+            ("over a commit cut short", &commit_cut_short),
             ("a second attempt", &retried),
         ];
         for (name, arrange) in cases {
@@ -656,7 +672,9 @@ mod tests {
     }
 
     /// Setting a copy aside never loses or duplicates it, also when it is the
-    /// one an unfinished promotion moved away.
+    /// one an unfinished promotion moved away. The rename is the one commit
+    /// point: before it the copy is still usable, after it nothing beside the
+    /// archive is, neither a partial lineage nor a copy this one replaced.
     #[test]
     fn a_copy_being_set_aside_survives_a_stop_anywhere() {
         let whole = |dir: &Path| {
@@ -668,24 +686,35 @@ mod tests {
             begin(dir, 3, history(0, 9)).unwrap();
             fill(dir, "partial");
         };
-        let cases: [(&str, Arrange<'_>); 2] = [("whole", &whole), ("forming", &forming)];
+        let cases: [(&str, Arrange<'_>); 3] = [
+            ("whole", &whole),
+            ("forming", &forming),
+            ("over a commit cut short", &commit_cut_short),
+        ];
         for (name, arrange) in cases {
-            Case {
-                name,
-                arrange,
-                act: &|dir| set_aside(dir, 2).map(drop),
-                restart: &boot,
-                check: &|root, finished, at| {
-                    let held = holding(root, "old");
-                    assert_eq!(held.len(), 1, "{at}: {held:?}");
-                    assert!(!finished || held == ["p0.diverged-2-0"], "{at}: {held:?}");
-                    // A rest of the unfinished lineage ranks as no lineage.
-                    let dir = root.join("raft").join("p0");
-                    let rest = stamped_epoch(&dir).unwrap().is_some();
-                    assert!(!rest || held == ["p0"], "{at}");
-                },
+            for owned in [false, true] {
+                Case {
+                    name: &format!("{name}, owned: {owned}"),
+                    arrange,
+                    act: &|dir| set_aside(dir, 2).map(drop),
+                    restart: &|dir| inspect(dir, owned).map(drop),
+                    check: &|root, finished, at| {
+                        let held = holding(root, "old");
+                        assert_eq!(held.len(), 1, "{at}: {held:?}");
+                        let archived = held == ["p0.diverged-2-0"];
+                        assert!(!finished || archived, "{at}: {held:?}");
+                        let dir = root.join("raft").join("p0");
+                        if !archived && owned && intent_path(&dir).exists() {
+                            // The owner forms the lineage again, over the copy.
+                            return;
+                        }
+                        assert!(archived || held == ["p0"], "{at}: {held:?}");
+                        assert_eq!(copies(root).len(), 2, "{at}: {:?}", copies(root));
+                        assert_settled(root, at);
+                    },
+                }
+                .run();
             }
-            .run();
         }
     }
 
@@ -703,15 +732,28 @@ mod tests {
             fill(dir, "partial");
             keep_on_discard(dir, 900).unwrap();
         };
-        let cases: [(&str, Arrange<'_>); 2] = [("whole", &whole), ("forming", &forming)];
+        let uncleaned = |dir: &Path| {
+            commit_cut_short(dir);
+            fill(dir, "newer");
+            keep_on_discard(dir, 900).unwrap();
+        };
+        let cases: [(&str, Arrange<'_>); 3] = [
+            ("whole", &whole),
+            ("forming", &forming),
+            ("over a commit cut short", &uncleaned),
+        ];
         for (name, arrange) in cases {
             Case {
                 name,
                 arrange,
                 act: &discard_or_keep,
-                restart: &discard_or_keep,
+                restart: &|dir| {
+                    boot(dir)?;
+                    discard_or_keep(dir)
+                },
                 check: &|root, _, at| {
                     assert_eq!(holding(root, "newer"), ["p0.diverged-900-0"], "{at}");
+                    assert_eq!(copies(root).len(), 2, "{at}: {:?}", copies(root));
                     let dir = root.join("raft").join("p0");
                     assert!(!dir.exists() && !keep_path(&dir).exists(), "{at}");
                 },
