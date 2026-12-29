@@ -94,7 +94,24 @@ impl Run {
             self.engine.instance(self.inst),
             "live and replayed state agree"
         );
+        #[cfg(feature = "serde")]
+        self.restart_from_snapshot();
         events
+    }
+
+    /// Continues on an engine restored from a serialised snapshot (#4871), so
+    /// every test also covers a restart after each command.
+    #[cfg(feature = "serde")]
+    fn restart_from_snapshot(&mut self) {
+        let json = serde_json::to_string(&self.engine.snapshot()).unwrap();
+        let mut restored = Engine::from_snapshot(serde_json::from_str(&json).unwrap());
+        assert_eq!(
+            restored.state(),
+            self.engine.state(),
+            "live and restored state agree"
+        );
+        carry_host_settings(&self.engine, &mut restored);
+        self.engine = restored;
     }
 
     /// Completes the one open job of `job_type`.
@@ -125,6 +142,41 @@ impl Run {
     pub(super) fn done(&self) -> bool {
         self.engine.is_completed(self.inst)
     }
+}
+
+/// Copies what the host chooses and a snapshot leaves out: a restarted host
+/// sets it again. A setting a [`Run`] test changes belongs here, otherwise the
+/// first command silently resets it to its default.
+#[cfg(feature = "serde")]
+fn carry_host_settings(from: &Engine, to: &mut Engine) {
+    to.adhoc_completion_waits = from.adhoc_completion_waits;
+    to.adhoc_terminated_tool_release = from.adhoc_terminated_tool_release;
+    to.adhoc_cancelled_end_listeners = from.adhoc_cancelled_end_listeners;
+    to.event_subprocess_enclosing_compensation = from.event_subprocess_enclosing_compensation;
+    to.listener_job_error_rejection = from.listener_job_error_rejection;
+    to.activation_budget = from.activation_budget;
+}
+
+/// The restart after each command keeps the host's settings (#4871).
+#[cfg(feature = "serde")]
+#[test]
+fn a_restart_keeps_the_host_settings() {
+    let mut run = Run::start(model("p", &activating(r#"["A"]"#), &task("A", ""), ""));
+    let engine = &mut run.engine;
+    engine.set_adhoc_completion_waits(false);
+    engine.set_adhoc_terminated_tool_release(false);
+    engine.set_adhoc_cancelled_end_listeners(false);
+    engine.set_event_subprocess_enclosing_compensation(false);
+    engine.set_listener_job_error_rejection(false);
+    engine.set_activation_budget_for_test(7);
+    run.complete("A");
+    let engine = &run.engine;
+    assert!(!engine.adhoc_completion_waits);
+    assert!(!engine.adhoc_terminated_tool_release);
+    assert!(!engine.adhoc_cancelled_end_listeners);
+    assert!(!engine.event_subprocess_enclosing_compensation);
+    assert!(!engine.listener_job_error_rejection);
+    assert_eq!(engine.activation_budget, 7);
 }
 
 /// The issue's case: tools completed inside the container are compensated by a
