@@ -5811,6 +5811,12 @@ impl Journal {
         self.engine.set_track_ended_vars(!self.has_exporter());
     }
 
+    /// The recent instance ends of this partition (#4716), shared with whoever
+    /// must [`hold`](crate::ended_watch::EndedInstances::hold) them.
+    pub fn ended_instances(&self) -> &Arc<crate::ended_watch::EndedInstances> {
+        &self.ended
+    }
+
     /// Watches for the end of `instance_key` (#4716). Resolves at once when it
     /// already ended: with its final variables while its end is recent, else
     /// from the terminal shell, without them. Runs on the engine actor, so no

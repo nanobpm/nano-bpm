@@ -5,8 +5,13 @@
 //! shard of the partition has. Once the preferred leader is gone, a voter
 //! without a shard leads and answers such creates. The engine drops an ended
 //! instance's variables at once (ADR 0012), so the journal hands them over here
-//! as each Raft entry is applied. A bounded number of recent ends is kept,
-//! because an auto-completing create ends before its caller knows the key.
+//! as each Raft entry is applied.
+//!
+//! An auto-completing create ends before its caller knows the key to watch, and
+//! one Raft entry can end more instances than the bounded recent ends hold. So
+//! an awaited create takes an [`EndsHold`] first: no end recorded under a hold
+//! is dropped until the caller has registered its watch. Without a hold, only
+//! the bounded recent ends are kept.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,7 +39,28 @@ pub struct Ended {
 struct Inner {
     recent: VecDeque<(Key, Ended, u64)>,
     recent_bytes: u64,
+    /// Ends ever dropped from the front of `recent`: the position of its first
+    /// entry among all recorded ends.
+    dropped: u64,
+    /// Live holds by the position of the first end each protects.
+    holds: BTreeMap<u64, usize>,
     waiters: BTreeMap<Key, Vec<oneshot::Sender<Ended>>>,
+}
+
+impl Inner {
+    /// Drops the oldest ends over the bounds, up to the oldest live hold.
+    fn trim(&mut self) {
+        let held_from = self.holds.keys().next().copied().unwrap_or(u64::MAX);
+        while self.recent.len() > 1
+            && self.dropped < held_from
+            && (self.recent.len() > MAX_RECENT || self.recent_bytes > MAX_RECENT_BYTES)
+        {
+            if let Some((_, _, freed)) = self.recent.pop_front() {
+                self.recent_bytes = self.recent_bytes.saturating_sub(freed);
+                self.dropped = self.dropped.saturating_add(1);
+            }
+        }
+    }
 }
 
 /// The recent ends of one partition and the waiters for later ones.
@@ -70,13 +96,20 @@ impl EndedInstances {
             });
             inner.recent_bytes = inner.recent_bytes.saturating_add(bytes);
             inner.recent.push_back((end.instance_key, ended, bytes));
-            while inner.recent.len() > 1
-                && (inner.recent.len() > MAX_RECENT || inner.recent_bytes > MAX_RECENT_BYTES)
-            {
-                if let Some((_, _, freed)) = inner.recent.pop_front() {
-                    inner.recent_bytes = inner.recent_bytes.saturating_sub(freed);
-                }
-            }
+            inner.trim();
+        }
+    }
+
+    /// Keeps every end recorded from now on until the hold is dropped. Take it
+    /// before proposing an awaited create, drop it once the watch is registered.
+    pub fn hold(this: &Arc<Self>) -> EndsHold {
+        let mut inner = this.lock();
+        let from = inner.dropped.saturating_add(inner.recent.len() as u64);
+        *inner.holds.entry(from).or_default() += 1;
+        drop(inner);
+        EndsHold {
+            ends: Arc::clone(this),
+            from,
         }
     }
 
@@ -113,6 +146,25 @@ impl EndedInstances {
     }
 }
 
+/// Protects the ends recorded since it was taken from being dropped.
+pub struct EndsHold {
+    ends: Arc<EndedInstances>,
+    from: u64,
+}
+
+impl Drop for EndsHold {
+    fn drop(&mut self) {
+        let mut inner = self.ends.lock();
+        if let Some(count) = inner.holds.get_mut(&self.from) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.holds.remove(&self.from);
+            }
+        }
+        inner.trim();
+    }
+}
+
 /// One caller's wait for the end of one instance. Dropping it deregisters it.
 pub struct EndedWatch {
     ends: Arc<EndedInstances>,
@@ -125,6 +177,19 @@ impl EndedWatch {
     /// Cancel-safe.
     pub async fn ended(&mut self) -> Option<Ended> {
         (&mut self.rx).await.ok()
+    }
+
+    /// This watch in place of `earlier`, which was registered before it for the
+    /// same instance. An end already delivered to `earlier` carries over: it
+    /// may no longer be among the recent ends, so this watch may not know it.
+    #[must_use]
+    pub fn succeeding(mut self, earlier: Option<Self>) -> Self {
+        if let Some(ended) = earlier.and_then(|mut e| e.rx.try_recv().ok()) {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(ended);
+            self.rx = rx;
+        }
+        self
     }
 }
 
@@ -202,6 +267,80 @@ mod tests {
         let keys: Vec<Key> = inner.recent.iter().map(|(k, _, _)| *k).collect();
         assert_eq!(keys, vec![3_001], "the newest end always stays");
         assert_eq!(inner.recent_bytes, inner.recent[0].2);
+    }
+
+    #[tokio::test]
+    async fn a_held_end_outlives_the_bounds_until_the_hold_is_dropped() {
+        let ends = Arc::new(EndedInstances::default());
+        ends.record((0..100).map(|k| end(k, 1)).collect());
+        let first = EndedInstances::hold(&ends);
+        let second = EndedInstances::hold(&ends);
+        let count = Key::try_from(MAX_RECENT).unwrap() * 3;
+        ends.record((1_000..1_000 + count).map(|k| end(k, 1)).collect());
+        drop(first);
+        assert_eq!(ends.lock().recent.len(), MAX_RECENT * 3);
+        let mut watch = EndedInstances::watch(&ends, 1_000, Some(true));
+        drop(second);
+        assert_eq!(ends.lock().recent.len(), MAX_RECENT);
+        assert!(ends.lock().holds.is_empty());
+        assert_eq!(watch.ended().await.unwrap().variables, end(0, 1).variables);
+
+        // The byte bound does not drop a held end either.
+        let hold = EndedInstances::hold(&ends);
+        let big = usize::try_from(MAX_RECENT_BYTES).unwrap();
+        ends.record((5_000..5_003).map(|k| end(k, big)).collect());
+        assert_eq!(ends.lock().recent.len(), 3);
+        drop(hold);
+        assert_eq!(ends.lock().recent.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_watch_takes_over_an_end_already_delivered_to_the_old_one() {
+        let ends = Arc::new(EndedInstances::default());
+        let old = EndedInstances::watch(&ends, 7, None);
+        ends.record(vec![end(7, 1)]);
+        // The end leaves the recent ones before the watch is renewed.
+        let count = Key::try_from(MAX_RECENT).unwrap();
+        ends.record((1_000..1_000 + count).map(|k| end(k, 1)).collect());
+        let mut new = EndedInstances::watch(&ends, 7, Some(true)).succeeding(Some(old));
+        assert_eq!(new.ended().await.unwrap().variables, end(7, 1).variables);
+
+        // An old watch without a result leaves the new one waiting.
+        let old = EndedInstances::watch(&ends, 8, None);
+        let mut new = EndedInstances::watch(&ends, 8, None).succeeding(Some(old));
+        ends.record(vec![end(8, 2)]);
+        assert_eq!(new.ended().await.unwrap().variables, end(8, 2).variables);
+        drop(new);
+        assert!(ends.lock().waiters.is_empty());
+    }
+
+    /// One Raft entry may end more awaited creates than the bounds keep, and
+    /// the callers learn their keys only after the whole entry is applied.
+    #[tokio::test]
+    async fn every_awaited_create_of_a_full_raft_entry_gets_its_variables() {
+        let mut journal = auto_completing();
+        let hold = EndedInstances::hold(journal.ended_instances());
+        journal.begin_raft_entry();
+        let keys: Vec<Key> = (0..1_024)
+            .map(|x| {
+                journal
+                    .apply_synced(Command::create_instance_with(
+                        "auto",
+                        BTreeMap::from([("x".to_string(), Value::Int(x))]),
+                    ))
+                    .unwrap()
+                    .iter()
+                    .find_map(nanobpmn_engine_core::Event::terminal_instance_key)
+                    .unwrap()
+            })
+            .collect();
+        let (_, commit) = journal.commit_raft_entry(1, String::new()).unwrap();
+        commit.blocking_wait();
+        for (x, key) in (0..).zip(keys) {
+            let got = journal.watch_ended(key).ended().await.unwrap();
+            assert_eq!(got.variables.expect("kept")["x"], Value::Int(x));
+        }
+        drop(hold);
     }
 
     fn auto_completing() -> Journal {

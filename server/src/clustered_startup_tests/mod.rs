@@ -6757,7 +6757,7 @@ async fn cross_node_message_catch_routes_open_and_correlation_over_the_wire() {
 
     // The token really advanced on node 0 (the instance owner): it completes.
     let (_vars, completed) = node0
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(
         completed,

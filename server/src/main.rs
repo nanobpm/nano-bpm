@@ -10399,8 +10399,14 @@ impl ServerImpl {
         // 200 with the instance key and processCompleted=false (a deliberate
         // deviation from Camunda's 504, so callers can poll by key).
         let (variables_out, process_completed) = if await_completion {
-            self.await_process_completion(instance_key, fetch_variables, request_timeout)
-                .await
+            // Not replicated: this node's own shard shows the end.
+            self.await_process_completion(
+                instance_key,
+                fetch_variables,
+                request_timeout,
+                HeldEnds::default(),
+            )
+            .await
         } else {
             (std::collections::HashMap::new(), sync_completed)
         };
@@ -16381,6 +16387,7 @@ impl ServerImpl {
         // instance would not survive this node's failure. Route it through the
         // shared Raft create core (durability is awaited inside the propose, so
         // the returned commit is already ready).
+        let held = self.hold_instance_ends(await_completion);
         let (process_id, created) = if self.raft_replicated() {
             let (process_id, version, definition_key, instance_key, sync_completed, routable) =
                 self.raft_create_core(
@@ -16465,8 +16472,13 @@ impl ServerImpl {
         // correlates.
         self.signal_jobs_available();
         let (variables_out, process_completed) = if await_completion {
-            self.await_process_completion(instance_key, fetch_variables.as_ref(), request_timeout)
-                .await
+            self.await_process_completion(
+                instance_key,
+                fetch_variables.as_ref(),
+                request_timeout,
+                held,
+            )
+            .await
         } else {
             (std::collections::HashMap::new(), sync_completed)
         };
@@ -33007,6 +33019,7 @@ impl ServerImpl {
                 .await;
         }
 
+        let held = self.hold_instance_ends(await_completion);
         let core = self
             .raft_create_core(
                 by_id.clone(),
@@ -33024,6 +33037,8 @@ impl ServerImpl {
                 // Stale leadership / leads-nothing-now: forward to the current
                 // leader rather than surface a retryable error.
                 Err(e) if Self::create_should_forward(&e) => {
+                    // The leader waits for the end, not this node.
+                    drop(held);
                     if !CreatePlacement::Cluster.pinned_to(by_version).may_forward() {
                         return version_pinned_unplaceable();
                     }
@@ -33066,8 +33081,13 @@ impl ServerImpl {
         self.signal_jobs_available();
 
         let (variables_out, process_completed) = if await_completion {
-            self.await_process_completion(instance_key, fetch_variables.as_ref(), request_timeout)
-                .await
+            self.await_process_completion(
+                instance_key,
+                fetch_variables.as_ref(),
+                request_timeout,
+                held,
+            )
+            .await
         } else {
             (std::collections::HashMap::new(), sync_completed)
         };
@@ -34486,8 +34506,9 @@ impl ServerImpl {
         instance_key: nanobpmn_engine_core::Key,
         fetch_variables: Option<&Vec<String>>,
         request_timeout: Option<i64>,
+        held: HeldEnds,
     ) -> (std::collections::HashMap<String, types::Object>, bool) {
-        self.await_process_completion(instance_key, fetch_variables, request_timeout)
+        self.await_process_completion(instance_key, fetch_variables, request_timeout, held)
             .await
     }
 
@@ -46158,6 +46179,7 @@ mod provisioning_endpoint_tests;
 mod no_direct_engine_apply_guard;
 
 mod await_completion;
+use await_completion::HeldEnds;
 #[cfg(test)]
 mod bare_spawn_caller_guard;
 
