@@ -1642,6 +1642,70 @@ async fn deploy_admission_waits_for_every_peer_to_support_a_new_model_shape() {
         .expect("admitted once every peer supports the shape");
 }
 
+/// #4717: while a peer is on the release before it (cluster version 26, job
+/// priority), a deployment with an event sub-process directly inside an ad-hoc
+/// container is refused, and one with a prioritized ad-hoc tool is admitted.
+#[tokio::test]
+async fn adhoc_event_subprocess_stays_off_while_a_peer_only_has_job_priority() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_ADHOC_EVENT_SUBPROCESS, FEATURE_JOB_PRIORITY, LOCAL_CLUSTER_FEATURES,
+    };
+    use nanobpmn_engine_core::model_capability::element_kind_capability;
+    let def = |tool: &str, rest: &str| {
+        let xml = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:signal id="Sig" name="sig" />
+            <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+            <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" />{tool}</bpmn:extensionElements></bpmn:serviceTask>{rest}
+            </bpmn:adHocSubProcess>
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
+        );
+        nanobpmn_engine_core::bpmn::parse_bpmn(&xml)
+            .expect("valid")
+            .remove(0)
+    };
+    let prioritized = def(r#"<zeebe:jobPriorityDefinition priority="70" />"#, "");
+    let hosting = def(
+        "",
+        r#"<bpmn:subProcess id="esp" triggeredByEvent="true">
+        <bpmn:startEvent id="es" isInterrupting="false"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
+        <bpmn:endEvent id="ee" /><bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" /></bpmn:subProcess>"#,
+    );
+    assert_eq!(
+        prioritized.required_model_capabilities(),
+        [FEATURE_JOB_PRIORITY]
+    );
+    let (_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://n1".into()]),
+        0,
+    )
+    .await;
+    let at_26: Vec<&str> = LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != FEATURE_ADHOC_EVENT_SUBPROCESS)
+        .collect();
+    owner.peers.seed_link_with_features(1, &at_26).await;
+    owner
+        .model_capabilities_ready(std::slice::from_ref(&prioritized), element_kind_capability)
+        .await
+        .expect("job priority is active at 26");
+    let err = owner
+        .model_capabilities_ready(&[prioritized, hosting.clone()], element_kind_capability)
+        .await
+        .expect_err("refused while a peer is at 26");
+    assert!(err.contains(FEATURE_ADHOC_EVENT_SUBPROCESS), "{err}");
+
+    owner
+        .peers
+        .seed_link_with_features(1, LOCAL_CLUSTER_FEATURES)
+        .await;
+    owner
+        .model_capabilities_ready(&[hosting], element_kind_capability)
+        .await
+        .expect("admitted once every peer supports it");
+}
+
 /// #2803 review: the non-Raft startup seed restores the sticky
 /// identity-revision requirement before any peer link is used, so a cached
 /// link to an identity-v1-only peer is dropped (and its redial refused)
