@@ -41483,18 +41483,21 @@ fn voters_without_observers(
     best.map(|(n, _)| vec![n])
 }
 
-/// The cluster topology from env, refusing to start on an invalid
-/// `NANOBPMN_OBSERVERS` (ADR 0072), or on observers without Raft: an observer
-/// is a Raft learner, so without Raft it would receive nothing.
-fn topology_from_env_or_refuse(num_partitions: u64) -> cluster::Topology {
-    let topology = cluster::Topology::try_from_env(num_partitions)
-        .unwrap_or_else(|(_, e)| refuse_to_start(&e));
-    if !topology.observers.is_empty() && !raft_enabled() {
+/// The cluster this node starts in: from its stored layout, or from the settings
+/// when it has none. Refuses to start on settings that are invalid or that must
+/// match the layout, and on observers without Raft: an observer is a Raft
+/// learner, so without Raft it would receive nothing.
+fn cluster_or_refuse() -> layout_group::Resolved {
+    let resolved = layout_group::resolve_from_env().unwrap_or_else(|e| refuse_to_start(&e));
+    for difference in &resolved.differences {
+        tracing::warn!("{difference}");
+    }
+    if !resolved.topology.observers.is_empty() && !raft_enabled() {
         refuse_to_start(
             &"NANOBPMN_OBSERVERS requires Raft replication (NANOBPMN_RAFT=1): an observer is a Raft learner",
         );
     }
-    topology
+    resolved
 }
 
 /// Refuses a Raft-backed node over the legacy unsegmented journal
@@ -42496,13 +42499,14 @@ async fn main() {
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
     // Another member's directory (ADR 0076), the read model's included, is
     // refused before anything below opens or changes a file in it.
+    let cluster = cluster_or_refuse();
     let mut layout_start = None;
     if let Some(root) = journal_path.as_deref().and_then(Path::parent) {
-        let topology = topology_from_env_or_refuse(partition_count_from_env() as u64);
-        let (stores, mode) = ([journal, db], replication_mode_from_env());
-        layout_start = layout_group::check_data_dirs(root, &data_dirs, &stores, &topology, mode)
+        let mode = replication_mode_from_env();
+        layout_start = layout_group::check_data_dirs(root, &data_dirs, &cluster, mode)
             .unwrap_or_else(|e| refuse_to_start(&e));
     }
+    let topology = cluster.topology;
     // Not before those checks: they refuse a node whose documents are gone.
     if let Err(e) = documents::store().create_dir() {
         tracing::error!("{e}");
@@ -42511,7 +42515,7 @@ async fn main() {
     }
     // A standby source (#4330) opens the internal listener on a single node.
     let standby_source =
-        standby::source_plan_or_exit(partition_count_from_env(), journal_path.as_deref());
+        standby::source_plan_or_exit(topology.is_single_node(), journal_path.as_deref());
 
     let server = match journal_path {
         Some(journal_path) => {
@@ -42530,7 +42534,6 @@ async fn main() {
             {
                 tracing::warn!("{msg}");
             }
-            let topology = topology_from_env_or_refuse(partitions as u64);
             let mut seg_shared: Option<Arc<seglog::SegShared>> = None;
             // Bounded-disk state for the single-node multi-partition segmented
             // path: the shared seal state plus the global partition count that
@@ -43389,7 +43392,6 @@ async fn main() {
         None => {
             tracing::info!("no journal configured; running in-memory (state is not persisted)");
             let partitions = partition_count_from_env();
-            let topology = topology_from_env_or_refuse(partitions as u64);
             let journals: Vec<Journal> = if topology.is_single_node() {
                 (0..partitions)
                     .map(|i| Journal::in_memory_partition(i as u64))
@@ -45320,39 +45322,35 @@ async fn reap_supervised_projects() {
 /// - With neither set, both are `None`: an in-memory journal and an in-memory
 ///   (`:memory:`) read store (nothing is persisted).
 fn resolve_data_paths() -> (Option<PathBuf>, Option<PathBuf>) {
-    if let Ok(dir) = std::env::var("NANOBPMN_DATA_DIR")
-        && !dir.is_empty()
+    let (journal, db) = data_paths_from_env();
+    // Hold the directory of the journal to the policy of `ensure_data_dir`, so a
+    // mistyped path fails loudly instead of erroring out deeper in (journal open
+    // / read-model export) with a confusing message.
+    if let Some(parent) = journal.as_deref().and_then(Path::parent)
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = ensure_data_dir(parent)
     {
-        let dir = PathBuf::from(dir);
-        if let Err(e) = ensure_data_dir(&dir) {
-            panic!("{e}");
-        }
+        panic!("{e}");
+    }
+    (journal, db)
+}
+
+/// [`resolve_data_paths`] without creating or checking anything.
+fn data_paths_from_env() -> (Option<PathBuf>, Option<PathBuf>) {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    if let Some(dir) = var("NANOBPMN_DATA_DIR").map(PathBuf::from) {
         return (
             Some(dir.join("journal.jsonl")),
             Some(dir.join("read-model.sqlite")),
         );
     }
-
-    match std::env::var("NANOBPMN_JOURNAL") {
-        Ok(path) if !path.is_empty() => {
-            let journal = PathBuf::from(path);
-            // The journal lives in a directory; hold it to the same policy so a
-            // mistyped path fails loudly instead of erroring out deeper in
-            // (journal open / read-model export) with a confusing message.
-            if let Some(parent) = journal.parent()
-                && !parent.as_os_str().is_empty()
-                && let Err(e) = ensure_data_dir(parent)
-            {
-                panic!("{e}");
-            }
-            let db = match std::env::var("NANOBPMN_READ_DB") {
-                Ok(db) if !db.is_empty() => PathBuf::from(db),
-                _ => journal.with_file_name("read-model.sqlite"),
-            };
-            (Some(journal), Some(db))
-        }
-        _ => (None, None),
-    }
+    let Some(journal) = var("NANOBPMN_JOURNAL").map(PathBuf::from) else {
+        return (None, None);
+    };
+    let db = var("NANOBPMN_READ_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| journal.with_file_name("read-model.sqlite"));
+    (Some(journal), Some(db))
 }
 
 /// The per-partition Raft log directory for this node, or `None` when no data

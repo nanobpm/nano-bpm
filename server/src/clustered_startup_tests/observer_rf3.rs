@@ -94,13 +94,13 @@ async fn start_served_cluster_with_observers(
         .map(|p| crate::test_peer_url::peer_url(*p))
         .collect();
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 3,
             replication_factor: 3,
             observers: observers.to_vec(),
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -568,13 +568,13 @@ async fn boot_observer_cluster(
         .collect();
     let mut nodes: Vec<ServerImpl> = (0..4u32)
         .map(|node_id| {
-            let topology = cluster::Topology {
+            let topology = cluster::Topology::genesis(cluster::ClusterSettings {
                 node_id,
                 peers: peers.clone(),
                 num_partitions: 3,
                 replication_factor: 3,
                 observers: vec![OBSERVER],
-            };
+            });
             let journals: Vec<Journal> = topology
                 .local_partitions()
                 .iter()
@@ -1288,14 +1288,16 @@ fn observer_reconcile_runs_on_any_node_with_observers_in_both_modes() {
 /// observer, so a stale-voting observer leader never demoted itself.
 #[test]
 fn observer_learner_reconcile_scans_every_partition_an_observer_hosts() {
-    let topo = |node_id: u32| cluster::Topology {
-        node_id,
-        peers: (0..4)
-            .map(|i| format!("http://localhost:{}", 9000 + i))
-            .collect(),
-        num_partitions: 3,
-        replication_factor: 3,
-        observers: vec![3],
+    let topo = |node_id: u32| {
+        cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id,
+            peers: (0..4)
+                .map(|i| format!("http://localhost:{}", 9000 + i))
+                .collect(),
+            num_partitions: 3,
+            replication_factor: 3,
+            observers: vec![3],
+        })
     };
     assert_eq!(
         crate::observer_learner_reconcile_partitions(&topo(3)),
@@ -1361,13 +1363,13 @@ async fn boot_former_voter_group(mode: ReplicationMode) -> FormerVoterGroup {
         .collect();
     let mut nodes: Vec<ServerImpl> = (0..3u32)
         .map(|node_id| {
-            let topology = cluster::Topology {
+            let topology = cluster::Topology::genesis(cluster::ClusterSettings {
                 node_id,
                 peers: peers.clone(),
                 num_partitions: 4,
                 replication_factor: 2,
                 observers: vec![FORMER_VOTER],
-            };
+            });
             let journals: Vec<Journal> = topology
                 .local_partitions()
                 .iter()
