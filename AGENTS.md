@@ -773,7 +773,7 @@ merges it:
     { "name": "determinism cell (${{ matrix.os }}, ${{ matrix.profile }})", "reason": "Matrix leg aggregated by the required 'determinism (seed/profile/platform/previous-release)' (always(), fails on a failed leg)." },
     { "name": "server (clippy)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (build test archive)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
-    { "name": "server (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "server (test ${{ matrix.shard }}/${{ strategy.job-total }})", "reason": "Matrix leg (test shard, #4882); member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (console login TLS e2e)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (security e2e)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "read-model (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
@@ -876,6 +876,11 @@ not a check run with the read-only CI token.
   "Expected" from the draft run, through marking the PR ready, until the full run
   on that head passes. To make a new job run on drafts, gate it on a `quick_*`
   output of `changes` and add it to the `needs` of `merge-gates`.
+- **Server tests run in shards (#4882).** `server-test` runs the one build archive
+  in `matrix.shard` jobs (`cargo nextest run --partition slice:i/N`). `server
+  (clippy + test)` fails unless every shard passed and their test lists cover the
+  full list exactly once (`scripts/nextest-shards.mjs`). When a shard nears 25
+  minutes, append a number to the matrix; do not raise the 40 minute step limit.
 - **Upgrade harness and live Camunda parity do not run on ordinary PRs.** To run
   one early, add the **`ci:upgrade-harness`** or **`ci:parity-camunda`** label
   before marking the PR ready (or close and reopen it); their path filters still
