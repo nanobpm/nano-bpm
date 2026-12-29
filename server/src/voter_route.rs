@@ -14,6 +14,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use nanobpmn_request_diagnostics::percent_decode;
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt as _;
 
@@ -100,13 +101,19 @@ fn is_projected_read(method: &Method, path: &str) -> bool {
     if rest.contains(&"audit-logs") {
         return false;
     }
+    // The router answers `HEAD` with the `GET` route.
+    let get = *method == Method::GET || *method == Method::HEAD;
     if rest.last() == Some(&"search") || rest.contains(&"statistics") {
-        return *method == Method::GET || *method == Method::POST;
+        return get || *method == Method::POST;
     }
     // `<key>-<n>` names one decision evaluation; anything else is not a key,
-    // and the handler refuses it without a lookup.
-    let key = rest.first().and_then(|k| k.split('-').next());
-    *method == Method::GET && key.is_some_and(|k| k.parse::<u64>().is_ok())
+    // and the handler refuses it without a lookup. The handler gets the segment
+    // percent-decoded, so it is decoded here too, after splitting the path.
+    let Some(id) = rest.first().map(|s| percent_decode(s)) else {
+        return false;
+    };
+    let key = id.split('-').next().unwrap_or_default();
+    get && key.parse::<u64>().is_ok()
 }
 
 /// Who answers a read.
@@ -414,6 +421,31 @@ mod tests {
             }
         }
         assert!(unclassified.is_empty(), "{unclassified:#?}");
+    }
+
+    /// The router decodes a path parameter and answers `HEAD` with the `GET`
+    /// route, so each spelling of one read is routed the same way.
+    #[test]
+    fn every_spelling_of_a_read_is_routed_the_same() {
+        for path in [
+            "/v2/variables/2251799813685249",
+            "/v2/variables/%32251799813685249",
+            "/v2/process-instances/22517998136852%34%39/call-hierarchy",
+            "/v2/decision-instances/2251799813685249-1",
+            "/v2/decision-instances/2251799813685249%2D1",
+            "/v2/decision-instances/%32251799813685249%2d1",
+        ] {
+            assert!(is_projected_read(&Method::GET, path), "GET {path}");
+            assert!(is_projected_read(&Method::HEAD, path), "HEAD {path}");
+            assert!(!is_projected_read(&Method::PATCH, path), "PATCH {path}");
+        }
+        let statistics = "/v2/jobs/statistics/global";
+        assert!(is_projected_read(&Method::HEAD, statistics));
+        // Decoded, these are not keys.
+        for key in ["%61bc", "1%2F2", "%zz1", "%"] {
+            let path = format!("/v2/variables/{key}");
+            assert!(!is_projected_read(&Method::GET, &path), "{path}");
+        }
     }
 
     #[test]
