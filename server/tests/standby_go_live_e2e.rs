@@ -2430,8 +2430,12 @@ fn a_go_live_under_load_moves_every_document() {
     let writers: Vec<_> = (0..3)
         .map(|w| {
             let (port, stop, pace) = (source.port, Arc::clone(&stop), Arc::clone(&pace));
+            // Written before the pace applies, so that every admitted turn of
+            // this writer replaces it, however late its first turn comes.
+            let reused = format!("reused-{w}");
+            let mut known = Known::new();
+            put(port, &mut known, &reused, "before the go-live");
             std::thread::spawn(move || {
-                let mut known = Known::new();
                 for n in 0.. {
                     if stop.load(Ordering::Relaxed) {
                         break;
@@ -2441,10 +2445,16 @@ fn a_go_live_under_load_moves_every_document() {
                         continue;
                     }
                     // One id is reused, the others are new.
-                    for id in [format!("reused-{w}"), format!("new-{w}-{n}")] {
-                        if n > 0 && id.starts_with("reused") {
+                    for id in [reused.clone(), format!("new-{w}-{n}")] {
+                        if id == reused {
                             match delete_document(port, &id) {
                                 Some(204) => known.insert(id.clone(), None),
+                                // Only after an unanswered or refused change.
+                                Some(404) => {
+                                    let kept = matches!(known.get(&id), Some(Some(_)));
+                                    assert!(!kept, "{id} is not there to be replaced");
+                                    None
+                                }
                                 Some(_) => continue,
                                 // No answer: either may be true.
                                 None => known.remove(&id),
