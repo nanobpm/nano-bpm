@@ -16100,7 +16100,7 @@ async fn worker_pulls_and_completes_a_peer_owned_job() {
         .activate_from_peer(0, "demo-work", "w", 10, 60_000, None, false)
         .await;
     assert_eq!(pulled.len(), 1, "node 1 pulls the peer's parked job");
-    let job_key: u64 = pulled[0].job_key.0.parse().expect("numeric job key");
+    let job_key: u64 = pulled[0].job.job_key.0.parse().expect("numeric job key");
     let p = nanobpmn_engine_core::partition_of(job_key);
     assert!(
         p == 0 || p == 2,

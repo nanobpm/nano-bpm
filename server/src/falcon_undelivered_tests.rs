@@ -187,9 +187,9 @@ async fn activated(
     with_lease: bool,
 ) -> UndeliveredJob {
     let jobs = server
-        .activate_for_stream_with_lease(JOB_TYPE, worker, 1, lock_ms, None, with_lease)
+        .try_activate(JOB_TYPE, worker, 1, lock_ms, None, with_lease)
         .await;
-    UndeliveredJob::of(jobs.first().expect("the job is available"), lock_ms)
+    UndeliveredJob::of(jobs.first().expect("the job is available"))
 }
 
 /// The deadline of the job's current lock, on its leader.
@@ -362,7 +362,7 @@ async fn assert_release_reaches_the_log_only_if_durable(
     // Nothing else writes to this partition: the test drives every tick itself.
     let before = last_log();
     assert_eq!(
-        owner.release_job_activation(key, activation).await,
+        owner.release_job_activation(key, activation, 0).await,
         Ok(true)
     );
     if !with_lease {
@@ -444,7 +444,7 @@ async fn a_release_waits_for_a_committed_activation_that_is_not_applied_yet() {
         lease_token: None,
     };
     // The first poll queues the release's comparison, ahead of the apply.
-    let mut release = Box::pin(server.release_job_activation(key, activation));
+    let mut release = Box::pin(server.release_job_activation(key, activation, now + LOCK_MS));
     assert!(futures_util::poll!(release.as_mut()).is_pending());
     let before = part.raft.metrics().borrow().last_log_index;
     let proposal = tokio::spawn({
@@ -514,13 +514,15 @@ async fn a_lease_known_from_a_digest_is_released_for_good() {
         };
         assert_eq!(
             server
-                .release_job_activation(key, activation(now - 1))
+                .release_job_activation(key, activation(now - 1), now + LOCK_MS)
                 .await,
             Ok(false),
             "another activation is not the digest's"
         );
         assert_eq!(
-            server.release_job_activation(key, activation(now)).await,
+            server
+                .release_job_activation(key, activation(now), now + LOCK_MS)
+                .await,
             Ok(true)
         );
         let handle = server.engine_handle_for(0).expect("hosted");
@@ -532,6 +534,125 @@ async fn a_lease_known_from_a_digest_is_released_for_good() {
             lock_deadline(&server, key).await,
             None,
             "recovered_first={recovered_first}: the released lease came back"
+        );
+    }
+}
+
+/// A digest its former leader sent before it learned of the takeover can arrive
+/// after the release, whether or not this leader knew the lease until then.
+#[tokio::test]
+async fn a_late_digest_never_brings_a_released_lease_back() {
+    for known_before in [false, true] {
+        let (server, key) = raft_node_with_a_job().await;
+        let now = now_millis();
+        let digest = |activated_at| {
+            server.record_lease_digest(
+                0,
+                vec![(key, now + LOCK_MS)],
+                vec![(key, "gone".into())],
+                vec![(key, activated_at)],
+                now,
+            );
+        };
+        if known_before {
+            digest(now);
+            server.run_lease_digest(now).await;
+        }
+        let activation = nanobpmn_engine_core::ActivationIdentity {
+            worker: "gone".into(),
+            activated_at: now,
+            lease_token: None,
+        };
+        assert_eq!(
+            server
+                .release_job_activation(key, activation, now + LOCK_MS)
+                .await,
+            Ok(known_before)
+        );
+        let handle = server.engine_handle_for(0).expect("hosted");
+        handle
+            .with(|journal| journal.expire_jobs(now_millis()))
+            .await;
+
+        digest(now);
+        server.run_lease_digest(now_millis()).await;
+        assert_eq!(
+            lock_deadline(&server, key).await,
+            None,
+            "known_before={known_before}: the released lease came back"
+        );
+
+        digest(now + 1);
+        server.run_lease_digest(now_millis()).await;
+        assert_eq!(
+            lock_deadline(&server, key).await,
+            Some(now + LOCK_MS),
+            "another activation of the same job is still recovered"
+        );
+
+        server.run_lease_digest(now + LOCK_MS).await;
+        let released = server.released_leases.lock().expect("released leases");
+        assert!(
+            released.is_empty(),
+            "a release is kept no longer than its lock"
+        );
+    }
+}
+
+/// Recovering a lease may read a cold instance from storage. The node-wide lease
+/// tables must stay free meanwhile, for the releases of the other partitions.
+#[test]
+fn no_lease_table_is_locked_while_a_lease_is_recovered() {
+    let released = std::sync::Mutex::new(HashMap::from([(0, crate::ReleasedLeases::default())]));
+    let digest = crate::ReceivedDigest {
+        leases: vec![(1, 100), (2, 200)],
+        workers: HashMap::new(),
+        activated_at: HashMap::new(),
+    };
+    let mut recovered = Vec::new();
+    crate::recover_digest_leases(&released, 0, &digest, |job_key, deadline, _, _| {
+        assert!(released.try_lock().is_ok(), "the table is locked");
+        recovered.push((job_key, deadline));
+    });
+    assert_eq!(recovered, digest.leases);
+}
+
+/// The leader reads an activated job for its worker in a later turn than the
+/// activation. A timeout update in between moves the deadline, but the gateway
+/// must still name the activation it was given, also through a peer's answer.
+#[tokio::test]
+async fn a_timeout_update_before_the_projection_does_not_hide_the_activation() {
+    for through_peer in [false, true] {
+        let (server, key) = raft_node_with_a_job().await;
+        activated(&server, "gone", LOCK_MS, true).await;
+        server
+            .update_job_core(
+                key,
+                crate::rest::JobChanges {
+                    retries: None,
+                    timeout: Some(2 * LOCK_MS as i64),
+                    priority: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("the timeout is updated");
+        let handle = server.engine_handle_for(0).expect("hosted");
+        let mut jobs: Vec<crate::GrantedJob> = ServerImpl::project_activated(&handle, vec![key])
+            .await
+            .into_iter()
+            .map(|job| crate::GrantedJob::project(job, None))
+            .collect();
+        if through_peer {
+            jobs = crate::GrantedJob::from_peer_body(crate::GrantedJob::peer_body(&jobs, 0));
+        }
+        release_undelivered_jobs(&server, jobs.iter().map(UndeliveredJob::of).collect()).await;
+        assert!(
+            lock_deadline(&server, key)
+                .await
+                .is_some_and(|deadline| deadline <= now_millis()),
+            "through_peer={through_peer}: the job stayed leased to a worker that never got it"
         );
     }
 }

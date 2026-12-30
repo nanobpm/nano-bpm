@@ -1597,15 +1597,19 @@ impl ServerImpl {
     /// ends the job's lock on the partition's CURRENT leader, so the next expiry
     /// tick offers it again. `Ok(false)` when that activation no longer holds
     /// the job; a later activation is never touched, whether or not either of
-    /// them has a lease token.
+    /// them has a lease token. `deadline` is the end of its lock as the gateway
+    /// knows it.
     pub(crate) async fn release_job_activation(
         &self,
         job_key: Key,
         activation: ActivationIdentity,
+        deadline: u64,
     ) -> Result<bool, (u16, String)> {
         use nano_falcon_protocol::cluster_join::FEATURE_JOB_ACTIVATION_RELEASE;
         let Some(node) = self.route_by_leader(job_key) else {
-            return self.release_job_activation_local(job_key, activation).await;
+            return self
+                .release_job_activation_local(job_key, activation, deadline)
+                .await;
         };
         let link = self.peer_link(node).await?;
         if !link.supports(FEATURE_JOB_ACTIVATION_RELEASE) {
@@ -1615,7 +1619,7 @@ impl ServerImpl {
             ));
         }
         let response = link
-            .release_job_activation(job_key.to_string(), activation)
+            .release_job_activation(job_key.to_string(), activation, deadline)
             .await
             .map_err(|error| (error.http_status(), error.to_string()))?;
         match response.status {
@@ -1636,6 +1640,7 @@ impl ServerImpl {
         &self,
         job_key: Key,
         activation: ActivationIdentity,
+        deadline: u64,
     ) -> Result<bool, (u16, String)> {
         let end_lock = Command::UpdateJob {
             job_key,
@@ -1669,7 +1674,10 @@ impl ServerImpl {
         if part.raft.metrics().borrow().current_leader != Some(node_id) {
             return Err(not_led());
         }
-        match self.end_soft_hold(&handle, p, job_key, &activation).await {
+        match self
+            .end_soft_hold(&handle, p, job_key, &activation, deadline)
+            .await
+        {
             ActivationHold::Soft => return Ok(true),
             ActivationHold::Gone | ActivationHold::Durable => {}
         }
@@ -1680,7 +1688,10 @@ impl ServerImpl {
             .await
             .map_err(|_| (503, "The partition's log did not catch up in time.".into()))?
             .map_err(|e| (503, e))?;
-        match self.end_soft_hold(&handle, p, job_key, &activation).await {
+        match self
+            .end_soft_hold(&handle, p, job_key, &activation, deadline)
+            .await
+        {
             ActivationHold::Gone => return Ok(false),
             ActivationHold::Soft => return Ok(true),
             ActivationHold::Durable => {}
@@ -1699,24 +1710,45 @@ impl ServerImpl {
 
     /// How `activation` holds `job_key` now; a soft lock is ended in the same
     /// engine turn. A lease this leader has only in its predecessor's digest is
-    /// soft too: forgetting it there keeps the next tick from recovering it.
+    /// soft too. The release is remembered in the same turn, whatever the hold: no
+    /// digest, not even one still on its way here, brings the lease back.
     async fn end_soft_hold(
         &self,
         handle: &DeepthiHandle,
         p: u64,
         job_key: Key,
         activation: &ActivationIdentity,
+        deadline: u64,
     ) -> ActivationHold {
         let activation = activation.clone();
+        let uses_digests = self.lease_digest;
         let digests = self.lease_digests.clone();
+        let released = self.released_leases.clone();
         handle
             .with(move |journal| {
-                let in_digest = digests
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(&p)
-                    .is_some_and(|digest| digest.forget(job_key, &activation));
-                match journal.engine().activation_hold(job_key, &activation) {
+                let hold = journal.engine().activation_hold(job_key, &activation);
+                let in_digest = uses_digests && {
+                    // An `UpdateJob` may have moved either deadline since the offer.
+                    let held_until = (hold != ActivationHold::Gone)
+                        .then(|| journal.state().jobs.get(&job_key)?.deadline)
+                        .flatten();
+                    let digest_until = digests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&p)
+                        .and_then(|digest| digest.lease_until(job_key, &activation));
+                    let until = deadline
+                        .max(held_until.unwrap_or(0))
+                        .max(digest_until.unwrap_or(0));
+                    let newly_released = released
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(p)
+                        .or_default()
+                        .add(job_key, &activation, until);
+                    newly_released && digest_until.is_some()
+                };
+                match hold {
                     ActivationHold::Soft => {
                         journal.end_soft_activation(job_key, &activation, now_millis());
                         ActivationHold::Soft
@@ -1887,7 +1919,7 @@ impl ServerImpl {
                 // drained-and-gone one-shot client doesn't keep counting as a live
                 // worker until timeout + grace (masking starvation).
                 return Ok(Resp::Status200_TheListOfActivatedJobs(
-                    models::JobActivationResult::new(jobs),
+                    models::JobActivationResult::new(jobs.into_iter().map(|j| j.job).collect()),
                 ));
             }
 
@@ -1945,7 +1977,7 @@ impl ServerImpl {
         timeout: u64,
         fetch_variable: Option<&[String]>,
         with_lease: bool,
-    ) -> Vec<models::ActivatedJobResult> {
+    ) -> Vec<GrantedJob> {
         // Drain demand for the drain-stall guard (#2839): any activation attempt
         // with capacity, even one that returns no job, means a consumer is
         // present. A zero-capacity poll can drain nothing, so it is not demand.
@@ -2001,7 +2033,7 @@ impl ServerImpl {
         self.resolve_activated_secrets(activated)
             .await
             .into_iter()
-            .map(|activated| activated_job_result(activated, fetch_variable))
+            .map(|activated| GrantedJob::project(activated, fetch_variable))
             .collect()
     }
 
@@ -2209,7 +2241,19 @@ impl ServerImpl {
         if job_keys.is_empty() {
             return Vec::new();
         }
-        let activated: Vec<ActivatedJobWithIdentity> = handle
+        let activated = Self::project_activated(&handle, job_keys).await;
+        #[cfg(feature = "console")]
+        self.record_trace_activations(&activated, worker);
+        activated
+    }
+
+    /// Reads the jobs of a committed activation for their worker. A later engine
+    /// turn than the activation itself: their deadlines may have been moved since.
+    pub(crate) async fn project_activated(
+        handle: &DeepthiHandle,
+        job_keys: Vec<Key>,
+    ) -> Vec<ActivatedJobWithIdentity> {
+        handle
             .with(move |journal| {
                 let jobs = job_keys
                     .into_iter()
@@ -2217,10 +2261,7 @@ impl ServerImpl {
                     .collect();
                 activated_jobs_with_identity(journal, jobs)
             })
-            .await;
-        #[cfg(feature = "console")]
-        self.record_trace_activations(&activated, worker);
-        activated
+            .await
     }
 
     /// Feeds a batch of just-activated jobs into the console trace projection.

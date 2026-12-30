@@ -958,6 +958,7 @@ impl Engine {
             process_definition_version,
             worker,
             deadline,
+            activated_at: job.activated_at,
             lease_token: job.lease_token.clone(),
             retries: job.retries,
             priority: job.priority,
@@ -1399,6 +1400,10 @@ pub struct ActivatedJob {
     pub worker: String,
     /// Logical instant at which the activation lock expires.
     pub deadline: u64,
+    /// When the lock was granted. Unlike `deadline` it never moves while the lock
+    /// lasts, so it tells this activation from any other ([`ActivationIdentity`]).
+    /// `None` when the lock had already ended at projection time.
+    pub activated_at: Option<u64>,
     /// Opaque token for an explicitly leased activation, distinct from `deadline`.
     /// Every job kind supports leasing. `None` when the worker did not opt in.
     pub lease_token: Option<String>,

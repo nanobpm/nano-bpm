@@ -2051,6 +2051,9 @@ pub enum ClientFrame {
         worker: String,
         /// When the leader granted the activation (epoch ms, its own clock).
         activated_at: u64,
+        /// When the lock ends, as the gateway last knew it: no lease digest can
+        /// bring this activation back after that.
+        deadline: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lease_token: Option<String>,
     },

@@ -3714,6 +3714,7 @@ async fn handle_client_frame_body(
             job_key,
             worker,
             activated_at,
+            deadline,
             lease_token,
         } => {
             let server = server.clone();
@@ -3729,7 +3730,7 @@ async fn handle_client_frame_body(
                 let outcome = match job_key.parse() {
                     Ok(key) => {
                         nano_server_raft::caller::operator_origin(
-                            server.release_job_activation_local(key, activation),
+                            server.release_job_activation_local(key, activation, deadline),
                         )
                         .await
                     }
@@ -3790,7 +3791,7 @@ async fn handle_client_frame_body(
                     Vec::new()
                 } else {
                     server
-                        .activate_for_stream_with_lease(
+                        .try_activate(
                             &job_type,
                             &worker,
                             want,
@@ -3800,13 +3801,10 @@ async fn handle_client_frame_body(
                         )
                         .await
                 };
-                let body = serde_json::json!({
-                    "jobs": jobs,
-                    // Piggybacked per-node backlog (active instances) so the
-                    // requesting gateway can weight future activation toward the
-                    // genuinely-deepest node (Stage 2) with no extra round-trip.
-                    "backlog": server.active_backlog(),
-                });
+                // Piggybacked per-node backlog (active instances) so the
+                // requesting gateway can weight future activation toward the
+                // genuinely-deepest node (Stage 2) with no extra round-trip.
+                let body = crate::GrantedJob::peer_body(&jobs, server.active_backlog());
                 conn.send(ServerFrame::CommandResult {
                     corr,
                     status: 200,
@@ -4899,27 +4897,14 @@ async fn refresh_assigned_scopes(server: &ServerImpl, registry: &Registry) {
 /// and enqueues it to the connection. The writer then emits the raw bytes
 /// verbatim, so a job is serialized once total on the hot dispatch path. Returns
 /// whether the outbound buffer accepted it.
-fn send_job(
-    conn: &Connection,
-    job: &nanobpm_gateway_rest::models::ActivatedJobResult,
-    timeout: u64,
-) -> bool {
-    match serde_json::value::to_raw_value(job) {
+fn send_job(conn: &Connection, granted: &crate::GrantedJob) -> bool {
+    match serde_json::value::to_raw_value(&granted.job) {
         Ok(raw) => conn.send(ServerFrame::Job {
             job: raw,
-            activated_at: activated_at(job, timeout),
+            activated_at: granted.activated_at,
         }),
         Err(_) => false,
     }
-}
-
-/// When `job` was activated with a lock of `timeout`, by its leader's clock: the
-/// leader grants the deadline as that instant plus the timeout.
-fn activated_at(
-    job: &nanobpm_gateway_rest::models::ActivatedJobResult,
-    timeout: u64,
-) -> Option<u64> {
-    u64::try_from(job.deadline).ok()?.checked_sub(timeout)
 }
 
 /// A job activated for a stream worker that was never written to its socket.
@@ -4929,6 +4914,8 @@ struct UndeliveredJob {
     job_key: String,
     // What identifies THIS activation: a later one of the job is never touched.
     worker: String,
+    #[serde(default)]
+    deadline: i64,
     #[serde(skip)]
     activated_at: Option<u64>,
     #[serde(default)]
@@ -4936,11 +4923,13 @@ struct UndeliveredJob {
 }
 
 impl UndeliveredJob {
-    fn of(job: &nanobpm_gateway_rest::models::ActivatedJobResult, timeout: u64) -> Self {
+    fn of(granted: &crate::GrantedJob) -> Self {
+        let job = &granted.job;
         Self {
             job_key: job.job_key.0.clone(),
             worker: job.worker.clone(),
-            activated_at: activated_at(job, timeout),
+            deadline: job.deadline,
+            activated_at: granted.activated_at,
             job_lease_token: match &job.job_lease_token {
                 nanobpm_gateway_rest::types::Nullable::Present(fence) => Some(fence.clone()),
                 nanobpm_gateway_rest::types::Nullable::Null => None,
@@ -4976,11 +4965,12 @@ async fn release_undelivered_jobs(server: &ServerImpl, jobs: Vec<UndeliveredJob>
             activated_at,
             lease_token: job.job_lease_token,
         };
+        let deadline = u64::try_from(job.deadline).unwrap_or(0);
         // The server's own action, not the worker's: no caller to authorize.
         let released = nano_server_raft::caller::scope(
             None,
             nano_server_raft::caller::operator_origin(
-                server.release_job_activation(key, activation),
+                server.release_job_activation(key, activation, deadline),
             ),
         )
         .await;
@@ -5003,17 +4993,12 @@ async fn release_undelivered_jobs(server: &ServerImpl, jobs: Vec<UndeliveredJob>
 /// others (the connection closed during the activation, or its buffer filled
 /// up) are released on a detached task, so a slow release never holds up the
 /// dispatch pass.
-fn push_jobs(
-    server: &ServerImpl,
-    conn: &Connection,
-    jobs: Vec<nanobpm_gateway_rest::models::ActivatedJobResult>,
-    timeout: u64,
-) -> usize {
+fn push_jobs(server: &ServerImpl, conn: &Connection, jobs: Vec<crate::GrantedJob>) -> usize {
     let activated = jobs.len();
     let undelivered: Vec<UndeliveredJob> = jobs
         .iter()
-        .filter(|job| !send_job(conn, job, timeout))
-        .map(|job| UndeliveredJob::of(job, timeout))
+        .filter(|job| !send_job(conn, job))
+        .map(UndeliveredJob::of)
         .collect();
     let pushed = activated - undelivered.len();
     if !undelivered.is_empty() {
@@ -5086,7 +5071,7 @@ async fn dispatch_job_type(
 
         // 1. Local partitions first — the hot path, no network hop.
         let local = server
-            .activate_for_stream_with_lease(
+            .try_activate(
                 &job_type,
                 &sub.worker,
                 want,
@@ -5095,7 +5080,7 @@ async fn dispatch_job_type(
                 sub.with_lease,
             )
             .await;
-        pushed += push_jobs(server, conn, local, sub.timeout) as i64;
+        pushed += push_jobs(server, conn, local) as i64;
 
         // 2. Cluster: pull the shortfall from peers' partitions so a worker
         //    attached to this gateway is fed by the whole cluster. The peer
@@ -5126,7 +5111,7 @@ async fn dispatch_job_type(
                         sub.with_lease,
                     )
                     .await;
-                let accepted = push_jobs(server, conn, jobs, sub.timeout);
+                let accepted = push_jobs(server, conn, jobs);
                 pushed += accepted as i64;
                 remaining = remaining.saturating_sub(accepted);
             }
@@ -5200,7 +5185,7 @@ async fn dispatch_job_type(
             }
             let jobs = if src == 0 {
                 server
-                    .activate_for_stream_with_lease(
+                    .try_activate(
                         &job_type,
                         &sub.worker,
                         ask,
@@ -5224,7 +5209,7 @@ async fn dispatch_job_type(
                     )
                     .await
             };
-            pushed += push_jobs(server, conn, jobs, sub.timeout) as i64;
+            pushed += push_jobs(server, conn, jobs) as i64;
         }
     }
 

@@ -2164,6 +2164,7 @@ impl PeerLink {
         &self,
         job_key: String,
         activation: nanobpmn_engine_core::ActivationIdentity,
+        deadline: u64,
     ) -> Result<PeerResult, PeerError> {
         self.request_within(fast_forward_timeout(), |corr| {
             ClientFrame::ReleaseJobActivation {
@@ -2171,6 +2172,7 @@ impl PeerLink {
                 job_key,
                 worker: activation.worker,
                 activated_at: activation.activated_at,
+                deadline,
                 lease_token: activation.lease_token,
             }
         })
