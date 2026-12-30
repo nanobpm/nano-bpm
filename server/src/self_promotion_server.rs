@@ -98,6 +98,11 @@ struct ReportedReplica {
     /// it joined (#4878). A peer that predates this does not say.
     #[serde(default)]
     caught_up: bool,
+    /// The operator told it to give up what only a silent peer holds. That
+    /// takes a restart, which drops a partial copy, so a node that still has
+    /// one acts on this instead of a restart of its own (#4878).
+    #[serde(default)]
+    gives_up_silent: bool,
 }
 
 /// What this node holds of a partition.
@@ -178,6 +183,15 @@ impl LineageView {
             Some(history) if replica.caught_up => PeerLineage::Holds(history),
             Some(history) => PeerLineage::HoldsPart(history),
         }
+    }
+
+    /// Whether a replica of `p` that answers was told by the operator to give
+    /// up what only a silent peer holds.
+    fn silent_given_up(&self, p: u64) -> bool {
+        self.reports
+            .values()
+            .filter_map(|r| r.partitions.as_ref()?.get(&p))
+            .any(|r| r.gives_up_silent)
     }
 
     /// Whether `node` may still be promoting itself for `p`.
@@ -477,6 +491,7 @@ impl ServerImpl {
                         forming,
                         history: copy.map(|c| c.history),
                         caught_up: copy.is_some_and(|c| c.partial.is_none()),
+                        gives_up_silent: self.leads_from_empty(),
                     };
                     (p, replica)
                 });
@@ -633,9 +648,10 @@ impl ServerImpl {
             return (LineageVerdict::Wait, None, reason);
         }
         // Without a data directory a silent peer has nothing to come back with.
-        if matches!(verdict, LineageVerdict::Refuse(_))
-            && (self.leads_from_empty() || !self.lineage_gated())
-        {
+        // A peer's override counts only for a node that holds something: that
+        // peer yields to it, while two empty nodes would both lead.
+        let given_up = self.leads_from_empty() || (local.entries > 0 && view.silent_given_up(p));
+        if matches!(verdict, LineageVerdict::Refuse(_)) && (given_up || !self.lineage_gated()) {
             verdict = LineageVerdict::Lead;
         }
         let node = |i: usize| nodes.get(i).copied().unwrap_or_default();
@@ -669,7 +685,9 @@ impl ServerImpl {
                     format!(
                         "this node's first copy of it is not complete ({have} of {of} log \
                          entries) and node {}, which may hold the rest, does not answer; start \
-                         that node, or set NANOBPMN_LEAD_FROM_EMPTY=1 to give the rest up",
+                         that node, or give the rest up: put an empty node at its address, or \
+                         restart another replica with NANOBPMN_LEAD_FROM_EMPTY=1 (restarting \
+                         this node drops its part)",
                         node(from)
                     ),
                 )
@@ -1952,6 +1970,15 @@ mod tests {
         assert_eq!(v.of(1, 2), PeerLineage::Empty);
         assert_eq!(v.of(1, 3), PeerLineage::Unknown, "an unreadable copy");
         assert_eq!(v.of(2, 0), PeerLineage::Unknown, "a silent peer");
+        assert!(
+            !v.silent_given_up(1),
+            "a peer that does not say gave nothing up"
+        );
+        let told = serde_json::json!({ "partitions": {
+            "1": { "leads": false, "history": history(0), "gives_up_silent": true },
+        }});
+        let told = view(1, told);
+        assert!(told.silent_given_up(1) && !told.silent_given_up(0));
         assert!(v.still_leads(1, 0) && !v.still_leads(1, 1));
         let starting = view(1, serde_json::json!({ "partitions": null }));
         assert_eq!(starting.of(1, 0), PeerLineage::Pending);

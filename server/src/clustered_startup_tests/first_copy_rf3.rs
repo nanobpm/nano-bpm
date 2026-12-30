@@ -16,7 +16,7 @@ struct Cluster {
     nodes: [ServerImpl; 3],
     states: [RecoveryState; 3],
     handles: Vec<tokio::task::JoinHandle<()>>,
-    _roots: [tempfile::TempDir; 3],
+    roots: [tempfile::TempDir; 3],
     /// Every acknowledged instance of partition 0.
     keys: Vec<u64>,
 }
@@ -33,7 +33,7 @@ impl Cluster {
             nodes: [node0, node1, node2],
             states: [(); 3].map(|()| RecoveryState::default()),
             handles,
-            _roots: roots,
+            roots,
             keys,
         };
         c.catch_up(0, &[1, 2]).await;
@@ -90,11 +90,10 @@ impl Cluster {
             .expect("probe lock") = entries.map(|e| (0, e));
     }
 
-    /// Restarts node `n`'s member as a process restart does: it holds nothing,
-    /// and receives the first `entries` log entries only.
-    async fn restart_partially(&self, n: usize, entries: u64) {
+    /// Restarts node `n`'s member as a process restart does: its copy was in
+    /// memory, so it holds nothing.
+    async fn restart_empty(&self, n: usize) {
         let node = &self.nodes[n];
-        self.cut(n, Some(entries));
         let old = node.raft_registry().get(0).expect("a member");
         old.crash().await.expect("a crash");
         drop(old);
@@ -106,12 +105,32 @@ impl Cluster {
                 .await
                 .expect("a fresh receiver");
         node.install_member(Arc::new(part));
+    }
+
+    /// Restarts node `n` and lets it receive the first `entries` log entries
+    /// only.
+    async fn restart_partially(&self, n: usize, entries: u64) {
+        let node = &self.nodes[n];
+        self.cut(n, Some(entries));
+        self.restart_empty(n).await;
         assert!(
             eventually(|| progress(node).0 == Some(entries - 1)).await,
             "node {n} received {:?}, not {entries} entries",
             progress(node)
         );
         assert!(!self.caught_up(n).await, "a restarted follower starts over");
+    }
+
+    /// Restarts node `n` with the operator's override.
+    async fn restart_with_override(&mut self, n: usize) {
+        let node = &self.nodes[n];
+        node.promotion_epoch.lock().expect("register").remove(&0);
+        node.restart_lineage_gate();
+        self.restart_empty(n).await;
+        node.read_lineages_at_boot(|_| true).await;
+        node.rebuild_depth_probe.lead_from_empty.store(true, SeqCst);
+        self.states[n] = RecoveryState::default();
+        assert_eq!(progress(node).0, None, "the restart drops its part");
     }
 
     /// The process of `n` is gone: nobody reaches it.
@@ -212,23 +231,53 @@ async fn a_partition_waits_for_the_leader_it_lost_during_the_first_copy() {
     c.end().await;
 }
 
+/// The override needs a restart, which drops the restarted node's part. The
+/// other partial follower then leads with its own: one restart is enough.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn the_operator_can_still_give_up_what_the_lost_leader_held() {
-    let (mut c, _) = leader_lost_during_the_first_copy().await;
-    c.nodes[1]
-        .rebuild_depth_probe
-        .lead_from_empty
-        .store(true, SeqCst);
+async fn one_restart_with_the_override_lets_the_remaining_part_lead() {
+    let (mut c, part) = leader_lost_during_the_first_copy().await;
     c.cut(1, None);
     c.cut(2, None);
-    c.wait_leads(1, &[1, 2]).await;
+    c.restart_with_override(1).await;
+    assert_eq!(progress(&c.nodes[2]).0, Some(part - 1));
+    c.wait_leads(2, &[1, 2]).await;
+    c.keys.truncate(1);
+    assert!(
+        holds_all(&c.nodes[2], &c.keys).await,
+        "it leads from its part"
+    );
+    c.write(2, 1).await;
+    c.catch_up(2, &[1]).await;
+    c.end().await;
+}
+
+/// No other replica runs: the restarted node leads from nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_override_on_the_only_running_node_leads_from_nothing() {
+    let (mut c, _) = leader_lost_during_the_first_copy().await;
+    c.cut(1, None);
+    c.stop(2).await;
+    c.restart_with_override(1).await;
+    c.wait_leads(1, &[1]).await;
+    assert!(!holds_all(&c.nodes[1], &c.keys[..1]).await);
+    c.end().await;
+}
+
+/// The lost leader comes back without its disk, or an empty node replaces it:
+/// everybody answered, so the longest part leads and no survivor restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_empty_replacement_lets_the_longest_part_lead() {
+    let (mut c, _) = leader_lost_during_the_first_copy().await;
+    c.cut(1, None);
+    c.cut(2, None);
+    std::fs::remove_dir_all(c.roots[0].path().join("raft")).expect("an emptied disk");
+    c.start_again(0).await;
+    c.wait_leads(1, &[0, 1, 2]).await;
     c.keys.truncate(1);
     assert!(
         holds_all(&c.nodes[1], &c.keys).await,
         "it leads from its part"
     );
-    c.write(1, 1).await;
-    c.catch_up(1, &[2]).await;
     c.end().await;
 }
 

@@ -329,6 +329,9 @@ promoted survivor's log was in memory only. Both lost replicated work.
   it too. The `ReplicaLineage` report says `caught_up`; a peer on an older release
   does not, and then vouches for nothing. Such a peer also still leads from a partial
   copy itself: the rule protects a cluster once every node runs it.
+  A partial copy is in memory, and the override needs a restart, which drops it. So a
+  replica restarted with the override says so in its report (`gives_up_silent`), and
+  the longest partial copy that answers leads without a restart of its own.
 
 **Not covered.** A silent peer blocks only a node that is *empty* or never completed
 its first copy: one with older data still leads when every node that holds more is

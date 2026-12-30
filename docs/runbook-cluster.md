@@ -646,14 +646,25 @@ lineage_gate=declined partition=1 node=0 reason="this node's first copy of it is
 ```
 
 If two nodes wait, one can name the other because that one holds more: follow the one
-that says `first copy`. If the leader never returns, restart that node with
-`NANOBPMN_LEAD_FROM_EMPTY=1`: it leads with the part it has, and the rest is lost. A
-follower that completed its copy once takes over at once, as before. During a rolling
-upgrade, a node still on an older release can take over with an incomplete copy, so
-let the nodes catch up before you stop the next one.
+that says `first copy`. If the leader never returns, the most that is left is the part
+that node holds, **in memory: restarting it drops that part**. So do not restart it.
+Either:
 
-**These options give up whatever only the missing node held.** If it returns after the second
-option, it follows, and its own copy is kept as described below.
+- start an empty replacement at the leader's old address. The longest part then leads,
+  without a restart of any waiting node; or
+- restart **another** replica of the partition with `NANOBPMN_LEAD_FROM_EMPTY=1`. It
+  loses its own part, but its setting also lets the node with the longest part lead.
+  Remove the setting afterwards.
+
+If no other replica runs, use the replacement: restarting the only waiting node with the
+setting makes it lead from nothing, and its part is lost as well.
+
+A follower that completed its copy once takes over at once, as before. During a rolling
+upgrade, a node still on an older release can take over with an incomplete copy, so let
+the nodes catch up before you stop the next one.
+
+**These options give up whatever only the missing node held.** If that node returns
+with its disk after an override, it follows, and its own copy is kept as described below.
 
 - **Bring a missing node back at its old address.** To move it, wait until all are
   caught up and use the full stop.
