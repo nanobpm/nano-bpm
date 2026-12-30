@@ -4931,6 +4931,30 @@ impl ServerImpl {
         self.raft_transport()
     }
 
+    /// Applies [`RebuildDepthProbe::cut_first_copy`]; `true`: entries are gone.
+    #[cfg(test)]
+    fn cut_first_copy_for_test(
+        &self,
+        partition: u64,
+        mut req: crate::raft_net::RaftRpcRequest,
+    ) -> (crate::raft_net::RaftRpcRequest, bool) {
+        let limit = *self
+            .rebuild_depth_probe
+            .cut_first_copy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cut = false;
+        if let (Some((p, entries)), crate::raft_net::RaftRpcRequest::AppendEntries(r)) =
+            (limit, &mut req)
+            && p == partition
+        {
+            let sent = r.entries.len();
+            r.entries.retain(|e| e.log_id.index < entries);
+            cut = r.entries.len() < sent;
+        }
+        (req, cut)
+    }
+
     /// Peer-side of the Raft network: decode an inbound RPC, feed it to the local
     /// replica of `partition`, and return its serialized response. `Err((status,
     /// message))` maps to the falcon `CommandResult` status (400 malformed,
@@ -4984,6 +5008,8 @@ impl ServerImpl {
         self.refuse_unadopted_raft_sender(partition, &part, &req)
             .await
             .map_err(|e| (500u16, e))?;
+        #[cfg(test)]
+        let (req, cut) = self.cut_first_copy_for_test(partition, req);
         let leader_commit = crate::raft::RaftPartition::leader_commit_of(&req);
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
         let resp = dispatch_timer.finish(
@@ -4992,6 +5018,17 @@ impl ServerImpl {
                 .map_err(|e| (500u16, format!("raft dispatch failed: {e}"))),
         )?;
         part.observe_leader_commit(leader_commit, &resp);
+        #[cfg(test)]
+        if cut
+            && !matches!(
+                resp,
+                crate::raft_net::RaftRpcResponse::AppendEntries(
+                    openraft::raft::AppendEntriesResponse::Conflict(_)
+                )
+            )
+        {
+            return Err((500u16, "the first copy is cut off".to_string()));
+        }
         if is_snapshot {
             let _required = self.required_cluster_features().await;
         }
@@ -8078,6 +8115,12 @@ pub(crate) struct RebuildDepthProbe {
     /// (#4443): its dispatcher cannot decode the frame and answers the way an
     /// older binary does, with an uncorrelated `malformed frame` 400.
     pub(crate) pre_promotion_lineages_peer: Arc<std::sync::atomic::AtomicBool>,
+    /// `(partition, entries)`: an inbound AppendEntries of that partition
+    /// loses every log entry past the first `entries`, and once accepted its
+    /// sender gets an error, so a first copy stays incomplete (#4878).
+    pub(crate) cut_first_copy: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// Stands for `NANOBPMN_LEAD_FROM_EMPTY=1` on this node only (#4878).
+    pub(crate) lead_from_empty: Arc<std::sync::atomic::AtomicBool>,
     /// The disk refuses to commit a promoted lineage (#4684).
     pub(crate) fail_lineage_commit: Arc<std::sync::atomic::AtomicBool>,
     /// `(reached, release)` pause point of a self-promotion that retired its

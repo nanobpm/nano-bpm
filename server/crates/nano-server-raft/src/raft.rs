@@ -102,6 +102,7 @@ mod caller_gate;
 mod capability_activation;
 mod command;
 mod digest_ledger;
+mod first_copy;
 mod halt;
 mod inbound;
 mod install;
@@ -122,6 +123,7 @@ pub use capability_activation::{
 };
 pub use command::*;
 pub use digest_ledger::*;
+pub use first_copy::{LeaderCommit, PartialCopy};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use halt::InstallBarrier;
 pub use halt::{DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV};
@@ -227,10 +229,10 @@ mod snapshot_ptr_format_compat_tests {
 /// The leader commit an AppendEntries proves (#3723): only one Raft accepted
 /// (`Success`/`PartialSuccess`). A rejected request (`HigherVote` from a stale
 /// leader or superseded lineage, or a log `Conflict`) proves nothing.
-fn accepted_leader_commit(
-    leader_commit: Option<u64>,
+fn accepted_leader_commit<T>(
+    leader_commit: Option<T>,
     resp: &crate::raft_net::RaftRpcResponse,
-) -> Option<u64> {
+) -> Option<T> {
     match resp {
         crate::raft_net::RaftRpcResponse::AppendEntries(
             openraft::raft::AppendEntriesResponse::Success
