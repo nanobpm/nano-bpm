@@ -93,7 +93,7 @@ pub use adhoc::{
     ADHOC_COMPLETION_WAIT_CAPABILITY, ADHOC_INNER_INSTANCE_ID_POSTFIX,
 };
 use api::job_activatable;
-pub use api::{ActivatedJob, ColdTopology, NoColdTopology};
+pub use api::{ActivatedJob, ActivationHold, ActivationIdentity, ColdTopology, NoColdTopology};
 use call_activity::MAX_CALL_ACTIVITY_DEPTH;
 use command::{job_backoff_elapsed, PendingCorrelationAck, PendingTimerFire};
 pub use command::{

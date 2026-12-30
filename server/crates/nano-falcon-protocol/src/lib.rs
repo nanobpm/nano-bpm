@@ -2014,6 +2014,21 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         job_lease_token: Option<String>,
     },
+    /// **Intra-cluster only.** A gateway gives up an activation its worker never
+    /// got (#4902); the partition's leader ends the job's lock only while exactly
+    /// this activation holds it. Sent only to a peer that advertises
+    /// [`cluster_join::FEATURE_JOB_ACTIVATION_RELEASE`]. Answered by a
+    /// `CommandResult`.
+    #[serde(rename_all = "camelCase")]
+    ReleaseJobActivation {
+        corr: u64,
+        job_key: String,
+        worker: String,
+        /// The lock deadline the activation was granted (epoch ms).
+        deadline: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
+    },
     /// Forwards a canonical agent CREATE or UPDATE request to its partition leader.
     #[serde(rename_all = "camelCase")]
     ForwardAgentInstance {
@@ -2575,6 +2590,7 @@ impl ClientFrame {
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
             Self::UpdateJob { corr, .. } => *corr,
+            Self::ReleaseJobActivation { corr, .. } => *corr,
             Self::ForwardAgentInstance { corr, .. } => *corr,
             Self::ResolveIncident { corr, .. } => *corr,
             Self::SetVariables { corr, .. } => *corr,
@@ -2686,8 +2702,10 @@ impl ClientFrame {
             | F::ApplyIdentityCommand { .. }
             // A pause or resume.
             | F::ExportingPhase { phase: Some(_), .. } => true,
+            // The gateway's own cleanup.
+            F::ReleaseJobActivation { .. }
             // Copies and follow-ups of committed commands.
-            F::InstallDeployment { .. }
+            | F::InstallDeployment { .. }
             | F::InstallDeploymentIntoPartition { .. }
             | F::InstallDeploymentSlice { .. }
             | F::RouteSubscription { .. }

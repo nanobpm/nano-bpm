@@ -2911,6 +2911,91 @@ fn recover_lease_restores_a_soft_lease_and_holds_redelivery_until_the_deadline()
 }
 
 #[test]
+fn a_soft_activation_is_ended_only_by_its_own_identity() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(linear_with_task()))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance("order"))
+        .unwrap();
+    let job = engine.activate_jobs("payment", "W", 1, 1_000, 0).remove(0);
+    let own = ActivationIdentity {
+        worker: "W".into(),
+        deadline: job.deadline,
+        lease_token: None,
+    };
+    let others = [
+        ActivationIdentity {
+            worker: "other".into(),
+            ..own.clone()
+        },
+        ActivationIdentity {
+            deadline: job.deadline - 1,
+            ..own.clone()
+        },
+        ActivationIdentity {
+            lease_token: Some("old".into()),
+            ..own.clone()
+        },
+    ];
+    for other in &others {
+        assert_eq!(engine.activation_hold(job.key, other), ActivationHold::Gone);
+        assert!(!engine.end_soft_activation(job.key, other, 10));
+    }
+    assert_eq!(engine.activation_hold(job.key, &own), ActivationHold::Soft);
+    assert!(engine.end_soft_activation(job.key, &own, 10));
+    assert_eq!(engine.expire_jobs(10).len(), 1, "the next tick frees it");
+    assert_eq!(engine.activation_hold(job.key, &own), ActivationHold::Gone);
+    assert_eq!(engine.activation_hold(999_999, &own), ActivationHold::Gone);
+}
+
+#[test]
+fn a_leased_activation_is_never_ended_softly() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(linear_with_task()))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance("order"))
+        .unwrap();
+    let key = engine.pending_jobs()[0].key;
+    engine
+        .apply_command_at(
+            Command::activate_jobs_with_options(
+                "payment",
+                "W",
+                1,
+                1_000,
+                0,
+                crate::JobActivationOptions {
+                    with_lease: true,
+                    ..Default::default()
+                },
+            ),
+            0,
+        )
+        .unwrap();
+    let job = &engine.state().jobs[&key];
+    let own = ActivationIdentity {
+        worker: "W".into(),
+        deadline: job.deadline.unwrap(),
+        lease_token: job.lease_token.clone(),
+    };
+    let token_free = ActivationIdentity {
+        lease_token: None,
+        ..own.clone()
+    };
+    assert!(own.lease_token.is_some());
+    assert_eq!(
+        engine.activation_hold(key, &token_free),
+        ActivationHold::Gone
+    );
+    assert_eq!(engine.activation_hold(key, &own), ActivationHold::Durable);
+    assert!(!engine.end_soft_activation(key, &own, 10));
+}
+
+#[test]
 fn recover_lease_is_idempotent_and_respects_an_expired_deadline() {
     let mut engine = Engine::new();
     engine

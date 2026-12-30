@@ -6,6 +6,7 @@
 //! `search/jobs.rs`.
 
 use nano_server_runtime::activation::activate_across;
+use nanobpmn_engine_core::{ActivationHold, ActivationIdentity};
 
 use crate::*;
 
@@ -1590,6 +1591,143 @@ impl ServerImpl {
         commit.wait().await;
         self.signal_jobs_available();
         Ok(())
+    }
+
+    /// Gives up `activation` of `job_key`, which its worker never got (#4902):
+    /// ends the job's lock on the partition's CURRENT leader, so the next expiry
+    /// tick offers it again. `Ok(false)` when that activation no longer holds
+    /// the job; a later activation is never touched, whether or not either of
+    /// them has a lease token.
+    pub(crate) async fn release_job_activation(
+        &self,
+        job_key: Key,
+        activation: ActivationIdentity,
+    ) -> Result<bool, (u16, String)> {
+        use nano_falcon_protocol::cluster_join::FEATURE_JOB_ACTIVATION_RELEASE;
+        let Some(node) = self.route_by_leader(job_key) else {
+            return self.release_job_activation_local(job_key, activation).await;
+        };
+        let link = self.peer_link(node).await?;
+        if !link.supports(FEATURE_JOB_ACTIVATION_RELEASE) {
+            return Err((
+                503,
+                "The partition's leader does not support the release yet.".into(),
+            ));
+        }
+        let response = link
+            .release_job_activation(job_key.to_string(), activation)
+            .await
+            .map_err(|error| (error.http_status(), error.to_string()))?;
+        match response.status {
+            409 => Ok(false),
+            status if is_ok_status(status) => Ok(true),
+            status => Err((status, peer_detail(&response))),
+        }
+    }
+
+    /// [`Self::release_job_activation`] on this node, which must lead the
+    /// partition.
+    ///
+    /// A soft lock is ended in memory only: no other replica has it, so a
+    /// replicated change would be refused by them and diverge the group. A
+    /// durable lock is ended through the log. The activation guard is held from
+    /// the comparison to the apply, so no activation can come in between.
+    pub(crate) async fn release_job_activation_local(
+        &self,
+        job_key: Key,
+        activation: ActivationIdentity,
+    ) -> Result<bool, (u16, String)> {
+        let end_lock = Command::UpdateJob {
+            job_key,
+            retries: None,
+            timeout: Some(0),
+            priority: None,
+            lease_token: activation.lease_token.clone(),
+        };
+        let p = nanobpmn_engine_core::partition_of(job_key);
+        let not_led = || (503, format!("This node does not lead partition {p}."));
+        let handle = self.engine_handle_for(p).ok_or_else(not_led)?;
+        if !self.raft_replicated() {
+            let (released, commit) = handle
+                .with(move |journal| {
+                    Self::end_activation_direct(journal, job_key, &activation, end_lock)
+                })
+                .await
+                .map_err(|e| (500, e.to_string()))?;
+            commit.wait().await;
+            return Ok(released);
+        }
+
+        let part = self.raft.get(p).ok_or_else(not_led)?;
+        let _guard = self
+            .activation_guards
+            .get(p as usize)
+            .ok_or_else(not_led)?
+            .lock()
+            .await;
+        let node_id = self.engine.topology().node_id as u64;
+        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+            return Err(not_led());
+        }
+        let soft = activation.clone();
+        let hold = handle
+            .with(move |journal| {
+                let hold = journal.engine().activation_hold(job_key, &soft);
+                if hold == ActivationHold::Soft {
+                    journal.end_soft_activation(job_key, &soft, now_millis());
+                }
+                hold
+            })
+            .await;
+        match hold {
+            ActivationHold::Gone => return Ok(false),
+            ActivationHold::Soft => return Ok(true),
+            ActivationHold::Durable => {}
+        }
+        // A new leader may not have applied its predecessor's last entries, and
+        // one of them may be a later activation: compare again once it has.
+        tokio::time::timeout(crate::falcon::job_ack_timeout(), part.ensure_linearizable())
+            .await
+            .map_err(|_| (503, "The partition's log did not catch up in time.".into()))?
+            .map_err(|e| (503, e))?;
+        let hold = handle
+            .with(move |journal| journal.engine().activation_hold(job_key, &activation))
+            .await;
+        if hold != ActivationHold::Durable {
+            return Ok(false);
+        }
+        // Awaited to its end under the guard, like `activate_on_raft`.
+        let applied = part
+            .propose_result(end_lock, now_millis())
+            .await
+            .map_err(|e| (503, e.to_string()))?;
+        match applied.error {
+            // The lock ended between the comparison and the apply.
+            Some(_) => Ok(false),
+            None => Ok(true),
+        }
+    }
+
+    /// Compares and ends an activation's lock in ONE engine turn, so no later
+    /// activation can come in between (#4902). Non-Raft only: under Raft a durable
+    /// lock is ended by a proposal (see `release_job_activation_local`).
+    fn end_activation_direct(
+        journal: &mut Journal,
+        job_key: Key,
+        activation: &ActivationIdentity,
+        end_lock: Command,
+    ) -> Result<(bool, Commit), EngineError> {
+        let now = now_millis();
+        match journal.engine().activation_hold(job_key, activation) {
+            ActivationHold::Gone => Ok((false, Commit::ready())),
+            ActivationHold::Soft => Ok((
+                journal.end_soft_activation(job_key, activation, now),
+                Commit::ready(),
+            )),
+            ActivationHold::Durable => journal
+                .apply_command_at(end_lock, now)
+                .map(|(_, commit)| (true, commit)),
+        }
     }
 
     pub(crate) async fn activate_jobs_impl(

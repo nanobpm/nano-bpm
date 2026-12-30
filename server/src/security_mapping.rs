@@ -483,7 +483,8 @@ pub fn falcon_engine_checked(frame: &ClientFrame) -> bool {
         | F::Heartbeat
         | F::QueryUsageMetrics { .. } => false,
         // Intra-cluster control/data plane: never a client command.
-        F::InstallDeployment { .. }
+        F::ReleaseJobActivation { .. }
+        | F::InstallDeployment { .. }
         | F::InstallDeploymentIntoPartition { .. }
         | F::InstallDeploymentSlice { .. }
         | F::RouteSubscription { .. }
@@ -541,9 +542,10 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
             (Action::Work, R::Job)
         }
         F::CompleteJob { .. } | F::FailJob { .. } | F::ThrowError { .. } => (Action::Work, R::Job),
-        F::UpdateJobRetries { .. } | F::UpdateJobTimeout { .. } | F::UpdateJob { .. } => {
-            (Action::Update, R::Job)
-        }
+        F::UpdateJobRetries { .. }
+        | F::UpdateJobTimeout { .. }
+        | F::UpdateJob { .. }
+        | F::ReleaseJobActivation { .. } => (Action::Update, R::Job),
         F::CreateInstance { .. } | F::ForwardCreate { .. } => {
             (Action::CreateProcessInstance, R::ProcessInstance)
         }

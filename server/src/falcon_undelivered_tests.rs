@@ -179,6 +179,74 @@ async fn a_job_refused_by_a_gone_connection_is_offered_to_the_next_worker() {
     }
 }
 
+/// Activates the one job for `worker`; returns it as the gateway saw it.
+async fn activated(
+    server: &ServerImpl,
+    worker: &str,
+    lock_ms: u64,
+    with_lease: bool,
+) -> UndeliveredJob {
+    let jobs = server
+        .activate_for_stream_with_lease(JOB_TYPE, worker, 1, lock_ms, None, with_lease)
+        .await;
+    UndeliveredJob::of(jobs.first().expect("the job is available"))
+}
+
+/// The deadline of the job's current lock, on its leader.
+async fn lock_deadline(owner: &ServerImpl, job_key: Key) -> Option<u64> {
+    owner
+        .engine_handle_for(partition_of(job_key))
+        .expect("the owner hosts the partition")
+        .with(move |journal| journal.state().jobs.get(&job_key).and_then(|j| j.deadline))
+        .await
+}
+
+/// A queued job whose lock expired and was taken by the next worker before the
+/// cleanup ran: the late release must not end the new worker's lock, whichever
+/// of the two activations has a lease token.
+#[tokio::test]
+async fn a_late_release_never_ends_a_later_activation() {
+    for (old_lease, new_lease) in [(false, true), (true, false), (false, false), (true, true)] {
+        let server = single_node().await;
+        create(&server).await;
+        let stale = activated(&server, "gone", 1, old_lease).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        server.clock_tick(TickPath::Local, now_millis(), true).await;
+        // A token-free worker is only offered a job without a token, so the
+        // (true, false) case reuses the stale token on a token-free lock.
+        let mut stale = stale;
+        if old_lease && !new_lease {
+            let server = single_node().await;
+            create(&server).await;
+            let current = activated(&server, "next", LOCK_MS, false).await;
+            stale.job_key = current.job_key.clone();
+            assert_kept(&server, stale, &current).await;
+            continue;
+        }
+        // The same worker name: only the activation itself differs.
+        let current = activated(&server, "gone", LOCK_MS, new_lease).await;
+        assert_eq!(stale.job_key, current.job_key);
+        assert_kept(&server, stale, &current).await;
+    }
+}
+
+async fn assert_kept(server: &ServerImpl, stale: UndeliveredJob, current: &UndeliveredJob) {
+    let key: Key = current.job_key.parse().expect("key");
+    release_undelivered_jobs(server, vec![stale]).await;
+    assert_eq!(
+        lock_deadline(server, key).await,
+        Some(current.deadline),
+        "the later activation keeps its whole lock"
+    );
+    release_undelivered_jobs(server, vec![current.clone()]).await;
+    assert!(
+        lock_deadline(server, key)
+            .await
+            .is_some_and(|d| d < current.deadline),
+        "its own release does end it"
+    );
+}
+
 /// The same for a job of a partition led by ANOTHER node: the gateway whose
 /// worker went away must give the lease back to the partition's leader.
 #[tokio::test]
@@ -253,12 +321,73 @@ async fn a_peers_job_refused_by_a_gone_connection_is_offered_to_the_next_worker(
             offered_to_another(owner, TickPath::Raft, with_lease, instance).await,
             "with_lease={with_lease}: the job stayed leased to a worker that never got it"
         );
+        assert_release_reaches_the_log_only_if_durable(owner, gateway, instance, with_lease).await;
     }
+}
+
+/// Followers never saw a soft lock, so they would refuse a replicated change to
+/// it that the leader accepts, and the replicas would diverge. Releases the
+/// current activation (by "next") and compares the partition's log.
+async fn assert_release_reaches_the_log_only_if_durable(
+    owner: &ServerImpl,
+    follower: &ServerImpl,
+    instance: Key,
+    with_lease: bool,
+) {
+    let p = partition_of(instance);
+    let (key, activation) = owner
+        .engine_handle_for(p)
+        .expect("the owner hosts the partition")
+        .with(move |journal| {
+            let state = journal.state();
+            let job = state
+                .jobs
+                .values()
+                .find(|job| job.instance_key == instance)
+                .expect("the job");
+            (
+                job.key,
+                nanobpmn_engine_core::ActivationIdentity {
+                    worker: job.worker.clone().expect("worker"),
+                    deadline: job.deadline.expect("locked"),
+                    lease_token: job.lease_token.clone(),
+                },
+            )
+        })
+        .await;
+    let part = owner.raft.get(p).expect("the owner hosts the partition");
+    let last_log = || part.raft.metrics().borrow().last_log_index;
+    // Nothing else writes to this partition: the test drives every tick itself.
+    let before = last_log();
+    assert_eq!(
+        owner.release_job_activation(key, activation).await,
+        Ok(true)
+    );
+    if !with_lease {
+        assert_eq!(last_log(), before, "a soft lock is never ended in the log");
+        return;
+    }
+    assert!(last_log() > before, "a durable lock is ended in the log");
+    let ended = lock_deadline(owner, key).await;
+    let applied = std::time::Instant::now() + Duration::from_secs(10);
+    while lock_deadline(follower, key).await != ended {
+        assert!(
+            std::time::Instant::now() < applied,
+            "the follower ends the same lock"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(part.divergence().is_none());
 }
 
 /// A job frame as the dispatcher queues it.
 fn job_frame(key: u64) -> ServerFrame {
-    let job = serde_json::json!({"jobKey": key.to_string(), FENCE: format!("fence-{key}")});
+    let job = serde_json::json!({
+        "jobKey": key.to_string(),
+        "worker": "gone",
+        "deadline": LOCK_MS,
+        FENCE: format!("fence-{key}"),
+    });
     ServerFrame::Job {
         job: serde_json::value::to_raw_value(&job).expect("raw job"),
     }
@@ -266,11 +395,11 @@ fn job_frame(key: u64) -> ServerFrame {
 
 const FENCE: &str = "jobLeaseToken";
 
-/// Jobs accepted into the outbound buffer but never written are undelivered
-/// too: the one whose write is cut off and the ones queued behind it.
+/// Jobs still queued when the writer stops are undelivered too. The one whose
+/// write is cut off is not: the sink took it, so the worker may have it.
 #[tokio::test(start_paused = true)]
-async fn the_writer_hands_back_the_jobs_it_did_not_write() {
-    // The peer stops reading at job 2. Keyed on the job, not on a frame count:
+async fn the_writer_hands_back_only_the_jobs_still_queued() {
+    // The sink accepts job 2 and stalls flushing it. Keyed on the job, not on a frame count:
     // the writer's first heartbeat may go out before, between or after them.
     let sink = Box::pin(futures_util::sink::unfold(
         (),
@@ -300,7 +429,11 @@ async fn the_writer_hands_back_the_jobs_it_did_not_write() {
     gone.send_replace(true);
     let undelivered = writer.await.expect("writer");
     let keys: Vec<&str> = undelivered.iter().map(|j| j.job_key.as_str()).collect();
-    assert_eq!(keys, ["2", "3"], "job 1 was written, 2 and 3 were not");
-    assert_eq!(undelivered[0].job_lease_token.as_deref(), Some("fence-2"));
+    assert_eq!(
+        keys,
+        ["3"],
+        "the worker may have job 2, so it keeps its lease"
+    );
+    assert_eq!(undelivered[0].job_lease_token.as_deref(), Some("fence-3"));
     assert!(tx.is_closed(), "a later push is refused, not lost");
 }

@@ -655,6 +655,49 @@ impl Engine {
         false
     }
 
+    /// Whether `job_key` is still locked by exactly `activation`, and if so how
+    /// that lock has to be ended (#4902). A lock that expired, was settled or
+    /// was taken by a later activation is [`ActivationHold::Gone`].
+    pub fn activation_hold(&self, job_key: Key, activation: &ActivationIdentity) -> ActivationHold {
+        let held = self.state.jobs.get(&job_key).is_some_and(|job| {
+            job.state == state::JobState::Activated
+                && job.deadline == Some(activation.deadline)
+                && job.lease_token.as_deref().filter(|t| !t.is_empty())
+                    == activation.lease_token.as_deref().filter(|t| !t.is_empty())
+                // A lock restored from a digest without a worker has none to compare.
+                && job
+                    .attribution_worker()
+                    .is_none_or(|worker| worker == activation.worker)
+        });
+        match (held, self.job_requires_durable_activation(job_key)) {
+            (false, _) => ActivationHold::Gone,
+            (true, true) => ActivationHold::Durable,
+            (true, false) => ActivationHold::Soft,
+        }
+    }
+
+    /// Ends the leader-local lock `activation` holds on `job_key` at `now`; the
+    /// next expiry tick makes the job available. Returns whether it did.
+    ///
+    /// Like [`Self::recover_lease`] this only touches soft state and emits
+    /// nothing: no replica but this one knows the lock. A durable lock is left
+    /// alone, because it must be ended through the log.
+    pub fn end_soft_activation(
+        &mut self,
+        job_key: Key,
+        activation: &ActivationIdentity,
+        now: u64,
+    ) -> bool {
+        if self.activation_hold(job_key, activation) != ActivationHold::Soft {
+            return false;
+        }
+        let Some(job) = self.state.jobs.get_mut(&job_key) else {
+            return false;
+        };
+        job.deadline = Some(now.min(activation.deadline));
+        true
+    }
+
     /// Whether this job's element supports agent registration, using the same
     /// model eligibility check as CREATE. Hosts use this to keep agent activation
     /// context durable even when no lease token is requested.
@@ -1294,6 +1337,27 @@ impl ColdTopology for NoColdTopology {
     fn children_of(&self, _parent: Key) -> Vec<Key> {
         Vec::new()
     }
+}
+
+/// What tells one activation of a job from another, with or without a lease
+/// token: once a lock's deadline has passed, a later activation has a later
+/// deadline, even for the same worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivationIdentity {
+    pub worker: String,
+    pub deadline: u64,
+    pub lease_token: Option<String>,
+}
+
+/// How an activation still holds its job (see [`Engine::activation_hold`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationHold {
+    /// It does not: the lock ended, or a later activation has the job.
+    Gone,
+    /// By a lock only this engine knows; it must never be ended through the log.
+    Soft,
+    /// By a lock every replica applied; it must be ended through the log.
+    Durable,
 }
 
 /// A job handed to a worker by [`Engine::activate_jobs`]: everything the worker

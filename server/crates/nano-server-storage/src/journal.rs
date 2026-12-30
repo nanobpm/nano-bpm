@@ -7632,6 +7632,18 @@ impl Journal {
         self.engine.activated_leases()
     }
 
+    /// Ends the soft lock `activation` holds on `job_key` (#4902). Journals
+    /// nothing. See [`Engine::end_soft_activation`].
+    pub fn end_soft_activation(
+        &mut self,
+        job_key: u64,
+        activation: &nanobpmn_engine_core::ActivationIdentity,
+        now: u64,
+    ) -> bool {
+        // A fenced journal (#2447) is out of service.
+        self.admit_write().is_ok() && self.engine.end_soft_activation(job_key, activation, now)
+    }
+
     /// Recovers a soft activation lease from a digest on the underlying engine
     /// (Created → Activated until `deadline`). Soft state only — journals nothing.
     /// See [`Engine::recover_lease`].

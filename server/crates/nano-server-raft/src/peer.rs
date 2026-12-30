@@ -2103,6 +2103,26 @@ impl PeerLink {
         .await
     }
 
+    /// Gives up an undelivered activation on the leader of the job's partition
+    /// (#4902). The caller checks that the link supports
+    /// [`FEATURE_JOB_ACTIVATION_RELEASE`](nano_falcon_protocol::cluster_join::FEATURE_JOB_ACTIVATION_RELEASE).
+    pub async fn release_job_activation(
+        &self,
+        job_key: String,
+        activation: nanobpmn_engine_core::ActivationIdentity,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(fast_forward_timeout(), |corr| {
+            ClientFrame::ReleaseJobActivation {
+                corr,
+                job_key,
+                worker: activation.worker,
+                deadline: activation.deadline,
+                lease_token: activation.lease_token,
+            }
+        })
+        .await
+    }
+
     pub async fn forward_agent_instance(
         &self,
         agent_instance_key: Option<String>,

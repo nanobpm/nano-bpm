@@ -1267,9 +1267,11 @@ async fn handle_socket(
 /// errors. When a frame drains and the dispatcher had stalled on a full buffer
 /// (`wants_redispatch`), wakes it so re-dispatch is push-driven, not tick-driven.
 ///
-/// Returns the jobs it accepted but did not write: they are leased to a worker
-/// that never got them, so the caller must give them up (#4902). A push after
-/// the return fails, so the dispatcher sees that job as undelivered itself.
+/// Returns the jobs still queued when it stopped: they are leased to a worker
+/// that never got them, so the caller must give them up (#4902). The job whose
+/// write failed or was cut off is NOT among them: the worker may have received
+/// it, so it keeps its lease. A push after the return fails, so the dispatcher
+/// sees that job as undelivered itself.
 async fn writer_task<S>(
     wants_redispatch: Arc<AtomicBool>,
     mut sink: S,
@@ -1283,17 +1285,13 @@ where
     // Race the WHOLE drain loop (including a send blocked on a peer that
     // stopped reading) against the connection's unregistration, so a revoked
     // or reaped connection stops writing at once (#2706).
-    let mut writing = None;
     let drained = tokio::select! {
-        () = drain_outbound(&wants_redispatch, &mut sink, &mut rx, &mut writing, &dispatch_wake) => true,
+        () = drain_outbound(&wants_redispatch, &mut sink, &mut rx, &dispatch_wake) => true,
         _ = disconnected.wait_for(|gone| *gone) => false,
     };
     // Refuse further frames first, so none is accepted behind the sweep.
     rx.close();
-    let mut undelivered: Vec<UndeliveredJob> = writing
-        .iter()
-        .filter_map(UndeliveredJob::of_frame)
-        .collect();
+    let mut undelivered = Vec::new();
     // `recv`, not `try_recv`: after `close` it also waits for the frames of
     // permits reserved before it, and ends once the queue is empty.
     while let Some(frame) = rx.recv().await {
@@ -1309,8 +1307,6 @@ async fn drain_outbound<S>(
     wants_redispatch: &AtomicBool,
     sink: &mut S,
     rx: &mut mpsc::Receiver<ServerFrame>,
-    // The frame being written; still set when the write failed or was cut off.
-    writing: &mut Option<ServerFrame>,
     dispatch_wake: &Notify,
 ) where
     S: futures_util::Sink<Message> + Unpin,
@@ -1329,11 +1325,9 @@ async fn drain_outbound<S>(
             Ok(json) => json,
             Err(_) => continue,
         };
-        *writing = Some(frame);
         if sink.send(Message::text(json)).await.is_err() {
             break;
         }
-        *writing = None;
         // A slot just freed on the outbound buffer. If the dispatcher skipped this
         // connection because the buffer was full, wake it to retry now.
         if wants_redispatch.swap(false, Ordering::Relaxed) {
@@ -1860,6 +1854,7 @@ async fn handle_client_frame_body(
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
         ClientFrame::UpdateJob { .. } => "update_job",
+        ClientFrame::ReleaseJobActivation { .. } => "release_job_activation",
         ClientFrame::ForwardAgentInstance { .. } => "forward_agent_instance",
         ClientFrame::ResolveIncident { .. } => "resolve_incident",
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
@@ -3711,6 +3706,40 @@ async fn handle_client_frame_body(
                 conn.send(ServerFrame::CommandResult { corr, status, body });
             });
         }
+        ClientFrame::ReleaseJobActivation {
+            corr,
+            job_key,
+            worker,
+            deadline,
+            lease_token,
+        } => {
+            let server = server.clone();
+            let conn = conn.clone();
+            let activation = nanobpmn_engine_core::ActivationIdentity {
+                worker,
+                deadline,
+                lease_token,
+            };
+            // The gateway's own action: no caller to attribute it to. Never
+            // forwarded again; the sender routed it to the leader it knows.
+            nano_server_raft::caller::spawn(nano_server_raft::caller::scope(None, async move {
+                let outcome = match job_key.parse() {
+                    Ok(key) => {
+                        nano_server_raft::caller::operator_origin(
+                            server.release_job_activation_local(key, activation),
+                        )
+                        .await
+                    }
+                    Err(_) => Err((400, "Invalid job key".into())),
+                };
+                let (status, body) = match outcome {
+                    Ok(true) => (204, None),
+                    Ok(false) => (409, None),
+                    Err((status, detail)) => (status, Some(Value::String(detail))),
+                };
+                conn.send(ServerFrame::CommandResult { corr, status, body });
+            }));
+        }
         ClientFrame::ForwardAgentInstance {
             corr,
             agent_instance_key,
@@ -4862,8 +4891,9 @@ fn send_job<T: serde::Serialize>(conn: &Connection, job: &T) -> bool {
 #[serde(rename_all = "camelCase")]
 struct UndeliveredJob {
     job_key: String,
-    /// The fence of THIS activation, for a leased subscription: a later
-    /// activation of the job is never touched.
+    // What identifies THIS activation: a later one of the job is never touched.
+    worker: String,
+    deadline: u64,
     #[serde(default)]
     job_lease_token: Option<String>,
 }
@@ -4872,6 +4902,8 @@ impl UndeliveredJob {
     fn of(job: &nanobpm_gateway_rest::models::ActivatedJobResult) -> Self {
         Self {
             job_key: job.job_key.0.clone(),
+            worker: job.worker.clone(),
+            deadline: u64::try_from(job.deadline).unwrap_or_default(),
             job_lease_token: match &job.job_lease_token {
                 nanobpm_gateway_rest::types::Nullable::Present(fence) => Some(fence.clone()),
                 nanobpm_gateway_rest::types::Nullable::Null => None,
@@ -4895,27 +4927,29 @@ impl UndeliveredJob {
 /// a peer's job and after a takeover. A refused release (the partition has no
 /// leader right now) leaves the job to its lock timeout.
 async fn release_undelivered_jobs(server: &ServerImpl, jobs: Vec<UndeliveredJob>) {
-    let changes = crate::rest::JobChanges {
-        timeout: Some(0),
-        ..Default::default()
-    };
     for job in jobs {
         let Ok(key) = job.job_key.parse::<u64>() else {
             continue;
         };
+        let activation = nanobpmn_engine_core::ActivationIdentity {
+            worker: job.worker,
+            deadline: job.deadline,
+            lease_token: job.job_lease_token,
+        };
         // The server's own action, not the worker's: no caller to authorize.
         let released = nano_server_raft::caller::scope(
             None,
-            nano_server_raft::caller::operator_origin(server.update_job_core(
-                key,
-                changes,
-                None,
-                job.job_lease_token,
-            )),
+            nano_server_raft::caller::operator_origin(
+                server.release_job_activation(key, activation),
+            ),
         )
         .await;
         match released {
-            Ok(()) => tracing::debug!(job_key = key, "falcon: released an undelivered job"),
+            Ok(true) => tracing::debug!(job_key = key, "falcon: released an undelivered job"),
+            Ok(false) => tracing::debug!(
+                job_key = key,
+                "falcon: an undelivered job was no longer held by its activation"
+            ),
             Err((status, detail)) => tracing::warn!(
                 job_key = key,
                 status,
