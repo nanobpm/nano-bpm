@@ -15597,6 +15597,7 @@ async fn topology_reports_every_node_and_its_partitions() {
     // owns partitions 0 & 2 and node 1 owns 1 & 3. The topology response must
     // surface BOTH brokers, each listing only its own partitions (1-based).
     let node0 = clustered_node(0);
+    node0.assume_peers_follow_placement();
     use apis::cluster::GetTopologyResponse as Resp;
     let t = match node0.get_topology_impl().await.unwrap() {
         Resp::Status200_ObtainsTheCurrentTopologyOfTheClusterTheGatewayIsPartOf(t) => t,
@@ -15672,6 +15673,7 @@ async fn topology_reports_replication_factor_and_follower_roles() {
         .map(|p| Journal::in_memory_partition(*p))
         .collect();
     let node0 = build_server_in_memory(journals, topology);
+    node0.assume_peers_follow_placement();
 
     use apis::cluster::GetTopologyResponse as Resp;
     let t = match node0.get_topology_impl().await.unwrap() {
