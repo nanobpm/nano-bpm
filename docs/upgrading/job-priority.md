@@ -33,7 +33,9 @@ The full behaviour is in
 
 A partition switches to the new rules once every member supports
 `job-priority-v1`, through the one-way latch described in
-[cluster version 23](cluster-version-23.md). Until then:
+[cluster version 23](cluster-version-23.md). The command that carries the switch
+still follows the old rules, so the first job created after the upgrade can get
+50. Until the switch:
 
 - jobs get the priority the previous release would give them;
 - a request to change a job's priority is refused with `503` (retry it after the
