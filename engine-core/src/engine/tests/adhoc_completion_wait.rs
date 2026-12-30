@@ -304,7 +304,7 @@ fn agent(extra: &str) -> String {
 
 /// Migrates the instance to a new process with this container and tools,
 /// mapping the container and `tools` onto themselves.
-fn migrate_host(run: &mut Run, host: &str, inner: &str, tools: &[&str]) {
+pub(super) fn migrate_host(run: &mut Run, host: &str, inner: &str, tools: &[&str]) {
     let target = run
         .apply(Command::DeployProcess(model("p2", host, inner, "")))
         .iter()
