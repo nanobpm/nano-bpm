@@ -25361,6 +25361,7 @@ impl ServerImpl {
                         log_dir,
                     )
                     .await
+                    .map(crate::raft::HeldPartition::from)
                 };
                 match hosted {
                     Ok(part) => {
@@ -25376,7 +25377,7 @@ impl ServerImpl {
                         {
                             refuse_to_start(&e);
                         }
-                        server.publish_booted_core(p, Arc::new(part)).await;
+                        server.publish_booted_core(p, part).await;
                         tracing::info!(
                             "raft: node {} hosting a member for partition {p}",
                             topology.node_id
@@ -25473,6 +25474,7 @@ impl ServerImpl {
                             transport.clone(),
                         )
                         .await
+                        .map(crate::raft::HeldPartition::from)
                     } else {
                         // #2241/#2284: resuming the owner's on-disk lineage takes
                         // the same legacy cutover as the non-deferred loop.
@@ -25483,7 +25485,7 @@ impl ServerImpl {
                     };
                     match hosted {
                         Ok(part) => {
-                            server.publish_booted_core(p, Arc::new(part)).await;
+                            server.publish_booted_core(p, part).await;
                             tracing::info!(
                                 "raft: node {} hosting owned partition {p} ({})",
                                 topology.node_id,
@@ -45835,7 +45837,7 @@ async fn host_legacy_partition_owner(
     transport: Arc<dyn crate::raft_net::RaftTransport>,
     dir: PathBuf,
     deploy_source: Option<(u64, DeepthiHandle)>,
-) -> anyhow::Result<crate::raft::RaftPartition> {
+) -> anyhow::Result<crate::raft::HeldPartition> {
     let seed_target = engine.clone();
     let part = crate::raft::RaftPartition::bootstrap_member_held(
         node_id,

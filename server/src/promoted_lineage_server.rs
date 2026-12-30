@@ -161,7 +161,14 @@ impl ServerImpl {
             .await
         {
             Ok(part) => {
-                self.publish_booted_core(p, part).await;
+                if self.publish_booted_core(p, part).await.is_suspended() {
+                    tracing::warn!(
+                        "observer promotion: node {me} does not resume its promoted \
+                         lineage of partition {p} (epoch {epoch}): a peer's promotion is \
+                         not recorded yet (#4312)"
+                    );
+                    return;
+                }
                 tracing::warn!(
                     "observer promotion: node {} resumed its promoted lineage of \
                      partition {p} (epoch {epoch}) as sole voter (#3703)",
@@ -438,7 +445,7 @@ impl ServerImpl {
         epoch: u64,
         engine: DeepthiHandle,
         transport: Arc<dyn crate::raft_net::RaftTransport>,
-    ) -> Result<Arc<crate::raft::RaftPartition>, String> {
+    ) -> Result<crate::raft::HeldPartition, String> {
         let me = u64::from(self.engine.topology().node_id);
         let dir = self
             .raft_member_dir(p)
@@ -450,7 +457,7 @@ impl ServerImpl {
         // it is visible only in that state: `required_features_for` gates
         // AppendEntries by their payload, never an InstallSnapshot. Nothing
         // is sent to a peer until the recovered requirements are latched
-        // below and the lineage is validated.
+        // below, the lineage is validated and the caller publishes it.
         let part =
             crate::raft::RaftPartition::bootstrap_member_held(me, p, engine, transport, Some(dir))
                 .await
@@ -469,7 +476,7 @@ impl ServerImpl {
             return Err(e);
         }
         // Latch every requirement the restored state carries (fail closed on
-        // an unknown answer), then release replication.
+        // an unknown answer) before the publication releases replication.
         if self.required_cluster_features().await.is_none() {
             part.raft.shutdown().await.ok();
             return Err(format!(
@@ -477,13 +484,7 @@ impl ServerImpl {
                  replicating the promoted lineage (#4229)"
             ));
         }
-        if let Err(e) = part.release_outbound().await {
-            part.raft.shutdown().await.ok();
-            return Err(format!(
-                "partition {p}: cannot release the promoted lineage's replication: {e}"
-            ));
-        }
-        Ok(Arc::new(part))
+        Ok(part)
     }
 
     /// Restores the completed-promotion record of a resumed manual observer
@@ -843,21 +844,20 @@ impl ServerImpl {
     /// left a peer's adoption pending (#4312). Checked after the insert: an
     /// adoption marked later finds the core in the registry and suspends it
     /// itself.
-    pub(crate) async fn publish_booted_core(&self, p: u64, part: Arc<crate::raft::RaftPartition>) {
-        self.install_member(part.clone());
-        self.open_or_suspend_booted_core(p, &part).await;
-    }
-
-    /// The second half of [`Self::publish_booted_core`], for a core already in
-    /// the registry.
-    async fn open_or_suspend_booted_core(&self, p: u64, part: &crate::raft::RaftPartition) {
-        if self.peer_adoption_pending(p) {
-            if let Err(e) = part.suspend().await {
-                tracing::error!(partition = p, "raft: {e} (#4312)");
-            }
-        } else if let Err(e) = part.release_outbound().await {
-            tracing::warn!("raft: releasing partition {p} replication: {e} (#2241)");
-        }
+    ///
+    /// The only way to register a [`HeldPartition`](crate::raft::HeldPartition).
+    /// The caller checks the returned core for a suspension before it treats
+    /// the partition as led.
+    pub(crate) async fn publish_booted_core(
+        &self,
+        p: u64,
+        part: crate::raft::HeldPartition,
+    ) -> Arc<crate::raft::RaftPartition> {
+        part.publish(
+            |part| self.install_member(part),
+            || self.peer_adoption_pending(p),
+        )
+        .await
     }
 
     /// The adoption token an installer passes to `install_raft_group` for
@@ -1694,7 +1694,7 @@ impl ServerImpl {
         // retirement ([`Self::release_adoption_pin_locked`]).
         self.install_recovered_receiver(p, part.clone(), adopted.epoch, adopted.leader);
         // #4312: a mark the install kept is a newer adoption's.
-        self.open_or_suspend_booted_core(p, &part).await;
+        part.open_or_suspend(self.peer_adoption_pending(p)).await;
         tracing::warn!(
             "node {me} hosts partition {p} as a receiver of node {}'s lineage (epoch \
              {}) it adopted before the restart; it does not resume its old voting \
@@ -1816,9 +1816,10 @@ pub(crate) fn membership_provably_committed(
 }
 
 /// Whether `part` is a live core whose committed membership names `me` the
-/// sole voter (the leader-durable sole-voter election, #4280).
+/// sole voter (the leader-durable sole-voter election, #4280). A suspended
+/// core never is, even while it still stops (#4312).
 pub(crate) fn is_live_sole_voter(part: &crate::raft::RaftPartition, me: u64) -> bool {
-    if part.is_shutdown() {
+    if part.is_suspended() || part.is_shutdown() {
         return false;
     }
     let metrics = part.raft.metrics();

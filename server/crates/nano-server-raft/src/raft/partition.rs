@@ -35,6 +35,47 @@ pub(super) enum BootGate {
     RefuseDivergedSnapshotLineage,
 }
 
+/// A member that was built but not published, so its outbound replication may
+/// still be held (#2241, [`RaftPartition::bootstrap_member_held`]). A held
+/// leader acknowledges writes that never reach its learners, so the member
+/// cannot be taken out of this type: [`publish`](Self::publish) registers it
+/// and settles its replication in one step (#4312 review). Built from a plain
+/// member too, for a caller that hosts either.
+#[must_use = "an unpublished member replicates nothing"]
+pub struct HeldPartition(RaftPartition);
+
+impl From<RaftPartition> for HeldPartition {
+    fn from(part: RaftPartition) -> Self {
+        Self(part)
+    }
+}
+
+impl std::ops::Deref for HeldPartition {
+    type Target = RaftPartition;
+
+    fn deref(&self) -> &RaftPartition {
+        &self.0
+    }
+}
+
+impl HeldPartition {
+    /// Registers the member through `register`, then opens its replication, or
+    /// [suspends](RaftPartition::suspend) it when `must_suspend`. That is
+    /// asked after the registration: whoever decides later to suspend the
+    /// partition's member finds this one registered.
+    pub async fn publish(
+        self,
+        register: impl FnOnce(Arc<RaftPartition>),
+        must_suspend: impl FnOnce() -> bool,
+    ) -> Arc<RaftPartition> {
+        let part = Arc::new(self.0);
+        register(part.clone());
+        let suspend = must_suspend();
+        part.open_or_suspend(suspend).await;
+        part
+    }
+}
+
 /// A Raft-managed partition: the openraft instance plus handles to its stores.
 pub struct RaftPartition {
     pub raft: openraft::Raft<RaftConfig>,
@@ -558,14 +599,16 @@ impl RaftPartition {
     /// and purged) but sends no RPC to any peer until
     /// [`release_outbound`](Self::release_outbound). Used for a legacy
     /// partition-0 owner, whose restored leader would otherwise start shipping
-    /// its legacy log to a resyncing replica before it is compacted.
+    /// its legacy log to a resyncing replica before it is compacted. The
+    /// result is a [`HeldPartition`]: only publishing it yields a member the
+    /// node can register.
     pub async fn bootstrap_member_held(
         node_id: NodeId,
         partition_id: u64,
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
         log_dir: Option<std::path::PathBuf>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<HeldPartition> {
         Self::bootstrap_member_inner(
             node_id,
             partition_id,
@@ -575,6 +618,22 @@ impl RaftPartition {
             BootGate::RefuseDivergedHeld,
         )
         .await
+        .map(HeldPartition)
+    }
+
+    /// Settles a member that has just been registered (#4312): suspends it
+    /// when `suspend`, else opens its replication. A failure is logged: a
+    /// suspended member stays latched, and a released one whose core is gone
+    /// is left to shutdown recovery.
+    pub async fn open_or_suspend(&self, suspend: bool) {
+        let partition = self.partition_id;
+        if suspend {
+            if let Err(e) = self.suspend().await {
+                tracing::error!(partition, "raft: {e} (#4312)");
+            }
+        } else if let Err(e) = self.release_outbound().await {
+            tracing::warn!("raft: releasing partition {partition} replication: {e} (#2241)");
+        }
     }
 
     /// Opens a member booted by

@@ -553,6 +553,29 @@ async fn boot_observer_cluster(
     Vec<String>,
     Vec<tokio::task::JoinHandle<()>>,
 ) {
+    let (nodes, peers, handles) = serve_observer_cluster(mode).await;
+    tokio::join!(
+        nodes[0].raft_bootstrap(),
+        nodes[1].raft_bootstrap(),
+        nodes[2].raft_bootstrap(),
+        nodes[3].raft_bootstrap()
+    );
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    (nodes, peers, handles)
+}
+
+/// The nodes of [`boot_observer_cluster`], serving their peers but before
+/// their Raft bootstrap: none hosts a core yet.
+async fn serve_observer_cluster(
+    mode: ReplicationMode,
+) -> (
+    Vec<ServerImpl>,
+    Vec<String>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
     for i in 0..4u32 {
@@ -597,16 +620,6 @@ async fn boot_observer_cluster(
             axum::serve(listener, app).await.ok();
         }));
     }
-    tokio::join!(
-        nodes[0].raft_bootstrap(),
-        nodes[1].raft_bootstrap(),
-        nodes[2].raft_bootstrap(),
-        nodes[3].raft_bootstrap()
-    );
-    assert!(
-        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
-        "every partition elects a leader"
-    );
     (nodes, peers, handles)
 }
 
@@ -3217,6 +3230,8 @@ async fn resumed_promoted_lineage_sends_nothing_until_its_requirements_are_latch
     );
 
     let part = hosted.expect("the lineage is hosted");
+    assert!(!part.outbound_released(), "held until published");
+    let part = restarted.publish_booted_core(P, part).await;
     assert!(restarted.peers.requires_feature(LC));
     assert!(
         eventually(|| sent
@@ -4305,12 +4320,20 @@ async fn a_core_booted_into_a_pending_adoption_is_suspended() {
     let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
     let node = &nodes[1];
     let p = followed_partition(node);
-    let part = node.raft_registry().get(p).expect("hosted");
-    node.publish_booted_core(p, part.clone()).await;
-    assert!(!part.is_suspended(), "no adoption is pending");
-    mark_adoption_pending(node, p);
-    node.publish_booted_core(p, part.clone()).await;
-    assert!(part.is_suspended());
+    for pending in [false, true] {
+        let old = node.raft_registry().get(p).expect("hosted");
+        old.raft.shutdown().await.ok();
+        if pending {
+            mark_adoption_pending(node, p);
+        }
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(p), 0, None);
+        let transport = node.raft_transport();
+        let booted = crate::raft::RaftPartition::bootstrap_member(1, p, engine, transport, None)
+            .await
+            .expect("booted");
+        let part = node.publish_booted_core(p, booted.into()).await;
+        assert_eq!(part.is_suspended(), pending);
+    }
     shutdown_cluster(&nodes, handles).await;
 }
 
@@ -4329,6 +4352,18 @@ fn mark_adoption_pending(node: &ServerImpl, p: u64) {
 /// the group's leader, then stops the core. `snapshot` also publishes a durable
 /// snapshot, which is what makes the directory a seeded hand-off target.
 async fn write_leader_log(me: u64, p: u64, dir: &std::path::Path, snapshot: bool) {
+    write_leader_log_with_learner(me, p, dir, snapshot, None).await;
+}
+
+/// [`write_leader_log`] whose membership also names `learner`, so the resumed
+/// leader has a peer to replicate to.
+async fn write_leader_log_with_learner(
+    me: u64,
+    p: u64,
+    dir: &std::path::Path,
+    snapshot: bool,
+    learner: Option<u64>,
+) {
     let part = crate::raft::RaftPartition::bootstrap_member(
         me,
         p,
@@ -4345,6 +4380,11 @@ async fn write_leader_log(me: u64, p: u64, dir: &std::path::Path, snapshot: bool
             .await
             .expect("raft core running")
     );
+    if let Some(learner) = learner {
+        part.add_learner(learner, openraft::BasicNode::new("learner"))
+            .await
+            .expect("the learner joins");
+    }
     if snapshot {
         part.compact_to_applied(30_000).await.expect("snapshot");
     }
@@ -4377,18 +4417,16 @@ async fn a_legacy_owner_core_replicates_only_once_published() {
         let root = tempfile::tempdir().expect("tempdir");
         let dir = root.path().join(format!("p{p}"));
         write_leader_log(1, p, &dir, false).await;
-        let part = Arc::new(
-            crate::host_legacy_partition_owner(
-                1,
-                p,
-                DeepthiHandle::spawn(Journal::in_memory_partition(p), 0, None),
-                Arc::new(crate::raft_net::LocalCluster::default()),
-                dir,
-                None,
-            )
-            .await
-            .expect("hosted"),
-        );
+        let part = crate::host_legacy_partition_owner(
+            1,
+            p,
+            DeepthiHandle::spawn(Journal::in_memory_partition(p), 0, None),
+            Arc::new(crate::raft_net::LocalCluster::default()),
+            dir,
+            None,
+        )
+        .await
+        .expect("hosted");
         assert!(!part.outbound_released(), "held until published");
         if let Some(old) = node.raft_registry().get(p) {
             old.raft.shutdown().await.ok();
@@ -4396,7 +4434,7 @@ async fn a_legacy_owner_core_replicates_only_once_published() {
         if pending {
             mark_adoption_pending(node, p);
         }
-        node.publish_booted_core(p, part.clone()).await;
+        let part = node.publish_booted_core(p, part).await;
         assert_eq!(part.is_suspended(), pending);
         assert_eq!(part.outbound_released(), !pending);
         part.raft.shutdown().await.ok();
@@ -7007,3 +7045,6 @@ fn the_suspension_gate_is_the_last_step_before_a_raft_answer() {
 
 #[path = "observer_rf3_adoption_failure_matrix.rs"]
 mod adoption_failure_matrix;
+
+#[path = "observer_rf3_gated_legacy_log.rs"]
+mod gated_legacy_log;
