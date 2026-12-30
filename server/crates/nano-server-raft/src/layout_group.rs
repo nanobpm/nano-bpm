@@ -78,7 +78,9 @@ use crate::raft_net::{
 
 mod store;
 
-pub use store::{LAYOUT_FILE, LayoutStore};
+pub use store::{
+    DEBUG_LAYOUT_PARKED_LINE, DEBUG_PARK_LAYOUT_ENV, LAYOUT_FILE, LAYOUT_MILESTONES, LayoutStore,
+};
 
 openraft::declare_raft_types!(
     /// The Raft type configuration of the layout group.
