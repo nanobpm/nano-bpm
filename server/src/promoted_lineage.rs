@@ -34,7 +34,8 @@ use nano_server_storage::handover::crash_point;
 #[cfg(test)]
 pub(crate) use nano_server_storage::marker_files::{atomic_staging_path, faults};
 pub(crate) use nano_server_storage::marker_files::{
-    remove_dir_if_present, remove_file_if_present, sync_dir, sync_dir_if_present, write_atomic,
+    remove_dir_if_present, remove_file_durably, remove_file_if_present, sync_dir,
+    sync_dir_if_present, write_atomic,
 };
 
 /// File name of the committed promotion marker under `<data_dir>/raft`.
@@ -143,7 +144,7 @@ fn parse_staging(text: &str) -> Result<Vec<StagedPartition>, String> {
         .collect()
 }
 
-fn staging_path(root: &Path) -> PathBuf {
+pub(crate) fn staging_path(root: &Path) -> PathBuf {
     raft_dir(root).join(STAGING_FILE)
 }
 
@@ -203,7 +204,7 @@ pub(crate) fn begin_staging(root: &Path, partitions: &[StagedPartition]) -> std:
     let staged = stage_locked(root, partitions);
     if staged.is_err() {
         // No marker exists, so this only removes what was just staged.
-        let _ = abort_staging_locked(&guard, root);
+        let _ = abort_staging_locked(&guard, root, |_| {});
     }
     staged
 }
@@ -259,9 +260,7 @@ pub(crate) fn commit_marker_if(
     // not roll the promotion back: `abort_staging` keys on the staging record
     // and so could not invalidate the committed marker, and boot already
     // drops a staging record a committed marker supersedes.
-    if let Err(e) =
-        remove_file_if_present(&staging_path(root)).and_then(|()| sync_dir(&raft_dir(root)))
-    {
+    if let Err(e) = remove_file_durably(&staging_path(root)) {
         tracing::warn!(
             "observer promotion: committed the marker under {} but could not drop the staging \
              record ({e}); it is discarded at the next boot",
@@ -282,21 +281,30 @@ pub(crate) fn commit_marker_if(
 /// this process and the boot after a crash both end here.
 #[cfg(test)]
 pub(crate) fn abort_staging(root: &Path) -> std::io::Result<()> {
-    abort_staging_locked(&marker_lock(), root)
+    abort_staging_locked(&marker_lock(), root, |_| {})
 }
 
 /// [`abort_staging`] under a marker lock the caller already holds. While the
 /// node serves, the caller also holds the in-memory watermark lock, which
-/// serializes every writer of the watermark files.
-pub(crate) fn abort_staging_locked(_guard: &MarkerGuard, root: &Path) -> std::io::Result<()> {
+/// serializes every writer of the watermark files, and lowers the in-memory
+/// watermarks in `on_restored`. That runs once the persisted ones are durably
+/// restored, with the partitions of the record (none when there is no record),
+/// and before the record is dropped: a failure to drop it must not keep the
+/// raised ones in memory, where nothing could lower them once the record is
+/// gone (#4775 review). It does not run when an earlier step fails.
+pub(crate) fn abort_staging_locked(
+    _guard: &MarkerGuard,
+    root: &Path,
+    on_restored: impl FnOnce(&[StagedPartition]),
+) -> std::io::Result<()> {
     let Some(partitions) = read_staging(root)? else {
+        on_restored(&[]);
         return Ok(());
     };
     // Always sync after the idempotent removal, even when the marker is
     // already absent: a retry after an unlink whose sync failed must make
     // the removal durable before any directory is deleted (#3703 review).
-    remove_file_if_present(&marker_path(root))?;
-    sync_dir(&raft_dir(root))?;
+    remove_file_durably(&marker_path(root))?;
     for s in &partitions {
         remove_dir_if_present(&member_dir(root, s.partition))?;
     }
@@ -306,28 +314,26 @@ pub(crate) fn abort_staging_locked(_guard: &MarkerGuard, root: &Path) -> std::io
     // Also after a retry that found the watermarks restored already: they are
     // durable before the record that could restore them again is dropped.
     sync_dir(&raft_dir(root))?;
-    remove_file_if_present(&staging_path(root))?;
-    sync_dir(&raft_dir(root))
+    on_restored(&partitions);
+    remove_file_durably(&staging_path(root))
 }
 
 /// Finishes the discard of an earlier promotion whose rollback failed part-way
 /// in this process (#4775), before a new promotion captures its watermarks:
-/// captured earlier, the raised ones would pass for the originals. Returns the
-/// partitions of the discarded record (empty when there was none), so the
-/// caller lowers the in-memory watermarks too. On an error the record stays and
-/// no promotion may be staged. A committed marker is left alone, with any
+/// captured earlier, the raised ones would pass for the originals. `on_restored`
+/// lowers the in-memory watermarks ([`abort_staging_locked`]). On an error no
+/// promotion may be staged. A committed marker is left alone, with any
 /// record it supersedes. Callers serialize promotions, so a record found here
 /// never belongs to one in flight, and hold the in-memory watermark lock.
 pub(crate) fn finish_discard_locked(
     guard: &MarkerGuard,
     root: &Path,
-) -> std::io::Result<Vec<StagedPartition>> {
+    on_restored: impl FnOnce(&[StagedPartition]),
+) -> std::io::Result<()> {
     if read_marker(root).map_err(std::io::Error::other)?.is_some() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let staged = read_staging(root)?.unwrap_or_default();
-    abort_staging_locked(guard, root)?;
-    Ok(staged)
+    abort_staging_locked(guard, root, on_restored)
 }
 
 /// Restores the persisted formed-epoch watermark of one staged partition when
@@ -406,10 +412,8 @@ pub(crate) fn retire_partition_locked(
         // outlive the marker that supersedes it (#4622): the next boot would
         // take this published promotion for an uncommitted one and lower its
         // watermarks. So it goes first, durably, or the retirement fails.
-        remove_file_if_present(&staging_path(root))?;
-        sync_dir(&raft_dir(root))?;
-        remove_file_if_present(&marker_path(root))?;
-        sync_dir(&raft_dir(root))?;
+        remove_file_durably(&staging_path(root))?;
+        remove_file_durably(&marker_path(root))?;
     } else {
         let bytes = serde_json::to_vec_pretty(&marker).map_err(std::io::Error::other)?;
         write_atomic(&marker_path(root), &bytes)?;
@@ -454,7 +458,7 @@ pub(crate) fn recover_at_boot_locked(
 ) -> Result<Option<PromotionMarker>, String> {
     let marker = read_marker(root)?;
     if marker.is_none() {
-        abort_staging_locked(guard, root).map_err(|e| {
+        abort_staging_locked(guard, root, |_| {}).map_err(|e| {
             format!(
                 "cannot discard an uncommitted observer promotion under {}: {e}",
                 raft_dir(root).display()
@@ -711,7 +715,7 @@ mod tests {
         crash_with_raised_watermarks(root);
         let record = std::fs::read(staging_path(root)).expect("record");
         let retry = |epoch| -> std::io::Result<()> {
-            finish_discard_locked(&marker_lock(), root)?;
+            finish_discard_locked(&marker_lock(), root, |_| {})?;
             let partitions: Vec<_> = (0..4)
                 .map(|partition| StagedPartition {
                     partition,
@@ -755,8 +759,8 @@ mod tests {
         commit_marker(root.path(), &marker(3)).expect("commit");
         faults::clear(&staging);
         assert!(staging.exists(), "the cleanup failed");
-        let discarded = finish_discard_locked(&marker_lock(), root.path()).expect("no-op");
-        assert_eq!(discarded, Vec::new());
+        finish_discard_locked(&marker_lock(), root.path(), |_| panic!("not discarded"))
+            .expect("no-op");
         assert_eq!(read_marker(root.path()), Ok(Some(marker(3))));
         assert!(member_dir(root.path(), 0).exists());
         assert_eq!(watermark(root.path(), 0), Some(7));

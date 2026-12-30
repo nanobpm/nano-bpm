@@ -578,10 +578,10 @@ impl ServerImpl {
         }
         if let Err(e) = self.discard_staged_promotion(undo, root) {
             tracing::error!(
-                "observer promotion: cannot discard the staged lineage: {e}; keeping the raised \
-                 formed epochs. If its marker survived, the next boot resumes that lineage; \
-                 otherwise the next promotion attempt or boot finishes the discard and restores \
-                 them first"
+                "observer promotion: cannot finish discarding the staged lineage: {e}; formed \
+                 epochs not yet restored on disk stay raised. If its marker survived, the next boot resumes \
+                 that lineage; otherwise the next promotion attempt or boot finishes the \
+                 discard and restores them first"
             );
         }
         rolled_back
@@ -595,9 +595,11 @@ impl ServerImpl {
     /// landed, its directory sync failed), and the next boot resumes the
     /// lineage it names only at a matching watermark. So the watermarks are
     /// lowered only once the marker's removal is durable (#4231 review), the
-    /// persisted ones by [`promoted_lineage::abort_staging_locked`]. On a
-    /// failure the in-memory ones stay raised, and the next promotion finishes
-    /// the discard first ([`Self::capture_formed_watermarks`], #4775).
+    /// persisted ones by [`promoted_lineage::abort_staging_locked`], then at
+    /// once the in-memory ones, whether or not the staging record can then be
+    /// dropped (#4775 review). On an earlier failure the in-memory ones stay
+    /// raised. Either way the next promotion finishes the discard first
+    /// ([`Self::capture_formed_watermarks`], #4775).
     fn discard_staged_promotion(
         &self,
         undo: &promoted_lineage::PromotionRollback,
@@ -608,13 +610,18 @@ impl ServerImpl {
             .promotion_formed_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(root) = root {
-            promoted_lineage::abort_staging_locked(&marker_guard, root)?;
+        let mut restore = |_: &[promoted_lineage::StagedPartition]| {
+            for (&p, prior) in &undo.priors {
+                restore_in_memory_watermark(&mut formed, p, prior.in_memory, prior.staged);
+            }
+        };
+        match root {
+            Some(root) => promoted_lineage::abort_staging_locked(&marker_guard, root, restore),
+            None => {
+                restore(&[]);
+                Ok(())
+            }
         }
-        for (&p, prior) in &undo.priors {
-            restore_in_memory_watermark(&mut formed, p, prior.in_memory, prior.staged);
-        }
-        Ok(())
     }
 
     /// Captures the formed-epoch watermark of partitions `0..n` before a
@@ -640,17 +647,18 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(root) = self.observer_promotion_root() {
-            let discarded =
-                promoted_lineage::finish_discard_locked(&marker_guard, &root).map_err(|e| {
-                    ObserverPromotionError::Persist(format!(
-                        "cannot finish discarding an earlier promotion: {e}"
-                    ))
-                })?;
-            for s in discarded {
-                if let Some(staged) = s.staged {
-                    restore_in_memory_watermark(&mut formed, s.partition, s.prior, staged);
+            promoted_lineage::finish_discard_locked(&marker_guard, &root, |discarded| {
+                for s in discarded {
+                    if let Some(staged) = s.staged {
+                        restore_in_memory_watermark(&mut formed, s.partition, s.prior, staged);
+                    }
                 }
-            }
+            })
+            .map_err(|e| {
+                ObserverPromotionError::Persist(format!(
+                    "cannot finish discarding an earlier promotion: {e}"
+                ))
+            })?;
         }
         for (p, &epoch) in (0u64..).zip(epochs) {
             let mem = formed.get(&p).copied();
