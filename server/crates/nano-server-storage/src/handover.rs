@@ -256,9 +256,7 @@ pub fn check_platform() -> io::Result<()> {
 pub fn store(dir: &Path, record: &Record) -> io::Result<()> {
     let raw = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
     write_atomic_with(dir, HANDOVER_NAME, &raw, || {
-        if hooked("handover-renamed") {
-            std::process::abort();
-        }
+        crash_point("handover-renamed");
         if hooked("handover-unsynced") {
             return Err(io::Error::other("test hook: the directory sync failed"));
         }

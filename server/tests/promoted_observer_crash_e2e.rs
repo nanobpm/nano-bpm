@@ -62,10 +62,12 @@ struct Member {
 }
 
 struct Cluster {
-    _dir: tempfile::TempDir,
     nodes: String,
     observers: String,
     members: Vec<Member>,
+    /// Last: fields drop in order, and a server whose data directory is deleted
+    /// while it runs aborts.
+    _dir: tempfile::TempDir,
 }
 
 impl Cluster {

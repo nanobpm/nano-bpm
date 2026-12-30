@@ -250,6 +250,7 @@ fn run_refused(mut command: Command) -> (i32, String, String) {
 }
 
 fn outcome(out: std::process::Output) -> (i32, String, String) {
+    server_guard::check_exit(Ok(out.status));
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -1221,6 +1222,7 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
         // The documented recovery: start the source again.
         source = pair.source(&ours);
         let status = child.wait().unwrap();
+        server_guard::check_exit(Ok(status));
         status.code()
     } else {
         let (code, _, err) = pair.go_live(&[theirs[0], theirs[1], (CRASH, point)]);

@@ -25,6 +25,7 @@ non-#[test] helper fns in tests/*.rs"
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+mod server_guard;
 #[path = "support/standby_attach.rs"]
 mod standby_attach;
 
@@ -32,12 +33,13 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nano_server_storage::{basecopy, basecopy_transfer, seglog};
 use nanobpmn_engine_core::Engine;
+use server_guard::ServerGuard;
 use standby_attach::{LAST_POINT, RECOVERY_POINTS, ZERO_TRANSFER};
 
 const BUDGET: Duration = Duration::from_secs(60);
@@ -69,10 +71,10 @@ impl Drop for Scratch {
 }
 
 struct Source {
-    child: Child,
+    /// `None` once killed.
+    server: Option<ServerGuard>,
     port: u16,
     standby_url: String,
-    reaped: bool,
 }
 
 impl Source {
@@ -98,8 +100,8 @@ impl Source {
                 command.env(k, v);
             }
         }
-        let mut child = command.spawn().expect("spawn source");
-        let stdout = child.stdout.take().unwrap();
+        let mut server = ServerGuard::new(command.spawn().expect("spawn source"));
+        let stdout = server.child_mut().stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let log_path = data.with_extension("log");
         std::thread::spawn(move || {
@@ -137,32 +139,14 @@ impl Source {
             std::thread::sleep(Duration::from_millis(50));
         }
         Self {
-            child,
+            server: Some(server),
             port,
             standby_url: format!("http://{}", standby.unwrap()),
-            reaped: false,
         }
     }
 
     fn kill(&mut self) {
-        if self.reaped {
-            return;
-        }
-        self.reaped = true;
-        #[cfg(unix)]
-        // SAFETY: the child leads its own process group (common::server_command).
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        #[cfg(not(unix))]
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for Source {
-    fn drop(&mut self) {
-        self.kill();
+        drop(self.server.take());
     }
 }
 
@@ -252,6 +236,7 @@ fn standby_command(
 
 fn run(mut command: Command) -> (i32, String, String) {
     let out = command.output().expect("run standby attach");
+    server_guard::check_exit(Ok(out.status));
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -395,16 +380,17 @@ fn an_interrupted_pull_resumes_without_corruption() {
     };
 
     // 1. Kill the standby mid-copy.
-    let mut child = standby(&source.standby_url, &dest, &slow, &[])
-        .spawn()
-        .unwrap();
+    let child = ServerGuard::new(
+        standby(&source.standby_url, &dest, &slow, &[])
+            .spawn()
+            .unwrap(),
+    );
     let started = Instant::now();
     while !partial(&dest) {
         assert!(started.elapsed() < BUDGET, "the pull started");
         std::thread::sleep(Duration::from_millis(10));
     }
-    child.kill().unwrap();
-    let _ = child.wait();
+    drop(child);
     assert!(matches!(
         basecopy::startup_check(&dest, None),
         Err(basecopy::BaseCopyError::Incomplete)
@@ -447,6 +433,7 @@ fn an_interrupted_pull_resumes_without_corruption() {
     }
     source.kill();
     let out = child.wait_with_output().unwrap();
+    server_guard::check_exit(Ok(out.status));
     assert_ne!(
         out.status.code(),
         Some(0),
@@ -999,16 +986,17 @@ fn follows_under_load(tag: &str, env: &[(&str, &str)]) {
 
     // Follow while the source keeps taking load, then kill the follower
     // mid-stream and load more while it is down.
-    let mut follower = follow(&source.standby_url, &dest, &[], env)
-        .spawn()
-        .unwrap();
+    let follower = ServerGuard::new(
+        follow(&source.standby_url, &dest, &[], env)
+            .spawn()
+            .unwrap(),
+    );
     for _ in 0..4 {
         load(source.port, 10, 6);
         load_variables(source.port, 3);
     }
     std::thread::sleep(Duration::from_millis(300));
-    follower.kill().unwrap();
-    let _ = follower.wait();
+    drop(follower);
     load(source.port, 10, 6);
 
     if env.iter().any(|(k, _)| *k == "NANOBPMN_VAR_SPILL") {
@@ -1615,15 +1603,16 @@ fn a_following_standby_holds_the_source_documents_under_load() {
     let dest = scratch.0.join("standby");
     let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
     assert_eq!(code, 0, "standby attach: {stderr}");
-    let mut follower = follow(&source.standby_url, &dest, &[], &[])
-        .spawn()
-        .unwrap();
+    let follower = ServerGuard::new(
+        follow(&source.standby_url, &dest, &[], &[])
+            .spawn()
+            .unwrap(),
+    );
     std::thread::sleep(Duration::from_secs(1));
     // Larger than one response of the document route.
     upload(port, "large", &"large ".repeat(1_500_000));
     std::thread::sleep(Duration::from_millis(500));
-    follower.kill().unwrap();
-    let _ = follower.wait();
+    drop(follower);
     std::thread::sleep(Duration::from_millis(500));
     stop.store(true, Ordering::SeqCst);
     let rounds = writer.join().unwrap();

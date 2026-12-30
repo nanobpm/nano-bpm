@@ -26,7 +26,6 @@ pub struct Member {
 }
 
 pub struct Cluster {
-    _dir: tempfile::TempDir,
     nodes: String,
     /// Leaderless supervisor passes (~500 ms each) before a survivor may be
     /// promoted.
@@ -34,6 +33,9 @@ pub struct Cluster {
     /// Extra environment for every member.
     env: Vec<(&'static str, &'static str)>,
     members: Vec<Member>,
+    /// Last: fields drop in order, and a server whose data directory is deleted
+    /// while it runs aborts.
+    _dir: tempfile::TempDir,
 }
 
 impl Cluster {

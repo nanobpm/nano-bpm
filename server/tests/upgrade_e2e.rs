@@ -85,7 +85,7 @@ mod standby_attach;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nano_server_raft::raft::{
@@ -226,7 +226,7 @@ struct Member {
     id: usize,
     port: u16,
     data: PathBuf,
-    child: Option<(Child, Bin)>,
+    child: Option<(server_guard::ServerGuard, Bin)>,
     /// One log file per boot, so assertions can target a single boot.
     boots: Vec<(Bin, PathBuf)>,
 }
@@ -376,35 +376,26 @@ impl Cluster {
             "[upgrade] node {id} started as {bin:?} (log {})",
             log.display()
         );
-        m.child = Some((child, bin));
+        m.child = Some((server_guard::ServerGuard::new(child), bin));
         m.boots.push((bin, log));
     }
 
     /// SIGKILL (crash) — recovery must come from snapshot + journal.
     fn kill(&mut self, id: usize) {
-        if let Some((mut child, _)) = self.members[id].child.take() {
-            #[cfg(unix)]
-            // SAFETY: children are process-group leaders (see `start`).
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            #[cfg(not(unix))]
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.members[id].child = None;
     }
 
     /// The exit status once the member's process has exited on its own.
     fn exited(&mut self, id: usize) -> Option<ExitStatus> {
         let (child, _) = self.members[id].child.as_mut()?;
-        let status = child.try_wait().unwrap()?;
+        let status = child.exited()?;
         self.members[id].child = None;
         Some(status)
     }
 
     fn running(&mut self, id: usize) -> bool {
         match &mut self.members[id].child {
-            Some((child, _)) => child.try_wait().unwrap().is_none(),
+            Some((child, _)) => child.exited().is_none(),
             None => false,
         }
     }
@@ -7635,6 +7626,7 @@ fn attach_with_this_build(source: &str, dest: &Path, crash: &str) -> (i32, Strin
         .stdin(Stdio::null())
         .output()
         .expect("run standby attach");
+    server_guard::check_exit(Ok(out.status));
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),

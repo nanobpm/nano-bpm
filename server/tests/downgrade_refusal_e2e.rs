@@ -62,7 +62,10 @@
 )]
 
 mod common;
-#[cfg(unix)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only the Unix tests use `ServerGuard` itself")
+)]
 mod server_guard;
 
 use std::{
@@ -190,9 +193,9 @@ impl Guard {
         }
         #[cfg(not(unix))]
         let _ = self.child.kill();
-        if self.child.wait().is_ok() {
-            self.reaped = true;
-        }
+        let status = self.child.wait();
+        self.reaped = status.is_ok();
+        server_guard::check_exit(status);
     }
 }
 

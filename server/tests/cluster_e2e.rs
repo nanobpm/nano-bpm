@@ -27,6 +27,7 @@ clippy.toml allow-unwrap-in-tests does not cover non-#[test] helper fns in tests
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+mod server_guard;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -36,6 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::server_command;
+use server_guard::ServerGuard;
 
 const BASE_PATH: &str = "/v2";
 const NUM_PARTITIONS: u64 = 4;
@@ -88,7 +90,7 @@ impl Drop for ScratchDir {
 
 /// Drains the server's piped stdout (which would otherwise fill its pipe buffer
 /// and block the child) and confirms it reported the expected listening port.
-fn drain_stdout(child: &mut Child, expected_port: u16) -> std::thread::JoinHandle<()> {
+fn drain_stdout(child: &mut Child, expected_port: u16) {
     let stdout = child.stdout.take().expect("server stdout is piped");
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
@@ -106,27 +108,13 @@ fn drain_stdout(child: &mut Child, expected_port: u16) -> std::thread::JoinHandl
                 }
             }
         }
-    })
-}
-
-fn kill_child_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        // SAFETY: server children are spawned as process-group leaders below.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = child.kill();
+    });
 }
 
 /// One node of the cluster: a running server child, killed and reaped on drop.
 struct Node {
-    child: Child,
+    _server: ServerGuard,
     port: u16,
-    stdout_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Node {
@@ -157,12 +145,11 @@ impl Node {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn server binary");
-        let stdout_thread = drain_stdout(&mut child, port);
+        let mut server = ServerGuard::new(cmd.spawn().expect("spawn server binary"));
+        drain_stdout(server.child_mut(), port);
         let node = Self {
-            child,
+            _server: server,
             port,
-            stdout_thread: Some(stdout_thread),
         };
         node.wait_until_ready();
         node
@@ -203,16 +190,6 @@ impl Node {
                 return (status, resp);
             }
             std::thread::sleep(Duration::from_millis(25));
-        }
-    }
-}
-
-impl Drop for Node {
-    fn drop(&mut self) {
-        kill_child_tree(&mut self.child);
-        let _ = self.child.wait();
-        if let Some(stdout_thread) = self.stdout_thread.take() {
-            let _ = stdout_thread.join();
         }
     }
 }
