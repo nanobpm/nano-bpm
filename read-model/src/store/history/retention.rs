@@ -319,6 +319,7 @@ impl ReadStore {
                     "DELETE FROM split_segments WHERE id = ?1",
                     [segment.id as i64],
                 )?;
+                super::ranges::forget(tx, segment.id)?;
                 let version = hot::bump_version(tx)?;
                 for e in &expired {
                     hot::put_expired(tx, "split_expired", &Expired { version, ..*e })?;

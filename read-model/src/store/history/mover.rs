@@ -9,7 +9,7 @@ use rusqlite::{Connection, params};
 use super::split::{Split, audit_settled, is_movable, is_owned, read_hot};
 use super::{
     Batch, Cell, HandOff, HistoryError, Ownership, PurgeReason, Scope, Segment, Unit, UnitId,
-    codec, hot,
+    codec, hot, ranges,
 };
 use crate::store::{ReadStore, evictable_terminal_predicate, now_ms};
 
@@ -204,6 +204,7 @@ impl ReadStore {
             else {
                 return Ok(false);
             };
+            let recorded = segment.clone();
             // Decision keys are minted as MAX + 1 of the hot table.
             let minted: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(decision_instance_key), 0) FROM decision_instances",
@@ -234,6 +235,7 @@ impl ReadStore {
                 segment.min_key = segment.min_key.min(u.instance_key as i64);
                 segment.max_key = segment.max_key.max(u.instance_key as i64);
             }
+            ranges::record(tx, &recorded, batch.seq, &batch.units)?;
             segment.last_seq = batch.seq;
             hot::put_segment(tx, &segment)?;
             hot::set(tx, "committed_seq", batch.seq as i64)?;
@@ -302,6 +304,7 @@ impl ReadStore {
                 ..segment.clone()
             };
             hot::put_segment(tx, &fresh)?;
+            ranges::begin(tx, fresh.id)?;
             Ok(fresh)
         })?;
         split.step("segment listed, ledger behind")?;

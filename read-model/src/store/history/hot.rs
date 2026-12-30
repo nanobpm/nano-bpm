@@ -147,6 +147,7 @@ pub(super) fn foreign(column: &str, partition: u64) -> String {
 /// Creates what is missing. Idempotent.
 pub(super) fn ensure(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(DDL)?;
+    conn.execute_batch(super::ranges::DDL)?;
     conn.execute_batch(&triggers())
 }
 

@@ -29,6 +29,7 @@ mod mover;
 pub(super) mod projection;
 pub(super) mod recovery;
 pub use recovery::ReplayEnd;
+pub mod ranges;
 mod retention;
 pub mod split;
 pub mod sqlite;
