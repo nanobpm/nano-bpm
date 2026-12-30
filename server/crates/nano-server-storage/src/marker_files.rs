@@ -104,6 +104,9 @@ pub mod faults {
     pub enum Op {
         /// [`super::write_atomic`]: the rename lands, the directory sync fails.
         SyncAfterRename,
+        /// [`crate::basecopy_transfer::write_atomic_proven`] and its siblings: the
+        /// temp file is written and synced, the rename does not happen.
+        Rename,
         /// [`super::remove_file_if_present`]: the file cannot be removed.
         Remove,
     }
@@ -150,7 +153,7 @@ pub mod faults {
         }
     }
 
-    pub(super) fn check(path: &Path, op: Op) -> std::io::Result<()> {
+    pub(crate) fn check(path: &Path, op: Op) -> std::io::Result<()> {
         if armed().iter().any(|(p, o)| p == path && *o == op) {
             return Err(std::io::Error::other(format!(
                 "injected {op:?} fault on {}",

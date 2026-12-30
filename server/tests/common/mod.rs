@@ -65,11 +65,20 @@ pub fn server_command_for(bin: &std::path::Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    own_process_group(&mut command);
+    command
+}
+
+/// Makes `command` lead its own process group, as `ServerGuard` needs, and end
+/// with the test on Linux.
+pub fn own_process_group(command: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(not(unix))]
+    let _ = command;
     // The server lives in its own process group, so nextest's timeout kill of
     // the test process does not reach it and `Drop` never runs: the server
     // would outlive the test and pile up on the runner (#2422). Ask the kernel
@@ -97,7 +106,6 @@ pub fn server_command_for(bin: &std::path::Path) -> Command {
             });
         }
     }
-    command
 }
 
 /// The pre-`main` inherited-pipe sanitiser (#1779, #2618). One canonical

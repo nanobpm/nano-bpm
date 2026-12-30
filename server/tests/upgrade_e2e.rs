@@ -70,6 +70,12 @@
 //! leader's snapshot from before the hand-off, never leads beside it, and
 //! rejoins once that leader takes a new snapshot or is upgraded.
 //!
+//! `a_cluster_adopts_its_layout_across_a_real_rolling_upgrade` (#4715) covers the
+//! stored cluster layout. Three more scenarios interrupt the adoption (#4848): an
+//! upgraded member is killed while others run the old release, one goes back to
+//! the old release for a while, and every member is killed after each step of the
+//! agreement and the commit that it has written to its disk.
+//!
 //! Ignored by default: it needs the old binary. Run it through
 //! `scripts/upgrade-harness.sh run <outdir>` (workflow
 //! `upgrade-harness.yml`, nightly and on merge batches).
@@ -94,6 +100,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nano_server_raft::layout_group::{
+    DEBUG_LAYOUT_PARKED_LINE, DEBUG_PARK_LAYOUT_ENV, LAYOUT_MILESTONES,
+};
 use nano_server_raft::raft::{
     DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV, FIRST_REGISTRATION_LOG, FIRST_TICK_LOG,
     HOLD_REGISTRATION_ENV,
@@ -128,7 +137,7 @@ fn envelope_field() -> &'static str {
 
 /// `NANO_UPGRADE_FEATURE` values that select a scenario but name no capability
 /// latch, so the generic latch test skips them.
-const NOT_A_LATCH: [&str; 8] = [
+const NOT_A_LATCH: [&str; 11] = [
     ENFORCEMENT_FEATURE,
     DELEGATION_FEATURE,
     SEQUENCE_FLOW_IDS_FEATURE,
@@ -137,6 +146,9 @@ const NOT_A_LATCH: [&str; 8] = [
     HAND_OFF_REJOIN_FEATURE,
     // Capabilities that gate a deployment ([`GatedModel`]), not latches: their
     // entries carry a cluster version but no envelope field.
+    COMPENSATION_FEATURE,
+    NESTED_SUBPROCESS_FEATURE,
+    TOOL_PRIORITY_FEATURE,
     EVENT_SUBPROCESS_FEATURE,
     END_LISTENERS_FEATURE,
 ];
@@ -3949,7 +3961,7 @@ fn adhoc_container_outputs_survive_a_real_rolling_upgrade() {
 
 // ---------------------------------------------------------------------------
 // Model shapes gated by a capability: refused at deploy while an old member
-// remains. Shared by the scenarios of cluster versions 27 and 28.
+// remains. Shared by the scenarios of cluster versions 24 to 28.
 // ---------------------------------------------------------------------------
 
 /// A model shape that every member must support before it can be deployed.
@@ -4153,7 +4165,8 @@ impl GatedModel {
 /// refusal by the mixed cluster would not test this gate.
 #[test]
 fn gated_model_probes_need_only_their_own_capability() {
-    for model in [EVENT_SUBPROCESS, END_LISTENERS] {
+    let stepped = STEPPED_PROBES.iter().map(|p| &p.model);
+    for model in stepped.chain([&EVENT_SUBPROCESS, &END_LISTENERS]) {
         let defs = nanobpmn_engine_core::bpmn::parse_bpmn(&(model.bpmn)()).expect("probe parses");
         let [def] = defs.as_slice() else {
             panic!("{}: {} processes", model.process, defs.len());
@@ -4203,6 +4216,316 @@ fn await_jobs(c: &Cluster, job_type: &str, n: usize, phase: &str) {
         },
         c,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Cluster versions 24 to 26: compensation inside an ad-hoc sub-process (#4730),
+// an embedded sub-process tool in a nested one (#4729) and a tool with a job
+// priority (#4663).
+// ---------------------------------------------------------------------------
+
+/// The capability of cluster version 24 (#4730).
+const COMPENSATION_FEATURE: &str =
+    nanobpmn_engine_core::model_capability::ADHOC_COMPENSATION_CAPABILITY;
+/// The capability of cluster version 25 (#4729).
+const NESTED_SUBPROCESS_FEATURE: &str =
+    nanobpmn_engine_core::model_capability::NESTED_ADHOC_SUBPROCESS_CAPABILITY;
+/// The capability of cluster version 26 (#4663). It is also a latch; its lane
+/// covers the deployment gate.
+const TOOL_PRIORITY_FEATURE: &str = nanobpmn_engine_core::model_capability::JOB_PRIORITY_CAPABILITY;
+
+/// A gated shape whose instances run `steps`, one job each, one after the other,
+/// and then complete.
+struct SteppedProbe {
+    model: GatedModel,
+    steps: &'static [&'static str],
+    /// The priority every job of the first step has.
+    priority: i64,
+}
+
+const STEPPED_PROBES: [SteppedProbe; 3] = [
+    SteppedProbe {
+        model: GatedModel {
+            feature: COMPENSATION_FEATURE,
+            process: "upgrade-adhoc-comp",
+            bpmn: compensation_bpmn,
+            stamp: "\"cluster_version\":24",
+            fence: "Compensating",
+        },
+        steps: &["upgrade-adhoc-comp-tool", "upgrade-adhoc-comp-undo"],
+        priority: 0,
+    },
+    SteppedProbe {
+        model: GatedModel {
+            feature: NESTED_SUBPROCESS_FEATURE,
+            process: "upgrade-nested-sub",
+            bpmn: nested_subprocess_bpmn,
+            stamp: "\"cluster_version\":25",
+            fence: "NestedSubProcessTool",
+        },
+        steps: &["upgrade-nested-sub-tool"],
+        priority: 0,
+    },
+    SteppedProbe {
+        model: GatedModel {
+            feature: TOOL_PRIORITY_FEATURE,
+            process: "upgrade-tool-priority",
+            bpmn: tool_priority_bpmn,
+            stamp: "\"cluster_version\":26",
+            fence: "PrioritizedTool",
+        },
+        steps: &["upgrade-tool-priority-tool"],
+        priority: 70,
+    },
+];
+
+/// `start -> ad-hoc container -> end`, with DI. The container starts its tool
+/// `first` at once and holds `content`; `end` is the content of the end event.
+fn stepped_bpmn(id: &str, first: &str, content: &str, shapes: &str, end: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{id}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:adHocSubProcess id="host">
+      <bpmn:extensionElements><zeebe:adHoc activeElementsCollection="=[&quot;{first}&quot;]" /></bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming>
+      <bpmn:outgoing>f2</bpmn:outgoing>
+      {content}
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming>{end}</bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="host" />
+    <bpmn:sequenceFlow id="f2" sourceRef="host" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{id}">
+    <bpmndi:BPMNPlane id="pl-{id}" bpmnElement="{id}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="242" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="host_di" bpmnElement="host" isExpanded="true"><dc:Bounds x="200" y="80" width="480" height="360" /></bpmndi:BPMNShape>
+      {shapes}
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="740" y="242" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="260" /><di:waypoint x="200" y="260" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="680" y="260" /><di:waypoint x="740" y="260" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+/// The tool has a compensation handler, which the end event of the process
+/// triggers once the container is complete.
+fn compensation_bpmn() -> String {
+    stepped_bpmn(
+        "upgrade-adhoc-comp",
+        "tool",
+        r#"<bpmn:serviceTask id="tool"><bpmn:extensionElements><zeebe:taskDefinition type="upgrade-adhoc-comp-tool" /></bpmn:extensionElements></bpmn:serviceTask>
+      <bpmn:boundaryEvent id="comp" attachedToRef="tool"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+      <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="upgrade-adhoc-comp-undo" /></bpmn:extensionElements></bpmn:serviceTask>
+      <bpmn:association id="assoc" associationDirection="One" sourceRef="comp" targetRef="undo" />"#,
+        r#"<bpmndi:BPMNShape id="tool_di" bpmnElement="tool"><dc:Bounds x="260" y="130" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="comp_di" bpmnElement="comp"><dc:Bounds x="292" y="192" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="undo_di" bpmnElement="undo"><dc:Bounds x="420" y="280" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="assoc_di" bpmnElement="assoc"><di:waypoint x="310" y="228" /><di:waypoint x="310" y="320" /><di:waypoint x="420" y="320" /></bpmndi:BPMNEdge>"#,
+        "<bpmn:compensateEventDefinition />",
+    )
+}
+
+/// The container's tool is a nested ad-hoc sub-process, whose tool is an
+/// embedded sub-process with one service task.
+fn nested_subprocess_bpmn() -> String {
+    stepped_bpmn(
+        "upgrade-nested-sub",
+        "nested",
+        r#"<bpmn:adHocSubProcess id="nested">
+        <bpmn:extensionElements><zeebe:adHoc activeElementsCollection="=[&quot;sub&quot;]" /></bpmn:extensionElements>
+        <bpmn:subProcess id="sub">
+          <bpmn:startEvent id="sub_start"><bpmn:outgoing>s1</bpmn:outgoing></bpmn:startEvent>
+          <bpmn:serviceTask id="tool"><bpmn:extensionElements><zeebe:taskDefinition type="upgrade-nested-sub-tool" /></bpmn:extensionElements><bpmn:incoming>s1</bpmn:incoming><bpmn:outgoing>s2</bpmn:outgoing></bpmn:serviceTask>
+          <bpmn:endEvent id="sub_end"><bpmn:incoming>s2</bpmn:incoming></bpmn:endEvent>
+          <bpmn:sequenceFlow id="s1" sourceRef="sub_start" targetRef="tool" />
+          <bpmn:sequenceFlow id="s2" sourceRef="tool" targetRef="sub_end" />
+        </bpmn:subProcess>
+      </bpmn:adHocSubProcess>"#,
+        r#"<bpmndi:BPMNShape id="nested_di" bpmnElement="nested" isExpanded="true"><dc:Bounds x="230" y="120" width="420" height="280" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sub_di" bpmnElement="sub" isExpanded="true"><dc:Bounds x="260" y="170" width="360" height="180" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sub_start_di" bpmnElement="sub_start"><dc:Bounds x="290" y="242" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="tool_di" bpmnElement="tool"><dc:Bounds x="380" y="220" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sub_end_di" bpmnElement="sub_end"><dc:Bounds x="540" y="242" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="s1_di" bpmnElement="s1"><di:waypoint x="326" y="260" /><di:waypoint x="380" y="260" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="s2_di" bpmnElement="s2"><di:waypoint x="480" y="260" /><di:waypoint x="540" y="260" /></bpmndi:BPMNEdge>"#,
+        "",
+    )
+}
+
+/// The container's tool declares a job priority.
+fn tool_priority_bpmn() -> String {
+    stepped_bpmn(
+        "upgrade-tool-priority",
+        "tool",
+        r#"<bpmn:serviceTask id="tool"><bpmn:extensionElements><zeebe:taskDefinition type="upgrade-tool-priority-tool" /><zeebe:jobPriorityDefinition priority="70" /></bpmn:extensionElements></bpmn:serviceTask>"#,
+        r#"<bpmndi:BPMNShape id="tool_di" bpmnElement="tool"><dc:Bounds x="390" y="220" width="100" height="80" /></bpmndi:BPMNShape>"#,
+        "",
+    )
+}
+
+/// Drives `demo` instances until every member applied the entry that switches
+/// each partition to the new job priority rules. Until then a job without a
+/// declared priority gets 50, as in the previous release
+/// (docs/upgrading/job-priority.md). A partition switches with an entry its
+/// leader proposes once it sees every member support the rules, which can be
+/// later than the last member's start. The engine records the switch at the end
+/// of that entry's command, so a job the switching entry itself creates still
+/// gets 50.
+fn await_job_priority_rules(c: &mut Cluster, keys: &mut Vec<String>) {
+    drive_until_covered(
+        c,
+        keys,
+        "the switch to the new job priority rules",
+        |data, p, applied| {
+            raft_batches(data, p)
+                .iter()
+                .filter(|(index, _)| *index <= applied)
+                .flat_map(|(_, batch)| batch["items"].as_array().into_iter().flatten())
+                .flat_map(|item| {
+                    item["activate_capabilities"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                })
+                .any(|name| name == TOOL_PRIORITY_FEATURE)
+        },
+    );
+}
+
+impl SteppedProbe {
+    /// Waits until the members show `n` first-step jobs in total, all with the
+    /// declared priority. A search covers only the partitions of the member asked
+    /// (docs/runbook-cluster.md), so it asks every one.
+    fn await_priority(&self, c: &Cluster, n: usize, phase: &str) {
+        let body = format!(
+            r#"{{"filter":{{"type":"{}"}},"page":{{"limit":100}}}}"#,
+            self.steps[0]
+        );
+        let mut answers = Vec::new();
+        let mut priorities = Vec::new();
+        let found = holds_within(Duration::from_secs(60), || {
+            answers = (0..NODES)
+                .map(|id| request(c.port(id), "POST", "/v2/jobs/search", Some(&body)))
+                .collect();
+            priorities.clear();
+            for answer in &answers {
+                let Some((200, raw)) = answer else {
+                    return false;
+                };
+                let Ok(found) = serde_json::from_str::<serde_json::Value>(raw) else {
+                    return false;
+                };
+                let items = found["items"].as_array().into_iter().flatten();
+                priorities.extend(items.map(|j| j["priority"].as_i64()));
+            }
+            priorities.len() == n
+        });
+        assert!(
+            found,
+            "{phase}: expected {n} {} job(s) in search, last answers: {answers:?}",
+            self.steps[0]
+        );
+        assert!(
+            priorities.iter().all(|p| *p == Some(self.priority)),
+            "{phase}: expected priority {}: {priorities:?}",
+            self.priority
+        );
+    }
+
+    /// Completes every job until all `probes` are completed, then asserts that
+    /// each of them ran every step exactly once. `ran` holds the job keys per
+    /// step of all probes so far.
+    fn finish(
+        &self,
+        c: &mut Cluster,
+        ran: &mut [std::collections::BTreeSet<String>],
+        probes: &[String],
+        phase: &str,
+    ) {
+        let mut via = 0;
+        wait_for(
+            &format!("every {} instance to complete {phase}", self.model.process),
+            Duration::from_secs(180),
+            || {
+                for (step, seen) in self.steps.iter().zip(ran.iter_mut()) {
+                    for (key, _) in activate_jobs(c, via, step, "none") {
+                        let path = format!("/v2/jobs/{key}/completion");
+                        let _ = request(c.port(via), "POST", &path, Some("{}"));
+                        seen.insert(key);
+                    }
+                }
+                via = (via + 1) % NODES;
+                probes
+                    .iter()
+                    .all(|k| instance_state(c, via, k).as_deref() == Some("COMPLETED"))
+            },
+            c,
+        );
+        assert_state_on(c, &[0, 1, 2], probes, "COMPLETED");
+        for (step, seen) in self.steps.iter().zip(ran.iter()) {
+            assert_eq!(
+                seen.len(),
+                probes.len(),
+                "{phase}: {step} did not run once per instance: {seen:?}"
+            );
+        }
+        assert_same_engine_states(c, phase);
+        c.assert_no_divergence(phase);
+    }
+}
+
+/// RELEASE.md section 1e2 for cluster versions 24, 25 and 26, each in its own
+/// workflow lane, on a real 3-node, RF=3 cluster rolled from the previous release
+/// onto HEAD:
+///
+/// 1. **mixed cluster**: with two and with one old member left, every upgraded
+///    member refuses the deployment with a retryable `503`, and no member
+///    writes any of it;
+/// 2. **fully upgraded**: the same deployment is accepted (a stamped entry on
+///    every member), and an instance on every partition runs each step once;
+/// 3. **restart**: every member in turn restarts from a journal snapshot plus a
+///    tail while instances wait on their first job, and agrees with its peers.
+///    Then those complete too;
+/// 4. **rollback refusal**: the previous release refuses a member's storage.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_gated_adhoc_shape_survives_a_real_rolling_upgrade() {
+    let Some(probe) = STEPPED_PROBES.iter().find(|p| p.model.feature == feature()) else {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} selects none of cluster versions 24 to 26",
+            feature()
+        );
+        return;
+    };
+    let model = &probe.model;
+    let mut ran = vec![std::collections::BTreeSet::new(); probe.steps.len()];
+    // ---- Phase 1: rolling upgrade.
+    let (mut c, mut keys) = model.roll_while_refused(model.process);
+
+    // ---- Phase 2: fully upgraded.
+    await_job_priority_rules(&mut c, &mut keys);
+    model.deploy_everywhere(&c);
+    let mut probes = create_on_every_partition(&c, 1, model.process);
+    probe.await_priority(&c, probes.len(), "after the upgrade");
+    probe.finish(&mut c, &mut ran, &probes, "after the upgrade");
+    // These wait on their first job across the restarts.
+    let waiting = create_on_every_partition(&c, 2, model.process);
+    assert_visible_everywhere(&mut c, &waiting);
+
+    // ---- Phase 3: every member restarts from a snapshot and a journal tail.
+    restart_every_member(&mut c, &mut keys, &waiting);
+    probes.extend(waiting);
+    probe.await_priority(&c, probes.len(), "after the restarts");
+    probe.finish(&mut c, &mut ran, &probes, "after the restarts");
+
+    // ---- Phase 4: rollback refusal. A snapshot leaves no job record in the
+    // journal tail for replay to meet before the definition's fence.
+    force_journal_snapshot(&c, 2);
+    model.assert_rollback_refused(&mut c, &[model.fence], &mut keys);
 }
 
 // ---------------------------------------------------------------------------
@@ -8034,103 +8357,299 @@ fn layout_file(c: &Cluster, id: usize) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// RF=2 on three voters and one observer: every member runs another set of
-/// partitions, so a moved one shows.
+/// The order in which the members are upgraded. The observer goes first: it does
+/// not hold back a capability latch, so once every voter is new, an old observer
+/// can be refused until it is upgraded (`envelope_gate_agrees_with_admission_on_observers`
+/// in `peer.rs`).
+const ADOPTION_ORDER: [usize; NODES + 1] = [OBSERVER, 0, 1, 2];
+
+/// A cluster on the old release, about to adopt its layout.
+struct Adoption {
+    c: Cluster,
+    /// What each member runs ([`hosted`]), before and after.
+    placement: [Vec<(u64, bool)>; NODES + 1],
+    /// Instances that must stay active.
+    keys: Vec<String>,
+}
+
+impl Adoption {
+    /// Starts the old cluster, or `None` when this run tests something else.
+    ///
+    /// RF=2 on three voters and one observer: every member runs another set of
+    /// partitions, so a moved one shows.
+    fn start(name: &str) -> Option<Self> {
+        if feature() != LAYOUT_ADOPTION_FEATURE {
+            eprintln!(
+                "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+                 NANO_UPGRADE_FEATURE={LAYOUT_ADOPTION_FEATURE})",
+                feature()
+            );
+            return None;
+        }
+        let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+        assert!(
+            !binary_carries_feature(&old, "layout.json"),
+            "harness precondition: the old binary already stores a cluster layout"
+        );
+        let mut c = Cluster::with_observer(name);
+        c.env.push(("NANOBPMN_RF", "2"));
+        for id in 0..c.members.len() {
+            c.start(id, Bin::Old);
+        }
+        let placement = [
+            vec![(0, false), (2, false)],
+            vec![(0, false), (1, false)],
+            vec![(1, false), (2, false)],
+            vec![(0, true), (1, true), (2, true)],
+        ];
+        await_unmoved(&c, &placement, "on the all-old cluster");
+        deploy_resource(&c, OBSERVER, "parked.bpmn", &parked_bpmn("parked"));
+        let keys = create_on_every_partition(&c, OBSERVER, "parked");
+        Some(Self { c, placement, keys })
+    }
+
+    /// Restarts member `id` on `bin`, after a kill. The members work as before and
+    /// accept new work.
+    fn restart(&mut self, id: usize, bin: Bin, phase: &str) {
+        self.c.kill(id);
+        self.c.start(id, bin);
+        wait_ready(&self.c, id);
+        self.check_work(phase);
+    }
+
+    fn check_work(&mut self, phase: &str) {
+        await_unmoved(&self.c, &self.placement, phase);
+        self.keys
+            .extend(create_on_every_partition(&self.c, OBSERVER, "parked"));
+        self.c.assert_no_divergence(phase);
+    }
+
+    /// No member may make a layout while another runs the old release.
+    fn assert_no_layout(&self, upgraded: &[usize], phase: &str) {
+        for &id in upgraded {
+            let file = layout_file(&self.c, id).expect("an upgraded member has a layout file");
+            assert!(
+                file["record"].is_null() && file["layout"].is_null(),
+                "{phase}: node {id} has a layout before every member is upgraded: {file}"
+            );
+        }
+    }
+
+    /// Waits until every member stores the layout, and checks that it is the same
+    /// version 1 everywhere and says what the settings gave. Returns it.
+    fn await_adopted(&self) -> serde_json::Value {
+        let c = &self.c;
+        let members = c.members.len();
+        wait_for(
+            "every member to store the layout",
+            Duration::from_secs(90),
+            || (0..members).all(|id| layout_file(c, id).is_some_and(|f| !f["layout"].is_null())),
+            c,
+        );
+        let layout = layout_file(c, 0).unwrap()["layout"].clone();
+        for id in 1..members {
+            assert_eq!(layout_file(c, id).unwrap()["layout"], layout, "node {id}");
+        }
+        assert_eq!(
+            (&layout["generation"], &layout["version"]),
+            (&1.into(), &1.into())
+        );
+        for (p, voters) in [[0, 1], [1, 2], [2, 0]].into_iter().enumerate() {
+            let stored = &layout["partitions"][p];
+            assert_eq!(stored["voters"], serde_json::json!(voters), "partition {p}");
+            assert_eq!(stored["preferredLeader"], voters[0], "partition {p}");
+            assert_eq!(
+                stored["learners"],
+                serde_json::json!([OBSERVER]),
+                "partition {p}"
+            );
+        }
+        layout
+    }
+
+    /// The end of every scenario: the layout is stored, nothing moved, no instance
+    /// is lost, and all copies of each partition hold the same.
+    fn finish(mut self, phase: &str) {
+        self.await_adopted();
+        self.check_work(phase);
+        for key in &self.keys {
+            wait_for(
+                &format!("instance {key} to be active"),
+                Duration::from_secs(90),
+                || {
+                    (0..self.c.members.len())
+                        .any(|id| instance_state(&self.c, id, key) == Some("ACTIVE".into()))
+                },
+                &self.c,
+            );
+        }
+        wait_for(
+            "all copies of each partition to hold the same states",
+            Duration::from_secs(120),
+            || {
+                let states: Option<Vec<_>> = (0..self.c.members.len())
+                    .map(|id| engine_states(&self.c, id))
+                    .collect();
+                // The observer has a copy of every partition.
+                states.is_some_and(|states| {
+                    self.placement.iter().zip(&states).all(|(hosted, own)| {
+                        hosted.iter().all(|&(p, _)| {
+                            let p = p as usize;
+                            !own[p].is_empty() && own[p] == states[OBSERVER][p]
+                        })
+                    })
+                })
+            },
+            &self.c,
+        );
+        self.c.assert_no_divergence(phase);
+    }
+}
+
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn a_cluster_adopts_its_layout_across_a_real_rolling_upgrade() {
-    if feature() != LAYOUT_ADOPTION_FEATURE {
-        eprintln!(
-            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
-             NANO_UPGRADE_FEATURE={LAYOUT_ADOPTION_FEATURE})",
-            feature()
-        );
+    let Some(mut a) = Adoption::start("layout-adoption") else {
         return;
-    }
-    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
-    assert!(
-        !binary_carries_feature(&old, "layout.json"),
-        "harness precondition: the old binary already stores a cluster layout"
-    );
-    let mut c = Cluster::with_observer("layout-adoption");
-    c.env.push(("NANOBPMN_RF", "2"));
-    let members = c.members.len();
-    for id in 0..members {
-        c.start(id, Bin::Old);
-    }
-    let placement = [
-        vec![(0, false), (2, false)],
-        vec![(0, false), (1, false)],
-        vec![(1, false), (2, false)],
-        vec![(0, true), (1, true), (2, true)],
-    ];
-    await_unmoved(&c, &placement, "on the all-old cluster");
-    deploy_resource(&c, OBSERVER, "parked.bpmn", &parked_bpmn("parked"));
-    let mut keys = create_on_every_partition(&c, OBSERVER, "parked");
-
-    // The observer goes first: it does not hold back a capability latch, so once
-    // every voter is new, an old observer can be refused until it is upgraded
-    // (`envelope_gate_agrees_with_admission_on_observers` in `peer.rs`).
-    let order = [OBSERVER, 0, 1, 2];
-    for (upgraded, id) in order.into_iter().enumerate() {
-        c.kill(id);
-        // No member may make a layout while another runs the old release.
-        for &j in &order[..upgraded] {
-            let file = layout_file(&c, j).expect("an upgraded member has a layout file");
-            assert!(
-                file["record"].is_null() && file["layout"].is_null(),
-                "node {j} has a layout before node {id} was upgraded: {file}"
-            );
-        }
-        c.start(id, Bin::New);
-        wait_ready(&c, id);
-        await_unmoved(&c, &placement, &format!("after upgrading node {id}"));
-        keys.extend(create_on_every_partition(&c, OBSERVER, "parked"));
-        c.assert_no_divergence(&format!("after upgrading node {id}"));
-    }
-
-    wait_for(
-        "every member to store the layout",
-        Duration::from_secs(90),
-        || (0..members).all(|id| layout_file(&c, id).is_some_and(|f| !f["layout"].is_null())),
-        &c,
-    );
-    let layout = layout_file(&c, 0).unwrap()["layout"].clone();
-    assert_eq!(
-        (&layout["generation"], &layout["version"]),
-        (&1.into(), &1.into())
-    );
-    for (p, voters) in [[0, 1], [1, 2], [2, 0]].into_iter().enumerate() {
-        let stored = &layout["partitions"][p];
-        assert_eq!(stored["voters"], serde_json::json!(voters), "partition {p}");
-        assert_eq!(stored["preferredLeader"], voters[0], "partition {p}");
-        assert_eq!(
-            stored["learners"],
-            serde_json::json!([OBSERVER]),
-            "partition {p}"
+    };
+    for (upgraded, id) in ADOPTION_ORDER.into_iter().enumerate() {
+        let phase = format!("after upgrading node {id}");
+        a.assert_no_layout(
+            &ADOPTION_ORDER[..upgraded],
+            &format!("before upgrading node {id}"),
         );
+        a.restart(id, Bin::New, &phase);
     }
+    let layout = a.await_adopted();
 
     // From now on the settings do not place anything (V4).
-    c.env.push(("NANOBPMN_RF", "3"));
-    c.env.push(("NANOBPMN_OBSERVERS", ""));
-    for id in 0..members {
-        c.kill(id);
-        c.start(id, Bin::New);
-        wait_ready(&c, id);
-        await_unmoved(&c, &placement, &format!("after restarting node {id}"));
-        assert_eq!(layout_file(&c, id).unwrap()["layout"], layout, "node {id}");
-    }
-    keys.extend(create_on_every_partition(&c, OBSERVER, "parked"));
-    for key in &keys {
-        wait_for(
-            &format!("instance {key} to be active"),
-            Duration::from_secs(90),
-            || (0..members).any(|id| instance_state(&c, id, key) == Some("ACTIVE".into())),
-            &c,
+    a.c.env.push(("NANOBPMN_RF", "3"));
+    a.c.env.push(("NANOBPMN_OBSERVERS", ""));
+    for id in 0..a.c.members.len() {
+        a.c.kill(id);
+        a.c.start(id, Bin::New);
+        wait_ready(&a.c, id);
+        await_unmoved(
+            &a.c,
+            &a.placement,
+            &format!("after restarting node {id} with other settings"),
+        );
+        assert_eq!(
+            layout_file(&a.c, id).unwrap()["layout"],
+            layout,
+            "node {id}"
         );
     }
-    c.assert_no_divergence("at the end");
+    a.finish("at the end");
+}
+
+/// #4848: every upgraded member is killed and restarted while others still run
+/// the old release.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_layout_is_adopted_after_upgraded_members_crash_beside_old_ones() {
+    interrupted_before_the_layout("layout-crash", Bin::New);
+}
+
+/// #4848: every upgraded member goes back to the old release before there is a
+/// layout, and is upgraded again.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_layout_is_adopted_after_upgraded_members_ran_the_old_release_again() {
+    interrupted_before_the_layout("layout-rollback", Bin::Old);
+}
+
+/// Upgrades the members in turn. Each one but the last is killed after its
+/// upgrade, started on `then`, and left on the new release.
+fn interrupted_before_the_layout(name: &str, then: Bin) {
+    let Some(mut a) = Adoption::start(name) else {
+        return;
+    };
+    let (last, others) = ADOPTION_ORDER.split_last().unwrap();
+    for (before, &id) in others.iter().enumerate() {
+        let upgraded = &others[..=before];
+        a.restart(id, Bin::New, &format!("after upgrading node {id}"));
+        let file = layout_file(&a.c, id).expect("an upgraded member has a layout file");
+
+        let phase = format!("after restarting node {id} on {then:?}");
+        a.restart(id, then, &phase);
+        a.assert_no_layout(upgraded, &phase);
+        if then == Bin::Old {
+            let phase = format!("after upgrading node {id} again");
+            a.restart(id, Bin::New, &phase);
+            a.assert_no_layout(upgraded, &phase);
+        }
+        // Still the same data directory, so the record will name it.
+        assert_eq!(layout_file(&a.c, id), Some(file), "node {id}");
+    }
+    a.assert_no_layout(others, "before the last upgrade");
+    a.restart(*last, Bin::New, "after the last upgrade");
+    a.finish("at the end");
+}
+
+/// #4848: while the first layout is agreed and committed, every member is killed
+/// after each step it has written to its disk and told no other member about.
+/// [`DEBUG_PARK_LAYOUT_ENV`] holds it there, so each kill hits its step.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_layout_is_adopted_although_every_member_crashes_at_every_step() {
+    let Some(mut a) = Adoption::start("layout-steps") else {
+        return;
+    };
+    // Nothing parks before the last member is upgraded: there is no record.
+    a.c.env.push((DEBUG_PARK_LAYOUT_ENV, "1"));
+    let (last, others) = ADOPTION_ORDER.split_last().unwrap();
+    for &id in others {
+        a.restart(id, Bin::New, &format!("after upgrading node {id}"));
+    }
+    a.assert_no_layout(others, "before the last upgrade");
+    a.c.kill(*last);
+    a.c.start(*last, Bin::New);
+
+    let mut crashed = vec![Vec::new(); a.c.members.len()];
+    let deadline = Instant::now() + Duration::from_secs(600);
+    while crashed
+        .iter()
+        .any(|at| LAYOUT_MILESTONES.iter().any(|m| !at.contains(m)))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the members crashed only at {crashed:?}\n{}",
+            tail(&a.c.all_logs())
+        );
+        for (id, at) in crashed.iter_mut().enumerate() {
+            let log = strip_ansi(&a.c.log_of_boot(id, a.c.last_boot(id)));
+            let Some(milestone) = parked_milestone(&log) else {
+                assert!(a.c.running(id), "node {id} exited\n{}", tail(&log));
+                continue;
+            };
+            eprintln!("[upgrade] node {id} is killed at {milestone:?}");
+            a.c.kill(id);
+            // A new leader may replace a "genesis" that was not committed. Then the
+            // member gets there again.
+            if !at.contains(&milestone) {
+                at.push(milestone);
+            }
+            a.c.start(id, Bin::New);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // No crash undid a step, or let a member skip one.
+    for (id, at) in crashed.iter().enumerate() {
+        assert_eq!(at, &LAYOUT_MILESTONES, "node {id}");
+    }
+    for id in 0..a.c.members.len() {
+        wait_ready(&a.c, id);
+    }
+    a.finish("after the crashes");
+}
+
+/// The milestone at which the member that wrote `log` is parked.
+fn parked_milestone(log: &str) -> Option<&'static str> {
+    let (_, rest) = log.split_once(DEBUG_LAYOUT_PARKED_LINE)?;
+    LAYOUT_MILESTONES
+        .into_iter()
+        .find(|m| rest.starts_with(&format!("{m} ")))
 }
 
 // ---------------------------------------------------------------------------
