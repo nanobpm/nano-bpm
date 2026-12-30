@@ -122,6 +122,7 @@ fn rich(k: Key) -> Vec<Event> {
             instance_key: k,
             element_instance_key: k + 1,
             element_id: "work".into(),
+            ended_at: 0,
         },
         completed(k),
     ]
@@ -853,7 +854,9 @@ fn only_the_store_implementation_opens_a_history_file() {
                     sources(&path, out);
                 }
             } else if path.extension().is_some_and(|x| x == "rs")
-                && path.file_name().is_some_and(|n| n != "tests.rs")
+                && !path
+                    .file_stem()
+                    .is_some_and(|n| n == "tests" || n.to_string_lossy().ends_with("_tests"))
             {
                 out.push(path);
             }

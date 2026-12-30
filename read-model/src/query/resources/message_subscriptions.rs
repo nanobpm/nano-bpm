@@ -886,6 +886,7 @@ fn order_terms(
 /// pushed into SQL (a residual is an error): the caller's matcher checks the
 /// rest over each bounded chunk, so a search never reads every candidate to
 /// serve one page. On a split store every store's part is paid from `split`.
+#[allow(clippy::too_many_arguments, reason = "a walk and what it may cost")]
 pub fn correlations_in_order(
     conn: &Connection,
     predicates: &[Predicate],
@@ -1094,6 +1095,7 @@ fn walk_cmp((descending, backwards): (bool, bool), a: WalkKey, b: WalkKey) -> st
 /// index range, so the sign term no index holds is never sorted), regroups
 /// the rows sharing a key value (an index equality seek completes a group a
 /// `LIMIT` split) and tie-sorts each group in memory.
+#[allow(clippy::too_many_arguments, reason = "a walk and what it may cost")]
 fn walk_index_served(
     conn: &Connection,
     predicates: &[Predicate],
@@ -1406,7 +1408,7 @@ fn subscriptions_in_order<T>(
 /// (ADR 0075). `column` leads the order, going down if `descending`; `at` is a
 /// row's value in it if it is an integer. Every store's rows are paid from
 /// `split` before any is dropped.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "a walk and what it may cost")]
 fn first_of_all_stores<T>(
     conn: &Connection,
     resource: &ResourceDecl,
