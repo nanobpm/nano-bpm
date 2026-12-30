@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::adhoc_completion::{
     cancel_keeps_end_listener, closes_after_listeners, drained_step, event_host_drained,
-    runs_end_listeners, waits_for_tools, DrainedStep, HostFacts,
+    refusal_records_cancel, runs_end_listeners, waits_for_tools, DrainedStep, HostFacts,
 };
 use super::resolve::{JobProps, ResolvedUserTask};
 use super::{boundary, expression, Engine, EngineError, IoMappingFailure, Step};
@@ -4226,6 +4226,20 @@ impl Engine {
                 cancel,
                 reported_cancelled,
             );
+            // The parent refused the result, so the container stays, without
+            // the tools it just cancelled: still in its active set, they would
+            // hold it open for good once the incident is resolved (#4768).
+            let refused = !more
+                .iter()
+                .any(|e| matches!(e, Event::AdHocToolCompleted { .. }));
+            if refusal_records_cancel(
+                cancel,
+                refused,
+                end_listeners_done,
+                self.adhoc_completion_wait_active(instance_key, container_key),
+            ) {
+                events.extend(self.adhoc_remaining_cancelled(instance_key, container_key, &active));
+            }
             events.extend(more);
             return (events, followups);
         }

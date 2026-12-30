@@ -193,6 +193,12 @@ again before it completes (#4779). In a replicated group this holds once
 every member advertises `adhoc-completion-wait-v1`. Pinned by
 `engine/tests/adhoc_completion_wait.rs`.
 
+A nested ad-hoc sub-process whose result the outer one refuses (its
+`outputCollection` is not a list) stays open with an incident. Resolving it
+completes the nested one as a container, also when it had cancelled its remaining
+instances (https://github.com/nanobpm/nano-bpm/issues/4768). In a replicated group
+this needs the same capability. Pinned by `engine/tests/adhoc_nested_redrive.rs`.
+
 The `end` execution listeners of a nested ad-hoc sub-process are **executed**
 (https://github.com/nanobpm/nano-bpm/issues/4862). As in Camunda they run before
 its result reaches the outer one, and after its output mappings, also when it
