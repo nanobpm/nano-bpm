@@ -13,13 +13,16 @@ use super::*;
 type PurgeBeforeRead = Arc<Mutex<Option<LogId<NodeId>>>>;
 
 #[derive(Clone, Default)]
-struct CompactingLogStore {
+pub(super) struct CompactingLogStore {
     inner: MemLogStore,
     purge: PurgeBeforeRead,
+    /// Once set, another election of this node is triggered while each vote
+    /// for a new candidate is saved (#5052).
+    pub(super) elect_during_vote_save: Arc<std::sync::OnceLock<Raft>>,
 }
 
 /// The reader openraft hands to its replication tasks.
-struct CompactingReader(CompactingLogStore);
+pub(super) struct CompactingReader(CompactingLogStore);
 
 impl RaftLogReader<RaftConfig> for CompactingReader {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
@@ -55,6 +58,12 @@ impl RaftLogStorage<RaftConfig> for CompactingLogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
+        if let Some(raft) = self.elect_during_vote_save.get()
+            && !vote.is_committed()
+        {
+            raft.trigger().elect().await.expect("trigger election");
+            tokio::task::yield_now().await;
+        }
         self.inner.save_vote(vote).await
     }
 
@@ -94,7 +103,7 @@ impl RaftLogStorage<RaftConfig> for CompactingLogStore {
     }
 }
 
-type Raft = openraft::Raft<RaftConfig>;
+pub(super) type Raft = openraft::Raft<RaftConfig>;
 
 /// Delivers every RPC to the one follower.
 #[derive(Default)]
@@ -120,7 +129,7 @@ impl RaftTransport for ToFollower {
 }
 
 /// Boots a node that compacts only when a test says so.
-async fn boot(
+pub(super) async fn boot(
     id: NodeId,
     max_payload_entries: u64,
     log_store: CompactingLogStore,

@@ -16,6 +16,8 @@ mod large_events;
 mod log_gap;
 
 mod promotion_crash;
+/// #5052: elections triggered faster than a vote is saved.
+mod repeated_elect;
 /// #4797: writes still waiting when a snapshot covers them.
 mod snapshot_over_pending_write;
 
