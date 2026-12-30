@@ -3058,17 +3058,9 @@ async fn handle_client_frame_body(
                         !out.failed.is_empty(),
                         out.rejected.as_ref().map(|(status, _)| *status),
                     ),
-                    body: Some(serde_json::json!({
-                        "signalKey": signal_key
-                            .filter(|_| !out.applied.is_empty())
-                            .map(|k| k.to_string()),
-                        "appliedPartitions": out.applied,
-                        // Itemised so the originator marks only these indeterminate.
-                        "failedPartitions": out.failed,
-                        (crate::SIGNAL_REJECTION_FIELD):
-                            out.rejected.as_ref().map(|(_, detail)| detail),
-                    })),
+                    body: Some(crate::signal_broadcast::peer_reply_body(signal_key, &out)),
                 });
+                // As the reply promised (`PEER_OWNS_FAILED_FIELD`).
                 if !out.failed.is_empty() {
                     server.continue_peer_signal_broadcast(
                         signal_name,

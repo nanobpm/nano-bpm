@@ -114,19 +114,34 @@ fn giving_up_logs_the_signal_and_the_partitions_not_reached() {
     assert!(logged.is_empty(), "{logged:?}");
 }
 
-/// A partition whose peer reported it unknown is that peer's to finish or to
-/// log; one whose peer reply was lost is nobody's (#4797).
+/// A partition is a peer's to finish or to log only if the peer says so. A
+/// lost reply says nothing, and neither does an older peer: it names the
+/// partition but may neither finish it nor log it (#4797).
 #[test]
-fn only_a_lost_peer_reply_leaves_a_partition_given_up() {
-    let mut reported = fanout(None);
-    let body = serde_json::json!({"appliedPartitions": [], "failedPartitions": [0]});
-    assert!(reported.absorb_reply(503, Some(&body), &[0]));
-    assert!(reported.indeterminate.contains(&0));
-    assert_eq!(reported.given_up(&[0, 1, 2]), None);
+fn only_a_peer_that_says_it_owns_a_partition_silences_the_ingress() {
+    let out = KeyedApply {
+        failed: vec![0],
+        ..Default::default()
+    };
+    let mut body = signal_broadcast::peer_reply_body(None, &out);
+    let mut owned = fanout(None);
+    assert!(owned.absorb_reply(503, Some(&body), &[0]));
+    assert!(owned.indeterminate.contains(&0));
+    assert_eq!(owned.given_up(&[0, 1, 2]), None);
+
+    let left = Some((vec![0], vec![1, 2]));
+    body.as_object_mut()
+        .expect("an object")
+        .remove(signal_broadcast::PEER_OWNS_FAILED_FIELD);
+    let mut older = fanout(None);
+    assert!(older.absorb_reply(503, Some(&body), &[0]));
+    assert_eq!(older.given_up(&[0, 1, 2]), left);
+    let logged = errors_logged(|| assert!(older.log_given_up(&[0, 1, 2])));
+    assert_eq!(logged.len(), 1, "{logged:?}");
 
     let mut lost = fanout(None);
     lost.indeterminate.insert(0);
-    assert_eq!(lost.given_up(&[0, 1, 2]), Some((vec![0], vec![1, 2])));
+    assert_eq!(lost.given_up(&[0, 1, 2]), left);
 }
 
 /// The client is promised no delivery (#4797).
