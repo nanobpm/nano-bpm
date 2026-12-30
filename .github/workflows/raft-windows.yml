@@ -121,7 +121,6 @@ jobs:
     # As in publish-c8ctl-binaries.yml: the Windows runner has no reliable
     # toolchain for the codegen.
     name: REST codegen for the native Windows history tests
-    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -150,7 +149,6 @@ jobs:
   history-windows:
     name: split history files (native Windows)
     needs: history-windows-codegen
-    if: ${{ !github.event.pull_request.draft }}
     runs-on: windows-2022
     timeout-minutes: 90
     env:
