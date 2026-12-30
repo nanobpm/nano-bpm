@@ -1209,13 +1209,17 @@ async fn handle_socket(
     registry.register(conn.clone());
 
     let (sink, stream) = socket.split();
-    tokio::spawn(writer_task(
+    let writer = writer_task(
         conn.wants_redispatch.clone(),
         sink,
         rx,
         server.dispatch_wake_handle(),
         conn.disconnected.subscribe(),
-    ));
+    );
+    let releaser = server.clone();
+    tokio::spawn(async move {
+        release_undelivered_jobs(&releaser, writer.await).await;
+    });
     // A console-session socket (#2706) is revoked independently of the reader:
     // a command the reader is awaiting, or a writer stalled on a peer that
     // stops reading, must not keep the connection registered (and receiving
@@ -1251,9 +1255,10 @@ async fn handle_socket(
     )
     .await;
 
-    // Disconnect: drop the connection from the registry. Jobs already pushed but
-    // not completed are reclaimed by lease-deadline expiry (the periodic tick),
-    // so there is nothing else to clean up.
+    // Disconnect: drop the connection from the registry. The writer gives up
+    // the jobs it never wrote (#4902). Jobs already written but not completed
+    // are reclaimed by lease-deadline expiry (the periodic tick): the worker may
+    // hold them, and may still complete them on a new connection.
     registry.unregister(id);
 }
 
@@ -1261,31 +1266,51 @@ async fn handle_socket(
 /// every sender (the [`Connection`] and any await tasks) is dropped or the socket
 /// errors. When a frame drains and the dispatcher had stalled on a full buffer
 /// (`wants_redispatch`), wakes it so re-dispatch is push-driven, not tick-driven.
+///
+/// Returns the jobs it accepted but did not write: they are leased to a worker
+/// that never got them, so the caller must give them up (#4902). A push after
+/// the return fails, so the dispatcher sees that job as undelivered itself.
 async fn writer_task<S>(
     wants_redispatch: Arc<AtomicBool>,
     mut sink: S,
-    rx: mpsc::Receiver<ServerFrame>,
+    mut rx: mpsc::Receiver<ServerFrame>,
     dispatch_wake: Arc<Notify>,
     mut disconnected: tokio::sync::watch::Receiver<bool>,
-) where
+) -> Vec<UndeliveredJob>
+where
     S: futures_util::Sink<Message> + Unpin,
 {
     // Race the WHOLE drain loop (including a send blocked on a peer that
     // stopped reading) against the connection's unregistration, so a revoked
     // or reaped connection stops writing at once (#2706).
+    let mut writing = None;
     let drained = tokio::select! {
-        () = drain_outbound(&wants_redispatch, &mut sink, rx, &dispatch_wake) => true,
+        () = drain_outbound(&wants_redispatch, &mut sink, &mut rx, &mut writing, &dispatch_wake) => true,
         _ = disconnected.wait_for(|gone| *gone) => false,
     };
+    // Refuse further frames first, so none is accepted behind the sweep.
+    rx.close();
+    let mut undelivered: Vec<UndeliveredJob> = writing
+        .iter()
+        .filter_map(UndeliveredJob::of_frame)
+        .collect();
+    // `recv`, not `try_recv`: after `close` it also waits for the frames of
+    // permits reserved before it, and ends once the queue is empty.
+    while let Some(frame) = rx.recv().await {
+        undelivered.extend(UndeliveredJob::of_frame(&frame));
+    }
     if drained {
         let _ = sink.close().await;
     }
+    undelivered
 }
 
 async fn drain_outbound<S>(
     wants_redispatch: &AtomicBool,
     sink: &mut S,
-    mut rx: mpsc::Receiver<ServerFrame>,
+    rx: &mut mpsc::Receiver<ServerFrame>,
+    // The frame being written; still set when the write failed or was cut off.
+    writing: &mut Option<ServerFrame>,
     dispatch_wake: &Notify,
 ) where
     S: futures_util::Sink<Message> + Unpin,
@@ -1304,9 +1329,11 @@ async fn drain_outbound<S>(
             Ok(json) => json,
             Err(_) => continue,
         };
+        *writing = Some(frame);
         if sink.send(Message::text(json)).await.is_err() {
             break;
         }
+        *writing = None;
         // A slot just freed on the outbound buffer. If the dispatcher skipped this
         // connection because the buffer was full, wake it to retry now.
         if wants_redispatch.swap(false, Ordering::Relaxed) {
@@ -4830,6 +4857,97 @@ fn send_job<T: serde::Serialize>(conn: &Connection, job: &T) -> bool {
     }
 }
 
+/// A job activated for a stream worker that was never written to its socket.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UndeliveredJob {
+    job_key: String,
+    /// The fence of THIS activation, for a leased subscription: a later
+    /// activation of the job is never touched.
+    #[serde(default)]
+    job_lease_token: Option<String>,
+}
+
+impl UndeliveredJob {
+    fn of(job: &nanobpm_gateway_rest::models::ActivatedJobResult) -> Self {
+        Self {
+            job_key: job.job_key.0.clone(),
+            job_lease_token: match &job.job_lease_token {
+                nanobpm_gateway_rest::types::Nullable::Present(fence) => Some(fence.clone()),
+                nanobpm_gateway_rest::types::Nullable::Null => None,
+            },
+        }
+    }
+
+    /// The job a queued frame carries, if it is a job push.
+    fn of_frame(frame: &ServerFrame) -> Option<Self> {
+        match frame {
+            ServerFrame::Job { job } => serde_json::from_str(job.get()).ok(),
+            _ => None,
+        }
+    }
+}
+
+/// Gives up the leases of jobs their worker never got (#4902), by ending each
+/// job's lock now: the partition's next expiry tick makes the job available
+/// again. Without this it stays leased to a worker that is gone for the whole
+/// lock timeout. Routed to the partition's CURRENT leader, so it also holds for
+/// a peer's job and after a takeover. A refused release (the partition has no
+/// leader right now) leaves the job to its lock timeout.
+async fn release_undelivered_jobs(server: &ServerImpl, jobs: Vec<UndeliveredJob>) {
+    let changes = crate::rest::JobChanges {
+        timeout: Some(0),
+        ..Default::default()
+    };
+    for job in jobs {
+        let Ok(key) = job.job_key.parse::<u64>() else {
+            continue;
+        };
+        // The server's own action, not the worker's: no caller to authorize.
+        let released = nano_server_raft::caller::scope(
+            None,
+            nano_server_raft::caller::operator_origin(server.update_job_core(
+                key,
+                changes,
+                None,
+                job.job_lease_token,
+            )),
+        )
+        .await;
+        match released {
+            Ok(()) => tracing::debug!(job_key = key, "falcon: released an undelivered job"),
+            Err((status, detail)) => tracing::warn!(
+                job_key = key,
+                status,
+                "falcon: an undelivered job stays leased until its lock times out: {detail}"
+            ),
+        }
+    }
+}
+
+/// Pushes the jobs activated for `conn` and returns how many it accepted. The
+/// others (the connection closed during the activation, or its buffer filled
+/// up) are released on a detached task, so a slow release never holds up the
+/// dispatch pass.
+fn push_jobs(
+    server: &ServerImpl,
+    conn: &Connection,
+    jobs: Vec<nanobpm_gateway_rest::models::ActivatedJobResult>,
+) -> usize {
+    let activated = jobs.len();
+    let undelivered: Vec<UndeliveredJob> = jobs
+        .iter()
+        .filter(|job| !send_job(conn, job))
+        .map(UndeliveredJob::of)
+        .collect();
+    let pushed = activated - undelivered.len();
+    if !undelivered.is_empty() {
+        let server = server.clone();
+        tokio::spawn(async move { release_undelivered_jobs(&server, undelivered).await });
+    }
+    pushed
+}
+
 /// Services one connection for a dispatch pass: leases and pushes jobs for each of
 /// its subscribed job types, in round-robin order, until its credits or outbound
 /// socket room run out. Because the pass shards by connection, this task is the
@@ -4902,11 +5020,7 @@ async fn dispatch_job_type(
                 sub.with_lease,
             )
             .await;
-        for job in local {
-            if send_job(conn, &job) {
-                pushed += 1;
-            }
-        }
+        pushed += push_jobs(server, conn, local) as i64;
 
         // 2. Cluster: pull the shortfall from peers' partitions so a worker
         //    attached to this gateway is fed by the whole cluster. The peer
@@ -4916,7 +5030,8 @@ async fn dispatch_job_type(
         let mut remaining = want.saturating_sub(pushed as usize);
         if remaining > 0 && !peers.is_empty() {
             for &node in peers {
-                if remaining == 0 {
+                // A worker that left during the pass gets no more jobs (#4902).
+                if remaining == 0 || conn.closed.load(Ordering::Relaxed) {
                     break;
                 }
                 let room_now = conn.tx.capacity() as i64;
@@ -4936,12 +5051,9 @@ async fn dispatch_job_type(
                         sub.with_lease,
                     )
                     .await;
-                for job in jobs {
-                    if send_job(conn, &job) {
-                        pushed += 1;
-                        remaining = remaining.saturating_sub(1);
-                    }
-                }
+                let accepted = push_jobs(server, conn, jobs);
+                pushed += accepted as i64;
+                remaining = remaining.saturating_sub(accepted);
             }
         }
     } else {
@@ -4998,7 +5110,8 @@ async fn dispatch_job_type(
         };
         for (src, cap) in plan {
             let remaining = want.saturating_sub(pushed as usize);
-            if remaining == 0 {
+            // A worker that left during the pass gets no more jobs (#4902).
+            if remaining == 0 || conn.closed.load(Ordering::Relaxed) {
                 break;
             }
             let room_now = conn.tx.capacity() as i64;
@@ -5036,11 +5149,7 @@ async fn dispatch_job_type(
                     )
                     .await
             };
-            for job in jobs {
-                if send_job(conn, &job) {
-                    pushed += 1;
-                }
-            }
+            pushed += push_jobs(server, conn, jobs) as i64;
         }
     }
 
@@ -9403,6 +9512,10 @@ mod reject_frame_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "falcon_undelivered_tests.rs"]
+mod undelivered_tests;
 
 /// #2800: a subscription's job activations run on the global dispatcher,
 /// outside the `Subscribe` frame's caller scope, so they must carry the

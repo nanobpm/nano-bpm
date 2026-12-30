@@ -1,0 +1,306 @@
+//! #4902: a job activated for a stream worker that never got it must not stay
+//! leased to that worker for the whole lock timeout.
+//!
+//! Every test uses a lock of [`LOCK_MS`], far longer than the test may run, so
+//! the job can only come back because it was given up, never by lease expiry.
+
+use nanobpmn_engine_core::{Key, partition_of};
+
+use super::*;
+use crate::{ActivationPolicy, Journal, TickPath, build_server_in_memory, cluster};
+
+const LOCK_MS: u64 = 600_000;
+const JOB_TYPE: &str = "undelivered-work";
+
+const BPMN: &str = r#"
+  <bpmn:definitions
+      xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+      xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+      xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+      xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+      xmlns:di="http://www.omg.org/spec/DD/20100524/DI">
+    <bpmn:process id="undelivered">
+      <bpmn:startEvent id="s" />
+      <bpmn:serviceTask id="t">
+        <bpmn:extensionElements><zeebe:taskDefinition type="undelivered-work" /></bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:endEvent id="e" />
+      <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="t" />
+      <bpmn:sequenceFlow id="f1" sourceRef="t" targetRef="e" />
+    </bpmn:process>
+    <bpmndi:BPMNDiagram id="d">
+      <bpmndi:BPMNPlane id="p" bpmnElement="undelivered">
+        <bpmndi:BPMNShape id="s_di" bpmnElement="s"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNShape id="t_di" bpmnElement="t"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNShape id="e_di" bpmnElement="e"><dc:Bounds x="350" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNEdge id="f0_di" bpmnElement="f0"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+        <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="290" y="118" /><di:waypoint x="350" y="118" /></bpmndi:BPMNEdge>
+      </bpmndi:BPMNPlane>
+    </bpmndi:BPMNDiagram>
+  </bpmn:definitions>"#;
+
+fn connection(id: ConnId) -> (Arc<Connection>, mpsc::Receiver<ServerFrame>) {
+    let (tx, rx) = mpsc::channel::<ServerFrame>(8);
+    let conn = Arc::new(Connection {
+        id,
+        tx,
+        subs: Mutex::new(HashMap::new()),
+        submission_outstanding: AtomicI64::new(0),
+        submission_window: 0,
+        create_slots: Arc::new(tokio::sync::Semaphore::new(0)),
+        await_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+        limits: FalconLimits::client_from_env(),
+        closed: AtomicBool::new(false),
+        disconnected: tokio::sync::watch::channel(false).0,
+        wants_redispatch: Arc::new(AtomicBool::new(false)),
+        last_seen_ms: AtomicU64::new(0),
+        reply_overflow: Arc::new(AtomicUsize::new(0)),
+        shutdown: Notify::new(),
+    });
+    (conn, rx)
+}
+
+/// Registers a worker with credit for every job of a test in its own registry.
+async fn subscribed(
+    server: &ServerImpl,
+    worker: &str,
+    with_lease: bool,
+) -> (Arc<Registry>, Arc<Connection>, mpsc::Receiver<ServerFrame>) {
+    let registry = Registry::new();
+    let (conn, rx) = connection(1);
+    registry.register(conn.clone());
+    handle_client_frame(
+        server,
+        &registry,
+        &conn,
+        worker,
+        ClientFrame::Subscribe {
+            job_type: JOB_TYPE.into(),
+            with_lease,
+            job_credits: 8,
+            fetch_variable: None,
+            timeout: Some(LOCK_MS),
+            worker: Some(worker.into()),
+            tenant_ids: None,
+            tenant_filter: None,
+        },
+        Channel::Client,
+    )
+    .await;
+    (registry, conn, rx)
+}
+
+async fn single_node() -> ServerImpl {
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_partition(0)],
+        cluster::Topology::single(1),
+    );
+    deploy(&server).await;
+    server
+}
+
+async fn deploy(server: &ServerImpl) {
+    server
+        .deploy_centralized(
+            vec![("undelivered.bpmn".into(), BPMN.into())],
+            "<default>".into(),
+        )
+        .await
+        .expect("deploy");
+}
+
+/// Creates one instance on `server`; returns its key.
+async fn create(server: &ServerImpl) -> Key {
+    server
+        .create_for_stream(Some("undelivered".into()), None, Default::default())
+        .await
+        .expect("create")
+        .0
+}
+
+/// Whether the job of `instance` was ever activated, on its leader `owner`.
+async fn was_activated(owner: &ServerImpl, instance: Key) -> bool {
+    owner
+        .engine_handle_for(partition_of(instance))
+        .expect("the owner hosts the partition")
+        .with(move |journal| {
+            journal
+                .state()
+                .jobs
+                .values()
+                .any(|job| job.instance_key == instance && job.activated)
+        })
+        .await
+}
+
+/// Runs the owner's clock tick until another worker is offered the job of
+/// `instance`; false when it stays leased.
+async fn offered_to_another(
+    owner: &ServerImpl,
+    path: TickPath,
+    with_lease: bool,
+    instance: Key,
+) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        owner.clock_tick(path, now_millis(), true).await;
+        let jobs = owner
+            .activate_for_stream_with_lease(JOB_TYPE, "next", 1, LOCK_MS, None, with_lease)
+            .await;
+        if jobs
+            .iter()
+            .any(|j| j.process_instance_key.0 == instance.to_string())
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// The connection dies while the pass activates for it: `send_job` is refused.
+#[tokio::test]
+async fn a_job_refused_by_a_gone_connection_is_offered_to_the_next_worker() {
+    for with_lease in [true, false] {
+        let server = single_node().await;
+        let instance = create(&server).await;
+        let (registry, _conn, rx) = subscribed(&server, "gone", with_lease).await;
+        // The writer is gone but the reader has not unregistered yet.
+        drop(rx);
+        dispatch_jobs(&server, &registry).await;
+        assert!(
+            was_activated(&server, instance).await,
+            "the pass must have activated the job for the gone worker"
+        );
+        assert!(
+            offered_to_another(&server, TickPath::Local, with_lease, instance).await,
+            "with_lease={with_lease}: the job stayed leased to a worker that never got it"
+        );
+    }
+}
+
+/// The same for a job of a partition led by ANOTHER node: the gateway whose
+/// worker went away must give the lease back to the partition's leader.
+#[tokio::test]
+async fn a_peers_job_refused_by_a_gone_connection_is_offered_to_the_next_worker() {
+    let mut listeners = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        peers.push(crate::test_peer_url::peer_url(
+            listener.local_addr().expect("addr").port(),
+        ));
+        listeners.push(listener);
+    }
+    let nodes: Vec<ServerImpl> = (0..2)
+        .map(|node_id| {
+            let topology = cluster::Topology::genesis(cluster::ClusterSettings {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: 2,
+                replication_factor: 2,
+                observers: Vec::new(),
+            });
+            let journals = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            let mut node = build_server_in_memory(journals, topology);
+            node.activation_policy = ActivationPolicy::Auto;
+            node
+        })
+        .collect();
+    for (node, listener) in nodes.iter().zip(listeners) {
+        let app = crate::clustered_startup_tests::peer_facing_app(node.clone(), Registry::new());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    tokio::join!(nodes[0].raft_bootstrap(), nodes[1].raft_bootstrap());
+    let (owner, gateway) = (&nodes[0], &nodes[1]);
+    let settled = std::time::Instant::now() + Duration::from_secs(20);
+    while owner.led_partitions().len() != 1 || gateway.led_partitions().len() != 1 {
+        assert!(std::time::Instant::now() < settled, "one leader per node");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    deploy(owner).await;
+
+    for with_lease in [true, false] {
+        // Creates rotate over the partitions: take one on a partition the
+        // gateway does not lead.
+        let mut instance = create(owner).await;
+        if !owner.led_partitions().contains(&partition_of(instance)) {
+            instance = create(owner).await;
+        }
+        assert!(
+            owner.led_partitions().contains(&partition_of(instance)),
+            "creates rotate over both partitions"
+        );
+        let (registry, _conn, rx) = subscribed(gateway, "gone", with_lease).await;
+        drop(rx);
+        let activated = std::time::Instant::now() + Duration::from_secs(10);
+        while !was_activated(owner, instance).await {
+            assert!(
+                std::time::Instant::now() < activated,
+                "the gateway pulls the job from its peer"
+            );
+            dispatch_jobs(gateway, &registry).await;
+        }
+        assert!(
+            offered_to_another(owner, TickPath::Raft, with_lease, instance).await,
+            "with_lease={with_lease}: the job stayed leased to a worker that never got it"
+        );
+    }
+}
+
+/// A job frame as the dispatcher queues it.
+fn job_frame(key: u64) -> ServerFrame {
+    let job = serde_json::json!({"jobKey": key.to_string(), FENCE: format!("fence-{key}")});
+    ServerFrame::Job {
+        job: serde_json::value::to_raw_value(&job).expect("raw job"),
+    }
+}
+
+const FENCE: &str = "jobLeaseToken";
+
+/// Jobs accepted into the outbound buffer but never written are undelivered
+/// too: the one whose write is cut off and the ones queued behind it.
+#[tokio::test(start_paused = true)]
+async fn the_writer_hands_back_the_jobs_it_did_not_write() {
+    // The peer stops reading at job 2. Keyed on the job, not on a frame count:
+    // the writer's first heartbeat may go out before, between or after them.
+    let sink = Box::pin(futures_util::sink::unfold(
+        (),
+        |(), m: Message| async move {
+            if m.to_text().is_ok_and(|text| text.contains("fence-2")) {
+                std::future::pending::<()>().await;
+            }
+            Ok::<_, ()>(())
+        },
+    ));
+    let (tx, rx) = mpsc::channel::<ServerFrame>(8);
+    for key in [1, 2] {
+        tx.try_send(job_frame(key)).expect("room");
+    }
+    tx.try_send(ServerFrame::Heartbeat).expect("room");
+    tx.try_send(job_frame(3)).expect("room");
+    let (gone, gone_rx) = tokio::sync::watch::channel(false);
+    let writer = tokio::spawn(writer_task(
+        Arc::new(AtomicBool::new(false)),
+        sink,
+        rx,
+        Arc::new(Notify::new()),
+        gone_rx,
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!writer.is_finished(), "the second write is stalled");
+    gone.send_replace(true);
+    let undelivered = writer.await.expect("writer");
+    let keys: Vec<&str> = undelivered.iter().map(|j| j.job_key.as_str()).collect();
+    assert_eq!(keys, ["2", "3"], "job 1 was written, 2 and 3 were not");
+    assert_eq!(undelivered[0].job_lease_token.as_deref(), Some("fence-2"));
+    assert!(tx.is_closed(), "a later push is refused, not lost");
+}

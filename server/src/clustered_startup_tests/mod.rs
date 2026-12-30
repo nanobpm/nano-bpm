@@ -5238,7 +5238,10 @@ async fn protected_create_reroutes_around_a_shedding_owner() {
 /// serves both the public client `/falcon` channel and the intra-cluster
 /// `/cluster` channel (secret disabled) on one listener, so peer uplinks —
 /// which now dial `/cluster` — reach it exactly as in a real cluster.
-fn peer_facing_app(server: ServerImpl, registry: std::sync::Arc<falcon::Registry>) -> axum::Router {
+pub(crate) fn peer_facing_app(
+    server: ServerImpl,
+    registry: std::sync::Arc<falcon::Registry>,
+) -> axum::Router {
     falcon::router(server.clone(), registry.clone())
         .merge(falcon::cluster_router(server, registry, None))
 }
