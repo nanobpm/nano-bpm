@@ -22,6 +22,8 @@
 non-#[test] helper fns in tests/*.rs"
 )]
 
+#[path = "support/bounded_command.rs"]
+mod bounded_command;
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
@@ -37,6 +39,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bounded_command::{COMMAND_BUDGET, run_within};
 use nano_server_storage::{basecopy, basecopy_transfer, seglog};
 use nanobpmn_engine_core::Engine;
 use server_guard::ServerGuard;
@@ -72,7 +75,7 @@ impl Drop for Scratch {
 
 struct Source {
     /// `None` once killed.
-    server: Option<ServerGuard>,
+    child: Option<ServerGuard>,
     port: u16,
     standby_url: String,
 }
@@ -100,8 +103,8 @@ impl Source {
                 command.env(k, v);
             }
         }
-        let mut server = ServerGuard::new(command.spawn().expect("spawn source"));
-        let stdout = server.child_mut().stdout.take().unwrap();
+        let mut child = ServerGuard::new(command.spawn().expect("spawn source"));
+        let stdout = child.child_mut().stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let log_path = data.with_extension("log");
         std::thread::spawn(move || {
@@ -139,14 +142,14 @@ impl Source {
             std::thread::sleep(Duration::from_millis(50));
         }
         Self {
-            server: Some(server),
+            child: Some(child),
             port,
             standby_url: format!("http://{}", standby.unwrap()),
         }
     }
 
     fn kill(&mut self) {
-        drop(self.server.take());
+        self.child = None;
     }
 }
 
@@ -234,14 +237,8 @@ fn standby_command(
     command
 }
 
-fn run(mut command: Command) -> (i32, String, String) {
-    let out = command.output().expect("run standby attach");
-    server_guard::check_exit(Ok(out.status));
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+fn run(command: Command) -> (i32, String, String) {
+    run_within(command, COMMAND_BUDGET)
 }
 
 fn base_position(stdout: &str) -> u64 {

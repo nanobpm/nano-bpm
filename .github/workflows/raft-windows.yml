@@ -9,7 +9,8 @@
 # identity works, or that an installed snapshot is read back after a restart.
 # This job runs exactly those tests on a real NTFS volume, and two that create
 # and take over the read model's history files (#4593): NTFS flushes a file only
-# through a handle that may write. Nothing else.
+# through a handle that may write. It also runs the tests of the layout group's
+# store (#4840), whose votes need the same proven directory sync. Nothing else.
 #
 # NOT a required gate (see `optionalChecks` in AGENTS.md). No retries.
 
@@ -25,6 +26,7 @@ on:
       - 'server/crates/nano-server-raft/**'
       - 'read-model/src/store/history/**'
       - 'read-model/src/dir_sync.rs'
+      - 'server/crates/nano-server-storage/src/basecopy_transfer.rs'
       - 'server/crates/nano-server-storage/src/durable_fs.rs'
       - 'server/crates/nano-server-storage/src/handover.rs'
       - 'server/crates/nano-server-storage/src/marker_files.rs'
@@ -113,6 +115,22 @@ jobs:
           run nano-server-storage --lib "${storage[@]}"
           run nano-server-storage --test=crash_point a_crash_point_is_a_kill_and_an_abort_is_a_crash
           run nano-server-raft --lib "${raft[@]/#/raft::tests::}" "${promotion[@]}"
+
+      - name: Run the layout store tests on NTFS
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          # The whole module, so that a new test needs no entry here.
+          scripts/with-codegen-stubs.sh cargo test --manifest-path server/Cargo.toml \
+            -p nano-server-raft --lib -- layout_group::store::tests:: 2>&1 |
+            tee "$RUNNER_TEMP/layout-store.log"
+          grep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed" "$RUNNER_TEMP/layout-store.log" ||
+            { echo "::error::no layout store test ran"; exit 1; }
 
       - name: Run the history file tests on NTFS
         if: ${{ !cancelled() }}

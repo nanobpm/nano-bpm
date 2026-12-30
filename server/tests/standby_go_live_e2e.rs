@@ -19,6 +19,8 @@
 non-#[test] helper fns in tests/*.rs"
 )]
 
+#[path = "support/bounded_command.rs"]
+mod bounded_command;
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
@@ -37,6 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bounded_command::{COMMAND_BUDGET, run_within};
 use nano_server_net::cluster_tls::{AutoTls, upgrade_plaintext_url};
 use nano_server_net::secret::CLUSTER_SECRET_HEADER;
 use nano_server_storage::handover::{self, Record};
@@ -228,35 +231,16 @@ impl Drop for Pair {
     }
 }
 
-fn run(mut command: Command) -> (i32, String, String) {
-    let out = command.output().expect("run a standby command");
-    outcome(out)
+/// Runs a command that must end; one that hangs fails the test with what it
+/// printed (#4895).
+fn run(command: Command) -> (i32, String, String) {
+    run_within(command, COMMAND_BUDGET)
 }
 
 /// [`run`] for a command that must exit although `--serve` would keep it
 /// running: one that serves instead is killed and fails the test.
-fn run_refused(mut command: Command) -> (i32, String, String) {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().expect("run a standby command");
-    let started = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if started.elapsed() > BUDGET {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("the command was not refused: {command:?}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    outcome(child.wait_with_output().unwrap())
-}
-
-fn outcome(out: std::process::Output) -> (i32, String, String) {
-    server_guard::check_exit(Ok(out.status));
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+fn run_refused(command: Command) -> (i32, String, String) {
+    run_within(command, BUDGET)
 }
 
 /// A server process. A source that fences itself restarts in place and
@@ -444,6 +428,23 @@ impl Node {
     /// Waits for a node that kills itself at a crash point.
     fn died(&mut self) {
         until("the crash point is reached", || self.has_exited());
+    }
+}
+
+impl Drop for Node {
+    /// A failed test shows what its servers wrote, as the reason a command
+    /// against them hung or failed is often there (#4895).
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let printed = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            let printed: Vec<&str> = printed.iter().map(|(_, line)| line.as_str()).collect();
+            let stderr = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+            eprintln!(
+                "the server on port {} printed:\n{}\nits stderr:\n{stderr}",
+                self.port,
+                printed.join("\n")
+            );
+        }
     }
 }
 
@@ -1918,6 +1919,30 @@ fn a_rollback_after_a_write_is_refused() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("would lose"), "{err}");
     assert_eq!(pair.leaders(), (false, true));
+}
+
+/// #4895: a source that accepts the connection and never answers ends the
+/// go-live, the follow and the attach with an error; none waits forever.
+#[test]
+fn a_source_that_never_answers_ends_the_go_live() {
+    let pair = Pair::new("silent-source");
+    let source = pair.source(&[]);
+    create_n(source.port, 2);
+    pair.attach();
+    let pid = i32::try_from(source.child.as_ref().unwrap().id()).unwrap();
+    // Frozen, its kernel still accepts connections. Killed at the end.
+    // SAFETY: signals the child this test owns, which is not reaped yet.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let hook = [(CRASH, "standby-short-silence")];
+    for (code, _, err) in [
+        pair.go_live(&hook),
+        run(pair.command("follow", &["--until-caught-up"], &hook)),
+        run(pair.command("attach", &[], &hook)),
+    ] {
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("the source did not answer"), "{err}");
+    }
+    assert_eq!(pair.leaders(), (true, false));
 }
 
 /// A soft job lock is not in the journal, yet its worker holds the job: the

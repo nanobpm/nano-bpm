@@ -1,7 +1,8 @@
 //! The ad-hoc container completion decisions as pure kernels: what a drained
 //! container does next, whether a natural completion must wait (#4779),
-//! when a container that hosts an event sub-process may complete (#4717), and
-//! how cancelling the remaining instances treats `end` listeners (#4853).
+//! when a container that hosts an event sub-process may complete (#4717), how
+//! cancelling the remaining instances treats `end` listeners (#4853), and when
+//! a refused completion records that cancellation (#4768).
 //!
 //! This module is the *decision* half; the *gathering* half (reading the
 //! container's record, children, jobs, incidents and the wait's activation)
@@ -127,6 +128,21 @@ pub(crate) fn cancel_keeps_end_listener(
         && !tools_active
         && !live_event_subprocess
         && !blocked_by_incident
+}
+
+/// Whether a nested container whose result the parent refused (`refused`)
+/// records that it cancelled its remaining instances (`cancelling`), so that
+/// they do not hold it open once the incident is resolved (#4768). Not after its
+/// `end` listeners (`end_listeners_done`): the cancellation is recorded by then.
+/// Only while the completion wait is active (`wait_active`), as the previous
+/// release keeps the cancelled tools.
+pub(crate) fn refusal_records_cancel(
+    cancelling: bool,
+    refused: bool,
+    end_listeners_done: bool,
+    wait_active: bool,
+) -> bool {
+    cancelling && refused && !end_listeners_done && wait_active
 }
 
 #[cfg(test)]
