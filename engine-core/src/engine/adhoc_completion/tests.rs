@@ -111,3 +111,31 @@ fn closing_after_listeners_matches_the_pre_extraction_derivation_exhaustively() 
         assert_eq!(closes_after_listeners(cancelled, outstanding, live), !waits);
     }
 }
+
+#[test]
+fn running_end_listeners_matches_the_pre_extraction_gate_exhaustively() {
+    for bits in 0..1 << 3 {
+        let [cancel, active, none_declared] = flags(bits);
+        // The pre-extraction gate, verbatim over the same facts.
+        let pre = (!cancel || active) && !none_declared;
+        assert_eq!(
+            runs_end_listeners(cancel, active, !none_declared),
+            pre,
+            "{bits:03b}"
+        );
+    }
+}
+
+#[test]
+fn a_cancel_request_keeps_the_listener_as_pre_extraction_exhaustively() {
+    let mut keeps = 0;
+    for bits in 0..1 << 5 {
+        let [active, open, no_tools, blocked, no_event_subprocess] = flags(bits);
+        // The pre-extraction predicate, verbatim over the same facts.
+        let pre = active && open && no_tools && !blocked && no_event_subprocess;
+        let got = cancel_keeps_end_listener(active, open, !no_tools, !no_event_subprocess, blocked);
+        assert_eq!(got, pre, "{bits:05b}");
+        keeps += u32::from(got);
+    }
+    assert_eq!(keeps, 1);
+}

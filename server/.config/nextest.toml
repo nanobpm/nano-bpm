@@ -86,10 +86,19 @@ real-binary-security = { max-threads = 1 }
 filter = 'binary(cluster_e2e) or binary(/^cluster_tls_/) or binary(security_cluster_secret_rf3) or binary(rf3_create_failover_e2e) or binary(voter_read_model_e2e) or binary(falcon_failover_jobs_e2e) or binary(job_priority_e2e) or binary(emptied_voter_e2e) or binary(layout_group_e2e) or binary(orphan_sweep_cluster_e2e) or test(=a_cold_spilled_member_holds_the_same_engine_states_as_its_peers) or binary(handoff_receiver_crash_e2e) or binary(lineage_gate_e2e) or binary(promoted_observer_crash_e2e) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
 test-group = 'serial-heavy'
 threads-required = 'num-test-threads'
+# Run these first (#4882). Each one waits for an idle pool, so mixing them with
+# the parallel tests, or leaving them to the end, wastes threads.
+priority = 100
 
 [[profile.default.overrides]]
 filter = 'binary(/^security_/)'
 test-group = 'real-binary-security'
+
+# The other process tests are slow too: start them before the short unit tests,
+# so that a run does not end on a few long ones (#4882).
+[[profile.default.overrides]]
+filter = 'binary(/_e2e$/) or binary(/^security_/)'
+priority = 50
 
 # A test whose process exits while something still holds its stdout/stderr open
 # (a leaked child process or inherited handle) is a defect, not a warning (#1474).

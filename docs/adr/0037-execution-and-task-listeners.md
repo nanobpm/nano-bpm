@@ -248,7 +248,7 @@ State each boundary in `PERFORMANCE.md` / the feature matrix:
     re-selected), the **embedded sub-process** (and, since a **call activity** is
     spliced into a sub-process before deploy, call activities too), the
     **multi-instance body** (fires once, after every child completes), and the
-    **ad-hoc sub-process container** (natural, no-further-activations completion).
+    **ad-hoc sub-process container** (natural or cancelling completion).
     Each `finalize_*` re-derives its structural tail from still-resident state
     (the parked element stays active, its scope resident until `ElementCompleted`),
     so a node restart between park and drain is replay-safe.
@@ -258,12 +258,11 @@ State each boundary in `PERFORMANCE.md` / the feature matrix:
     re-selection. If re-selection then matches no flow (and there is no default),
     the gateway raises a no-matching-flow incident and keeps its token, exactly as
     its non-listener path does — it does not silently complete and drop the token.
-  - The ad-hoc container's `end` listeners fire on the **natural** completion path
-    (the agent returns no further activations and no tools remain). The
-    agent-signalled *cancel-remaining-instances* and *completion-condition-
-    fulfilled* completions cancel any still-running tools and stay inline (the
-    `cancelled` flag cannot be re-derived at drain), so they do not run end
-    listeners — treated as an aborted, not a clean, completion.
+  - The ad-hoc container's `end` listeners fire on every completion of the
+    container, also one that cancels its remaining instances (*cancel-remaining-
+    instances*, *completion-condition-fulfilled*), as in Zeebe (#4853). The
+    remaining tools are cancelled first; `AdHocCompletionDeferred { cancelled }`
+    keeps the cancellation for the `AdHocCompleted` emitted at drain.
 - **Task listeners (§6) are implemented in engine-core** (user-task
   `creating`/`assigning`/`updating`/`completing`/`canceling` denial + corrections);
   their transport/SDK plumbing and read-model projection are the follow-ups.

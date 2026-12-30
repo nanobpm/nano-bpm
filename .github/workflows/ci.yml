@@ -449,6 +449,9 @@ jobs:
       - name: Drafts, ready PRs, merge batches and main run the right jobs (#4660)
         working-directory: scripts
         run: node --test ci-tiers.test.mjs
+      - name: The server test shards run every test exactly once (#4882)
+        working-directory: scripts
+        run: node --test nextest-shards.test.mjs
 
   fmt:
     name: rustfmt (pinned nightly)
@@ -1804,8 +1807,8 @@ jobs:
 
   # The server gate is split into three jobs (#2422) so a lost runner names the
   # phase that lost it: `server-clippy`, `server-build` (compiles the test
-  # binaries into a nextest archive) and `server-test` (runs the archive, no
-  # rustc on that runner). `server` aggregates them under the required check
+  # binaries into a nextest archive) and `server-test` (runs the archive in
+  # shards, no rustc on those runners). `server` aggregates them under the required check
   # name `server (clippy + test)` (.mergify.yml, branch protection, AGENTS.md).
   server-clippy:
     name: server (clippy)
@@ -2028,8 +2031,15 @@ jobs:
           retention-days: 1
 
   server-test:
-    name: server (test)
+    name: server (test ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-24.04
+    # Sharded (#4882): one runner took 29-35 minutes and hit the 40 minute limit.
+    # To add capacity, append the next number here; nothing else names the count.
+    strategy:
+      # A failing shard does not hide the failures of the others.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     needs: [changes, server-build]
     # Also on the console login TLS e2e suite's files (#2855), so `server (clippy + test)` gates every member unconditionally.
     if: &console_tls_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.consoletls == 'true' }}
@@ -2101,6 +2111,12 @@ jobs:
         working-directory: server
         env:
           NANOBPMN_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+          # `slice` deals the tests of the whole run out in turn, in list order,
+          # so each binary's tests are spread evenly over the shards. The slow
+          # process tests share binaries, so this balances time as well as
+          # count: no shard gets a whole `*_e2e` binary. (`count` starts again
+          # at shard 1 for every binary, which overloads shard 1.)
+          PARTITION: slice:${{ matrix.shard }}/${{ strategy.job-total }}
         # Run with nextest so the heavy, timing-sensitive integration tests
         # (`clustered_startup_tests` — in server/src/clustered_startup_tests/,
         # still the bin's unit-test binary, ADR 0064 phase 4 — spin up
@@ -2153,12 +2169,23 @@ jobs:
           trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
           ulimit -v 3500000
           export NANO_TEST_AS_LIMIT_KB=3500000
-          node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --archive-file "$RUNNER_TEMP/server-tests.tar.zst" --workspace-remap . --test-threads 4
+          # The same arguments as the run, so the list is what this shard runs.
+          cargo nextest list --archive-file "$RUNNER_TEMP/server-tests.tar.zst" --workspace-remap . --partition "$PARTITION" --message-format json > "$RUNNER_TEMP/shard-${{ matrix.shard }}.json"
+          node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --archive-file "$RUNNER_TEMP/server-tests.tar.zst" --workspace-remap . --partition "$PARTITION" --test-threads 4
+      - name: Upload the shard's test list
+        # Compared with the other shards' lists by the `server` job.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-test-shard-list-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
       - name: Upload the resource-monitor log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: server-test-resource-monitor
+          name: server-test-resource-monitor-${{ matrix.shard }}
           path: ${{ runner.temp }}/resource-monitor.log
           if-no-files-found: ignore
           retention-days: 7
@@ -2440,6 +2467,13 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e server-security-e2e read-model-test rust-worker-test
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: server-test-shard-list-*
+          path: ${{ runner.temp }}/shard-lists
+          merge-multiple: true
+      - name: Every server test ran in exactly one shard (#4882)
+        run: node scripts/nextest-shards.mjs "$RUNNER_TEMP/shard-lists"
 
   console:
     name: console (typecheck + test)

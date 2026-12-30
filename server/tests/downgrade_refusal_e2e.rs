@@ -1014,6 +1014,22 @@ fn event_subprocess_bpmn(direct: bool) -> String {
     ))
 }
 
+/// An ad-hoc sub-process with an `end` listener: nested in the container when
+/// `nested`, else beside it in an embedded sub-process tool, which every release
+/// knows (#4862).
+fn end_listener_bpmn(nested: bool) -> String {
+    let inner = format!(
+        r#"<bpmn:adHocSubProcess id="in"><bpmn:extensionElements><zeebe:executionListeners><zeebe:executionListener eventType="end" type="l" /></zeebe:executionListeners></bpmn:extensionElements>{}</bpmn:adHocSubProcess>"#,
+        service_task("t")
+    );
+    if nested {
+        return adhoc_bpmn(&inner);
+    }
+    adhoc_bpmn(&format!(
+        r#"<bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />{inner}<bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="in" /></bpmn:subProcess>"#
+    ))
+}
+
 fn service_task(id: &str) -> String {
     format!(
         r#"<bpmn:serviceTask id="{id}"><bpmn:extensionElements><zeebe:taskDefinition type="{id}" /></bpmn:extensionElements></bpmn:serviceTask>"#
@@ -1175,6 +1191,15 @@ fn previous_release_binary_refuses_a_listener_job_it_would_reorder() {
 #[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
 fn previous_release_binary_refuses_an_event_subprocess_in_an_adhoc_subprocess() {
     assert_adhoc_shape_refused(event_subprocess_bpmn, "EventSubProcessHost");
+}
+
+/// #4862: the previous release refuses the storage of a nested ad-hoc
+/// sub-process with an `end` listener, from the journal and past a snapshot,
+/// instead of never running it; it serves the same elements in a released shape.
+#[test]
+#[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_nested_adhoc_end_listeners() {
+    assert_adhoc_shape_refused(end_listener_bpmn, "NestedEndListeners");
 }
 
 /// #4717: the previous release refuses the interruption record on its own, and

@@ -1673,17 +1673,17 @@ impl ServerImpl {
             })
             .flatten();
 
-        // Remote nodes to draw the shortfall from once local partitions are
-        // drained (REST job aggregation, the analog of the stream dispatcher's
-        // peer pull). Empty on a single-node cluster ⇒ the whole peer path is
-        // skipped and this method is byte-identical to the pre-cluster long poll.
-        let peers = self.peer_nodes();
         let with_lease = matches!(
             body.with_lease.as_ref(),
             Some(types::Nullable::Present(true))
         );
 
         loop {
+            // Remote nodes to draw the shortfall from once local partitions are
+            // drained (REST job aggregation, the analog of the stream dispatcher's
+            // peer pull). Empty on a single-node cluster ⇒ the whole peer path is
+            // skipped. Read on every pass: a long poll may outlive a leader (#4716).
+            let peers = self.job_peers();
             let mut jobs = self
                 .try_activate(
                     &job_type,
@@ -1751,10 +1751,13 @@ impl ServerImpl {
                     // Wait for a wake-up or the remaining window, then retry. The
                     // `jobs_available` notify only fires for LOCAL job arrivals, so
                     // when peers exist we cap the wait to a short poll interval to
-                    // re-pull from them within bounded latency. Single-node keeps
-                    // the original unbounded wait (no peers, nothing to re-poll).
+                    // re-pull from them within bounded latency. The cap depends on
+                    // the topology, not on the peers of this pass: a node that
+                    // leads everything now has none, and may lose the leadership
+                    // while it waits (#4716). Single-node keeps the original
+                    // unbounded wait (nothing to re-poll).
                     let remaining = deadline - now;
-                    let wait = if peers.is_empty() {
+                    let wait = if self.engine.topology().is_single_node() {
                         remaining
                     } else {
                         remaining.min(Duration::from_millis(PEER_ACTIVATION_POLL_MS))

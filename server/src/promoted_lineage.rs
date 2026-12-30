@@ -26,10 +26,14 @@
 //! raised, so the node boots as an observer again. [`verify_recovered_lineage`] fails closed when the marker
 //! and the recovered log disagree.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use nano_server_storage::handover::crash_point;
+#[cfg(test)]
+pub(crate) use nano_server_storage::marker_files::{atomic_staging_path, faults};
+pub(crate) use nano_server_storage::marker_files::{
+    remove_dir_if_present, remove_file_if_present, sync_dir, sync_dir_if_present, write_atomic,
+};
 
 /// File name of the committed promotion marker under `<data_dir>/raft`.
 const MARKER_FILE: &str = "observer-promotion.json";
@@ -139,114 +143,6 @@ fn parse_staging(text: &str) -> Result<Vec<StagedPartition>, String> {
 
 fn staging_path(root: &Path) -> PathBuf {
     raft_dir(root).join(STAGING_FILE)
-}
-
-/// Fsyncs a directory so a rename or a new entry in it is durable. Reuses
-/// the crate's Windows-safe helper: opening a directory as a file fails on
-/// Windows, where the rename is already durable once it returns.
-pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    crate::sync_marker_parent_dir(Some(normalize_dir(dir)))
-}
-
-/// An empty path names the current directory (the root of a relative
-/// journal such as `journal.jsonl`), but `File::open("")` fails: map it
-/// to `.` so every directory sync opens a real path (#3703 review).
-fn normalize_dir(dir: &Path) -> &Path {
-    if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    }
-}
-
-/// The temp file [`write_atomic`] stages `path` in before the rename. The
-/// one definition of that name, so a test can block writes to `path`
-/// (occupy the staging path) while `path` itself stays readable (#4474).
-pub(crate) fn atomic_staging_path(path: &Path) -> PathBuf {
-    path.with_extension("tmp")
-}
-
-/// Writes `bytes` to `path` atomically: temp file, fsync, rename, fsync of
-/// the parent directory.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other(format!("{} has no parent", path.display())))?;
-    let tmp = atomic_staging_path(path);
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    #[cfg(test)]
-    faults::check(path, faults::Op::SyncAfterRename)?;
-    sync_dir(dir)
-}
-
-/// Injected I/O faults, keyed by path so parallel tests never affect each
-/// other. They stand in for a disk that accepts a rename and then fails the
-/// directory sync or the unlink, which file permissions cannot reproduce.
-#[cfg(test)]
-pub(crate) mod faults {
-    use std::path::{Path, PathBuf};
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum Op {
-        /// [`super::write_atomic`]: the rename lands, the directory sync fails.
-        SyncAfterRename,
-        /// [`super::remove_file_if_present`]: the file cannot be removed.
-        Remove,
-    }
-
-    static ARMED: std::sync::Mutex<Vec<(PathBuf, Op)>> = std::sync::Mutex::new(Vec::new());
-
-    fn armed() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Op)>> {
-        ARMED.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Fails `op` on `path` until [`clear`].
-    pub(crate) fn arm(path: &Path, op: Op) {
-        armed().push((path.to_path_buf(), op));
-    }
-
-    pub(crate) fn clear(path: &Path) {
-        armed().retain(|(p, _)| p != path);
-    }
-
-    pub(super) fn check(path: &Path, op: Op) -> std::io::Result<()> {
-        if armed().iter().any(|(p, o)| p == path && *o == op) {
-            return Err(std::io::Error::other(format!(
-                "injected {op:?} fault on {}",
-                path.display()
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// Syncs `dir` when it exists; a never-created directory has nothing to
-/// make durable.
-pub(crate) fn sync_dir_if_present(dir: &Path) -> std::io::Result<()> {
-    if dir.is_dir() { sync_dir(dir) } else { Ok(()) }
-}
-
-pub(crate) fn remove_dir_if_present(dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(dir) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-pub(crate) fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    faults::check(path, faults::Op::Remove)?;
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
 }
 
 /// Step 1: records that `partitions` are being staged, then clears their
@@ -640,15 +536,6 @@ pub(crate) fn verify_recovered_lineage(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A relative journal (`journal.jsonl`) yields an empty root: syncing it
-    /// must open the current directory, not fail with ENOENT (#3703 review).
-    #[test]
-    fn sync_dir_of_empty_relative_root_syncs_current_dir() {
-        assert_eq!(normalize_dir(Path::new("")), Path::new("."));
-        assert_eq!(normalize_dir(Path::new("a")), Path::new("a"));
-        sync_dir(Path::new("")).expect("empty root syncs as `.`");
-    }
 
     /// #3703 review: once the marker is durably written, a failure to drop
     /// the staging record must not report the commit as failed (the caller

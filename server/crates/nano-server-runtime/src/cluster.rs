@@ -469,6 +469,34 @@ impl Topology {
             .filter(|p| self.members_of(*p).contains(&self.node_id))
             .collect()
     }
+
+    /// Refuses a node that would hold no partition: no log would ever reach it,
+    /// so its reads would stay empty (#4716). A copy of a partition owned
+    /// elsewhere is only fed by Raft, so without `raft` just the owned ones count.
+    pub fn check_holds_a_partition(&self, raft: bool) -> Result<(), String> {
+        let held = if raft {
+            self.hosted_partitions()
+        } else {
+            self.local_partitions()
+        };
+        if !held.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "node {} would hold no partition: the cluster has {} partition(s) on {} voting nodes, \
+             with {} voter(s) each{}. Before the cluster first starts, raise NANOBPMN_PARTITIONS \
+             or NANOBPMN_RF, or remove nodes from NANOBPMN_NODES",
+            self.node_id,
+            self.num_partitions,
+            self.num_voters(),
+            self.effective_rf(),
+            if raft {
+                ""
+            } else {
+                ", and no replication (NANOBPMN_RAFT is not set)"
+            },
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -535,6 +563,28 @@ mod tests {
         );
         let t = from_config(4, nodes, Some("0"), "", Some("2"));
         assert!(t.has_remote_replicas());
+    }
+
+    #[test]
+    fn a_node_must_hold_a_partition() {
+        let nodes = Some("http://a,http://b,http://c,http://d");
+        // (partitions, node, observers, rf, starts with Raft, starts without)
+        for (partitions, id, observers, rf, with_raft, without) in [
+            (1, "0", "", "3", true, true),
+            (1, "2", "", "3", true, false),
+            (1, "3", "", "3", false, false),
+            (1, "3", "", "4", true, false),
+            (2, "3", "", "3", true, false),
+            (4, "3", "", "1", true, true),
+            (1, "1", "", "1", false, false),
+            (1, "3", "3", "3", true, false),
+        ] {
+            let t = from_config(partitions, nodes, Some(id), observers, Some(rf));
+            let case = format!("{partitions} partitions, node {id}, RF={rf}, {observers:?}");
+            assert_eq!(t.check_holds_a_partition(true).is_ok(), with_raft, "{case}");
+            assert_eq!(t.check_holds_a_partition(false).is_ok(), without, "{case}");
+        }
+        assert!(Topology::single(1).check_holds_a_partition(false).is_ok());
     }
 
     #[test]

@@ -892,6 +892,9 @@ pub struct Journal {
     disk_pressure: &'static crate::disk_pressure::DiskPressure,
     /// Leader-propose reporting of orphans found under replicated apply (#1447).
     orphans: OrphanReporting,
+    /// Recent instance ends of a replicated partition no exporter projects
+    /// here (#4716): the source of an awaited completion on such a member.
+    ended: Arc<crate::ended_watch::EndedInstances>,
     /// Off-heap rows a streaming capture already proved present (#3579), so the
     /// next capture peeks only new rows instead of the whole backlog.
     offheap_validated: OffheapValidated,
@@ -2162,6 +2165,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2222,6 +2226,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2382,6 +2387,10 @@ impl Journal {
                 self.engine.exporting_revision(),
             );
         }
+        let instances = &self.engine.state().instances;
+        // The rest were projected and reaped, or their history was deleted in
+        // the entries this engine skipped: only the read model can tell.
+        self.ended.retain(|key| instances.contains_key(&key));
         self.engine.set_legacy_lenient_completion(legacy);
         self.engine
             .set_enforcement_policy_fence_inline(self.enforcement_policy_fence_inline);
@@ -2652,6 +2661,10 @@ impl Journal {
         // replay; only the pre-cutover legacy host flag is re-applied.
         self.engine = engine;
         self.projection_ledger = None;
+        let instances = &self.engine.state().instances;
+        // The rest were projected and reaped, or their history was deleted in
+        // the entries this engine skipped: only the read model can tell.
+        self.ended.retain(|key| instances.contains_key(&key));
         self.engine
             .set_legacy_lenient_completion(self.legacy_lenient_completion);
         self.engine
@@ -2758,6 +2771,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2827,6 +2841,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2904,6 +2919,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2975,6 +2991,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -5073,6 +5090,7 @@ impl Journal {
     pub fn acknowledge_backfill(&mut self) {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
         self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
+        self.ended.all_projected();
     }
 
     /// The projection ledger (#4517), seeded at applied index `index` from the
@@ -5169,6 +5187,7 @@ impl Journal {
     /// replica actor). Returns how many were reaped.
     fn forget_reaped(&mut self, reaped: Vec<Key>) -> usize {
         let n = reaped.len();
+        self.ended.projected(&reaped);
         // A reaped instance is no longer resident, so it no longer awaits
         // projection here (#4517); dropping it keeps the ledger pruned without
         // a full scan per tick.
@@ -5866,6 +5885,39 @@ impl Journal {
     pub fn begin_raft_entry(&mut self) {
         self.raft_entry = Some((Vec::new(), Vec::new()));
         self.raft_entry_at_ms = 0;
+        // Per entry, so neither a snapshot install (a new engine) nor an
+        // exporter attached or detached later can leave the flag stale.
+        self.engine.set_track_ended_vars(!self.has_exporter());
+    }
+
+    /// The recent instance ends of this partition (#4716), shared with whoever
+    /// must [`hold`](crate::ended_watch::EndedInstances::hold) them.
+    pub fn ended_instances(&self) -> &Arc<crate::ended_watch::EndedInstances> {
+        &self.ended
+    }
+
+    /// Watches for the end of `instance_key` (#4716). Resolves at once when it
+    /// already ended: with its final variables while its end is recent, else
+    /// from the terminal shell, without them. Runs on the engine actor, so no
+    /// end can fall between the check and the registration.
+    pub fn watch_ended(&self, instance_key: Key) -> crate::ended_watch::EndedWatch {
+        let shell = self
+            .engine
+            .state()
+            .instances
+            .get(&instance_key)
+            .and_then(|i| match i.state {
+                ProcessInstanceState::Completed => Some(true),
+                ProcessInstanceState::Terminated => Some(false),
+                _ => None,
+            });
+        let mut watch = crate::ended_watch::EndedInstances::watch(&self.ended, instance_key, shell);
+        watch.resident = self.engine.instance(instance_key).is_some()
+            || self
+                .cold
+                .as_ref()
+                .is_some_and(|cold| cold.index.contains(instance_key));
+        watch
     }
 
     /// Notes a command instant of the armed Raft entry (#4603). The entry's
@@ -5930,6 +5982,13 @@ impl Journal {
         if let Some(tap) = &self.voter_tap {
             let prev = self.last_journaled_entry();
             tap.push_sized_entry(prev, index, Arc::clone(&events), record_bytes);
+        }
+        self.ended.record(self.engine.take_ended_vars());
+        // Only an ended instance can be deleted, so a deletion follows its end.
+        for event in events.iter() {
+            if let Event::ProcessInstanceHistoryDeleted { instance_key } = event {
+                self.ended.forget(*instance_key);
+            }
         }
         self.engine.set_raft_applied(index, raft_state);
         let ledger = self.projection_ledger_at(index);
@@ -6012,6 +6071,7 @@ impl Journal {
     pub fn abort_raft_entry(&mut self) {
         self.disarm_capability_envelopes();
         self.raft_entry = None;
+        self.engine.set_track_ended_vars(false);
         self.fenced = true;
     }
 
@@ -7513,15 +7573,20 @@ impl Journal {
     /// journal turned replicated never keep a stale one.
     fn arm_apply_semantics(&mut self, command: &Command) {
         // The latch-only capabilities (#4055 incremental stage cleanup, #4779
-        // ad-hoc completion wait, #4761 terminated ad-hoc tools, #4839 listener
-        // job errors): a local journal has no leader to activate them through
-        // the log and no peer to agree with, so it always runs them; a
-        // replicated one only once the latch is applied.
+        // ad-hoc completion wait, #4761 terminated ad-hoc tools, #4798
+        // compensation around an event sub-process, #4839 listener job errors,
+        // #4853 `end` listeners of a cancelled ad-hoc container): a local journal
+        // has no leader to activate them through the log and no peer to agree
+        // with, so it always runs them; a replicated one only once the latch is
+        // applied.
         let local = !(self.replicated_apply || self.raft_entry.is_some());
         self.engine.set_scope_teardown_stage_cleanup(local);
         self.engine.set_adhoc_completion_waits(local);
         self.engine.set_adhoc_terminated_tool_release(local);
+        self.engine
+            .set_event_subprocess_enclosing_compensation(local);
         self.engine.set_listener_job_error_rejection(local);
+        self.engine.set_adhoc_cancelled_end_listeners(local);
         self.arm_local_start_admission(command);
     }
 
@@ -9484,6 +9549,52 @@ mod tests {
         }
     }
 
+    /// #4798: on a local journal a compensation throw in an event sub-process
+    /// compensates the process around it; on a replicated one only once the
+    /// partition activated the capability.
+    #[test]
+    fn local_journals_compensate_around_an_event_subprocess() {
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:signal id="Sig" name="sig" />
+          <bpmn:process id="p"><bpmn:startEvent id="s" />
+          <bpmn:manualTask id="book" />
+          <bpmn:boundaryEvent id="comp" attachedToRef="book"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+          <bpmn:serviceTask id="cancel" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="cancel" /></bpmn:extensionElements></bpmn:serviceTask>
+          <bpmn:association id="a" sourceRef="comp" targetRef="cancel" />
+          <bpmn:serviceTask id="hold"><bpmn:extensionElements><zeebe:taskDefinition type="hold" /></bpmn:extensionElements></bpmn:serviceTask>
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="book" />
+          <bpmn:sequenceFlow id="f2" sourceRef="book" targetRef="hold" />
+          <bpmn:subProcess id="esp" triggeredByEvent="true">
+            <bpmn:startEvent id="es" isInterrupting="false"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
+            <bpmn:endEvent id="undo"><bpmn:compensateEventDefinition /></bpmn:endEvent>
+            <bpmn:sequenceFlow id="f3" sourceRef="es" targetRef="undo" />
+          </bpmn:subProcess>
+          </bpmn:process></bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        for replicated in [false, true] {
+            let mut journal = Journal::in_memory();
+            journal.set_replicated_apply(replicated);
+            let mut run = |command| {
+                let (events, commit) = journal.apply_command(command).unwrap();
+                commit.detach();
+                events
+            };
+            run(Command::DeployProcess(def.clone()));
+            run(Command::create_instance_with("p", Default::default()));
+            let events = run(Command::BroadcastSignal {
+                signal_key: None,
+                signal_name: "sig".into(),
+                variables: Default::default(),
+            });
+            let compensated = events
+                .iter()
+                .any(|e| matches!(e, Event::CompensationTriggered { .. }));
+            assert_eq!(compensated, !replicated, "{events:?}");
+        }
+    }
+
     /// #4839: a local journal rejects a BPMN error thrown from a listener job; a
     /// replicated one accepts it like the previous release until the partition
     /// activated the capability.
@@ -9520,6 +9631,51 @@ mod tests {
                 .unwrap();
             let thrown = run(Command::throw_job_error(job_key, "E", ""));
             assert_eq!(thrown.is_ok(), replicated, "{thrown:?}");
+        }
+    }
+
+    /// #4853: a local journal runs the `end` listeners of an ad-hoc container
+    /// that completes by cancelling its remaining instances; a replicated one
+    /// skips them like the previous release until the partition activated the
+    /// capability.
+    #[test]
+    fn local_journals_run_end_listeners_of_a_cancelled_adhoc_container() {
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:process id="p"><bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="host"><bpmn:extensionElements><zeebe:taskDefinition type="agent" />
+            <zeebe:executionListeners><zeebe:executionListener eventType="end" type="bye" /></zeebe:executionListeners>
+          </bpmn:extensionElements><bpmn:serviceTask id="A"><bpmn:extensionElements><zeebe:taskDefinition type="A" /></bpmn:extensionElements></bpmn:serviceTask></bpmn:adHocSubProcess>
+          <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" />
+          </bpmn:process></bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        for replicated in [false, true] {
+            let mut journal = Journal::in_memory();
+            journal.set_replicated_apply(replicated);
+            let mut run = |command| {
+                let (events, commit) = journal.apply_command(command).unwrap();
+                commit.detach();
+                events
+            };
+            run(Command::DeployProcess(def.clone()));
+            let created = run(Command::create_instance_with("p", Default::default()));
+            let ad_hoc_instance_key = created
+                .iter()
+                .find_map(|e| match e {
+                    Event::AdHocActivated { container_key, .. } => Some(*container_key),
+                    _ => None,
+                })
+                .unwrap();
+            let events = run(Command::ActivateAdHocActivities {
+                ad_hoc_instance_key,
+                activate_elements: vec![],
+                cancel_remaining: true,
+            });
+            let listening = events
+                .iter()
+                .any(|e| matches!(e, Event::ExecutionListenerJobCreated { .. }));
+            assert_eq!(listening, !replicated, "{events:?}");
         }
     }
 

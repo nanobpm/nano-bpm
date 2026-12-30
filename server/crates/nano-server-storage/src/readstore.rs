@@ -489,9 +489,9 @@ pub struct ReadModel {
     /// (#3430 review): `(offset into the tail, phase, revision)`, in offset order. See
     /// [`crate::seglog::restore_pending_reseeds_before_tail`].
     boot_phases: std::sync::Mutex<BTreeMap<u64, BootPhases>>,
-    /// ADR 0072 (#3620): the definition projection of a shard-less OBSERVER,
-    /// rebuilt from its replica engines' deployments
-    /// ([`Self::replace_definition_mirror`]). Definition reads fall back to it
+    /// The definition projection of a shard-less node, an observer (ADR 0072,
+    /// #3620) or a voter that owns no partition (ADR 0076, #4716), rebuilt from
+    /// its replica engines' deployments ([`Self::replace_definition_mirror`]). Definition reads fall back to it
     /// when this model owns no shard; `None` on every owning node.
     definition_mirror: std::sync::RwLock<Option<Arc<ReadStore>>>,
 }
@@ -578,7 +578,8 @@ pub type RowFetchFn<'a, T> = dyn Fn(&rusqlite::Connection, &[i64]) -> Result<Vec
 
 impl ReadModel {
     /// Builds a read model from `(global_partition_id, shard)` pairs. Empty
-    /// only on an observer node (ADR 0072), which owns no partition: every
+    /// only on a node that owns no partition, which is an observer (ADR 0072)
+    /// or a voter that prefers none (ADR 0076): every
     /// lookup then routes to no shard (`None` / empty), and reads are served by
     /// the partitions' owners.
     pub fn from_shards(shards: Vec<(u64, Arc<ReadStore>)>) -> Self {

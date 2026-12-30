@@ -98,8 +98,8 @@ fn ci_workflow_server_test_step_is_observable_and_bounded() {
         .parse()
         .unwrap();
     assert!(
-        minutes < 50,
-        "step timeout must stay below 50 min, got {minutes}"
+        minutes <= 40,
+        "step timeout must stay at or below 40 min (add a shard instead, #4882), got {minutes}"
     );
     let monitor =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/ci-resource-monitor.sh");

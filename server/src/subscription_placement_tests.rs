@@ -1163,7 +1163,7 @@ async fn rest_publish_with_time_to_live_buffers_for_a_later_instance() {
         .await
         .expect("create succeeds");
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(
         completed,
@@ -1254,7 +1254,7 @@ async fn cross_shard_correlation_is_searchable_after_a_message_shard_reseed() {
                 apis::message::PublishMessageResponse::Status200_TheMessageWasPublished(_)
             ));
             let (_vars, done) = server
-                .await_completion_for_stream(instance_key, None, Some(100))
+                .await_completion_for_stream(instance_key, None, Some(100), Default::default())
                 .await;
             if done {
                 completed = true;
@@ -1354,7 +1354,7 @@ async fn rest_publish_without_time_to_live_is_not_buffered() {
         .await
         .expect("create succeeds");
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(300))
+        .await_completion_for_stream(instance_key, None, Some(300), Default::default())
         .await;
     assert!(!completed, "an unbuffered publish was dropped");
 }
@@ -1482,7 +1482,7 @@ async fn cross_partition_message_catch_completes_via_the_pump() {
     );
 
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(
         completed,
@@ -2481,7 +2481,7 @@ async fn cross_partition_publish_stamps_operation_reference_on_every_partition()
         .expect("correlation with a valid business id");
     assert_eq!(correlated, Some(instance_key));
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(completed, "the routed correlation completes the instance");
 
@@ -5173,7 +5173,7 @@ async fn cross_partition_message_boundary_interrupts_via_the_pump() {
     );
 
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(
         completed,
@@ -5454,7 +5454,7 @@ async fn cross_partition_catch_after_job_completion_completes() {
     );
 
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(
         completed,
@@ -5601,7 +5601,7 @@ async fn signal_broadcast_follow_ups_survive_submitter_cancellation() {
         .expect("correlation with a valid business id");
     assert_eq!(correlated, Some(instance_key), "the catch correlates");
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(completed, "instance completes after the correlation");
 }
@@ -5849,7 +5849,7 @@ async fn single_partition_message_catch_is_byte_identical() {
     assert_eq!(correlated, Some(instance_key));
 
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(completed, "single-partition correlation completes inline");
 }

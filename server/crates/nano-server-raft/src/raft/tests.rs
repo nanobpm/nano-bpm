@@ -15,6 +15,8 @@ mod log_gap;
 /// #4603: a voter's projection across a restart of the whole group.
 mod voter_restart;
 
+mod promotion_crash;
+
 use nanobpmn_engine_core::ProcessBuilder;
 
 use super::*;
@@ -9588,18 +9590,18 @@ async fn a_crash_drains_a_paused_snapshot_chunk_write_and_refuses_later_ones() {
         std::fs::File::create(&held_path).expect("create the held body"),
         held_path.clone(),
         InFlightSnapshot::register(&Arc::default(), &held_path),
-        member.receive_gate(),
+        &member.snapshot_gate(),
     );
     held.write_all(b"live").await.expect("a live member writes");
     held.flush().await.expect("a live member writes");
 
     // Pause a chunk write inside the member's gate; the RPC's next chunk is
-    // acknowledged and queues behind it.
+    // acknowledged meanwhile.
     let (entered_tx, entered) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
-    let gate = member.receive_gate();
+    let handle = held.handle();
     let paused = std::thread::spawn(move || {
-        gate.write(|| {
+        handle.with(|_| {
             entered_tx.send(()).expect("signal");
             released.recv().expect("release");
             Ok(())
@@ -9659,7 +9661,7 @@ async fn a_received_body_writes_at_the_sought_offset() {
         std::fs::File::create(&path).expect("create"),
         path.clone(),
         InFlightSnapshot::register(&Arc::default(), &path),
-        Arc::default(),
+        &super::halt::SnapshotGate::default(),
     );
     let mut expected: Vec<u8> = (0..5 * 1024 * 1024_u32).map(|i| (i % 251) as u8).collect();
     body.write_all(&expected).await.expect("write");
@@ -9674,6 +9676,47 @@ async fn a_received_body_writes_at_the_sought_offset() {
     let (file, _, _in_flight) = body.into_parts().await.expect("into parts");
     drop(file);
     assert!(std::fs::read(&path).expect("read") == expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A served body reads like the plain file across seeks, including one made
+/// with bytes read ahead and one relative to them.
+#[tokio::test]
+async fn a_served_body_reads_at_the_sought_offset() {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let dir = unique_log_dir("4828-gated-read");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("snap-1.bin");
+    let expected: Vec<u8> = (0..5 * 1024 * 1024_u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &expected).expect("write");
+    let file = tokio::fs::File::open(&path).await.expect("open");
+    let gate = super::halt::SnapshotGate::default();
+    let mut body = SnapshotFile::open(file, path, &gate).await;
+    let mut all = Vec::new();
+    body.read_to_end(&mut all).await.expect("read");
+    assert!(all == expected);
+
+    let from = std::io::SeekFrom::Start(100);
+    assert_eq!(body.seek(from).await.expect("seek"), 100);
+    // A cancelled read: its bytes are read ahead of the reader.
+    let mut buf = [0u8; 64];
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut lost = tokio::io::ReadBuf::new(&mut buf);
+    let polled = tokio::io::AsyncRead::poll_read(Pin::new(&mut body), &mut cx, &mut lost);
+    if polled.is_pending() {
+        assert_eq!(body.stream_position().await.expect("position"), 100);
+        let by = std::io::SeekFrom::Current(10);
+        assert_eq!(body.seek(by).await.expect("seek"), 110);
+    } else {
+        let to = std::io::SeekFrom::Start(110);
+        body.seek(to).await.expect("seek");
+    }
+    let mut next = [0u8; 20];
+    body.read_exact(&mut next).await.expect("read");
+    assert_eq!(next, expected[110..130]);
+    gate.close();
+    assert!(body.read_u8().await.is_err(), "closed with its member");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -12253,6 +12296,21 @@ fn adhoc_event_subprocess_process() -> nanobpmn_engine_core::ProcessDefinition {
     .remove(0)
 }
 
+/// An ad-hoc container with an `end` listener, nested in another one (#4862).
+fn nested_adhoc_end_listener_process() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:adHocSubProcess id="in"><bpmn:extensionElements><zeebe:executionListeners>
+        <zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners></bpmn:extensionElements>
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask></bpmn:adHocSubProcess>
+        </bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#,
+    )
+    .unwrap()
+    .remove(0)
+}
+
 /// #4663: an entry carrying an ad-hoc tool's job priority is stamped from its
 /// first build, so an unstamped one is refused, unlike the #4730 shapes.
 #[test]
@@ -12268,19 +12326,34 @@ fn a_prioritised_adhoc_tool_is_stamped_and_never_accepted_unstamped() {
     }
 }
 
-/// #4717: an entry carrying an event sub-process inside an ad-hoc container is
-/// stamped past the nested-tool version, whole and as fragments, and only that
-/// stamp is accepted: this shape was stamped from its first build, so there is
-/// no unstamped legacy form.
+/// #4717, #4862: an entry carrying an event sub-process inside an ad-hoc
+/// container, or a nested container with `end` listeners, is stamped with its
+/// own version, whole and as fragments, and only that stamp is accepted: these
+/// shapes were stamped from their first build, so there is no unstamped legacy
+/// form.
 #[test]
 fn adhoc_event_subprocess_entries_are_stamped_and_accept_no_other_stamp() {
-    let version = CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS;
+    assert_only_stamp_accepted(
+        adhoc_event_subprocess_process(),
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS,
+    );
+}
+
+#[test]
+fn nested_adhoc_end_listener_entries_are_stamped_and_accept_no_other_stamp() {
+    assert_only_stamp_accepted(
+        nested_adhoc_end_listener_process(),
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS,
+    );
+}
+
+fn assert_only_stamp_accepted(process: nanobpmn_engine_core::ProcessDefinition, version: u32) {
     let current = format!(r#","cluster_version":{version}"#);
     assert_eq!(
         current.len() as u64,
         MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
     );
-    for command in commands_carrying(adhoc_event_subprocess_process()) {
+    for command in commands_carrying(process) {
         let json = serde_json::to_string(&ReplicatedCommand::new(command.clone(), 1)).unwrap();
         assert_eq!(json.matches(&current).count(), 1, "{json}");
         let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
@@ -12420,7 +12493,11 @@ fn fanout_cluster_version_is_single_sourced() {
     );
     assert_eq!(
         SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS
+    );
+    assert_eq!(
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS,
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS + 1
     );
     assert_eq!(
         CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS,
@@ -14443,6 +14520,84 @@ async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
     let after = part.raft.metrics().borrow().clone();
     assert_eq!(after.current_leader, Some(0));
     assert_eq!(after.vote.leader_id().term, own_term);
+    part.raft.shutdown().await.ok();
+}
+
+/// #4854: the previous leader restarts as an empty receiver, and the new
+/// leader's newest snapshot still names it as the only voter. Installed, it
+/// would make the receiver elect itself beside the leader and refuse it.
+#[tokio::test]
+async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
+    use openraft::{CommittedLeaderId, LogId, SnapshotMeta, StoredMembership, Vote};
+
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_member(
+        2,
+        0,
+        engine,
+        Arc::new(crate::raft_net::NullTransport),
+        None,
+    )
+    .await
+    .expect("empty receiver");
+    let snapshot_naming = |voter: u64| {
+        let log_id = LogId::new(CommittedLeaderId::new(1, 2), 1);
+        let voters = std::collections::BTreeSet::from([voter]);
+        crate::raft_net::RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
+            vote: Vote::new_committed(2, 1),
+            meta: SnapshotMeta {
+                last_log_id: Some(log_id),
+                last_membership: StoredMembership::new(
+                    Some(log_id),
+                    openraft::Membership::new(vec![voters], ()),
+                ),
+                snapshot_id: format!("names-{voter}"),
+            },
+            offset: 0,
+            data: vec![0],
+            done: false,
+        })
+    };
+    let refused = crate::raft_net::dispatch(&part.raft, snapshot_naming(2)).await;
+    assert!(
+        refused.is_err_and(|e| e.to_string().contains("only voter")),
+        "a snapshot from before the hand-off is refused"
+    );
+    crate::raft_net::dispatch(&part.raft, snapshot_naming(1))
+        .await
+        .expect("a snapshot of the sender's own lineage is accepted");
+    part.raft.shutdown().await.ok();
+}
+
+/// #4854 review: the recovery supervisor refreshes snapshots partition by
+/// partition, so one stalled core must not keep it from the next partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshing_a_snapshot_behind_a_stalled_core_is_bounded() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_member(
+        2,
+        0,
+        engine,
+        Arc::new(crate::raft_net::NullTransport),
+        None,
+    )
+    .await
+    .expect("member");
+    let (resume, stalled) = std::sync::mpsc::channel::<()>();
+    let (entered, core_stalled) = tokio::sync::oneshot::channel();
+    part.raft.external_request(move |_| {
+        entered.send(()).ok();
+        stalled.recv().ok();
+    });
+    core_stalled.await.expect("the core is stalled");
+    let refreshed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        part.refresh_superseded_snapshot(std::time::Duration::from_millis(50)),
+    )
+    .await;
+    // Before the assertion, so a failure does not leave the core blocked.
+    resume.send(()).expect("the core still waits");
+    refreshed.expect("the refresh gives up within its budget");
     part.raft.shutdown().await.ok();
 }
 

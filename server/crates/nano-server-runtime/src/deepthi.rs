@@ -32,6 +32,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
+use nano_server_storage::ended_watch::{EndedInstances, EndsHold};
 use tokio::sync::oneshot;
 
 use crate::backpressure::AdaptiveController;
@@ -392,6 +393,8 @@ pub type SnapshotPublishGuard = tokio::sync::OwnedMutexGuard<()>;
 /// no async task ever blocks a tokio worker on a contended lock.
 pub struct DeepthiHandle {
     mb: Arc<Mailbox>,
+    /// The journal's recent instance ends, reachable without an engine turn.
+    ended: Arc<EndedInstances>,
 }
 
 impl Clone for DeepthiHandle {
@@ -403,6 +406,7 @@ impl Clone for DeepthiHandle {
             .producers += 1;
         Self {
             mb: Arc::clone(&self.mb),
+            ended: Arc::clone(&self.ended),
         }
     }
 }
@@ -482,6 +486,7 @@ impl DeepthiHandle {
     ) -> Self {
         let mb = Mailbox::new(partition);
         let consumer = Arc::clone(&mb);
+        let ended = Arc::clone(journal.ended_instances());
         let profile = std::env::var_os("NANOBPM_ACTOR_PROFILE").is_some();
         // Startup-only (partition boot / lazy replica engine): a thread-spawn
         // failure is OS resource exhaustion at boot, which is unrecoverable —
@@ -518,7 +523,13 @@ impl DeepthiHandle {
                 }
             })
             .expect("spawn engine thread");
-        Self { mb }
+        Self { mb, ended }
+    }
+
+    /// Keeps every instance end this engine records from now on until the hold
+    /// is dropped (#4716). Takes no engine turn.
+    pub fn hold_instance_ends(&self) -> EndsHold {
+        EndedInstances::hold(&self.ended)
     }
 
     /// Command loop with per-command timing. Drives two optional consumers of the

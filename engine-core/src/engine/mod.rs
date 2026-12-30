@@ -89,7 +89,8 @@ mod timers_catch;
 mod token_flow;
 mod user_task;
 pub use adhoc::{
-    adhoc_inner_instance_id, ADHOC_COMPLETION_WAIT_CAPABILITY, ADHOC_INNER_INSTANCE_ID_POSTFIX,
+    adhoc_inner_instance_id, ADHOC_CANCELLED_END_LISTENERS_CAPABILITY,
+    ADHOC_COMPLETION_WAIT_CAPABILITY, ADHOC_INNER_INSTANCE_ID_POSTFIX,
 };
 use api::job_activatable;
 pub use api::{ActivatedJob, ColdTopology, NoColdTopology};
@@ -103,6 +104,7 @@ use command::{
     MESSAGE_DEADLINE_MARKER, MESSAGE_KEY_MARKER, MESSAGE_REMAINING_TTL_MARKER,
     MESSAGE_RETRY_MISMATCH_FIELD, MESSAGE_RETRY_MISMATCH_MARKER,
 };
+pub use compensation_escalation::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY;
 use debug::Paused;
 pub use debug::{BreakCondition, DebugSession};
 use event_subprocess::sorted_referenced_vars;
@@ -167,6 +169,20 @@ impl StepDriver for RunToCompletion {
     fn after_step(&mut self, _events: &[Event]) -> Drive {
         Drive::Continue
     }
+}
+
+/// An instance end as the engine saw it (#4716): the outcome and the root
+/// variables the terminal instance drops from hot state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndedInstance {
+    pub instance_key: Key,
+    /// The instances that called it, nearest first, as far as they were
+    /// resident: deleting the history of any of them deletes this one's too.
+    pub ancestors: Vec<Key>,
+    /// `true` when it completed, `false` when it was terminated.
+    pub completed: bool,
+    /// `None` when the payload was spilled off heap at the end.
+    pub variables: Option<std::sync::Arc<BTreeMap<String, Value>>>,
 }
 
 /// An embeddable BPMN engine instance.
@@ -292,6 +308,14 @@ pub struct Engine {
     /// unchanged); set by the host from `NANOBPMN_LEAN_SNAPSHOT`. Not part of the
     /// snapshot — it is pure host-side bookkeeping and never affects determinism.
     track_dirty_vars: bool,
+    /// When `true`, every instance end records the root variables it is about
+    /// to drop in [`Engine::ended_vars`] (#4716), so a host that keeps no read
+    /// model of this partition can still answer an awaited completion. Pure
+    /// host-side bookkeeping: never in a snapshot, never affects determinism.
+    track_ended_vars: bool,
+    /// Instances ended since the last
+    /// [`take_ended_vars`](Engine::take_ended_vars).
+    ended_vars: Vec<EndedInstance>,
     /// Resumable scan position for [`Engine::retire_below`] (#1908): the next
     /// key to examine, so each call examines a bounded window of the resident
     /// backlog and successive calls sweep all of it. Host-side bookkeeping
@@ -559,12 +583,25 @@ pub struct Engine {
     /// replicated host turns it off, so its replicas switch only on the
     /// generic latch. Host-set, never persisted.
     adhoc_terminated_tool_release: bool,
+    /// Whether a compensation throw without an `activityRef` in an event
+    /// sub-process also compensates the enclosing scope (#4798) although the
+    /// partition did not activate
+    /// [`EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    event_subprocess_enclosing_compensation: bool,
     /// Whether a BPMN error thrown from a listener job is rejected (#4839)
     /// although the partition did not activate
     /// [`LISTENER_JOB_ERROR_REJECTION_CAPABILITY`]. On by default; a
     /// replicated host turns it off, so its replicas switch only on the
     /// generic latch. Host-set, never persisted.
     listener_job_error_rejection: bool,
+    /// Whether an ad-hoc container that cancels its remaining instances runs
+    /// its `end` listeners (#4853) although the partition did not activate
+    /// [`ADHOC_CANCELLED_END_LISTENERS_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    adhoc_cancelled_end_listeners: bool,
     /// Whether a byte-bounded broadcast may stage an oversized signal
     /// recipient's output across commands (#3611) instead of delivering it
     /// whole in one command (the previous release's emission). On by

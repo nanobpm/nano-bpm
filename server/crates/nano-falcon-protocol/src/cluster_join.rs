@@ -315,6 +315,13 @@ pub const FEATURE_ADHOC_COMPLETION_WAIT: &str =
 /// latch; a non-replicated journal always releases them.
 pub const FEATURE_ADHOC_TERMINATED_TOOL_RELEASE: &str =
     nanobpmn_engine_core::ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY;
+/// A compensation throw without an `activityRef` in an event sub-process also
+/// compensates the scope around it (#4798), where a previous release
+/// compensates only the event sub-process, so replicas would journal different
+/// events. Activated like [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through
+/// the generic one-way latch; a non-replicated journal always does so.
+pub const FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION: &str =
+    nanobpmn_engine_core::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY;
 /// A BPMN error thrown from a listener job is rejected, and resolving the
 /// incident of one a previous release accepted creates the listener's job again
 /// (#4839). A previous release accepts the command and journals other events,
@@ -323,6 +330,13 @@ pub const FEATURE_ADHOC_TERMINATED_TOOL_RELEASE: &str =
 /// latch; a non-replicated journal always rejects.
 pub const FEATURE_LISTENER_JOB_ERROR_REJECTION: &str =
     nanobpmn_engine_core::LISTENER_JOB_ERROR_REJECTION_CAPABILITY;
+/// An ad-hoc container that completes by cancelling its remaining instances
+/// runs its `end` listeners (#4853), where a previous release completes at
+/// once, so replicas would journal different events. Activated like
+/// [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through the generic one-way
+/// latch; a non-replicated journal always runs them.
+pub const FEATURE_ADHOC_CANCELLED_END_LISTENERS: &str =
+    nanobpmn_engine_core::ADHOC_CANCELLED_END_LISTENERS_CAPABILITY;
 /// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast
 /// stages an oversized recipient's output-mapping writes across commands as
 /// `SignalOutputStaged` / `SignalOutputCommitted` /
@@ -749,6 +763,12 @@ pub const FEATURE_ADHOC_EVENT_SUBPROCESS: &str =
 pub const FEATURE_NESTED_ADHOC_SUBPROCESS: &str =
     nanobpmn_engine_core::model_capability::NESTED_ADHOC_SUBPROCESS_CAPABILITY;
 
+/// `end` execution listeners on a nested ad-hoc container (#4862): this binary
+/// runs them before the container's result reaches its parent. Gated like
+/// [`FEATURE_ADHOC_COMPENSATION`].
+pub const FEATURE_NESTED_ADHOC_END_LISTENERS: &str =
+    nanobpmn_engine_core::model_capability::NESTED_ADHOC_END_LISTENERS_CAPABILITY;
+
 /// Paged collection frames (#3374): this binary answers a
 /// `ListDefinitionInstances`, `ListDecisionRequirementsEvaluations` or
 /// `ListDecisionEvaluations` frame carrying a `page` request with one
@@ -885,7 +905,9 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
     FEATURE_ADHOC_COMPLETION_WAIT,
     FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
+    FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION,
     FEATURE_LISTENER_JOB_ERROR_REJECTION,
+    FEATURE_ADHOC_CANCELLED_END_LISTENERS,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_READ_MODEL_PEER,
@@ -900,6 +922,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FENCED_INSTANCE_READ,
     FEATURE_ADHOC_COMPENSATION,
     FEATURE_ADHOC_EVENT_SUBPROCESS,
+    FEATURE_NESTED_ADHOC_END_LISTENERS,
     FEATURE_NESTED_ADHOC_SUBPROCESS,
 ];
 

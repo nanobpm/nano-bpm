@@ -86,7 +86,7 @@ documentation, foreign `zeebe:*`/`nano:*` extension children — is still ignore
 | `boundaryEvent` — error | **executed** | `ElementKind::ErrorBoundaryEvent`; `engine/boundary.rs`. |
 | `boundaryEvent` — timer / message / signal / conditional | **executed** (interrupting + non-interrupting) | `ElementKind::TimerBoundaryEvent` / `MessageBoundaryEvent` / `SignalBoundaryEvent` / `ConditionalBoundaryEvent`; `engine/boundary.rs`. |
 | escalation events | **executed** | An `escalationEventDefinition` on an intermediate throw or end event (`ElementKind::EscalationThrowEvent`) raises the code, which propagates up the scope hierarchy to an escalation boundary on a sub-process (`ElementKind::EscalationBoundaryEvent`) or an escalation event sub-process; exact code beats catch-all; interrupting or non-interrupting. An uncaught escalation is **ignored** (no incident), matching BPMN/Zeebe (`raise_escalation_from_throw` in `engine/compensation_escalation.rs`, #1173). Cross-instance (call-activity) propagation is out of scope, consistent with error events. |
-| compensation events | **executed** (see the gaps below) | `ElementKind::CompensationBoundaryEvent` (boundary + `isForCompensation` handler joined by an association) and `ElementKind::CompensationThrowEvent` (intermediate throw **and** end event). A throw compensates the **whole scope** it runs in: it runs the handler of every completed compensable activity in that scope, including handlers inside **completed sub-processes** (nested scopes) and every completed **multi-instance** child, and rests until all of them finish. Handlers may be tasks, sub-processes or multi-instance activities. A throw inside a sub-process compensates only that sub-process's scope. A throw with nothing to compensate passes through. A throw whose `compensateEventDefinition` carries **`activityRef`** (#2709, `ElementKind::CompensationActivityThrowEvent`) compensates only the referenced activity (every completed instance of a multi-instance activity; the inner handlers of a referenced sub-process). Deploy validation matches Zeebe's `CompensationEventDefinitionValidator`: the referenced activity must exist, must have a compensation boundary event or be a sub-process, and must be in the throw's scope (or the enclosing scope, for a throw in an event sub-process); `engine/compensation_target.rs`. Compensation subscriptions are carried across **process-instance migration** (`compensation_boundary_type_change` in `engine/migration.rs`). Evidence: `engine/compensation_escalation.rs`, `engine/lifecycle.rs`, tests in `engine/tests/compensation_escalation.rs`. |
+| compensation events | **executed** (see the gaps below) | `ElementKind::CompensationBoundaryEvent` (boundary + `isForCompensation` handler joined by an association) and `ElementKind::CompensationThrowEvent` (intermediate throw **and** end event). A throw compensates the **whole scope** it runs in: it runs the handler of every completed compensable activity in that scope, including handlers inside **completed sub-processes** (nested scopes) and every completed **multi-instance** child, and rests until all of them finish. Handlers may be tasks, sub-processes or multi-instance activities. A throw inside a sub-process compensates only that sub-process's scope; one directly in an **event sub-process** also compensates the scope around it, in one completion order (https://github.com/nanobpm/nano-bpm/issues/4798; in a replicated group once every member advertises `event-subprocess-enclosing-compensation-v1`; `engine/tests/event_subprocess_compensation.rs`). A throw with nothing to compensate passes through. A throw whose `compensateEventDefinition` carries **`activityRef`** (#2709, `ElementKind::CompensationActivityThrowEvent`) compensates only the referenced activity (every completed instance of a multi-instance activity; the inner handlers of a referenced sub-process). Deploy validation matches Zeebe's `CompensationEventDefinitionValidator`: the referenced activity must exist, must have a compensation boundary event or be a sub-process, and must be in the throw's scope (or the enclosing scope, for a throw in an event sub-process); `engine/compensation_target.rs`. Compensation subscriptions are carried across **process-instance migration** (`compensation_boundary_type_change` in `engine/migration.rs`). Evidence: `engine/compensation_escalation.rs`, `engine/lifecycle.rs`, tests in `engine/tests/compensation_escalation.rs`. |
 
 Compensation gaps (real, still open — milestone M22):
 
@@ -185,6 +185,19 @@ again before it completes (#4779). In a replicated group this holds once
 every member advertises `adhoc-completion-wait-v1`. Pinned by
 `engine/tests/adhoc_completion_wait.rs`.
 
+The `end` execution listeners of a nested ad-hoc sub-process are **executed**
+(https://github.com/nanobpm/nano-bpm/issues/4862). As in Camunda they run before
+its result reaches the outer one, and after its output mappings, also when it
+cancels its remaining instances. If the outer `outputCollection` is not a list,
+the incident is raised after them, and resolving it does not run them again. A
+tool activated while that incident is open resolves it: once the tool is done, the
+listeners run again and the result is handed over again. **Gap:** a `start` listener on a nested
+ad-hoc sub-process is still rejected at deploy, like any listener on another tool.
+During a rolling upgrade, such a definition needs every member to advertise
+`adhoc-nested-end-listeners-v1`, and a downgraded binary refuses storage that
+holds one ([cluster version 28](upgrading/cluster-version-28.md)). Pinned by
+`engine/tests/adhoc_nested_end_listeners.rs`.
+
 An event sub-process directly inside an ad-hoc sub-process is **executed**
 (https://github.com/nanobpm/nano-bpm/issues/4717). As in Camunda it is not a tool:
 neither it nor its body can be activated by id. Its trigger is armed while the
@@ -199,12 +212,11 @@ remaining instances (the default when the completion condition is met) cancels a
 running one too. Compensation and escalation throws are allowed inside it.
 As in Camunda, a compensation throw in it whose `activityRef` names a completed
 tool runs no handler: the tool's subscription is in its own inner instance.
-**Deviation:** as in any event sub-process, a compensation throw without an
-`activityRef` does not reach the activities completed in the enclosing scope, here
-the finished tools (https://github.com/nanobpm/nano-bpm/issues/4798). During a
-rolling upgrade, such a definition needs every member to advertise
-`adhoc-event-subprocess-v1`, and a downgraded binary refuses storage that holds
-one ([cluster version 27](upgrading/cluster-version-27.md)). Pinned by
+Without an `activityRef` it compensates the finished tools too, as in any event
+sub-process it compensates the enclosing scope
+(https://github.com/nanobpm/nano-bpm/issues/4798). During a rolling upgrade, such
+a definition needs every member to advertise `adhoc-event-subprocess-v1`, and a
+downgraded binary refuses storage that holds one ([cluster version 27](upgrading/cluster-version-27.md)). Pinned by
 `engine/tests/adhoc_event_subprocess.rs`.
 
 | Element | Status | Evidence |
@@ -332,6 +344,18 @@ replicated group this holds once every member advertises
 `listener-job-error-rejection-v1`; see the
 [upgrade note](upgrading/listener-job-errors.md). Pinned by
 `engine/tests/listener_job_error.rs`.
+
+**`end` listeners of a cancelling ad-hoc sub-process (#4853).** As in Camunda, an
+ad-hoc sub-process that completes by cancelling its remaining instances (the
+agent reports `completionConditionFulfilled`, the completion condition is met, or
+`cancelRemainingInstances` is requested) runs its `end` execution listeners
+before the next element starts. **Deviation:** Camunda rejects a cancel request
+once the sub-process is completing. Nano accepts it: an open `end` listener job
+keeps running if nothing else is left, otherwise the rest is cancelled and the
+`end` listeners start again. In a replicated group this
+holds once every member advertises `adhoc-cancelled-end-listeners-v1`; see the
+[upgrade note](upgrading/adhoc-cancelled-end-listeners.md). Pinned by
+`engine/tests/adhoc_cancelled_end_listeners.rs`.
 
 **Lease-token parity and idempotent settlement replay (#1181).** Since #1137,
 Nano mints an opaque, deadline-independent `nano-lease:<hex>` token per leased

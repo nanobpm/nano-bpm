@@ -1,6 +1,7 @@
 use super::*;
 use crate::mark_origin::MarkOrigin;
 
+mod await_completion_rf3;
 #[cfg(feature = "console")]
 mod console_incident_resolution_rf3;
 mod correlation_authz_rf3;
@@ -6757,7 +6758,7 @@ async fn cross_node_message_catch_routes_open_and_correlation_over_the_wire() {
 
     // The token really advanced on node 0 (the instance owner): it completes.
     let (_vars, completed) = node0
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(
         completed,
@@ -16110,7 +16111,7 @@ fn single_node_has_no_peers_to_aggregate() {
     // peers and the dispatcher's fan-out loop never runs (zero overhead).
     let solo = ServerImpl::default();
     assert!(
-        solo.peer_nodes().is_empty(),
+        solo.job_peers().is_empty(),
         "a single node must report no remote peers"
     );
 }
@@ -16120,7 +16121,7 @@ fn clustered_node_reports_its_peers() {
     // node 0 of a 2-node cluster owns partitions 0 & 2; node 1 owns 1 & 3, so
     // node 0 reports exactly node 1 as its job-aggregation peer.
     let node0 = clustered_node(0);
-    assert_eq!(node0.peer_nodes(), vec![1]);
+    assert_eq!(node0.job_peers(), vec![1]);
 }
 
 #[tokio::test]
@@ -19698,7 +19699,9 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_COMPLETION_WAIT,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
+            nano_falcon_protocol::cluster_join::FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION,
             nano_falcon_protocol::cluster_join::FEATURE_LISTENER_JOB_ERROR_REJECTION,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CANCELLED_END_LISTENERS,
         ])
     );
     assert!(

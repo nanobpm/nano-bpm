@@ -367,7 +367,7 @@ impl Cluster {
 }
 
 pub fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
-    request_with(port, method, path, "", body)
+    exchange(Duration::from_secs(15), port, method, path, "", body)
 }
 
 /// [`request`] with more header lines, each ended by `\r\n`.
@@ -378,7 +378,28 @@ pub fn request_with(
     headers: &str,
     body: Option<&str>,
 ) -> Option<(u16, String)> {
-    let bound = Duration::from_secs(15);
+    exchange(Duration::from_secs(15), port, method, path, headers, body)
+}
+
+/// [`request`] that waits up to `bound` for the answer.
+pub fn request_within(
+    bound: Duration,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
+    exchange(bound, port, method, path, "", body)
+}
+
+fn exchange(
+    bound: Duration,
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = TcpStream::connect_timeout(&addr, bound).ok()?;
     s.set_read_timeout(Some(bound)).ok()?;

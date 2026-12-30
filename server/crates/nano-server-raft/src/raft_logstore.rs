@@ -486,6 +486,11 @@ fn parse_seg_start(name: &str) -> Option<u64> {
         .ok()
 }
 
+/// A log write or a disk read after the member's log was closed.
+fn closed_error() -> io::Error {
+    io::Error::other("the raft log is closed: its member is retired")
+}
+
 struct Inner {
     /// The store's crash fence (#4497), shared with [`RaftLogStore::flusher`]:
     /// once stopped, `Drop` writes nothing, so the last reader dropped late
@@ -494,8 +499,10 @@ struct Inner {
     fence: Arc<FlusherStop>,
     dir: PathBuf,
     /// Open append handle on the *active* (last) segment. Replaced when the active
-    /// segment rolls or is rewritten by `truncate`.
-    active_file: File,
+    /// segment rolls or is rewritten by `truncate`. `None` once the store is
+    /// closed (#4828): NTFS refuses to move a directory while a file in it is
+    /// open, and a reader openraft does not join may own the store for longer.
+    active_file: Option<File>,
     /// Sealed + active segments, sorted by `start`; the last element is active.
     segments: Vec<SegMeta>,
     /// Serialized byte size of the active segment, for roll decisions.
@@ -563,6 +570,11 @@ struct Inner {
 }
 
 impl Inner {
+    /// The active segment, or an error once the store is closed.
+    fn active(&self) -> io::Result<&File> {
+        self.active_file.as_ref().ok_or_else(closed_error)
+    }
+
     /// Whether this store should acknowledge appends before `fsync` and defer the
     /// media barrier to the background flusher — i.e. behave like `async` mode.
     /// True when the base mode is `async`, or when a `sync` store is inside the
@@ -624,7 +636,7 @@ impl Inner {
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         // A fresh empty file needs the directory entry itself to be durable.
         sync_dir(&self.dir)?;
-        self.active_file = file;
+        self.active_file = Some(file);
         self.active_bytes = 0;
         self.segments.push(SegMeta { start, last: None });
         Ok(())
@@ -724,7 +736,7 @@ impl Inner {
     /// nothing is outstanding, so the idle-tick path is cheap.
     fn flush_async(&mut self) -> io::Result<()> {
         if self.unsynced_bytes > 0 {
-            timed_log_sync(&self.active_file)?;
+            timed_log_sync(self.active()?)?;
             self.unsynced_bytes = 0;
         }
         if self.state_dirty {
@@ -751,6 +763,8 @@ impl Drop for Inner {
         if !fence.is_stopped() {
             let _ = self.flush_async();
         }
+        // Closed before `flush_and_close` is told the store is gone.
+        self.active_file = None;
         *gate = true;
         fence.dropped.notify_all();
     }
@@ -794,7 +808,8 @@ pub struct RaftLogStore {
 /// before the owning member shuts down and then persist the old `state.json`
 /// after a successor reopened the directory. A crash therefore stops it
 /// explicitly and joins it: once [`stop_and_join`](Self::stop_and_join)
-/// returns, the flusher writes nothing more.
+/// returns, the flusher writes nothing more, and the store holds no file open
+/// and opens none for a log write or read, whoever still owns it (#4828).
 #[derive(Default)]
 pub struct FlusherStop {
     stopped: std::sync::atomic::AtomicBool,
@@ -805,20 +820,30 @@ pub struct FlusherStop {
     writes: Mutex<bool>,
     /// Signals `writes` turning `true`.
     dropped: std::sync::Condvar,
+    /// Held shared by a range read while it has a segment open, so
+    /// `stop_and_join` can drain it (#4828).
+    reads: std::sync::RwLock<()>,
     /// The store this handle stops; unset only in a bare test handle.
     store: std::sync::OnceLock<Weak<Mutex<Inner>>>,
 }
 
 impl FlusherStop {
+    /// Test-only: one more owner of the store.
+    #[cfg(test)]
+    pub(crate) fn owner_for_test(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(self.store.get()?.upgrade()?)
+    }
+
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Closes the log for a planned retirement (#4684): makes everything the
-    /// store still defers durable, then fences and joins its writers. After
-    /// `Ok`, the directory can be moved, replaced or reopened. After an error
-    /// the store is still open and nothing may touch the directory. Idempotent:
-    /// a store already stopped writes nothing. Blocks on disk I/O.
+    /// store still defers durable, then fences and joins its writers and closes
+    /// its files. After `Ok`, the directory can be moved, replaced or reopened.
+    /// After an error the store is still open and nothing may touch the
+    /// directory. Idempotent: a store already stopped writes nothing. Blocks on
+    /// disk I/O.
     pub(crate) fn flush_and_close(&self) -> io::Result<()> {
         match self.store.get().map(Weak::upgrade) {
             Some(Some(store)) => {
@@ -847,8 +872,8 @@ impl FlusherStop {
         Ok(())
     }
 
-    /// Stops the flusher and waits for its thread to exit. Idempotent; a store
-    /// that never spawned a flusher returns at once.
+    /// Stops the flusher, waits for its thread to exit and closes the store's
+    /// files. Idempotent.
     pub fn stop_and_join(&self) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -860,11 +885,34 @@ impl FlusherStop {
             let _ = handle.join();
         }
         drop(guard);
+        // Close the active segment. An append under way finishes first.
+        if let Some(store) = self.store.get().and_then(Weak::upgrade) {
+            store.lock().unwrap_or_else(|e| e.into_inner()).active_file = None;
+        }
+        // Drain a range read under way; every later one sees `stopped`.
+        drop(self.reads.write().unwrap_or_else(|e| e.into_inner()));
         // Drain a destructor flush that passed the fence check before the flag
         // was raised: once we hold the gate, every later writer sees `stopped`.
         drop(self.writes.lock().unwrap_or_else(|e| e.into_inner()));
     }
 }
+
+/// NTFS refuses to move a directory while a file in it is open, so a closed
+/// member must hold none, on every platform.
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::expect_used, reason = "test helper")]
+pub(crate) fn assert_no_open_files(dir: &Path) {
+    let open: Vec<_> = fs::read_dir("/proc/self/fd")
+        .expect("open files")
+        .flatten()
+        .filter_map(|fd| fs::read_link(fd.path()).ok())
+        .filter(|path| path.starts_with(dir))
+        .collect();
+    assert!(open.is_empty(), "still open after the close: {open:?}");
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+pub(crate) fn assert_no_open_files(_: &Path) {}
 
 /// Records a purge the gate deferred, once the snapshot covering it is
 /// published (#4497). Handed to the state machine, which publishes installs.
@@ -923,7 +971,7 @@ pub fn peek_committed_and_purged(dir: &Path) -> (Option<LogId<NodeId>>, Option<L
 /// elapsed time even on error (the barrier still consumed disk time).
 fn timed_log_sync(file: &File) -> io::Result<()> {
     let t0 = std::time::Instant::now();
-    let r = file.sync_all();
+    let r = nano_server_storage::durable_fs::sync_file(file);
     crate::metrics::observe_raft_fsync(t0.elapsed());
     r
 }
@@ -939,7 +987,7 @@ fn atomic_write(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
             .truncate(true)
             .open(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        nano_server_storage::durable_fs::sync_file(&f)?;
     }
     fs::rename(&tmp, path)?;
     sync_dir(dir)
@@ -1031,6 +1079,7 @@ impl RaftLogStore {
             append_gate::wait(&self.gate_dir);
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.active()?;
         let mut added = 0i64;
         let mut new_bytes = 0usize;
         let mut new_ram = 0usize;
@@ -1064,7 +1113,7 @@ impl RaftLogStore {
             // is fsynced before the switch so a sealed segment is always durable
             // regardless of durability mode.
             if inner.active_bytes > 0 && inner.active_bytes + len > inner.seg_max_bytes {
-                timed_log_sync(&inner.active_file)?;
+                timed_log_sync(inner.active()?)?;
                 inner.unsynced_bytes = 0;
                 inner.roll_active(index)?;
             }
@@ -1073,7 +1122,7 @@ impl RaftLogStore {
             // demoted to descriptor-only and read back from the segment file.
             let seg_start = inner.segments.last().map(|s| s.start).unwrap_or(index);
             let offset = inner.active_bytes;
-            inner.active_file.write_all(&line)?;
+            inner.active()?.write_all(&line)?;
             inner.active_bytes += len;
             if let Some(seg) = inner.segments.last_mut() {
                 seg.last = Some(index);
@@ -1102,7 +1151,7 @@ impl RaftLogStore {
             // durable. The media barrier (an `F_FULLFSYNC` on macOS) is on the
             // critical path of every replication round.
             false => {
-                timed_log_sync(&inner.active_file)?;
+                timed_log_sync(inner.active()?)?;
                 inner.unsynced_bytes = 0;
             }
             // Async (base mode, or a sync store inside the recovery fsync-relief
@@ -1112,7 +1161,7 @@ impl RaftLogStore {
             // when the periodic tick alone could fall behind.
             true => {
                 if inner.unsynced_bytes >= inner.flush.max_bytes {
-                    timed_log_sync(&inner.active_file)?;
+                    timed_log_sync(inner.active()?)?;
                     inner.unsynced_bytes = 0;
                 }
             }
@@ -1310,6 +1359,7 @@ impl RaftLogStore {
         inner: &mut Inner,
         log_id: LogId<NodeId>,
     ) -> Result<(), StorageError<NodeId>> {
+        inner.active().map_err(io_err)?;
         let before_entries = inner.log.len() as i64;
         let before_bytes = inner.log_bytes as i64;
         inner.last_purged = Some(log_id);
@@ -1365,6 +1415,7 @@ impl RaftLogStore {
             let entry = match &s.entry {
                 Some(entry) => entry,
                 None => {
+                    inner.active()?;
                     read = read_entry_at(&inner.dir, s.seg_start, s.offset, s.len)?;
                     &read
                 }
@@ -1382,7 +1433,8 @@ impl RaftLogStore {
     /// the purge/commit markers.
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
+        // An acknowledged entry is lost with the directory that holds it.
+        nano_server_storage::marker_files::create_member_dir(&dir)?;
 
         let vote: Option<Vote<NodeId>> = read_json(&vote_path(&dir))?;
         let state: PersistedState = read_json(&state_path(&dir))?.unwrap_or_default();
@@ -1470,7 +1522,7 @@ impl RaftLogStore {
             inner: Arc::new(Mutex::new(Inner {
                 fence: Arc::clone(&fence),
                 dir,
-                active_file,
+                active_file: Some(active_file),
                 segments,
                 active_bytes,
                 seg_max_bytes: seg_max_bytes_from_env(),
@@ -1597,9 +1649,9 @@ impl RaftLogStore {
                 .truncate(true)
                 .open(&path)
                 .map_err(io_err)?;
-            file.sync_all().map_err(io_err)?;
+            nano_server_storage::durable_fs::sync_file(&file).map_err(io_err)?;
             sync_dir(&inner.dir).map_err(io_err)?;
-            inner.active_file = file;
+            inner.active_file = Some(file);
             inner.active_bytes = 0;
             inner.unsynced_bytes = 0;
             inner.segments = vec![SegMeta {
@@ -1646,7 +1698,7 @@ impl RaftLogStore {
             .append(true)
             .open(&path)
             .map_err(io_err)?;
-        inner.active_file = active_file;
+        inner.active_file = Some(active_file);
         inner.active_bytes = cut;
         inner.unsynced_bytes = 0;
         let n = kept.len();
@@ -1657,6 +1709,7 @@ impl RaftLogStore {
 
     #[allow(clippy::result_large_err)]
     fn persist_state(inner: &Inner) -> Result<(), StorageError<NodeId>> {
+        inner.active().map_err(io_err)?;
         let bytes = serde_json::to_vec(&inner.persisted_state()).map_err(io_err)?;
         atomic_write(&inner.dir, &state_path(&inner.dir), &bytes).map_err(io_err)
     }
@@ -1757,7 +1810,7 @@ impl RaftLogStore {
                     seg_start,
                     offset,
                     len,
-                } => match read_entry_at(&dir, seg_start, offset, len) {
+                } => match self.read_from_disk(&dir, seg_start, offset, len) {
                     Ok(e) => out.push(e),
                     // A purge drops a prefix, so everything read so far is gone too.
                     Err(e) if e.kind() == io::ErrorKind::NotFound && self.is_purged(index) => {
@@ -1768,6 +1821,21 @@ impl RaftLogStore {
             }
         }
         Ok(out)
+    }
+
+    /// [`read_entry_at`], unless the store is closed. The close waits for it.
+    fn read_from_disk(
+        &self,
+        dir: &Path,
+        seg_start: u64,
+        offset: usize,
+        len: usize,
+    ) -> io::Result<Entry<RaftConfig>> {
+        let _open = self.flusher.reads.read().unwrap_or_else(|e| e.into_inner());
+        if self.flusher.is_stopped() {
+            return Err(closed_error());
+        }
+        read_entry_at(dir, seg_start, offset, len)
     }
 
     fn is_purged(&self, index: u64) -> bool {
@@ -1815,6 +1883,7 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         let order = Arc::clone(&self.io_order);
         let _order = order.lock().await;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.active().map_err(io_err)?;
         // The vote must hit disk before openraft acts on it.
         let bytes = serde_json::to_vec(vote).map_err(io_err)?;
         atomic_write(&inner.dir, &vote_path(&inner.dir), &bytes).map_err(io_err)?;
@@ -1853,6 +1922,7 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         // Remove everything from `log_id.index` onward (inclusive), then rewrite at
         // most the single straddled segment (log conflicts are rare and bounded).
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.active().map_err(io_err)?;
         let before_entries = inner.log.len() as i64;
         let before_bytes = inner.log_bytes as i64;
         let removed = inner.log.split_off(&log_id.index);
@@ -2962,6 +3032,9 @@ mod tests {
 
         // Dirty again (a late writer), with the directory gone.
         store.save_committed(Some(log_id(12))).await.unwrap();
+        // The store is still owned, as by a replication task that outlives the
+        // shutdown: NTFS moves the directory only if the close released it.
+        assert_no_open_files(&dir.canonicalize().unwrap());
         let moved = dir.with_extension("superseded");
         fs::rename(&dir, &moved).unwrap();
         std::thread::sleep(Duration::from_millis(200));
@@ -2971,6 +3044,50 @@ mod tests {
         assert!(!state_path(&dir).exists(), "the successor is untouched");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&moved);
+    }
+
+    /// #4828: a closed store opens no file again, whoever still owns it, and the
+    /// close waits for a range read that has a segment open.
+    #[tokio::test]
+    async fn a_closed_store_drains_its_reads_and_opens_no_file_again() {
+        let dir = tmp_dir("close-reads");
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        store.append_for_test(&[entry(0), entry(1)]).unwrap();
+        for stored in store.inner.lock().unwrap().log.values_mut() {
+            stored.entry = None;
+        }
+        assert_eq!(store.try_get_log_entries(0..2).await.unwrap().len(), 2);
+
+        let flusher = store.flusher_handle();
+        let reading = flusher.reads.read().unwrap();
+        let closing = std::thread::spawn({
+            let flusher = store.flusher_handle();
+            move || flusher.flush_and_close()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!closing.is_finished(), "the close waits for the read");
+        drop(reading);
+        closing.join().unwrap().unwrap();
+
+        assert!(store.try_get_log_entries(0..2).await.is_err());
+        assert!(store.append_for_test(&[entry(2)]).is_err());
+        assert!(store.truncate(log_id(1)).await.is_err());
+        // Nor does it write its vote or state over a successor's.
+        let files = |dir: &Path| {
+            let mut all: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .map(|path| (path.clone(), fs::read(&path).unwrap()))
+                .collect();
+            all.sort();
+            all
+        };
+        let closed = files(&dir);
+        assert!(store.save_vote(&Vote::new(9, 9)).await.is_err());
+        assert!(store.purge(log_id(0)).await.is_err());
+        assert_eq!(files(&dir), closed);
+        assert_no_open_files(&dir.canonicalize().unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #4684: closing a store its last owner already dropped returns, and

@@ -692,8 +692,13 @@ impl ServerImpl {
         &self,
         query: InstanceFactQuery,
     ) -> Result<Vec<T>, (u16, String)> {
-        let peers = self.peer_nodes();
-        let local = if peers.is_empty() {
+        let every_partition = self.reads_every_partition();
+        let peers = if every_partition {
+            Vec::new()
+        } else {
+            self.engine.peer_nodes()
+        };
+        let local = if every_partition {
             self.local_instance_facts_blocking(&query).await?
         } else {
             self.local_instance_facts_with(
