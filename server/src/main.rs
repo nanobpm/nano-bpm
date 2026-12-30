@@ -46,6 +46,7 @@ mod instance_collection;
 mod instance_collection_tests;
 mod instance_statistics;
 mod journal_compaction;
+mod json_size;
 mod keep_alive;
 mod layout_group;
 #[cfg(any(test, feature = "console"))]
@@ -4506,21 +4507,28 @@ fn identity_sync_limit_bytes(command_limit: u64) -> usize {
     })
 }
 
-/// Serialized size of the largest event among `state`'s sync records, as
-/// [`identity_sync_events`] ships them (#3169).
-fn identity_sync_event_bytes(state: &nanobpmn_engine_core::identity::IdentityState) -> usize {
+/// `state`'s sync records as the events [`identity_sync_events`] ships, at
+/// their widest revision, for sizing (#3169).
+fn identity_sync_sizing_events(
+    state: &nanobpmn_engine_core::identity::IdentityState,
+) -> impl Iterator<Item = Event> {
     state
         .sync_records()
         .into_iter()
-        .map(|record| {
-            serde_json::to_vec(&Event::IdentityChanged {
-                record,
-                revision: u64::MAX,
-            })
-            .map_or(usize::MAX, |v| v.len())
+        .map(|record| Event::IdentityChanged {
+            record,
+            revision: u64::MAX,
         })
-        .max()
-        .unwrap_or(0)
+}
+
+/// `Some` when an event of `state`'s whole-state sync is over `limit` bytes
+/// (#3169). Decided from the unescaped sizes where they suffice (#4632), so a
+/// refusal does not serialize megabytes on the partition-0 actor.
+fn identity_sync_oversize(
+    state: &nanobpmn_engine_core::identity::IdentityState,
+    limit: usize,
+) -> Option<json_size::Oversize> {
+    identity_sync_sizing_events(state).find_map(|event| json_size::oversize(&event, limit))
 }
 
 /// The #3169 admission decision: `Err` with an actionable message when
@@ -4535,13 +4543,13 @@ fn check_identity_sync_size(
     let Ok(projected) = state.project(command, false) else {
         return Ok(());
     };
-    let size = identity_sync_event_bytes(&projected);
-    if size > limit {
+    if let Some(over) = identity_sync_oversize(&projected, limit) {
         return Err(format!(
             "Identity state is too large: after this {} its replicated form would be \
-             {size} bytes, over the {limit}-byte limit for one replicated event. \
+             at least {} bytes, over the {limit}-byte limit for one replicated event. \
              Delete or shorten existing identity entities first.",
-            command.name()
+            command.name(),
+            over.at_least()
         ));
     }
     Ok(())
