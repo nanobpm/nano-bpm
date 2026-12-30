@@ -418,9 +418,12 @@ impl ServerImpl {
     }
 
     /// Announces this node's lineage of `p` to every member of its group that
-    /// never acknowledged an entry from it: a replica that missed the
-    /// hand-back still follows the old leader and refuses ours, so the log
-    /// alone never reaches it. One that already follows us is unaffected.
+    /// never acknowledged an entry from it, or whose latest RPC failed: a
+    /// replica that missed the hand-back, or restarted before it recorded it,
+    /// follows the old leader and refuses ours, so the log alone never reaches
+    /// it. An earlier acknowledgement proves nothing then: openraft keeps the
+    /// matched log id across RPC errors. One that already follows us is
+    /// unaffected.
     pub(crate) async fn announce_to_unmatched_members(&self, p: u64, epoch: u64) {
         let topology = self.engine.topology().clone();
         let me = topology.node_id;
@@ -434,7 +437,9 @@ impl ServerImpl {
             .replication
             .iter()
             .flatten()
-            .filter(|(n, matched)| matched.is_none() && **n != u64::from(me))
+            .filter(|(n, matched)| {
+                **n != u64::from(me) && (matched.is_none() || part.last_rpc_failed(**n))
+            })
             .filter_map(|(n, _)| u32::try_from(*n).ok())
             .collect();
         for n in unmatched {

@@ -21,21 +21,32 @@ async fn hand_back_beside_a_durable_bystander(
     root: &std::path::Path,
 ) -> (Cluster, Vec<Option<(u64, u64)>>) {
     let (nodes, _peers, handles) = boot_observer_cluster(mode).await;
+    let promoted = promote_beside_a_durable_bystander(&nodes, root).await;
+    ((nodes, handles), promoted)
+}
+
+/// Promotes the observer of `nodes` while voter 1 records what it follows
+/// under `root`, then lets voters 0 and 1 catch up with it. Returns the
+/// registers of the promotion.
+async fn promote_beside_a_durable_bystander(
+    nodes: &[ServerImpl],
+    root: &std::path::Path,
+) -> Vec<Option<(u64, u64)>> {
     set_promotion_root(&nodes[1], root);
-    lose_every_voter(&nodes).await;
+    lose_every_voter(nodes).await;
     let observer = &nodes[OBSERVER as usize];
     let report = observer.promote_observer(1).await.expect("promoted");
     assert!(report.iter().all(|r| r.promoted), "{report:?}");
     let promoted = registers_of(observer);
     for v in [0, 1] {
-        set_link(&nodes, v, OBSERVER, true).await;
+        set_link(nodes, v, OBSERVER, true).await;
     }
-    set_link(&nodes, 0, 1, true).await;
+    set_link(nodes, 0, 1, true).await;
     for v in [0usize, 1] {
         assert!(applies_every_log(&nodes[v], observer).await, "voter {v}");
     }
     assert_eq!(recorded(root), promoted, "voter 1 recorded the promotion");
-    ((nodes, handles), promoted)
+    promoted
 }
 
 /// The adopted `(epoch, leader)` on disk under `root`, per partition.
@@ -156,6 +167,123 @@ async fn an_unrecorded_hand_back_keeps_the_bystander_fenced_leader_durable() {
     }
 }
 
+/// Crashes voter 1 and restarts it over its records under `root`, with every
+/// link cut and nothing serving its address yet.
+async fn restart_the_bystander(
+    nodes: &[ServerImpl],
+    mode: ReplicationMode,
+    root: &std::path::Path,
+) -> ServerImpl {
+    // First, so the new voter cannot announce to the crashed process, which
+    // still serves its connections here and would record the move.
+    for n in [0, 2, 3] {
+        set_link(nodes, 1, n, false).await;
+    }
+    crash_members(&nodes[1]).await;
+    let mut node = restart_process(&nodes[1]);
+    node.replication_mode = mode;
+    set_promotion_root(&node, root);
+    for n in [0, 2, 3] {
+        node.peers.fail_node(n).await;
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(90), node.raft_bootstrap())
+        .await
+        .expect("the restarted bystander boots");
+    node
+}
+
+/// The bystander acknowledged the new voter, then restarted before it recorded
+/// the moved lineage, so its empty receiver refuses that voter. The new voter's
+/// own fence loop announces the lineage to it again, over the real links, and
+/// it catches up. Red before the fix: openraft keeps the acknowledgement of
+/// the lost member across the refusals, so the loop never announced again.
+async fn a_bystander_that_forgot_the_hand_back_is_announced_to_again(mode: ReplicationMode) {
+    let at = format!("{mode:?}");
+    let root = tempfile::tempdir().expect("tempdir");
+    let ServedCluster {
+        nodes,
+        listeners,
+        mut handles,
+        accepted,
+    } = start_served_cluster_in_mode(&[OBSERVER], mode).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "{at}: every partition elects a leader"
+    );
+    let promoted = promote_beside_a_durable_bystander(&nodes, root.path()).await;
+    hand_back_to_voter_0(&nodes).await;
+    assert!(applies_every_log(&nodes[1], &nodes[0]).await, "{at}");
+    let acknowledged = |p| {
+        let part = nodes[0].raft_registry().get(p).expect("member");
+        let metrics = part.raft.metrics().borrow().clone();
+        metrics
+            .replication
+            .is_some_and(|r| r.get(&1).is_some_and(Option::is_some))
+    };
+    assert!(
+        eventually(|| (0..3).all(acknowledged)).await,
+        "{at}: the bystander acknowledged the new voter"
+    );
+    let node = restart_the_bystander(&nodes, mode, root.path()).await;
+    assert_eq!(recorded(root.path()), promoted, "{at}: not recorded");
+    for p in 0..3 {
+        assert!(!admits(&node, p, 0).await, "{at}: p{p} refuses voter 0");
+    }
+
+    // The restarted process takes over the address of the crashed one.
+    handles[1].abort();
+    assert!(
+        eventually(|| handles[1].is_finished() && accepted[1].open() == 0).await,
+        "{at}: the crashed process serves nobody"
+    );
+    (handles[1], _) = serve_peer_facing(&node, same_socket(&listeners[1]));
+    nodes[0].peers.heal_node(1).await;
+    node.peers.heal_node(0).await;
+    let mut loops = spawn_scheduled_reconcile(&nodes[..1], mode);
+    loops.extend(spawn_scheduled_reconcile(std::slice::from_ref(&node), mode));
+
+    let moved: Vec<_> = promoted
+        .iter()
+        .map(|r| r.map(|(epoch, _)| (epoch + 1, 0)))
+        .collect();
+    assert!(
+        eventually(|| recorded(root.path()) == moved).await,
+        "{at}: announced to again, recorded {:?}",
+        recorded(root.path())
+    );
+    assert!(
+        applies_every_log(&node, &nodes[0]).await,
+        "{at}: catches up with the new voter"
+    );
+    for p in 0..3 {
+        refuses(&node, p, LOST, &at).await;
+        assert!(
+            eventually(|| {
+                let part = nodes[0].raft_registry().get(p).expect("member");
+                !part.last_rpc_failed(1)
+            })
+            .await,
+            "{at}: p{p} answers the new voter again"
+        );
+    }
+    for h in loops {
+        h.abort();
+    }
+    shutdown_cluster(std::slice::from_ref(&node), Vec::new()).await;
+    shutdown_cluster(&nodes, handles).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bystander_that_forgot_the_hand_back_is_announced_to_again_quorum() {
+    a_bystander_that_forgot_the_hand_back_is_announced_to_again(ReplicationMode::Quorum).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bystander_that_forgot_the_hand_back_is_announced_to_again_leader_durable() {
+    a_bystander_that_forgot_the_hand_back_is_announced_to_again(ReplicationMode::LeaderDurable)
+        .await;
+}
+
 /// The bystander restarts during a hand-back, before or after it recorded the
 /// move. It boots an empty receiver of the recorded lineage, which refuses the
 /// lost one. The new voter's announcement is not acknowledged while it cannot
@@ -186,18 +314,7 @@ async fn a_restarted_bystander_follows_the_re_announcement(
         promoted[0]
     };
     assert_eq!(recorded(root.path())[0], before, "{at}");
-    crash_members(&nodes[1]).await;
-
-    let mut node = restart_process(&nodes[1]);
-    node.replication_mode = mode;
-    set_promotion_root(&node, root.path());
-    for n in [0, 2, 3] {
-        node.peers.fail_node(n).await;
-    }
-    let boot = node.raft_bootstrap();
-    tokio::time::timeout(std::time::Duration::from_secs(90), boot)
-        .await
-        .expect("the restarted bystander boots");
+    let node = restart_the_bystander(&nodes, mode, root.path()).await;
     let p = 0;
     assert_eq!(voters_of(&node, p), Vec::<u64>::new(), "{at}: empty");
     assert_eq!(node.receiver_adopted_for(p), before, "{at}");

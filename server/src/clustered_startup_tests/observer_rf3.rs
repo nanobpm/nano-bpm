@@ -193,6 +193,11 @@ struct ServedCluster {
 
 /// [`start_cluster_with_observers`], keeping what serves each node.
 async fn start_served_cluster_with_observers(observers: &[u32]) -> ServedCluster {
+    start_served_cluster_in_mode(observers, ReplicationMode::Quorum).await
+}
+
+/// [`start_served_cluster_with_observers`] in replication `mode`.
+async fn start_served_cluster_in_mode(observers: &[u32], mode: ReplicationMode) -> ServedCluster {
     let count = 3 + observers.len() as u32;
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
@@ -219,7 +224,10 @@ async fn start_served_cluster_with_observers(observers: &[u32]) -> ServedCluster
             .iter()
             .map(|p| Journal::in_memory_partition(*p))
             .collect();
-        build_server_in_memory(journals, topology)
+        // `raft_bootstrap` reads the mode: set it before serving.
+        let mut node = build_server_in_memory(journals, topology);
+        node.replication_mode = mode;
+        node
     };
     let nodes: Vec<ServerImpl> = (0..count).map(build_node).collect();
     let (handles, accepted) = nodes

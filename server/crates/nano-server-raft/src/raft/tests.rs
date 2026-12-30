@@ -15157,6 +15157,65 @@ async fn a_reply_that_lands_after_the_gate_closes_is_withheld() {
     assert!(!gate.load(Ordering::SeqCst));
 }
 
+/// #4104: the latest RPC of any connection to a target decides whether it is
+/// failing, per target, whatever it acknowledged before.
+#[tokio::test]
+async fn the_latest_rpc_decides_whether_a_target_is_failing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+
+    struct Refusing(Arc<AtomicBool>);
+    impl crate::raft_net::RaftTransport for Refusing {
+        fn send<'a>(
+            &'a self,
+            target: NodeId,
+            _partition: u64,
+            _req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            let refused = target == 1 && self.0.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if refused {
+                    return Err(crate::raft_net::TransportError("refused".into()));
+                }
+                Ok(crate::raft_net::RaftRpcResponse::Vote(
+                    openraft::raft::VoteResponse {
+                        vote: openraft::Vote::new(1, 0),
+                        vote_granted: true,
+                        last_log_id: None,
+                    },
+                ))
+            })
+        }
+    }
+    let refusing = Arc::new(AtomicBool::new(false));
+    let mut network = crate::raft_net::PartitionNetwork::new(
+        Arc::new(Refusing(refusing.clone())),
+        0,
+        Arc::default(),
+    );
+    let failed = network.failed_targets();
+    assert!(!failed.contains(1), "nothing was sent");
+    for refuse in [false, true, false, true] {
+        refusing.store(refuse, Ordering::SeqCst);
+        for target in [1, 2] {
+            let mut conn = network.new_client(target, &BasicNode::new("local")).await;
+            let reply = conn
+                .vote(
+                    openraft::raft::VoteRequest::new(openraft::Vote::new(1, 0), None),
+                    RPCOption::new(std::time::Duration::from_secs(1)),
+                )
+                .await;
+            assert_eq!(reply.is_err(), refuse && target == 1);
+        }
+        assert_eq!(failed.contains(1), refuse);
+        assert!(!failed.contains(2), "targets are independent");
+    }
+}
+
 /// #3772 review: a held member refuses a cascading proposal (one the
 /// batcher stamps through the engine actor) WITHOUT awaiting the actor, so a
 /// stalled actor cannot delay the refusal. Red before the fix: the

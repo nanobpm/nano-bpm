@@ -97,6 +97,9 @@ pub struct RaftPartition {
     /// ([`snapshot_bytes_sent`](Self::snapshot_bytes_sent)) to extend the deadline
     /// while a snapshot install is actively transferring.
     snapshot_progress: Arc<SnapshotSendProgress>,
+    /// Shared with this partition's [`PartitionNetwork`]: the members whose
+    /// latest RPC failed ([`last_rpc_failed`](Self::last_rpc_failed)).
+    failed_targets: Arc<crate::raft_net::FailedTargets>,
     /// The engine actor this member's state machine drives, and the lifecycle
     /// epoch it was bound to (#1473). [`retire`](Self::retire) takes that
     /// engine's lifecycle lock EXCLUSIVE, which retires the epoch and drains
@@ -352,6 +355,7 @@ impl RaftPartition {
             snapshot_progress.clone(),
             outbound_open.clone(),
         );
+        let failed_targets = network.failed_targets();
         let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
 
         let mut members = BTreeMap::new();
@@ -370,6 +374,7 @@ impl RaftPartition {
             log_bytes: Arc::new(AtomicI64::new(0)),
             log_flusher: None,
             snapshot_progress,
+            failed_targets,
             sm_engine,
             sm_epoch,
             sm_snapshot_dir,
@@ -453,6 +458,7 @@ impl RaftPartition {
             snapshot_progress.clone(),
             outbound_open.clone(),
         );
+        let failed_targets = network.failed_targets();
         let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
 
         // A fresh log needs the one-shot membership bootstrap; a recovered log
@@ -475,6 +481,7 @@ impl RaftPartition {
             log_bytes,
             log_flusher,
             snapshot_progress,
+            failed_targets,
             sm_engine,
             sm_epoch,
             sm_snapshot_dir,
@@ -784,6 +791,7 @@ impl RaftPartition {
             snapshot_progress.clone(),
             outbound_open.clone(),
         );
+        let failed_targets = network.failed_targets();
         // One `Raft` handle, two possible log stores. The handle erases the log
         // storage type, so both arms yield the same `RaftPartition`; building the
         // `Raft` inside each arm avoids needing a common concrete store type. The
@@ -820,6 +828,7 @@ impl RaftPartition {
             log_bytes,
             log_flusher,
             snapshot_progress,
+            failed_targets,
             sm_engine,
             sm_epoch,
             sm_snapshot_dir,
@@ -1433,6 +1442,13 @@ impl RaftPartition {
     /// transfer (bytes stop advancing) — see `evaluate_catchup`.
     pub fn snapshot_bytes_sent(&self, node_id: NodeId) -> Option<u64> {
         self.snapshot_progress.bytes_sent(node_id)
+    }
+
+    /// Whether the latest Raft RPC this member sent to `node_id` failed: the
+    /// target is unreachable or refuses this lineage. Unlike the matched log
+    /// id in the metrics, it does not outlive the target's agreement (#4104).
+    pub fn last_rpc_failed(&self, node_id: NodeId) -> bool {
+        self.failed_targets.contains(node_id)
     }
 
     /// Replicates `command` (stamped with `now`) through the Raft log and applies
