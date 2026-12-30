@@ -30,6 +30,13 @@ const OPEN_PER_REQUEST: usize = 16;
 /// Segment connections kept for the next request, over all segments.
 const IDLE: usize = 32;
 
+/// Per segment and table, a `last_seq`, a removal version and the rows then.
+type RowCounts = BTreeMap<(u64, &'static str), (u64, u64, u64)>;
+
+/// Reads one store of a request, in which the resource is named as given.
+type Visit<'a> =
+    dyn FnMut(&Connection, &ResourceDecl) -> Result<ControlFlow<()>, ReadModelError> + 'a;
+
 /// What the requests of one split store share.
 pub(crate) struct Sources {
     store: Arc<dyn HistoryStore>,
@@ -37,8 +44,7 @@ pub(crate) struct Sources {
     readers: Mutex<Readers>,
     /// Per segment, the ranges as of a `last_seq`.
     ranges: Mutex<BTreeMap<u64, (u64, Arc<Ranges>)>>,
-    /// Per segment and table, the rows as of a `last_seq` and removal version.
-    rows: Mutex<BTreeMap<(u64, &'static str), (u64, u64, u64)>>,
+    rows: Mutex<RowCounts>,
 }
 
 /// The running requests and the removal version each one's snapshot has.
@@ -264,7 +270,7 @@ impl Request {
         resource: &ResourceDecl,
         predicates: &[Predicate],
         skip: &dyn Fn(&Ranges) -> bool,
-        each: &mut dyn FnMut(&Connection, &ResourceDecl) -> Result<ControlFlow<()>, ReadModelError>,
+        each: &mut Visit<'_>,
     ) -> Result<(), ReadModelError> {
         let snapshot = self.snapshot().map_err(rusqlite::Error::from)?;
         if each(hot, &on_hot(resource))?.is_break() {
@@ -300,7 +306,7 @@ impl Request {
             }
             let source = self.source(s).map_err(rusqlite::Error::from)?;
             let whole = predicates.is_empty() && !source.overlaid;
-            let removed = sqlite::removed_version(&source.conn).map_err(rusqlite::Error::from)?;
+            let removed = sqlite::removed_version(&source.conn)?;
             let known = lock(&self.shared.rows)
                 .get(&(s.id, resource.table))
                 .filter(|(seq, version, _)| whole && (*seq, *version) == (s.last_seq, removed))

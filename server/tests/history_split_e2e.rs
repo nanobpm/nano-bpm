@@ -523,7 +523,7 @@ const EVERYTHING: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   <message id="m" name="paid"><extensionElements><zeebe:subscription correlationKey="=order"/></extensionElements></message>
   <process id="everything" isExecutable="true">
     <startEvent id="s"/><sequenceFlow id="f1" sourceRef="s" targetRef="work"/>
-    <serviceTask id="work"><extensionElements><zeebe:taskDefinition type="everything-work"/></extensionElements></serviceTask>
+    <serviceTask id="work"><extensionElements><zeebe:agentDefinition agentType="external"/><zeebe:taskDefinition type="everything-work"/></extensionElements></serviceTask>
     <sequenceFlow id="f2" sourceRef="work" targetRef="decide"/>
     <businessRuleTask id="decide"><extensionElements><zeebe:calledDecision decisionId="greeting" resultVariable="hello"/></extensionElements></businessRuleTask>
     <sequenceFlow id="f3" sourceRef="decide" targetRef="approve"/>
@@ -574,12 +574,12 @@ fn drive(server: &Server, order: &str, stage: usize) -> u64 {
             "jobLeaseToken": job["jobLeaseToken"],
             "history": [
                 {
-                    "historyItemId": "configuration", "loopIteration": 0,
+                    "historyItemId": "configuration", "loopIteration": 1,
                     "role": "CONFIGURATION", "producedAt": "2026-01-01T00:00:00.000Z",
-                    "content": [], "model": "m", "provider": "p", "systemPrompt": [],
+                    "content": [], "model": "m", "provider": "p", "systemPrompt": [{ "contentType": "TEXT", "text": "s" }],
                 },
                 {
-                    "historyItemId": "question", "loopIteration": 0, "role": "USER",
+                    "historyItemId": "question", "loopIteration": 1, "role": "USER",
                     "producedAt": "2026-01-01T00:00:01.000Z",
                     "content": [{ "contentType": "TEXT", "text": order }],
                 },
