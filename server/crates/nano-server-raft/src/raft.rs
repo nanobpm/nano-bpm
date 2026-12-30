@@ -123,6 +123,7 @@ pub use capability_activation::{
 };
 pub use command::*;
 pub use digest_ledger::*;
+pub use event_disposal::free_off_worker;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use halt::InstallBarrier;
 pub use halt::{DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV};

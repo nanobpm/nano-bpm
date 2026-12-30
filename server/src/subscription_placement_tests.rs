@@ -4947,16 +4947,14 @@ async fn observed_proposal_result_excludes_routable_follow_ups() {
         decision_evaluation_key: 4,
     };
     assert!(ServerImpl::is_routable_event(&opening));
-    let item = crate::raft::ReplicatedItem {
-        events: Arc::new(vec![opening, other.clone()]),
-        error: None,
-        error_title: None,
-        deployment: None,
-    };
-    let stripped = ServerImpl::strip_routable(Ok(item))
-        .await
-        .expect("ok preserved");
-    assert_eq!(*stripped.events, vec![other]);
+    let events = Arc::new(vec![opening.clone(), other.clone()]);
+    // Whether the events are the task's own or still shared with the apply.
+    for shared in [Some(Arc::clone(&events)), None] {
+        let given = shared.unwrap_or_else(|| Arc::new(events.to_vec()));
+        let (observed, follow_ups) = ServerImpl::split_routable(given).await;
+        assert_eq!(*observed, vec![other.clone()]);
+        assert_eq!(follow_ups, vec![opening.clone()]);
+    }
 }
 
 /// #1582: transient non-delivery (5xx, the 503 leader race, transport
@@ -5661,9 +5659,9 @@ async fn unrouted_start_dispatch_is_redriven_from_durable_state() {
         else {
             panic!("the publish applies on partition 0");
         };
-        dispatch = events.into_iter().find(|e| {
+        dispatch = events.iter().find(|e| {
                 matches!(e, Event::StartInstanceDispatched { delivery_key, .. } if *delivery_key != 0)
-            });
+            }).cloned();
         if dispatch.is_some() {
             break;
         }

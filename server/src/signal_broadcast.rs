@@ -8,12 +8,12 @@ use crate::*;
 /// broadcast is never re-sent to a partition whose outcome is unknown, so a
 /// proposal admission refused, which provably never entered the log, must not
 /// count as one: its partition is still owed (#4575).
-pub(crate) async fn classify_broadcast(
+pub(crate) fn classify_broadcast(
     result: Result<crate::raft::ReplicatedItem, crate::raft::ProposeError>,
 ) -> RoutedApply {
     match result {
         Err(crate::raft::ProposeError::Overloaded) => RoutedApply::NotHere,
-        result => ServerImpl::classify_proposal(result).await,
+        result => ServerImpl::classify_proposal(result),
     }
 }
 
@@ -318,7 +318,7 @@ impl SignalFanout {
     /// Folds in one local apply.
     pub(crate) fn absorb_local(&mut self, out: KeyedApply) {
         if self.signal_key.is_none() {
-            self.signal_key = signal_key_of(&out.events);
+            self.signal_key = out.events.find(signal_key_of);
         }
         self.accepted |= !out.applied.is_empty();
         self.completed.extend(out.applied);
@@ -335,7 +335,7 @@ impl SignalFanout {
             RoutedApply::Applied(events) => {
                 self.indeterminate.remove(&p);
                 self.absorb_local(KeyedApply {
-                    events,
+                    events: AppliedEvents(vec![events]),
                     applied: vec![p],
                     ..Default::default()
                 });

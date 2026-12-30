@@ -63,24 +63,33 @@ async fn oversized_events_are_neither_copied_nor_freed_on_the_async_worker() {
         })
     };
     assert!(wait_until(20_000, all_applied).await, "deploy applied");
-    let (allocated, freed) = thread_bytes();
-    let created = parts[0]
-        .propose_result(Command::create_instance("p"), 2_000)
-        .await
-        .expect("create");
-    let emitted = batch::serialized_len(&*created.events);
-    assert!(emitted >= 2 * ELEMENT_ID as u64, "the events are oversized");
-    let events = Arc::downgrade(&created.events);
-    drop(created);
-    assert!(wait_until(20_000, all_applied).await, "create applied");
-    let gone = || events.strong_count() == 0;
-    assert!(wait_until(20_000, gone).await, "the events are freed");
-    let (allocated_after, freed_after) = thread_bytes();
-    let (allocated, freed) = (allocated_after - allocated, freed_after - freed);
-    let limit = ELEMENT_ID as u64;
-    assert!(allocated < limit, "copied: {allocated} of {emitted} bytes");
-    assert!(
-        freed < limit,
-        "freed: {freed} bytes of {emitted}-byte events"
-    );
+    // Either way a proposer can take the events: with the item, or bare.
+    for bare in [false, true] {
+        let (allocated, freed) = thread_bytes();
+        let create = Command::create_instance("p");
+        let created = if bare {
+            parts[0].propose(create, 2_000).await.expect("create")
+        } else {
+            let item = parts[0].propose_result(create, 2_000).await;
+            item.expect("create").events
+        };
+        let emitted = batch::serialized_len(&*created);
+        assert!(emitted >= 2 * ELEMENT_ID as u64, "the events are oversized");
+        let events = Arc::downgrade(&created);
+        drop(created);
+        assert!(wait_until(20_000, all_applied).await, "create applied");
+        let gone = || events.strong_count() == 0;
+        assert!(wait_until(20_000, gone).await, "the events are freed");
+        let (allocated_after, freed_after) = thread_bytes();
+        let (allocated, freed) = (allocated_after - allocated, freed_after - freed);
+        let limit = ELEMENT_ID as u64;
+        assert!(
+            allocated < limit,
+            "bare {bare}: copied {allocated} of {emitted} bytes"
+        );
+        assert!(
+            freed < limit,
+            "bare {bare}: freed {freed} bytes of {emitted}-byte events"
+        );
+    }
 }

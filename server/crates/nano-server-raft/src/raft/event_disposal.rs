@@ -18,15 +18,48 @@ pub(super) const OFF_WORKER_BYTES: u64 = 256 * 1024;
 /// How often to look whether the other holders are done.
 const POLL: Duration = Duration::from_millis(20);
 
-/// Holds `events` until nobody else does, then frees them on the blocking pool.
-/// It never prolongs their life beyond the last holder by more than [`POLL`]
-/// and the pool's queue.
-pub(super) fn free_off_worker(events: Vec<Arc<Vec<Event>>>) {
+/// Holds each of `events` until nobody else does, then frees it on the blocking
+/// pool. It never prolongs a buffer's life beyond that buffer's last holder by
+/// more than [`POLL`] and the pool's queue, whoever still holds the others.
+pub fn free_off_worker(mut events: Vec<Arc<Vec<Event>>>) {
     tokio::spawn(async move {
-        // No `Weak` is ever made, so a count of one cannot rise again.
-        while events.iter().any(|e| Arc::strong_count(e) > 1) {
+        loop {
+            // No `Weak` is ever upgraded, so a count of one cannot rise again.
+            let (held, done): (Vec<_>, Vec<_>) = std::mem::take(&mut events)
+                .into_iter()
+                .partition(|e| Arc::strong_count(e) > 1);
+            if !done.is_empty() {
+                tokio::task::spawn_blocking(move || drop(done));
+            }
+            if held.is_empty() {
+                break;
+            }
+            events = held;
             tokio::time::sleep(POLL).await;
         }
-        tokio::task::spawn_blocking(move || drop(events));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A caller that keeps one result of a batch must not keep the memory of
+    /// the batch's other results.
+    #[tokio::test]
+    async fn a_held_result_does_not_delay_freeing_the_others() {
+        let held = Arc::new(Vec::new());
+        let done = Arc::new(Vec::new());
+        let freed = Arc::downgrade(&done);
+        free_off_worker(vec![Arc::clone(&held), done]);
+        let wait = async {
+            while freed.strong_count() > 0 {
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("freed while another result is held");
+        assert_eq!(Arc::strong_count(&held), 2, "the held one is still kept");
+    }
 }
