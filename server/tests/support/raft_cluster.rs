@@ -19,6 +19,9 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[path = "member_report.rs"]
+mod member_report;
+
 use crate::common::server_command;
 use crate::ports::reserve_node_ports;
 use crate::server_guard::{self, ServerGuard};
@@ -34,16 +37,14 @@ pub struct Member {
 /// `size` members, each owning `partitions / size` partitions, replicated to
 /// every member (RF = `size`).
 impl Member {
-    /// The file the member's stderr is appended to, across restarts.
+    /// The file the member's output is appended to, across restarts.
     pub fn log_path(&self) -> PathBuf {
-        self.data.with_file_name("stderr.log")
+        member_report::log_path(&self.data)
     }
 
-    /// The last `lines` lines of the member's stderr log.
+    /// The last `lines` lines of the member's log.
     pub fn log_tail(&self, lines: usize) -> String {
-        let text = std::fs::read_to_string(self.log_path()).unwrap_or_default();
-        let all: Vec<&str> = text.lines().collect();
-        all[all.len().saturating_sub(lines)..].join("\n")
+        member_report::log_tail(&self.data, lines)
     }
 }
 
@@ -55,20 +56,22 @@ pub struct Cluster {
     pub members: Vec<Member>,
 }
 
-/// On a failing test, report every member's exit status and stderr tail
-/// (#4633), so a timeout or an unexpected exit says why.
+/// On a failing test, report every member (#4633), so a timeout or an
+/// unexpected exit says why.
 impl Drop for Cluster {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             return;
         }
         for (id, m) in self.members.iter_mut().enumerate() {
-            let state = match m.guard.as_mut().map(|g| g.exited()) {
-                None => "stopped".to_string(),
-                Some(None) => "running".to_string(),
-                Some(Some(status)) => format!("exited ({status})"),
+            // A frozen member would only use up the request's time limit.
+            let (port, paused) = (m.port, m.paused);
+            let ask = || {
+                let (_, body) = (!paused).then(|| request(port, "GET", "/debug/raft", None))??;
+                Some(body)
             };
-            eprintln!("--- node {id} ({state}), stderr tail:\n{}", m.log_tail(40));
+            let report = member_report::member_report(id, m.guard.as_mut(), &m.data, ask);
+            eprintln!("{report}");
         }
     }
 }
@@ -135,15 +138,8 @@ impl Cluster {
         let mut cmd = server_command();
         // Keep the member's output (#4633): an unexpected exit is reported
         // with its status and the log tail, not a bare "exited".
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(m.log_path())
-            .expect("open the member's stderr log");
-        let out = log.try_clone().expect("clone the member's log handle");
-        cmd.stdout(out)
-            .stderr(log)
-            .env("NANOBPMN_DATA_DIR", &m.data)
+        member_report::keep_output(&mut cmd, &m.data);
+        cmd.env("NANOBPMN_DATA_DIR", &m.data)
             .env("NANOBPMN_NODES", &self.nodes)
             .env("NANOBPMN_NODE_ID", id.to_string())
             .env("NANOBPMN_RF", size.to_string())

@@ -342,3 +342,27 @@ fn an_empty_replacement_of_the_missing_node_leads_its_partition() {
     let mut fresh = Vec::new();
     assert_whole(&mut c, &mut fresh);
 }
+
+/// A cluster that does not form names the reason (#4993): a member that exited
+/// at boot, with the end of its log, and what the running ones answer.
+#[test]
+fn a_failure_report_tells_an_exited_member_from_a_running_one() {
+    let mut c = Cluster::new(GRACE_TICKS, &[]);
+    // port-owner: the test, to its end. Node 0 cannot bind its port.
+    let _taken = std::net::TcpListener::bind(("127.0.0.1", c.port(0))).unwrap();
+    c.start(0);
+    c.start(1);
+    c.wait_exited(0);
+    wait_for("node 1 to answer", Duration::from_secs(60), || {
+        debug_raft(&c, 1).is_some_and(|body| body.contains("partition="))
+    });
+    let report = c.report();
+    let nodes: Vec<&str> = report.split("--- node ").skip(1).collect();
+    assert_eq!(nodes.len(), NODES, "{report}");
+    assert!(nodes[0].starts_with("0 (exited ("), "{report}");
+    assert!(nodes[0].contains("failed to bind"), "{report}");
+    assert!(nodes[1].starts_with("1 (running)"), "{report}");
+    assert!(nodes[1].contains("partition="), "{report}");
+    assert!(nodes[1].contains("LISTENING_PORT="), "{report}");
+    assert!(nodes[2].starts_with("2 (stopped)"), "{report}");
+}

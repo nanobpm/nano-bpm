@@ -5,8 +5,7 @@
 // Each harness includes this module and uses a subset of it.
 #![allow(dead_code, reason = "shared test support; each harness uses a subset")]
 
-use std::fs::File;
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -14,22 +13,23 @@ use std::time::Duration;
 /// port 0 and no outgoing connection is ever given one of these ports.
 pub const LEASED: std::ops::Range<u16> = 20_000..30_000;
 
-/// The lock files of this process's leases, held until it exits.
-static LEASES: Mutex<Vec<File>> = Mutex::new(Vec::new());
+/// This process's leases, held until it exits.
+static LEASES: Mutex<Vec<UdpSocket>> = Mutex::new(Vec::new());
 
 /// How long [`lease`] waits for the refusal of a port nothing listens on.
 /// Windows repeats a refused connect for about two seconds before it reports it.
 const REFUSAL: Duration = Duration::from_millis(if cfg!(windows) { 5_000 } else { 200 });
 
 /// Takes `port` for this process if nothing uses it, or returns `None`. The
-/// lease ends when the file is dropped. Every allocator here goes through this,
-/// so their ranges may overlap: test processes that share a temp directory
-/// exclude each other with a lock file per port.
-pub fn lease(port: u16) -> Option<File> {
-    let dir = std::env::temp_dir().join("nanobpmn-test-ports");
-    std::fs::create_dir_all(&dir).unwrap();
-    let lease = File::create(dir.join(format!("{port}.lock"))).ok()?;
-    lease.try_lock().ok()?;
+/// lease ends when the socket is dropped. Every allocator here goes through
+/// this, so their ranges may overlap.
+///
+/// The lease is the UDP port of the same number: the servers under test only
+/// use TCP, and the kernel gives it to one process of the host. A lock file
+/// excludes only the processes that agree on its directory, and test runs with
+/// a temp directory of their own do not (#4993).
+pub fn lease(port: u16) -> Option<UdpSocket> {
+    let lease = UdpSocket::bind(("127.0.0.1", port)).ok()?;
     // A listener answers (or stalls) a connect; a socket bound but not listening only
     // fails a trial `bind`. std opens sockets close-on-exec, so a server
     // another thread spawns meanwhile does not keep the probe open.
