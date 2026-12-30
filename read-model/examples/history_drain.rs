@@ -67,12 +67,18 @@ fn open(path: &Path, split: bool) -> ReadStore {
     ReadStore::open(Some(path)).unwrap()
 }
 
-/// Moves what is completed until nothing is left and `done` is set.
+/// Moves what is completed until nothing is left and `done` is set. When the
+/// projection is what is measured (`batch` is given), `done` alone ends it.
 fn mover(store: &ReadStore, done: &AtomicBool) {
     loop {
         let last = done.load(Ordering::Acquire);
         // BEGIN split
-        while store.move_completed_sharing().unwrap().moved > 0 {}
+        let backlog = std::env::args().nth(3).is_some();
+        while store.move_completed_sharing().unwrap().moved > 0 {
+            if backlog && done.load(Ordering::Acquire) {
+                return;
+            }
+        }
         // END split
         let _ = store;
         if last {

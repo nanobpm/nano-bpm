@@ -10,8 +10,9 @@ use nanobpmn_engine_core::Event;
 
 use crate::exporting_gate::events_bytes;
 
-/// Events per projected batch. Larger batches hardly project faster per event;
-/// see `docs/history-retention.md`.
+/// Events per projected batch. A trade-off: larger batches project a backlog
+/// faster, but hold the write lock longer and leave the history mover fewer
+/// turns. `read-model/examples/history_drain.rs` measures both.
 pub(crate) const MAX_EVENTS: usize = 4_000;
 
 /// Encoded bytes per projected batch, for events with large payloads.

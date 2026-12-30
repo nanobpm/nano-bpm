@@ -144,6 +144,12 @@ leaves the search results once it has moved.
 - Existing completed instances move in the background. This needs disk space
   for a second copy of the retained history, because deleting rows does not
   shrink the read model's file. The move never uses the reserve.
+- The move shares the read model's write lock with the projection. The lock is
+  first come, first served, and one projected batch takes about 4000 events or
+  4 MiB at most (a single command's events stay together), with the split on or
+  off. After the projection had to wait, the move rests for three times as long,
+  at most 5 s at a time. So the move goes on while the projection is behind, but
+  slowly, and the projection catches up more slowly than with unlimited batches.
 - A deletion also finds the instances and decision evaluations that moved, by
   key and by filter. A filter on variables, incidents, jobs or element instances
   only matches instances that did not move yet; delete the others by key. What

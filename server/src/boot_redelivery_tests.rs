@@ -440,7 +440,10 @@ async fn the_exporter_projects_a_backlog_in_bounded_batches() {
     let mut next = 0;
     for (base, events) in exports.try_iter() {
         assert_eq!(base, Some(next as u64));
-        assert!(events < 4_000 + per_command, "{events} events in one export");
+        assert!(
+            events < 4_000 + per_command,
+            "{events} events in one export"
+        );
         next += events;
     }
     assert_eq!(next, commands * per_command);
