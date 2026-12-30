@@ -108,7 +108,9 @@ impl ServerImpl {
             let guard = self.partition_rebuild_lock(partition).lock_owned().await;
             let cur = self.raft.get(partition);
             if handoff_receiver_needs_rebuild(
-                cur.is_some(),
+                // #4312: a suspended core never runs again, so it is no
+                // receiver: replace it rather than move the vote onto it.
+                cur.as_ref().is_some_and(|c| !c.is_suspended()),
                 self.i_lead_raft(partition),
                 member_dir.is_some(),
                 cur.as_ref().is_some_and(|c| {
@@ -243,6 +245,20 @@ impl ServerImpl {
         // log, BEFORE it acknowledges; a restart then boots it as a receiver
         // and never re-forms the old quorum. A failure leaves the adoption
         // pending, so the member stays fenced and a re-announcement retries.
+        // #4312: the old core is stopped FIRST, so while the record is
+        // unwritten it can neither campaign, replicate, acknowledge nor
+        // commit beside the promoted lineage, not even work it had already
+        // queued. Only its replacement resumes the partition.
+        if expected.is_some()
+            && let Some(old) = self.raft.get(p)
+            && let Err(e) = old.suspend().await
+        {
+            tracing::error!(
+                partition = p,
+                "not adopting the promoted lineage yet: {e}; a re-announcement retries (#4312)"
+            );
+            return false;
+        }
         // #4684: read this node's own copy first. The record makes boot discard
         // the directory, so a newer copy must be marked before it is written.
         if expected.is_some() && self.raft.get(p).is_none() && !self.lineage_readable(p).await {
