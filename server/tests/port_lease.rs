@@ -18,13 +18,18 @@ use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::time::Duration;
 
-/// A process spawned by another thread during the check must not keep the
-/// check's own listener open: on macOS it can inherit it, and then holds the
-/// leased port for as long as it runs.
+/// Runs `check` while four threads keep spawning processes. They also stop if it
+/// panics: the scope waits for them before it passes the panic on.
 #[cfg(unix)]
-#[test]
-fn a_leased_port_is_free_while_other_threads_spawn_processes() {
+fn while_threads_spawn_processes<T>(check: impl FnOnce() -> T) -> T {
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
 
     fn end(mut child: std::process::Child) {
         child.kill().unwrap();
@@ -33,6 +38,7 @@ fn a_leased_port_is_free_while_other_threads_spawn_processes() {
 
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let _done = SetOnDrop(&done);
         for _ in 0..4 {
             scope.spawn(|| {
                 let mut children = std::collections::VecDeque::new();
@@ -46,13 +52,37 @@ fn a_leased_port_is_free_while_other_threads_spawn_processes() {
                 children.into_iter().for_each(end);
             });
         }
-        let taken: Vec<u16> = (0..200)
+        check()
+    })
+}
+
+/// A process spawned by another thread during the check must not keep the
+/// check's own listener open: on macOS it can inherit it, and then holds the
+/// leased port for as long as it runs.
+#[cfg(unix)]
+#[test]
+fn a_leased_port_is_free_while_other_threads_spawn_processes() {
+    let taken: Vec<u16> = while_threads_spawn_processes(|| {
+        (0..200)
             .flat_map(|_| ports::reserve_ports::<1>())
             .filter(|&port| TcpStream::connect(("127.0.0.1", port)).is_ok())
-            .collect();
-        done.store(true, Ordering::Relaxed);
-        assert!(taken.is_empty(), "leased, but still listened on: {taken:?}");
+            .collect()
     });
+    assert!(taken.is_empty(), "leased, but still listened on: {taken:?}");
+}
+
+/// A failed reservation is reported, not waited on forever.
+#[cfg(unix)]
+#[test]
+fn a_panic_while_other_threads_spawn_processes_is_reported() {
+    let panic = std::panic::catch_unwind(|| {
+        while_threads_spawn_processes(|| panic!("expected: no port to lease"));
+    })
+    .expect_err("the check panicked");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"expected: no port to lease")
+    );
 }
 
 /// Agent jobs on one host each have their own temp directory, but share its
