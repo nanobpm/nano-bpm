@@ -3267,6 +3267,35 @@ fn a_dropped_file_that_could_not_be_deleted_is_deleted_later() {
     assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [3]);
 }
 
+/// Unix deletes a file that a reader has open, Windows refuses to. On both the
+/// reader sees all it saw before, and the file is gone after it.
+#[test]
+fn a_file_dropped_under_a_reader_is_deleted_at_the_latest_after_it() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        max_instances: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=2);
+    rig.drain();
+    let files = rig.files("segment");
+    assert_eq!(files.len(), 2);
+    let view = rig.store().split_view(Scope::All).unwrap();
+    assert!(view.read(UnitId::Instance(1)).unwrap().is_some());
+    let done = rig.store().enforce_retention(None);
+    assert_eq!(done.is_err(), cfg!(windows), "{done:?}");
+    assert_eq!(files[0].exists(), cfg!(windows));
+    assert!(view.read(UnitId::Instance(1)).unwrap().is_some());
+    // New readers do not see it any more, also while the file is still there.
+    assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [2]);
+    drop(view);
+    rig.store().enforce_retention(None).unwrap();
+    assert_eq!(rig.files("segment"), files[1..]);
+    rig.crash();
+    assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [2]);
+}
+
 /// So is a file whose creation failed before it was listed.
 #[test]
 fn a_file_that_was_never_listed_is_deleted_without_a_restart() {
