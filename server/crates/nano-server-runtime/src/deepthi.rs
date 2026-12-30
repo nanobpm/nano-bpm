@@ -33,9 +33,10 @@ use std::thread;
 use std::time::Instant;
 
 use nano_server_storage::ended_watch::{EndedInstances, EndsHold};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::backpressure::AdaptiveController;
+use crate::command_admission::{QueueClaim, await_or_cancel};
 use crate::journal::Journal;
 
 /// A unit of work executed on the engine thread against the owned [`Journal`].
@@ -145,10 +146,53 @@ pub enum Admitted<R> {
 }
 
 /// How many [`DeepthiHandle::try_with_within`] jobs one engine mailbox may hold
-/// (#4706 review). A job whose caller gave up stays queued until the engine
-/// reaches it, so retries against a stalled actor would otherwise grow the
-/// unbounded queue for as long as the stall lasts.
+/// (#4706 review), and as many each of [`DeepthiHandle::try_with`] and
+/// [`DeepthiHandle::try_with_low`] (#4819). A job whose caller gave up stays
+/// queued until the engine reaches it, so retries against a stalled actor would
+/// otherwise grow the unbounded queue for as long as the stall lasts.
 pub const MAX_QUEUED_BOUNDED_JOBS: usize = 1024;
+
+/// How many [`DeepthiHandle::try_liveness_probe`] jobs one engine mailbox may
+/// hold (#4819).
+const MAX_QUEUED_LIVENESS_PROBES: usize = 4;
+
+/// The places in an engine's mailbox for jobs whose caller may give up. A job
+/// owns its permit, so it is released when the job leaves the queue, not when
+/// its caller gives up.
+struct JobAllowances {
+    /// [`DeepthiHandle::try_with_within`], which is refused when none is left.
+    within: Arc<Semaphore>,
+    /// [`DeepthiHandle::try_with`], which waits for one. Apart from `within`,
+    /// so waiting callers never get a bounded read refused.
+    high: Arc<Semaphore>,
+    /// [`DeepthiHandle::try_with_low`], which waits for one. Apart from `high`,
+    /// so a starved `Low` lane never holds up completion-side work.
+    low: Arc<Semaphore>,
+    /// [`DeepthiHandle::try_liveness_probe`] (#4819): never used up by other
+    /// callers, whose abandoned jobs would make a busy engine look dead.
+    liveness: Arc<Semaphore>,
+}
+
+impl JobAllowances {
+    fn new() -> Self {
+        let of = |places| Arc::new(Semaphore::new(places));
+        Self {
+            within: of(MAX_QUEUED_BOUNDED_JOBS),
+            high: of(MAX_QUEUED_BOUNDED_JOBS),
+            low: of(MAX_QUEUED_BOUNDED_JOBS),
+            liveness: of(MAX_QUEUED_LIVENESS_PROBES),
+        }
+    }
+}
+
+/// Withdraws a still-queued job when the future awaiting it is dropped.
+struct CancelOnDrop<F>(Arc<QueueClaim<F>>);
+
+impl<F> Drop for CancelOnDrop<F> {
+    fn drop(&mut self) {
+        let _ = self.0.try_cancel();
+    }
+}
 
 /// Scheduling priority for a queued [`Job`].
 ///
@@ -186,9 +230,7 @@ struct Mailbox {
     /// mailbox owns it so both the producers (depth updates on push/pop) and the
     /// consumer loop (job count, in-progress-job stamp, alive flag) can reach it.
     stats: Arc<ActorStats>,
-    /// The [`MAX_QUEUED_BOUNDED_JOBS`] permits. A job owns its permit, so it is
-    /// released when the job leaves the queue, not when its caller gives up.
-    bounded_jobs: Arc<tokio::sync::Semaphore>,
+    allowances: JobAllowances,
 }
 
 struct MailboxInner {
@@ -219,7 +261,7 @@ impl Mailbox {
             }),
             signal: Condvar::new(),
             stats: ActorStats::new(partition),
-            bounded_jobs: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BOUNDED_JOBS)),
+            allowances: JobAllowances::new(),
         })
     }
 
@@ -640,12 +682,63 @@ impl DeepthiHandle {
     /// swap (#1473): a `with` there would panic on the dead-actor `expect`,
     /// unwinding the supervisor task and halting recovery for EVERY partition,
     /// where `None` just fails this partition's pass (the supervisor retries).
+    ///
+    /// The caller may give up at any time (#4819): dropping this future, e.g.
+    /// under a `tokio::time::timeout`, withdraws `f` unless it already started,
+    /// so nothing runs after its caller was told it had no answer. A withdrawn
+    /// job keeps its place in the queue until the actor reaches it, and at most
+    /// [`MAX_QUEUED_BOUNDED_JOBS`] are queued: past that the caller waits for a
+    /// place, outside the queue. `None` therefore always means a dead actor,
+    /// never a busy one.
     pub async fn try_with<R, F>(&self, f: F) -> Option<R>
     where
         F: FnOnce(&mut Journal) -> R + Send + 'static,
         R: Send + 'static,
     {
-        self.try_with_priority(Priority::High, f).await
+        self.try_with_place(&self.mb.allowances.high, Priority::High, f)
+            .await
+    }
+
+    /// [`try_with`](Self::try_with) for the probe that decides whether this
+    /// engine is still usable (#4819). It has places of its own in the queue,
+    /// so callers that gave up on a busy engine cannot keep the probe out and
+    /// make the engine look dead.
+    pub async fn try_liveness_probe<R, F>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.try_with_place(&self.mb.allowances.liveness, Priority::High, f)
+            .await
+    }
+
+    /// Runs `f` once one of `places` is free. See [`try_with`](Self::try_with).
+    async fn try_with_place<R, F>(
+        &self,
+        places: &Arc<Semaphore>,
+        priority: Priority,
+        f: F,
+    ) -> Option<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        // A free place is taken without a turn of the runtime's task budget. It
+        // never overtakes a waiter: a released place goes to the first one.
+        let permit = match Arc::clone(places).try_acquire_owned() {
+            Ok(permit) => permit,
+            // A dying actor drops its queue, and with it the places held.
+            Err(_) => Arc::clone(places).acquire_owned().await.ok()?,
+        };
+        let claim = Arc::new(QueueClaim::new(f));
+        let job_claim = Arc::clone(&claim);
+        let _cancel = CancelOnDrop(claim);
+        self.try_with_priority(priority, move |journal| {
+            let _permit = permit;
+            job_claim.try_start().map(|f| f(journal))
+        })
+        .await
+        .flatten()
     }
 
     /// #3723 review: bounded [`try_with`](DeepthiHandle::try_with). Returns
@@ -674,15 +767,9 @@ impl DeepthiHandle {
         R: Send + 'static,
         L: Send + Sync + 'static,
     {
-        use crate::command_admission::{QueueClaim, await_or_cancel};
-        /// Cancels a still-queued job when the awaiting future is dropped.
-        struct CancelOnDrop<F>(Arc<QueueClaim<F>>);
-        impl<F> Drop for CancelOnDrop<F> {
-            fn drop(&mut self) {
-                let _ = self.0.try_cancel();
-            }
-        }
-        let permit = Arc::clone(&self.mb.bounded_jobs).try_acquire_owned().ok()?;
+        let permit = Arc::clone(&self.mb.allowances.within)
+            .try_acquire_owned()
+            .ok()?;
         let claim = Arc::new(QueueClaim::new(f));
         let job_claim = Arc::clone(&claim);
         let job_lease = Arc::downgrade(lease);
@@ -727,12 +814,15 @@ impl DeepthiHandle {
         F: FnOnce(&mut Journal) -> R + Send + 'static,
         R: Send + 'static,
     {
-        self.try_with_priority(Priority::Low, f).await
+        self.try_with_place(&self.mb.allowances.low, Priority::Low, f)
+            .await
     }
 
     /// Fallible [`with_priority`](DeepthiHandle::with_priority): `None` when
     /// the actor is dead (already, or unwinding with the job still queued).
-    pub async fn try_with_priority<R, F>(&self, priority: Priority, f: F) -> Option<R>
+    /// Private: an abandoned job stays queued, so every caller must bound how
+    /// many it queues (#4819).
+    async fn try_with_priority<R, F>(&self, priority: Priority, f: F) -> Option<R>
     where
         F: FnOnce(&mut Journal) -> R + Send + 'static,
         R: Send + 'static,
@@ -879,7 +969,6 @@ impl DeepthiHandle {
         F: FnOnce(&mut Journal) -> R + Send + 'static,
         R: Send + 'static,
     {
-        use crate::command_admission::{QueueClaim, await_or_cancel};
         // Admission is gated on the client-work marker, NOT on a deadline
         // existing: a zero wait budget disables shedding but must keep the
         // independently configured hard depth cap (#4020 review).
@@ -1412,11 +1501,11 @@ mod tests {
         // std clock, which an advanced clock would leave behind.
         tokio::time::resume();
         let answer = tokio::time::timeout(bound * 3, probe).await;
-        let free = h.mb.bounded_jobs.available_permits();
+        let free = h.mb.allowances.within.available_permits();
         gate_tx.send(()).expect("release the probe");
         assert_eq!(answer, Ok(None), "given up at the bound");
         assert_eq!(free, MAX_QUEUED_BOUNDED_JOBS - 1, "it still holds its slot");
-        wait_until(|| h.mb.bounded_jobs.available_permits() == MAX_QUEUED_BOUNDED_JOBS);
+        wait_until(|| h.mb.allowances.within.available_permits() == MAX_QUEUED_BOUNDED_JOBS);
         assert_eq!(
             h.try_probe_within(Duration::from_secs(5), |_j| 7).await,
             Some(7)
@@ -1483,6 +1572,77 @@ mod tests {
         assert!(weak.upgrade().is_some(), "running job must hold the lease");
         go_tx.send(()).expect("release job");
         wait_until(|| weak.upgrade().is_none());
+    }
+
+    /// Stalls `h`'s actor in a job until the returned sender is used or dropped.
+    fn stall(h: &DeepthiHandle) -> std::sync::mpsc::Sender<()> {
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_journal| {
+            let _ = in_tx.send(());
+            let _ = gate_rx.recv();
+        });
+        in_rx.recv().expect("the actor is stalled in a job");
+        gate_tx
+    }
+
+    /// #4819: callers of the plain fallible requests that gave up on a stalled
+    /// actor never grow its queue past the cap, on either lane, and nothing
+    /// they asked for runs once the actor goes on. Red before the fix: every
+    /// abandoned job stayed queued, and then ran.
+    #[tokio::test]
+    async fn abandoned_try_with_jobs_are_bounded_and_never_run() {
+        use futures_util::FutureExt;
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let stats = Arc::clone(h.stats());
+        let gate = stall(&h);
+        let ran = Arc::new(AtomicUsize::new(0));
+        for _ in 0..MAX_QUEUED_BOUNDED_JOBS + 10 {
+            let (high, low) = (Arc::clone(&ran), Arc::clone(&ran));
+            let given_up = h
+                .try_with(move |_j| high.fetch_add(1, Ordering::SeqCst))
+                .now_or_never();
+            assert_eq!(given_up, None, "the actor is stalled");
+            let given_up = h
+                .try_with_low(move |_j| low.fetch_add(1, Ordering::SeqCst))
+                .now_or_never();
+            assert_eq!(given_up, None, "the actor is stalled");
+        }
+        let held = (
+            stats.hi_depth.load(Ordering::Relaxed),
+            stats.lo_depth.load(Ordering::Relaxed),
+        );
+        // A caller that does not give up waits for its turn: a full queue is
+        // not a dead actor.
+        let patient = h.try_with(|_j| 7);
+        let (answer, ()) = tokio::join!(patient, async {
+            gate.send(()).expect("release the actor");
+        });
+        assert_eq!(answer, Some(7), "answered once the actor goes on");
+        assert_eq!(h.try_with_low(|_j| 8).await, Some(8));
+        assert_eq!(held, (MAX_QUEUED_BOUNDED_JOBS, MAX_QUEUED_BOUNDED_JOBS));
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "a withdrawn job never runs");
+    }
+
+    /// #4819: a caller waiting for a place in a full queue is answered `None`
+    /// when the actor dies, like one whose job is queued.
+    #[tokio::test]
+    async fn a_caller_waiting_for_a_full_queue_learns_that_the_actor_died() {
+        use futures_util::FutureExt;
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_journal| {
+            let _ = gate_rx.recv();
+            panic!("boom: the actor dies");
+        });
+        for _ in 0..MAX_QUEUED_BOUNDED_JOBS {
+            let _ = h.try_with(|_j| ()).now_or_never();
+        }
+        let mut waiting = Box::pin(h.try_with(|_j| ()));
+        assert_eq!(waiting.as_mut().now_or_never(), None);
+        gate_tx.send(()).expect("release the actor");
+        let answer = tokio::time::timeout(Duration::from_secs(30), waiting).await;
+        assert_eq!(answer, Ok(None));
     }
 
     /// #1855: a caller cancelled before its reply is delivered must not let the
