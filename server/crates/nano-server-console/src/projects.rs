@@ -2520,8 +2520,9 @@ pub enum DepsRefresh {
     /// Install only when a declared runtime dependency is missing or out of
     /// range (`npm install`), else do nothing.
     Auto,
-    /// Always run `npm install` (the lockfile was discarded as stale, so npm
-    /// must re-resolve it from `package.json`).
+    /// Always run `npm install`: the lockfile was discarded as stale, or came
+    /// from the pack but may not match the project's `package.json`, so npm
+    /// must resolve it from the manifest.
     Install,
     /// Always run `npm ci`: the lockfile came from the pack and is installed
     /// exactly, with no re-resolution.
@@ -6546,6 +6547,10 @@ pub struct UpdatePlan {
     /// Files where upstream and local both changed and could not be
     /// auto-merged — NOT written; surfaced for manual resolution.
     pub conflicts: Vec<String>,
+    /// Why each entry of `conflicts` conflicts (same paths, same order), so the
+    /// review can explain it and offer take-upstream only where it works.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub conflict_details: Vec<ConflictDetail>,
     /// Files present locally but absent from the new pack — kept, listed.
     pub orphans: Vec<String>,
     /// Project-relative path of the pre-update snapshot taken before writing the
@@ -6567,7 +6572,7 @@ pub struct UpdatePlan {
     pub post_update: Option<PostUpdateOutcome>,
     /// True when the pack ships an `npm-shrinkwrap.json` that the overlay
     /// installs as the project's `package-lock.json` (#4427); the post-update
-    /// refresh then runs `npm ci` against it.
+    /// refresh then runs `npm ci` against it (unless `lockfile_mismatch`).
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub lockfile_from_pack: bool,
     /// True when the pack ships no lockfile but changed `package.json`, so the
@@ -6577,12 +6582,110 @@ pub struct UpdatePlan {
     /// re-resolves it with `npm install`.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub lockfile_discarded: bool,
+    /// True when the user took the pack's lockfile while the project keeps a
+    /// `package.json` that is not the pack's (#4434). `npm ci` rejects a lock
+    /// that does not match the manifest, so the refresh runs `npm install`,
+    /// which starts from the pack's pins and reconciles the lock.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub lockfile_mismatch: bool,
+}
+
+/// Why the overlay left a file unwritten.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConflictReason {
+    /// The local file and the pack's differ and could not be auto-merged.
+    Diverged,
+    /// The project's `package.json` is not the pack's, so the pack's lockfile
+    /// may not describe it.
+    LockfileMismatch,
+    /// The path (or a parent directory) is a symlink, which the overlay never
+    /// reads or writes through.
+    Symlink,
+    /// The file could not be read (a directory in the way, permissions, …).
+    Unreadable,
+}
+
+impl ConflictReason {
+    /// Whether take-upstream resolves the conflict. The symlink and read guards
+    /// cannot be overridden: only fixing the entry by hand helps.
+    fn can_take_upstream(self) -> bool {
+        matches!(self, Self::Diverged | Self::LockfileMismatch)
+    }
+}
+
+/// One conflict explained (see [`UpdatePlan::conflict_details`]).
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictDetail {
+    /// The path listed in `conflicts`.
+    pub path: String,
+    /// The machine-readable reason.
+    pub reason: ConflictReason,
+    /// A sentence for the user: what is wrong and what to do about it.
+    pub message: String,
+    /// Whether take-upstream can resolve it.
+    pub can_take_upstream: bool,
 }
 
 impl UpdatePlan {
+    /// Record `path` as an unwritten conflict. The only place that adds to
+    /// `conflicts`, so every conflict carries its explanation.
+    fn conflict(&mut self, path: &str, reason: ConflictReason, message: String) {
+        self.conflicts.push(path.to_string());
+        self.conflict_details.push(ConflictDetail {
+            path: path.to_string(),
+            reason,
+            message,
+            can_take_upstream: reason.can_take_upstream(),
+        });
+    }
+
+    /// `path` conflicts because `link` is, or sits under, a symlink in the
+    /// project (`in_pack: false`) or in the pack.
+    fn symlink_conflict(&mut self, path: &str, link: &str, in_pack: bool) {
+        let message = if in_pack {
+            format!(
+                "The pack ships {link} as (or under) a symlink, which updates never read through. \
+                 Copy the file from the pack by hand if you need it."
+            )
+        } else {
+            format!(
+                "{link} is a symlink in your project (or is inside a symlinked directory), and \
+                 updates never write through one. Replace the symlink with a regular file or \
+                 directory, then run the update again."
+            )
+        };
+        self.conflict(path, ConflictReason::Symlink, message);
+    }
+
+    /// `path` conflicts because `file` could not be read.
+    fn unreadable_conflict(&mut self, path: &str, file: &str, in_pack: bool) {
+        let owner = if in_pack { "the pack" } else { "your project" };
+        self.conflict(
+            path,
+            ConflictReason::Unreadable,
+            format!(
+                "{file} in {owner} could not be read as a file (a directory in its place, or \
+                 missing permissions)."
+            ),
+        );
+    }
+
+    /// `path` was changed on both sides.
+    fn diverged_conflict(&mut self, path: &str) {
+        self.conflict(
+            path,
+            ConflictReason::Diverged,
+            "Your version and the pack's differ and could not be merged automatically.".to_string(),
+        );
+    }
+
     /// How the post-update refresh must materialise dependencies for this plan.
     pub fn deps_refresh(&self) -> DepsRefresh {
-        if self.lockfile_from_pack {
+        if self.lockfile_mismatch {
+            DepsRefresh::Install
+        } else if self.lockfile_from_pack {
             DepsRefresh::CleanInstall
         } else if self.lockfile_discarded {
             DepsRefresh::Install
@@ -6636,11 +6739,16 @@ impl Default for PostUpdateOutcome {
 
 impl PostUpdateOutcome {
     /// Record the blocking dependency-install failure `e`.
-    fn fail_install(&mut self, e: &str) {
+    fn fail_install(&mut self, refresh: DepsRefresh, e: &str) {
         self.ok = false;
+        // `npm ci` only helps when the lockfile is known to match the manifest.
+        let command = match refresh {
+            DepsRefresh::CleanInstall => "`npm ci` (or `npm install`)",
+            DepsRefresh::Auto | DepsRefresh::Install => "`npm install`",
+        };
         self.error = Some(format!(
             "dependency install failed — the updated files are written, but the app \
-             cannot start until you run `npm ci` (or `npm install`) in the project: {e}"
+             cannot start until you run {command} in the project: {e}"
         ));
     }
 }
@@ -7217,7 +7325,7 @@ fn apply_install_result(
             outcome.clean_install =
                 ran && refresh == DepsRefresh::CleanInstall && dir.join(PROJECT_LOCKFILE).is_file();
         }
-        Err(e) => outcome.fail_install(&e),
+        Err(e) => outcome.fail_install(refresh, &e),
     }
 }
 
@@ -7335,7 +7443,7 @@ fn overlay_plan(
         // conflict (never read/write it automatically) — symmetric with the
         // destination guard below.
         if !is_symlink_safe(new_src, rel) {
-            plan.conflicts.push(rel_str.clone());
+            plan.symlink_conflict(&rel_str, &rel_str, true);
             continue;
         }
         let new_bytes = match std::fs::read(&src_path) {
@@ -7344,7 +7452,7 @@ fn overlay_plan(
             // from apply) before — surface it as a conflict so it's visible and
             // never written blind.
             Err(_) => {
-                plan.conflicts.push(rel_str.clone());
+                plan.unreadable_conflict(&rel_str, &rel_str, true);
                 continue;
             }
         };
@@ -7352,7 +7460,7 @@ fn overlay_plan(
         // project root. Surface as a conflict for the user to resolve by hand
         // (applies to dry-run classification too, so the plan matches apply).
         if !is_symlink_safe(dir, rel) {
-            plan.conflicts.push(rel_str.clone());
+            plan.symlink_conflict(&rel_str, &rel_str, false);
             continue;
         }
         let cur_bytes = match std::fs::read(&dst_path) {
@@ -7374,7 +7482,7 @@ fn overlay_plan(
                 // Unreadable for another reason (a directory in the way, a
                 // permission error, …) — don't guess it's new; treat as a
                 // conflict so apply never clobbers an unexpected local entry.
-                plan.conflicts.push(rel_str.clone());
+                plan.unreadable_conflict(&rel_str, &rel_str, false);
                 continue;
             }
         };
@@ -7421,7 +7529,7 @@ fn overlay_plan(
                             .map_err(|e| format!("write {rel_str}: {e}"))?;
                     }
                 } else {
-                    plan.conflicts.push(rel_str.clone());
+                    plan.diverged_conflict(&rel_str);
                 }
             }
             None => {
@@ -7435,7 +7543,7 @@ fn overlay_plan(
                             .map_err(|e| format!("write {rel_str}: {e}"))?;
                     }
                 } else {
-                    plan.conflicts.push(rel_str.clone());
+                    plan.diverged_conflict(&rel_str);
                 }
             }
         }
@@ -7486,6 +7594,7 @@ fn overlay_plan(
     plan.merged.sort();
     plan.preserved.sort();
     plan.conflicts.sort();
+    plan.conflict_details.sort_by(|a, b| a.path.cmp(&b.path));
     plan.orphans.sort();
     Ok(plan)
 }
@@ -7502,7 +7611,8 @@ fn overlay_plan(
 ///   project's manifest — whether the project's lock is absent, different or
 ///   already byte-identical — and `npm ci` would reject the mismatch, so it is
 ///   a conflict unless the user takes upstream. Sets `lockfile_from_pack`, so
-///   the refresh runs `npm ci`.
+///   the refresh runs `npm ci`; taking upstream against a diverged manifest
+///   also sets `lockfile_mismatch`, so it runs `npm install` instead (#4434).
 /// * **No shrinkwrap, but `package.json` changed:** the old lock pins the old
 ///   tree and would make npm re-resolve against stale pins (ERESOLVE), so it
 ///   is discarded (`lockfile_discarded`, removed on apply) and the refresh
@@ -7560,47 +7670,81 @@ fn overlay_lockfile(
     }
     plan.lockfile_from_pack = true;
     let lock = PROJECT_LOCKFILE.to_string();
-    if !is_symlink_safe(new_src, shrink_rel)
-        || !is_symlink_safe(dir, lock_rel)
-        || !is_symlink_safe(dir, shrink_rel)
-    {
-        plan.conflicts.push(lock);
+    if !is_symlink_safe(new_src, shrink_rel) {
+        plan.symlink_conflict(&lock, PACK_SHRINKWRAP, true);
         return Ok(false);
     }
+    for (rel, name) in [(lock_rel, PROJECT_LOCKFILE), (shrink_rel, PACK_SHRINKWRAP)] {
+        if !is_symlink_safe(dir, rel) {
+            plan.symlink_conflict(&lock, name, false);
+            return Ok(false);
+        }
+    }
     let Ok(new_bytes) = std::fs::read(new_src.join(PACK_SHRINKWRAP)) else {
-        plan.conflicts.push(lock);
+        plan.unreadable_conflict(&lock, PACK_SHRINKWRAP, true);
         return Ok(false);
+    };
+    let cur_bytes = match std::fs::read(&dst) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            plan.unreadable_conflict(&lock, PROJECT_LOCKFILE, false);
+            return Ok(false);
+        }
     };
     // The project adopted the pack's `package.json` when it was
     // created/overwritten, or already matches it byte for byte. Checked before
     // every destination branch: the pack's lock only fits the pack's manifest.
+    // A symlinked manifest is never read through, so it counts as not adopted.
+    let pkg_rel = Path::new(&pkg);
     let pkg_adopted = plan.create.contains(&pkg)
         || plan.overwrite.contains(&pkg)
-        || match (
-            std::fs::read(new_src.join(&pkg)),
-            std::fs::read(dir.join(&pkg)),
-        ) {
-            (Ok(a), Ok(b)) => a == b && !plan.merged.contains(&pkg),
-            _ => false,
-        };
-    if !pkg_adopted && !resolution.take_upstream(&lock) {
-        plan.conflicts.push(lock);
-        return Ok(false);
-    }
-    match std::fs::read(&dst) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            plan.create.push(lock);
-        }
-        Err(_) => {
-            plan.conflicts.push(lock);
+        || (!plan.merged.contains(&pkg)
+            && is_symlink_safe(new_src, pkg_rel)
+            && is_symlink_safe(dir, pkg_rel)
+            && match (
+                std::fs::read(new_src.join(&pkg)),
+                std::fs::read(dir.join(&pkg)),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            });
+    if !pkg_adopted {
+        if !resolution.take_upstream(&lock) {
+            // Taking `package.json` too only helps when it is itself a
+            // conflict take-upstream can resolve (not merged or kept as is).
+            let pkg_takeable = plan
+                .conflict_details
+                .iter()
+                .any(|c| c.path == pkg && c.can_take_upstream);
+            let advice = if pkg_takeable {
+                "Take upstream for package.json as well to keep the two in step. If you take \
+                 only the lockfile,"
+            } else {
+                "If you take it,"
+            };
+            plan.conflict(
+                &lock,
+                ConflictReason::LockfileMismatch,
+                format!(
+                    "Your package.json is not the pack's version, so the pack's lockfile may not \
+                     match it. {advice} dependencies need `npm install` instead of `npm ci`."
+                ),
+            );
             return Ok(false);
         }
+        plan.lockfile_mismatch = true;
+    }
+    match cur_bytes {
+        None => plan.create.push(lock),
         // Lock already current: nothing to write unless a stale project
-        // shrinkwrap still shadows it. Then schedule the (idempotent) lock
-        // rewrite so the plan carries a writable change and Apply is enabled.
-        Ok(cur) if cur == new_bytes && !local_shrink.is_file() => return Ok(false),
-        Ok(cur) if cur == new_bytes => plan.overwrite.push(lock),
-        Ok(_) => plan.overwrite.push(lock),
+        // shrinkwrap still shadows it, or it must be reconciled with a diverged
+        // manifest (#4434). Then schedule the (idempotent) lock rewrite so the
+        // plan carries a writable change, Apply is enabled and the refresh runs.
+        Some(cur) if cur == new_bytes && !local_shrink.is_file() && !plan.lockfile_mismatch => {
+            return Ok(false);
+        }
+        Some(_) => plan.overwrite.push(lock),
     }
     if apply {
         std::fs::write(&dst, &new_bytes).map_err(|e| format!("write {PROJECT_LOCKFILE}: {e}"))?;
@@ -18439,6 +18583,150 @@ case \"$*\" in __warm__) exit 0;; *--help*) {help_prelude}printf 'urban data [--
         assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
     }
 
+    /// The explanation of `path`'s conflict; also checks that the details
+    /// mirror `conflicts` exactly.
+    fn detail<'a>(plan: &'a UpdatePlan, path: &str) -> &'a ConflictDetail {
+        let paths: Vec<_> = plan.conflict_details.iter().map(|c| &c.path).collect();
+        assert_eq!(paths, plan.conflicts.iter().collect::<Vec<_>>());
+        plan.conflict_details
+            .iter()
+            .find(|c| c.path == path)
+            .unwrap()
+    }
+
+    fn overlay(proj: &Path, new: &Path, base: Option<&Path>, take: &[&str]) -> UpdatePlan {
+        let resolution = ConflictResolution {
+            take_theirs: take.iter().map(|s| s.to_string()).collect(),
+            all_theirs: false,
+        };
+        overlay_plan(proj, new, base, true, "p", None, None, &resolution).unwrap()
+    }
+
+    /// #4434: taking the pack's lockfile while keeping a diverged
+    /// `package.json` warns first, then refreshes with `npm install`, because
+    /// `npm ci` rejects a lock that does not match the manifest. Holds for every
+    /// way the manifest can diverge and every state of the project's lock.
+    #[test]
+    fn overlay_plan_taking_pack_lockfile_against_diverged_manifest_uses_npm_install() {
+        let _g = lock();
+        let user = r#"{"name":"app","dependencies":{"left-pad":"1.0.0"}}"#;
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        // (base manifest, whether package.json is itself a takeable conflict)
+        for (base_pkg, pkg_conflicts) in [(PKG_NEW, false), (PKG_OLD, true)] {
+            for existing in [None, Some("user lock\n"), Some("pack lock\n")] {
+                let case = format!("{pkg_conflicts} {existing:?}");
+                let base = tree(&[("package.json", base_pkg)]);
+                let mut files = vec![("package.json", user)];
+                files.extend(existing.map(|l| ("package-lock.json", l)));
+                let proj = tree(&files);
+
+                let plan = overlay(&proj, &new, Some(&base), &[]);
+                let d = detail(&plan, "package-lock.json");
+                assert_eq!(d.reason, ConflictReason::LockfileMismatch, "{case}");
+                assert!(d.can_take_upstream, "{case}");
+                assert!(d.message.contains("npm install"), "{case}: {}", d.message);
+                assert_eq!(
+                    d.message.contains("Take upstream for package.json"),
+                    pkg_conflicts,
+                    "{case}: {}",
+                    d.message
+                );
+                assert!(!plan.lockfile_mismatch, "nothing taken yet: {case}");
+
+                let plan = overlay(&proj, &new, Some(&base), &["package-lock.json"]);
+                assert!(plan.lockfile_mismatch, "{case}: {plan:?}");
+                assert_eq!(plan.deps_refresh(), DepsRefresh::Install, "{case}");
+                // The console enables Apply only for a plan with a write, and
+                // without Apply the promised `npm install` never runs.
+                let writes = [plan.create.as_slice(), &plan.overwrite].concat();
+                assert_eq!(writes, ["package-lock.json"], "{case}");
+                assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+                assert_eq!(read(&proj, "package.json"), user);
+            }
+        }
+
+        // Taking both keeps them in step: an exact `npm ci`.
+        let base = tree(&[("package.json", PKG_OLD)]);
+        let proj = tree(&[("package.json", user)]);
+        let take = ["package.json", "package-lock.json"];
+        let plan = overlay(&proj, &new, Some(&base), &take);
+        assert!(!plan.lockfile_mismatch, "{plan:?}");
+        assert_eq!(plan.deps_refresh(), DepsRefresh::CleanInstall);
+    }
+
+    /// #4434: a symlinked manifest, lockfile or shrinkwrap is explained by
+    /// name, and take-upstream is not offered where it cannot work.
+    #[cfg(unix)]
+    #[test]
+    fn overlay_plan_explains_symlink_conflicts() {
+        let _g = lock();
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let outside = tree(&[("target", "outside\n"), ("package.json", PKG_NEW)]);
+        for (link, path) in [
+            ("package.json", "package.json"),
+            ("package-lock.json", "package-lock.json"),
+            ("npm-shrinkwrap.json", "package-lock.json"),
+        ] {
+            let proj = tree(&[("README.md", "hi\n")]);
+            std::os::unix::fs::symlink(outside.join("target"), proj.join(link)).unwrap();
+            let plan = overlay(&proj, &new, None, &[path]);
+            let d = detail(&plan, path);
+            assert_eq!(d.reason, ConflictReason::Symlink, "{link}");
+            assert!(!d.can_take_upstream, "{link}");
+            assert!(
+                d.message.starts_with(&format!("{link} is a symlink")),
+                "{link}: {}",
+                d.message
+            );
+            assert_eq!(read(&outside, "target"), "outside\n");
+        }
+
+        // A symlinked manifest is never read through, even when its target
+        // matches the pack's: the lockfile is not taken silently.
+        let proj = tree(&[("README.md", "hi\n")]);
+        std::os::unix::fs::symlink(outside.join("package.json"), proj.join("package.json"))
+            .unwrap();
+        let plan = overlay(&proj, &new, None, &[]);
+        assert_eq!(
+            detail(&plan, "package-lock.json").reason,
+            ConflictReason::LockfileMismatch
+        );
+
+        // A symlink on the pack's side blames the pack.
+        let new = tree(&[("package.json", PKG_NEW)]);
+        std::os::unix::fs::symlink(outside.join("target"), new.join("npm-shrinkwrap.json"))
+            .unwrap();
+        let proj = tree(&[("package.json", PKG_NEW)]);
+        let plan = overlay(&proj, &new, None, &[]);
+        let d = detail(&plan, "package-lock.json");
+        assert_eq!(d.reason, ConflictReason::Symlink);
+        assert!(d.message.starts_with("The pack ships"), "{}", d.message);
+    }
+
+    /// A directory where the pack ships a file is explained as unreadable.
+    #[test]
+    fn overlay_plan_explains_unreadable_conflicts() {
+        let _g = lock();
+        let proj = tree(&[("package.json", PKG_NEW), ("package-lock.json/x", "")]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay(&proj, &new, None, &["package-lock.json"]);
+        let d = detail(&plan, "package-lock.json");
+        assert_eq!(d.reason, ConflictReason::Unreadable);
+        assert!(!d.can_take_upstream);
+        let v = serde_json::to_value(&plan).unwrap();
+        assert_eq!(v["conflictDetails"][0]["reason"], "unreadable");
+        assert_eq!(v["conflictDetails"][0]["canTakeUpstream"], false);
+    }
+
     /// #4427 review: a user-modified manifest with an unchanged upstream one
     /// must not receive the pack's lock when the project's lock is absent or
     /// already byte-identical either — `npm ci` would reject the mismatch.
@@ -18750,6 +19038,12 @@ case \"$*\" in __warm__) exit 0;; *--help*) {help_prelude}printf 'urban data [--
             refresh_project_deps(&proj, DepsRefresh::Install, None),
         );
         assert!(!outcome.ok);
+        // `npm ci` would reject a possibly mismatched lock: never suggest it.
+        let err = outcome.error.as_deref().unwrap_or_default();
+        assert!(
+            err.contains("npm install") && !err.contains("npm ci"),
+            "{err}"
+        );
     }
 
     /// #4427 run pre-flight: a missing runtime dependency whose install fails
