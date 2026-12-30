@@ -12,6 +12,8 @@ use super::split::{LogRange, Place, RetentionMode, Split, SplitConfig};
 use super::{HistoryError, Scope, TableRows, UnitId, codec, hot, sqlite};
 use crate::store::ReadStore;
 
+mod failure_cases;
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// A log and the pair of stores that project it.
@@ -524,13 +526,16 @@ fn a_replica_that_moved_at_another_time_has_the_same_rows_and_revision() {
 
 #[test]
 fn a_change_waits_for_a_missing_file_and_reads_name_it() {
-    for mode in [
-        RetentionMode::Off,
-        RetentionMode::Drop,
-        RetentionMode::Archive,
+    // `Off` with a count is the fixed cap.
+    for (mode, max_instances) in [
+        (RetentionMode::Off, 0),
+        (RetentionMode::Off, 1),
+        (RetentionMode::Drop, 0),
+        (RetentionMode::Archive, 0),
     ] {
         let mut rig = Rig::with(SplitConfig {
             retention: mode,
+            max_instances,
             ..SplitConfig::default()
         });
         run(&mut rig, 1..=1);
