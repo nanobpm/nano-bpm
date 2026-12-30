@@ -14,7 +14,9 @@ use std::ffi::OsString;
 use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest};
 use openraft::storage::RaftLogStorage;
 
-use super::log_gap::{LEADER, assert_boot_state, boot_member, build_snapshot, engine, entry, lid};
+use super::log_gap::{
+    LEADER, assert_boot_state, boot_follower, build_snapshot, engine, entry, lid,
+};
 use super::*;
 use crate::raft_logstore::{RaftLogStore, peek_committed_and_purged};
 
@@ -129,7 +131,7 @@ struct Install {
 async fn run_install(shape: &Shape) -> Install {
     let finished = unique_log_dir("4531-finished");
     write_member(&finished, shape).await;
-    let member = boot_member(&finished).await.expect("boot");
+    let member = boot_follower(&finished).await.expect("boot");
     let barrier = InstallBarrier::new();
     member.arm_install_barrier_for_test(barrier.clone());
     let request = install_request(shape.covered).await;
@@ -253,7 +255,7 @@ async fn assert_recovers(dir: &Path, shape: &Shape, state: &Survivors) {
     assert_eq!(published(dir), snapshot, "{what}");
     assert!(purge_marker(dir) <= snapshot, "{what}: marker on disk");
 
-    let member = match boot_member(dir).await {
+    let member = match boot_follower(dir).await {
         Ok(member) => member,
         Err(e) => panic!("{what}: refused to boot: {e}"),
     };
@@ -508,6 +510,8 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
     )
     .await
     .expect("raft");
+    // As in `boot_follower`: the leader is played by hand.
+    raft.runtime_config().elect(false);
 
     let request = install_request(shape.covered).await;
     let install = tokio::spawn({

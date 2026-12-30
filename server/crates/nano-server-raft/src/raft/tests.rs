@@ -9511,6 +9511,8 @@ async fn a_crash_drains_a_paused_snapshot_chunk_write_and_refuses_later_ones() {
         RaftPartition::bootstrap_single_durable(0, 0, "n0".to_string(), engine.clone(), &raft_dir)
             .await
             .expect("boot a durable member");
+    // A sole voter would elect itself between the two chunks and refuse the second.
+    member.raft.runtime_config().elect(false);
 
     // A real first chunk through openraft's receive path: the stream stays
     // open (`done: false`) and its handle outlives the RPC.
