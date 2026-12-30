@@ -443,6 +443,29 @@ export interface PreResolvedForm {
  * breaks the whole preview.
  */
 export declare function preResolveFormSchema(schema: unknown, resolve: DataQueryResolver): Promise<PreResolvedForm>;
+/** The conventional spec path when the binding omits `spec` (`openapi.yaml`). */
+export declare const DEFAULT_API_SPEC: string;
+/** The conventional delegate directory when the binding omits `dir`. */
+export declare const DEFAULT_API_DIR: string;
+/** An `api` binding with its defaults applied. The manifest's own shape is `ApiBinding`. */
+export interface ResolvedApiBinding {
+	spec: string;
+	dir?: string;
+	validateResponses?: "dev" | "always" | "never";
+	eject?: boolean;
+	/** Human API docs: `true` (the default) → the standard route, `false` → off, a string → a custom route. */
+	docs?: boolean | string;
+}
+/**
+ * Read the `api` binding from a manifest, or `undefined` when the app declares no
+ * API surface. Tolerates an unvalidated manifest.
+ *
+ * - `{ enabled: true }` → on, with `spec` defaulting to {@link DEFAULT_API_SPEC}.
+ * - `{ spec: "…" }` → on.
+ * - `{ enabled: false, … }` → off, whatever else is declared.
+ * - neither `enabled: true` nor a non-blank `spec` → off.
+ */
+export declare function readApiBinding(manifest: unknown): ResolvedApiBinding | undefined;
 export declare const PAGE_NODE_TYPES: readonly [
 	"text",
 	"nav",
@@ -1092,13 +1115,17 @@ export interface ActionDecl {
 	prefix?: boolean;
 }
 /**
- * The OpenAPI endpoint surface (ADR 0058): a contract-first API where the toolkit derives the controller layer (typed request/response contracts + runtime validators + route table) from an OpenAPI document and the author writes only the delegated implementation per `operationId`. Coexists with `actions[]` (both mount together, first-match-wins) and is ejectable — `eject` (whole surface) or an `x-urban-eject: true` vendor extension on an operation skips generated validation and hands the delegate the raw request. Every operation MUST carry a unique `operationId` (the delegate module key + type stem); `urban check` fails closed otherwise.
+ * The OpenAPI endpoint surface (ADR 0058): a contract-first API where the toolkit derives the controller layer (typed request/response contracts + runtime validators + route table) from an OpenAPI document and the author writes only the delegated implementation per `operationId`. Coexists with `actions[]` (both mount together, first-match-wins) and is ejectable — `eject` (whole surface) or an `x-urban-eject: true` vendor extension on an operation skips generated validation and hands the delegate the raw request. Every operation MUST carry a unique `operationId` (the delegate module key + type stem); `urban check` fails closed otherwise. Declare `enabled: true` to use the conventional `openapi.yaml`, or name the document with `spec` (ADR 0059).
  */
 export interface ApiBinding {
 	/**
-	 * OpenAPI 3.x document, app-root-relative (e.g. "openapi.json"). JSON is supported first; YAML is a fast-follow (ADR 0058 open questions).
+	 * Turn the surface on (`true`, with `spec` defaulting to the conventional "openapi.yaml") or off (`false`, whatever else is declared). Optional when `spec` is given (ADR 0059).
 	 */
-	spec: string;
+	enabled?: boolean;
+	/**
+	 * OpenAPI 3.x document (YAML or JSON), app-root-relative. Optional with `enabled: true`, where it defaults to "openapi.yaml".
+	 */
+	spec?: string;
 	/**
 	 * Directory (app-root-relative) holding the per-`operationId` delegate modules; each default-exports an operation handler (or a named `handler`).
 	 */
