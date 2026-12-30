@@ -55,6 +55,15 @@ pub fn crash_point(at: &str) {
                 std::thread::park();
             }
         }
+        #[cfg(windows)]
+        // SAFETY: ends this process only; no memory is involved. This is what
+        // `Child::kill` does to it, with the same exit code. An `abort` would
+        // look like a real crash to the tests, which fail on one (#4891).
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            TerminateProcess(GetCurrentProcess(), 1);
+        }
+        // The kill failed: a defect, so end as a crash.
         std::process::abort();
     }
 }

@@ -50,9 +50,10 @@ tikv-jemalloc-sys = "0.6"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Directory flush and file identity (`durable_fs`).
+# Directory flush and file identity (`durable_fs`), and the kill at a test hook
+# (`handover::crash_point`).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # Test-only tokio extras: `remote_sink`'s mock HTTP server binds a TcpListener

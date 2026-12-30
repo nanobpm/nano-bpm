@@ -83,8 +83,9 @@ impl ServerGuard {
 }
 
 /// Whether `status` is a crash: an abort or a fault, which no test asks for.
-/// A SIGKILL is how the harnesses stop a server and how the crash-point hooks
-/// end one, and an exit code is how a server refuses to start.
+/// A SIGKILL (exit code 1 on Windows) is how the harnesses stop a server and how
+/// the crash-point hooks end one, and an exit code is how a server refuses to
+/// start. `nano-server-storage`'s `crash_point` test checks the hooks against this.
 pub fn crashed(status: ExitStatus) -> bool {
     #[cfg(unix)]
     {
