@@ -419,9 +419,20 @@ fn a_partition_without_a_complete_store_refuses_reads_until_the_loss_is_accepted
     assert_finds(&c, owner, &json!({}), &before, Instant::now() + RECOVERY);
     // Away for longer than the log is kept, while only owners have a store:
     // nobody projects what partition 0 does meanwhile.
+    let at = |c: &Cluster, id: usize, field: &str| c.raft_field(id, field).map(|v| v[owner]);
+    let stopped_at = at(&c, owner, "applied").expect("the owner answers");
     c.stop(owner);
     c.wait_converged("failover");
-    load(&c, 150, &mut e);
+    // How many log entries a load takes depends on batching, so load until the
+    // log really dropped what the owner needs next.
+    let until = Instant::now() + RECOVERY;
+    while !(1..NODES).all(|id| at(&c, id, "purged").is_some_and(|gone| gone > stopped_at)) {
+        assert!(
+            Instant::now() < until,
+            "the log still reaches back to entry {stopped_at}"
+        );
+        load(&c, 30, &mut e);
+    }
     c.set_env(SETTING, "voters");
     c.start(owner);
     c.wait_converged("the owner to return");
