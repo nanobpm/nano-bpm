@@ -6,15 +6,19 @@
 //! the page's keys to the caller's `fetch`, so wide columns are read for the
 //! returned page and nothing else.
 
+use std::cell::RefCell;
+use std::ops::ControlFlow;
+
 use rusqlite::{Connection, Statement, StatementStatus};
 
 use super::ReadModelError;
 use super::compiler::{
-    Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile, order_criteria,
-    predicate_clauses, resolved_order, row_order_resolved,
+    CompiledQuery, Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile,
+    order_criteria, predicate_clauses, resolved_order, row_order_resolved,
 };
 use super::field::{ResourceDecl, Value};
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
+use crate::store::history::sources;
 
 /// Candidate rows read per phase-1 chunk when residual predicates must be
 /// evaluated in memory.
@@ -174,6 +178,52 @@ pub fn select_page_batched<T>(
     select_page_in_batches(conn, resource, spec, opts, RESIDUAL_BATCH, residual, fetch)
 }
 
+/// A candidate row: its key and its sort values.
+type Candidate = (i64, Vec<Value>);
+
+/// Reads one keyset chunk from one store, charging `steps_left` and `stats`:
+/// the rows, and whether the step budget ran out.
+#[allow(
+    clippy::type_complexity,
+    reason = "a failed read still reports whether the budget ran out"
+)]
+fn run_chunk(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    q: &CompiledQuery,
+    width: usize,
+    steps_left: &mut u64,
+    stats: &mut QueryStats,
+) -> Result<(Result<Vec<Candidate>, ReadModelError>, bool), ReadModelError> {
+    stats.statements += 1;
+    let mut stmt = conn.prepare_cached(&q.sql)?;
+    // A cached statement keeps its counters across uses: clear them so
+    // the stats charge this execution only.
+    stmt.reset_status(StatementStatus::VmStep);
+    stmt.reset_status(StatementStatus::FullscanStep);
+    let (rows, spent) = with_step_budget(*steps_left, || {
+        let mut out: Vec<Candidate> = Vec::new();
+        let mut rs = stmt.query(rusqlite::params_from_iter(q.params.iter()))?;
+        while let Some(r) = rs.next()? {
+            let k: i64 = r.get(0)?;
+            let mut s = Vec::with_capacity(width);
+            for i in 1..=width {
+                s.push(Value::from_sql(r.get_ref(i)?, resource.key_column)?);
+            }
+            out.push((k, s));
+        }
+        Ok::<_, ReadModelError>(out)
+    });
+    stats.vm_steps = stats
+        .vm_steps
+        .saturating_add(status(&stmt, StatementStatus::VmStep));
+    stats.fullscan_steps = stats
+        .fullscan_steps
+        .saturating_add(status(&stmt, StatementStatus::FullscanStep));
+    *steps_left = steps_left.saturating_sub(spent.steps);
+    Ok((rows, spent.exhausted))
+}
+
 /// The one phase-1/phase-2 implementation behind [`select_page`] and
 /// [`select_page_batched`]: residual verdicts are asked for `batch`
 /// candidates at a time, in scan order, and only as far as the page needs.
@@ -196,6 +246,13 @@ fn select_page_in_batches<T>(
     let mut scanned = 0usize;
     let mut steps_left = steps_for_rows(u64::try_from(budget).unwrap_or(u64::MAX));
     let has_residual = !compile(resource, spec, None, 0)?.residual.is_empty();
+    let placed = sources::placed(conn, resource);
+    let order = resolved_order(resource, spec);
+    let backwards = spec.direction == PageDirection::Before;
+    // The first sort column, and whether this walk goes down it.
+    let leading = order_criteria(resource, &spec.sort)
+        .first()
+        .and_then(|s| Some((resource.field(&s.field)?.column, s.descending != backwards)));
     loop {
         // Conservative: a full chunk that ends exactly on the budget errors
         // even if the table happened to end there too.
@@ -213,40 +270,76 @@ fn select_page_in_batches<T>(
         if stats.statements == 0 {
             stats.residual_predicates = q.residual.len() as u64;
             if opts.explain {
-                stats.plan = explain(conn, &q.sql, &q.params)?;
+                stats.plan = match &placed {
+                    None => explain(conn, &q.sql, &q.params)?,
+                    // As on the hot store: a segment has the same indexes.
+                    Some(_) => {
+                        let q =
+                            compile(&sources::on_hot(resource), spec, cursor.as_ref(), fetch_n)?;
+                        explain(conn, &q.sql, &q.params)?
+                    }
+                };
             }
         }
-        stats.statements += 1;
-        let mut stmt = conn.prepare_cached(&q.sql)?;
-        // A cached statement keeps its counters across uses: clear them so
-        // the stats charge this execution only.
-        stmt.reset_status(StatementStatus::VmStep);
-        stmt.reset_status(StatementStatus::FullscanStep);
-        let (rows, spent) = with_step_budget(steps_left, || {
-            let mut out: Vec<(i64, Vec<Value>)> = Vec::new();
-            let mut rs = stmt.query(rusqlite::params_from_iter(q.params.iter()))?;
-            while let Some(r) = rs.next()? {
-                let k: i64 = r.get(0)?;
-                let mut s = Vec::with_capacity(width);
-                for i in 1..=width {
-                    s.push(Value::from_sql(r.get_ref(i)?, resource.key_column)?);
+        let (rows, exhausted) = match &placed {
+            None => run_chunk(conn, resource, &q, width, &mut steps_left, &mut stats)?,
+            Some(request) => {
+                // The chunk of one store: the first rows of every store's own.
+                let merged: RefCell<Vec<Candidate>> = RefCell::default();
+                let mut exhausted = None;
+                request.visit(
+                    conn,
+                    resource,
+                    &spec.predicates,
+                    &|ranges| {
+                        let Some((column, descending)) = leading else {
+                            return false;
+                        };
+                        let rows = merged.borrow();
+                        let last = rows.get(fetch_n.saturating_sub(1));
+                        let all_after = |down: bool, v: Option<&Value>| {
+                            matches!(v, Some(Value::Int(v))
+                                if ranges.all_after(resource.table, column, down, *v))
+                        };
+                        // Past the chunk, or before where it starts.
+                        all_after(descending, last.and_then(|(_, s)| s.first()))
+                            || all_after(
+                                !descending,
+                                cursor.as_ref().and_then(|c| c.sort_values.first()),
+                            )
+                    },
+                    &mut |c, named| {
+                        let q = compile(named, spec, cursor.as_ref(), fetch_n)?;
+                        let (rows, spent) =
+                            run_chunk(c, named, &q, width, &mut steps_left, &mut stats)?;
+                        match rows {
+                            Err(e) => {
+                                exhausted = Some((e, spent));
+                                return Ok(ControlFlow::Break(()));
+                            }
+                            Ok(rows) => {
+                                let mut all = merged.borrow_mut();
+                                all.extend(rows);
+                                all.sort_by(|(ka, a), (kb, b)| {
+                                    let o = row_order_resolved(&order, (a, *ka), (b, *kb));
+                                    if backwards { o.reverse() } else { o }
+                                });
+                                all.truncate(fetch_n);
+                            }
+                        }
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )?;
+                match exhausted {
+                    Some((e, spent)) => (Err(e), spent),
+                    None => (Ok(merged.into_inner()), false),
                 }
-                out.push((k, s));
             }
-            Ok::<_, ReadModelError>(out)
-        });
-        stats.vm_steps = stats
-            .vm_steps
-            .saturating_add(status(&stmt, StatementStatus::VmStep));
-        stats.fullscan_steps = stats
-            .fullscan_steps
-            .saturating_add(status(&stmt, StatementStatus::FullscanStep));
-        drop(stmt);
-        steps_left = steps_left.saturating_sub(spent.steps);
+        };
         // The SQL filter examined more rows than the budget pays for (#4111):
         // fail closed exactly as a candidate-row overrun does.
         let rows = match rows {
-            Err(e) if spent.exhausted && is_interrupt(&e) => {
+            Err(e) if exhausted && is_interrupt(&e) => {
                 return Err(ReadModelError::RowBudgetExceeded { budget });
             }
             r => r?,
@@ -359,6 +452,20 @@ pub fn count_matching(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<u64, ReadModelError> {
+    if let Some(request) = sources::placed(conn, resource) {
+        return request.count(conn, resource, predicates, &|c, named| {
+            count_in(c, named, predicates)
+        });
+    }
+    count_in(conn, resource, predicates)
+}
+
+/// [`count_matching`] in one store.
+fn count_in(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<u64, ReadModelError> {
     let (filter, params) = exact_where(resource, predicates)?;
     let sql = format!("SELECT COUNT(*) FROM {}{filter}", resource.table);
     let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
@@ -421,6 +528,40 @@ fn capped_count(
     cap: u64,
     steps: u64,
 ) -> Result<(u64, bool, u64, QueryStats), ReadModelError> {
+    let Some(request) = sources::placed(conn, resource) else {
+        return capped_count_in(conn, resource, predicates, cap, steps);
+    };
+    let (mut n, mut capped, mut spent) = (0_u64, false, 0_u64);
+    let mut stats = QueryStats::default();
+    request.visit(conn, resource, predicates, &|_| false, &mut |c, named| {
+        let (more, over, used, cost) = capped_count_in(
+            c,
+            named,
+            predicates,
+            cap.saturating_sub(n),
+            steps.saturating_sub(spent),
+        )?;
+        n = n.saturating_add(more);
+        spent = spent.saturating_add(used);
+        stats.add(&cost);
+        capped = over;
+        Ok(if over {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    })?;
+    Ok((n, capped, spent, stats))
+}
+
+/// [`capped_count`] in one store.
+fn capped_count_in(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    cap: u64,
+    steps: u64,
+) -> Result<(u64, bool, u64, QueryStats), ReadModelError> {
     let (filter, mut params) = exact_where(resource, predicates)?;
     let sql = format!("SELECT 1 FROM {}{filter} LIMIT ?", resource.table);
     params.push(Value::Int(
@@ -456,6 +597,35 @@ fn capped_count(
 /// values are the [`order_criteria`] columns in order (`sort`, then any
 /// identity), or the key itself when there are none, exactly the [`Cursor::sort_values`] a page row would carry.
 pub fn cursor_sort_values(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    key: i64,
+    sort: &[Sort],
+) -> Result<Option<Vec<Value>>, ReadModelError> {
+    let Some(request) = sources::placed(conn, resource) else {
+        return cursor_sort_values_in(conn, resource, predicates, key, sort);
+    };
+    let mut found = None;
+    request.visit(
+        conn,
+        resource,
+        predicates,
+        &|ranges| ranges.lacks(resource.table, resource.key_column, key),
+        &mut |c, named| {
+            found = cursor_sort_values_in(c, named, predicates, key, sort)?;
+            Ok(if found.is_some() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        },
+    )?;
+    Ok(found)
+}
+
+/// [`cursor_sort_values`] in one store.
+fn cursor_sort_values_in(
     conn: &Connection,
     resource: &ResourceDecl,
     predicates: &[Predicate],

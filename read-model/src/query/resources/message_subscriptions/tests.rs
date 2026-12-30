@@ -901,7 +901,7 @@ fn index_served_walks_neither_scan_nor_sort_the_history() {
             for negative in [false, true] {
                 for bounded in [false, true] {
                     for ascending in [false, true] {
-                        let sql = index_range_sql(&[], column, negative, bounded, ascending);
+                        let sql = index_range_sql(HIST, &[], column, negative, bounded, ascending);
                         let mut params = Vec::new();
                         if bounded {
                             params.push(Value::Int(5));
@@ -1140,7 +1140,10 @@ fn settled_subscription_key_walks_use_the_scoped_index_and_never_sort() {
                             CORRELATED_MESSAGE_SUBSCRIPTION_COLS,
                             &clauses,
                             ascending,
-                            settled_key_order_index(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &preds),
+                            Some(settled_key_order_index(
+                                &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+                                &preds,
+                            )),
                         );
                         let plan = crate::query::explain(c, &sql, &params)?;
                         assert!(
@@ -1185,7 +1188,7 @@ fn latest_settled_correlations_seek_one_row_per_key() {
             clauses.push("subscription_key = wanted.subscription_key".to_owned());
             let mut params = vec![Value::Int(77777), Value::Int(1001)];
             params.extend(where_.params.clone());
-            let sql = latest_settled_sql(2, &clauses, &key);
+            let sql = latest_settled_sql(HIST, true, 2, &clauses, &key);
             let plan = crate::query::explain(c, &sql, &params)?;
             assert!(
                 crate::query::testing::plan_uses_index(
@@ -1345,7 +1348,7 @@ fn open_ordered_halves_follow_an_index_without_sorting() {
                             MESSAGE_SUBSCRIPTION_COLS,
                             &clauses,
                             ascending,
-                            "",
+                            None,
                         );
                         let mut params: Vec<Value> =
                             filter.iter().map(|_| Value::Text("x".into())).collect();

@@ -31,6 +31,8 @@ pub(super) mod recovery;
 pub use recovery::ReplayEnd;
 pub mod ranges;
 mod retention;
+pub(crate) mod shadow;
+pub(crate) mod sources;
 pub mod split;
 pub mod sqlite;
 #[cfg(test)]
@@ -368,6 +370,11 @@ pub trait HistoryStore: Send + Sync {
     /// Removes from segment `id` the copies above `committed_seq`: no batch
     /// released them, and they must be gone before a later number is committed.
     fn discard_unreleased(&self, id: u64, committed_seq: u64) -> Result<(), HistoryError>;
+
+    /// A connection to segment `id` with every history table in it, for the
+    /// queries that run on each store (see [`sources`]). They are SQL, so a
+    /// history that is not SQLite offers them its rows in one.
+    fn open_source(&self, id: u64) -> Result<rusqlite::Connection, HistoryError>;
 
     /// Creates segment `id`. The caller lists it before it hands off to it.
     fn create_segment(&self, id: u64, now_ms: i64) -> Result<(), HistoryError>;

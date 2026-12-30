@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nanobpmn_engine_core::{
     AgentHistoryCommitStatus, AgentHistoryContent, AgentHistoryContentType, AgentHistoryRecord,
@@ -7735,6 +7735,7 @@ fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
             .entry(name)
             .or_insert_with(|| serde_json::Value::Array(Vec::new()));
         for row in &t.rows {
+            // The rowid of a correlation moves with it, but is no column.
             let cells = row.iter().map(|c| {
                 sql_cell_json(match c {
                     Cell::Null => ValueRef::Null,
@@ -7745,7 +7746,8 @@ fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
                 })
             });
             if let Some(list) = entry.as_array_mut() {
-                list.push(t.columns.iter().cloned().zip(cells).collect());
+                let row = t.columns.iter().cloned().zip(cells);
+                list.push(row.filter(|(c, _)| c != "rowid").collect());
             }
         }
     }
@@ -8711,7 +8713,7 @@ pub struct ReadStore {
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     path: Option<PathBuf>,
     /// The history side (ADR 0075), when the split is on.
-    split: Option<history::split::Split>,
+    pub(crate) split: Option<history::split::Split>,
     /// Path of the co-located **durable terminal-audit archive** (issue #831), or
     /// `None` for `:memory:` stores and for the archive store itself (which never
     /// nests an archive). Completed/terminal instances are copied here as they
@@ -8934,6 +8936,7 @@ impl ReadStore {
             backend::size_projection_cache(&conn)?;
         }
         let search_file = search_file_for(path, conn.path());
+        let sources = split.as_ref().map(|s| Arc::clone(&s.sources));
         #[cfg(feature = "native")]
         let wal_file = wal_file_for(path, conn.path())?;
         let archive_path = match (with_archive, path) {
@@ -8966,6 +8969,7 @@ impl ReadStore {
             last_export_stages: Mutex::new(ExportStages::default()),
             read_pool: search_file.clone().map(|file| {
                 crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+                    .over(sources.clone())
             }),
             scan_pool: search_file.clone().map(|file| {
                 crate::query::conn::ReadPool::named(
@@ -8973,6 +8977,7 @@ impl ReadStore {
                     file,
                     crate::query::conn::SCAN_POOL_SIZE,
                 )
+                .over(sources.clone())
             }),
             search_file,
             #[cfg(feature = "native")]
@@ -11882,8 +11887,33 @@ impl ReadStore {
     /// `ProcessInstanceCreated` events over-counts the deduplicated rows and
     /// inflates the keep target until pruning silently evicts nothing.
     pub fn instance_count(&self) -> usize {
+        if self.is_split() {
+            return self.split_instance_count();
+        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         self.count_total_on(&conn)
+    }
+
+    /// The instances of a split store, wherever they are, without the writer's
+    /// connection.
+    fn split_instance_count(&self) -> usize {
+        let n = crate::query::count_matching(
+            &self.read_conn(),
+            &crate::query::resources::process::PROCESS_INSTANCES,
+            &[],
+        )
+        .or_corrupt("count the instances of a split store");
+        usize::try_from(n).unwrap_or(usize::MAX)
+    }
+
+    /// A connection that sees every row of this store: the shared one, or on a
+    /// split store one that also reads the history (ADR 0075).
+    #[track_caller]
+    fn whole_conn(&self) -> crate::query::conn::ReadConn<'_> {
+        if self.is_split() {
+            return self.read_conn();
+        }
+        crate::query::conn::ReadConn::Shared(self.conn.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn count_total_on(&self, conn: &Connection) -> usize {
@@ -11897,6 +11927,9 @@ impl ReadStore {
     /// whoever holds `conn` (#4392): the live count when `conn` is free,
     /// otherwise the count published by the last export commit.
     pub fn instance_count_nonblocking(&self) -> usize {
+        if self.is_split() {
+            return self.split_instance_count();
+        }
         match self.conn.try_lock() {
             Ok(conn) => self.count_total_on(&conn),
             Err(std::sync::TryLockError::Poisoned(e)) => self.count_total_on(&e.into_inner()),
@@ -12456,7 +12489,7 @@ impl ReadStore {
         }
         let mut live_and_newer = Vec::with_capacity(keys.len());
         {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.whole_conn();
             let mut live = conn.prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?;
             // Same-partition keys share their high bits, so their signed (i64
             // bit-pattern) order equals their unsigned order and a range scan on
@@ -13334,7 +13367,7 @@ impl ReadStore {
     /// `(message_key, subscription_key, process_definition_key)`. Joined to
     /// [`Self::correlated_message_subscriptions`] (possibly from another shard).
     pub fn message_correlation_definitions(&self) -> Vec<(Key, Key, String)> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT message_key, subscription_key, process_definition_key \
@@ -13422,7 +13455,7 @@ impl ReadStore {
         &self,
         decision_evaluation_key: Key,
     ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let sql = format!(
             "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
              WHERE decision_evaluation_key = ?1 ORDER BY idx"
@@ -13501,7 +13534,7 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> Vec<Key> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
@@ -13528,7 +13561,7 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
              WHERE decision_requirements_key = ?1",
@@ -21933,12 +21966,24 @@ pub enum AgentSearchGuard<'a> {
     Shared(HeldGuard<'a, Connection>),
     /// A file-backed shard's dedicated read-only search connection.
     Own(HeldGuard<'a, Option<Connection>>),
+    /// A reader of a split store and its history (ADR 0075), already inside
+    /// its read transaction.
+    Split(SplitReader<'a>),
 }
 
+/// See [`AgentSearchGuard::Split`].
+pub struct SplitReader<'a>(crate::query::conn::ReadConn<'a>);
+
 impl AgentSearchGuard<'_> {
+    /// Whether the guard opened the read transaction itself, and will end it.
+    fn is_begun(&self) -> bool {
+        matches!(self, Self::Split(_))
+    }
+
     fn conn(&self) -> rusqlite::Result<&Connection> {
         match self {
             Self::Shared(conn) => Ok(conn),
+            Self::Split(reader) => Ok(&reader.0),
             Self::Own(slot) => slot.as_ref().ok_or(rusqlite::Error::InvalidQuery),
         }
     }
@@ -21972,7 +22017,7 @@ impl AgentSearchSnapshot<'_, '_> {
         impl Drop for Rollback<'_, '_> {
             fn drop(&mut self) {
                 for guard in self.guards.iter().take(self.begun) {
-                    if let Ok(conn) = guard.conn() {
+                    if let (false, Ok(conn)) = (guard.is_begun(), guard.conn()) {
                         let _ = conn.execute_batch("ROLLBACK");
                     }
                 }
@@ -21980,10 +22025,12 @@ impl AgentSearchSnapshot<'_, '_> {
         }
         let mut tx = Rollback { guards, begun: 0 };
         for guard in guards {
-            guard
-                .conn()
-                .and_then(|c| c.execute_batch("BEGIN"))
-                .map_err(E::from)?;
+            if !guard.is_begun() {
+                guard
+                    .conn()
+                    .and_then(|c| c.execute_batch("BEGIN"))
+                    .map_err(E::from)?;
+            }
             tx.begun += 1;
         }
         // A deferred transaction takes its snapshot at its first read: pin
@@ -22278,6 +22325,9 @@ impl ReadStore {
     /// open a second, empty database. The dedicated connection opens the
     /// file SQLite resolved for `conn`, so it is always the same database.
     pub fn agent_search_guard(&self) -> rusqlite::Result<AgentSearchGuard<'_>> {
+        if self.is_split() {
+            return Ok(AgentSearchGuard::Split(SplitReader(self.read_conn())));
+        }
         let mut slot = self.search_conn.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             let Some(file) = self.search_file.as_deref() else {

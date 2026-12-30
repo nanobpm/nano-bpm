@@ -114,10 +114,10 @@ readable yet and is reported the same way.
 
 `NANOBPMN_HISTORY_SPLIT=1` moves each completed instance out of the read model
 into history files next to it (`<read model>.history.<n>.sqlite`). Retention
-then deletes whole files instead of rows. **Do not turn it on in production
-yet:** searches do not read the history files until
-https://github.com/nanobpm/nano-bpm/issues/4594 lands, so a completed instance
-leaves the search results once it has moved.
+then deletes whole files instead of rows. Searches, statistics and lookups answer
+from the read model and the history files together, as if nothing had moved. **Do
+not turn it on in production yet:** the cost is still being measured in
+https://github.com/nanobpm/nano-bpm/issues/4678.
 
 | Variable | Meaning |
 |---|---|
@@ -145,10 +145,14 @@ leaves the search results once it has moved.
   for a second copy of the retained history, because deleting rows does not
   shrink the read model's file. The move never uses the reserve.
 - A deletion also finds the instances and decision evaluations that moved, by
-  key and by filter. A filter on variables, incidents, jobs or element instances
-  only matches instances that did not move yet; delete the others by key. What
-  only the old terminal archive held can be deleted by instance, not by single
-  decision evaluation.
+  key and by every filter. What only the old terminal archive held can be
+  deleted by instance, not by single decision evaluation.
+- A search opens only the history files whose key and date ranges can hold a
+  match, and only while it reads them. A filter on neither keys nor dates opens
+  them all, one after another. The row budget of a search is shared by the read
+  model and all its files, and by the partitions of a node.
+- While the read model is built again, a search that needs it fails instead of
+  returning a part of the history.
 - A missing or unreadable history file is an error, never an expiry. The node
   does not replace it with an empty one. A history file of another shard or node
   is refused too, and never deleted.

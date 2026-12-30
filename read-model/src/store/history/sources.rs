@@ -1,0 +1,520 @@
+//! The stores one request reads from: the hot snapshot of its connection, and
+//! the history segments that snapshot owns (ADR 0075, Q1).
+//!
+//! The hot snapshot is taken first and says which copies count. A segment is
+//! opened only when a query needs it, and then shows exactly those copies: a
+//! batch the snapshot has not committed is hidden, and the copy it replaced is
+//! put back. Nothing the snapshot needs is removed before the request ends,
+//! because [`Sources::readers_before`] holds the removal back.
+//!
+//! A request is found by the handle of its connection, on its own thread, so
+//! the virtual tables ([`super::shadow`]) and the query layer use the same one.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+
+use rusqlite::{Connection, params};
+
+pub(crate) use super::ranges::Ranges;
+use super::shadow::Statements;
+use super::{HistoryError, HistoryStore, Purge, Segment, UnitId, codec, hot, sqlite};
+use crate::query::{Predicate, ReadModelError, ResourceDecl};
+use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
+
+/// Segments one request keeps open. It reads any number, one after another.
+const OPEN_PER_REQUEST: usize = 16;
+
+/// Segment connections kept for the next request, over all segments.
+const IDLE: usize = 32;
+
+/// What the requests of one split store share.
+pub(crate) struct Sources {
+    store: Arc<dyn HistoryStore>,
+    idle: Mutex<Vec<(u64, Source)>>,
+    readers: Mutex<Readers>,
+    /// Per segment, the ranges as of a `last_seq`.
+    ranges: Mutex<BTreeMap<u64, (u64, Arc<Ranges>)>>,
+    /// Per segment and table, the rows as of a `last_seq` and removal version.
+    rows: Mutex<BTreeMap<(u64, &'static str), (u64, u64, u64)>>,
+}
+
+/// The running requests and the removal version each one's snapshot has.
+#[derive(Default)]
+struct Readers {
+    next: u64,
+    versions: BTreeMap<u64, u64>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Sources {
+    pub(super) fn new(store: Arc<dyn HistoryStore>) -> Self {
+        Self {
+            store,
+            idle: Mutex::default(),
+            readers: Mutex::default(),
+            ranges: Mutex::default(),
+            rows: Mutex::default(),
+        }
+    }
+
+    /// Whether a running request may still need what version `version` removes.
+    /// The version must be committed: a request that starts later has it.
+    pub(super) fn readers_before(&self, version: u64) -> bool {
+        lock(&self.readers).versions.values().any(|v| *v < version)
+    }
+
+    /// Closes what is kept of segment `id`, whose file goes away.
+    pub(super) fn retire(&self, id: u64) {
+        lock(&self.idle).retain(|(i, _)| *i != id);
+        lock(&self.ranges).remove(&id);
+        lock(&self.rows).retain(|(i, _), _| *i != id);
+    }
+
+    fn ranges(&self, hot: &Connection, s: &Segment) -> rusqlite::Result<Arc<Ranges>> {
+        if let Some((seq, r)) = lock(&self.ranges).get(&s.id)
+            && *seq == s.last_seq
+        {
+            return Ok(Arc::clone(r));
+        }
+        let r = Arc::new(Ranges::load(hot, s)?);
+        lock(&self.ranges).insert(s.id, (s.last_seq, Arc::clone(&r)));
+        Ok(r)
+    }
+}
+
+/// What the hot snapshot says about the history.
+struct Snapshot {
+    version: u64,
+    committed_seq: u64,
+    segments: Vec<(Segment, Arc<Ranges>)>,
+    purges: Vec<Purge>,
+    /// Deletions some segment still has to apply, with their versions.
+    tombstones: Vec<(i64, u64)>,
+}
+
+impl Snapshot {
+    /// `None` while the hot store is being rebuilt.
+    fn load(hot: &Connection, shared: &Sources) -> rusqlite::Result<Option<Self>> {
+        if hot::control(hot, "rebuilding")? != 0 {
+            return Ok(None);
+        }
+        let segments = hot::segments(hot)?;
+        let applied = segments.iter().map(|s| s.applied).min().unwrap_or(0);
+        Ok(Some(Self {
+            version: hot::control(hot, "version")? as u64,
+            committed_seq: hot::control(hot, "committed_seq")? as u64,
+            purges: hot
+                .prepare_cached("SELECT * FROM split_purges")?
+                .query_map([], sqlite::purge_row)?
+                .collect::<rusqlite::Result<_>>()?,
+            tombstones: hot
+                .prepare_cached(
+                    "SELECT key, version FROM split_tombstones WHERE version > ?1 AND revoked = 0",
+                )?
+                .query_map([applied as i64], |r| {
+                    Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<rusqlite::Result<_>>()?,
+            segments: segments
+                .into_iter()
+                .map(|s| Ok((shared.ranges(hot, &s)?, s)))
+                .map(|r: rusqlite::Result<_>| r.map(|(r, s)| (s, r)))
+                .collect::<rusqlite::Result<_>>()?,
+        }))
+    }
+}
+
+/// An open segment. An unqualified history table in it is what the request sees.
+pub(super) struct Source {
+    /// Goes before `conn`: a connection closes only without statements.
+    pub(super) statements: Statements,
+    pub(super) conn: Connection,
+    /// It has temporary views for this request alone.
+    overlaid: bool,
+}
+
+/// One running request on a split store.
+pub(crate) struct Request {
+    shared: Arc<Sources>,
+    token: u64,
+    snapshot: Option<Snapshot>,
+    /// Least recently used first.
+    open: RefCell<Vec<(u64, Rc<Source>)>>,
+}
+
+thread_local! {
+    static REQUESTS: RefCell<Vec<(usize, Rc<Request>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Ends the request of a connection when dropped. Bound to its thread.
+pub(crate) struct Attached {
+    handle: usize,
+    _thread: std::marker::PhantomData<Rc<()>>,
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        // Dropped outside the borrow: closing files must not run inside it.
+        let ended = REQUESTS.with(|r| {
+            let mut r = r.borrow_mut();
+            let at = r.iter().rposition(|(h, _)| *h == self.handle);
+            at.map(|i| r.remove(i))
+        });
+        drop(ended);
+    }
+}
+
+fn handle(conn: &Connection) -> usize {
+    // SAFETY: the handle is only compared, never used.
+    unsafe { conn.handle() as usize }
+}
+
+/// Starts the request of `conn`, which is in a read transaction. That
+/// transaction's snapshot is taken here.
+pub(crate) fn attach(conn: &Connection, shared: &Arc<Sources>) -> rusqlite::Result<Attached> {
+    // Registered before the snapshot, so no removal slips in between.
+    let token = {
+        let mut readers = lock(&shared.readers);
+        readers.next += 1;
+        let token = readers.next;
+        readers.versions.insert(token, 0);
+        token
+    };
+    let mut request = Request {
+        shared: Arc::clone(shared),
+        token,
+        snapshot: None,
+        open: RefCell::default(),
+    };
+    request.snapshot = Snapshot::load(conn, shared)?;
+    let version = request.snapshot.as_ref().map_or(u64::MAX, |s| s.version);
+    lock(&shared.readers).versions.insert(token, version);
+    let handle = handle(conn);
+    REQUESTS.with(|r| r.borrow_mut().push((handle, Rc::new(request))));
+    Ok(Attached {
+        handle,
+        _thread: std::marker::PhantomData,
+    })
+}
+
+/// The request running on the connection with this handle.
+pub(super) fn request_of(handle: usize) -> Option<Rc<Request>> {
+    REQUESTS.with(|r| {
+        let r = r.borrow();
+        r.iter()
+            .rev()
+            .find(|(h, _)| *h == handle)
+            .map(|(_, q)| Rc::clone(q))
+    })
+}
+
+/// The request to run a query on `resource` with, source by source. `None`
+/// when `conn` is no reader of a split store or the table never moves.
+pub(crate) fn placed(conn: &Connection, resource: &ResourceDecl) -> Option<Rc<Request>> {
+    hot_name(resource.table)?;
+    request_of(handle(conn))
+}
+
+/// `resource` as the hot rows alone.
+pub(crate) fn on_hot(resource: &ResourceDecl) -> ResourceDecl {
+    ResourceDecl {
+        table: hot_name(resource.table).unwrap_or(resource.table),
+        ..*resource
+    }
+}
+
+/// Whether a query on `conn` may name an index of `table`: a view over a
+/// segment, and the front of a split store, have none.
+pub(crate) fn is_indexed(conn: &Connection, table: &str) -> bool {
+    table.starts_with("main.")
+        || !conn
+            .prepare_cached("SELECT 1 FROM temp.sqlite_schema WHERE name = ?1")
+            .and_then(|mut s| s.exists([table]))
+            .unwrap_or(false)
+}
+
+/// `main.<table>` of a history table: the hot rows without the history.
+fn hot_name(table: &str) -> Option<&'static str> {
+    static NAMES: LazyLock<BTreeMap<&'static str, String>> = LazyLock::new(|| {
+        PROCESS_INSTANCE_HISTORY_TABLES
+            .iter()
+            .map(|(t, _)| (*t, format!("main.{t}")))
+            .collect()
+    });
+    NAMES.get(table).map(String::as_str)
+}
+
+impl Request {
+    fn snapshot(&self) -> Result<&Snapshot, HistoryError> {
+        self.snapshot.as_ref().ok_or(HistoryError::Rebuilding)
+    }
+
+    /// Calls `each` with the hot store and then, newest first, with every
+    /// segment that may hold a match, and with `resource` as it is named there.
+    /// `skip` is asked right before a segment is opened.
+    pub(crate) fn visit(
+        &self,
+        hot: &Connection,
+        resource: &ResourceDecl,
+        predicates: &[Predicate],
+        skip: &dyn Fn(&Ranges) -> bool,
+        each: &mut dyn FnMut(&Connection, &ResourceDecl) -> Result<ControlFlow<()>, ReadModelError>,
+    ) -> Result<(), ReadModelError> {
+        let snapshot = self.snapshot().map_err(rusqlite::Error::from)?;
+        if each(hot, &on_hot(resource))?.is_break() {
+            return Ok(());
+        }
+        for (s, ranges) in snapshot.segments.iter().rev() {
+            if ranges.excludes(resource, predicates) || skip(ranges) {
+                continue;
+            }
+            let source = self.source(s).map_err(rusqlite::Error::from)?;
+            if each(&source.conn, resource)?.is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows of `resource` that match `predicates`, which `count` counts in
+    /// one store. The whole table of a segment is counted once and remembered:
+    /// a total is asked for with every page.
+    pub(crate) fn count(
+        &self,
+        hot: &Connection,
+        resource: &ResourceDecl,
+        predicates: &[Predicate],
+        count: &dyn Fn(&Connection, &ResourceDecl) -> Result<u64, ReadModelError>,
+    ) -> Result<u64, ReadModelError> {
+        let snapshot = self.snapshot().map_err(rusqlite::Error::from)?;
+        let mut n = count(hot, &on_hot(resource))?;
+        for (s, ranges) in &snapshot.segments {
+            if ranges.excludes(resource, predicates) {
+                continue;
+            }
+            let source = self.source(s).map_err(rusqlite::Error::from)?;
+            let whole = predicates.is_empty() && !source.overlaid;
+            let removed = sqlite::removed_version(&source.conn).map_err(rusqlite::Error::from)?;
+            let known = lock(&self.shared.rows)
+                .get(&(s.id, resource.table))
+                .filter(|(seq, version, _)| whole && (*seq, *version) == (s.last_seq, removed))
+                .map(|(_, _, rows)| *rows);
+            let rows = match known {
+                Some(rows) => rows,
+                None => count(&source.conn, resource)?,
+            };
+            if whole {
+                lock(&self.shared.rows).insert((s.id, resource.table), (s.last_seq, removed, rows));
+            }
+            n = n.saturating_add(rows);
+        }
+        Ok(n)
+    }
+
+    /// The segments that may hold a row of `table` whose columns have the
+    /// values in `equal`, oldest first.
+    pub(super) fn holding(
+        &self,
+        table: &str,
+        equal: &[(&str, i64)],
+    ) -> Result<Vec<Segment>, HistoryError> {
+        let owner = PROCESS_INSTANCE_HISTORY_TABLES
+            .iter()
+            .find(|(t, _)| *t == table)
+            .map(|(_, c)| *c);
+        Ok(self
+            .snapshot()?
+            .segments
+            .iter()
+            .filter(|(s, ranges)| {
+                !equal.iter().any(|(column, v)| {
+                    (Some(*column) == owner && !(s.min_key..=s.max_key).contains(v))
+                        || ranges.lacks(table, column, *v)
+                })
+            })
+            .map(|(s, _)| s.clone())
+            .collect())
+    }
+
+    /// Segment `s`, opened if it is not.
+    pub(super) fn source(&self, s: &Segment) -> Result<Rc<Source>, HistoryError> {
+        let mut open = self.open.borrow_mut();
+        if let Some(i) = open.iter().position(|(id, _)| *id == s.id) {
+            let found = open.remove(i);
+            let source = Rc::clone(&found.1);
+            open.push(found);
+            return Ok(source);
+        }
+        // One with a statement still running stays.
+        if open.len() >= OPEN_PER_REQUEST
+            && let Some(i) = open.iter().position(|(_, s)| Rc::strong_count(s) == 1)
+        {
+            let (id, source) = open.remove(i);
+            self.release(id, source);
+        }
+        let source = Rc::new(self.open_source(s)?);
+        open.push((s.id, Rc::clone(&source)));
+        Ok(source)
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_segments(&self) -> usize {
+        self.open.borrow().len()
+    }
+
+    fn release(&self, id: u64, source: Rc<Source>) {
+        let Some(source) = Rc::into_inner(source) else {
+            return;
+        };
+        if source.overlaid || source.conn.execute_batch("ROLLBACK").is_err() {
+            return;
+        }
+        let mut idle = lock(&self.shared.idle);
+        if idle.len() >= IDLE {
+            idle.remove(0);
+        }
+        idle.push((id, source));
+    }
+
+    fn open_source(&self, s: &Segment) -> Result<Source, HistoryError> {
+        let snapshot = self.snapshot()?;
+        let kept = {
+            let mut idle = lock(&self.shared.idle);
+            let at = idle.iter().rposition(|(id, _)| *id == s.id);
+            at.map(|i| idle.remove(i).1)
+        };
+        let mut source = match kept {
+            Some(source) => source,
+            None => {
+                let mut conn = self.shared.store.open_source(s.id)?;
+                crate::query::step_budget::install(&mut conn)?;
+                crate::backend::size_statement_cache(&conn);
+                conn.pragma_update(None, "query_only", true)?;
+                Source {
+                    statements: Statements::default(),
+                    conn,
+                    overlaid: false,
+                }
+            }
+        };
+        source.conn.execute_batch("BEGIN")?;
+        if sqlite::removed_version(&source.conn)? > snapshot.version {
+            return Err(HistoryError::Stale);
+        }
+        source.overlaid = overlay(&source.conn, snapshot, s)?;
+        Ok(source)
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        for (id, source) in std::mem::take(self.open.get_mut()) {
+            self.release(id, source);
+        }
+        lock(&self.shared.readers).versions.remove(&self.token);
+    }
+}
+
+/// Puts views over the history tables of `conn` when its rows are not those
+/// `snapshot` sees; whether it did.
+fn overlay(conn: &Connection, snapshot: &Snapshot, s: &Segment) -> Result<bool, HistoryError> {
+    let mut void: BTreeSet<(UnitId, i64)> = BTreeSet::new();
+    for p in &snapshot.purges {
+        let (kind, key, sub) = p.id.parts();
+        void.extend(sqlite::units_where(
+            conn,
+            "kind = ?1 AND key = ?2 AND sub = ?3 AND seq <= ?4",
+            &[kind, key, sub, p.upto_seq as i64],
+        )?);
+    }
+    for (key, _) in snapshot.tombstones.iter().filter(|(_, v)| *v > s.applied) {
+        void.extend(sqlite::units_where(conn, sqlite::BELONGS, &[*key])?);
+    }
+    let committed = snapshot.committed_seq as i64;
+    // Units whose copy in the tables does not count.
+    let mut hidden: BTreeSet<UnitId> = sqlite::units_where(conn, "seq > ?1", &[committed])?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let mut current = conn.prepare_cached(
+        "SELECT 1 FROM split_units \
+         WHERE kind = ?1 AND key = ?2 AND sub = ?3 AND seq = ?4 AND body IS NULL",
+    )?;
+    for (id, seq) in &void {
+        let (kind, key, sub) = id.parts();
+        if current.exists(params![kind, key, sub, seq])? {
+            hidden.insert(*id);
+        }
+    }
+    if hidden.is_empty() {
+        return Ok(false);
+    }
+    // The newest replaced copy that counts, where the one in the tables does not.
+    let mut old = Vec::new();
+    for id in &hidden {
+        let (kind, key, sub) = id.parts();
+        let mut stmt = conn.prepare_cached(
+            "SELECT seq, body FROM split_units WHERE kind = ?1 AND key = ?2 AND sub = ?3 \
+             AND body IS NOT NULL AND seq <= ?4 ORDER BY seq DESC",
+        )?;
+        let mut rows = stmt.query(params![kind, key, sub, committed])?;
+        while let Some(r) = rows.next()? {
+            if !void.contains(&(*id, r.get(0)?)) {
+                old.extend(codec::decode(&r.get::<_, Vec<u8>>(1)?)?);
+                break;
+            }
+        }
+    }
+    conn.pragma_update(None, "query_only", false)?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE split_hidden (kind INTEGER, key INTEGER, sub INTEGER, \
+         PRIMARY KEY (kind, key, sub)) WITHOUT ROWID;",
+    )?;
+    for id in &hidden {
+        let (kind, key, sub) = id.parts();
+        conn.execute(
+            "INSERT INTO temp.split_hidden VALUES (?1, ?2, ?3)",
+            params![kind, key, sub],
+        )?;
+    }
+    for (t, column) in PROCESS_INSTANCE_HISTORY_TABLES {
+        // The two kinds of `UnitId::parts`.
+        let mut seen =
+            format!("{column} NOT IN (SELECT key FROM temp.split_hidden WHERE kind = 0)");
+        if *t == codec::CORRELATIONS {
+            seen.push_str(
+                " AND NOT EXISTS (SELECT 1 FROM temp.split_hidden h WHERE h.kind = 1 \
+                 AND h.key = message_key AND h.sub = subscription_key)",
+            );
+        }
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE split_old_{t} AS SELECT * FROM main.{t} WHERE 0;"
+        ))?;
+        let rowid = if has_rowid(conn, t) {
+            "rowid AS rowid, "
+        } else {
+            ""
+        };
+        for rows in old.iter().filter(|r| r.table == *t) {
+            codec::write_rows_to(conn, &format!("temp.split_old_{t}"), rows)?;
+        }
+        conn.execute_batch(&format!(
+            "CREATE TEMP VIEW {t} AS SELECT {rowid}* FROM main.{t} WHERE {seen} \
+             UNION ALL SELECT {rowid}* FROM temp.split_old_{t};"
+        ))?;
+    }
+    conn.pragma_update(None, "query_only", true)?;
+    Ok(true)
+}
+
+/// Whether the rows of `table` have a rowid.
+pub(super) fn has_rowid(conn: &Connection, table: &str) -> bool {
+    conn.prepare(&format!("SELECT rowid FROM main.{table} LIMIT 0"))
+        .is_ok()
+}

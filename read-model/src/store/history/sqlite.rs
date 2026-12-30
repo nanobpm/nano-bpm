@@ -370,11 +370,20 @@ fn delete_copies(conn: &Connection, id: UnitId, lo: i64, hi: i64) -> rusqlite::R
     Ok(delete("split_units")? > 0)
 }
 
+/// Selects the copies of instance `?1` and of everything that descends from it.
+pub(super) const BELONGS: &str = "instance_key = ?1 OR (kind, key, sub, seq) IN \
+    (SELECT kind, key, sub, seq FROM split_unit_ancestors WHERE ancestor = ?1)";
+
+/// The newest removal version applied to this segment.
+pub(super) fn removed_version(conn: &Connection) -> rusqlite::Result<u64> {
+    get(conn, "split_meta", "removed_version").map(|v| v as u64)
+}
+
 /// Selects the copies that descend from `?1`.
 const DESCENDS: &str = "(kind, key, sub, seq) IN \
                         (SELECT kind, key, sub, seq FROM split_unit_ancestors WHERE ancestor = ?1)";
 
-fn units_where(
+pub(super) fn units_where(
     conn: &Connection,
     filter: &str,
     args: &[i64],
@@ -668,11 +677,7 @@ impl HistoryStore for SqliteHistory {
             removed |= delete_copies(&tx, p.id, -1, p.upto_seq as i64)?;
         }
         for k in own.tombstones.keys() {
-            let doomed = units_where(
-                &tx,
-                &format!("instance_key = ?1 OR {DESCENDS}"),
-                &[*k as i64],
-            )?;
+            let doomed = units_where(&tx, BELONGS, &[*k as i64])?;
             for (unit, seq) in doomed {
                 removed |= delete_copies(&tx, unit, seq - 1, seq)?;
             }
@@ -744,19 +749,23 @@ impl HistoryStore for SqliteHistory {
                 continue;
             }
             let conn = self.open_segment(s.id)?;
-            let pinned = (|| -> rusqlite::Result<i64> {
+            let pinned = (|| -> rusqlite::Result<u64> {
                 conn.pragma_update(None, "query_only", true)?;
                 conn.execute_batch("BEGIN")?;
                 // The first read pins the snapshot.
-                get(&conn, "split_meta", "removed_version")
+                removed_version(&conn)
             })()
             .map_err(|e| self.unreadable(s.id, e))?;
-            if pinned as u64 > own.version {
+            if pinned > own.version {
                 return Err(HistoryError::Stale);
             }
             segments.push(conn);
         }
         Ok(Box::new(SqliteView { segments }))
+    }
+
+    fn open_source(&self, id: u64) -> Result<Connection, HistoryError> {
+        self.open_segment(id)
     }
 
     fn local_files(&self, listed: &[Segment]) -> Vec<(String, PathBuf)> {

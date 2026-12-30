@@ -29,7 +29,7 @@ serde = { version = "1", features = ["derive"] }
 # Keeping it non-optional means a no-backend misconfiguration fails fast with the
 # single `compile_error!` in `src/backend/mod.rs`, not a diffuse cascade of
 # "unresolved import `rusqlite`" errors from every downstream query.
-rusqlite = { version = "0.41", default-features = false, features = ["cache", "hooks"] }
+rusqlite = { version = "0.41", default-features = false, features = ["cache", "hooks", "vtab"] }
 # Diagnostics facade for the #831 non-destructive-migration/terminal-archive
 # recovery paths (schema migration falling back to a rebuild, an unwritable
 # archive). `default-features = false` links only the macro facade — no

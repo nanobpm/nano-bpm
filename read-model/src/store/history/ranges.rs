@@ -169,6 +169,51 @@ impl Ranges {
             .copied()
     }
 
+    /// Whether the segment provably holds no row of `table` with `value` in
+    /// `column`. `false` whenever that is not known.
+    pub(crate) fn lacks(&self, table: &str, column: &str, value: i64) -> bool {
+        if !self.complete {
+            return false;
+        }
+        let Some((_, ty)) = ranged(table).find(|(c, _)| *c == column) else {
+            return false;
+        };
+        match self.bounds(table, column) {
+            Some(Some((lo, hi))) => order(ty, value, lo).is_lt() || order(ty, value, hi).is_gt(),
+            // Only NULLs, or no rows at all.
+            Some(None) | None => true,
+        }
+    }
+
+    /// Whether every row of the segment provably comes after a row whose
+    /// `column` is `worst`, when `table` is read in the order of `column`.
+    pub(crate) fn all_after(
+        &self,
+        table: &str,
+        column: &str,
+        descending: bool,
+        worst: i64,
+    ) -> bool {
+        if !self.complete {
+            return false;
+        }
+        let Some((_, ty)) = ranged(table).find(|(c, _)| *c == column) else {
+            return false;
+        };
+        match self.bounds(table, column) {
+            None => true,
+            // A sorted column is NOT NULL (`FieldDecl::sortable`).
+            Some(None) => false,
+            Some(Some((lo, hi))) => {
+                if descending {
+                    order(ty, hi, worst).is_lt()
+                } else {
+                    order(ty, lo, worst).is_gt()
+                }
+            }
+        }
+    }
+
     /// Whether the segment provably holds no row of `resource` that matches
     /// all of `predicates`. `false` whenever that is not known.
     pub fn excludes(&self, resource: &ResourceDecl, predicates: &[Predicate]) -> bool {

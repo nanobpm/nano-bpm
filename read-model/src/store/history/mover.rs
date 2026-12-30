@@ -205,17 +205,22 @@ impl ReadStore {
                 return Ok(false);
             };
             let recorded = segment.clone();
-            // Decision keys are minted as MAX + 1 of the hot table.
-            let minted: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(decision_instance_key), 0) FROM decision_instances",
-                [],
-                |r| r.get(0),
-            )?;
-            hot::set(
-                tx,
-                "decision_key",
-                minted.max(hot::control(tx, "decision_key")?),
-            )?;
+            // Both are minted as MAX + 1 of the hot table.
+            for (k, column, table) in [
+                (
+                    "decision_key",
+                    "decision_instance_key",
+                    "decision_instances",
+                ),
+                ("correlation_rowid", "rowid", codec::CORRELATIONS),
+            ] {
+                let minted: i64 = tx.query_row(
+                    &format!("SELECT COALESCE(MAX({column}), 0) FROM main.{table}"),
+                    [],
+                    |r| r.get(0),
+                )?;
+                hot::set(tx, k, minted.max(hot::control(tx, k)?))?;
+            }
             for u in &batch.units {
                 codec::delete_rows(tx, u.id)?;
                 match u.id {
@@ -386,6 +391,11 @@ impl ReadStore {
             return Ok(());
         }
         let own = self.due_removals(split)?;
+        // A request that started before still reads what goes. The next pass
+        // removes it.
+        if split.sources.readers_before(own.version) {
+            return Ok(());
+        }
         self.confirm_split(split)?;
         split.step("removals mirrored, not applied")?;
         let mut failed = None;

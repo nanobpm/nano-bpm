@@ -1,0 +1,757 @@
+//! Q1 to Q5 of ADR 0075: a search over the hot store and the history answers
+//! what one store would. The one store is `plain`, which projected the same log.
+
+use rusqlite::Connection;
+
+use super::*;
+use crate::query::resources::FAMILIES;
+use crate::query::resources::decisions::DECISION_INSTANCES;
+use crate::query::resources::jobs::JOBS;
+use crate::query::resources::message_subscriptions::CORRELATED_MESSAGE_SUBSCRIPTIONS;
+use crate::query::resources::process::PROCESS_INSTANCES;
+use crate::query::{
+    ColumnType, Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError,
+    ReadOptions, ResourceDecl, RowBudget, Sort, Value as Sql, count_matching,
+    count_matching_capped, select_page,
+};
+use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
+
+const LARGE: RowBudget = RowBudget(100_000);
+
+fn opts(budget: RowBudget) -> ReadOptions {
+    ReadOptions {
+        budget,
+        explain: false,
+    }
+}
+
+/// One instance per segment.
+fn narrow() -> Rig {
+    Rig::with(SplitConfig {
+        batch_units: 1,
+        segment_instances: 1,
+        ..SplitConfig::default()
+    })
+}
+
+fn by(field: &str, descending: bool) -> Vec<Sort> {
+    vec![Sort {
+        field: field.to_string(),
+        descending,
+    }]
+}
+
+fn job(instance: Key, job_key: Key) -> Event {
+    Event::JobCreated {
+        job_key,
+        instance_key: instance,
+        element_instance_key: instance + 1,
+        element_id: "work".into(),
+        job_type: format!("t{}", job_key % 3),
+        created_at: 100 - job_key % 7,
+        priority: 0,
+        retries: 3,
+        secret_provenance: Default::default(),
+    }
+}
+
+fn decided(instance: Key, evaluation: Key) -> Event {
+    let decision = |id: &str| nanobpmn_engine_core::dmn::EvaluatedDecision {
+        decision_id: id.to_string(),
+        decision_name: id.to_string(),
+        decision_type: nanobpmn_engine_core::dmn::DecisionType::LiteralExpression,
+        decision_output: Value::Int(1),
+        evaluated_inputs: Vec::new(),
+        matched_rules: Vec::new(),
+        decision_key: 77,
+        decision_version: 1,
+    };
+    Event::DecisionEvaluated {
+        instance_key: instance,
+        element_instance_key: instance + 1,
+        element_id: "decide".into(),
+        decision_key: 77,
+        decision_id: "d".to_string(),
+        decision_output: Value::Int(1),
+        evaluated_decisions: vec![decision("d1"), decision("d2")],
+        evaluated_at: 50 + evaluation % 5,
+        decision_evaluation_key: evaluation,
+        failure: None,
+        decision_requirements_key: 78,
+        decision_requirements_id: "drg".to_string(),
+    }
+}
+
+/// An instance with a row in most history tables, complete.
+fn rich(k: Key) -> Vec<Event> {
+    let element = |element_instance_key| Event::ElementActivated {
+        instance_key: k,
+        element_instance_key,
+        element_id: "work".into(),
+        scope: 0,
+    };
+    vec![
+        created(k, None),
+        element(k + 1),
+        job(k, k + 2),
+        // Not in the order of the instances.
+        job(k, 10_000 - k),
+        Event::UserTaskCreated {
+            user_task_key: k + 3,
+            instance_key: k,
+            element_instance_key: k + 1,
+            element_id: "work".into(),
+            created_at: 40 - k % 9,
+            assignee: Some(format!("u{}", k % 2)),
+            candidate_groups: Vec::new(),
+            candidate_users: Vec::new(),
+            due_date: None,
+            follow_up_date: None,
+            priority: 50,
+            form_key: None,
+            external_form_reference: None,
+        },
+        decided(k, k + 4),
+        updated(k, (k % 4) as i64),
+        Event::ElementCompleted {
+            instance_key: k,
+            element_instance_key: k + 1,
+            element_id: "work".into(),
+        },
+        completed(k),
+    ]
+}
+
+/// Every search resource whose rows can be in the history.
+fn placed_resources() -> impl Iterator<Item = &'static ResourceDecl> {
+    FAMILIES.iter().flat_map(|f| f.resources).filter(|r| {
+        PROCESS_INSTANCE_HISTORY_TABLES
+            .iter()
+            .any(|(t, _)| *t == r.table)
+    })
+}
+
+fn page(
+    store: &ReadStore,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    budget: RowBudget,
+) -> Result<(Page<i64>, QueryStats), ReadModelError> {
+    store.select_keys(resource, spec, opts(budget), &mut |_, _, _| Ok(true))
+}
+
+/// All pages from one end to the other, as keys, and what each says about more.
+fn walk(store: &ReadStore, resource: &ResourceDecl, spec: &QuerySpec) -> Vec<(Vec<Cursor>, bool)> {
+    let mut spec = spec.clone();
+    let mut out = Vec::new();
+    loop {
+        let (p, _) = page(store, resource, &spec, LARGE)
+            .unwrap_or_else(|e| panic!("{} {spec:?}: {e}", resource.name));
+        let next = match spec.direction {
+            PageDirection::After => p.last,
+            PageDirection::Before => p.first,
+        };
+        out.push((p.rows, p.has_more));
+        assert!(out.len() < 1_000, "the walk does not end");
+        if !p.has_more {
+            return out;
+        }
+        spec.cursor = next;
+    }
+}
+
+fn total(store: &ReadStore, resource: &ResourceDecl, p: &[Predicate]) -> u64 {
+    store
+        .with_read_conn(|c| count_matching(c, resource, p))
+        .unwrap()
+}
+
+/// The filters to try on `resource`: none, and each comparison of an integer
+/// column with a value some row has.
+fn filters(plain: &ReadStore, resource: &ResourceDecl) -> Vec<Vec<Predicate>> {
+    let conn = plain.conn.lock().unwrap();
+    let mut out = vec![Vec::new()];
+    for f in resource.fields.iter().filter(|f| f.ty != ColumnType::Text) {
+        let value: Option<i64> = conn
+            .query_row(
+                &format!(
+                    "SELECT {c} FROM {t} WHERE {c} IS NOT NULL ORDER BY {c} \
+                     LIMIT 1 OFFSET (SELECT COUNT({c}) / 2 FROM {t})",
+                    c = f.column,
+                    t = resource.table
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(v) = value else { continue };
+        for op in [Op::Eq, Op::Lt, Op::Gte] {
+            if f.ops.contains(&op) {
+                out.push(vec![Predicate::new(f.name, op, vec![Sql::Int(v)])]);
+            }
+        }
+    }
+    out
+}
+
+/// Every resource answers every sort, filter, direction, page and total like
+/// the unsplit store.
+fn agree(rig: &Rig, context: &str) {
+    let plain = plain(&rig.log);
+    for resource in placed_resources() {
+        let mut sorts = vec![Vec::new()];
+        for f in resource.fields.iter().filter(|f| f.sortable) {
+            sorts.extend([by(f.name, false), by(f.name, true)]);
+        }
+        for predicates in filters(&plain, resource) {
+            let context = format!("{context}: {} {predicates:?}", resource.name);
+            let n = total(&plain, resource, &predicates);
+            assert_eq!(total(rig.store(), resource, &predicates), n, "{context}");
+            for cap in [1, n, n + 1] {
+                let count = |s: &ReadStore| {
+                    s.with_read_conn(|c| count_matching_capped(c, resource, &predicates, cap))
+                        .unwrap()
+                };
+                assert_eq!(count(rig.store()), count(&plain), "{context} cap {cap}");
+            }
+            for sort in &sorts {
+                for direction in [PageDirection::After, PageDirection::Before] {
+                    for limit in [2, 5] {
+                        let spec = QuerySpec {
+                            predicates: predicates.clone(),
+                            sort: sort.clone(),
+                            cursor: None,
+                            direction,
+                            limit,
+                        };
+                        assert_eq!(
+                            walk(rig.store(), resource, &spec),
+                            walk(&plain, resource, &spec),
+                            "{context} {sort:?} {direction:?} {limit}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn keys_of(store: &ReadStore, resource: &ResourceDecl, spec: &QuerySpec) -> Vec<i64> {
+    page(store, resource, spec, LARGE).unwrap().0.items
+}
+
+/// The placement suite: the same rows, wherever each instance is.
+#[test]
+fn every_search_answers_like_one_store_wherever_the_rows_are() {
+    for segment_instances in [1, 3, 100] {
+        let mut rig = Rig::with(SplitConfig {
+            batch_units: 2,
+            segment_instances,
+            ..SplitConfig::default()
+        });
+        for k in [30, 10, 50] {
+            rig.push(rich(k));
+        }
+        agree(&rig, "all hot");
+        rig.store().move_completed().unwrap();
+        agree(&rig, "some moved");
+        rig.drain();
+        agree(&rig, "all moved");
+        rig.push(rich(20));
+        rig.push([created(40, None), job(40, 42)]);
+        agree(&rig, "history, completed and running");
+        // One comes back, and the copy in the history no longer counts.
+        rig.push([updated(10, 99)]);
+        agree(&rig, "one changed");
+        rig.drain();
+        rig.push([deleted(30)]);
+        agree(&rig, "one deleted");
+        rig.drain();
+        agree(&rig, "all moved again");
+        rig.crash();
+        agree(&rig, "opened again");
+    }
+}
+
+/// The race suite: a search at every step of a move, and one whose snapshot is
+/// older than the step.
+#[test]
+fn a_search_at_every_step_of_a_move_sees_each_row_once() {
+    let mut rig = Rig::with(SplitConfig {
+        batch_units: 1,
+        segment_instances: 2,
+        ..SplitConfig::default()
+    });
+    for k in [10, 20, 30] {
+        rig.push(rich(k));
+    }
+    rig.drain();
+    rig.push([updated(10, 7)]);
+    rig.push(rich(40));
+    let all = |s: &ReadStore| {
+        let spec = QuerySpec {
+            limit: 100,
+            ..QuerySpec::default()
+        };
+        let n = total(s, &JOBS, &[]);
+        (
+            keys_of(s, &PROCESS_INSTANCES, &spec),
+            keys_of(s, &JOBS, &spec),
+            n,
+        )
+    };
+    let want = all(&plain(&rig.log));
+    let store = Arc::downgrade(rig.store());
+    let steps = Arc::new(AtomicUsize::new(0));
+    let count = steps.clone();
+    let seen = want.clone();
+    rig.on_step(move |name| {
+        let store = store.upgrade().unwrap();
+        assert_eq!(all(&store), seen, "at {name}");
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    // A request that began before the move, read after each of its batches.
+    let before = rig.store().read_conn();
+    let old = |c: &Connection| {
+        (
+            count_matching(c, &PROCESS_INSTANCES, &[]).unwrap(),
+            count_matching(c, &JOBS, &[]).unwrap(),
+        )
+    };
+    let had = old(&before);
+    while rig.store().move_completed().unwrap().moved > 0 {
+        assert_eq!(old(&before), had, "an older snapshot");
+    }
+    drop(before);
+    rig.no_hook();
+    assert!(steps.load(Ordering::Relaxed) > 5);
+    agree(&rig, "after the race");
+}
+
+/// Q3: a full page is no reason to stop.
+#[test]
+fn overlapping_segments_are_all_read_for_a_full_page() {
+    let mut rig = Rig::with(SplitConfig {
+        batch_units: 2,
+        segment_instances: 2,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=1);
+    run(&mut rig, 100..=100);
+    rig.drain();
+    run(&mut rig, 2..=3);
+    rig.drain();
+    assert_eq!(rig.files("segment").len(), 2);
+    let spec = QuerySpec {
+        sort: by("processInstanceKey", false),
+        limit: 2,
+        ..QuerySpec::default()
+    };
+    assert_eq!(keys_of(rig.store(), &PROCESS_INSTANCES, &spec), [1, 2]);
+    // Equal bounds: every instance started at the same time.
+    let spec = QuerySpec {
+        sort: by("startDate", true),
+        limit: 3,
+        ..QuerySpec::default()
+    };
+    assert_eq!(keys_of(rig.store(), &PROCESS_INSTANCES, &spec), [1, 2, 3]);
+    // Unknown bounds.
+    let conn = rig.store().conn.lock().unwrap();
+    conn.execute("DELETE FROM split_ranges", []).unwrap();
+    drop(conn);
+    rig.crash();
+    assert_eq!(keys_of(rig.store(), &PROCESS_INSTANCES, &spec), [1, 2, 3]);
+    agree(&rig, "without ranges");
+}
+
+/// Q3: an instance range says nothing about job keys.
+#[test]
+fn a_job_outside_the_instance_range_of_its_segment_is_found() {
+    let mut rig = narrow();
+    rig.push([created(10, None), job(10, 20), completed(10)]);
+    run(&mut rig, 15..=15);
+    rig.drain();
+    let spec = QuerySpec {
+        predicates: vec![Predicate::new("jobKey", Op::Eq, vec![Sql::Int(20)])],
+        limit: 5,
+        ..QuerySpec::default()
+    };
+    assert_eq!(keys_of(rig.store(), &JOBS, &spec), [20]);
+}
+
+/// Q2: a key the store assigns is never used for two rows.
+#[test]
+fn a_decision_and_a_correlation_that_moved_do_not_hide_the_next_one() {
+    let mut rig = narrow();
+    rig.push([created(1, None), decided(1, 5), completed(1)]);
+    rig.drain();
+    rig.push([created(2, None), decided(2, 6), completed(2)]);
+    let all = QuerySpec {
+        limit: 10,
+        ..QuerySpec::default()
+    };
+    assert_eq!(keys_of(rig.store(), &DECISION_INSTANCES, &all).len(), 4);
+    agree(&rig, "one decision moved");
+    rig.drain();
+    agree(&rig, "both decisions moved");
+
+    let messages = only_correlations(SplitConfig::default(), 2);
+    let keys = keys_of(messages.store(), &CORRELATED_MESSAGE_SUBSCRIPTIONS, &all);
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
+    agree(&messages, "correlations moved");
+}
+
+/// Q1: what one store wrote before the split keeps the order it had there.
+#[test]
+fn rows_from_before_the_split_keep_their_default_order() {
+    let mut log = Vec::new();
+    for k in [30, 10, 20] {
+        log.extend([created(k, None), decided(k, 100 - k), completed(k)]);
+    }
+    let mut rig = taken_over(SplitConfig::default(), log);
+    agree(&rig, "taken over");
+    rig.drain();
+    agree(&rig, "moved");
+    rig.push([created(5, None), decided(5, 200), completed(5)]);
+    rig.drain();
+    agree(&rig, "with a new one");
+}
+
+/// Q4: more segments than a request keeps open, and a sort without a range.
+#[test]
+fn more_segments_than_connections_answer_within_one_budget() {
+    let mut rig = narrow();
+    for k in 1..=20 {
+        rig.push([
+            created(k * 10, None),
+            job(k * 10, k * 10 + 1),
+            completed(k * 10),
+        ]);
+    }
+    rig.drain();
+    assert_eq!(rig.files("segment").len(), 20);
+    // Every order, in pages smaller than the number of segments.
+    let one = plain(&rig.log);
+    for resource in [&PROCESS_INSTANCES, &JOBS] {
+        let fields = resource.fields.iter().filter(|f| f.sortable);
+        let sorts = fields.flat_map(|f| [by(f.name, false), by(f.name, true)]);
+        for sort in sorts.chain([Vec::new()]) {
+            let spec = QuerySpec {
+                sort,
+                limit: 7,
+                ..QuerySpec::default()
+            };
+            assert_eq!(
+                walk(rig.store(), resource, &spec),
+                walk(&one, resource, &spec),
+                "{} {spec:?}",
+                resource.name
+            );
+        }
+    }
+    // The files of the request are few, and the process keeps no more.
+    let conn = rig.store().read_conn();
+    assert_eq!(count_matching(&conn, &JOBS, &[]).unwrap(), 20);
+    let request = super::super::sources::placed(&conn, &JOBS).unwrap();
+    assert!(request.open_segments() <= 16);
+    drop((request, conn));
+
+    // The work of every store counts, also of those without a match.
+    let spec = QuerySpec {
+        predicates: vec![Predicate::new("type", Op::Eq, vec![Sql::Text("no".into())])],
+        limit: 5,
+        ..QuerySpec::default()
+    };
+    let (p, stats) = page(rig.store(), &JOBS, &spec, LARGE).unwrap();
+    assert!(p.items.is_empty() && !p.has_more);
+    assert_eq!(stats.statements, 21, "the hot store and 20 segments");
+    let one = page(&one, &JOBS, &spec, LARGE).unwrap().1;
+    assert!(stats.vm_steps > one.vm_steps);
+    // Rows a residual refuses are charged to the one budget.
+    let every = QuerySpec {
+        limit: 1,
+        ..QuerySpec::default()
+    };
+    let (_, whole) = page(rig.store(), &JOBS, &every, LARGE).unwrap();
+    assert!(whole.rows_scanned <= 2, "{whole:?}");
+}
+
+/// Q4: the instructions of all segments come out of one budget.
+#[test]
+fn the_step_budget_is_shared_by_the_segments() {
+    let mut rig = Rig::with(SplitConfig {
+        batch_units: 100,
+        segment_instances: 1,
+        ..SplitConfig::default()
+    });
+    for k in 1..=4_u64 {
+        let k = k * 100_000;
+        let mut events = vec![created(k, None)];
+        events.extend((1..=3_000).map(|i| job(k, k + i)));
+        events.push(completed(k));
+        rig.log.extend(events);
+    }
+    rig.catch_up();
+    rig.drain();
+    let count = |cap| {
+        rig.store()
+            .with_read_conn(|c| {
+                crate::query::count_matching_capped_steps(
+                    c,
+                    &JOBS,
+                    &[Predicate::new(
+                        "elementId",
+                        Op::Neq,
+                        vec![Sql::Text("work".into())],
+                    )],
+                    cap,
+                    20_000,
+                )
+            })
+            .unwrap()
+    };
+    let (n, capped, spent) = count(10);
+    assert_eq!(n, 0);
+    assert!(capped, "an unfinished count is a lower bound");
+    assert!(spent <= 22_000, "{spent}");
+}
+
+/// Q5: the page and its rows come from one snapshot of every store.
+#[test]
+fn a_page_returns_the_versions_it_selected() {
+    let mut rig = narrow();
+    run(&mut rig, 1..=9);
+    rig.drain();
+    assert_eq!(rig.files("segment").len(), 9);
+    let spec = QuerySpec {
+        limit: 9,
+        ..QuerySpec::default()
+    };
+    let store = rig.store();
+    let values = store
+        .with_read_conn(|conn| {
+            select_page(
+                conn,
+                &PROCESS_INSTANCES,
+                &spec,
+                opts(LARGE),
+                &mut |_: &Connection, _: i64, _: &[Predicate]| Ok(true),
+                |c: &Connection, keys: &[i64]| {
+                    // Between the selection and the read of the rows.
+                    let late = [updated(3, 70), deleted(4)];
+                    store
+                        .export_at_time(None, &late.iter().collect::<Vec<_>>(), 1_000)
+                        .unwrap();
+                    while store.move_completed().unwrap().moved > 0 {}
+                    keys.iter()
+                        .map(|k| {
+                            Ok(c.query_row(
+                                "SELECT p.key, v.value FROM process_instances p \
+                             JOIN variables v ON v.instance_key = p.key WHERE p.key = ?1",
+                                [k],
+                                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                            )?)
+                        })
+                        .collect()
+                },
+            )
+        })
+        .unwrap()
+        .0
+        .items;
+    let keys: Vec<i64> = values.iter().map(|v| v.0).collect();
+    assert_eq!(keys, (1..=9).collect::<Vec<_>>());
+    assert!(values.iter().all(|v| v.1 == values[0].1), "{values:?}");
+    rig.log.extend([updated(3, 70), deleted(4)]);
+    rig.drain();
+    agree(&rig, "the next page has the change");
+}
+
+/// Q1: the row of the cursor moves, or expires, between two pages.
+#[test]
+fn a_walk_goes_on_when_the_row_of_its_cursor_moves_or_expires() {
+    let mut rig = Rig::with(SplitConfig {
+        batch_units: 1,
+        segment_instances: 1,
+        max_instances: 4,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=6);
+    let mut spec = QuerySpec {
+        limit: 2,
+        ..QuerySpec::default()
+    };
+    let (first, _) = page(rig.store(), &PROCESS_INSTANCES, &spec, LARGE).unwrap();
+    assert_eq!(first.items, [1, 2]);
+    let values = |rig: &Rig| {
+        rig.store()
+            .with_read_conn(|c| {
+                crate::query::cursor_sort_values(
+                    c,
+                    &PROCESS_INSTANCES,
+                    &[],
+                    2,
+                    &by("startDate", true),
+                )
+            })
+            .unwrap()
+    };
+    let hot = values(&rig);
+    assert!(hot.is_some());
+    rig.drain();
+    assert_eq!(values(&rig), hot, "the cursor's row in the history");
+    spec.cursor = first.last;
+    assert_eq!(keys_of(rig.store(), &PROCESS_INSTANCES, &spec), [3, 4]);
+    while rig.store().enforce_retention(None).unwrap().instances > 0 {}
+    // As for an evicted instance: the position is known, the row is not.
+    assert_eq!(values(&rig), None);
+    assert_eq!(keys_of(rig.store(), &PROCESS_INSTANCES, &spec), [3, 4]);
+}
+
+/// Q1: `searchBefore` when the segments overlap.
+#[test]
+fn search_before_walks_overlapping_segments() {
+    let mut rig = Rig::with(SplitConfig {
+        batch_units: 2,
+        segment_instances: 2,
+        ..SplitConfig::default()
+    });
+    for k in [1, 90, 2, 80, 3, 70] {
+        run(&mut rig, k..=k);
+    }
+    rig.drain();
+    let spec = |direction, cursor| QuerySpec {
+        sort: by("processInstanceKey", false),
+        direction,
+        cursor,
+        limit: 2,
+        ..QuerySpec::default()
+    };
+    let (last, _) = page(
+        rig.store(),
+        &PROCESS_INSTANCES,
+        &spec(PageDirection::Before, None),
+        LARGE,
+    )
+    .unwrap();
+    assert_eq!(last.items, [80, 90]);
+    let before = spec(PageDirection::Before, last.first);
+    assert_eq!(keys_of(rig.store(), &PROCESS_INSTANCES, &before), [3, 70]);
+}
+
+/// Q1, Q4: a total counts what the page left out, and says when it is a bound.
+#[test]
+fn totals_include_the_segments_the_page_did_not_open() {
+    let mut rig = narrow();
+    run(&mut rig, 1..=6);
+    rig.drain();
+    let spec = QuerySpec {
+        sort: by("processInstanceKey", false),
+        limit: 1,
+        ..QuerySpec::default()
+    };
+    let (_, stats) = page(rig.store(), &PROCESS_INSTANCES, &spec, LARGE).unwrap();
+    assert!(stats.statements >= 2);
+    for _ in 0..2 {
+        assert_eq!(total(rig.store(), &PROCESS_INSTANCES, &[]), 6);
+    }
+    let capped = rig
+        .store()
+        .with_read_conn(|c| count_matching_capped(c, &PROCESS_INSTANCES, &[], 4))
+        .unwrap();
+    assert_eq!(capped, (4, true));
+    assert_eq!(rig.store().instance_count(), 6);
+}
+
+/// L1: a missing file fails the queries that need it and no others.
+#[test]
+fn a_missing_file_fails_only_what_needs_it() {
+    let mut rig = narrow();
+    run(&mut rig, 1..=2);
+    rig.drain();
+    let file = rig.files("segment").remove(0);
+    let name = file.file_name().unwrap().to_string_lossy().into_owned();
+    let aside = file.with_extension("aside");
+    rig.store = None;
+    std::fs::rename(&file, &aside).unwrap();
+    rig.open().unwrap();
+    let of = |k: i64| QuerySpec {
+        predicates: vec![Predicate::new(
+            "processInstanceKey",
+            Op::Eq,
+            vec![Sql::Int(k)],
+        )],
+        limit: 5,
+        ..QuerySpec::default()
+    };
+    let err = page(rig.store(), &PROCESS_INSTANCES, &of(1), LARGE).unwrap_err();
+    assert!(format!("{err:?} {err}").contains(&name), "{err:?}");
+    let all = rig
+        .store()
+        .with_read_conn(|c| count_matching(c, &PROCESS_INSTANCES, &[]));
+    assert!(all.is_err());
+    assert_eq!(keys_of(rig.store(), &PROCESS_INSTANCES, &of(2)), [2]);
+    // Other SQL on the front of the store too.
+    let plain_sql = rig.store().with_read_conn(|c| {
+        Ok(c.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get::<_, i64>(0))?)
+    });
+    assert!(plain_sql.is_err());
+}
+
+/// H1: files of the history are opened by the one helper alone.
+#[test]
+fn only_the_store_implementation_opens_a_history_file() {
+    fn sources(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                if path
+                    .file_name()
+                    .is_some_and(|n| n != "target" && n != "tests")
+                {
+                    sources(&path, out);
+                }
+            } else if path.extension().is_some_and(|x| x == "rs")
+                && path.file_name().is_some_and(|n| n != "tests.rs")
+            {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    sources(&root.join("src"), &mut files);
+    sources(&root.join("../server/src"), &mut files);
+    sources(&root.join("../server/crates"), &mut files);
+    assert!(files.len() > 50);
+    // Only the history store and the copy of a whole store name its files.
+    // What names no file opens none.
+    let namers: std::collections::BTreeSet<_> = files
+        .iter()
+        .filter(|f| {
+            let text = std::fs::read_to_string(f).unwrap();
+            text.contains("\".history.")
+                || (f.starts_with(root.join("src"))
+                    && (text.contains("segment_path(") || text.contains("ledger_path(")))
+        })
+        .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        namers.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["copy.rs", "sqlite.rs"],
+        "open a history file through HistoryStore"
+    );
+    let copy = std::fs::read_to_string(root.join("src/store/history/copy.rs")).unwrap();
+    assert_eq!(
+        copy.matches("Connection::open").count(),
+        copy.matches("Connection::open_in_memory").count()
+    );
+    let text = std::fs::read_to_string(root.join("src/store/history/sqlite.rs")).unwrap();
+    let production = text.split("#[cfg(test)]\nmod ").next().unwrap();
+    assert_eq!(
+        production.matches("Connection::open").count(),
+        4,
+        "a new open in the history store: use open_existing"
+    );
+}

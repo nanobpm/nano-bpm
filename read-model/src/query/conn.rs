@@ -32,13 +32,14 @@
 //!   engine-wasm path, which is unchanged.
 
 use std::panic::Location;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use rusqlite::Connection;
 
 use super::ReadModelError;
 use crate::ReadStore;
 use crate::hold::{self, HeldGuard, Timer};
+use crate::store::history::sources::{self, Attached, Sources};
 
 /// Pool size used when `NANOBPMN_READ_POOL_SIZE` is unset or invalid.
 pub const DEFAULT_READ_POOL_SIZE: usize = 4;
@@ -83,6 +84,8 @@ pub(crate) struct ReadPool {
     size: usize,
     state: Mutex<PoolState>,
     returned: Condvar,
+    /// The history a split store's readers also answer from (ADR 0075).
+    history: Option<Arc<Sources>>,
 }
 
 impl ReadPool {
@@ -97,7 +100,23 @@ impl ReadPool {
             size: size.max(1),
             state: Mutex::new(PoolState::default()),
             returned: Condvar::new(),
+            history: None,
         }
+    }
+
+    /// The same pool, whose readers also answer from `history` if there is any.
+    pub(crate) fn over(mut self, history: Option<Arc<Sources>>) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// Opens the read snapshot of a request on `conn`, over every store.
+    fn begin(&self, conn: &Connection) -> rusqlite::Result<Option<Attached>> {
+        conn.execute_batch("BEGIN")?;
+        self.history
+            .as_ref()
+            .map(|h| sources::attach(conn, h))
+            .transpose()
     }
 
     fn open(&self) -> rusqlite::Result<Connection> {
@@ -108,6 +127,9 @@ impl ReadPool {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         super::step_budget::install(&mut conn)?;
         crate::backend::size_statement_cache(&conn);
+        if self.history.is_some() {
+            crate::store::history::shadow::install(&conn)?;
+        }
         Ok(conn)
     }
 
@@ -117,6 +139,7 @@ impl ReadPool {
             pool: self,
             at,
             since: Timer::start(),
+            request: None,
             conn: Some(conn),
         }
     }
@@ -205,6 +228,8 @@ pub(crate) struct PooledConn<'p> {
     pool: &'p ReadPool,
     at: &'static Location<'static>,
     since: Timer,
+    /// Ends the request on the history, on a split store.
+    request: Option<Attached>,
     conn: Option<Connection>,
 }
 
@@ -213,6 +238,7 @@ impl Drop for PooledConn<'_> {
         let Some(conn) = self.conn.take() else {
             return;
         };
+        drop(self.request.take());
         HELD.with(|h| h.set(h.get().saturating_sub(1)));
         hold::released(self.pool.what, self.at, self.since);
         // End the snapshot `read_conn` opened. A connection still inside a
@@ -240,6 +266,9 @@ pub(crate) enum ReadConn<'a> {
     /// An in-memory store's only connection.
     Shared(HeldGuard<'a, Connection>),
     Pooled(PooledConn<'a>),
+    /// No reader of a split store could open. The shared connection has only
+    /// the hot rows, so this one has no tables: every query on it fails.
+    Detached(Connection),
 }
 
 impl std::ops::Deref for ReadConn<'_> {
@@ -252,6 +281,7 @@ impl std::ops::Deref for ReadConn<'_> {
     fn deref(&self) -> &Connection {
         match self {
             Self::Shared(conn) => conn,
+            Self::Detached(conn) => conn,
             Self::Pooled(p) => p.conn.as_ref().expect("connection present until drop"),
         }
     }
@@ -268,6 +298,11 @@ impl ReadStore {
         // only when no reader is open and none can be opened.
         self.pooled_from(self.read_pool.as_ref())
             .unwrap_or_else(|| {
+                if self.split.is_some()
+                    && let Ok(none) = Connection::open_in_memory()
+                {
+                    return ReadConn::Detached(none);
+                }
                 ReadConn::Shared(self.conn.lock().unwrap_or_else(|e| e.into_inner()))
             })
     }
@@ -296,9 +331,12 @@ impl ReadStore {
     #[track_caller]
     fn pooled_from<'a>(&'a self, pool: Option<&'a ReadPool>) -> Option<ReadConn<'a>> {
         let pool = pool?;
-        let pooled = pool.acquire().map(ReadConn::Pooled);
-        pooled
-            .and_then(|c| c.execute_batch("BEGIN").map(|()| c))
+        pool.acquire()
+            .and_then(|mut c| {
+                let conn = c.conn.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
+                c.request = pool.begin(conn)?;
+                Ok(ReadConn::Pooled(c))
+            })
             .inspect_err(|e| {
                 tracing::warn!(error = %e, "read-model {} connection unavailable", pool.what);
             })
@@ -315,10 +353,24 @@ impl ReadStore {
         f: impl FnOnce(&Connection) -> Result<R, ReadModelError>,
     ) -> Result<R, ReadModelError> {
         let Some(pool) = self.read_pool.as_ref() else {
+            if self.split.is_some() {
+                return f(&self.read_conn());
+            }
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             return f(&conn);
         };
-        let pooled = pool.acquire().map_err(ReadModelError::Sqlite)?;
+        let mut pooled = pool.acquire().map_err(ReadModelError::Sqlite)?;
+        if pool.history.is_some() {
+            let conn = pooled.conn.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
+            // Dropping `pooled` ends the request and the transaction.
+            pooled.request = pool.begin(conn)?;
+            let out = f(conn);
+            drop(pooled.request.take());
+            if !conn.is_autocommit() {
+                conn.execute_batch("ROLLBACK")?;
+            }
+            return out;
+        }
         let conn = pooled
             .conn
             .as_ref()

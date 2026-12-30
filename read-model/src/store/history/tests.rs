@@ -12,6 +12,8 @@ use super::split::{LogRange, Place, RetentionMode, Split, SplitConfig};
 use super::{HistoryError, Scope, TableRows, UnitId, codec, hot, sqlite};
 use crate::store::ReadStore;
 
+mod reads;
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// A log and the pair of stores that project it.
@@ -666,18 +668,7 @@ fn found_once(rig: &Rig, key: Key, context: &str) {
         format!("{:?}", plain.try_process_instance_any(key).unwrap()),
         "{context}, by key"
     );
-    let mut moved = 0;
-    let view = store.split_view(Scope::All).unwrap();
-    view.for_each_history_unit(&mut |_| {
-        moved += 1;
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(
-        store.instance_count() + moved,
-        want.len(),
-        "{context}, count"
-    );
+    assert_eq!(store.instance_count(), want.len(), "{context}, count");
     // Places and every row.
     rig.check_against(&plain, context);
 }
@@ -2547,7 +2538,7 @@ fn a_deletion_finds_what_moved() {
     same(&rig, "before");
     rig.drain();
     assert_eq!(rig.places()[&3], Place::History);
-    assert!(rig.store().try_process_instance(3).unwrap().is_none());
+    assert!(rig.store().try_process_instance(3).unwrap().is_some());
     same(&rig, "moved");
     // Deleting one evaluation takes its instance back; it moves again.
     rig.push([Event::DecisionInstanceDeleted {

@@ -183,20 +183,28 @@ impl ReadStore {
     }
 
     /// Finishes every creation or removal of a file that a crash or an error
-    /// interrupted.
-    pub(super) fn sweep_unlisted(&self, split: &Split) -> Result<(), HistoryError> {
-        let (own_id, listed): (i64, Vec<u64>) = {
+    /// interrupted. `false` when a running request may still read one, so that
+    /// a file stays for the next pass.
+    pub(super) fn sweep_unlisted(&self, split: &Split) -> Result<bool, HistoryError> {
+        let (own_id, version, listed): (i64, u64, Vec<u64>) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             (
                 hot::control(&conn, "store_id")?,
+                hot::control(&conn, "version")? as u64,
                 hot::segments(&conn)?.into_iter().map(|s| s.id).collect(),
             )
         };
+        let mut gone = true;
         for id in split.store.existing_segments()? {
             if listed.contains(&id) {
                 continue;
             }
             if split.store.segment_owner(id)? == own_id {
+                if split.sources.readers_before(version) {
+                    gone = false;
+                    continue;
+                }
+                split.sources.retire(id);
                 split.store.drop_segment(id)?;
             } else {
                 // Not a leftover of this pair, so not this pair's to delete.
@@ -205,7 +213,7 @@ impl ReadStore {
                 )));
             }
         }
-        Ok(())
+        Ok(gone)
     }
 
     /// Whether the log can rebuild what only the lost hot store had.
@@ -646,7 +654,7 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
     }
     // Decision keys are minted from the hot table, and the keys of rejected
     // commands' audit entries from a counter in it. Both start empty.
-    let (mut minted, mut rejected) = (0, 0);
+    let (mut minted, mut rejected, mut rowid) = (0, 0, 0);
     let view = split.store.view(&lookup, Scope::All)?;
     for h in view.units()? {
         if let Some(u) = view.read(h.id, h.seq)? {
@@ -658,9 +666,11 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
             };
             minted = minted.max(max("decision_instances", "decision_instance_key"));
             rejected = rejected.max(max("audit_logs", "key"));
+            rowid = rowid.max(max(codec::CORRELATIONS, "rowid"));
         }
     }
     hot::set(tx, "decision_key", minted)?;
+    hot::set(tx, "correlation_rowid", rowid)?;
     let taken = rejected - AUDIT_FAIL_KEY_BASE as i64 + 1;
     if taken > 0 {
         tx.execute(
