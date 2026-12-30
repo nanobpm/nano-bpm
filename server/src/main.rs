@@ -8571,12 +8571,13 @@ struct RecoveryState {
     holddown: std::collections::HashMap<u64, u32>,
 }
 
-/// The latest lease digest received from a partition's leader: the leases it held
-/// `(job_key, deadline)`. Held in the soft lease table and consumed by a
+/// The latest lease digest received from a partition's leader: the leases it held,
+/// each job's deadline by its key. Keyed, because releases and recovery look jobs
+/// up one by one under a node-wide lock (#4902). Held in the soft lease table and consumed by a
 /// newly-promoted leader to recover in-flight leases.
 #[derive(Clone, Debug)]
 struct ReceivedDigest {
-    leases: Vec<(u64, u64)>,
+    leases: std::collections::BTreeMap<u64, u64>,
     /// `(job_key, worker)` attribution for the leases (#963); empty from an
     /// older sender.
     workers: std::collections::HashMap<u64, String>,
@@ -8602,10 +8603,7 @@ impl ReceivedDigest {
         if !same {
             return None;
         }
-        self.leases
-            .iter()
-            .find(|(key, _)| *key == job_key)
-            .map(|(_, deadline)| *deadline)
+        self.leases.get(&job_key).copied()
     }
 }
 
@@ -8639,7 +8637,7 @@ impl ReleasedLeases {
     /// least until the digest's deadline for it.
     fn unreleased(&mut self, digest: &ReceivedDigest) -> Vec<(u64, u64)> {
         let mut open = Vec::with_capacity(digest.leases.len());
-        for &(job_key, deadline) in &digest.leases {
+        for (&job_key, &deadline) in &digest.leases {
             let released = self.0.get_mut(&job_key).and_then(|released| {
                 released
                     .iter_mut()
@@ -8679,7 +8677,7 @@ fn recover_digest_leases(
         .get_mut(&partition)
     {
         Some(released) => released.unreleased(digest),
-        None => digest.leases.clone(),
+        None => digest.leases.iter().map(|(k, d)| (*k, *d)).collect(),
     };
     for (job_key, deadline) in open {
         let worker = digest.workers.get(&job_key).map(String::as_str);
@@ -30514,7 +30512,7 @@ impl ServerImpl {
             .insert(
                 partition,
                 Arc::new(ReceivedDigest {
-                    leases,
+                    leases: leases.into_iter().collect(),
                     workers: workers.into_iter().collect(),
                     activated_at: activated_at.into_iter().collect(),
                 }),
@@ -30577,7 +30575,7 @@ impl ServerImpl {
                 // Drop the digest once every lease in it has expired: there is
                 // nothing left to recover and we must not pin stale state. A
                 // newer one may have come in meanwhile; the next tick has it.
-                if digest.leases.iter().all(|(_, deadline)| *deadline <= now) {
+                if digest.leases.values().all(|deadline| *deadline <= now) {
                     let mut digests = self.lease_digests.lock().unwrap_or_else(|e| e.into_inner());
                     if digests.get(&p).is_some_and(|d| Arc::ptr_eq(d, &digest)) {
                         digests.remove(&p);

@@ -605,7 +605,7 @@ async fn a_late_digest_never_brings_a_released_lease_back() {
 fn no_lease_table_is_locked_while_a_lease_is_recovered() {
     let released = std::sync::Mutex::new(HashMap::from([(0, crate::ReleasedLeases::default())]));
     let digest = crate::ReceivedDigest {
-        leases: vec![(1, 100), (2, 200)],
+        leases: [(1, 100), (2, 200)].into(),
         workers: HashMap::new(),
         activated_at: HashMap::new(),
     };
@@ -614,7 +614,44 @@ fn no_lease_table_is_locked_while_a_lease_is_recovered() {
         assert!(released.try_lock().is_ok(), "the table is locked");
         recovered.push((job_key, deadline));
     });
-    assert_eq!(recovered, digest.leases);
+    assert_eq!(recovered, [(1, 100), (2, 200)]);
+}
+
+/// One digest can name released and open leases of many jobs. Each job is judged
+/// by its own activation and deadline.
+#[test]
+fn a_digest_recovers_exactly_the_leases_that_were_not_released() {
+    const JOBS: u64 = 4096;
+    let activation = |activated_at| nanobpmn_engine_core::ActivationIdentity {
+        worker: "gone".into(),
+        activated_at,
+        lease_token: None,
+    };
+    let mut released = crate::ReleasedLeases::default();
+    for key in 0..JOBS {
+        match key % 4 {
+            0 => {} // never released
+            1 => assert!(released.add(key, &activation(key + 1), 10)), // another activation
+            _ => assert!(released.add(key, &activation(key), 10)),
+        }
+    }
+    let digest = crate::ReceivedDigest {
+        leases: (0..JOBS).map(|key| (key, 1000 + key)).collect(),
+        workers: (0..JOBS).map(|key| (key, "gone".to_string())).collect(),
+        activated_at: (0..JOBS).map(|key| (key, key)).collect(),
+    };
+    let open: Vec<_> = (0..JOBS)
+        .filter(|key| key % 4 < 2)
+        .map(|key| (key, 1000 + key))
+        .collect();
+    assert_eq!(released.unreleased(&digest), open);
+
+    // Each release is now kept until its own job's deadline in the digest.
+    released.prune(1000 + JOBS / 2);
+    let mut kept: Vec<_> = released.0.into_keys().collect();
+    kept.sort_unstable();
+    let expected: Vec<_> = (JOBS / 2 + 1..JOBS).filter(|key| key % 4 >= 2).collect();
+    assert_eq!(kept, expected);
 }
 
 /// The leader reads an activated job for its worker in a later turn than the
