@@ -4174,6 +4174,143 @@ fn a_command_visits_only_the_teardown_caches_of_its_instance() {
     }
 }
 
+/// What a host does to an engine between two chunks of a teardown.
+type HostWork = fn(&mut Engine, idle: Key, ended: &[Key]);
+
+/// #4799 review: work on other instances between two chunks (an exporter
+/// eviction, a retirement, a cold spill and its rehydration, a rejected
+/// command) leaves the cached plan alone, so the next chunk still reads only
+/// its stage. Dropping it would read the remaining scope on every chunk.
+#[test]
+fn unrelated_work_between_chunks_keeps_the_teardown_plan() {
+    use crate::engine::flow_scope::SCOPE_ENTRIES_READ;
+    let work: [(&str, HostWork); 7] = [
+        ("no-op eviction", |e, _, _| {
+            assert_eq!(e.evict_instances(&[]), 0);
+        }),
+        ("eviction of a live instance", |e, idle, _| {
+            assert_eq!(e.evict_instances(&[idle]), 0);
+        }),
+        ("eviction", |e, _, ended| {
+            assert_eq!(e.evict_instances(&ended[..1]), 1);
+        }),
+        ("retirement", |e, _, ended| {
+            assert_eq!(e.retire_instances(&ended[..1]).len(), 1);
+        }),
+        ("completed sweep", |e, _, ended| {
+            assert_eq!(e.evict_completed(), ended.len());
+        }),
+        ("spill and rehydration", |e, idle, _| {
+            let cold = e.snapshot_instance(idle).unwrap();
+            e.rehydrate_instance(cold);
+        }),
+        ("rejected command", |e, _, _| {
+            e.apply_command(Command::CancelInstance {
+                instance_key: Key::MAX,
+                terminate_suspended: false,
+            })
+            .unwrap_err();
+        }),
+    ];
+    for boundary in [true, false] {
+        for (what, work) in &work {
+            let (mut engine, _) =
+                planned_engine(&[wide_multi_instance_scope(boundary)], 200, true, false);
+            let idle = ProcessBuilder::new("idle")
+                .start_event("start")
+                .user_task("wait")
+                .connect("start", "wait")
+                .build()
+                .unwrap();
+            engine.apply_command(Command::DeployProcess(idle)).unwrap();
+            let before: BTreeSet<Key> = engine.state().instances.keys().copied().collect();
+            for _ in 0..3 {
+                engine
+                    .apply_command(Command::create_instance_with("idle", BTreeMap::new()))
+                    .unwrap();
+            }
+            let created: Vec<Key> = engine
+                .state()
+                .instances
+                .keys()
+                .copied()
+                .filter(|k| !before.contains(k))
+                .collect();
+            let (idle, ended) = created.split_first().unwrap();
+            for instance_key in ended {
+                engine
+                    .apply_command(Command::CancelInstance {
+                        instance_key: *instance_key,
+                        terminate_suspended: false,
+                    })
+                    .unwrap();
+            }
+            engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
+            let key = scope_teardown_keys(&engine)[0];
+            for _ in 0..2 {
+                engine
+                    .apply_command(Command::ContinueFanout { key })
+                    .unwrap();
+            }
+            assert_eq!(engine.scope_plans.len(), 1, "a plan is cached");
+
+            work(&mut engine, *idle, ended);
+
+            assert_eq!(
+                engine.scope_plans.len(),
+                1,
+                "boundary {boundary}: {what} dropped the plan"
+            );
+            engine.assert_scope_plans_consistent();
+            SCOPE_ENTRIES_READ.with(|c| c.set(0));
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            let reads = SCOPE_ENTRIES_READ.with(std::cell::Cell::get);
+            assert!(
+                reads < 100,
+                "boundary {boundary}: the chunk after {what} read {reads} entries"
+            );
+        }
+    }
+}
+
+/// #4799 review: lifting an instance out of hot state, or restoring it,
+/// drops the plans that depend on it: its own, and that of the instance
+/// calling it while it lives.
+#[test]
+fn lifting_an_instance_drops_only_the_plans_that_depend_on_it() {
+    for boundary in [true, false] {
+        for lift_callee in [true, false] {
+            let what = format!("boundary {boundary}, callee {lift_callee}");
+            let defs = [child(), scope_with_calls(boundary)];
+            let (mut engine, _) = planned_engine(&defs, 0, true, false);
+            engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
+            let key = scope_teardown_keys(&engine)[0];
+            assert!(engine.ensure_scope_plan(key), "{what}: something is left");
+            let lifted = engine
+                .state()
+                .instances
+                .values()
+                .find(|i| i.parent_process_instance_key.is_some() == lift_callee)
+                .unwrap()
+                .key;
+
+            let cold = engine.snapshot_instance_unpinned(lifted).unwrap();
+            assert!(engine.scope_plans.is_empty(), "{what}: the lift");
+            if lift_callee {
+                // A plan derived without the callee must not outlive its return.
+                assert!(engine.ensure_scope_plan(key), "{what}: without the callee");
+            }
+            engine.rehydrate_instance(cold);
+            assert!(engine.scope_plans.is_empty(), "{what}: the rehydration");
+
+            continue_all(&mut engine, &mut Vec::new());
+            assert!(engine.state().pending_fanouts.is_empty(), "{what}");
+        }
+    }
+}
+
 /// Members at several depths, a called instance and a leaf each.
 fn scope_with_calls(boundary: bool) -> ProcessDefinition {
     let mut b = ProcessBuilder::new("await-signal")

@@ -16,9 +16,10 @@
 //! journaled nor snapshotted, and it always equals [`ScopePlan::derive`] over
 //! the current state, so a replica that has to derive it afresh emits the
 //! same events. Any change the observer cannot attribute to one element
-//! instance leaving the scope drops the plan, and so does every path that
-//! changes state without an event. Tests compare each plan with a fresh
-//! derivation after every command.
+//! instance leaving the scope drops the plan. A path that changes state
+//! without an event drops the plans it concerns: those of the instances it
+//! moves ([`Engine::forget_scope_plans_on`]), or all of them. Tests compare
+//! each plan with a fresh derivation after every command.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -524,9 +525,25 @@ impl Engine {
         true
     }
 
-    /// Drops every plan: state changed without an event to observe.
+    /// Drops every plan: any of the state may have changed without an event
+    /// to observe.
     pub(super) fn forget_scope_plans(&mut self) {
         self.scope_plans.clear();
+    }
+
+    /// Drops the plans that depend on `instance_key`, which enters or leaves
+    /// hot state without an event: its own, and those of the instance whose
+    /// call activity it answers while it lives. Call it while the instance is
+    /// resident. The plans of every other teardown stay, so an eviction
+    /// between two chunks does not make the next one read its scope again.
+    pub(super) fn forget_scope_plans_on(&mut self, instance_key: Key) {
+        if self.scope_plans.is_empty() {
+            return;
+        }
+        let caller = self.live_call_of(instance_key).map(|(caller, _)| caller);
+        for concerned in std::iter::once(instance_key).chain(caller) {
+            self.scope_plans.update_in(concerned, |_| false);
+        }
     }
 
     /// Makes sure the scope teardown pending for `subscription_key` has a

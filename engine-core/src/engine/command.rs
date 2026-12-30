@@ -276,10 +276,13 @@ impl Engine {
     /// path (production apply and the debugger) so they cannot drift: the
     /// conditional index may have been built or absorbed during the failed
     /// plan, so it is dropped rather than carried into a later
-    /// `ContinueFanout` (#3102).
+    /// `ContinueFanout` (#3102). The scope teardown plans stay (#4799): what
+    /// the failed plan changed, it changed through [`Engine::emit`], which
+    /// keeps them in step.
     pub(super) fn discard_rejected_command_state(&mut self) {
         self.conditional_index = None;
-        self.forget_scope_plans();
+        #[cfg(test)]
+        self.assert_scope_plans_consistent();
     }
 
     pub(super) fn clear_command_scratch(&mut self) {
