@@ -1762,12 +1762,15 @@ pub fn remove_base_copy(dir: &Path) -> io::Result<()> {
         return seglog::fsync_dir(parent_dir_of(dir));
     }
     let marker = dir.join(IN_PROGRESS_NAME);
-    let marked = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&marker)?;
-    sync_file(&marked)?;
+    // The handle closes here: on Windows one still open could keep the deleted
+    // marker's name, and so the directory, in place.
+    sync_file(
+        &fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&marker)?,
+    )?;
     seglog::fsync_dir(dir)?;
     persisted("stale copy marked")?;
     for entry in fs::read_dir(dir)? {
