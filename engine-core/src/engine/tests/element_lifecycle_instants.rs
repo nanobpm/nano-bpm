@@ -207,3 +207,44 @@ fn a_replicated_partition_keeps_ended_elements_until_they_are_projected() {
         );
     }
 }
+
+/// #5018 review: an instance from before definition pinning has key 0, which
+/// means "the latest deployment of its process id". Its ended elements name
+/// that definition; a pinned instance keeps its own.
+#[test]
+fn an_ended_element_names_the_definition_a_legacy_instance_resolves_to() {
+    for legacy in [false, true] {
+        let mut engine = Engine::new();
+        engine.set_raft_applied(1, String::new());
+        let deploy = |engine: &mut Engine, definition| {
+            engine
+                .apply_command_at(Command::DeployProcess(definition), 1)
+                .expect("deploy");
+            engine.state().processes["p"].key
+        };
+        let pinned = deploy(&mut engine, two_tasks());
+        engine
+            .apply_command_at(Command::create_instance("p"), START)
+            .expect("create");
+        let job = engine.activate_jobs("first", "w", 1, 10, START).remove(0);
+        let mut changed = two_tasks();
+        changed.name = Some("changed".into());
+        let latest = deploy(&mut engine, changed);
+        assert_ne!(pinned, latest);
+        if legacy {
+            let instance = engine.state.instances.get_mut(&job.instance_key);
+            instance.expect("live").process_definition_key = 0;
+        }
+        engine.state.ended_elements.clear();
+        engine
+            .apply_command_at(Command::cancel_instance(job.instance_key), CANCELLED)
+            .expect("cancel");
+        let keys: Vec<Key> = engine
+            .state()
+            .ended_elements
+            .iter()
+            .map(|r| r.process_definition_key)
+            .collect();
+        assert_eq!(keys, [if legacy { latest } else { pinned }]);
+    }
+}

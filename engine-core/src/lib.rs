@@ -229,4 +229,4 @@ pub use state::{
     coverage_bound, json_str_len, OversizedUsagePage, UsageBucket, UsageLedger, UsageRecord,
     UsageTotals, COVERAGE_UNKNOWN, USAGE_BUCKET_MS, USAGE_METRICS_CAPABILITY,
 };
-pub use state::{EndedElement, EndedElements, ENDED_ELEMENTS_CAP};
+pub use state::{EndedElement, EndedElements, RaftEntryId, ENDED_ELEMENTS_CAP};

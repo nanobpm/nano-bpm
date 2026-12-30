@@ -11,6 +11,8 @@
 //! by-key reads of a partition this node projects that way are served
 //! locally ([`ServerImpl::projects_promoted_partition`]).
 
+use nanobpmn_engine_core::RaftEntryId;
+
 use crate::*;
 
 impl ServerImpl {
@@ -588,26 +590,33 @@ pub(crate) fn retire_terminal_keys(
 /// The last Raft entry `events` complete, if any.
 pub(crate) fn last_raft_entry<'a>(
     events: impl DoubleEndedIterator<Item = &'a nanobpmn_engine_core::Event>,
-) -> Option<u64> {
+) -> Option<RaftEntryId> {
     events.rev().find_map(|e| match e {
-        nanobpmn_engine_core::Event::RaftEntryApplied { index, .. } => Some(*index),
+        nanobpmn_engine_core::Event::RaftEntryApplied {
+            index, raft_state, ..
+        } => Some(RaftEntryId::new(*index, raft_state)),
         _ => None,
     })
 }
 
-/// Tells partition `partition`'s engine that its Raft entries up to `index` are
+/// Tells partition `partition`'s engine that its Raft entries up to `entry` are
 /// projected, so it drops the ended element instances it kept for a snapshot
-/// (#4957). Fire-and-forget, like the eviction of [`retire_terminal_keys`].
+/// (#4957). Call it after exporting `entry` to `sink`: it is sent once the sink
+/// confirms everything exported so far, which a remote target does later.
+/// Fire-and-forget, like the eviction of [`retire_terminal_keys`].
 pub(crate) fn acknowledge_projected_entry(
-    index: Option<u64>,
+    entry: Option<RaftEntryId>,
+    sink: &dyn ProjectionSink,
     partition: u64,
     engine: &Partitions,
     promoted: Option<&(u64, DeepthiHandle)>,
 ) {
-    if let Some(index) = index
-        && let Some(handle) = eviction_handle(engine, promoted, partition)
+    if let Some(entry) = entry
+        && let Some(handle) = eviction_handle(engine, promoted, partition).cloned()
     {
-        handle.spawn_job(move |journal| journal.elements_projected_through(index));
+        sink.once_acknowledged(Box::new(move || {
+            handle.spawn_job(move |journal| journal.elements_projected(entry));
+        }));
     }
 }
 

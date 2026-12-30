@@ -21,6 +21,8 @@ pub(super) fn record_ended(
     let Some(instance) = state.instances.get(&instance_key) else {
         return;
     };
+    // A legacy instance pins no definition: name the one it resolves to.
+    let process_definition_key = state.migration_source_key(instance);
     let ended = |(element_instance_key, element_id): (Key, &ElementId)| EndedElement {
         instance_key,
         element_instance_key,
@@ -31,7 +33,7 @@ pub(super) fn record_ended(
             .copied()
             .unwrap_or(0),
         process_id: instance.process_id.clone(),
-        process_definition_key: instance.process_definition_key,
+        process_definition_key,
         started_at: instance
             .element_started_at
             .get(&element_instance_key)

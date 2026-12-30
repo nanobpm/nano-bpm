@@ -479,6 +479,20 @@ struct AckState {
     early: std::collections::BTreeMap<u64, (u64, usize)>,
     /// Events acknowledged contiguously but not yet committed (a commit failed).
     uncommitted: usize,
+    /// Callbacks to run once every batch below their sequence number is
+    /// committed, in issue order.
+    waiting: std::collections::VecDeque<(u64, Box<dyn FnOnce() + Send>)>,
+}
+
+impl AckState {
+    /// Takes the callbacks whose batches are all committed.
+    fn take_due(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
+        if self.uncommitted > 0 {
+            return Vec::new();
+        }
+        let due = self.waiting.partition_point(|(seq, _)| *seq <= self.floor);
+        self.waiting.drain(..due).map(|(_, then)| then).collect()
+    }
 }
 
 impl AckTracker {
@@ -507,8 +521,29 @@ impl AckTracker {
         st.next.saturating_sub(st.floor)
     }
 
+    /// Runs `then` once every batch issued so far is acknowledged and
+    /// committed, on the thread that commits the last one.
+    fn once_committed(&self, then: Box<dyn FnOnce() + Send>) {
+        let due = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let next = st.next;
+            st.waiting.push_back((next, then));
+            st.take_due()
+        };
+        due.into_iter().for_each(|then| then());
+    }
+
     fn acknowledge(&self, seq: u64, events: usize) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let due = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.commit_acknowledged(&mut st, seq, events);
+            st.take_due()
+        };
+        // Outside the lock: a callback may use the tracker.
+        due.into_iter().for_each(|then| then());
+    }
+
+    fn commit_acknowledged(&self, st: &mut AckState, seq: u64, events: usize) {
         if seq >= st.floor {
             let mut start = seq;
             let mut end = seq.saturating_add(1);
@@ -962,6 +997,10 @@ impl ProjectionSink for RemoteSink {
         Some(self.watermark.exported_position() as u64)
     }
 
+    fn once_acknowledged(&self, then: Box<dyn FnOnce() + Send>) {
+        self.acks.once_committed(then);
+    }
+
     fn boot_redelivered(&self) {
         self.index.finish_boot();
     }
@@ -1074,6 +1113,10 @@ impl ProjectionSink for TeeSink {
     fn acknowledged_watermark(&self) -> Option<u64> {
         // The local sink owns the watermark; the mirror never moves it.
         self.local.acknowledged_watermark()
+    }
+
+    fn once_acknowledged(&self, then: Box<dyn FnOnce() + Send>) {
+        self.local.once_acknowledged(then)
     }
 
     fn outcome_published(&self) {
@@ -1833,6 +1876,38 @@ mod tests {
         later.ack();
         assert_eq!(*committed.lock().unwrap(), 0);
         assert_eq!(tracker.outstanding(), 2);
+    }
+
+    /// #5018 review: what waits for durable delivery runs once every batch
+    /// issued before it is acknowledged and committed, and not earlier.
+    #[test]
+    fn callbacks_wait_for_every_earlier_batch() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let fail = Arc::new(AtomicBool::new(false));
+        let f = fail.clone();
+        let tracker = AckTracker::new(move |_| {
+            anyhow::ensure!(!f.load(SeqCst), "injected");
+            Ok(())
+        });
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let wait = |name: &'static str| {
+            let ran = ran.clone();
+            tracker.once_committed(Box::new(move || ran.lock().unwrap().push(name)));
+        };
+        wait("idle");
+        assert_eq!(*ran.lock().unwrap(), ["idle"]);
+        let (first, second) = (tracker.issue(1), tracker.issue(1));
+        wait("both");
+        let third = tracker.issue(1);
+        wait("all");
+        second.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle"]);
+        fail.store(true, SeqCst);
+        first.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle"], "not committed");
+        fail.store(false, SeqCst);
+        third.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle", "both", "all"]);
     }
 
     #[test]

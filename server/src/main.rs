@@ -6355,6 +6355,7 @@ fn spawn_exporter(
                 }
                 acknowledge_projected_entry(
                     projected,
+                    store.as_ref(),
                     partition,
                     &engine,
                     promoted_engine.as_ref(),
@@ -6490,8 +6491,12 @@ fn spawn_exporter(
                     if reseed_delta != 0 {
                         apply_inflight(&inflight, inflight_fence.as_deref(), reseed_delta);
                     }
+                    // A remote target gets events only, never this state: its
+                    // elements stay until a later entry is delivered (#4957).
                     acknowledge_projected_entry(
-                        Some(state.ended_elements.applied_index()),
+                        (state.ended_elements.applied_entry())
+                            .filter(|_| projects_synchronously),
+                        store.as_ref(),
                         partition,
                         &engine,
                         promoted_engine.as_ref(),
@@ -6681,6 +6686,7 @@ fn spawn_exporter(
                 );
                 acknowledge_projected_entry(
                     last_raft_entry(refs.iter().copied()),
+                    store.as_ref(),
                     partition,
                     &engine,
                     promoted_engine.as_ref(),

@@ -5066,17 +5066,11 @@ impl Journal {
         }
     }
 
-    /// The exporter projected every Raft entry up to `index`: the element
-    /// instances those ended are in the read model (#4957). Ignored above this
-    /// engine's applied index, which only a log this engine left can name.
-    pub fn elements_projected_through(&mut self, index: u64) {
-        if self
-            .engine
-            .raft_applied()
-            .is_some_and(|(at, _)| index <= *at)
-        {
-            self.engine.ended_elements_projected_through(index);
-        }
+    /// The exporter projected `entry` and every one before it: the element
+    /// instances those ended are in the read model (#4957). Ignored for an entry
+    /// of a log this engine left, whose indices name other entries here.
+    pub fn elements_projected(&mut self, entry: nanobpmn_engine_core::RaftEntryId) {
+        self.engine.ended_elements_projected_entry(entry);
     }
 
     /// The Raft index up to which every instance and element instance ended in
@@ -21507,6 +21501,11 @@ mod tests {
         assert_eq!(got, completed);
     }
 
+    /// The entry [`apply_raft_entry`] applies at `index`.
+    fn entry_id(index: u64) -> nanobpmn_engine_core::RaftEntryId {
+        nanobpmn_engine_core::RaftEntryId::new(index, "")
+    }
+
     /// Runs `command` on `journal` as the Raft entry at `index`.
     fn apply_raft_entry(journal: &mut Journal, index: u64, command: Command) -> Vec<Event> {
         journal.begin_raft_entry();
@@ -21528,7 +21527,7 @@ mod tests {
         apply_raft_entry(journal, 3, Command::cancel_instance(key));
         apply_raft_entry(journal, 4, Command::create_instance("demo"));
         // The elements of the instances are projected, their ends are not.
-        journal.elements_projected_through(4);
+        journal.elements_projected(entry_id(4));
         key
     }
 
@@ -21591,13 +21590,48 @@ mod tests {
         adopted.acknowledge_backfill();
         assert_eq!(kept(&adopted), 0);
 
-        owner.elements_projected_through(9);
+        owner.elements_projected(entry_id(9));
         assert!(kept(&owner) > 0, "an index of another log");
-        owner.elements_projected_through(2);
+        owner.elements_projected(entry_id(2));
         assert_eq!(kept(&owner), 0);
         assert_eq!(owner.projected_through(), Some(3));
         replica.retire_projected(owner.projected_through(), low_water, 100);
         assert_eq!(kept(&replica), 0);
+    }
+
+    /// #5018 review: an acknowledgement the exporter sent for a log this
+    /// journal left says nothing about the entry the new log has at that index,
+    /// whether the log restarted or a snapshot of another log was adopted.
+    #[test]
+    fn a_late_acknowledgement_of_another_log_keeps_ended_elements() {
+        use nanobpmn_engine_core::RaftEntryId;
+        let kept = |j: &Journal| j.engine().state().ended_elements.len();
+        let apply = |j: &mut Journal, log: &str, index, command| {
+            j.begin_raft_entry();
+            let _ = j.apply_command_at(command, 0).expect("applies");
+            let _ = j
+                .commit_raft_entry(index, log.to_string())
+                .expect("commits");
+        };
+        let mut restarted = Journal::in_memory();
+        apply(&mut restarted, "old", 1, Command::DeployProcess(demo()));
+        apply(&mut restarted, "old", 2, Command::DeployProcess(demo()));
+        apply(&mut restarted, "old", 50, Command::create_instance("demo"));
+        apply(&mut restarted, "new", 2, Command::DeployProcess(demo()));
+        let mut adopted = Journal::in_memory();
+        apply(&mut adopted, "old", 2, Command::DeployProcess(demo()));
+        adopted
+            .restore_engine_from_snapshot(restarted.engine_snapshot())
+            .expect("adopts");
+        for (case, mut journal) in [("restarted", restarted), ("adopted", adopted)] {
+            let before = kept(&journal);
+            assert!(before > 0, "{case}");
+            journal.elements_projected(RaftEntryId::new(2, "old"));
+            assert_eq!(kept(&journal), before, "{case}");
+            assert_eq!(journal.projected_through(), Some(1), "{case}");
+            journal.elements_projected(RaftEntryId::new(2, "new"));
+            assert_eq!(kept(&journal), 0, "{case}");
+        }
     }
 
     /// #4517 review: a member that starts projecting after instances ended
@@ -21638,7 +21672,7 @@ mod tests {
                 .find_map(|e| e.instance_key())
                 .unwrap();
             apply_raft_entry(&mut member, 6, Command::cancel_instance(next));
-            member.elements_projected_through(6);
+            member.elements_projected(entry_id(6));
             assert_eq!(member.projected_through(), Some(5), "{case}");
         }
     }
