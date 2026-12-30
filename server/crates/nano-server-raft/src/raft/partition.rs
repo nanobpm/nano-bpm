@@ -63,16 +63,20 @@ impl HeldPartition {
     /// [suspends](RaftPartition::suspend) it when `must_suspend`. That is
     /// asked after the registration: whoever decides later to suspend the
     /// partition's member finds this one registered.
+    ///
+    /// `Err` when its replication could not be released because its core has
+    /// stopped. The dead member stays registered: whether something rebuilds
+    /// it, or the node must refuse to start, is the caller's decision.
     pub async fn publish(
         self,
         register: impl FnOnce(Arc<RaftPartition>),
         must_suspend: impl FnOnce() -> bool,
-    ) -> Arc<RaftPartition> {
+    ) -> Result<Arc<RaftPartition>, String> {
         let part = Arc::new(self.0);
         register(part.clone());
         let suspend = must_suspend();
-        part.open_or_suspend(suspend).await;
-        part
+        part.open_or_suspend(suspend).await?;
+        Ok(part)
     }
 }
 
@@ -622,18 +626,16 @@ impl RaftPartition {
     }
 
     /// Settles a member that has just been registered (#4312): suspends it
-    /// when `suspend`, else opens its replication. A failure is logged: a
-    /// suspended member stays latched, and a released one whose core is gone
-    /// is left to shutdown recovery.
-    pub async fn open_or_suspend(&self, suspend: bool) {
-        let partition = self.partition_id;
-        if suspend {
-            if let Err(e) = self.suspend().await {
-                tracing::error!(partition, "raft: {e} (#4312)");
-            }
-        } else if let Err(e) = self.release_outbound().await {
-            tracing::warn!("raft: releasing partition {partition} replication: {e} (#2241)");
+    /// when `suspend`, else opens its replication. A failed suspension is only
+    /// logged, because the member stays latched. A failed release is returned.
+    pub async fn open_or_suspend(&self, suspend: bool) -> Result<(), String> {
+        if !suspend {
+            return self.release_outbound().await;
         }
+        if let Err(e) = self.suspend().await {
+            tracing::error!(partition = self.partition_id, "raft: {e} (#4312)");
+        }
+        Ok(())
     }
 
     /// Opens a member booted by
@@ -644,7 +646,8 @@ impl RaftPartition {
     /// re-runs its election: a new term rebuilds every replication stream
     /// from scratch, and a target behind the purged prefix is then sent the
     /// snapshot. A non-leader has no streams to reset. No effect on a
-    /// [suspended](Self::suspend) member.
+    /// [suspended](Self::suspend) member. Fails when a held member's core has
+    /// stopped, unless a suspension stopped it.
     pub async fn release_outbound(&self) -> Result<(), String> {
         let was_held = {
             let suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
@@ -653,14 +656,24 @@ impl RaftPartition {
             }
             !self.outbound_open.swap(true, Ordering::SeqCst)
         };
-        if was_held && self.raft.metrics().borrow().current_leader == Some(self.node_id) {
-            self.raft
-                .trigger()
-                .elect()
-                .await
-                .map_err(|e| format!("re-elect after release: {e}"))?;
+        if !was_held {
+            return Ok(());
         }
-        Ok(())
+        let released = if self.is_shutdown() {
+            Err("its raft core has stopped".to_string())
+        } else if self.raft.metrics().borrow().current_leader == Some(self.node_id) {
+            let elected = self.raft.trigger().elect().await;
+            elected.map_err(|e| format!("re-elect after release: {e}"))
+        } else {
+            Ok(())
+        };
+        match released {
+            Err(e) if !self.is_suspended() => Err(format!(
+                "partition {}: cannot release replication: {e}",
+                self.partition_id
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Whether this member may currently send RPCs to its peers.

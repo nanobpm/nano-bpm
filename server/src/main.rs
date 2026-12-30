@@ -25280,7 +25280,8 @@ impl ServerImpl {
                 if let Some(epoch) = promoted.as_ref().and_then(|m| m.epoch_of(p)) {
                     server
                         .resume_promoted_partition(p, epoch, engine, transport.clone())
-                        .await;
+                        .await
+                        .unwrap_or_else(|e| refuse_to_start(&e));
                     continue;
                 }
                 if let Some(entry) = adopted.get(&p) {
@@ -25398,7 +25399,13 @@ impl ServerImpl {
                         {
                             refuse_to_start(&e);
                         }
-                        server.publish_booted_core(p, part).await;
+                        if let Err(e) = server.publish_booted_core(p, part).await {
+                            // Shutdown recovery rebuilds the stopped member. Its replay may
+                            // be incomplete, so bar the GC sweep as for a failed hosting.
+                            tracing::error!("raft: hosting a stopped member: {e} (#2241)");
+                            server.gc_recovery_incomplete.store(true, Ordering::Relaxed);
+                            continue;
+                        }
                         tracing::info!(
                             "raft: node {} hosting a member for partition {p}",
                             topology.node_id
@@ -25506,7 +25513,13 @@ impl ServerImpl {
                     };
                     match hosted {
                         Ok(part) => {
-                            server.publish_booted_core(p, part).await;
+                            if let Err(e) = server.publish_booted_core(p, part).await {
+                                // Shutdown recovery rebuilds the stopped member. Its replay may
+                                // be incomplete, so bar the GC sweep as for a failed hosting.
+                                tracing::error!("raft: hosting a stopped member: {e} (#2241)");
+                                server.gc_recovery_incomplete.store(true, Ordering::Relaxed);
+                                continue;
+                            }
                             tracing::info!(
                                 "raft: node {} hosting owned partition {p} ({})",
                                 topology.node_id,

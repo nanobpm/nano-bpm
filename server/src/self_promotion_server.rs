@@ -1183,7 +1183,10 @@ impl ServerImpl {
                 .await
                 .ok_or_else(|| anyhow::anyhow!("its raft log awaits a repair"))??,
         };
-        let part = self.publish_booted_core(p, part).await;
+        let part = self
+            .publish_booted_core(p, part)
+            .await
+            .map_err(anyhow::Error::msg)?;
         let not_suspended = || {
             anyhow::ensure!(
                 !part.is_suspended(),

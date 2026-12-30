@@ -123,19 +123,20 @@ impl ServerImpl {
 
     /// Resumes the durable lineage of `p` a committed manual observer
     /// promotion formed at `epoch` (#3703), at boot. Skips a partition already
-    /// hosted or superseded by a newer lineage; refuses to start when the
-    /// lineage cannot be resumed.
+    /// hosted or superseded by a newer lineage. `Err` when the lineage cannot
+    /// be resumed: the node must refuse to start, because shutdown recovery
+    /// never rebuilds a promoted observer's lineage.
     pub(crate) async fn resume_promoted_partition(
         &self,
         p: u64,
         epoch: u64,
         engine: DeepthiHandle,
         transport: Arc<dyn crate::raft_net::RaftTransport>,
-    ) {
+    ) -> Result<(), String> {
         let me = u64::from(self.engine.topology().node_id);
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
         if self.raft_registry().get(p).is_some() {
-            return;
+            return Ok(());
         }
         // Revalidate under the rebuild lock (#3703 review): an
         // announcement that adopted a newer lineage after the
@@ -154,29 +155,36 @@ impl ServerImpl {
                  of partition {p} (epoch {epoch}): a newer lineage superseded it",
                 me
             );
-            return;
+            return Ok(());
         }
-        match self
-            .host_promoted_lineage(p, epoch, engine, transport.clone())
-            .await
-        {
-            Ok(part) => {
-                if self.publish_booted_core(p, part).await.is_suspended() {
-                    tracing::warn!(
-                        "observer promotion: node {me} does not resume its promoted \
-                         lineage of partition {p} (epoch {epoch}): a peer's promotion is \
-                         not recorded yet (#4312)"
-                    );
-                    return;
-                }
-                tracing::warn!(
-                    "observer promotion: node {} resumed its promoted lineage of \
-                     partition {p} (epoch {epoch}) as sole voter (#3703)",
-                    me
-                );
-            }
-            Err(e) => refuse_to_start(&e),
+        let part = self
+            .host_promoted_lineage(p, epoch, engine, transport)
+            .await?;
+        self.publish_resumed_lineage(p, epoch, part).await
+    }
+
+    /// Publishes the promoted lineage of `p` that
+    /// [`Self::host_promoted_lineage`] resumed at `epoch`. `Err` when its core
+    /// stopped before its replication was released.
+    pub(crate) async fn publish_resumed_lineage(
+        &self,
+        p: u64,
+        epoch: u64,
+        part: crate::raft::HeldPartition,
+    ) -> Result<(), String> {
+        let me = u64::from(self.engine.topology().node_id);
+        if self.publish_booted_core(p, part).await?.is_suspended() {
+            tracing::warn!(
+                "observer promotion: node {me} does not resume its promoted lineage of \
+                 partition {p} (epoch {epoch}): a peer's promotion is not recorded yet (#4312)"
+            );
+            return Ok(());
         }
+        tracing::warn!(
+            "observer promotion: node {me} resumed its promoted lineage of partition {p} \
+             (epoch {epoch}) as sole voter (#3703)"
+        );
+        Ok(())
     }
 
     /// Publishes a staged observer promotion, all or nothing (#3703, #3772):
@@ -847,12 +855,13 @@ impl ServerImpl {
     ///
     /// The only way to register a [`HeldPartition`](crate::raft::HeldPartition).
     /// The caller checks the returned core for a suspension before it treats
-    /// the partition as led.
+    /// the partition as led. `Err` when the core stopped before its replication
+    /// was released: nothing leads the partition from it.
     pub(crate) async fn publish_booted_core(
         &self,
         p: u64,
         part: crate::raft::HeldPartition,
-    ) -> Arc<crate::raft::RaftPartition> {
+    ) -> Result<Arc<crate::raft::RaftPartition>, String> {
         part.publish(
             |part| self.install_member(part),
             || self.peer_adoption_pending(p),
@@ -1694,7 +1703,9 @@ impl ServerImpl {
         // retirement ([`Self::release_adoption_pin_locked`]).
         self.install_recovered_receiver(p, part.clone(), adopted.epoch, adopted.leader);
         // #4312: a mark the install kept is a newer adoption's.
-        part.open_or_suspend(self.peer_adoption_pending(p)).await;
+        part.open_or_suspend(self.peer_adoption_pending(p))
+            .await
+            .map_err(anyhow::Error::msg)?;
         tracing::warn!(
             "node {me} hosts partition {p} as a receiver of node {}'s lineage (epoch \
              {}) it adopted before the restart; it does not resume its old voting \

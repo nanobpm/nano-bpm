@@ -3231,7 +3231,10 @@ async fn resumed_promoted_lineage_sends_nothing_until_its_requirements_are_latch
 
     let part = hosted.expect("the lineage is hosted");
     assert!(!part.outbound_released(), "held until published");
-    let part = restarted.publish_booted_core(P, part).await;
+    let part = restarted
+        .publish_booted_core(P, part)
+        .await
+        .expect("published");
     assert!(restarted.peers.requires_feature(LC));
     assert!(
         eventually(|| sent
@@ -4331,7 +4334,10 @@ async fn a_core_booted_into_a_pending_adoption_is_suspended() {
         let booted = crate::raft::RaftPartition::bootstrap_member(1, p, engine, transport, None)
             .await
             .expect("booted");
-        let part = node.publish_booted_core(p, booted.into()).await;
+        let part = node
+            .publish_booted_core(p, booted.into())
+            .await
+            .expect("published");
         assert_eq!(part.is_suspended(), pending);
     }
     shutdown_cluster(&nodes, handles).await;
@@ -4434,12 +4440,44 @@ async fn a_legacy_owner_core_replicates_only_once_published() {
         if pending {
             mark_adoption_pending(node, p);
         }
-        let part = node.publish_booted_core(p, part).await;
+        let part = node.publish_booted_core(p, part).await.expect("published");
         assert_eq!(part.is_suspended(), pending);
         assert_eq!(part.outbound_released(), !pending);
         part.raft.shutdown().await.ok();
     }
     shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4312 review: a promoted lineage whose core stops between its validation
+/// and the release of its replication is not resumed. The error reaches boot,
+/// which refuses to start: shutdown recovery never rebuilds a promoted
+/// observer's lineage. Red before the fix: the failed release was only logged,
+/// and the partition was reported as resumed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_lineage_that_stops_before_its_release_is_not_resumed() {
+    const P: u64 = 0;
+    let root = tempfile::tempdir().expect("tempdir");
+    let restarted = restart_with_snapshot_only_requirement(root.path(), P, None).await;
+    let epoch = crate::promoted_lineage::read_marker(root.path())
+        .expect("readable marker")
+        .expect("committed marker")
+        .epoch_of(P)
+        .expect("marked partition");
+    let engine = restarted.replica_engine_for(P).await.expect("engine");
+    let part = restarted
+        .host_promoted_lineage(P, epoch, engine, restarted.raft_transport())
+        .await
+        .expect("the lineage is valid");
+    part.raft.shutdown().await.expect("the core stops");
+
+    let resumed = restarted.publish_resumed_lineage(P, epoch, part).await;
+    assert!(
+        resumed
+            .as_ref()
+            .is_err_and(|e| e.contains("cannot release replication")),
+        "{resumed:?}"
+    );
+    shutdown_members(&restarted).await;
 }
 
 /// Set in the child process that runs the durable boot below: the data

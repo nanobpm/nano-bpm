@@ -14775,6 +14775,32 @@ async fn await_leader_blank_applied(part: &RaftPartition) {
     );
 }
 
+/// #4312 review: publishing a held member whose core has stopped fails, so the
+/// caller cannot report it as hosted. A member a pending adoption suspends
+/// stops on purpose: publishing it succeeds, still closed.
+#[tokio::test]
+async fn publishing_a_stopped_held_member_fails_unless_it_is_suspended() {
+    for suspend in [false, true] {
+        let held = RaftPartition::bootstrap_member_held(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            Arc::new(crate::raft_net::LocalCluster::default()),
+            None,
+        )
+        .await
+        .expect("boot held");
+        held.raft.shutdown().await.expect("the core stops");
+        let mut registered = None;
+        let published = held.publish(|p| registered = Some(p), || suspend).await;
+        let part = registered.expect("registered either way");
+        assert_eq!(published.is_ok(), suspend);
+        assert_eq!(part.is_suspended(), suspend);
+        drop(published);
+        drop(part.retire().await.expect("retires"));
+    }
+}
+
 /// #4312: a suspended member refuses proposals and no release reopens it.
 #[tokio::test]
 async fn no_release_reopens_a_suspended_member() {
