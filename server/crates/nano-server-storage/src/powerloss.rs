@@ -14,7 +14,19 @@
 //!
 //! A barrier the recorder does not see makes its model lose MORE than a real
 //! disk would, so a missing hook shows up as a failing test, never as a
-//! falsely passing one.
+//! falsely passing one. The reverse, a sync the model assumes and SQLite does
+//! not make, could hide a defect: `sqlite_makes_the_syncs_the_model_records`
+//! compares the model with the syncs the bundled SQLite really makes.
+//!
+//! # What the model assumes
+//!
+//! - SQLite's default VFS is its Unix one, built without
+//!   `SQLITE_DISABLE_DIRSYNC`. The first sync of a WAL or rollback journal that
+//!   it opened to create also syncs the directory, and so does a deletion that
+//!   asks for it.
+//! - A rename is atomic: a power loss leaves the old name or the new one.
+//! - The filesystem and the disk honour a sync of a file and of a directory:
+//!   once it returns, those contents or entries survive.
 
 #![allow(
     clippy::unwrap_used,
@@ -102,6 +114,8 @@ struct Disk {
     contents: BTreeMap<u64, Synced>,
     after: Option<String>,
     images: Vec<Image>,
+    /// The completed syncs: the inode, and its path below `root`.
+    syncs: Vec<(u64, PathBuf)>,
     /// Whether syncing the directory fails.
     broken: bool,
 }
@@ -163,6 +177,8 @@ impl Disk {
     fn synced(&mut self, ino: u64) {
         let (tree, paths) = self.listing();
         if let Some(path) = paths.get(&ino) {
+            let name = path.strip_prefix(&self.root).unwrap();
+            self.syncs.push((ino, name.to_owned()));
             self.capture();
             self.sync_node(&tree, path, ino);
             self.capture();
@@ -284,6 +300,7 @@ impl Recorder {
             contents: BTreeMap::new(),
             after: None,
             images: Vec::new(),
+            syncs: Vec::new(),
             broken: false,
         };
         let (tree, paths) = disk.listing();
@@ -313,6 +330,14 @@ impl Recorder {
         disk.capture();
         disk.after = None;
         std::mem::take(&mut disk.images)
+    }
+
+    /// The syncs recorded since the last call, in order: the inode, and its
+    /// path below the watched directory (empty for that directory itself).
+    pub fn take_syncs(&self) -> Vec<(u64, PathBuf)> {
+        let mut disks = disks();
+        let disk = disks.iter_mut().find(|d| d.root == self.root).unwrap();
+        std::mem::take(&mut disk.syncs)
     }
 }
 
@@ -469,6 +494,68 @@ fn synced_path(path: &Path) {
     disks().iter_mut().for_each(|d| d.synced(ino));
 }
 
+/// Observes the syncs this process really makes. SQLite calls `fsync` directly,
+/// not through its table of replaceable system calls, so this test binary
+/// defines the function itself and forwards to libc's.
+#[cfg(test)]
+mod native_syncs {
+    use std::cell::RefCell;
+    use std::ffi::{CStr, c_int};
+    use std::fs::File;
+    use std::mem::ManuallyDrop;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    thread_local! {
+        /// The inodes this thread synced, while [`observe`] runs.
+        static SEEN: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` and returns the inode of each sync this thread made in it.
+    pub fn observe(f: impl FnOnce()) -> Vec<u64> {
+        SEEN.set(Some(Vec::new()));
+        f();
+        SEEN.take().unwrap()
+    }
+
+    /// # Safety
+    /// `name` must name a libc function of type `int (int fd)`.
+    unsafe fn forward(name: &CStr, fd: c_int) -> c_int {
+        // SAFETY: the caller's contract; `RTLD_NEXT` skips the definitions below.
+        let rc = unsafe {
+            let real = libc::dlsym(libc::RTLD_NEXT, name.as_ptr());
+            assert!(!real.is_null(), "libc has no {name:?}");
+            std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(c_int) -> c_int>(real)(fd)
+        };
+        if rc == 0 {
+            // A thread that is shutting down has no observer left.
+            let _ = SEEN.try_with(|seen| {
+                if let Some(seen) = seen.borrow_mut().as_mut() {
+                    // SAFETY: the sync succeeded, so `fd` is open; it stays the
+                    // caller's, as the `File` is never dropped.
+                    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+                    seen.push(file.metadata().unwrap().ino());
+                }
+            });
+        }
+        rc
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn fsync(fd: c_int) -> c_int {
+        // SAFETY: the name and type of this function.
+        unsafe { forward(c"fsync", fd) }
+    }
+
+    /// What SQLite calls when it is built with `HAVE_FDATASYNC`.
+    #[cfg(not(target_vendor = "apple"))]
+    #[unsafe(no_mangle)]
+    extern "C" fn fdatasync(fd: c_int) -> c_int {
+        // SAFETY: the name and type of this function.
+        unsafe { forward(c"fdatasync", fd) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -616,6 +703,50 @@ mod tests {
         assert_eq!(survivors("FULL"), 1);
         assert_eq!(survivors("NORMAL"), 1);
         assert_eq!(survivors("FULL"), 3);
+        drop(db);
+        drop(recorder);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The model infers SQLite's directory syncs from open flags. Here they are
+    /// compared with the ones it makes, in order: creating a WAL or a rollback
+    /// journal, reusing it, and deleting it.
+    #[test]
+    fn sqlite_makes_the_syncs_the_model_records() {
+        // SAFETY: a NUL-terminated option name.
+        let disabled = unsafe { ffi::sqlite3_compileoption_used(c"DISABLE_DIRSYNC".as_ptr()) };
+        assert_eq!(disabled, 0, "SQLite is built with SQLITE_DISABLE_DIRSYNC");
+
+        let dir = temp_dir("native");
+        let recorder = Recorder::start(&dir);
+        let db = rusqlite::Connection::open(store_uri(&dir.join("db"))).unwrap();
+        let check = |sql: &str, expected: &[&str]| {
+            let native = native_syncs::observe(|| db.execute_batch(sql).unwrap());
+            let (inodes, names): (Vec<u64>, Vec<PathBuf>) =
+                recorder.take_syncs().into_iter().unzip();
+            assert_eq!(
+                native, inodes,
+                "SQLite's syncs, the model's ({names:?}): {sql}"
+            );
+            let expected: Vec<PathBuf> = expected.iter().map(PathBuf::from).collect();
+            assert_eq!(names, expected, "{sql}");
+        };
+        // The empty name is the directory.
+        check(
+            "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE t (x)",
+            &["db-journal", "", "db-journal", "db"],
+        );
+        check(
+            "PRAGMA synchronous=EXTRA; INSERT INTO t VALUES (1)",
+            &["db-journal", "", "db-journal", "db", ""],
+        );
+        // The switch itself is a write to the database header.
+        check(
+            "PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL",
+            &["db-journal", "", "db-journal", "db"],
+        );
+        check("INSERT INTO t VALUES (2)", &["db-wal", "", "db-wal"]);
+        check("INSERT INTO t VALUES (3)", &["db-wal"]);
         drop(db);
         drop(recorder);
         fs::remove_dir_all(&dir).unwrap();
