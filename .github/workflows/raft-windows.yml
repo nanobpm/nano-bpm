@@ -6,9 +6,10 @@
 # `cargo xwin clippy` (ci.yml) only type-checks the Windows code: it cannot show
 # that NTFS accepts FlushFileBuffers on a directory handle, that FILE_ID_INFO
 # identity works, or that an installed snapshot is read back after a restart.
-# This job runs exactly those tests on a real NTFS volume, and two that create
-# and take over the read model's history files (#4593): NTFS flushes a file only
-# through a handle that may write. It also runs the tests of the layout group's
+# This job runs exactly those tests on a real NTFS volume, and those that create
+# and take over the read model's history files (#4593) or interrupt a hand-off,
+# retention, a rebuild or a retraction (#4899): NTFS flushes a file only through
+# a handle that may write. It also runs the tests of the layout group's
 # store (#4840), whose votes need the same proven directory sync. Nothing else.
 #
 # NOT a required gate (see `optionalChecks` in AGENTS.md). No retries.
@@ -144,6 +145,8 @@ jobs:
             the_loss_of_the_hot_store_at_every_step_of_a_move_with_a_late_change
             a_rebuild_at_every_step_of_a_move
             every_step_of_retention_survives_a_crash_and_a_loss
+            a_rebuild_interrupted_anywhere_is_not_taken_for_an_older_hot_store
+            a_reused_key_does_not_inherit_the_ancestors_of_the_lost_instance
         run: |
           set -euo pipefail
           read -ra names <<<"$TESTS"
