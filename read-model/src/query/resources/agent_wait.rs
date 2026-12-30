@@ -19,6 +19,21 @@ use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
 /// the request on the in-memory matcher path (`server/src/search/agent_wait.rs`).
 const EQ_IN: &[Op] = &[Op::Eq, Op::In];
 
+/// Operators on a NOT NULL agent-instance date (#4476).
+const RANGE: &[Op] = &[Op::Eq, Op::In, Op::Gt, Op::Gte, Op::Lt, Op::Lte];
+
+/// Operators on the nullable completion date (#4476).
+const NULLABLE_RANGE: &[Op] = &[
+    Op::Eq,
+    Op::In,
+    Op::Gt,
+    Op::Gte,
+    Op::Lt,
+    Op::Lte,
+    Op::IsNull,
+    Op::IsNotNull,
+];
+
 /// Agent instances (#3398). Phase 1 reads only these narrow columns through
 /// the `qx_agent_instances_*` indexes; the ~25KB prompt / tool columns are
 /// read for the returned page only.
@@ -96,15 +111,24 @@ pub const AGENT_INSTANCES: ResourceDecl = ResourceDecl {
             name: "creationDate",
             column: "creation_date_ms",
             ty: ColumnType::Integer,
-            ops: &[],
+            ops: RANGE,
             sortable: true,
         },
         FieldDecl {
             name: "lastUpdatedDate",
             column: "last_updated_date_ms",
             ty: ColumnType::Integer,
-            ops: &[],
+            ops: RANGE,
             sortable: true,
+        },
+        // Filter only (#4476): NULL until the agent completes, and a sort
+        // key must be NOT NULL.
+        FieldDecl {
+            name: "completionDate",
+            column: "completion_date_ms",
+            ty: ColumnType::Integer,
+            ops: NULLABLE_RANGE,
+            sortable: false,
         },
     ],
     prefix_guards: &[],
@@ -337,6 +361,44 @@ pub const INDEXES: &[IndexDecl] = &[
         "last_updated_date_ms"
     ),
     agent_desc_index!("qx_agent_instances_element_id_updated_desc", "element_id"; "last_updated_date_ms"),
+    // The date filters × the other date sort (#4476). An equality walks them
+    // in page order; a range reads only its own entries, and sorts those
+    // narrow entries when the page order is not the range's own.
+    agent_index!("qx_agent_instances_completed", "completion_date_ms"),
+    // The completed agents in key order. A `completionDate` floor (`> 0`, or
+    // `$exists: true`) carries no range hint, so it walks the key order;
+    // this one skips the running agents. Any value comparison implies the
+    // partial predicate, so SQLite proves it unaided.
+    IndexDecl {
+        name: "qx_agent_instances_completed_key",
+        table: "agent_instances",
+        columns: &["(agent_instance_key < 0)", "agent_instance_key"],
+        where_clause: Some("completion_date_ms IS NOT NULL"),
+    },
+    agent_index!(
+        "qx_agent_instances_created_updated",
+        "creation_date_ms",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_created_updated_desc", "creation_date_ms"; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_updated_created",
+        "last_updated_date_ms",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_updated_created_desc", "last_updated_date_ms"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_completed_created",
+        "completion_date_ms",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_completed_created_desc", "completion_date_ms"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_completed_updated",
+        "completion_date_ms",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_completed_updated_desc", "completion_date_ms"; "last_updated_date_ms"),
     // The wait-states keyset reader (#3756, #3835): each source's OPEN
     // rows in the full page order `(element_instance_key, (key < 0), key)`
     // (the unsigned key order, so no part of the order is a temp sort),
@@ -364,7 +426,32 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[];
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
+///
+/// A `> 0` floor on a date (#4476) walks the key order up to `LIMIT`, which
+/// is the cheapest plan because every dated row matches. It grows only over
+/// rows dated `0`, and the engine dates every agent from its clock. Agents
+/// with no `completionDate` (NULL) are outside the partial index it walks.
+/// `a_date_floor_does_not_scale_with_history` pins the real case.
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
+    crate::query::cost_scaling::CostGap {
+        resource: "agent_instances",
+        shape: "filter creationDate Gt",
+        reason: "a `> 0` floor walks the key order past rows dated 0, which the engine never writes",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4476",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "agent_instances",
+        shape: "filter lastUpdatedDate Gt",
+        reason: "a `> 0` floor walks the key order past rows dated 0, which the engine never writes",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4476",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "agent_instances",
+        shape: "filter completionDate Gt",
+        reason: "a `> 0` floor walks the key order past rows dated 0, which the engine never writes",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4476",
+    },
+];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
@@ -373,14 +460,26 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 /// and there is one row per agent, not per event.
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "agent_instances",
-    // Every pair of the eight `$eq` filters (#4422 added `elementId`).
-    28,
+    // Every pair of the eight `$eq` filters (#4422 added `elementId`), and
+    // each of them beside `completionDate` (#4476). The other two dates are
+    // served beside every filter by its date-sort index.
+    36,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 
 /// This family's entries of the `$eq` × range cost ratchet (#4577); see
 /// [`Family::eq_range_cost_ratchet`](super::Family::eq_range_cost_ratchet).
-pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[];
+///
+/// Every filter × `creationDate` / `lastUpdatedDate` range is served by that
+/// filter's date-sort index. The ones left are the four `completionDate`
+/// ranges beside each of the ten other `$eq` filters (#4476): such a search
+/// costs the rows matching its more selective side, one row per agent, and
+/// ten more indexes would tax every agent update.
+pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[(
+    "agent_instances",
+    40,
+    "https://github.com/nanobpm/nano-bpm/issues/4657",
+)];
 
 /// The `elementInstanceKeys` association (#4422): one row per
 /// `(element_instance_key, agent_instance_key)` pair of every agent
@@ -623,7 +722,7 @@ mod tests {
     use crate::query::testing::{
         differential_walk, explain_spec, plan_is_page_bounded, plan_scans, spec_matches,
     };
-    use crate::query::{Op, Predicate, QuerySpec, Sort, Value};
+    use crate::query::{Op, Predicate, QuerySpec, Sort, Value, compile};
 
     #[derive(Clone, Debug)]
     struct Row {
@@ -638,6 +737,7 @@ mod tests {
         element: &'static str,
         created: i64,
         updated: i64,
+        completed: Option<i64>,
     }
 
     fn rows() -> Vec<Row> {
@@ -656,6 +756,8 @@ mod tests {
                 element: ["agent", "triage", "review", "plan", "act"][(i % 5) as usize],
                 created: (i * 7) % 11,
                 updated: (i * 5) % 13,
+                // Every third agent is still running.
+                completed: (i % 3 != 0).then_some((i * 3) % 17),
             })
             .collect()
     }
@@ -673,6 +775,7 @@ mod tests {
             "elementId" => Value::Text(r.element.into()),
             "creationDate" => Value::Int(r.created),
             "lastUpdatedDate" => Value::Int(r.updated),
+            "completionDate" => r.completed.map_or(Value::Null, Value::Int),
             other => panic!("undeclared field {other}"),
         }
     }
@@ -687,8 +790,8 @@ mod tests {
                          element_instance_key, element_id, process_instance_key, \
                          root_process_instance_key, process_definition_key, \
                          process_definition_id, tenant_id, status, agent_type, system_prompt, \
-                         creation_date_ms, last_updated_date_ms) \
-                         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'llm', ?, ?, ?)",
+                         creation_date_ms, last_updated_date_ms, completion_date_ms) \
+                         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'llm', ?, ?, ?, ?)",
                         rusqlite::params![
                             r.key,
                             r.def,
@@ -701,7 +804,8 @@ mod tests {
                             r.status,
                             "x".repeat(25_000),
                             r.created,
-                            r.updated
+                            r.updated,
+                            r.completed
                         ],
                     )?;
                 }
@@ -726,14 +830,21 @@ mod tests {
             ("processDefinitionId", vec![txt("a"), txt("b"), txt("z")]),
             ("tenantId", vec![txt("t1"), txt("t3"), txt("zz")]),
             ("elementId", vec![txt("triage"), txt("act"), txt("none")]),
+            // A mid value, a bound below every row and one above (#4476).
+            ("creationDate", vec![int(5), int(-1), int(99)]),
+            ("lastUpdatedDate", vec![int(6), int(-1), int(99)]),
+            ("completionDate", vec![int(7), int(-1), int(99)]),
         ];
         for (field, vals) in samples {
             for op in AGENT_INSTANCES.field(field).unwrap().ops {
                 match op {
-                    Op::Eq => {
+                    Op::Eq | Op::Gt | Op::Gte | Op::Lt | Op::Lte => {
                         for v in vals {
-                            out.push(Predicate::new(*field, Op::Eq, vec![v.clone()]));
+                            out.push(Predicate::new(*field, *op, vec![v.clone()]));
                         }
+                    }
+                    Op::IsNull | Op::IsNotNull => {
+                        out.push(Predicate::new(*field, *op, vec![]));
                     }
                     Op::In => {
                         out.push(Predicate::new(*field, Op::In, vals.clone()));
@@ -847,7 +958,9 @@ mod tests {
                 .unwrap();
             // A filter must seek (#3982: a full index walk is a scan); an
             // unfiltered sort walks its ordering index up to `LIMIT`.
-            if spec.predicates.is_empty() {
+            // So does a floor that admits every (dated) row (#4476): seeking
+            // it would read, then sort, the whole table.
+            if spec.predicates.iter().all(is_floor) {
                 assert!(plan_is_page_bounded(&plan), "{spec:?}: {plan:?}");
             } else {
                 assert!(
@@ -858,6 +971,84 @@ mod tests {
             assert!(
                 plan.iter().any(|l| l.contains("agent_instances USING ")),
                 "{spec:?} reads no declared index: {plan:?}"
+            );
+        }
+    }
+
+    /// A lower bound at or below zero, which every dated row passes.
+    fn is_floor(p: &Predicate) -> bool {
+        p.field.ends_with("Date")
+            && (p.op == Op::IsNotNull
+                || matches!(p.op, Op::Gt | Op::Gte)
+                    && matches!(p.values.as_slice(), [Value::Int(v)] if *v <= 0))
+    }
+
+    /// #4476: a floor every dated row passes reads one page, not the
+    /// history, in key order and under its own date's sort; a
+    /// `completionDate` floor also skips the running agents unread.
+    #[test]
+    fn a_date_floor_does_not_scale_with_history() {
+        let steps = |history: i64, field: &str, running_first: bool| -> Vec<i32> {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    let running = if running_first { history } else { 0 };
+                    for i in 0..(history + 100) {
+                        c.execute(
+                            "INSERT INTO agent_instances (agent_instance_key, \
+                             agent_definition_key, element_instance_key, element_id, \
+                             process_instance_key, root_process_instance_key, \
+                             process_definition_key, process_definition_id, tenant_id, status, \
+                             agent_type, system_prompt, creation_date_ms, last_updated_date_ms, \
+                             completion_date_ms) \
+                             VALUES (?1, 1, 1, 'e', 1, 1, 1, 'p', 't', 'IDLE', 'llm', '', ?2, ?2, ?3)",
+                            rusqlite::params![i + 1, 1_000 + i, (i >= running).then_some(1_000 + i)],
+                        )?;
+                    }
+                    let sortable = AGENT_INSTANCES.field(field).unwrap().sortable;
+                    let mut out = Vec::new();
+                    for (op, values) in [
+                        (Op::Gt, vec![Value::Int(0)]),
+                        (Op::Gte, vec![Value::Int(0)]),
+                        (Op::Gt, vec![Value::Int(-1)]),
+                        (Op::IsNotNull, vec![]),
+                    ] {
+                        if !AGENT_INSTANCES.field(field).unwrap().ops.contains(&op) {
+                            continue;
+                        }
+                        for sort in [None, sortable.then_some(field)] {
+                            let spec = QuerySpec {
+                                predicates: vec![Predicate::new(field, op, values.clone())],
+                                sort: sort
+                                    .map(|f| Sort { field: f.into(), descending: true })
+                                    .into_iter()
+                                    .collect(),
+                                limit: 50,
+                                ..QuerySpec::default()
+                            };
+                            let q = compile(&AGENT_INSTANCES, &spec, None, spec.limit + 1).unwrap();
+                            let mut stmt = c.prepare(&q.sql)?;
+                            let mut rows =
+                                stmt.query(rusqlite::params_from_iter(q.params.iter()))?;
+                            while rows.next()?.is_some() {}
+                            drop(rows);
+                            out.push(stmt.get_status(rusqlite::StatementStatus::VmStep));
+                        }
+                    }
+                    Ok(out)
+                })
+                .unwrap()
+        };
+        for (field, running_first) in [
+            ("creationDate", false),
+            ("lastUpdatedDate", false),
+            ("completionDate", false),
+            ("completionDate", true),
+        ] {
+            assert_eq!(
+                steps(200, field, running_first),
+                steps(3_000, field, running_first),
+                "{field} floor (running agents first: {running_first})"
             );
         }
     }
@@ -879,7 +1070,7 @@ mod tests {
                     )
             })
             .collect();
-        assert_eq!(new.len(), 34, "{new:?}");
+        assert_eq!(new.len(), 42, "{new:?}");
         let (store, dir) = super::super::tests::reopen_without_indexes("3887", &new);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();

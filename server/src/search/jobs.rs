@@ -360,19 +360,19 @@ pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
     }
     // `creationTime` is stored NOT NULL, `0` meaning absent.
     push_time(
-        &mut out,
+        &mut out.predicates,
         "creationTime",
         f.creation_time.as_ref(),
         Absent::Zero,
     );
     push_time(
-        &mut out,
+        &mut out.predicates,
         "lastUpdateTime",
         f.last_update_time.as_ref(),
         Absent::Null,
     );
     push_time(
-        &mut out,
+        &mut out.predicates,
         "endTime",
         f.end_time.as_ref(),
         Absent::Sentinel(END_TIME_ABSENT),
@@ -387,7 +387,9 @@ pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
             out.predicates
                 .push(Predicate::new("deadline", Op::IsNull, Vec::new()))
         }
-        Some(types::Nullable::Present(d)) => push_time(&mut out, "deadline", Some(d), Absent::Null),
+        Some(types::Nullable::Present(d)) => {
+            push_time(&mut out.predicates, "deadline", Some(d), Absent::Null)
+        }
     }
     cap_bind_params(&mut out, MAX_FILTER_PARAMS);
     Some(out)
@@ -561,7 +563,7 @@ fn push_like_prefix(out: &mut JobPushdown, field: &str, like: Option<&str>) {
 
 /// How a time field's column reads an absent value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Absent {
+pub(crate) enum Absent {
     /// NULL: a value operator already fails it.
     Null,
     /// `0` (NOT NULL, the matcher's `creationTime`): present is `> 0`.
@@ -569,6 +571,9 @@ enum Absent {
     /// A negative sentinel below every (clamped, non-negative) present
     /// value (`endTime`, #4577): present is `>= 0`.
     Sentinel(i64),
+    /// The field is never absent (NOT NULL, always written): every row is
+    /// present, so `$exists: true` adds no term.
+    Never,
 }
 
 /// Pushes a date-time filter on `field` exactly as `match_date_time_ms`
@@ -576,8 +581,8 @@ enum Absent {
 /// value). A column that reads absent as a value ([`Absent::Zero`],
 /// [`Absent::Sentinel`]) has every value operator also require presence,
 /// and `$exists` reads `= absent` / presence; otherwise absent is NULL.
-fn push_time(
-    out: &mut JobPushdown,
+pub(crate) fn push_time(
+    out: &mut Vec<Predicate>,
     field: &str,
     prop: Option<&models::DateTimeFilterProperty>,
     absent: Absent,
@@ -617,6 +622,7 @@ fn push_time(
         Absent::Zero => out.push(Predicate::new(field, Op::Gt, vec![Value::Int(0)])),
         Absent::Sentinel(_) => out.push(Predicate::new(field, Op::Gte, vec![Value::Int(0)])),
         Absent::Null => out.push(Predicate::new(field, Op::IsNotNull, Vec::new())),
+        Absent::Never => {}
     };
     match (exists, absent) {
         (Some(true), _) => present(&mut preds),
@@ -627,6 +633,8 @@ fn push_time(
             preds.push(Predicate::new(field, Op::Eq, vec![Value::Int(v)]))
         }
         (Some(false), Absent::Null) => preds.push(Predicate::new(field, Op::IsNull, Vec::new())),
+        // An empty `IN` matches no row.
+        (Some(false), Absent::Never) => preds.push(Predicate::new(field, Op::In, Vec::new())),
         (None, _) => {}
     }
     // A NULL already fails every value operator; a stored absent value
@@ -634,7 +642,7 @@ fn push_time(
     if valued && absent != Absent::Null {
         present(&mut preds);
     }
-    out.predicates.extend(preds);
+    out.extend(preds);
 }
 
 /// Filter values one job search binds as SQL parameters, leaving ample room
