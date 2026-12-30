@@ -45,6 +45,25 @@ impl Member {
         let all: Vec<&str> = text.lines().collect();
         all[all.len().saturating_sub(lines)..].join("\n")
     }
+
+    /// Why the member stopped, if it exited: its status, and the last panic in
+    /// its log without the backtrace, which can fill the whole log tail.
+    fn exit_reason(&self) -> Option<String> {
+        let status = self.guard.as_ref()?.exited()?;
+        let text = std::fs::read_to_string(self.log_path()).unwrap_or_default();
+        let panic = last_panic(&text).map_or(String::new(), |p| format!(": {p}"));
+        Some(format!("exited ({status}){panic}"))
+    }
+}
+
+/// The last panic message in `log`: its `panicked at` line up to the backtrace.
+pub fn last_panic(log: &str) -> Option<String> {
+    let lines: Vec<&str> = log.lines().collect();
+    let start = lines.iter().rposition(|l| l.contains("panicked at"))?;
+    let message = lines[start..].iter().take_while(|l| {
+        !l.is_empty() && !l.starts_with("stack backtrace:") && !l.starts_with("note: ")
+    });
+    Some(message.copied().collect::<Vec<_>>().join("\n"))
 }
 
 pub struct Cluster {
@@ -62,11 +81,10 @@ impl Drop for Cluster {
         if !std::thread::panicking() {
             return;
         }
-        for (id, m) in self.members.iter_mut().enumerate() {
-            let state = match m.guard.as_mut().map(|g| g.exited()) {
+        for (id, m) in self.members.iter().enumerate() {
+            let state = match &m.guard {
                 None => "stopped".to_string(),
-                Some(None) => "running".to_string(),
-                Some(Some(status)) => format!("exited ({status})"),
+                Some(_) => m.exit_reason().unwrap_or_else(|| "running".to_string()),
             };
             eprintln!("--- node {id} ({state}), stderr tail:\n{}", m.log_tail(40));
         }
@@ -238,15 +256,11 @@ impl Cluster {
             .collect()
     }
 
-    pub fn assert_running(&mut self) {
-        for (id, m) in self.members.iter_mut().enumerate() {
-            if let Some(guard) = m.guard.as_mut()
-                && let Some(status) = guard.exited()
-            {
-                panic!(
-                    "node {id} exited unexpectedly ({status}); stderr tail:\n{}",
-                    m.log_tail(80)
-                );
+    /// Fails if a started member has exited by itself.
+    pub fn assert_running(&self) {
+        for (id, m) in self.members.iter().enumerate() {
+            if let Some(reason) = m.exit_reason() {
+                panic!("node {id} {reason}\nstderr tail:\n{}", m.log_tail(80));
             }
         }
     }
@@ -279,11 +293,13 @@ impl Cluster {
     }
 
     /// Every running member answers and agrees on a RUNNING leader for every
-    /// partition. Returns the agreed leader view.
+    /// partition. Returns the agreed leader view. Fails at once if a started
+    /// member has exited: it cannot answer any more.
     pub fn wait_converged(&self, what: &str) -> Vec<i64> {
         let running = self.running();
         let mut agreed = Vec::new();
         wait_for(what, Duration::from_secs(90), || {
+            self.assert_running();
             let views: Option<Vec<_>> = running.iter().map(|&id| self.leaders(id)).collect();
             let Some(v) = views else { return false };
             let ok = v[0]

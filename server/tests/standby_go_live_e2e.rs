@@ -405,7 +405,7 @@ impl Node {
         while ends && self.child.is_some() && !self.has_exited() && started.elapsed() < wait {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let state = match self.child.as_mut().map(ServerGuard::exited) {
+        let state = match self.child.as_ref().map(ServerGuard::exited) {
             None => "killed by the test".to_string(),
             Some(None) => "still running".to_string(),
             Some(Some(status)) => format!("ended with {status}"),
@@ -802,7 +802,7 @@ fn is_fenced(port: u16) {
 
 /// The server does not start on `dir`, and says why.
 fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
-    let mut child = Node::spawn(dir, env);
+    let child = Node::spawn(dir, env);
     until("the server refuses to start", || child.exited().is_some());
     assert_eq!(child.exited().unwrap().code(), Some(2));
 }
@@ -1173,7 +1173,7 @@ fn two_nodes_never_share_an_archive() {
     std::fs::create_dir_all(&one).unwrap();
     std::fs::create_dir_all(&two).unwrap();
     let first = Node::boot(&one, &env);
-    let mut second = Node::spawn(&two, &env);
+    let second = Node::spawn(&two, &env);
     until("the second node refuses to start", || {
         second.exited().is_some()
     });
@@ -1353,7 +1353,7 @@ fn a_fence_that_cannot_be_synced_is_not_proven() {
     let acked = create_n(source.port, 5);
     pair.attach();
     let args = ["--new-leader", LEADER, "--ready-ms", "50"];
-    let mut go_live = ServerGuard::new(
+    let go_live = ServerGuard::new(
         pair.command("go-live", &args, &[])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1362,7 +1362,7 @@ fn a_fence_that_cannot_be_synced_is_not_proven() {
     );
     source.died();
     let internal = format!("127.0.0.1:{}", pair.internal);
-    let mut restarted = Node::spawn(
+    let restarted = Node::spawn(
         &pair.source_dir(),
         &[
             ("NANOBPMN_STANDBY_SOURCE", "1"),

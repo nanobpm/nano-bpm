@@ -211,9 +211,9 @@ impl Cluster {
             .collect()
     }
 
-    fn assert_running(&mut self) {
-        for (id, m) in self.members.iter_mut().enumerate() {
-            if let Some(guard) = m.guard.as_mut() {
+    fn assert_running(&self) {
+        for (id, m) in self.members.iter().enumerate() {
+            if let Some(guard) = &m.guard {
                 assert!(guard.exited().is_none(), "node {id} exited unexpectedly");
             }
         }
@@ -345,6 +345,7 @@ fn hosted_raft_views(port: u16) -> Option<Vec<Option<RaftView>>> {
 fn wait_leaders(c: &Cluster, leader: Option<usize>, what: &str, limit: Duration) -> Vec<usize> {
     let mut out = Vec::new();
     wait_for(what, limit, || {
+        c.assert_running();
         let views: Option<Vec<_>> = c
             .running()
             .iter()
