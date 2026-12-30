@@ -18,7 +18,7 @@ const HELD: Duration = Duration::from_secs(5);
 /// How long to wait for something that must happen. Only a hang reaches it: a
 /// debug build needs seconds of CPU for one large command, and the tests share
 /// the CPUs, so no shorter time tells a slow host from a defect (#5049).
-const PATIENCE: Duration = Duration::from_secs(120);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The members whose traffic is dropped, in both directions.
 type Isolated = Arc<Mutex<BTreeSet<NodeId>>>;
@@ -357,6 +357,24 @@ impl Group {
         self.stop().await;
     }
 
+    async fn assert_committed(
+        &self,
+        proposal: tokio::task::JoinHandle<anyhow::Result<Arc<Vec<Event>>>>,
+    ) {
+        if let Err(e) = proposal.await.expect("join") {
+            panic!("members 0 and 2 commit: {e}\n{}", self.history);
+        }
+    }
+
+    /// Prepares [`Self::assert_queued_ticks_start_no_election`]: no follower may
+    /// elect before that, since a starved one can miss the leader's heartbeats
+    /// for longer than its election timeout.
+    fn only_queued_ticks_may_elect(&self) {
+        for follower in &self.parts[1..] {
+            follower.raft.runtime_config().elect(false);
+        }
+    }
+
     /// Member 1, cut off, is about to finish an I/O its core has waited for since
     /// before the last ticks: `finish` ends it, and `finished` tells when it has.
     /// The ticks that queued up meanwhile must not make it campaign.
@@ -369,9 +387,10 @@ impl Group {
         finish: impl FnOnce(),
         finished: impl Fn(&RaftPartition) -> bool,
     ) {
-        let index = last_index(&self.parts[0]);
         let member = Arc::clone(&self.parts[1]);
         member.raft.runtime_config().tick(false);
+        // Its core is busy, so this is for the queued ticks.
+        member.raft.runtime_config().elect(true);
         self.history.note("the I/O of member 1 may finish");
         finish();
         self.wait_for(|| finished(&member), "the I/O of member 1 finished")
@@ -381,7 +400,11 @@ impl Group {
         tokio::time::sleep(Duration::from_millis(200)).await;
         self.assert_leader_kept("right after the I/O of member 1");
         self.cluster.register(0, 1, member.raft.clone());
-        self.wait_for(|| applied_index(&member) >= index, "member 1 applies")
+        // An entry member 1 lacks: once it applies that, it heard the leader.
+        let write = self.propose(0, deploy_named("reconnected"));
+        self.assert_committed(write).await;
+        let index = last_index(&self.parts[0]);
+        self.wait_for(|| applied_index(&member) >= index, "member 1 catches up")
             .await;
         member.raft.runtime_config().tick(true);
         self.assert_converges(index).await;
@@ -440,16 +463,14 @@ async fn a_leader_keeps_its_leadership_during_its_own_large_append() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_never_campaigns_after_its_own_large_append() {
     let group = boot_group("4711-follower").await;
-    // Only member 1 is under test: a starved member 2 may miss heartbeats.
-    group.parts[2].raft.runtime_config().elect(false);
+    group.only_queued_ticks_may_elect();
     let gate = append_gate::close(&group.dirs[1]);
     let proposal = group.propose(0, large_command());
     group.wait_for(|| gate.reached(), "append started").await;
     // Whatever the leader sends from here on is still in transit when the
     // append finishes, so a tick is the first thing the follower handles.
     group.cluster.unregister(0, 1);
-    let committed = proposal.await.expect("join");
-    committed.expect("the other two members commit it");
+    group.assert_committed(proposal).await;
 
     tokio::time::sleep(HELD).await;
     group.assert_leader_kept("while the follower appends");
@@ -464,11 +485,10 @@ async fn a_follower_never_campaigns_after_its_own_large_append() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_never_campaigns_after_reading_a_large_entry_to_apply() {
     let group = boot_group("5049-apply").await;
-    group.parts[2].raft.runtime_config().elect(false);
+    group.only_queued_ticks_may_elect();
     let reads = append_gate::hold_reads(&group.dirs[1]);
     let proposal = group.propose(0, large_command());
-    let committed = proposal.await.expect("join");
-    committed.expect("the other two members commit it");
+    group.assert_committed(proposal).await;
     group.wait_for(|| reads.waiting() == 1, "read held").await;
     group.cluster.unregister(0, 1);
 
