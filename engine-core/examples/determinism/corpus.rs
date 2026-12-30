@@ -122,6 +122,8 @@ impl Gen {
         engine.set_boundary_canceling_listeners(runtime.event_gateway_runtime());
         // #4663: and resolves job priorities as Camunda does.
         engine.set_camunda_job_priority(runtime.event_gateway_runtime());
+        // #4906: and element lifecycle instants.
+        engine.set_element_lifecycle_instants(runtime.event_gateway_runtime());
         Self {
             engine,
             now: T0,

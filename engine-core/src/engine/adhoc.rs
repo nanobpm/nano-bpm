@@ -188,6 +188,7 @@ impl Engine {
                     instance_key,
                     element_instance_key: inner,
                     element_id: inner_element_id,
+                    ended_at: 0,
                 });
             }
         }
@@ -503,6 +504,7 @@ impl Engine {
                     instance_key,
                     element_instance_key: inner_key,
                     element_id: inner_element_id,
+                    ended_at: 0,
                 },
             ],
             None => Vec::new(),
@@ -1540,6 +1542,7 @@ impl Engine {
                 instance_key,
                 element_instance_key: child_eik,
                 element_id: tool_element_id.to_string(),
+                ended_at: 0,
             },
         ];
         if self.is_multi_instance_body(instance_key, child_eik) {
@@ -2574,6 +2577,7 @@ impl Engine {
                 instance_key,
                 element_instance_key,
                 element_id: element_id.to_string(),
+                ended_at: 0,
             },
         ];
         // The spawned paths join the active set IN THIS STEP's batch (activated
@@ -4312,6 +4316,7 @@ impl Engine {
             instance_key,
             element_instance_key: container_key,
             element_id: element_id.clone(),
+            ended_at: 0,
         });
         events.push(Event::AdHocCompleted {
             instance_key,
@@ -4766,6 +4771,7 @@ impl Engine {
                 instance_key,
                 element_instance_key: container_key,
                 element_id: element_id.clone(),
+                ended_at: 0,
             },
             Event::AdHocCompleted {
                 instance_key,
@@ -5153,6 +5159,7 @@ fn adhoc_tool_activation_events(
             element_id: id.clone(),
             scope,
             race: None,
+            started_at: 0,
         });
         events.push(Event::ElementActivated {
             instance_key,

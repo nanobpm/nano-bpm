@@ -872,6 +872,7 @@ mod tests {
             gateway_subscriptions: BTreeMap::new(),
             gateway_triggers: BTreeMap::new(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: BTreeMap::new(),

@@ -1051,6 +1051,14 @@ pub struct ProcessInstance {
     /// drained (all its inner tokens consumed) and to terminate a scope when an
     /// error boundary interrupts it.
     pub scopes: BTreeMap<Key, Key>,
+    /// When each active element instance started, as its `ElementActivating`
+    /// recorded it (#4906): a read model seeded from a snapshot reports the
+    /// real `startDate`. An element whose record carries no instant is absent.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub element_started_at: BTreeMap<Key, u64>,
     /// Process variables (used by exclusive-gateway conditions). Shared via `Arc`
     /// so activating a job (which snapshots the instance's variables) is a cheap
     /// refcount bump rather than a deep clone of the (up to 50 KB) decoded value

@@ -3,6 +3,7 @@
 //! activated tool's `#innerInstance`: a completed tool's handler can be
 //! compensated by a throw on its own execution path, or, once the container
 //! completed, by a throw in the enclosing scope.
+use super::adhoc_completion_wait::migrate_host;
 use super::*;
 
 /// `s -> host (ad-hoc) -> next -> undo (compensation throw) -> e`. `adhoc` is
@@ -152,6 +153,7 @@ fn carry_host_settings(from: &Engine, to: &mut Engine) {
     to.adhoc_completion_waits = from.adhoc_completion_waits;
     to.adhoc_terminated_tool_release = from.adhoc_terminated_tool_release;
     to.adhoc_cancelled_end_listeners = from.adhoc_cancelled_end_listeners;
+    to.element_lifecycle_instants = from.element_lifecycle_instants;
     to.event_subprocess_enclosing_compensation = from.event_subprocess_enclosing_compensation;
     to.listener_job_error_rejection = from.listener_job_error_rejection;
     to.activation_budget = from.activation_budget;
@@ -166,6 +168,7 @@ fn a_restart_keeps_the_host_settings() {
     engine.set_adhoc_completion_waits(false);
     engine.set_adhoc_terminated_tool_release(false);
     engine.set_adhoc_cancelled_end_listeners(false);
+    engine.set_element_lifecycle_instants(false);
     engine.set_event_subprocess_enclosing_compensation(false);
     engine.set_listener_job_error_rejection(false);
     engine.set_activation_budget_for_test(7);
@@ -174,6 +177,7 @@ fn a_restart_keeps_the_host_settings() {
     assert!(!engine.adhoc_completion_waits);
     assert!(!engine.adhoc_terminated_tool_release);
     assert!(!engine.adhoc_cancelled_end_listeners);
+    assert!(!engine.element_lifecycle_instants);
     assert!(!engine.event_subprocess_enclosing_compensation);
     assert!(!engine.listener_job_error_rejection);
     assert_eq!(engine.activation_budget, 7);
@@ -1027,6 +1031,77 @@ fn a_container_never_completes_around_a_running_path() {
         .unwrap();
     run.apply(Command::ResolveIncident { incident_key });
     finish_late_b(run, "parked output mapping");
+}
+
+/// The agent ended its loop, but its container's completion is parked on an
+/// incident that is resolved while a late tool runs (#4785). The completion
+/// stays due, also across a replay or restart: the late tool's end completes
+/// the container, and the agent gets no further turn.
+#[test]
+fn a_late_tool_does_not_restart_an_agent_whose_parked_completion_was_retried() {
+    let agent = |extra: &str| {
+        format!(
+            r#"<bpmn:extensionElements><zeebe:taskDefinition type="agent" />{extra}</bpmn:extensionElements>"#
+        )
+    };
+    let collecting = |name: &str| {
+        agent(&format!(
+            r#"<zeebe:adHoc outputCollection="{name}" outputElement="=1" />"#
+        ))
+    };
+    let failing_output = agent(
+        r#"<zeebe:ioMapping><zeebe:output source="=assert(ok, ok != null)" target="x" /></zeebe:ioMapping>"#,
+    );
+    let inner = compensable_task("A") + &compensable_task("B");
+    for missing_collection in [false, true] {
+        // As in a local journal, or in a replicated partition after activation.
+        for replicated in [false, true] {
+            let case = format!("missing_collection={missing_collection}, replicated={replicated}");
+            let host = if missing_collection {
+                collecting("results")
+            } else {
+                failing_output.clone()
+            };
+            let mut run = Run::start(model("p", &host, &inner, ""));
+            if replicated {
+                run.engine.set_adhoc_completion_waits(false);
+                run.engine.set_capability_activation_envelope(vec![
+                    crate::ADHOC_COMPLETION_WAIT_CAPABILITY.into(),
+                ]);
+            }
+            let key = adhoc_key(&run, "host");
+            activate_tool(&mut run, "host", "A");
+            run.complete("A");
+            if missing_collection {
+                // The collected list stays under its old name.
+                migrate_host(&mut run, &collecting("renamed"), &inner, &["A-comp"]);
+            }
+            run.complete("agent");
+            let incidents = run.engine.instance(run.inst).unwrap().incidents.clone();
+            assert_eq!(incidents.len(), 1, "{case}: the completion is parked");
+            activate_tool(&mut run, "host", "B");
+            let (scope_key, name, value) = if missing_collection {
+                (key, "renamed", Value::List(Vec::new()))
+            } else {
+                (run.inst, "ok", Value::Int(1))
+            };
+            run.apply(Command::SetVariables {
+                scope_key,
+                variables: vars(&[(name, value)]),
+                local: true,
+            });
+            run.apply(Command::ResolveIncident {
+                incident_key: incidents[0],
+            });
+            assert!(run.open("next").is_empty(), "{case}: B still runs");
+            run.complete("B");
+            assert!(container_jobs(&run, key).is_empty(), "{case}: no agent job");
+            run.complete("next");
+            run.complete("undo-B");
+            run.complete("undo-A");
+            assert!(run.done(), "{case}");
+        }
+    }
 }
 
 #[test]

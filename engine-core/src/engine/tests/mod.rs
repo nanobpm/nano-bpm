@@ -32,6 +32,7 @@ mod completion_variables;
 mod conditional_start;
 mod config_distribution_mark;
 mod definition_suspension;
+mod element_lifecycle_instants;
 mod element_resource_index;
 mod error_end_event;
 mod esp_error_escalation;

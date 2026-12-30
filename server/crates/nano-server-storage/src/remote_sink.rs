@@ -261,7 +261,7 @@ impl InflightIndex {
                     }
                 }
                 Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } => {
+                | Event::ProcessInstanceTerminated { instance_key, .. } => {
                     if active.remove(instance_key) {
                         inflight_delta -= 1;
                         terminal_keys.push(*instance_key);
@@ -861,7 +861,7 @@ pub fn active_at_watermark(live: &BTreeSet<Key>, tail: &[Event]) -> BTreeSet<Key
                 created_in_tail.insert(*instance_key);
             }
             Event::ProcessInstanceCompleted { instance_key }
-            | Event::ProcessInstanceTerminated { instance_key }
+            | Event::ProcessInstanceTerminated { instance_key, .. }
                 if !created_in_tail.contains(instance_key) =>
             {
                 seed.insert(*instance_key);
@@ -1193,7 +1193,10 @@ mod tests {
     }
 
     fn terminated(key: Key) -> Event {
-        Event::ProcessInstanceTerminated { instance_key: key }
+        Event::ProcessInstanceTerminated {
+            instance_key: key,
+            terminated_at: 0,
+        }
     }
 
     /// The engine's authoritative live set after replaying `journal`.
@@ -1205,7 +1208,7 @@ mod tests {
                     live.insert(*instance_key);
                 }
                 Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } => {
+                | Event::ProcessInstanceTerminated { instance_key, .. } => {
                     live.remove(instance_key);
                 }
                 _ => {}

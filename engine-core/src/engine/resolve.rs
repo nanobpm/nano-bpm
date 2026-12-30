@@ -1045,7 +1045,7 @@ impl Engine {
                 } if *instance_key == root && norm(*k) == scope => return Err(()),
                 E::ParallelJoinReset { instance_key, .. }
                 | E::ProcessInstanceCompleted { instance_key }
-                | E::ProcessInstanceTerminated { instance_key }
+                | E::ProcessInstanceTerminated { instance_key, .. }
                 | E::ProcessInstanceMigrated { instance_key, .. }
                     if *instance_key == root =>
                 {

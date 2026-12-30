@@ -46,6 +46,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        faults::check(path, faults::Op::SyncFile)?;
         crate::durable_fs::sync_file(&f)?;
     }
     step()?;
@@ -102,6 +104,9 @@ pub mod faults {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Op {
+        /// [`super::write_atomic`]: the staged bytes cannot be synced, so
+        /// nothing is renamed.
+        SyncFile,
         /// [`super::write_atomic`]: the rename lands, the directory sync fails.
         SyncAfterRename,
         /// [`crate::basecopy_transfer::write_atomic_proven`] and its siblings: the
