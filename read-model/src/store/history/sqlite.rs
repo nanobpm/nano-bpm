@@ -99,7 +99,7 @@ pub struct SqliteHistory {
 /// `PRAGMA synchronous` for every commit that ownership depends on. The unit
 /// tests stop the process's work, not the machine, so they need no disk sync,
 /// and the exhaustive ones would take an hour with it. Power loss is tested with
-/// the production setting, by `history_power_loss` in `nano-server-storage`.
+/// the production setting, by `history_power_loss_tests` in `nano-server-storage`.
 pub(super) const DURABLE: &str = if cfg!(test) { "OFF" } else { "FULL" };
 
 /// Makes the content of the file at `path` durable. The handle may write:
