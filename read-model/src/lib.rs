@@ -20,6 +20,7 @@
 pub mod audit_log;
 mod backend;
 pub mod digest;
+pub mod dir_sync;
 #[cfg(feature = "native")]
 pub mod history_tracker;
 pub mod hold;

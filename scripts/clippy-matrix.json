@@ -180,6 +180,16 @@
       "why": "the headless (not(feature = \"console\")) build on Windows (#1372), cross-checked via cargo-xwin."
     },
     {
+      "id": "read-model-windows",
+      "job": "server-clippy",
+      "dir": "read-model",
+      "target": "x86_64-pc-windows-msvc",
+      "xwin": true,
+      "scope": "all-targets",
+      "features": [],
+      "why": "the cfg(windows) directory barrier (src/dir_sync.rs, #4593). Clippy never lints path deps, so the server Windows entries do not cover read-model. In server-clippy, the job with cargo-xwin."
+    },
+    {
       "id": "server-runtime-isolated",
       "job": "server-clippy",
       "dir": "server/crates/nano-server-runtime",

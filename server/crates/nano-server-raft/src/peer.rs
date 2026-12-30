@@ -2135,6 +2135,25 @@ impl PeerLink {
         .await
     }
 
+    /// Sends partition `partition`, which the peer owns, what partition `from`
+    /// has for its history (ADR 0075). A 204 means it is durable there.
+    pub async fn history_exchange(
+        &self,
+        partition: u64,
+        from: u64,
+        update: Value,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(fast_forward_timeout(), |corr| {
+            ClientFrame::HistoryExchange {
+                corr,
+                partition,
+                from,
+                update,
+            }
+        })
+        .await
+    }
+
     /// Asks a peer observer which nodes lead or vote in the partitions'
     /// current lineages (#3782), for a manual observer promotion's witness
     /// discovery.
