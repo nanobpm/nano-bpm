@@ -21,7 +21,9 @@
 //! instance must be readable from every member at the end.
 //!
 //! A second harness covers reads by key while a member is down (#4616): every
-//! survivor answers for an instance that ended while its owner was down.
+//! survivor answers for an instance that ended while its owner was down. A
+//! third covers the owner's return (#4919): no member serves an older state
+//! than the one already acknowledged and read.
 
 #![allow(
     clippy::unwrap_used,
@@ -270,6 +272,122 @@ fn rf3_completed_instances_are_readable_on_every_survivor_while_the_owner_is_dow
             matches!(answer, Some((503, _))),
             "survivor {id} answered {answer:?} for a key no survivor holds"
         );
+    }
+    c.assert_running();
+}
+
+/// Reads each instance of `want` once through every running member. Any answer
+/// but its acknowledged state, no response or a retryable 503 fails the test.
+/// Returns whether every read was answered.
+fn read_strictly(c: &Cluster, phase: &str, want: &[(u64, &str)]) -> bool {
+    let mut all = true;
+    for id in c.running() {
+        for (key, state) in want {
+            let path = format!("/v2/process-instances/{key}");
+            match request(c.port(id), "GET", &path, None) {
+                None | Some((503, _)) => all = false,
+                Some((200, body)) => {
+                    let v: serde_json::Value = serde_json::from_str(&body).expect("instance JSON");
+                    assert_eq!(
+                        v["state"], *state,
+                        "{phase}: node {id} served a stale row for instance {key}: {v}"
+                    );
+                }
+                Some(other) => {
+                    panic!("{phase}: node {id} answered {other:?} for instance {key} ({state})")
+                }
+            }
+        }
+    }
+    all
+}
+
+/// #4919: instances suspended while their partition's projecting owner is up
+/// are resumed, and half of them then cancelled, while it is down. Once it is back, its read model
+/// is behind for a while; neither it nor a gateway forwarding to it may serve
+/// one of them as SUSPENDED again.
+#[test]
+fn rf3_returned_owner_never_serves_an_instance_as_suspended_after_it_was_resumed() {
+    const OWNER: usize = 0;
+    const EACH: usize = 6;
+    let mut c = Cluster::new::<NODES>(PARTITIONS, &[]);
+    for id in 0..NODES {
+        c.start(id);
+    }
+    c.wait_converged("the initial cluster to elect leaders");
+    c.deploy(0, "demo", &service_task_bpmn("demo"));
+    wait_creates_accepted(&c, "boot", &mut Vec::new());
+    let mut keys: Vec<u64> = Vec::new();
+    wait_for(
+        "instances on the owner's partition",
+        Duration::from_secs(90),
+        || {
+            let key = c.try_create(1, "demo").ok();
+            keys.extend(key.filter(|&k| partition_of(k) == OWNER));
+            keys.len() >= 2 * EACH
+        },
+    );
+    let command = |c: &Cluster, via: usize, key: u64, command: &str| {
+        wait_for(
+            &format!("{command} of {key} through node {via}"),
+            Duration::from_secs(60),
+            || {
+                let path = format!("/v2/process-instances/{key}/{command}");
+                matches!(
+                    request(c.port(via), "POST", &path, Some("{}")),
+                    Some((204, _))
+                )
+            },
+        );
+    };
+    for &key in &keys {
+        command(&c, 1, key, "suspension");
+    }
+    wait_for(
+        "every member to serve the suspensions",
+        Duration::from_secs(60),
+        || {
+            c.running().into_iter().all(|id| {
+                keys.iter().all(|key| {
+                    let path = format!("/v2/process-instances/{key}");
+                    matches!(request(c.port(id), "GET", &path, None),
+                        Some((200, body)) if body.contains("\"SUSPENDED\""))
+                })
+            })
+        },
+    );
+
+    c.stop(OWNER);
+    c.wait_converged("failover after stopping the owner");
+    let want: Vec<(u64, &str)> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, &key)| {
+            command(&c, 1, key, "resumption");
+            if i % 2 == 0 {
+                return (key, "ACTIVE");
+            }
+            // Only an ACTIVE instance can be cancelled.
+            command(&c, 1, key, "cancellation");
+            (key, "TERMINATED")
+        })
+        .collect();
+    wait_for(
+        "the survivors to serve every change",
+        Duration::from_secs(60),
+        || read_strictly(&c, "owner down", &want),
+    );
+
+    // Read from the moment it is spawned, so its catch-up is observed.
+    c.start(OWNER);
+    wait_for(
+        "every member to serve every change with the owner back",
+        Duration::from_secs(120),
+        || read_strictly(&c, "owner back", &want),
+    );
+    c.wait_converged("leaders after restarting the owner");
+    for _ in 0..10 {
+        read_strictly(&c, "owner caught up", &want);
     }
     c.assert_running();
 }
