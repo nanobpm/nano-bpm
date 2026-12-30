@@ -1124,6 +1124,12 @@ async fn file(
     if let Err(r) = secret_gate(&headers) {
         return r.into_response();
     }
+    offered_file(q).await
+}
+
+/// The answer to an authorized [`file`] request. It waits while a base copy is
+/// written or checked for another attach.
+async fn offered_file(q: FileQuery) -> Response {
     let (Some(outbox), Some(manifest)) = (OUTBOX.get().cloned(), VERIFIED.lock().await.clone())
     else {
         return (
@@ -1282,17 +1288,48 @@ pub(crate) async fn run_cli(args: &[String]) -> Option<i32> {
     }
 }
 
-/// How long a source may send nothing while the standby reads from it
-/// ([`Remote::read`]). Each such answer is small and ready within seconds, so
-/// a source silent for longer is stuck or gone without closing the connection.
+/// How long a source may stay silent before a standby gives up on it (#4895).
+/// A healthy source answers most requests within seconds.
 const SILENCE: Duration = Duration::from_secs(30);
+/// [`SILENCE`] for the event tail: it needs the source's read-model
+/// connection, which a long scan or history deletion can hold for minutes.
+const TAIL_SILENCE: Duration = Duration::from_secs(5 * 60);
+/// [`SILENCE`] for a file of the base copy: the source answers only once it no
+/// longer writes or checks a copy for another attach (it holds [`VERIFIED`]).
+const FILE_SILENCE: Duration = Duration::from_secs(60 * 60);
 
-/// [`SILENCE`], or a short one under the test hook.
-fn silence() -> Duration {
+/// The time `limit` allows, or a short one under the test hook.
+fn silence(limit: Duration) -> Duration {
     if nano_server_storage::handover::hooked("standby-short-silence") {
         return Duration::from_secs(2);
     }
-    SILENCE
+    limit
+}
+
+/// What a standby reads from its source. Each has its own silence limit.
+#[derive(Clone, Copy)]
+enum Resource {
+    File,
+    Tail,
+    Document,
+}
+
+impl Resource {
+    fn path(self) -> &'static str {
+        match self {
+            Self::File => FILE_PATH,
+            Self::Tail => TAIL_PATH,
+            Self::Document => DOCUMENT_PATH,
+        }
+    }
+
+    fn silence_limit(self) -> Duration {
+        match self {
+            Self::File => FILE_SILENCE,
+            Self::Tail => TAIL_SILENCE,
+            Self::Document => SILENCE,
+        }
+    }
 }
 
 /// Why no whole answer came from the source.
@@ -1307,8 +1344,10 @@ fn no_answer(e: &reqwest::Error) -> String {
 #[derive(Clone)]
 struct Remote {
     client: reqwest::Client,
-    /// Gives up on a source that is silent for [`SILENCE`].
-    reader: reqwest::Client,
+    /// One client per [`Resource`], as reqwest limits silence per client.
+    files: reqwest::Client,
+    tail: reqwest::Client,
+    documents: reqwest::Client,
     base: String,
 }
 
@@ -1326,19 +1365,30 @@ impl Remote {
         {
             base = up;
         }
+        let reader = |what: Resource| {
+            builder()
+                .read_timeout(silence(what.silence_limit()))
+                .build()
+                .map_err(|e| e.to_string())
+        };
         Ok(Self {
             client: builder().build().map_err(|e| e.to_string())?,
-            reader: builder()
-                .read_timeout(silence())
-                .build()
-                .map_err(|e| e.to_string())?,
+            files: reader(Resource::File)?,
+            tail: reader(Resource::Tail)?,
+            documents: reader(Resource::Document)?,
             base,
         })
     }
 
-    /// A `GET`, which fails when the source stays silent (#4895).
-    fn read(&self, path: &str) -> reqwest::RequestBuilder {
-        self.authorized(self.reader.get(format!("{}{path}", self.base)))
+    /// A `GET` of `what`, which fails when the source stays silent for longer
+    /// than [`Resource::silence_limit`] (#4895).
+    fn read(&self, what: Resource) -> reqwest::RequestBuilder {
+        let client = match what {
+            Resource::File => &self.files,
+            Resource::Tail => &self.tail,
+            Resource::Document => &self.documents,
+        };
+        self.authorized(client.get(format!("{}{}", self.base, what.path())))
     }
 
     /// A `POST`. It has no time limit of its own: a source is silent while it
@@ -1436,7 +1486,7 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
         .send(
             remote
                 .post(ATTACH_PATH)
-                .timeout(silence())
+                .timeout(silence(SILENCE))
                 .header("content-type", "application/json")
                 .body(body),
         )
@@ -1689,7 +1739,7 @@ fn follow_blocking(
         // base copy's `R`..`B`), so those events are projected too.
         let after = (store.exported_position() as u64).min(own);
         let req = remote
-            .read(TAIL_PATH)
+            .read(Resource::Tail)
             .query(&[("after", after), ("max", TAIL_MAX)])
             .query(&[("journal", journal.as_str())])
             .query(&docs_seq.map(|seq| [("docs_after", seq)]));
@@ -1815,7 +1865,7 @@ fn apply_documents(
         let size = change.put.as_ref().map_or(0, |p| p.bytes);
         while (content.len() as u64) < size {
             let req = remote
-                .read(DOCUMENT_PATH)
+                .read(Resource::Document)
                 .query(&[("seq", change.seq), ("offset", content.len() as u64)])
                 .query(&[("journal", journal)]);
             let chunk = match handle.block_on(remote.send_status(req)) {
@@ -1876,7 +1926,7 @@ impl HttpSource {
     fn chunk(&self, path: &str, offset: u64) -> io::Result<bytes::Bytes> {
         let req = self
             .remote
-            .read(FILE_PATH)
+            .read(Resource::File)
             .query(&[("path", path)])
             .query(&[("offset", offset), ("len", CHUNK_MAX)]);
         self.handle.block_on(self.remote.send(req))
@@ -1940,6 +1990,33 @@ impl Read for ChunkReader {
 mod tests {
     /// #4455 review: an outbox copy is reused only under a live hold this
     /// process installed; a restarted source (no hold) regenerates it.
+    /// A healthy source may be silent for long on these two only: see
+    /// [`TAIL_SILENCE`] and [`FILE_SILENCE`] (#4895).
+    #[test]
+    fn only_the_tail_and_files_may_wait_for_a_busy_source() {
+        assert_eq!(Resource::Document.silence_limit(), SILENCE);
+        assert!(Resource::Tail.silence_limit() >= Duration::from_secs(5 * 60));
+        assert!(Resource::File.silence_limit() >= Duration::from_secs(60 * 60));
+    }
+
+    /// The file route waits while the source writes a base copy for another
+    /// attach, so a pull may not give up on it as on a document (#4895).
+    #[tokio::test(start_paused = true)]
+    async fn a_file_request_waits_out_another_base_copy() {
+        let copying = VERIFIED.lock().await;
+        let answer = offered_file(FileQuery {
+            path: "x".into(),
+            offset: 0,
+            len: None,
+        });
+        tokio::pin!(answer);
+        let given_up = tokio::time::timeout(SILENCE * 2, &mut answer).await;
+        assert!(given_up.is_err(), "it answered during the copy");
+        drop(copying);
+        let limit = Resource::File.silence_limit();
+        assert!(tokio::time::timeout(limit, answer).await.is_ok());
+    }
+
     #[test]
     fn an_outbox_copy_is_reused_only_under_a_live_hold() {
         assert!(!may_reuse_copy(None));

@@ -2,9 +2,11 @@
 //!
 //! `Command::output` waits without a limit, both for the exit and for the
 //! output pipes to close, and drops what was printed when the test runner
-//! kills the test. Here the wait ends with the command and its output so far.
+//! kills the test. Here the wait ends with the command and its output so far,
+//! and with everything the command started.
 //!
-//! Include with `#[path = "support/bounded_command.rs"] mod bounded_command;`.
+//! Include with `#[path = "support/bounded_command.rs"] mod bounded_command;`,
+//! next to `mod common;` and `mod server_guard;`.
 
 use std::io::Read;
 use std::process::{Command, Output, Stdio};
@@ -12,9 +14,12 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long a `standby` command may take. Longer than any wait of its own
-/// under its default settings, and short enough that a test that prepared a
-/// node first reports before the runner kills it at 180 s.
+use crate::common::own_process_group;
+use crate::server_guard::ServerGuard;
+
+/// How long a `standby` command may take against a test's small source. Short
+/// enough that a test that prepared a node first reports before the runner
+/// kills it at 180 s.
 pub const COMMAND_BUDGET: Duration = Duration::from_secs(120);
 
 /// What one pipe delivered so far.
@@ -29,7 +34,7 @@ impl Captured {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&bytes);
         let (reading, end) = channel();
-        // Not joined: a process that inherited the pipe can keep it open.
+        // Not joined: a process that left the command's group can keep it open.
         std::thread::spawn(move || {
             let _reading = reading;
             let mut buf = [0; 8192];
@@ -56,21 +61,25 @@ impl Captured {
     }
 }
 
-/// `command`'s output once it exited and closed its pipes. After `budget` it
-/// is killed, and the error names it, what it still did and what it printed.
+/// `command`'s output once it exited and closed its pipes. After `budget` the
+/// error names it, what it still did and what it printed. In every case its
+/// whole process group is killed before this returns.
 pub fn output_within(command: &mut Command, budget: Duration) -> Result<Output, String> {
     let started = Instant::now();
-    let mut child = command
+    own_process_group(command);
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run {command:?}: {e}"))?;
-    let stdout = Captured::start(child.stdout.take().unwrap());
-    let stderr = Captured::start(child.stderr.take().unwrap());
+    let mut child = ServerGuard::new(child);
+    let stdout = Captured::start(child.child_mut().stdout.take().unwrap());
+    let stderr = Captured::start(child.child_mut().stderr.take().unwrap());
     let left = || budget.saturating_sub(started.elapsed());
+    // Not reaped, so the group is still the command's when it is killed.
     let status = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
+        match child.exited() {
             Some(status) => break Some(status),
             None if left().is_zero() => break None,
             None => std::thread::sleep(Duration::from_millis(10)),
@@ -85,15 +94,12 @@ pub fn output_within(command: &mut Command, budget: Duration) -> Result<Output, 
             });
         }
         Some(status) => format!("ended with {status}, but another process holds its output open"),
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            // What it wrote last may still be in the pipes.
-            let rest = Duration::from_millis(200);
-            let _ = (stdout.closed_within(rest), stderr.closed_within(rest));
-            "still ran and was killed".to_string()
-        }
+        None => "still ran and was killed".to_string(),
     };
+    drop(child);
+    // What was written last may still be in the pipes.
+    let rest = Duration::from_millis(200);
+    let _ = (stdout.closed_within(rest), stderr.closed_within(rest));
     Err(format!(
         "not done within {budget:?}: {command:?}\nit {state}\nits stdout so far:\n{}\n\
          its stderr so far:\n{}",
@@ -141,14 +147,21 @@ mod tests {
     }
 
     /// `Command::output` waits here for as long as the child of the command
-    /// lives.
+    /// lives. That child is killed too.
     #[test]
     fn output_held_open_after_the_exit_is_reported() {
-        let mut command = sh("sleep 20 & echo gone");
+        let mut command = sh("sleep 600 & echo pid=$!; echo gone");
         let started = Instant::now();
         let why = output_within(&mut command, Duration::from_secs(2)).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(15));
         assert!(why.contains("holds its output open"), "{why}");
         assert!(why.contains("gone\n"), "{why}");
+        let pid = why.split_once("\npid=").unwrap().1.lines().next().unwrap();
+        let pid: i32 = pid.parse().unwrap();
+        // SAFETY: signal 0 only checks that the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(started.elapsed() < Duration::from_secs(15), "it still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
