@@ -723,19 +723,31 @@ fn poll_until<T>(give_up: Instant, mut ready: impl FnMut() -> Option<T>) -> Opti
     }
 }
 
-/// Fails when the WAL of any store still pinned grew past `budget`.
-fn check_wals(wals: &[PathBuf], budget: u64) -> io::Result<()> {
+/// The WAL of a pinned store, and its size when the copy pinned the store.
+/// SQLite keeps the file at its largest size, so only growth counts (#4537).
+#[derive(Clone)]
+struct PinnedWal {
+    path: PathBuf,
+    pinned_bytes: u64,
+}
+
+/// Fails when the WAL of any store still pinned grew by more than `budget`.
+fn check_wals(wals: &[PinnedWal], budget: u64) -> io::Result<()> {
     for wal in wals {
-        let wal_bytes = fs::metadata(wal).map_or(0, |m| m.len());
-        if wal_bytes > budget {
+        let grown = file_bytes(&wal.path).saturating_sub(wal.pinned_bytes);
+        if grown > budget {
             return Err(io::Error::other(format!(
-                "base copy aborted: the WAL {} grew to {wal_bytes} bytes while the copy held it, \
+                "base copy aborted: the WAL {} grew by {grown} bytes while the copy held it, \
                  past the budget of {budget} bytes",
-                wal.display()
+                wal.path.display()
             )));
         }
     }
     Ok(())
+}
+
+fn file_bytes(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |m| m.len())
 }
 
 fn wal_path(db: &Path) -> PathBuf {
@@ -745,6 +757,7 @@ fn wal_path(db: &Path) -> PathBuf {
 /// A SQLite store held at one committed state by an open read transaction.
 struct PinnedDb {
     src: PathBuf,
+    wal: PinnedWal,
     conn: Connection,
 }
 
@@ -764,8 +777,17 @@ impl PinnedDb {
             r.get::<_, i64>(0)
         })
         .map_err(to_io)?;
+        // Sample the WAL only once the snapshot is pinned: a checkpoint before
+        // the pin may truncate it, and a baseline taken earlier would then hide
+        // the growth the pin causes.
+        let wal = wal_path(src);
+        let wal = PinnedWal {
+            pinned_bytes: file_bytes(&wal),
+            path: wal,
+        };
         Ok(Self {
             src: src.to_path_buf(),
+            wal,
             conn,
         })
     }
@@ -776,9 +798,9 @@ impl PinnedDb {
     }
 
     /// Writes the pinned state to `dst`, a page batch at a time, aborting when
-    /// the WAL of any still-pinned store (`wals`) grows past `budget` bytes: a
+    /// the WAL of any still-pinned store (`wals`) grows by over `budget` bytes: a
     /// pinned read keeps every later commit in its WAL until it is released.
-    fn backup_to(&self, dst: &Path, budget: u64, wals: &[PathBuf]) -> io::Result<()> {
+    fn backup_to(&self, dst: &Path, budget: u64, wals: &[PinnedWal]) -> io::Result<()> {
         let src = &self.src;
         let to_io = |e: rusqlite::Error| io::Error::other(format!("{}: {e}", src.display()));
         let mut to = Connection::open(dst).map_err(to_io)?;
@@ -1181,7 +1203,7 @@ fn pin_partitions(
         None => active.clone(),
         Some(seg) => {
             let name = seglog::pp_meta_name(seg.start);
-            seglog::read_pp_meta(&shared.dir.join(&name))
+            seglog::read_pp_meta(&shared.dir.join(&name))?
                 .filter(|v| v.len() == cursors.len() && v.iter().sum::<u64>() == seg.start)
                 .ok_or_else(|| {
                     invalid(format!(
@@ -1287,10 +1309,10 @@ fn write(
     // (an early error drops, and so releases, every remaining pin).
     // The full history digest of the pinned snapshot the backup writes. The
     // scan keeps every store pinned, so it checks every WAL as it goes.
-    let wals: Vec<PathBuf> = read_models
+    let wals: Vec<PinnedWal> = read_models
         .iter()
         .chain(&sqlite)
-        .map(|(_, db)| wal_path(&db.src))
+        .map(|(_, db)| db.wal.clone())
         .collect();
     let mut digests = Vec::with_capacity(read_models.len());
     for (_, db) in &mut read_models {
@@ -1863,7 +1885,9 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
     } else {
         // The copied journal knows how many partitions it has, so a manifest
         // that lists fewer (even one that stood at 0) is caught here.
-        let counts = seglog::read_pphead(&dir.join(PPHEAD_NAME)).map(|c| c.len());
+        let counts = seglog::read_pphead(&dir.join(PPHEAD_NAME))
+            .map_err(BaseCopyError::Io)?
+            .map(|c| c.len());
         if counts != Some(manifest.partitions.len()) {
             return Err(BaseCopyError::Corrupt(format!(
                 "the manifest lists {} partitions, {PPHEAD_NAME} holds the counts of {}",

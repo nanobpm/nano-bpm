@@ -36,9 +36,11 @@ Extracted from `ai-agent-chat-with-tools/ai-agent-chat-with-tools.bpmn`:
   `toolCallResults` collection variable (the agent's accumulated memory).
 - **Tools** (inner elements the agent may activate): `serviceTask` LoadUserByID,
   ListUsers, Search_Recipe, Jokes_API, Fetch_URL; `scriptTask` GetDateAndTime,
-  SuperfluxProduct, SendEmail, Handle_Message; `userTask` User_Feedback,
+  SuperfluxProduct, SendEmail; `userTask` User_Feedback,
   AskHumanToSendEmail. These are **pruned by Nano today** (`engine-core/src/bpmn.rs`
   `is_adhoc`) — Tier-1 must retain and activate them.
+- **Event sub-process** `Event_Sub_Process` (body: On_Message, `scriptTask`
+  Handle_Message): armed with the container, not a tool (#4717).
 - **Completion**: neither vendored model (`ai-agent-chat-with-tools`,
   `fraud-detection`) carries an explicit `<completionCondition>` — the agent signals
   completion via the job result (`isCompletionConditionFulfilled` / no further

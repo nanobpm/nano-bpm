@@ -55,8 +55,11 @@ disk (the uncompacted journal), not memory.
 A few things are still held in memory during a hard pause, because they cannot
 be re-read from the journal:
 
-- control markers: projection fences and snapshot-adoption reseeds (one small
-  entry each);
+- control markers: snapshot-adoption reseeds and the projection fences queued
+  just before the pause (one small entry each). No fence is queued during a hard
+  pause: a read or deletion that needs one fails at once with a retryable 503.
+  At any time at most 1024 fences per partition are queued; one more fails the
+  same way;
 - the boot-tail events held after a restart during a hard pause (already in
   memory from recovery);
 - after a snapshot adoption marker inside a pause, every later batch of that

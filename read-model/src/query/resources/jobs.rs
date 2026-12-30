@@ -7,7 +7,7 @@
 //! [`job_on`], and fetches the wide rows of the returned page only.
 //!
 //! Every filterable field is served by an index below (or by the rowid /
-//! `idx_jobs_instance`); every sortable field is a `NOT NULL` column whose
+//! an open-jobs partial index); every sortable field is a `NOT NULL` column whose
 //! SQLite order is the reference `sort_items` order.
 
 use nanobpmn_engine_core::JobState;
@@ -157,6 +157,15 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             column: "has_failed_with_retries_left",
             ty: ColumnType::Integer,
             ops: &[Op::Eq],
+            sortable: false,
+        },
+        // Nullable (#4663): a job that ended before the column existed has no
+        // stored priority, and Camunda excludes it from a priority filter.
+        FieldDecl {
+            name: "priority",
+            column: "priority",
+            ty: ColumnType::Integer,
+            ops: NULLABLE_RANGE,
             sortable: false,
         },
     ],
@@ -315,7 +324,7 @@ pub const INDEXES: &[IndexDecl] = &[
     },
     // Open jobs only (#3978): an open-state search walks these, O(open jobs)
     // whatever the completed history. Partial, so the open-wait readers'
-    // instance-keyed scans keep `idx_jobs_open`.
+    // instance-keyed scans keep `qx_jobs_open_instance`.
     IndexDecl {
         name: "qx_jobs_open_key_order",
         table: "jobs",
@@ -329,6 +338,16 @@ pub const INDEXES: &[IndexDecl] = &[
         table: "jobs",
         columns: &["job_type", "(key < 0)", "key", "state"],
         where_clause: Some(OPEN_WHERE),
+    },
+    // One instance's jobs in a closed state (#4182): what an SLA check reads
+    // next to its open lookup (FAILED, ERROR_THROWN). A job is written here
+    // once, when it closes. It took the slot of `idx_jobs_instance`, a prefix
+    // of `qx_jobs_instance`.
+    IndexDecl {
+        name: "qx_jobs_closed_instance",
+        table: "jobs",
+        columns: &["instance_key", "state", "(key < 0)", "key"],
+        where_clause: Some(CLOSED_WHERE),
     },
     // Closed jobs only, state-leading (#3880): `state = <closed>` seeks its
     // rows in key order.
@@ -389,6 +408,18 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["instance_key", "(key < 0)", "key"],
         where_clause: None,
     },
+    // One instance's open jobs (#4182), what a watchdog polls (REST `CREATED`
+    // is both open states): its closed jobs are never walked, and the cold
+    // twin, always empty, answers without reading the instance's archived
+    // jobs. It replaced the schema's `idx_jobs_open`. The trailing
+    // columns make it covering, also with the `elementId` an SLA check adds:
+    // that is why the planner prefers it over the full `qx_jobs_instance`.
+    IndexDecl {
+        name: "qx_jobs_open_instance",
+        table: "jobs",
+        columns: &["instance_key", "(key < 0)", "key", "state", "element_id"],
+        where_clause: Some(OPEN_WHERE),
+    },
     IndexDecl {
         name: "qx_jobs_element_instance",
         table: "jobs",
@@ -446,6 +477,12 @@ pub const INDEXES: &[IndexDecl] = &[
         name: "qx_jobs_deadline",
         table: "jobs",
         columns: &["deadline_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_priority",
+        table: "jobs",
+        columns: &["priority", "(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {
@@ -880,11 +917,15 @@ pub const ADMITTED_SHAPES: &[crate::query::testing::QueryShape] = &[
 /// under each `$eq` filter (each was the in-memory fallback before, which
 /// loads every match; closed-state searches sorted by `endTime` are served
 /// by the closed-state end indexes, pinned by their own test).
+///
 /// #4657 lowered it to 184: `qx_jobs_type_last_update` serves `type` sorted
 /// by `lastUpdateTime`.
+///
+/// #4663 raised it to 198: `priority` $eq under each of the other sorts, a
+/// full residual scan before.
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    184,
+    198,
     "https://github.com/nanobpm/nano-bpm/issues/3994",
 )];
 
@@ -1031,6 +1072,18 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
     },
     crate::query::cost_scaling::CostGap {
         resource: "jobs",
+        shape: "filter priority Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter priority IsNotNull",
+        reason: "no index seeks the predicate: the page and the count walk every job",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
         shape: "filter errorCode Neq",
         reason: "SQLite cannot seek a negated operator: it walks every index entry",
         issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
@@ -1098,9 +1151,27 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
 /// field's other side, and `hasFailedWithRetriesLeft = 0` with `creationTime`
 /// cannot use the retries-left partial index (it grew before, unmeasured).
 /// #4657 lowered it to 86 with the `$eq` x time composite indexes.
+///
+/// #4663 added 14 with the `priority` filter, a full residual scan before.
+///
+/// #4182 serves the job searches clients send: `type` or
+/// `processInstanceKey` with the open states (REST `CREATED`), and
+/// `processInstanceKey` with a closed state, each also with more filters.
+/// `processInstanceKey` + `state` still counts here: the guard also measures
+/// one open code against the other, which REST cannot ask for (`CREATED` is
+/// both), and a code that does not exist. The `*_do_not_scale_with_*` tests
+/// in `jobs_tests.rs` measure the real shapes. Accepted as residual cost:
+/// - `type` + a closed `state`: no client sends it, and its index would be
+///   written for every job that ever closes.
+/// - any other filter beside `processInstanceKey` or `elementInstanceKey`:
+///   costs that instance's jobs.
+/// - `processDefinitionKey`, `processDefinitionId`, `type` or `elementId`
+///   with each other or with an error, retry or time field: ad-hoc
+///   questions, bounded by the search's row budget.
+/// - pairs of times, deadlines and errors: nobody filters on two of them.
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    86,
+    100,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 
@@ -1116,9 +1187,12 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
 /// `state` with a time is served since #4577, and an index per remaining
 /// `$eq` x time pair would tax every job write, the hottest path, for
 /// filters no client sends.
+///
+/// #4663 raised it from 292 to 372 with the `priority` filter, a full residual
+/// scan before.
 pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    292,
+    372,
     "https://github.com/nanobpm/nano-bpm/issues/4657",
 )];
 

@@ -30,14 +30,26 @@ use nanobpmn_read_model::history_tracker::{
     self, Evictable, HistoryHold, HistoryTracker, live_plan,
 };
 
-use super::handover::{Refusal, conflict, detached, internal, parse, post, without_drain};
+use super::handover::{
+    REQUEST_TIMEOUT, Refusal, conflict, detached, internal, parse, post, post_async, without_drain,
+};
 use super::*;
 
 const HISTORY_PATH: &str = "/standby/v1/handover/history";
 /// How long the source keeps a comparison nobody asks about.
 const LEASE: Duration = Duration::from_secs(60);
+/// How often the standby renews that lease, whatever else it is doing.
+const RENEW: Duration = Duration::from_secs(1);
 /// The most keys one request names.
 const PAGE: usize = 10_000;
+
+/// [`LEASE`], or a short one under the test hook.
+fn lease() -> Duration {
+    if nano_server_storage::handover::hooked("source-short-lease") {
+        return Duration::from_secs(5);
+    }
+    LEASE
+}
 
 /// A read model's history schema, as the two nodes exchange it.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -312,7 +324,7 @@ fn begin() -> Result<(String, Reply), Refusal> {
             hold,
             evicted: HashSet::new(),
         }),
-        until: Instant::now() + LEASE,
+        until: Instant::now() + lease(),
     });
     let reply = Reply::Begun {
         id: id.clone(),
@@ -360,7 +372,7 @@ fn step(request: Request) -> Result<Reply, Refusal> {
             ready: current.ready().map_err(conflict)?,
         },
     };
-    current.until = Instant::now() + LEASE;
+    current.until = Instant::now() + lease();
     Ok(reply)
 }
 
@@ -403,6 +415,36 @@ struct Begun {
     source: SchemaInfo,
     tracker: Option<HistoryTracker>,
     source_ready: bool,
+    _renewal: Renewal,
+}
+
+/// Keeps the source's comparison alive until this is dropped. The rounds alone
+/// do not: one that writes a checkpoint or applies a large batch can take
+/// longer than [`LEASE`].
+struct Renewal(tokio::task::JoinHandle<()>);
+
+impl Renewal {
+    fn start(remote: &Remote, handle: &tokio::runtime::Handle, id: String) -> Self {
+        let remote = remote.clone();
+        Self(handle.spawn(async move {
+            let request = Request::Poll { id };
+            loop {
+                tokio::time::sleep(RENEW).await;
+                let answer = post_async(&remote, HISTORY_PATH, &request, REQUEST_TIMEOUT).await;
+                // The comparison failed or is over, or a drain has taken it.
+                // The rounds report a failure; any other error may pass.
+                if matches!(answer, Err((Some(StatusCode::CONFLICT), _))) {
+                    return;
+                }
+            }
+        }))
+    }
+}
+
+impl Drop for Renewal {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl<'a> Follower<'a> {
@@ -425,7 +467,14 @@ impl<'a> Follower<'a> {
     }
 
     fn ask(&self, request: &Request) -> Result<Reply, String> {
-        let raw = post(self.remote, self.handle, HISTORY_PATH, request).map_err(|(_, e)| e)?;
+        let raw = post(
+            self.remote,
+            self.handle,
+            HISTORY_PATH,
+            request,
+            REQUEST_TIMEOUT,
+        )
+        .map_err(|(_, e)| e)?;
         serde_json::from_slice(&raw).map_err(|e| e.to_string())
     }
 
@@ -448,6 +497,7 @@ impl<'a> Follower<'a> {
                 return Err(unexpected());
             };
             self.begun = Some(Begun {
+                _renewal: Renewal::start(self.remote, self.handle, id.clone()),
                 id,
                 position,
                 source: schema.info(),
@@ -479,7 +529,6 @@ impl<'a> Follower<'a> {
             let hold = HistoryHold::take(Arc::clone(store));
             begun.tracker = Some(track(hold, evicted, &begun.source, &ours)?);
         }
-        // Asked every time: it also keeps the comparison alive.
         let id = begun.id.clone();
         let Reply::Ready { ready } = self.ask(&Request::Poll { id })? else {
             return Err("the source did not say how far its history comparison is".into());

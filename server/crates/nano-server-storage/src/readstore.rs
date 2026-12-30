@@ -162,17 +162,20 @@ pub trait ProjectionSink: Send + Sync {
         false
     }
 
-    /// Caps retained terminal instances at `max_keep`, deleting up to
-    /// `max_delete` of the oldest beyond the cap (0 = unbounded). Returns the
-    /// evicted batch's summary (count, key range, start-time span — #1781). A
-    /// no-op for append-only sinks that don't retain state.
-    fn prune_terminal(
+    /// Advances a sweep that caps retained terminal instances at `max_keep`
+    /// (the oldest beyond the cap are deleted) by ONE small bounded step, and
+    /// returns what the step evicted (count, key range, start-time span;
+    /// #1781). The exporter thread calls it between batches until
+    /// [`RetentionSweep::is_done`](nanobpmn_read_model::RetentionSweep::is_done),
+    /// so a step must never run the whole sweep (#4618). `None` for sinks that
+    /// retain nothing to prune.
+    fn prune_terminal_step(
         &self,
         max_keep: usize,
-        max_delete: usize,
-    ) -> anyhow::Result<nanobpmn_read_model::EvictionSummary> {
-        let _ = (max_keep, max_delete);
-        Ok(nanobpmn_read_model::EvictionSummary::default())
+        sweep: &mut nanobpmn_read_model::RetentionSweep,
+    ) -> anyhow::Result<Option<nanobpmn_read_model::EvictionSummary>> {
+        let _ = (max_keep, sweep);
+        Ok(None)
     }
 
     /// Permanently disables this shard's archived-correlation GC (#2291
@@ -301,14 +304,12 @@ impl ProjectionSink for ReadStore {
         Some(ReadStore::wal_bytes(self))
     }
 
-    fn prune_terminal(
+    fn prune_terminal_step(
         &self,
         max_keep: usize,
-        max_delete: usize,
-    ) -> anyhow::Result<nanobpmn_read_model::EvictionSummary> {
-        Ok(ReadStore::prune_terminal_instances(
-            self, max_keep, max_delete,
-        )?)
+        sweep: &mut nanobpmn_read_model::RetentionSweep,
+    ) -> anyhow::Result<Option<nanobpmn_read_model::EvictionSummary>> {
+        Ok(Some(ReadStore::prune_terminal_step(self, max_keep, sweep)?))
     }
 
     fn disable_correlation_gc(&self) -> anyhow::Result<()> {
@@ -480,9 +481,9 @@ pub struct ReadModel {
     /// (#3430 review): `(offset into the tail, phase, revision)`, in offset order. See
     /// [`crate::seglog::restore_pending_reseeds_before_tail`].
     boot_phases: std::sync::Mutex<BTreeMap<u64, BootPhases>>,
-    /// ADR 0072 (#3620): the definition projection of a shard-less OBSERVER,
-    /// rebuilt from its replica engines' deployments
-    /// ([`Self::replace_definition_mirror`]). Definition reads fall back to it
+    /// The definition projection of a shard-less node, an observer (ADR 0072,
+    /// #3620) or a voter that owns no partition (ADR 0076, #4716), rebuilt from
+    /// its replica engines' deployments ([`Self::replace_definition_mirror`]). Definition reads fall back to it
     /// when this model owns no shard; `None` on every owning node.
     definition_mirror: std::sync::RwLock<Option<Arc<ReadStore>>>,
 }
@@ -569,7 +570,8 @@ pub type RowFetchFn<'a, T> = dyn Fn(&rusqlite::Connection, &[i64]) -> Result<Vec
 
 impl ReadModel {
     /// Builds a read model from `(global_partition_id, shard)` pairs. Empty
-    /// only on an observer node (ADR 0072), which owns no partition: every
+    /// only on a node that owns no partition, which is an observer (ADR 0072)
+    /// or a voter that prefers none (ADR 0076): every
     /// lookup then routes to no shard (`None` / empty), and reads are served by
     /// the partitions' owners.
     pub fn from_shards(shards: Vec<(u64, Arc<ReadStore>)>) -> Self {
@@ -3022,7 +3024,7 @@ impl ReadModel {
     /// Sum of every shard's `exported_position`. Monotonic across all shards, so
     /// it is a valid change cursor for the console's instance stream. NOTE: this
     /// is NOT the compaction watermark — segment deletion uses the per-partition
-    /// vector from [`ReadModel::exported_watermarks`] (a global sum could pass
+    /// vector from [`ReadModel::sync_compaction_watermarks`] (a global sum could pass
     /// while a lagging shard still needs the segment).
     pub fn exported_position(&self) -> usize {
         self.topo()
@@ -3032,39 +3034,25 @@ impl ReadModel {
             .sum()
     }
 
-    /// Per-partition exported watermarks indexed by global partition id (length
-    /// `num_partitions`; non-owned partitions stay 0), each capped by its
-    /// exporting-pause hold (#3276) so neither a hard nor a soft pause lets the
-    /// journal compact past the position acknowledged when it took effect.
+    /// Per-partition compaction watermarks indexed by global partition id
+    /// (length `num_partitions`; non-owned partitions stay 0), each capped by
+    /// its exporting-pause hold (#3276) so neither a hard nor a soft pause lets
+    /// the journal compact past the position acknowledged when it took effect.
     /// Feeds [`crate::seglog::compact_multi`]'s per-partition export gate.
-    pub fn exported_watermarks(&self, num_partitions: usize) -> Vec<u64> {
+    ///
+    /// They are durable: every shard is synced first, because a power loss that
+    /// rewound a shard below the compacted journal would lose the events in
+    /// between (#4694). On an error the caller must not compact. Blocking file
+    /// I/O: call it on the blocking pool.
+    pub fn sync_compaction_watermarks(&self, num_partitions: usize) -> std::io::Result<Vec<u64>> {
+        let topo = self.topo();
         let mut v = vec![0u64; num_partitions];
-        for (&pid, &idx) in &self.topo().slot_by_partition {
-            if (pid as usize) < num_partitions {
-                let shard = &self.topo().shards[idx];
-                v[pid as usize] = nanobpmn_engine_core::exporting_compaction_watermark(
-                    shard.exported_position() as u64,
-                    shard.exporting_state().1,
-                );
+        for (&pid, &idx) in &topo.slot_by_partition {
+            if let Some(watermark) = v.get_mut(pid as usize) {
+                *watermark = topo.shards[idx].sync_compaction_watermark()?;
             }
         }
-        v
-    }
-
-    /// Sum of every shard's compaction watermark (#3276): each shard's
-    /// `exported_position` capped by its exporting-pause hold. The single
-    /// value the single-partition compaction tick gates on.
-    pub fn compaction_watermark(&self) -> u64 {
-        self.topo()
-            .shards
-            .iter()
-            .map(|s| {
-                nanobpmn_engine_core::exporting_compaction_watermark(
-                    s.exported_position() as u64,
-                    s.exporting_state().1,
-                )
-            })
-            .sum()
+        Ok(v)
     }
 }
 

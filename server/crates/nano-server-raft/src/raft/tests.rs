@@ -8,8 +8,12 @@ mod gate_term_race;
 mod identity_replication;
 /// #4531: power loss at each step of a snapshot install.
 mod install_power_loss;
+/// #4711: leadership survives a large command's own log append.
+mod large_append;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
+
+mod promotion_crash;
 
 use nanobpmn_engine_core::ProcessBuilder;
 
@@ -9278,6 +9282,10 @@ async fn retire_reclaims_a_volatile_snapshot_dir_but_never_a_durable_one() {
     durable.retire().await.expect("retire the durable member");
     assert!(durable.is_retired());
     assert!(
+        durable.log_is_closed(),
+        "no log flush may outlive the retirement: a rebuild replaces the directory (#4684)"
+    );
+    assert!(
         durable_snap_dir.exists(),
         "a durable snapshot dir is a recovery point — never reclaimed on retire"
     );
@@ -9539,18 +9547,18 @@ async fn a_crash_drains_a_paused_snapshot_chunk_write_and_refuses_later_ones() {
         std::fs::File::create(&held_path).expect("create the held body"),
         held_path.clone(),
         InFlightSnapshot::register(&Arc::default(), &held_path),
-        member.receive_gate(),
+        &member.snapshot_gate(),
     );
     held.write_all(b"live").await.expect("a live member writes");
     held.flush().await.expect("a live member writes");
 
     // Pause a chunk write inside the member's gate; the RPC's next chunk is
-    // acknowledged and queues behind it.
+    // acknowledged meanwhile.
     let (entered_tx, entered) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
-    let gate = member.receive_gate();
+    let handle = held.handle();
     let paused = std::thread::spawn(move || {
-        gate.write(|| {
+        handle.with(|_| {
             entered_tx.send(()).expect("signal");
             released.recv().expect("release");
             Ok(())
@@ -9610,7 +9618,7 @@ async fn a_received_body_writes_at_the_sought_offset() {
         std::fs::File::create(&path).expect("create"),
         path.clone(),
         InFlightSnapshot::register(&Arc::default(), &path),
-        Arc::default(),
+        &super::halt::SnapshotGate::default(),
     );
     let mut expected: Vec<u8> = (0..5 * 1024 * 1024_u32).map(|i| (i % 251) as u8).collect();
     body.write_all(&expected).await.expect("write");
@@ -9625,6 +9633,47 @@ async fn a_received_body_writes_at_the_sought_offset() {
     let (file, _, _in_flight) = body.into_parts().await.expect("into parts");
     drop(file);
     assert!(std::fs::read(&path).expect("read") == expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A served body reads like the plain file across seeks, including one made
+/// with bytes read ahead and one relative to them.
+#[tokio::test]
+async fn a_served_body_reads_at_the_sought_offset() {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let dir = unique_log_dir("4828-gated-read");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("snap-1.bin");
+    let expected: Vec<u8> = (0..5 * 1024 * 1024_u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &expected).expect("write");
+    let file = tokio::fs::File::open(&path).await.expect("open");
+    let gate = super::halt::SnapshotGate::default();
+    let mut body = SnapshotFile::open(file, path, &gate).await;
+    let mut all = Vec::new();
+    body.read_to_end(&mut all).await.expect("read");
+    assert!(all == expected);
+
+    let from = std::io::SeekFrom::Start(100);
+    assert_eq!(body.seek(from).await.expect("seek"), 100);
+    // A cancelled read: its bytes are read ahead of the reader.
+    let mut buf = [0u8; 64];
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut lost = tokio::io::ReadBuf::new(&mut buf);
+    let polled = tokio::io::AsyncRead::poll_read(Pin::new(&mut body), &mut cx, &mut lost);
+    if polled.is_pending() {
+        assert_eq!(body.stream_position().await.expect("position"), 100);
+        let by = std::io::SeekFrom::Current(10);
+        assert_eq!(body.seek(by).await.expect("seek"), 110);
+    } else {
+        let to = std::io::SeekFrom::Start(110);
+        body.seek(to).await.expect("seek");
+    }
+    let mut next = [0u8; 20];
+    body.read_exact(&mut next).await.expect("read");
+    assert_eq!(next, expected[110..130]);
+    gate.close();
+    assert!(body.read_u8().await.is_err(), "closed with its member");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -12093,6 +12142,293 @@ fn usage_assigned_at_marked_entry_is_rejected_by_previous_release_decoder() {
     }
 }
 
+/// A container whose tool has a compensation boundary but which holds no
+/// compensation throw (#4730): before the stamp and the definition's fence, a
+/// previous release decoded it and dropped the compensation.
+fn adhoc_process(compensating: bool) -> nanobpmn_engine_core::ProcessDefinition {
+    let compensation = if compensating {
+        r#"<bpmn:boundaryEvent id="c" attachedToRef="t"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+        <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo" /></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:association id="a" sourceRef="c" targetRef="undo" />"#
+    } else {
+        ""
+    };
+    nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
+        {compensation}</bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
+    ))
+    .unwrap()
+    .remove(0)
+}
+
+fn deployed(process: nanobpmn_engine_core::ProcessDefinition) -> Event {
+    Event::ProcessDeployed {
+        deployment_key: 1,
+        process_definition_key: 2,
+        version: 1,
+        process,
+    }
+}
+
+/// Every command that carries `process`: a deploy, and an install of its
+/// record, whole and as fragments.
+fn commands_carrying(process: nanobpmn_engine_core::ProcessDefinition) -> Vec<Command> {
+    let record = deployed(process.clone());
+    let mut commands = vec![
+        Command::DeployProcess(process.clone()),
+        Command::DeployResources(vec![process]),
+        Command::InstallDeployment {
+            events: vec![record.clone()],
+            stage: Default::default(),
+            fragment: None,
+        },
+    ];
+    let fragments = install_fragments(&record, 700).expect("the record fits in fragments");
+    assert!(fragments.len() > 1);
+    commands.extend(
+        fragments
+            .into_iter()
+            .map(|fragment| Command::InstallDeployment {
+                events: Vec::new(),
+                stage: nanobpmn_engine_core::InstallStage::Continue { unit: 1, seq: 1 },
+                fragment: Some(fragment),
+            }),
+    );
+    commands
+}
+
+/// A nested ad-hoc container with an embedded sub-process tool (#4729), whose
+/// body carries a compensation boundary when `compensating`.
+fn nested_adhoc_process(compensating: bool) -> nanobpmn_engine_core::ProcessDefinition {
+    let compensation = if compensating {
+        r#"<bpmn:boundaryEvent id="c" attachedToRef="t"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+        <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo" /></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:association id="a" sourceRef="c" targetRef="undo" />"#
+    } else {
+        ""
+    };
+    nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host"><bpmn:adHocSubProcess id="in1">
+        <bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
+        {compensation}<bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="t" /></bpmn:subProcess>
+        </bpmn:adHocSubProcess></bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
+    ))
+    .unwrap()
+    .remove(0)
+}
+
+/// An ad-hoc container whose tool declares a job priority (#4663).
+fn prioritised_adhoc_process() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /><zeebe:jobPriorityDefinition priority="7" /></bpmn:extensionElements></bpmn:serviceTask>
+        </bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#,
+    )
+    .unwrap()
+    .remove(0)
+}
+
+/// An ad-hoc container with an event sub-process directly inside it (#4717).
+fn adhoc_event_subprocess_process() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:signal id="Sig" name="sig" />
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:subProcess id="esp" triggeredByEvent="true">
+        <bpmn:startEvent id="es" isInterrupting="false"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
+        <bpmn:endEvent id="ee" /><bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" /></bpmn:subProcess>
+        </bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#,
+    )
+    .unwrap()
+    .remove(0)
+}
+
+/// An ad-hoc container with an `end` listener, nested in another one (#4862).
+fn nested_adhoc_end_listener_process() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:adHocSubProcess id="in"><bpmn:extensionElements><zeebe:executionListeners>
+        <zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners></bpmn:extensionElements>
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask></bpmn:adHocSubProcess>
+        </bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#,
+    )
+    .unwrap()
+    .remove(0)
+}
+
+/// #4663: an entry carrying an ad-hoc tool's job priority is stamped from its
+/// first build, so an unstamped one is refused, unlike the #4730 shapes.
+#[test]
+fn a_prioritised_adhoc_tool_is_stamped_and_never_accepted_unstamped() {
+    let stamp = format!(r#","cluster_version":{CLUSTER_VERSION_JOB_PRIORITY}"#);
+    assert_eq!(stamp.len() as u64, MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES);
+    for command in commands_carrying(prioritised_adhoc_process()) {
+        let json = serde_json::to_string(&ReplicatedCommand::new(command.clone(), 1)).unwrap();
+        assert_eq!(json.matches(&stamp).count(), 1, "{json}");
+        let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.command, command);
+        assert!(serde_json::from_str::<ReplicatedCommand>(&json.replace(&stamp, "")).is_err());
+    }
+}
+
+/// #4717, #4862: an entry carrying an event sub-process inside an ad-hoc
+/// container, or a nested container with `end` listeners, is stamped with its
+/// own version, whole and as fragments, and only that stamp is accepted: these
+/// shapes were stamped from their first build, so there is no unstamped legacy
+/// form.
+#[test]
+fn adhoc_event_subprocess_entries_are_stamped_and_accept_no_other_stamp() {
+    assert_only_stamp_accepted(
+        adhoc_event_subprocess_process(),
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS,
+    );
+}
+
+#[test]
+fn nested_adhoc_end_listener_entries_are_stamped_and_accept_no_other_stamp() {
+    assert_only_stamp_accepted(
+        nested_adhoc_end_listener_process(),
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS,
+    );
+}
+
+fn assert_only_stamp_accepted(process: nanobpmn_engine_core::ProcessDefinition, version: u32) {
+    let current = format!(r#","cluster_version":{version}"#);
+    assert_eq!(
+        current.len() as u64,
+        MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
+    );
+    for command in commands_carrying(process) {
+        let json = serde_json::to_string(&ReplicatedCommand::new(command.clone(), 1)).unwrap();
+        assert_eq!(json.matches(&current).count(), 1, "{json}");
+        let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.command, command);
+        let forged = (1..=SUPPORTED_CLUSTER_VERSION + 1)
+            .filter(|v| *v != version)
+            .map(|v| json.replace(&current, &format!(r#","cluster_version":{v}"#)))
+            .chain([json.replace(&current, "")]);
+        for entry in forged {
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&entry).is_err(),
+                "{entry}"
+            );
+        }
+    }
+}
+
+/// #4730: every entry carrying a gated ad-hoc definition is stamped with the
+/// newest version its shapes need, past v0.30.1 (which supports 23 and checks
+/// the stamp before decoding), and reloads here; only the stamp a build before
+/// #4730 wrote is accepted beside it. A container without such a shape stays
+/// unstamped, so the previous release still reads it.
+#[test]
+fn gated_adhoc_entries_are_stamped_past_the_previous_release() {
+    const V0_30_1_SUPPORTED_CLUSTER_VERSION: u32 = 23;
+    assert_eq!(
+        nested_adhoc_process(true)
+            .required_model_capabilities()
+            .len(),
+        2,
+        "the last case needs both shapes"
+    );
+    for (process, version) in [
+        (adhoc_process(true), CLUSTER_VERSION_ADHOC_COMPENSATION),
+        (
+            nested_adhoc_process(false),
+            CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,
+        ),
+        (
+            nested_adhoc_process(true),
+            CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,
+        ),
+    ] {
+        assert!(version > V0_30_1_SUPPORTED_CLUSTER_VERSION);
+        let current = format!(r#","cluster_version":{version}"#);
+        assert_eq!(
+            current.len() as u64,
+            MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
+        );
+        for command in commands_carrying(process) {
+            let entry = ReplicatedCommand::new(command.clone(), 1);
+            let json = serde_json::to_string(&entry).unwrap();
+            assert_eq!(json.matches(&current).count(), 1, "{json}");
+            let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.command, command);
+
+            // Written before #4730: no stamp.
+            let unstamped = json.replace(&current, "");
+            let back: ReplicatedCommand = serde_json::from_str(&unstamped).unwrap();
+            assert_eq!(back.command, command);
+            for other in (1..=SUPPORTED_CLUSTER_VERSION + 1).filter(|v| *v != version) {
+                let forged = json.replace(&current, &format!(r#","cluster_version":{other}"#));
+                assert!(
+                    serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                    "{forged}"
+                );
+            }
+
+            // The model shape outranks the older latches.
+            let mut activating = entry.clone();
+            activating.activate_capabilities = vec!["terminal-deadlines-v1".into()];
+            assert_eq!(activating.cluster_version_latches().stamp(), version);
+        }
+    }
+    for command in commands_carrying(adhoc_process(false)) {
+        let json = serde_json::to_string(&ReplicatedCommand::new(command, 1)).unwrap();
+        assert!(!json.contains("cluster_version"), "{json}");
+    }
+}
+
+/// #4730: the chunker charges the model-shape stamp to the record, in both
+/// admission measures, as an upper bound of the batch it writes.
+#[test]
+fn install_record_bytes_cover_the_model_shape_stamp() {
+    let record = deployed(adhoc_process(true));
+    let stage = nanobpmn_engine_core::InstallStage::Publish;
+    let (env_exact, env_approx) = install_envelope_bytes(stage);
+    let (exact, approx) = install_record_bytes(&record);
+    let batch = ReplicatedCommand::new(
+        Command::InstallDeployment {
+            events: vec![record],
+            stage,
+            fragment: None,
+        },
+        u64::MAX,
+    );
+    assert!(serialized_len(&batch) <= env_exact + exact);
+    assert!(batch.approx_bytes() <= env_approx + approx);
+}
+
+/// #4730, the defect class: every model capability is stamped with a cluster
+/// version of its own, no newer than this build supports, so a definition with
+/// a gated shape can never enter the log in a form an older binary accepts.
+#[test]
+fn every_model_capability_has_its_own_cluster_version() {
+    let versions: Vec<u32> = nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES
+        .iter()
+        .map(|cap| {
+            model_capability_cluster_version(cap)
+                .unwrap_or_else(|| panic!("`{cap}` needs a cluster version (#4730)"))
+        })
+        .collect();
+    for (i, v) in versions.iter().enumerate() {
+        assert!(*v > CLUSTER_VERSION_BASE && *v <= SUPPORTED_CLUSTER_VERSION);
+        assert!(!versions[..i].contains(v), "cluster version {v} is shared");
+    }
+}
+
 /// #2578: the fan-out latch's cluster version is single-sourced. It is
 /// the next version after every earlier latch (none shares it), it is
 /// the newest version this build supports, and the design doc quotes
@@ -12114,7 +12450,27 @@ fn fanout_cluster_version_is_single_sourced() {
     );
     assert_eq!(
         SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_CAPABILITY_ACTIVATION
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS
+    );
+    assert_eq!(
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS,
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS + 1
+    );
+    assert_eq!(
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS,
+        CLUSTER_VERSION_JOB_PRIORITY + 1
+    );
+    assert_eq!(
+        CLUSTER_VERSION_JOB_PRIORITY,
+        CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS + 1
+    );
+    assert_eq!(
+        CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,
+        CLUSTER_VERSION_ADHOC_COMPENSATION + 1
+    );
+    assert_eq!(
+        CLUSTER_VERSION_ADHOC_COMPENSATION,
+        CLUSTER_VERSION_CAPABILITY_ACTIVATION + 1
     );
     assert_eq!(
         CLUSTER_VERSION_CAPABILITY_ACTIVATION,
@@ -13959,7 +14315,7 @@ async fn install_fails_when_the_snapshot_dir_sync_fails() {
         .map(|s| s.path().to_path_buf());
     let ptr_before = std::fs::read(dir.join("current-snapshot.json")).ok();
     let result = {
-        let _fault = super::snapshot_files::sync_fault::arm(&dir);
+        let _fault = nano_server_storage::durable_fs::sync_fault::arm(&dir);
         sm.install_snapshot_skip_adoption_for_test(&donor_meta, received)
             .await
     };
@@ -13976,6 +14332,58 @@ async fn install_fails_when_the_snapshot_dir_sync_fails() {
         std::fs::read(dir.join("current-snapshot.json")).ok(),
         "the on-disk pointer is unchanged"
     );
+}
+
+/// #4610, #4065: an install or a build whose pointer barrier fails (the
+/// promotion barrier before it passes) reports the error and reaps nothing:
+/// whichever pointer survives a crash, the body it names is still on disk.
+#[tokio::test]
+async fn a_failed_pointer_barrier_keeps_the_old_and_the_new_snapshot_body() {
+    for build in [false, true] {
+        let (sm, dir, donor_meta, mut build_member, received) = publication_race_fixture().await;
+        let named = || {
+            let stored = read_snapshot_ptr(&dir).expect("a readable pointer");
+            stored.path().to_path_buf()
+        };
+        let old = named();
+        let failed = {
+            let _fault = nano_server_storage::durable_fs::sync_fault::arm_after(&dir, 1);
+            if build {
+                let mut builder = build_member.get_snapshot_builder().await;
+                builder.build_snapshot().await.is_err()
+            } else {
+                sm.install_snapshot_skip_adoption_for_test(&donor_meta, received)
+                    .await
+                    .is_err()
+            }
+        };
+        assert!(failed, "build={build}: the failed barrier is reported");
+        let new = named();
+        assert_ne!(old, new, "build={build}: the pointer rename happened");
+        assert!(old.exists(), "build={build}: the old body was reaped");
+        assert!(new.exists(), "build={build}: the new body was reaped");
+    }
+}
+
+/// #4610: a build whose own promotion barrier fails leaves no body behind, so
+/// failed builds cannot fill the disk, and the published snapshot stays.
+#[tokio::test]
+async fn a_build_whose_promotion_barrier_fails_leaves_no_snapshot_body() {
+    let (_sm, dir, _meta, mut build_member, _received) = publication_race_fixture().await;
+    let bodies = || {
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .filter(|n| n.to_string_lossy().starts_with("snap-"))
+            .collect();
+        names.sort();
+        names
+    };
+    let before = bodies();
+    let _fault = nano_server_storage::durable_fs::sync_fault::arm(&dir);
+    let mut builder = build_member.get_snapshot_builder().await;
+    assert!(builder.build_snapshot().await.is_err());
+    assert_eq!(before, bodies());
 }
 
 /// #4303 review: the member-directory barrier syncs the directory and its
@@ -14069,6 +14477,84 @@ async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
     let after = part.raft.metrics().borrow().clone();
     assert_eq!(after.current_leader, Some(0));
     assert_eq!(after.vote.leader_id().term, own_term);
+    part.raft.shutdown().await.ok();
+}
+
+/// #4854: the previous leader restarts as an empty receiver, and the new
+/// leader's newest snapshot still names it as the only voter. Installed, it
+/// would make the receiver elect itself beside the leader and refuse it.
+#[tokio::test]
+async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
+    use openraft::{CommittedLeaderId, LogId, SnapshotMeta, StoredMembership, Vote};
+
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_member(
+        2,
+        0,
+        engine,
+        Arc::new(crate::raft_net::NullTransport),
+        None,
+    )
+    .await
+    .expect("empty receiver");
+    let snapshot_naming = |voter: u64| {
+        let log_id = LogId::new(CommittedLeaderId::new(1, 2), 1);
+        let voters = std::collections::BTreeSet::from([voter]);
+        crate::raft_net::RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
+            vote: Vote::new_committed(2, 1),
+            meta: SnapshotMeta {
+                last_log_id: Some(log_id),
+                last_membership: StoredMembership::new(
+                    Some(log_id),
+                    openraft::Membership::new(vec![voters], ()),
+                ),
+                snapshot_id: format!("names-{voter}"),
+            },
+            offset: 0,
+            data: vec![0],
+            done: false,
+        })
+    };
+    let refused = crate::raft_net::dispatch(&part.raft, snapshot_naming(2)).await;
+    assert!(
+        refused.is_err_and(|e| e.to_string().contains("only voter")),
+        "a snapshot from before the hand-off is refused"
+    );
+    crate::raft_net::dispatch(&part.raft, snapshot_naming(1))
+        .await
+        .expect("a snapshot of the sender's own lineage is accepted");
+    part.raft.shutdown().await.ok();
+}
+
+/// #4854 review: the recovery supervisor refreshes snapshots partition by
+/// partition, so one stalled core must not keep it from the next partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshing_a_snapshot_behind_a_stalled_core_is_bounded() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_member(
+        2,
+        0,
+        engine,
+        Arc::new(crate::raft_net::NullTransport),
+        None,
+    )
+    .await
+    .expect("member");
+    let (resume, stalled) = std::sync::mpsc::channel::<()>();
+    let (entered, core_stalled) = tokio::sync::oneshot::channel();
+    part.raft.external_request(move |_| {
+        entered.send(()).ok();
+        stalled.recv().ok();
+    });
+    core_stalled.await.expect("the core is stalled");
+    let refreshed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        part.refresh_superseded_snapshot(std::time::Duration::from_millis(50)),
+    )
+    .await;
+    // Before the assertion, so a failure does not leave the core blocked.
+    resume.send(()).expect("the core still waits");
+    refreshed.expect("the refresh gives up within its budget");
     part.raft.shutdown().await.ok();
 }
 

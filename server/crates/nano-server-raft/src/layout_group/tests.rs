@@ -1,0 +1,512 @@
+use std::collections::BTreeMap;
+
+use nano_server_runtime::cluster::ClusterSettings;
+
+use super::*;
+
+fn settings(nodes: u32, observers: &[u32], member: u32) -> LayoutSettings {
+    LayoutSettings {
+        cluster_id: "cluster".into(),
+        directory_id: format!("dir-{member}"),
+        replication_mode: "leader-durable".into(),
+        topology: Topology::genesis(ClusterSettings {
+            node_id: member,
+            peers: (0..nodes)
+                .map(|i| format!("http://n{i}.example.com"))
+                .collect(),
+            num_partitions: 3,
+            replication_factor: 2,
+            observers: observers.to_vec(),
+        }),
+        differences: Vec::new(),
+        blocked: Arc::new(|| None),
+    }
+}
+
+fn directories(nodes: u32) -> Vec<String> {
+    (0..nodes).map(|i| format!("dir-{i}")).collect()
+}
+
+pub(super) fn record(nodes: u32) -> Genesis {
+    settings(nodes, &[], 0)
+        .genesis(&directories(nodes), |_| true)
+        .unwrap()
+}
+
+/// The members of one process. A member that is not in the map is down. Like a
+/// WebSocket link with the smallest size limit, it drops a larger message.
+#[derive(Default)]
+struct Wire(Mutex<BTreeMap<u32, Arc<LayoutGroup>>>);
+
+struct From(Arc<Wire>);
+
+impl LayoutTransport for From {
+    fn request(
+        &self,
+        target: u32,
+        request: Value,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let group = self.0.0.lock().unwrap().get(&target).cloned();
+        Box::pin(async move {
+            let group = group.ok_or("down")?;
+            let fits = |message: &Value| message.to_string().len() < MIN_CLUSTER_WS_MESSAGE_BYTES;
+            if !fits(&request) {
+                return Err("the request is too large".into());
+            }
+            tokio::time::timeout(timeout, group.handle(request))
+                .await
+                .map_err(|e| e.to_string())?
+                .and_then(|a| {
+                    fits(&a)
+                        .then_some(a)
+                        .ok_or("the answer is too large".into())
+                })
+        })
+    }
+}
+
+struct Cluster {
+    root: tempfile::TempDir,
+    nodes: u32,
+    observers: Vec<u32>,
+    wire: Arc<Wire>,
+    tasks: BTreeMap<u32, tokio::task::JoinHandle<()>>,
+}
+
+impl Cluster {
+    fn new(nodes: u32, observers: &[u32]) -> Self {
+        Self {
+            root: tempfile::tempdir().unwrap(),
+            nodes,
+            observers: observers.to_vec(),
+            wire: Arc::default(),
+            tasks: BTreeMap::new(),
+        }
+    }
+
+    fn start(&mut self, member: u32) {
+        self.start_with(settings(self.nodes, &self.observers, member));
+    }
+
+    fn start_with(&mut self, settings: LayoutSettings) {
+        let member = settings.topology.node_id;
+        let group = self.open(settings);
+        self.tasks
+            .insert(member, tokio::spawn(async move { group.run().await }));
+    }
+
+    /// A member that answers requests, but takes no step of its own.
+    fn open(&self, settings: LayoutSettings) -> Arc<LayoutGroup> {
+        let member = settings.topology.node_id;
+        let dir = self.root.path().join(member.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        LayoutStore::create(&dir, &settings.directory_id).unwrap();
+        let store = LayoutStore::open(&dir).unwrap().unwrap();
+        let group = Arc::new(LayoutGroup::new(
+            settings,
+            store,
+            Arc::new(From(self.wire.clone())),
+        ));
+        self.wire.0.lock().unwrap().insert(member, group.clone());
+        group
+    }
+
+    async fn stop(&mut self, member: u32) {
+        if let Some(task) = self.tasks.remove(&member) {
+            task.abort();
+        }
+        let group = self.wire.0.lock().unwrap().remove(&member).unwrap();
+        if let Some(raft) = group.raft.get() {
+            raft.shutdown().await.unwrap();
+        }
+    }
+
+    fn empty(&self, member: u32) {
+        std::fs::remove_dir_all(self.root.path().join(member.to_string())).unwrap();
+    }
+
+    fn group(&self, member: u32) -> Arc<LayoutGroup> {
+        self.wire.0.lock().unwrap()[&member].clone()
+    }
+
+    /// Whether `member` leads and a quorum confirmed it a moment ago.
+    fn has_quorum(&self, member: u32) -> bool {
+        let status = self.group(member).status();
+        status["leader"] == member
+            && status["millisSinceQuorumAck"]
+                .as_u64()
+                .is_some_and(|ms| ms < 3000)
+    }
+
+    async fn wait(&self, what: &str, done: impl Fn(&Self) -> bool) {
+        for _ in 0..600 {
+            if done(self) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let all: Vec<_> = self.wire.0.lock().unwrap().values().cloned().collect();
+        let all: Vec<_> = all.iter().map(|g| g.status()).collect();
+        panic!("timed out: {what}: {all:#?}");
+    }
+
+    /// Every member in `members` has the layout on disk, and answers with it (the
+    /// file is replaced first).
+    fn stored(&self, members: &[u32]) -> bool {
+        members.iter().all(|&m| {
+            if self.group(m).store.layout().is_none() {
+                return false;
+            }
+            let dir = self.root.path().join(m.to_string());
+            LayoutStore::open(&dir)
+                .unwrap()
+                .is_some_and(|s| s.layout().is_some())
+        })
+    }
+}
+
+#[test]
+fn the_record_is_genesis_with_at_most_five_voters() {
+    let r = settings(8, &[1, 7], 0)
+        .genesis(&directories(8), |_| true)
+        .and_then(|r| r.layout())
+        .unwrap();
+    assert_eq!((r.generation, r.version), (1, 1));
+    assert_eq!(r.layout_voters, [0, 2, 3, 4, 5]);
+    assert_eq!(r.partitions[0].voters, [0, 2]);
+    assert_eq!(r.partitions[0].learners, [1, 7]);
+    assert_eq!(r.members[7].role, MemberRole::Observer);
+    assert!(
+        settings(3, &[], 0)
+            .genesis(&directories(2), |_| true)
+            .is_none()
+    );
+}
+
+#[test]
+fn a_member_agrees_only_to_its_own_settings_and_directory() {
+    let r = record(3);
+    assert_eq!(settings(3, &[], 1).objection(&r), None);
+    let mut other = settings(3, &[], 1);
+    other.directory_id = "emptied".into();
+    assert!(other.objection(&r).unwrap().contains("data directory"));
+    let mut other = settings(3, &[], 1);
+    other.topology.num_partitions = 4;
+    assert!(other.objection(&r).unwrap().contains("settings"));
+    for (voters, possible) in [
+        (vec![0, 2], true),
+        (vec![0], false),
+        (vec![2, 0], false),
+        (vec![0, 3], false),
+    ] {
+        let mut other = r.clone();
+        other.layout_voters = voters.clone();
+        let objection = settings(3, &[], 1).objection(&other);
+        assert_eq!(objection.is_none(), possible, "{voters:?}");
+    }
+}
+
+/// Five voters, and learners for the rest, observers included. All have the
+/// same layout on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_member_stores_the_same_first_layout() {
+    let mut c = Cluster::new(7, &[1]);
+    for m in 0..7 {
+        c.start(m);
+    }
+    let all: Vec<u32> = (0..7).collect();
+    c.wait("all store the layout", |c| c.stored(&all)).await;
+    c.wait("all learners joined", |c| {
+        let s = c.group(6).status();
+        s["voters"] == json!([0, 2, 3, 4, 5]) && s["learners"] == json!([1, 6])
+    })
+    .await;
+    let expected = settings(7, &[1], 0)
+        .genesis(&directories(7), |_| true)
+        .and_then(|r| r.layout());
+    assert!(expected.is_some());
+    for m in all {
+        assert_eq!(c.group(m).store.layout(), expected, "member {m}");
+    }
+}
+
+/// A layout much larger than one message still reaches every member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_larger_than_a_message_is_stored() {
+    let mut c = Cluster::new(3, &[]);
+    for m in 0..3 {
+        let mut s = settings(3, &[], m);
+        s.topology.num_partitions = 10_000;
+        c.start_with(s);
+    }
+    c.wait("all store the layout", |c| c.stored(&[0, 1, 2]))
+        .await;
+    let layout = c.group(2).store.layout().unwrap();
+    assert_eq!(layout.partitions.len(), 10_000);
+    assert!(serde_json::to_string(&layout).unwrap().len() > MIN_CLUSTER_WS_MESSAGE_BYTES);
+}
+
+/// Entries that are too large together are sent in smaller parts, and a message
+/// that cannot be made smaller is not sent.
+#[tokio::test]
+async fn no_message_is_over_the_limit() {
+    let connection = |nodes| Connection {
+        transport: Arc::new(From(Arc::default())),
+        group: record(nodes).group_id(),
+        target: 1,
+    };
+    let append = |nodes, entries: u64| AppendEntriesRequest {
+        vote: openraft::Vote::new(1, 0),
+        prev_log_id: None,
+        entries: (0..entries)
+            .map(|index| openraft::Entry {
+                log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 0), index),
+                payload: openraft::EntryPayload::Normal(LayoutEntry::Genesis(record(nodes))),
+            })
+            .collect(),
+        leader_commit: None,
+    };
+    let option = || RPCOption::new(Duration::from_secs(1));
+    let sent = connection(100)
+        .append_entries(append(100, 2), option())
+        .await;
+    assert!(matches!(sent, Err(RPCError::Unreachable(e)) if e.to_string().contains("down")));
+    let sent = connection(100)
+        .append_entries(append(100, 100), option())
+        .await;
+    let Err(RPCError::PayloadTooLarge(fewer)) = sent else {
+        panic!("{sent:?}");
+    };
+    assert!((1..100).contains(&fewer.entries_hint()));
+    let sent = connection(10_000)
+        .append_entries(append(10_000, 1), option())
+        .await;
+    assert!(matches!(sent, Err(RPCError::Unreachable(e)) if e.to_string().contains("limit")));
+}
+
+/// No group before every member answered: the record needs their directories.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_that_never_started_is_waited_for() {
+    let mut c = Cluster::new(3, &[]);
+    c.start(0);
+    c.start(1);
+    c.wait("member 0 waits for 2", |c| {
+        c.group(0).status()["waitingFor"] == "members [2] have not answered"
+    })
+    .await;
+    assert!(c.group(0).store.record().is_none());
+    c.start(2);
+    c.wait("all store the layout", |c| c.stored(&[0, 1, 2]))
+        .await;
+}
+
+/// The vote and the layout survive a restart of all members, and one member may
+/// be down. An emptied one neither votes nor gets a second layout made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_group_survives_restarts_and_an_emptied_member_stays_out() {
+    let mut c = Cluster::new(3, &[]);
+    for m in 0..3 {
+        c.start(m);
+    }
+    c.wait("all store the layout", |c| c.stored(&[0, 1, 2]))
+        .await;
+    let before = c.group(1).store.layout();
+    for m in 0..3 {
+        c.stop(m).await;
+    }
+    // The first member, which would propose, loses its disk.
+    c.empty(0);
+    let mut emptied = settings(3, &[], 0);
+    emptied.directory_id = "emptied".into();
+    c.start_with(emptied);
+    c.start(1);
+    c.wait("the emptied member knows it is out", |c| {
+        c.group(0).status()["waitingFor"]
+            .as_str()
+            .is_some_and(|w| w.contains("another data directory"))
+    })
+    .await;
+    // Two of three voters are up, but one of them may not vote. (A restarted
+    // leader still calls itself the leader, so ask for a quorum.)
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!c.has_quorum(1));
+    assert!(c.group(0).raft.get().is_none());
+    assert!(c.group(0).store.record().is_none());
+
+    c.start(2);
+    for attempt in 0.. {
+        if c.has_quorum(1) || c.has_quorum(2) {
+            break;
+        }
+        assert!(attempt < 100, "1 and 2 have no leader");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(c.group(1).store.layout(), before);
+}
+
+/// Adoption: no layout is made while a member has other settings, because the
+/// members then place partitions differently. The reason names the setting, and
+/// a corrected member completes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_with_other_settings_blocks_the_layout() {
+    type Change = fn(&mut LayoutSettings);
+    let change: [(&str, u32, Change); 5] = [
+        ("NANOBPMN_PARTITIONS is 3 here and 9 there", 2, |s| {
+            s.topology.num_partitions = 9;
+        }),
+        ("NANOBPMN_RF is 2 here and 3 there", 1, |s| {
+            s.topology.replication_factor = 3;
+        }),
+        ("NANOBPMN_REPLICATION is leader-durable here", 2, |s| {
+            s.replication_mode = "quorum".into();
+        }),
+        ("NANOBPMN_OBSERVERS is empty here and 2 there", 2, |s| {
+            s.topology.observers = vec![2];
+        }),
+        ("NANOBPMN_NODES is not the same list", 2, |s| {
+            s.topology.peers[1] = "http://moved.example.com".into();
+        }),
+    ];
+    for (reason, member, change) in change {
+        let mut c = Cluster::new(3, &[]);
+        let mut other = settings(3, &[], member);
+        change(&mut other);
+        c.start_with(other);
+        c.start(0);
+        c.start(3 - member);
+        c.wait(reason, |c| {
+            c.group(0).status()["waitingFor"]
+                .as_str()
+                .is_some_and(|w| w.contains(reason) && w.contains(&format!("member {member}")))
+        })
+        .await;
+        assert!((0..3).all(|m| c.group(m).store.record().is_none()));
+        c.stop(member).await;
+        c.start(member);
+        c.wait("all store the layout", |c| c.stored(&[0, 1, 2]))
+            .await;
+    }
+}
+
+/// A member can hold the layout back, for example a promoted observer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_member_holds_the_layout_back() {
+    let mut c = Cluster::new(3, &[2]);
+    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut observer = settings(3, &[2], 2);
+    let flag = blocked.clone();
+    observer.blocked = Arc::new(move || {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| "it was promoted".into())
+    });
+    c.start_with(observer);
+    c.start(0);
+    c.start(1);
+    c.wait("0 says who blocks it", |c| {
+        c.group(0).status()["waitingFor"] == "member 2: it was promoted"
+    })
+    .await;
+    assert!((0..3).all(|m| c.group(m).store.record().is_none()));
+    blocked.store(false, std::sync::atomic::Ordering::SeqCst);
+    c.wait("all store the layout", |c| c.stored(&[0, 1, 2]))
+        .await;
+}
+
+/// Member 0 asks for votes and is gone before it replicates anything. The two
+/// that stored its vote still know the voters, also after a restart, and elect
+/// a leader without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_group_forms_when_the_first_candidate_dies_after_its_votes() {
+    let mut c = Cluster::new(3, &[]);
+    let r = record(3);
+    let request = serde_json::to_value(LayoutRequest::Raft {
+        group: r.group_id(),
+        message: RaftMessage::Vote(VoteRequest::new(
+            openraft::Vote::new(1, 0),
+            Some(openraft::LogId::default()),
+        )),
+    })
+    .unwrap();
+    for m in [1, 2] {
+        let group = c.open(settings(3, &[], m));
+        group.store.agree(r.clone()).await.unwrap();
+        let answer = group.handle(request.clone()).await.unwrap();
+        assert_eq!(answer["vote_granted"], true, "{answer}");
+    }
+    for m in [1, 2] {
+        c.stop(m).await;
+        c.start(m);
+    }
+    c.wait("1 and 2 store the layout", |c| c.stored(&[1, 2]))
+        .await;
+}
+
+/// The leader loses its quorum before version 1 commits. However often it tries,
+/// also with a stalled Raft node and after a restart, its log keeps one version 1,
+/// which commits when the quorum is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_without_quorum_proposes_the_first_layout_once() {
+    let mut c = Cluster::new(3, &[]);
+    let r = record(3);
+    for m in 0..3 {
+        let group = c.open(settings(3, &[], m));
+        group.store.agree(r.clone()).await.unwrap();
+    }
+    c.group(0).raft(&r).await.unwrap();
+    c.wait("0 leads", |c| c.has_quorum(0)).await;
+    c.stop(1).await;
+    c.stop(2).await;
+
+    // While the Raft node is stalled, a proposal would only wait in its queue.
+    let (resume, stalled) = std::sync::mpsc::channel::<()>();
+    let raft = c.group(0).raft.get().unwrap().clone();
+    let stall = tokio::spawn(async move { raft.with_raft_state(move |_| stalled.recv()).await });
+    for _ in 0..2 {
+        c.group(0).step().await.unwrap_err();
+    }
+    resume.send(()).unwrap();
+    stall.await.unwrap().unwrap().unwrap();
+
+    c.group(0).step().await.unwrap_err();
+    let log = c.group(0).store.log_len();
+    for _ in 0..2 {
+        c.group(0).step().await.unwrap_err();
+    }
+    assert_eq!(c.group(0).store.genesis_entries(), 1);
+    assert_eq!(c.group(0).store.log_len(), log);
+
+    c.stop(0).await;
+    c.open(settings(3, &[], 0));
+    c.group(0).raft(&r).await.unwrap();
+    c.wait("0 leads again", |c| c.group(0).status()["leader"] == 0)
+        .await;
+    c.group(0).step().await.unwrap_err();
+    assert_eq!(c.group(0).store.genesis_entries(), 1);
+    assert_eq!(c.group(0).store.log_len(), log);
+
+    c.stop(0).await;
+    for m in 0..3 {
+        c.start(m);
+    }
+    c.wait("all store the layout", |c| c.stored(&[0, 1, 2]))
+        .await;
+    assert_eq!(c.group(0).store.genesis_entries(), 1);
+}
+
+/// A member accepts exactly the voters that some agreeing majority gives, for
+/// every set of agreeing members of an 8-member cluster with one observer.
+#[test]
+fn every_choice_of_first_voters_is_accepted() {
+    let mut made = 0;
+    for mask in 0u32..1 << 8 {
+        let agrees = |id: u32| mask & (1 << id) != 0;
+        let Some(r) = settings(8, &[1], 0).genesis(&directories(8), agrees) else {
+            continue;
+        };
+        made += 1;
+        assert!(r.layout_voters.iter().all(|&v| v != 1 && agrees(v)));
+        assert_eq!(settings(8, &[1], 6).objection(&r), None, "{mask:b}");
+    }
+    assert!(made > 0);
+}

@@ -42,7 +42,7 @@ const ALLOWED: &[&str] = &[
     "ServerImpl::spawn_observer_learner_reconcile",
     "ServerImpl::spawn_promoted_observer_fence",
     "ServerImpl::spawn_observer_reconcile_loop",
-    "ServerImpl::spawn_observer_definition_mirror",
+    "ServerImpl::spawn_definition_mirror",
     "ServerImpl::spawn_pressure_gossip",
     "ServerImpl::spawn_background_reconcilers",
     "ServerImpl::spawn_background_reconcilers_with",

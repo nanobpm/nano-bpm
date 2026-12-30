@@ -6,6 +6,8 @@
 
 mod jobs;
 
+pub(crate) use jobs::JobChanges;
+
 #[cfg(test)]
 mod tests;
 

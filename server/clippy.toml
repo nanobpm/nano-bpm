@@ -7,3 +7,11 @@ allow-expect-in-tests = true
 await-holding-invalid-types = [
     { path = "tokio::sync::watch::Ref", reason = "blocks the watch sender: copy the value out before awaiting" },
 ]
+
+# openraft queues these on an unbounded channel and keeps a request whose caller
+# gave up, so retries against a stalled core would grow it (#4706). Go through
+# `RaftPartition`, which caps them.
+disallowed-methods = [
+    { path = "openraft::Raft::get_read_log_id", reason = "unbounded queue: use RaftPartition::read_log_id" },
+    { path = "openraft::Raft::ensure_linearizable", reason = "unbounded queue: use RaftPartition::ensure_linearizable" },
+]

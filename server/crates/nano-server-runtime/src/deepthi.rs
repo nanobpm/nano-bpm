@@ -32,6 +32,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
+use nano_server_storage::ended_watch::{EndedInstances, EndsHold};
 use tokio::sync::oneshot;
 
 use crate::backpressure::AdaptiveController;
@@ -143,6 +144,12 @@ pub enum Admitted<R> {
     DiedRunning,
 }
 
+/// How many [`DeepthiHandle::try_with_within`] jobs one engine mailbox may hold
+/// (#4706 review). A job whose caller gave up stays queued until the engine
+/// reaches it, so retries against a stalled actor would otherwise grow the
+/// unbounded queue for as long as the stall lasts.
+pub const MAX_QUEUED_BOUNDED_JOBS: usize = 1024;
+
 /// Scheduling priority for a queued [`Job`].
 ///
 /// The engine actor is a single writer shared by *creation* and *completion*:
@@ -179,6 +186,9 @@ struct Mailbox {
     /// mailbox owns it so both the producers (depth updates on push/pop) and the
     /// consumer loop (job count, in-progress-job stamp, alive flag) can reach it.
     stats: Arc<ActorStats>,
+    /// The [`MAX_QUEUED_BOUNDED_JOBS`] permits. A job owns its permit, so it is
+    /// released when the job leaves the queue, not when its caller gives up.
+    bounded_jobs: Arc<tokio::sync::Semaphore>,
 }
 
 struct MailboxInner {
@@ -209,6 +219,7 @@ impl Mailbox {
             }),
             signal: Condvar::new(),
             stats: ActorStats::new(partition),
+            bounded_jobs: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BOUNDED_JOBS)),
         })
     }
 
@@ -382,6 +393,8 @@ pub type SnapshotPublishGuard = tokio::sync::OwnedMutexGuard<()>;
 /// no async task ever blocks a tokio worker on a contended lock.
 pub struct DeepthiHandle {
     mb: Arc<Mailbox>,
+    /// The journal's recent instance ends, reachable without an engine turn.
+    ended: Arc<EndedInstances>,
 }
 
 impl Clone for DeepthiHandle {
@@ -393,6 +406,7 @@ impl Clone for DeepthiHandle {
             .producers += 1;
         Self {
             mb: Arc::clone(&self.mb),
+            ended: Arc::clone(&self.ended),
         }
     }
 }
@@ -472,6 +486,7 @@ impl DeepthiHandle {
     ) -> Self {
         let mb = Mailbox::new(partition);
         let consumer = Arc::clone(&mb);
+        let ended = Arc::clone(journal.ended_instances());
         let profile = std::env::var_os("NANOBPM_ACTOR_PROFILE").is_some();
         // Startup-only (partition boot / lazy replica engine): a thread-spawn
         // failure is OS resource exhaustion at boot, which is unrecoverable —
@@ -508,7 +523,13 @@ impl DeepthiHandle {
                 }
             })
             .expect("spawn engine thread");
-        Self { mb }
+        Self { mb, ended }
+    }
+
+    /// Keeps every instance end this engine records from now on until the hold
+    /// is dropped (#4716). Takes no engine turn.
+    pub fn hold_instance_ends(&self) -> EndsHold {
+        EndedInstances::hold(&self.ended)
     }
 
     /// Command loop with per-command timing. Drives two optional consumers of the
@@ -639,6 +660,9 @@ impl DeepthiHandle {
     /// upgrades it to a strong handle before the PENDING→RUNNING transition and
     /// holds it until the closure returns, so running work keeps its lifecycle
     /// fence even if the caller is aborted and drops its own handle.
+    ///
+    /// Also `None`, without queueing, while [`MAX_QUEUED_BOUNDED_JOBS`] such
+    /// jobs are still queued, cancelled ones included (#4706 review).
     pub async fn try_with_within<R, F, L>(
         &self,
         bound: std::time::Duration,
@@ -658,11 +682,13 @@ impl DeepthiHandle {
                 let _ = self.0.try_cancel();
             }
         }
+        let permit = Arc::clone(&self.mb.bounded_jobs).try_acquire_owned().ok()?;
         let claim = Arc::new(QueueClaim::new(f));
         let job_claim = Arc::clone(&claim);
         let job_lease = Arc::downgrade(lease);
         let cancel = CancelOnDrop(claim);
         let fut = Box::pin(self.try_with_priority(Priority::High, move |journal| {
+            let _permit = permit;
             // Upgrade BEFORE claiming the job: if the caller is gone the lease
             // may be gone too, and the job must not run unfenced.
             let job_lease = job_lease.upgrade()?;
@@ -673,6 +699,22 @@ impl DeepthiHandle {
         await_or_cancel(Some(Instant::now() + bound), &cancel.0, fut)
             .await
             .flatten()
+            .flatten()
+    }
+
+    /// [`try_with_within`](Self::try_with_within) for a read-only probe whose
+    /// caller must have an answer within `bound` (#4706 review): `None` also
+    /// when the actor started `f` but did not finish it in time. An abandoned
+    /// probe holds its place in the queue cap until the actor is through with
+    /// it. Only for an `f` without effects, which may still run to its end.
+    pub async fn try_probe_within<R, F>(&self, bound: std::time::Duration, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        tokio::time::timeout(bound, self.try_with_within(bound, &Arc::new(()), f))
+            .await
+            .ok()
             .flatten()
     }
 
@@ -1305,6 +1347,78 @@ mod tests {
         assert_eq!(
             h.try_with_within(Duration::from_secs(5), &Arc::new(()), |_j| 7)
                 .await,
+            Some(7)
+        );
+    }
+
+    /// #4706 review: jobs whose callers gave up still count towards the cap
+    /// until a stalled actor drains them, so retries never grow the queue.
+    #[tokio::test]
+    async fn try_with_within_bounds_the_queue_of_a_stalled_actor() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let stats = Arc::clone(h.stats());
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_journal| {
+            let _ = in_tx.send(());
+            let _ = gate_rx.recv();
+        });
+        in_rx.recv().expect("the actor is stalled in a job");
+        for _ in 0..MAX_QUEUED_BOUNDED_JOBS + 10 {
+            assert!(
+                h.try_with_within(Duration::ZERO, &Arc::new(()), |_j| ())
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            stats.hi_depth.load(Ordering::Relaxed),
+            MAX_QUEUED_BOUNDED_JOBS
+        );
+        gate_tx.send(()).expect("release gate");
+        wait_until(|| stats.hi_depth.load(Ordering::Relaxed) == 0);
+        h.with(|_j| ()).await;
+        assert_eq!(
+            h.try_with_within(Duration::from_secs(5), &Arc::new(()), |_j| 7)
+                .await,
+            Some(7),
+            "a drained queue admits again"
+        );
+    }
+
+    /// #4706 review: a probe the actor started but does not finish is given up
+    /// at the bound, and holds its place in the cap until the actor is through
+    /// with it. Red before the fix: the caller waited for the running probe.
+    ///
+    /// The clock is paused until the actor has signalled from inside the probe,
+    /// so the bound cannot elapse while the probe is still queued.
+    #[tokio::test(start_paused = true)]
+    async fn try_probe_within_gives_up_on_a_probe_that_stalls_while_running() {
+        use futures_util::FutureExt;
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+        let bound = Duration::from_millis(500);
+        let mut probe = std::pin::pin!(h.try_probe_within(bound, move |_j| {
+            let _ = in_tx.send(());
+            let _ = gate_rx.recv();
+        }));
+        assert_eq!(probe.as_mut().now_or_never(), None, "the probe is queued");
+        // Blocks the runtime's only thread, so the paused clock stands still.
+        in_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the actor started the probe");
+        // Resumed, not advanced: the bounded lookup takes its deadline from the
+        // std clock, which an advanced clock would leave behind.
+        tokio::time::resume();
+        let answer = tokio::time::timeout(bound * 3, probe).await;
+        let free = h.mb.bounded_jobs.available_permits();
+        gate_tx.send(()).expect("release the probe");
+        assert_eq!(answer, Ok(None), "given up at the bound");
+        assert_eq!(free, MAX_QUEUED_BOUNDED_JOBS - 1, "it still holds its slot");
+        wait_until(|| h.mb.bounded_jobs.available_permits() == MAX_QUEUED_BOUNDED_JOBS);
+        assert_eq!(
+            h.try_probe_within(Duration::from_secs(5), |_j| 7).await,
             Some(7)
         );
     }

@@ -781,7 +781,7 @@ impl PartitionStateMachine {
                     // review): syncing by reopening the promoted path could flush
                     // a different file swapped in at that path, leaving the body
                     // the engine adopts unsynced.
-                    f.sync_all()?;
+                    nano_server_storage::durable_fs::sync_file(&f)?;
                     Ok((snap, f))
                 },
             )
@@ -1363,7 +1363,12 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         })?;
         // Fail closed: an unreadable off-heap row aborts the build before the
         // durable pointer is written and before openraft purges the covered log.
-        write_result.map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+        if let Err(e) = write_result {
+            // No pointer names this body yet, so a failed directory barrier must
+            // not leave it behind (#4610).
+            let _ = std::fs::remove_file(&path);
+            return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+        }
 
         // Writable: Windows' FlushFileBuffers rejects a read-only handle.
         let file = std::fs::OpenOptions::new()
@@ -1376,7 +1381,7 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         // Durable enough to serve to a follower even across a crash: the log is
         // still the authoritative tier, but a torn snapshot must never be shipped.
         let fsync_start = std::time::Instant::now();
-        file.sync_all()
+        nano_server_storage::durable_fs::sync_file(&file)
             .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
         // Attribute the returning-owner recovery notch to snapshot-build IO: a
         // large resident SM makes this serialize + sync_all stall the shared
@@ -1431,7 +1436,9 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
                 .map_err(|e| StorageIOError::read_snapshot(Some(newer_meta.signature()), &e))?;
             return Ok(Snapshot {
                 meta: newer_meta,
-                snapshot: Box::new(SnapshotFile::open(tokio_file, newer_path)),
+                snapshot: Box::new(
+                    SnapshotFile::open(tokio_file, newer_path, &self.sm.halt.snapshot_gate()).await,
+                ),
             });
         }
         let stored = StoredSnapshot::new(meta.clone(), path.clone());
@@ -1473,7 +1480,9 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
         Ok(Snapshot {
             meta,
-            snapshot: Box::new(SnapshotFile::open(tokio_file, path)),
+            snapshot: Box::new(
+                SnapshotFile::open(tokio_file, path, &self.sm.halt.snapshot_gate()).await,
+            ),
         })
     }
 }
@@ -1747,6 +1756,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // partition's one-way latch. Applied as
                                 // written; never re-derived from peer state.
                                 journal.set_capability_activation_envelope(activate_capabilities);
+                                // #4663: job priority as Camunda decides it
+                                // only once the partition activated
+                                // `job-priority-v1` (read from its state);
+                                // until then as the previous release did.
+                                journal.set_camunda_job_priority(false);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -2026,13 +2040,13 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
             .map_err(|e| StorageIOError::write_snapshot(None, &e))?
             .into_std()
             .await;
-        // The chunks are written after this lifecycle guard is gone, so they
-        // run under the member's receive gate, which retirement closes (#4497).
+        // The chunks are written after this lifecycle guard is gone, so the file
+        // belongs to the member's gate, which retirement closes (#4497).
         Ok(Box::new(SnapshotFile::receiving(
             file,
             path,
             in_flight,
-            self.halt.receive_gate(),
+            &self.halt.snapshot_gate(),
         )))
     }
 
@@ -2047,6 +2061,15 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<RaftConfig>>, StorageError<NodeId>> {
+        // Held across the open (#4828), so a retired member opens no file: its
+        // directory may be moved away.
+        let _lifecycle = self.enter_lifecycle().await.ok_or_else(|| {
+            PartitionStateMachine::retired_error(
+                ErrorSubject::Snapshot(None),
+                ErrorVerb::Read,
+                "serve a Raft snapshot",
+            )
+        })?;
         // Copy the small (meta, path) pair out from under the lock so the file
         // open can `.await` without holding the std mutex.
         let entry = {
@@ -2065,7 +2088,9 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                     .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
                 Ok(Some(Snapshot {
                     meta,
-                    snapshot: Box::new(SnapshotFile::open(file, path)),
+                    snapshot: Box::new(
+                        SnapshotFile::open(file, path, &self.halt.snapshot_gate()).await,
+                    ),
                 }))
             }
             None => Ok(None),

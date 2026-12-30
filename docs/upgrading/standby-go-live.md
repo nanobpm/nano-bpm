@@ -54,6 +54,11 @@ rest, and the source compares five things with its own: the engine state, what t
 the source fences itself durably and the standby leads. Without `--serve`, start the server on `<dir>`
 yourself. Then move the client address.
 
+On 15.9 GB of data the pause was 2.6 s, without the change of the client address
+([measurement](../adr/0074-standby-catch-up-and-planned-go-live.md#implementation-notes-measured-write-pause-4537)).
+The attach before it took 45 minutes, while the source kept serving. Go live at a quiet time: the source
+refuses to stop writes while its own read model is more than `--max-lag-events` behind.
+
 The old source answers every request with 503 and an `x-nano-new-leader` header, also after a restart.
 Reading the history takes longer on a large data directory, but the source serves meanwhile. It
 deletes no old history until the go-live ends, so leave some free disk space. If anything
@@ -64,7 +69,8 @@ takes a new base copy.
 Audit log entries of commands the source rejected after the base copy stay on the source.
 
 Writes paused on the source for up to `NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS` (30 s) resume if the
-go-live does not finish.
+go-live does not finish. To allow a longer pause, set it on the source and also for the `go-live`
+command, which waits that long for the source to stop writes.
 
 A job locked before the switch stays locked, and its worker can complete it on the new node. A worker
 that did its work but could not report it sees the job again after the lock expires, as after any

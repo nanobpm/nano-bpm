@@ -15,6 +15,7 @@
 //! cut here. [`attach`] does the same for the base copy (#4438).
 
 mod attach;
+mod compaction;
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -76,7 +77,7 @@ impl Moment {
 const CUT: &str = "PL_CUT";
 /// The smallest segment size; one [`create_large`] fills it.
 const SEAL: (&str, &str) = ("NANOBPMN_JOURNAL_SEGMENT_BYTES", "1048576");
-const DRAIN: (&str, &str) = ("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "3000");
+const DRAIN: (&str, &str) = (DRAIN_TIMEOUT, "3000");
 
 /// A [`Pair`] on two hosts that can lose power.
 struct Hosts {
@@ -104,9 +105,18 @@ fn create_large(port: u16) -> String {
 
 /// Whether the journal in `dir` has a sealed segment.
 fn has_sealed(dir: &Path) -> bool {
+    has_file(dir, "journal.seg.")
+}
+
+/// Whether the journal in `dir` has a compacted segment in its cold archive.
+fn has_archived(dir: &Path) -> bool {
+    has_file(dir, "journal.cold.")
+}
+
+fn has_file(dir: &Path, prefix: &str) -> bool {
     tree(dir).keys().any(|p| {
         let name = p.file_name().unwrap().to_string_lossy();
-        name.starts_with("journal.seg.")
+        name.starts_with(prefix)
     })
 }
 
@@ -323,7 +333,10 @@ fn cut_go_live(moment: Moment, n: usize, old: &str, new: &str) {
     let left = hosts.record(&hosts.standby_dir());
     let expected = if moment.durable() { new } else { old };
     assert!(is_state(left.as_ref(), expected), "{at}: {left:?}");
-    assert_eq!(has_sealed(&hosts.standby_dir()), fenced, "{at}");
+    // The checkpoint before the drain archives what it sealed (#4537).
+    if fenced {
+        assert!(has_archived(&hosts.standby_dir()), "{at}");
+    }
     // The source's fence is durable before the standby hears of it.
     assert_eq!(hosts.leaders().0, !fenced, "{at}");
     hosts.recover_go_live(acked, &at);

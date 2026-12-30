@@ -1,0 +1,444 @@
+//! A real three-process leader-durable cluster (RF=3) with durable data
+//! directories, OS kills and disk loss, shared by the crash e2e suites.
+#![allow(dead_code, reason = "each suite uses its own subset")]
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use crate::common::server_command;
+use crate::ports::reserve_node_ports;
+use crate::server_guard::{self, ServerGuard};
+
+pub const NODES: usize = 3;
+pub const PARTITIONS: u64 = 3;
+/// The partition under test, statically owned by node 1 (`p % NODES`).
+pub const P: usize = 1;
+pub const OWNER: usize = 1;
+/// Acknowledged creates on [`P`] per phase.
+pub const CREATES_PER_PHASE: usize = 3;
+pub struct Member {
+    port: u16,
+    data: PathBuf,
+    guard: Option<ServerGuard>,
+}
+
+pub struct Cluster {
+    _dir: tempfile::TempDir,
+    nodes: String,
+    /// Leaderless supervisor passes (~500 ms each) before a survivor may be
+    /// promoted.
+    grace_ticks: u32,
+    /// Extra environment for every member.
+    env: Vec<(&'static str, &'static str)>,
+    members: Vec<Member>,
+}
+
+impl Cluster {
+    pub fn new(grace_ticks: u32, env: &[(&'static str, &'static str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let ports = reserve_node_ports::<NODES>();
+        let nodes = ports
+            .iter()
+            .map(|p| format!("http://127.0.0.1:{p}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let members = ports
+            .iter()
+            .enumerate()
+            .map(|(id, &port)| {
+                let data = dir.path().join(format!("node{id}")).join("data");
+                std::fs::create_dir_all(&data).unwrap();
+                Member {
+                    port,
+                    data,
+                    guard: None,
+                }
+            })
+            .collect();
+        Self {
+            _dir: dir,
+            nodes,
+            grace_ticks,
+            env: env.to_vec(),
+            members,
+        }
+    }
+
+    pub fn start(&mut self, id: usize) {
+        let m = &mut self.members[id];
+        assert!(m.guard.is_none(), "node {id} already running");
+        let mut cmd = server_command();
+        cmd.stdout(Stdio::null())
+            .env("NANOBPMN_DATA_DIR", &m.data)
+            .env("NANOBPMN_NODES", &self.nodes)
+            .env("NANOBPMN_NODE_ID", id.to_string())
+            .env("NANOBPMN_RF", NODES.to_string())
+            .env("NANOBPMN_PARTITIONS", PARTITIONS.to_string())
+            .env("NANOBPMN_RAFT", "1")
+            // The leader-durable hand-off (#4303): the leader is the sole
+            // voter, the other replicas are learners.
+            .env("NANOBPMN_REPLICATION", "leader-durable")
+            .env_remove("NANOBPMN_RECLAIM_HANDOFF")
+            .env(
+                "NANOBPMN_LEADER_DURABLE_GRACE_TICKS",
+                self.grace_ticks.to_string(),
+            )
+            // #2302: a multi-node topology refuses to start without a secret.
+            .env("NANOBPMN_CLUSTER_SECRET", "e2e-cluster-secret")
+            .env("NANOBPMN_CLUSTER_TLS", "off")
+            // Members share one disk on a runner; admission control is not
+            // under test (see rf3_create_failover_e2e).
+            .env("NANOBPMN_TIER1", "0")
+            .env("NANOBPMN_CREATE_PLACEMENT", "protect")
+            .env("PORT", m.port.to_string())
+            .env_remove("NANOBPM_CONFIG")
+            .env_remove("NANOBPM_API_TOKEN")
+            .env_remove("NANOBPMN_INTERNAL_ADDR")
+            .env_remove("NANOBPMN_CLUSTER_TLS_CERT")
+            .env_remove("NANOBPMN_CLUSTER_TLS_KEY")
+            .env_remove("NANOBPMN_CLUSTER_TLS_CA")
+            .envs(self.env.iter().copied());
+        m.guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
+    }
+
+    /// Replaces the extra environment of the members started from now on.
+    pub fn set_env(&mut self, env: &[(&'static str, &'static str)]) {
+        self.env = env.to_vec();
+    }
+
+    /// SIGKILLs the member's process group (`ServerGuard`'s drop) and reaps it:
+    /// no shutdown hook runs, so only what is already on disk survives.
+    pub fn kill(&mut self, id: usize) {
+        self.members[id].guard = None;
+    }
+
+    /// Deletes a stopped member's data: its disk is lost.
+    pub fn wipe(&mut self, id: usize) {
+        let m = &self.members[id];
+        assert!(m.guard.is_none(), "node {id} still running");
+        std::fs::remove_dir_all(&m.data).unwrap();
+        std::fs::create_dir_all(&m.data).unwrap();
+    }
+
+    /// Whether member `id` kept a diverged copy of [`P`] in its data directory.
+    pub fn kept_copy(&self, id: usize) -> bool {
+        let prefix = format!("p{P}.diverged-");
+        std::fs::read_dir(self.members[id].data.join("raft"))
+            .unwrap()
+            .any(|e| {
+                let name = e.unwrap().file_name();
+                name.to_string_lossy().starts_with(&prefix)
+            })
+    }
+
+    pub fn port(&self, id: usize) -> u16 {
+        self.members[id].port
+    }
+
+    pub fn running(&self) -> Vec<usize> {
+        (0..NODES)
+            .filter(|&id| self.members[id].guard.is_some())
+            .collect()
+    }
+
+    pub fn assert_running(&mut self) {
+        for (id, m) in self.members.iter_mut().enumerate() {
+            if let Some(guard) = m.guard.as_mut() {
+                assert!(guard.exited().is_none(), "node {id} exited unexpectedly");
+            }
+        }
+    }
+}
+
+pub fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
+    let bound = Duration::from_secs(15);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = TcpStream::connect_timeout(&addr, bound).ok()?;
+    s.set_read_timeout(Some(bound)).ok()?;
+    s.set_write_timeout(Some(bound)).ok()?;
+    let body = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).ok()?;
+    let raw = String::from_utf8_lossy(&raw);
+    let status = raw.split_whitespace().nth(1)?.parse().ok()?;
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string())?;
+    Some((status, body))
+}
+
+pub fn wait_for(what: &str, limit: Duration, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if f() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// One member's own `/debug/raft` line for one partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RaftView {
+    pub leading: bool,
+    pub term: i64,
+    pub leader: i64,
+    pub last_log: i64,
+    pub applied: i64,
+}
+
+/// The member's whole `/debug/raft` answer.
+pub fn debug_raft(c: &Cluster, id: usize) -> Option<String> {
+    request(c.port(id), "GET", "/debug/raft", None)
+        .filter(|(status, _)| *status == 200)
+        .map(|(_, body)| body)
+}
+
+pub fn raft_view(port: u16) -> Option<RaftView> {
+    raft_view_of(port, P as u64)
+}
+
+/// One member's own `/debug/raft` line for partition `p`.
+pub fn raft_view_of(port: u16, p: u64) -> Option<RaftView> {
+    let (200, body) = request(port, "GET", "/debug/raft", None)? else {
+        return None;
+    };
+    body.lines().find_map(|line| {
+        let field = |k: &str| {
+            line.split_whitespace()
+                .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
+        };
+        let num = |k: &str| field(k).and_then(|v| v.parse::<i64>().ok());
+        (num("partition")? == p as i64).then_some(())?;
+        Some(RaftView {
+            leading: field("state")? == "Leader",
+            term: num("term")?,
+            leader: num("leader")?,
+            last_log: num("last_log")?,
+            applied: num("applied")?,
+        })
+    })
+}
+
+/// Waits until every running member names `leader` as the leader of [`P`] and
+/// `leader` itself reports the `Leader` state; returns the leader's view.
+pub fn wait_leads(c: &Cluster, leader: usize, what: &str) -> RaftView {
+    wait_leads_of(c, P as u64, leader, what)
+}
+
+/// [`wait_leads`] for partition `p`.
+pub fn wait_leads_of(c: &Cluster, p: u64, leader: usize, what: &str) -> RaftView {
+    let mut out = None;
+    wait_for(what, Duration::from_secs(90), || {
+        let views: Option<Vec<_>> = c
+            .running()
+            .iter()
+            .map(|&id| raft_view_of(c.port(id), p))
+            .collect();
+        let Some(views) = views else { return false };
+        let ok = views.iter().all(|v| v.leader == leader as i64)
+            && raft_view_of(c.port(leader), p).is_some_and(|v| v.leading);
+        if ok {
+            out = raft_view_of(c.port(leader), p);
+        }
+        ok && out.is_some()
+    });
+    out.unwrap()
+}
+
+/// Waits until every running member has APPLIED [`P`] through `leader`'s
+/// current log index (promotion seeds from the applied replica engine, so an
+/// equal `last_log` alone could still hide an unapplied acknowledged create).
+pub fn wait_caught_up(c: &Cluster, leader: usize, step: &str) {
+    wait_caught_up_on(c, P as u64, leader, step);
+}
+
+/// [`wait_caught_up`] for partition `p`.
+pub fn wait_caught_up_on(c: &Cluster, p: u64, leader: usize, step: &str) {
+    let target = raft_view_of(c.port(leader), p)
+        .expect("leader view before the catch-up")
+        .last_log;
+    wait_for(
+        &format!("{step}: the learners to apply through index {target}"),
+        Duration::from_secs(60),
+        || {
+            let views: Option<Vec<_>> = c
+                .running()
+                .iter()
+                .map(|&id| raft_view_of(c.port(id), p))
+                .collect();
+            views.is_some_and(|v| v.iter().all(|x| x.applied >= target))
+        },
+    );
+}
+
+/// Waits until a surviving member leads [`P`] on every running member's view.
+pub fn wait_failover(c: &Cluster) -> usize {
+    let mut out = None;
+    wait_for(
+        "a survivor to take over the partition",
+        Duration::from_secs(u64::from(c.grace_ticks) / 2 + 90),
+        || {
+            let views: Option<Vec<_>> = c
+                .running()
+                .iter()
+                .map(|&id| raft_view(c.port(id)))
+                .collect();
+            let Some(views) = views else { return false };
+            let leader = views[0].leader;
+            out = usize::try_from(leader)
+                .ok()
+                .filter(|&l| l != OWNER && views.iter().all(|v| v.leader == leader));
+            out.is_some_and(|l| raft_view(c.port(l)).is_some_and(|v| v.leading))
+        },
+    );
+    out.unwrap()
+}
+
+/// `none start -> service task -> end`, with DI: instances stay ACTIVE.
+pub fn parked_bpmn(id: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{id}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:serviceTask id="work"><bpmn:extensionElements><zeebe:taskDefinition type="{id}-work" /></bpmn:extensionElements><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:serviceTask>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="work" />
+    <bpmn:sequenceFlow id="f2" sourceRef="work" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{id}">
+    <bpmndi:BPMNPlane id="pl-{id}" bpmnElement="{id}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="work_di" bpmnElement="work"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="340" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="290" y="118" /><di:waypoint x="340" y="118" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+/// Deploys `demo` through `via` (multipart), retrying until a leader accepts it.
+pub fn deploy_demo(c: &Cluster, via: usize) {
+    let boundary = "----nanoHandoffBoundary";
+    let content = parked_bpmn("demo");
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"resources\"; \
+         filename=\"demo.bpmn\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n\
+         --{boundary}--\r\n"
+    );
+    let raw = format!(
+        "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: multipart/form-data; boundary={boundary}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    wait_for("the demo deployment", Duration::from_secs(90), || {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], c.port(via)));
+        let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(10)) else {
+            return false;
+        };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+        if s.write_all(raw.as_bytes()).is_err() {
+            return false;
+        }
+        server_guard::read_status(&mut s) == Some(200)
+    });
+}
+
+/// Creates one `demo` instance through `via`: its key once acknowledged.
+pub fn try_create(c: &Cluster, via: usize) -> Option<u64> {
+    let (status, body) = request(
+        c.port(via),
+        "POST",
+        "/v2/process-instances",
+        Some(r#"{"processDefinitionId":"demo"}"#),
+    )?;
+    let key = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["processInstanceKey"].as_str()?.parse::<u64>().ok());
+    key.filter(|_| status == 200)
+}
+
+/// Acknowledges [`CREATES_PER_PHASE`] creates on partition [`P`] through `via`.
+pub fn ack_creates_on_p(c: &Cluster, via: usize, step: &str, keys: &mut Vec<u64>) {
+    ack_creates_on(c, P as u64, via, step, keys);
+}
+
+/// [`ack_creates_on_p`] for partition `p`.
+pub fn ack_creates_on(c: &Cluster, p: u64, via: usize, step: &str, keys: &mut Vec<u64>) {
+    let mut landed = 0;
+    wait_for(
+        &format!("{step}: {CREATES_PER_PHASE} acknowledged creates on partition {p}"),
+        Duration::from_secs(90),
+        || {
+            if let Some(key) = try_create(c, via)
+                && nanobpmn_engine_core::partition_of(key) == p
+            {
+                keys.push(key);
+                landed += 1;
+            }
+            landed >= CREATES_PER_PHASE
+        },
+    );
+}
+
+/// Every running member serves every acknowledged instance.
+pub fn assert_visible_everywhere(c: &Cluster, step: &str, keys: &[u64]) {
+    for id in c.running() {
+        for key in keys {
+            let path = format!("/v2/process-instances/{key}");
+            let mut last = None;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                last = request(c.port(id), "GET", &path, None);
+                if matches!(last, Some((200, _))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                matches!(last, Some((200, _))),
+                "{step}: acknowledged instance {key} is lost on node {id} (last answer {last:?})"
+            );
+        }
+    }
+}
+
+/// Exactly one member reports the `Leader` state for [`P`]; every running
+/// member must answer (an unreadable view could hide a second leader).
+pub fn assert_single_leader(c: &Cluster, step: &str) {
+    let mut views = Vec::new();
+    wait_for(
+        &format!("{step}: a readable Raft view from every member"),
+        Duration::from_secs(30),
+        || {
+            let got: Option<Vec<_>> = c
+                .running()
+                .into_iter()
+                .map(|id| raft_view(c.port(id)).map(|v| (id, v)))
+                .collect();
+            got.map(|g| views = g).is_some()
+        },
+    );
+    let leading: Vec<usize> = views
+        .iter()
+        .filter(|(_, v)| v.leading)
+        .map(|&(id, _)| id)
+        .collect();
+    assert_eq!(
+        leading,
+        vec![OWNER],
+        "{step}: exactly the owner may lead partition {P}"
+    );
+}

@@ -501,8 +501,8 @@ pub(crate) fn configured_layout() -> basecopy::StoreLayout {
         partitions,
         // An invalid topology is refused by the start itself; it is no reason
         // to adopt a copy first.
-        single_node: crate::cluster::Topology::try_from_env(partitions as u64)
-            .is_ok_and(|t| t.is_single_node()),
+        single_node: crate::layout_group::resolve_from_env()
+            .is_ok_and(|r| r.topology.is_single_node()),
     }
 }
 

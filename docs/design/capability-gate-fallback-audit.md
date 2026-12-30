@@ -57,11 +57,23 @@ Resolved by https://github.com/nanobpm/nano-bpm/pull/4256 (cluster version
   `every_latchable_gate_survives_a_voter_down_and_a_leader_change` and
   `a_mixed_version_group_never_latches_a_capability`.
 - **Latch-only capabilities.** `scope-teardown-stage-cleanup-v1`
-  (https://github.com/nanobpm/nano-bpm/issues/4055) has no per-entry gate:
-  the engine runs the previous release's stage cleanup until the partition
-  activates it through the same latch, so it never falls back once
+  (https://github.com/nanobpm/nano-bpm/issues/4055) and
+  `adhoc-completion-wait-v1`
+  (https://github.com/nanobpm/nano-bpm/issues/4779) have no per-entry gate:
+  the engine keeps the previous release's behaviour until the partition
+  activates them through the same latch, so they never fall back once
   activated. A non-replicated journal has no peer to agree with and always
-  runs it, without the latch.
+  runs them, without the latch. `adhoc-terminated-tool-release-v1`
+  (https://github.com/nanobpm/nano-bpm/issues/4761: a modification releases
+  the ad-hoc tools it terminates and registers those it activates),
+  `event-subprocess-enclosing-compensation-v1`
+  (https://github.com/nanobpm/nano-bpm/issues/4798: a compensation throw in an
+  event sub-process also compensates the enclosing scope) and
+  `listener-job-error-rejection-v1`
+  (https://github.com/nanobpm/nano-bpm/issues/4839: a listener job cannot throw
+  a BPMN error) work the same way, as does `adhoc-cancelled-end-listeners-v1`
+  (https://github.com/nanobpm/nano-bpm/issues/4853: an ad-hoc sub-process that
+  cancels its remaining instances runs its `end` listeners).
 - **The dedicated latches** (MESSAGE_CORRELATION_ACK, EVENT_GATEWAY_RUNTIME,
   BOUNDARY_CANCELING_LISTENERS, SUBSCRIPTION_PROCESS_ID_ENVELOPE,
   MESSAGE_CORRELATION_ACK_V2, START_DISPATCH_ACK, ADHOC_CONTAINER_OUTPUTS)

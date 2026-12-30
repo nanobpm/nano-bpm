@@ -1,0 +1,57 @@
+{
+  "name": "adhoc-compensation-after-completion",
+  "bpmn": "process.bpmn",
+  "processId": "parity-adhoc-compensation-after",
+  "variables": {},
+  "steps": [
+    {
+      "op": "activateAndComplete",
+      "jobType": "a",
+      "expectJobs": 1,
+      "variables": {
+        "result": "A"
+      }
+    },
+    {
+      "op": "activateAndComplete",
+      "jobType": "b",
+      "expectJobs": 1,
+      "variables": {
+        "result": "B"
+      }
+    },
+    {
+      "op": "activateAndComplete",
+      "jobType": "c",
+      "expectJobs": 1,
+      "variables": {
+        "result": "C"
+      }
+    },
+    {
+      "op": "activateAndComplete",
+      "jobType": "undoB",
+      "expectJobs": 1
+    },
+    {
+      "op": "activateAndComplete",
+      "jobType": "undoA",
+      "expectJobs": 1
+    }
+  ],
+  "expect": {
+    "completed": true,
+    "variables": {
+      "aResult": "A",
+      "cResult": "C",
+      "bResult": "B"
+    },
+    "jobsCreated": {
+      "a": 1,
+      "b": 1,
+      "c": 1,
+      "undoB": 1,
+      "undoA": 1
+    }
+  }
+}

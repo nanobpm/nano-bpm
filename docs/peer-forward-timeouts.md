@@ -10,6 +10,7 @@ on forwarded job commands came ~2 s after an openraft
 | Knob | Default | Where | Bounds |
 |---|---|---|---|
 | `NANOBPMN_WRITE_FORWARD_TIMEOUT_MS` | 2 500 ms | `peer::fast_forward_timeout` (`nano-server-raft/src/peer.rs`) | every fast forward: job complete/fail/throwError, activation pulls, by-key reads, simple mutations, and gateway create forwards (`write_forward_timeout` in `server/src/main.rs` delegates to it) |
+| replica instance read | 5 000 ms + the fast-forward timeout | `survivor_probe_timeout` (`server/src/replica_read.rs`) | a process-instance read asked of a surviving member while the partition's projecting owner is unreachable; the member itself answers within `REPLICA_READ_BOUND` (5 000 ms) |
 | `NANOBPMN_PEER_TIMEOUT_MS` | 30 000 ms | `peer::request_timeout` | only `await_completion` creates and other long forwards |
 | `NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS` | 1 000 ms | `raft.rs` raft config | one AppendEntries RPC |
 

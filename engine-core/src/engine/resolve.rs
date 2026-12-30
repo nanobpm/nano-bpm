@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// The priority of a job / user task that declares none.
+/// The priority of a user task that declares none. A job's is
+/// [`Engine::default_job_priority`].
 pub(crate) const DEFAULT_PRIORITY: i32 = 50;
 
 /// A user task's evaluated assignment / scheduling / priority properties
@@ -42,18 +43,25 @@ pub(crate) enum FormLinkage {
     Miss { reason: String },
 }
 
-impl JobProps {
-    /// A job with no retries / priority expressions: the engine defaults.
-    pub(crate) fn defaults(job_type: String) -> Self {
-        JobProps {
-            job_type,
-            retries: crate::state::DEFAULT_JOB_RETRIES,
-            priority: DEFAULT_PRIORITY,
+impl Engine {
+    /// Whether this command resolves job priorities as Camunda does (#4663):
+    /// the host allows it, or the partition's one-way activation latch says
+    /// every member supports it.
+    fn camunda_job_priority_active(&self) -> bool {
+        self.camunda_job_priority
+            || self.capability_activated(crate::model_capability::JOB_PRIORITY_CAPABILITY)
+    }
+
+    /// The priority of a job that declares none: 0 (Camunda), or the previous
+    /// release's 50 until every member resolves it as 0 (#4663).
+    pub(crate) fn default_job_priority(&self) -> i32 {
+        if self.camunda_job_priority_active() {
+            0
+        } else {
+            crate::state::types::default_job_priority()
         }
     }
-}
 
-impl Engine {
     /// Resolves the correlation value a subscription captures at open time by
     /// evaluating the stored `correlation_key` FEEL expression against `vars`
     /// (a bare name like `orderId` is just a variable reference; `order.id`
@@ -108,13 +116,19 @@ impl Engine {
         element_id: &str,
         event_type: crate::model::ListenerEventType,
     ) -> Vec<crate::model::ExecutionListener> {
-        self.process_of_instance(instance_key)
-            .and_then(|p| p.element(element_id))
-            .map(|e| match event_type {
-                crate::model::ListenerEventType::Start => e.start_listeners.clone(),
-                crate::model::ListenerEventType::End => e.end_listeners.clone(),
-            })
-            .unwrap_or_default()
+        let Some(process) = self.process_of_instance(instance_key) else {
+            return Vec::new();
+        };
+        match (process.element(element_id), event_type) {
+            (Some(e), crate::model::ListenerEventType::Start) => e.start_listeners.clone(),
+            (Some(e), crate::model::ListenerEventType::End) => e.end_listeners.clone(),
+            // A nested ad-hoc container lives in the catalog only (#4862).
+            (None, crate::model::ListenerEventType::End) => self
+                .adhoc_def_ref(instance_key, element_id)
+                .map(|d| d.end_listeners.clone())
+                .unwrap_or_default(),
+            (None, crate::model::ListenerEventType::Start) => Vec::new(),
+        }
     }
 
     /// Whether `element_id` declares ANY execution listener (start or end) in
@@ -1159,16 +1173,18 @@ impl Engine {
     }
 
     /// Resolves a job's priority (Zeebe `BpmnJobBehavior.evalPriorityExp`): an
-    /// integral `NUMBER`, else an `EXTRACT_VALUE_ERROR` (#1398). Absent is
-    /// [`DEFAULT_PRIORITY`].
+    /// 32-bit integral `NUMBER`, else an `EXTRACT_VALUE_ERROR` (#1398). Absent
+    /// is [`Self::default_job_priority`].
     pub(crate) fn resolve_job_priority(
         &self,
         vars: &BTreeMap<String, Value>,
         raw: Option<&str>,
     ) -> Result<i32, expression::Failure> {
         match raw {
-            None => Ok(DEFAULT_PRIORITY),
-            Some(raw) => expression::evaluate_job_priority(raw, vars),
+            None => Ok(self.default_job_priority()),
+            Some(raw) => {
+                expression::evaluate_job_priority(raw, vars, self.camunda_job_priority_active())
+            }
         }
     }
 
@@ -1540,9 +1556,27 @@ impl Engine {
         instance_key: Key,
         element_id: &str,
     ) -> Vec<crate::model::Mapping> {
-        self.process_of_instance(instance_key)
-            .and_then(|p| p.element(element_id))
-            .map(|e| e.io.outputs.clone())
+        let Some(process) = self.process_of_instance(instance_key) else {
+            return Vec::new();
+        };
+        if let Some(element) = process.element(element_id) {
+            return element.io.outputs.clone();
+        }
+        // A nested ad-hoc container with `end` listeners applies its mappings
+        // itself, before they run (#4862); they live in the outer catalog.
+        if !process
+            .adhoc
+            .iter()
+            .any(|d| d.container_id == element_id && !d.end_listeners.is_empty())
+        {
+            return Vec::new();
+        }
+        process
+            .adhoc
+            .iter()
+            .flat_map(|d| &d.tools)
+            .find(|t| t.element_id == element_id)
+            .map(|t| t.io.outputs.clone())
             .unwrap_or_default()
     }
 }

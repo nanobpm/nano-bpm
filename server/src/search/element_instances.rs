@@ -514,7 +514,7 @@ impl ServerImpl {
         // element-instance row is materialised. Any other request collects
         // every owner's element instances (#3282), never the receiving
         // gateway's shards only.
-        if self.engine.peer_nodes().is_empty()
+        if self.engine.topology().is_single_node()
             && body
                 .as_ref()
                 .and_then(|q| q.filter.as_ref())
@@ -808,18 +808,33 @@ fn admitted_states(
     )
 }
 
-/// Whether the filter pins one element instance, process instance or
-/// incident: its own index then beats any state index.
-fn pins_a_key(f: &models::ElementInstanceFilter) -> bool {
-    f.element_instance_key.is_some() || f.process_instance_key.is_some() || f.incident_key.is_some()
+/// Whether the filter pins one element instance or incident: the few rows its
+/// own index reads beat any other seek.
+fn pins_a_row(f: &models::ElementInstanceFilter) -> bool {
+    f.element_instance_key.is_some() || f.incident_key.is_some()
 }
 
-/// Whether the fallback pushes a key equality that beats a state seek: only
-/// the keys [`fallback_pushdown`] actually narrows to. `incidentKey` is not
-/// one, so it must not suppress the state pushdown there (the read would
-/// otherwise walk the whole completed history).
-fn fallback_pins_a_key(f: &models::ElementInstanceFilter) -> bool {
-    f.element_instance_key.is_some() || f.process_instance_key.is_some()
+/// The element ids to seek within one process instance (#4182), and whether
+/// they are the whole `elementId` filter (else the matcher decides the rest).
+/// `None` leaves `elementId` to the matcher: without a pinned instance, and
+/// beside `ACTIVE`, which seeks that instance's running elements instead (an
+/// element in a loop can have a long history, running elements never do).
+fn pushed_element_ids(f: &models::ElementInstanceFilter) -> Option<(Vec<String>, bool)> {
+    let active = [nanobpmn_read_model::ElementInstanceState::Active];
+    if f.process_instance_key.is_none() || admitted_states(f).is_some_and(|s| s == active) {
+        return None;
+    }
+    let mut rest = match f.element_id.as_ref()? {
+        models::ElementIdFilterProperty::String(id) => return Some((vec![id.clone()], true)),
+        models::ElementIdFilterProperty::AdvancedElementIdFilter(a) => a.clone(),
+    };
+    let ids: Vec<String> = match rest.dollar_eq.take() {
+        Some(id) => vec![id],
+        None => rest.dollar_in.take()?.into_iter().map(|id| id.0).collect(),
+    };
+    // A longer list would exceed the bound-parameter limit.
+    (ids.len() <= readstore::PUSHDOWN_MAX_IN)
+        .then(|| (ids, rest == models::AdvancedElementIdFilter::new()))
 }
 
 /// The one state to seek through an index (#4485), or `None` to leave `state`
@@ -829,31 +844,39 @@ fn fallback_pins_a_key(f: &models::ElementInstanceFilter) -> bool {
 /// * `ACTIVE` is: the running elements, never the history.
 /// * Another state can be most of the table, so it is pushed only alone, in
 ///   an order its index yields ([`ei_q::ADMITTED_SHAPES`]).
+/// * Within one process instance (#4182) every state has an index in key
+///   order; `elementId` ([`pushed_element_ids`]) goes first.
 fn pushed_state(
     f: &models::ElementInstanceFilter,
     alone: bool,
     sort: Option<&rq::Sort>,
 ) -> Option<nanobpmn_read_model::ElementInstanceState> {
-    if pins_a_key(f) {
+    if pins_a_row(f) {
         return None;
     }
     let [state] = admitted_states(f)?[..] else {
         return None;
     };
+    let in_instance = f.process_instance_key.is_some()
+        && pushed_element_ids(f).is_none()
+        && sort.is_none_or(|o| o.field == "elementInstanceKey");
     let ordered = ei_q::ADMITTED_SHAPES.iter().any(|s| {
         s.filter == Some("state")
             && s.sort == sort.map(|o| o.field.as_str())
             && s.descending == sort.is_some_and(|o| o.descending)
     });
-    (state == nanobpmn_read_model::ElementInstanceState::Active || (alone && ordered))
+    (state == nanobpmn_read_model::ElementInstanceState::Active
+        || in_instance
+        || (alone && ordered))
         .then_some(state)
 }
 
 /// The SQL predicates equivalent to the filter's top-level equalities, plus
-/// the matcher pseudo-predicate whenever a part of the filter (element id or
-/// name patterns, flow scope, `$or`, a `state` that [`pushed_state`] leaves
-/// out) is not pushed. Pushed predicates only ever narrow to a superset of the
-/// matcher's result, and without the matcher they are exactly it.
+/// the matcher pseudo-predicate whenever a part of the filter (name patterns,
+/// flow scope, `$or`, an `elementId` or `state` that [`pushed_element_ids`] or
+/// [`pushed_state`] leaves out) is not pushed. Pushed predicates only ever narrow
+/// to a superset of the matcher's result, and without the matcher they are
+/// exactly it.
 fn filter_predicates(
     filter: Option<&models::ElementInstanceFilter>,
     sort: Option<&rq::Sort>,
@@ -900,6 +923,17 @@ fn filter_predicates(
             vec![rq::Value::Int(ei_q::state_code(state))],
         ));
     }
+    let element_ids = pushed_element_ids(f).filter(|_| !pins_a_row(f));
+    let element_id_exact = element_ids.as_ref().is_some_and(|(_, exact)| *exact);
+    if let Some((ids, _)) = element_ids {
+        let op = if ids.len() == 1 {
+            rq::Op::Eq
+        } else {
+            rq::Op::In
+        };
+        let ids = ids.into_iter().map(rq::Value::Text).collect();
+        preds.push(rq::Predicate::new("elementId", op, ids));
+    }
     // SQLite cannot tell a state seek from a `has_incident = 0` one, which
     // reads nearly the whole table: beside a pushed state the matcher decides.
     let incident_in_memory = state.is_some() && f.has_incident == Some(false);
@@ -910,7 +944,7 @@ fn filter_predicates(
             vec![rq::Value::Int(i64::from(want))],
         ));
     }
-    let residual = f.element_id.is_some()
+    let residual = (f.element_id.is_some() && !element_id_exact)
         || f.element_name.is_some()
         || (f.state.is_some() && state.is_none())
         || incident_in_memory
@@ -971,11 +1005,16 @@ fn fallback_pushdown(filter: Option<&models::ElementInstanceFilter>) -> readstor
             .map(|k| key(&k.0).into_iter().collect()),
         definition_keys: f.process_definition_key.as_ref().map(|k| vec![k.0.clone()]),
         states: None,
-        // Only without `COMPLETED`, which can be most of the table: a scan in
-        // key order then beats an index walk with a lookup per row (#4485).
+        element_ids: pushed_element_ids(f).map(|(ids, _)| ids),
+        // Within one instance (#4182), or without `COMPLETED`, which can be
+        // most of the table: a scan in key order then beats an index walk
+        // with a lookup per row (#4485). `incidentKey` is not narrowed here,
+        // so it must not suppress the state.
         element_states: admitted_states(f).filter(|states| {
-            !fallback_pins_a_key(f)
-                && !states.contains(&nanobpmn_read_model::ElementInstanceState::Completed)
+            f.element_instance_key.is_none()
+                && pushed_element_ids(f).is_none()
+                && (f.process_instance_key.is_some()
+                    || !states.contains(&nanobpmn_read_model::ElementInstanceState::Completed))
         }),
     }
 }

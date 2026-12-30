@@ -1875,7 +1875,8 @@ fn should_parse_an_adhoc_subprocess_as_a_single_job_and_prune_its_tools() {
     assert_eq!(
         cat.tools[0].kind,
         crate::model::AdHocToolKind::ServiceTask {
-            job_type: "io.camunda:http-json:1".to_string()
+            job_type: "io.camunda:http-json:1".to_string(),
+            priority: None,
         }
     );
     assert_eq!(
@@ -2129,7 +2130,6 @@ fn should_retain_the_tool_catalog_from_the_camunda_golden_fixture() {
         "Jokes_API",
         "Fetch_URL",
         "AskHumanToSendEmail",
-        "Handle_Message",
     ] {
         assert!(
             cat.tools.iter().any(|t| t.element_id == tool),
@@ -2143,6 +2143,19 @@ fn should_retain_the_tool_catalog_from_the_camunda_golden_fixture() {
         ElementKind::ServiceTask { .. }
     ));
     assert!(def.element("Search_Recipe").is_none());
+    // The event sub-process is no tool, and neither is its body: the agent
+    // cannot activate them, its message does (#4717).
+    for id in ["Event_Sub_Process", "On_Message", "Handle_Message"] {
+        assert!(!cat.tools.iter().any(|t| t.element_id == id), "{id}");
+        assert!(def.element(id).is_some(), "{id} is executable");
+    }
+    assert!(matches!(
+        def.element("Event_Sub_Process").unwrap().kind,
+        ElementKind::EventSubProcess {
+            interrupting: false,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -8196,13 +8209,11 @@ fn should_accept_an_event_subprocess_throw_referencing_its_enclosing_scope() {
     assert_eq!(end.kind.compensation_activity_ref(), Some("Book"));
 }
 
-/// An ad-hoc sub-process lowers to a job-backed task whose completion paths
-/// register no container (scope) subscription, so a boundaryless ad-hoc
-/// container can never reach its nested handlers: a targeted throw at it
-/// would silently compensate nothing. Reject it at deploy (#2720 review)
-/// until container subscriptions are supported for ad-hoc containers.
+/// An ad-hoc container records a compensation scope subscription like any other
+/// sub-process (#633), so a targeted throw may reference one without a boundary
+/// event of its own (Zeebe: `AdHocSubProcess extends SubProcess`).
 #[test]
-fn should_reject_an_activity_ref_to_a_boundaryless_adhoc_subprocess() {
+fn should_accept_an_activity_ref_to_a_boundaryless_adhoc_subprocess() {
     let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
                   xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
   <bpmn:process id="comp" isExecutable="true">
@@ -8219,14 +8230,9 @@ fn should_reject_an_activity_ref_to_a_boundaryless_adhoc_subprocess() {
     <bpmn:sequenceFlow id="f3" sourceRef="Throw" targetRef="End" />
   </bpmn:process>
 </bpmn:definitions>"#;
-    match parse_bpmn(xml) {
-        Err(ParseError::InvalidProcess { reason, .. }) => assert_eq!(
-            reason,
-            "The referenced compensation activity 'Agent' must have either a compensation \
-             boundary event or be a subprocess"
-        ),
-        other => panic!("expected InvalidProcess, got {other:?}"),
-    }
+    let defs = parse_bpmn(xml).unwrap();
+    let throw = defs[0].element("Throw").unwrap();
+    assert_eq!(throw.kind.compensation_activity_ref(), Some("Agent"));
 }
 
 /// A prefixed foreign attribute with the same local name as a BPMN attribute
@@ -8434,13 +8440,15 @@ fn adhoc_script_tools_are_inline_and_send_and_rule_tools_are_job_tools_whose_bou
     assert_eq!(
         kind_of("tool_send"),
         Some(crate::model::AdHocToolKind::ServiceTask {
-            job_type: "send".to_string()
+            job_type: "send".to_string(),
+            priority: None,
         })
     );
     assert_eq!(
         kind_of("tool_rule"),
         Some(crate::model::AdHocToolKind::ServiceTask {
-            job_type: "tool_rule".to_string()
+            job_type: "tool_rule".to_string(),
+            priority: None,
         })
     );
     assert_eq!(

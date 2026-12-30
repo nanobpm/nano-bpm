@@ -446,6 +446,12 @@ pub const ADHOC_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("iterations", FieldRule::Exact),
     ("completion_condition_fulfilled", FieldRule::Exact),
     ("path_seeds", FieldRule::KeyedMap),
+    ("path_roots", FieldRule::KeyToKeyMap),
+    ("path_ends", FieldRule::KeyRef),
+    ("completing", FieldRule::Exact),
+    ("interrupted", FieldRule::Exact),
+    ("cancelled", FieldRule::Exact),
+    ("outputs_applied", FieldRule::Exact),
 ];
 
 /// Every serialized field of `CompensationWait` (`src/state/types.rs`). The

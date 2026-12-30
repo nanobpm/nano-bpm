@@ -39,6 +39,7 @@ pub mod command_admission;
 pub mod deepthi;
 pub mod drain_guard;
 pub mod net_exposure;
+pub mod node_identity;
 pub mod observer_promotion;
 pub mod partition;
 pub mod placement;

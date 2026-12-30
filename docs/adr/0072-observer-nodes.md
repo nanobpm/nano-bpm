@@ -358,8 +358,9 @@ https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
 
 - A remote observer adds no cross-region round trip to any write, and losing it changes nothing
   about availability or which majorities can form.
-- Every node must agree on `NANOBPMN_OBSERVERS`, like `NANOBPMN_PARTITIONS`. Changing it is a
-  re-placement and needs a full-cluster restart. A restart alone is not enough to turn an existing
+- Every node must agree on `NANOBPMN_OBSERVERS`, like `NANOBPMN_PARTITIONS`. It is read
+  only until the cluster has a stored layout (ADR 0076); later it is ignored. Changing it before that is
+  a re-placement and needs a full-cluster restart. A restart alone is not enough to turn an existing
   voter into an observer: its durable Raft log restores its voting membership, so a node configured
   as an observer whose recovered log names it a voter refuses to start. Demote it with a membership
   change first, or wipe its Raft data so it rejoins as a fresh learner.

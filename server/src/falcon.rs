@@ -1654,7 +1654,7 @@ fn finish_rest_create(
     conn: &Arc<Connection>,
     corr: u64,
     outcome: Result<(nanobpmn_engine_core::Key, bool), (u16, String)>,
-    await_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    await_slot: Option<AwaitSlot>,
     fetch_variables: Option<Vec<String>>,
     request_timeout: Option<i64>,
 ) {
@@ -1668,9 +1668,9 @@ fn finish_rest_create(
                     "processCompleted": sync_completed,
                 })),
             });
-            if let Some(permit) = await_permit {
+            if let Some(slot) = await_slot {
                 spawn_await_completion(
-                    permit,
+                    slot,
                     server.clone(),
                     conn.clone(),
                     corr,
@@ -1824,6 +1824,8 @@ async fn handle_client_frame_body(
         ClientFrame::AwaitPendingOpens { .. } => "await_pending_opens",
         ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
         ClientFrame::RaftReadIndex { .. } => "raft_read_index",
+        ClientFrame::ReplicaLineage { .. } => "replica_lineage",
+        ClientFrame::LayoutGroup { .. } => "layout_group",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
         ClientFrame::UpdateJob { .. } => "update_job",
@@ -1994,9 +1996,9 @@ async fn handle_client_frame_body(
             // Reserve the completion-wait permit BEFORE creating or acknowledging
             // the instance (#2302): rejecting after a 200 would send a second,
             // ignored result and leave the client's await pending forever.
-            let await_permit = if awaiting {
-                match reserve_await_slot(conn, corr) {
-                    Some(permit) => Some(permit),
+            let await_slot = if awaiting {
+                match reserve_await_slot(server, conn, corr, true) {
+                    Some(slot) => Some(slot),
                     None => {
                         // The consumed submission credit produced no create: hand
                         // it back so the window does not shrink.
@@ -2047,7 +2049,7 @@ async fn handle_client_frame_body(
                             &conn,
                             corr,
                             outcome,
-                            await_permit,
+                            await_slot,
                             fetch_variables,
                             request_timeout,
                         );
@@ -2258,11 +2260,11 @@ async fn handle_client_frame_body(
                             "processCompleted": sync_completed,
                         })),
                     });
-                    if let Some(permit) = await_permit {
+                    if let Some(slot) = await_slot {
                         // Emit completion asynchronously (the task returns
                         // immediately if the instance is already terminal).
                         spawn_await_completion(
-                            permit,
+                            slot,
                             server.clone(),
                             conn.clone(),
                             corr,
@@ -2519,11 +2521,11 @@ async fn handle_client_frame_body(
                 // Reuse the same async await path as `CreateInstance{awaitCompletion}`:
                 // it resolves immediately for an already-terminal (possibly evicted)
                 // instance, since the read model is durable history.
-                let Some(permit) = reserve_await_slot(conn, corr) else {
+                let Some(slot) = reserve_await_slot(server, conn, corr, false) else {
                     return;
                 };
                 spawn_await_completion(
-                    permit,
+                    slot,
                     server.clone(),
                     conn.clone(),
                     corr,
@@ -3234,6 +3236,32 @@ async fn handle_client_frame_body(
                 });
             });
         }
+        // How much of each partition this node holds (#4684). Spawned: it asks
+        // each Raft core, bounded, which must not stall the reader loop.
+        ClientFrame::ReplicaLineage { corr, seal } => {
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(server.replica_lineage_report(seal).await),
+                });
+            });
+        }
+        ClientFrame::LayoutGroup { corr, rpc } => {
+            // Spawned like `Raft` below: it may wait for a disk write.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let (status, body) = server.answer_layout_group(rpc).await;
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(body),
+                });
+            });
+        }
         ClientFrame::RaftReadIndex {
             corr,
             partition,
@@ -3573,6 +3601,7 @@ async fn handle_client_frame_body(
             job_key,
             retries,
             timeout,
+            priority,
             operation_reference,
             lease_token,
             job_lease_token,
@@ -3590,8 +3619,11 @@ async fn handle_client_frame_body(
                         server
                             .update_job_core(
                                 key,
-                                retries,
-                                timeout,
+                                crate::rest::JobChanges {
+                                    retries,
+                                    timeout,
+                                    priority,
+                                },
                                 operation_reference,
                                 lease_token,
                             )
@@ -4315,7 +4347,7 @@ pub(crate) fn to_engine_vars(
 /// and emits an `InstanceCompleted` frame correlated by `corr`. Far cheaper than
 /// holding an HTTP request: just a `Notify` await plus a read-model lookup.
 fn spawn_await_completion(
-    permit: tokio::sync::OwnedSemaphorePermit,
+    slot: AwaitSlot,
     server: ServerImpl,
     conn: Arc<Connection>,
     corr: u64,
@@ -4325,6 +4357,7 @@ fn spawn_await_completion(
 ) {
     let mut disconnected = conn.disconnected.subscribe();
     tokio::spawn(async move {
+        let AwaitSlot { permit, held } = slot;
         let _permit = permit;
         // Connection-owned (#2302): a disconnect cancels the wait, so a client
         // cannot park waits past its own lifetime and accumulate tasks by
@@ -4333,6 +4366,7 @@ fn spawn_await_completion(
             instance_key,
             fetch_variables.as_ref(),
             request_timeout,
+            held,
         );
         let (variables, completed) = tokio::select! {
             out = wait => out,
@@ -4348,11 +4382,28 @@ fn spawn_await_completion(
     });
 }
 
+/// What one completion wait reserves before its instance is created.
+struct AwaitSlot {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    /// Keeps an end that precedes the wait (#4716).
+    held: crate::HeldEnds,
+}
+
 /// Reserves one per-connection in-flight wait slot (#2302), or sends the single
 /// 429 result for `corr` and returns `None` when the cap is reached.
-fn reserve_await_slot(conn: &Connection, corr: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
+///
+/// `creates` when the wait is for an instance that this frame creates.
+fn reserve_await_slot(
+    server: &ServerImpl,
+    conn: &Connection,
+    corr: u64,
+    creates: bool,
+) -> Option<AwaitSlot> {
     match conn.await_slots.clone().try_acquire_owned() {
-        Ok(permit) => Some(permit),
+        Ok(permit) => Some(AwaitSlot {
+            permit,
+            held: server.hold_instance_ends(creates),
+        }),
         Err(_) => {
             crate::metrics::record_stream_frame("rejected_await_cap");
             conn.send(ServerFrame::CommandResult {
@@ -4718,7 +4769,7 @@ async fn dispatch_to_connection(
     // Remote nodes to draw jobs from once the local pool is drained (job
     // aggregation). Empty on a single-node cluster ⇒ the peer-pull loop never
     // runs and this pass is byte-identical to the pre-cluster dispatcher.
-    let peers = server.peer_nodes();
+    let peers = server.job_peers();
     for (job_type, sub) in work {
         // #2800: activate as the subscriber, not as no one.
         nano_server_raft::caller::scope(

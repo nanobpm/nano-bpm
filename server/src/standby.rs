@@ -130,9 +130,7 @@ static OUTBOX: OnceLock<PathBuf> = OnceLock::new();
 
 /// Gathers the standby-source inputs from the environment and plans the
 /// source listener; a misconfiguration refuses to start (exit 2).
-pub(crate) fn source_plan_or_exit(partitions: usize, journal: Option<&Path>) -> Option<SourcePlan> {
-    let single_node =
-        crate::cluster::Topology::try_from_env(partitions as u64).is_ok_and(|t| t.is_single_node());
+pub(crate) fn source_plan_or_exit(single_node: bool, journal: Option<&Path>) -> Option<SourcePlan> {
     let plan = crate::falcon::internal_addr_from_env()
         .and_then(|addr| plan_source(single_node, addr, journal));
     match plan {
@@ -1283,6 +1281,7 @@ pub(crate) async fn run_cli(args: &[String]) -> Option<i32> {
     }
 }
 
+#[derive(Clone)]
 struct Remote {
     client: reqwest::Client,
     base: String,
@@ -1542,14 +1541,27 @@ async fn follow(args: AttachArgs) -> Result<(), FollowError> {
         let _lock = basecopy_transfer::lock_data_dir(&dir)
             .map_err(|e| FollowError::Other(e.to_string()))?;
         follow_blocking(&remote, &handle, &dir, &source, &mut |round| {
-            Ok(until && round.idle && round.lag_events == 0 && round.lag_documents == 0)
+            let done = round.idle && round.lag_events == 0 && round.lag_documents == 0;
+            Ok(if until && done {
+                Next::Stop
+            } else {
+                Next::Follow
+            })
         })
     })
     .await
     .map_err(|e| FollowError::Other(e.to_string()))?
 }
 
-/// What one tail round left behind, for the caller to decide whether to stop.
+/// What to do after a tail round.
+enum Next {
+    Follow,
+    /// Write a snapshot of this position, then follow on.
+    Checkpoint,
+    Stop,
+}
+
+/// What one tail round left behind, for the caller to decide what is next.
 struct Round<'a> {
     /// The standby's durable, applied position.
     position: u64,
@@ -1577,13 +1589,13 @@ fn check_source_head(head: u64, own: u64) -> Result<(), FollowError> {
     Ok(())
 }
 
-/// Follows until `stop` says so. The caller holds the data-directory lock.
+/// Follows until `next` says to stop. The caller holds the data-directory lock.
 fn follow_blocking(
     remote: &Remote,
     handle: &tokio::runtime::Handle,
     dir: &Path,
     source: &str,
-    stop: &mut dyn FnMut(&Round<'_>) -> Result<bool, FollowError>,
+    next: &mut dyn FnMut(&Round<'_>) -> Result<Next, FollowError>,
 ) -> Result<(), FollowError> {
     use nano_server_storage::seglog;
     let other = |e: &dyn std::fmt::Display| FollowError::Other(e.to_string());
@@ -1688,7 +1700,7 @@ fn follow_blocking(
             lag_documents,
             "standby tail"
         );
-        if stop(&Round {
+        match next(&Round {
             position,
             lag_events,
             lag_documents,
@@ -1697,7 +1709,15 @@ fn follow_blocking(
             engine: &engine,
             store: &store,
         })? {
-            return Ok(());
+            Next::Stop => return Ok(()),
+            Next::Checkpoint => {
+                // Durable first: compaction drops the events that would
+                // rebuild it after a power loss.
+                let projected = store.sync_exported_position().map_err(|e| other(&e))? as u64;
+                standby_tail::checkpoint(&mut seg, &engine, projected).map_err(|e| other(&e))?;
+                continue;
+            }
+            Next::Follow => {}
         }
         if records.is_empty() && !new_documents {
             std::thread::sleep(FOLLOW_IDLE);

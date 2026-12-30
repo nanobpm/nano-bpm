@@ -6,16 +6,18 @@
 //! connections and addresses the *whole* cluster, forwarding operations it does
 //! not own to the node that does. See `docs/distributed-scaling-design.md`.
 //!
-//! Partitions are assigned to nodes deterministically (`partition_id %
-//! num_nodes`), so every node computes the same ownership map from static config
-//! with no coordinator. Because `createProcessInstance` round-robins partitions
-//! and partitions round-robin nodes, fresh instances spread evenly across nodes.
+//! Two types keep what the operator set apart from where partitions are:
+//! [`ClusterSettings`] only parses the environment, and [`Topology`] answers
+//! every placement question from a stored list of partitions. That list comes
+//! from the cluster layout (ADR 0076), or from [`genesis_placement`] on a node
+//! that has none yet. It is never computed again after that.
 //!
 //! Config (env):
 //! - `NANOBPMN_PARTITIONS` — total partitions in the cluster (default 1).
 //! - `NANOBPMN_NODES` — comma-separated peer base URLs, **index = node id**
 //!   (e.g. `http://10.0.0.1:8080,http://10.0.0.2:8080`). Unset ⇒ single node.
 //! - `NANOBPMN_NODE_ID` — this node's id (index into `NANOBPMN_NODES`). Default 0.
+//!   The server refuses to start when it is not an index into the list.
 //! - `NANOBPMN_RF` — replication factor (default 1). Each partition is hosted by
 //!   `RF` consecutive nodes (the replica set); the first is its leader. RF=1 is
 //!   today's single-homed behaviour. RF is clamped to `[1, num_voters]`.
@@ -28,6 +30,10 @@
 //!
 //! When `NANOBPMN_NODES` is unset (or one entry) the topology is single-node and
 //! every partition is local — byte-for-byte today's behaviour.
+
+use std::sync::Arc;
+
+use crate::cluster_layout::{Layout, MemberRole, PartitionPlacement, genesis_placement};
 
 /// Per-node partition leadership/recovery counts, derived purely from engine +
 /// Raft state (topology ownership vs. live leaders). Base-build (non-console) so
@@ -51,9 +57,10 @@ pub struct RecoveryCounts {
     pub handoff_lag_entries: Option<u64>,
 }
 
-/// The cluster's static topology, computed identically on every node.
+/// The cluster settings of this node, as the environment gives them. They answer
+/// no placement question: see [`Topology`].
 #[derive(Clone, Debug)]
-pub struct Topology {
+pub struct ClusterSettings {
     /// This node's id (index into [`peers`](Self::peers)).
     pub node_id: u32,
     /// Base URLs of every node, indexed by node id. `peers[node_id]` is self.
@@ -61,14 +68,39 @@ pub struct Topology {
     /// Total number of partitions across the whole cluster.
     pub num_partitions: u64,
     /// Replication factor: how many nodes host each partition (the replica set).
-    /// 1 = single-homed (today's behaviour). Always clamped to `[1, num_nodes]`.
-    /// Defaults to 1 (use [`with_rf`](Self::with_rf) or `NANOBPMN_RF` to raise it).
+    /// 1 = single-homed, the default (`NANOBPMN_RF` raises it).
     pub replication_factor: u32,
     /// Node ids of the non-voting **observer** nodes (ADR 0072), ascending and
     /// de-duplicated. Observers never own or lead a partition and are learners
     /// of every partition's group. Empty = every node votes (today's
     /// behaviour). Build it through [`parse_observers`] so it is canonical.
     pub observers: Vec<u32>,
+}
+
+/// The node URLs of an `NANOBPMN_NODES` value, without trailing slashes.
+pub fn parse_nodes(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Parses an `NANOBPMN_NODE_ID` value (unset is 0) for the `num_nodes` nodes
+/// that `list` names.
+pub fn parse_node_id(raw: Option<&str>, num_nodes: u32, list: &str) -> Result<u32, String> {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(0);
+    };
+    raw.parse::<u32>()
+        .ok()
+        .filter(|id| *id < num_nodes)
+        .ok_or_else(|| {
+            format!(
+                "NANOBPMN_NODE_ID={raw} is not a member of this cluster: {list} lists {num_nodes} \
+                 nodes, so the id must be a number from 0 to {}",
+                num_nodes.saturating_sub(1)
+            )
+        })
 }
 
 /// Parses an `NANOBPMN_OBSERVERS` value (comma-separated node ids) for a
@@ -111,9 +143,8 @@ pub fn observers_header(observers: &[u32]) -> String {
         .join(",")
 }
 
-impl Topology {
-    /// A single-node cluster owning all `num_partitions` partitions — today's
-    /// behaviour. `num_partitions` must be ≥ 1.
+impl ClusterSettings {
+    /// A single node with `num_partitions` partitions, at least 1.
     pub fn single(num_partitions: u64) -> Self {
         debug_assert!(num_partitions >= 1);
         Self {
@@ -125,13 +156,13 @@ impl Topology {
         }
     }
 
-    /// Builds the topology from environment config. Falls back to a single-node
-    /// topology (every partition local) when `NANOBPMN_NODES` is unset or names
-    /// a single node, so the default deployment is unchanged.
+    /// Reads the settings from the environment. They are those of a single node
+    /// when `NANOBPMN_NODES` is unset or names one node, so the default
+    /// deployment is unchanged.
     ///
-    /// An invalid `NANOBPMN_OBSERVERS` is ignored here (logged); the server's
-    /// startup path calls [`try_from_env`](Self::try_from_env) and refuses to
-    /// start on it instead.
+    /// An invalid `NANOBPMN_NODE_ID` (read as 0) or `NANOBPMN_OBSERVERS` is
+    /// ignored here (logged); the server's startup path calls
+    /// [`try_from_env`](Self::try_from_env) and refuses to start on it instead.
     pub fn from_env(num_partitions: u64) -> Self {
         match Self::try_from_env(num_partitions) {
             Ok(t) => t,
@@ -142,8 +173,9 @@ impl Topology {
         }
     }
 
-    /// [`from_env`](Self::from_env), but an invalid `NANOBPMN_OBSERVERS` is an
-    /// error carrying the observer-less topology and the reason.
+    /// [`from_env`](Self::from_env), but an invalid `NANOBPMN_NODE_ID` or
+    /// `NANOBPMN_OBSERVERS` is an error carrying the settings without it and
+    /// the reason.
     pub fn try_from_env(num_partitions: u64) -> Result<Self, (Self, String)> {
         let var = |k: &str| std::env::var(k).ok();
         Self::try_from_config(
@@ -159,7 +191,8 @@ impl Topology {
     /// vars `NANOBPMN_NODES`, `NANOBPMN_NODE_ID`, `NANOBPMN_OBSERVERS`,
     /// `NANOBPMN_RF`), so the parsing is testable without mutating the
     /// process environment. The observer setting is validated on EVERY
-    /// topology, single-node included.
+    /// topology, single-node included; the node id only with peers, because a
+    /// single node does not use it.
     pub fn try_from_config(
         num_partitions: u64,
         nodes: Option<&str>,
@@ -167,26 +200,16 @@ impl Topology {
         observers_raw: &str,
         rf: Option<&str>,
     ) -> Result<Self, (Self, String)> {
-        let peers: Vec<String> = nodes
-            .map(|v| {
-                v.split(',')
-                    .map(|s| s.trim().trim_end_matches('/').to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let peers = nodes.map(parse_nodes).unwrap_or_default();
         if peers.len() <= 1 {
             let single = Self::single(num_partitions);
-            return match parse_observers(observers_raw, single.num_nodes()) {
+            return match parse_observers(observers_raw, 1) {
                 Ok(_) => Ok(single),
                 Err(e) => Err((single, e)),
             };
         }
-        let node_id = node_id
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .filter(|id| (*id as usize) < peers.len())
-            .unwrap_or(0);
         let num_nodes = peers.len() as u32;
+        let node_id = parse_node_id(node_id, num_nodes, "NANOBPMN_NODES");
         let observers = parse_observers(observers_raw, num_nodes);
         let num_voters = num_nodes
             .saturating_sub(observers.as_ref().map_or(0, |o| o.len() as u32))
@@ -196,19 +219,119 @@ impl Topology {
             .unwrap_or(1)
             .clamp(1, num_voters);
         let mut t = Self {
-            node_id,
+            node_id: node_id.as_ref().map_or(0, |id| *id),
             peers,
             num_partitions: num_partitions.max(1),
             replication_factor,
             observers: Vec::new(),
         };
-        match observers {
-            Ok(observers) => {
+        match (node_id, observers) {
+            (Ok(_), Ok(observers)) => {
                 t.observers = observers;
                 Ok(t)
             }
-            Err(e) => Err((t, e)),
+            (Err(e), Ok(observers)) => {
+                t.observers = observers;
+                Err((t, e))
+            }
+            (_, Err(e)) => Err((t, e)),
         }
+    }
+
+    /// True when these are the settings of a node without peers.
+    pub fn is_single_node(&self) -> bool {
+        self.peers.len() <= 1
+    }
+}
+
+/// The cluster as this node sees it: its members, and where each partition is.
+///
+/// The partitions are private and every placement question reads them, so no
+/// answer can come from the settings once a layout exists (V4).
+#[derive(Clone, Debug)]
+pub struct Topology {
+    /// This node's id (index into [`peers`](Self::peers)).
+    pub node_id: u32,
+    /// Base URLs of every node, indexed by node id. `peers[node_id]` is self.
+    pub peers: Vec<String>,
+    /// Total number of partitions across the whole cluster.
+    pub num_partitions: u64,
+    /// The replication factor the partitions were first placed with. It places
+    /// nothing: see [`effective_rf`](Self::effective_rf).
+    pub replication_factor: u32,
+    /// Node ids of the non-voting **observer** nodes (ADR 0072), ascending.
+    /// Observers never own or lead a partition and are learners of every
+    /// partition's group.
+    pub observers: Vec<u32>,
+    /// Where each partition is, indexed by partition id.
+    partitions: Arc<[PartitionPlacement]>,
+}
+
+impl Topology {
+    /// A single-node cluster owning all `num_partitions` partitions.
+    pub fn single(num_partitions: u64) -> Self {
+        Self::genesis(ClusterSettings::single(num_partitions))
+    }
+
+    /// The placement of a node without a stored layout: what version 1 of the
+    /// layout would say for these settings. Only the start of the server may
+    /// call it, once, when it found no layout.
+    pub fn genesis(settings: ClusterSettings) -> Self {
+        let ClusterSettings {
+            node_id,
+            peers,
+            num_partitions,
+            replication_factor,
+            observers,
+        } = settings;
+        let is_observer: Vec<bool> = (0u32..)
+            .zip(&peers)
+            .map(|(id, _)| observers.contains(&id))
+            .collect();
+        let count = u32::try_from(num_partitions).unwrap_or(u32::MAX);
+        let partitions = genesis_placement(&is_observer, count, replication_factor)
+            .map(|layout| layout.partitions)
+            .unwrap_or_default();
+        Self {
+            node_id,
+            peers,
+            num_partitions,
+            replication_factor,
+            observers,
+            partitions: partitions.into(),
+        }
+    }
+
+    /// The placement a stored layout gives. `peers` are the addresses of its
+    /// members, by id.
+    pub fn from_layout(
+        node_id: u32,
+        peers: Vec<String>,
+        replication_factor: u32,
+        layout: Layout,
+    ) -> Self {
+        Self {
+            node_id,
+            peers,
+            num_partitions: u64::try_from(layout.partitions.len()).unwrap_or(u64::MAX),
+            replication_factor,
+            observers: layout
+                .members
+                .iter()
+                .filter(|m| m.role == MemberRole::Observer)
+                .map(|m| m.id)
+                .collect(),
+            partitions: layout.partitions.into(),
+        }
+    }
+
+    /// Where partition `p` is. A key can name a partition the cluster does not
+    /// have; every node then looks at the same existing one, which does not
+    /// know the key.
+    fn placement(&self, p: u64) -> Option<&PartitionPlacement> {
+        let len = u64::try_from(self.partitions.len()).ok()?;
+        let index = usize::try_from(p.checked_rem(len)?).ok()?;
+        self.partitions.get(index)
     }
 
     /// Number of nodes in the cluster.
@@ -246,31 +369,10 @@ impl Topology {
             .max(1)
     }
 
-    /// The `k`-th voting node (0-based, ascending node id), skipping observers.
-    /// `k` is taken modulo [`num_voters`](Self::num_voters). With no observers
-    /// this is `k % num_nodes` — today's placement.
-    fn nth_voter(&self, k: u64) -> u32 {
-        let k = k % u64::from(self.num_voters());
-        let mut seen = 0u64;
-        let mut id = 0u32;
-        while id < self.num_nodes() {
-            if !self.is_observer(id) {
-                if seen == k {
-                    return id;
-                }
-                seen += 1;
-            }
-            id += 1;
-        }
-        0
-    }
-
-    /// The id of the node that owns partition `p`. Deterministic round-robin
-    /// over the VOTING nodes (`voters[p % num_voters]`) so every node agrees
-    /// with no coordination and an observer never owns a partition (ADR 0072).
-    /// With no observers this is `p % num_nodes`.
+    /// The id of the node that owns partition `p`: its preferred leader in the
+    /// layout, never an observer.
     pub fn owner_of(&self, partition: u64) -> u32 {
-        self.nth_voter(partition)
+        self.placement(partition).map_or(0, |p| p.preferred_leader)
     }
 
     /// Whether this node owns partition `p`.
@@ -292,12 +394,10 @@ impl Topology {
         self.peers.get(id as usize).map(String::as_str)
     }
 
-    /// The effective replication factor, clamped to `[1, num_voters]`. A literal
-    /// `Topology` may carry any `replication_factor`; this is the value the
-    /// placement functions actually use (you can never have more replicas than
-    /// nodes, and never fewer than one).
+    /// The largest number of voters a partition has.
     pub fn effective_rf(&self) -> u32 {
-        self.replication_factor.clamp(1, self.num_voters())
+        let voters = self.partitions.iter().map(|p| p.voters.len()).max();
+        voters.map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX))
     }
 
     /// True when some partition has a replica besides its leader: a follower
@@ -305,27 +405,27 @@ impl Topology {
     /// leader→replica cleanup signal (retirement digests, watermarks), so an
     /// RF=1 cluster with observers still reaps its observers' replica state.
     pub fn has_remote_replicas(&self) -> bool {
-        self.effective_rf() > 1 || !self.observers.is_empty()
+        self.partitions
+            .iter()
+            .any(|p| p.voters.len() > 1 || !p.learners.is_empty())
     }
 
-    /// The replica set of partition `p`: the `RF` consecutive nodes
-    /// `[owner, owner+1, …, owner+RF-1] (mod num_nodes)`, where `owner = p %
-    /// num_nodes`. The first entry is the partition's leader at RF=1 and the
-    /// initial/preferred leader at higher RF. Deterministic, so every node
-    /// computes the same set with no coordination. At RF=1 this is just
-    /// `[owner_of(p)]` — today's single-homed placement. The ring is the
-    /// VOTING nodes only: an observer is never in a replica set (it is a
-    /// learner of every group instead, see [`learners_of`](Self::learners_of)).
+    /// The replica set of partition `p`: its voters in the layout. In version 1
+    /// the first is the preferred leader. An observer is never one of them (it
+    /// is a learner instead, see [`learners_of`](Self::learners_of)).
     pub fn replicas_of(&self, p: u64) -> Vec<u32> {
-        let rf = u64::from(self.effective_rf());
-        (0..rf).map(|i| self.nth_voter(p.wrapping_add(i))).collect()
+        self.placement(p)
+            .map(|p| p.voters.clone())
+            .unwrap_or_default()
     }
 
-    /// The observer nodes that join partition `p`'s Raft group as non-voting
-    /// learners (ADR 0072): every observer, for every partition. Disjoint from
-    /// [`replicas_of`](Self::replicas_of). Empty without observers.
-    pub fn learners_of(&self, _p: u64) -> Vec<u32> {
-        self.observers.clone()
+    /// The nodes that join partition `p`'s Raft group as non-voting learners:
+    /// the observers (ADR 0072). Disjoint from
+    /// [`replicas_of`](Self::replicas_of).
+    pub fn learners_of(&self, p: u64) -> Vec<u32> {
+        self.placement(p)
+            .map(|p| p.learners.clone())
+            .unwrap_or_default()
     }
 
     /// Every node that hosts a member of partition `p`'s group: the replica set
@@ -360,17 +460,42 @@ impl Topology {
             .collect()
     }
 
-    /// The partitions this node hosts a Raft member for: its replica
-    /// partitions, plus EVERY partition when it is an observer (a learner of
-    /// every group, ADR 0072). The hosting loop iterates this; failover and
+    /// The partitions this node hosts a Raft member for: those it is a voter or
+    /// a learner of (an observer learns every partition, ADR 0072). The hosting loop iterates this; failover and
     /// reclaim keep iterating [`replica_partitions`](Self::replica_partitions),
     /// so an observer never takes part in them.
     pub fn hosted_partitions(&self) -> Vec<u64> {
-        if self.is_local_observer() {
-            (0..self.num_partitions).collect()
+        (0..self.num_partitions)
+            .filter(|p| self.members_of(*p).contains(&self.node_id))
+            .collect()
+    }
+
+    /// Refuses a node that would hold no partition: no log would ever reach it,
+    /// so its reads would stay empty (#4716). A copy of a partition owned
+    /// elsewhere is only fed by Raft, so without `raft` just the owned ones count.
+    pub fn check_holds_a_partition(&self, raft: bool) -> Result<(), String> {
+        let held = if raft {
+            self.hosted_partitions()
         } else {
-            self.replica_partitions()
+            self.local_partitions()
+        };
+        if !held.is_empty() {
+            return Ok(());
         }
+        Err(format!(
+            "node {} would hold no partition: the cluster has {} partition(s) on {} voting nodes, \
+             with {} voter(s) each{}. Before the cluster first starts, raise NANOBPMN_PARTITIONS \
+             or NANOBPMN_RF, or remove nodes from NANOBPMN_NODES",
+            self.node_id,
+            self.num_partitions,
+            self.num_voters(),
+            self.effective_rf(),
+            if raft {
+                ""
+            } else {
+                ", and no replication (NANOBPMN_RAFT is not set)"
+            },
+        ))
     }
 }
 
@@ -387,27 +512,79 @@ mod tests {
             (Some("http://a"), "1"),
         ] {
             assert!(
-                Topology::try_from_config(4, nodes, None, obs, None).is_err(),
+                ClusterSettings::try_from_config(4, nodes, None, obs, None).is_err(),
                 "NANOBPMN_OBSERVERS={obs:?} with nodes {nodes:?} must be refused"
             );
         }
-        let t = Topology::try_from_config(4, None, None, "", None).expect("default is valid");
+        let t =
+            ClusterSettings::try_from_config(4, None, None, "", None).expect("default is valid");
         assert!(t.is_single_node() && t.observers.is_empty());
+    }
+
+    /// Read as member 0, an invalid id would run a second member 0.
+    #[test]
+    fn a_node_id_outside_the_cluster_is_an_error() {
+        let nodes = Some("http://a,http://b,http://c");
+        for id in ["3", "-1", "one", "0x1"] {
+            let (_, e) = ClusterSettings::try_from_config(3, nodes, Some(id), "", None)
+                .expect_err("an invalid node id must be refused");
+            assert!(e.contains("from 0 to 2"), "{id}: {e}");
+        }
+        for (id, want) in [(None, 0), (Some(" "), 0), (Some(" 2 "), 2)] {
+            let t = ClusterSettings::try_from_config(3, nodes, id, "", None).expect("valid");
+            assert_eq!(t.node_id, want, "{id:?}");
+        }
+        // Without peers the setting is not used.
+        assert!(ClusterSettings::try_from_config(3, None, Some("7"), "", None).is_ok());
+    }
+
+    fn from_config(
+        partitions: u64,
+        nodes: Option<&str>,
+        id: Option<&str>,
+        observers: &str,
+        rf: Option<&str>,
+    ) -> Topology {
+        ClusterSettings::try_from_config(partitions, nodes, id, observers, rf)
+            .map(Topology::genesis)
+            .expect("valid")
     }
 
     #[test]
     fn observers_count_as_remote_replicas_even_at_rf1() {
         let nodes = Some("http://a,http://b,http://c");
-        let t = Topology::try_from_config(4, nodes, Some("0"), "", None).expect("valid");
+        let t = from_config(4, nodes, Some("0"), "", None);
         assert!(!t.has_remote_replicas(), "RF=1 without observers has none");
-        let t = Topology::try_from_config(4, nodes, Some("0"), "2", None).expect("valid");
+        let t = from_config(4, nodes, Some("0"), "2", None);
         assert_eq!(t.effective_rf(), 1);
         assert!(
             t.has_remote_replicas(),
             "an observer is a remote replica of every partition"
         );
-        let t = Topology::try_from_config(4, nodes, Some("0"), "", Some("2")).expect("valid");
+        let t = from_config(4, nodes, Some("0"), "", Some("2"));
         assert!(t.has_remote_replicas());
+    }
+
+    #[test]
+    fn a_node_must_hold_a_partition() {
+        let nodes = Some("http://a,http://b,http://c,http://d");
+        // (partitions, node, observers, rf, starts with Raft, starts without)
+        for (partitions, id, observers, rf, with_raft, without) in [
+            (1, "0", "", "3", true, true),
+            (1, "2", "", "3", true, false),
+            (1, "3", "", "3", false, false),
+            (1, "3", "", "4", true, false),
+            (2, "3", "", "3", true, false),
+            (4, "3", "", "1", true, true),
+            (1, "1", "", "1", false, false),
+            (1, "3", "3", "3", true, false),
+        ] {
+            let t = from_config(partitions, nodes, Some(id), observers, Some(rf));
+            let case = format!("{partitions} partitions, node {id}, RF={rf}, {observers:?}");
+            assert_eq!(t.check_holds_a_partition(true).is_ok(), with_raft, "{case}");
+            assert_eq!(t.check_holds_a_partition(false).is_ok(), without, "{case}");
+        }
+        assert!(Topology::single(1).check_holds_a_partition(false).is_ok());
     }
 
     #[test]
@@ -426,12 +603,14 @@ mod tests {
     fn ownership_is_round_robin_across_nodes() {
         // 3 nodes, 7 partitions: node i owns partitions p where p % 3 == i.
         let peers = vec!["a".into(), "b".into(), "c".into()];
-        let node = |id: u32| Topology {
-            node_id: id,
-            peers: peers.clone(),
-            num_partitions: 7,
-            replication_factor: 1,
-            observers: Vec::new(),
+        let node = |id: u32| {
+            Topology::genesis(ClusterSettings {
+                node_id: id,
+                peers: peers.clone(),
+                num_partitions: 7,
+                replication_factor: 1,
+                observers: Vec::new(),
+            })
         };
         assert_eq!(node(0).local_partitions(), vec![0, 3, 6]);
         assert_eq!(node(1).local_partitions(), vec![1, 4]);
@@ -446,13 +625,13 @@ mod tests {
 
     #[test]
     fn peer_addr_resolves_by_id() {
-        let t = Topology {
+        let t = Topology::genesis(ClusterSettings {
             node_id: 0,
             peers: vec!["http://n0".into(), "http://n1".into()],
             num_partitions: 2,
             replication_factor: 1,
             observers: Vec::new(),
-        };
+        });
         assert_eq!(t.peer_addr(1), Some("http://n1"));
         assert_eq!(t.peer_addr(9), None);
     }
@@ -462,12 +641,14 @@ mod tests {
         // RF=1: a partition's replica set is just its owner; leader == owner;
         // replica_partitions == local_partitions. Byte-for-byte today's placement.
         let peers = vec!["a".into(), "b".into(), "c".into()];
-        let node = |id: u32| Topology {
-            node_id: id,
-            peers: peers.clone(),
-            num_partitions: 7,
-            replication_factor: 1,
-            observers: Vec::new(),
+        let node = |id: u32| {
+            Topology::genesis(ClusterSettings {
+                node_id: id,
+                peers: peers.clone(),
+                num_partitions: 7,
+                replication_factor: 1,
+                observers: Vec::new(),
+            })
         };
         for id in 0..3 {
             let t = node(id);
@@ -485,13 +666,13 @@ mod tests {
         // RF=3 over 3 nodes: every partition is hosted by all three nodes, the
         // set being the 3 consecutive nodes starting at the owner (wrap-around).
         let peers = vec!["a".into(), "b".into(), "c".into()];
-        let t = Topology {
+        let t = Topology::genesis(ClusterSettings {
             node_id: 0,
             peers,
             num_partitions: 6,
             replication_factor: 3,
             observers: Vec::new(),
-        };
+        });
         assert_eq!(t.replicas_of(0), vec![0, 1, 2]);
         assert_eq!(t.replicas_of(1), vec![1, 2, 0]);
         assert_eq!(t.replicas_of(2), vec![2, 0, 1]);
@@ -509,35 +690,35 @@ mod tests {
         // RF can never exceed the number of nodes (no duplicate replicas) nor
         // drop below 1.
         let peers = vec!["a".into(), "b".into()];
-        let over = Topology {
+        let over = Topology::genesis(ClusterSettings {
             node_id: 0,
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 9,
             observers: Vec::new(),
-        };
+        });
         assert_eq!(over.effective_rf(), 2);
         assert_eq!(over.replicas_of(0), vec![0, 1]);
-        let zero = Topology {
+        let zero = Topology::genesis(ClusterSettings {
             node_id: 0,
             peers,
             num_partitions: 4,
             replication_factor: 0,
             observers: Vec::new(),
-        };
+        });
         assert_eq!(zero.effective_rf(), 1);
         assert_eq!(zero.replicas_of(1), vec![zero.owner_of(1)]);
     }
 
     fn observer_topology(node_id: u32, rf: u32) -> Topology {
         // 3 voters (0, 1, 3) + 1 observer (2), deliberately not the last id.
-        Topology {
+        Topology::genesis(ClusterSettings {
             node_id,
             peers: vec!["a".into(), "b".into(), "c".into(), "d".into()],
             num_partitions: 7,
             replication_factor: rf,
             observers: vec![2],
-        }
+        })
     }
 
     #[test]
@@ -586,13 +767,13 @@ mod tests {
         // Equivalence with the pre-ADR-0072 formula for every shape up to a bound.
         for n in 1..=5u32 {
             for rf in 0..=6u32 {
-                let t = Topology {
+                let t = Topology::genesis(ClusterSettings {
                     node_id: 0,
                     peers: (0..n).map(|i| i.to_string()).collect(),
                     num_partitions: 11,
                     replication_factor: rf,
                     observers: Vec::new(),
-                };
+                });
                 let old_rf = rf.clamp(1, n);
                 for p in 0..11u64 {
                     let owner = (p % u64::from(n)) as u32;
@@ -615,5 +796,31 @@ mod tests {
         assert!(parse_observers("0,1,2", 3).is_err(), "no voter left");
         assert_eq!(observers_header(&[1, 2]), "1,2");
         assert_eq!(observers_header(&[]), "");
+    }
+
+    /// V4: with a stored layout no answer comes from a formula. This layout has
+    /// partitions where no settings would put them.
+    #[test]
+    fn a_stored_layout_is_the_only_source_of_placement() {
+        let mut layout = genesis_placement(&[false, false, false, true], 2, 2).expect("layout");
+        layout.partitions[0].voters = vec![2, 1];
+        layout.partitions[0].preferred_leader = 1;
+        layout.partitions[1].voters = vec![2];
+        layout.partitions[1].preferred_leader = 2;
+        layout.partitions[1].learners = Vec::new();
+        let peers: Vec<String> = ["a", "b", "c", "d"].map(String::from).into();
+        let node = |id| Topology::from_layout(id, peers.clone(), 2, layout.clone());
+        let t = node(0);
+        assert_eq!(t.num_partitions, 2);
+        assert_eq!(t.observers, vec![3]);
+        assert_eq!((t.owner_of(0), t.owner_of(1)), (1, 2));
+        assert_eq!((t.leader_of(0), t.leader_of(1)), (1, 2));
+        assert_eq!(t.replicas_of(0), vec![2, 1]);
+        assert_eq!(t.members_of(0), vec![2, 1, 3]);
+        assert_eq!(t.members_of(1), vec![2]);
+        assert!(t.hosted_partitions().is_empty());
+        assert_eq!(node(1).local_partitions(), vec![0]);
+        assert_eq!(node(2).replica_partitions(), vec![0, 1]);
+        assert_eq!(node(3).hosted_partitions(), vec![0]);
     }
 }

@@ -1745,6 +1745,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -1759,6 +1760,7 @@ dependencies = [
  "futures-util",
  "nano-server-storage",
  "nanobpmn-engine-core",
+ "serde",
  "serde_yaml",
  "tikv-jemalloc-ctl",
  "tokio",
@@ -1788,6 +1790,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

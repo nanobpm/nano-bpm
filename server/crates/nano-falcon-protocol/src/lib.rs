@@ -225,6 +225,18 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #4714: the layout-group request round-trips on the wire.
+    #[test]
+    fn layout_group_round_trips_on_the_wire() {
+        let wire = serde_json::json!({
+            "type": "layoutGroup", "corr": 7, "rpc": {"hello": {"member": 1}}
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(frame, ClientFrame::LayoutGroup { corr: 7, .. }));
+        assert_eq!(frame.corr(), 7);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #3529: the follower read-index request round-trips on the wire in its
     /// camelCase spelling.
     #[test]
@@ -243,6 +255,38 @@ mod lease_contract_tests {
         };
         assert_eq!((*corr, *partition, *deadline_ms), (7, 1, 500));
         assert_eq!(frame.corr(), 7);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
+    /// #4684: the replica-lineage request round-trips on the wire.
+    #[test]
+    fn replica_lineage_round_trips_on_the_wire() {
+        let wire = serde_json::json!({ "type": "replicaLineage", "corr": 9 });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ReplicaLineage {
+                corr: 9,
+                seal: None
+            }
+        ));
+        assert_eq!(frame.corr(), 9);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+
+        let wire = serde_json::json!({
+            "type": "replicaLineage", "corr": 9, "seal": { "partition": 3, "candidate": 1 }
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ReplicaLineage {
+                seal: Some(LineageSeal {
+                    partition: 3,
+                    candidate: 1
+                }),
+                ..
+            }
+        ));
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -1138,6 +1182,14 @@ pub struct PromotionLineage {
     pub promoter: u64,
 }
 
+/// Node `candidate` is about to promote itself for `partition` (#4684).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageSeal {
+    pub partition: u64,
+    pub candidate: u32,
+}
+
 /// Client → server frames.
 ///
 /// `Serialize` is derived so a node can act as a falcon *client* to its
@@ -1861,6 +1913,27 @@ pub enum ClientFrame {
         partition: u64,
         deadline_ms: u64,
     },
+    /// **Intra-cluster only.** Asks the peer how much of each partition it
+    /// replicates it holds (#4684), so a leader-durable node never leads from
+    /// an empty or older history. Local-only. Answered by a `CommandResult`
+    /// 200 with a JSON report. Sent only to peers advertising
+    /// [`cluster_join::FEATURE_REPLICA_LINEAGE`].
+    #[serde(rename_all = "camelCase")]
+    ReplicaLineage {
+        corr: u64,
+        /// Before it answers, the peer stops taking replication for this
+        /// partition, so what it reports is final for the asking promotion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seal: Option<LineageSeal>,
+    },
+    /// **Intra-cluster only.** A request of the layout group (#4714, ADR 0076),
+    /// in the format of `nano-server-raft::layout_group`. Answered by a
+    /// `CommandResult`: 200 with the answer, 503 with the reason otherwise. Sent
+    /// only to peers advertising [`cluster_join::FEATURE_LAYOUT_GROUP`].
+    LayoutGroup {
+        corr: u64,
+        rpc: Value,
+    },
     /// **Intra-cluster only.** Leader-quorum probe (#2863, #2925 review): asks
     /// the peer whether it currently leads Raft partition `partition` AND a
     /// quorum round-trip confirms a live majority, bounded by `deadlineMs`.
@@ -1923,6 +1996,11 @@ pub enum ClientFrame {
         retries: Option<i32>,
         #[serde(default)]
         timeout: Option<i64>,
+        /// New activation priority (#4663). A peer that does not advertise
+        /// [`cluster_join::FEATURE_JOB_PRIORITY`] would ignore it, so a frame
+        /// carrying it is sent only to a peer that does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<i32>,
         #[serde(default)]
         operation_reference: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2478,6 +2556,8 @@ impl ClientFrame {
             Self::AwaitPendingOpens { corr, .. } => *corr,
             Self::ConfirmLeaderQuorum { corr, .. } => *corr,
             Self::RaftReadIndex { corr, .. } => *corr,
+            Self::ReplicaLineage { corr, .. } => *corr,
+            Self::LayoutGroup { corr, .. } => *corr,
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
             Self::UpdateJob { corr, .. } => *corr,
@@ -2607,6 +2687,8 @@ impl ClientFrame {
             | F::GetByKey { .. }
             | F::AwaitPendingOpens { .. }
             | F::RaftReadIndex { .. }
+            | F::ReplicaLineage { .. }
+            | F::LayoutGroup { .. }
             | F::ConfirmLeaderQuorum { .. }
             // The cluster control plane.
             | F::Raft { .. }

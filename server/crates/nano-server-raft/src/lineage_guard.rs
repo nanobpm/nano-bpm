@@ -25,8 +25,15 @@
 //! naming another node, so the incumbent of a superseded lineage is still
 //! refused.
 //!
-//! [`refuses`] is the pure decision; [`crate::raft_net::dispatch`] gathers
-//! its inputs.
+//! A snapshot is judged by the membership it carries (#4854). After a hand-off
+//! the new leader's newest snapshot can still name the previous leader as the
+//! only voter. Once that node restarts as an empty receiver, installing it
+//! would make it elect itself beside the leader. [`refuses_snapshot`] refuses
+//! it; the leader replaces such a snapshot
+//! (`RaftPartition::refresh_superseded_snapshot`) and its retry succeeds.
+//!
+//! [`refuses`] and [`refuses_snapshot`] are the pure decisions;
+//! [`crate::raft_net::dispatch`] gathers their inputs.
 
 /// Whether a member that is node `me`, whose effective voters are `voters`
 /// and whose last committed membership's voters are `committed`, refuses a
@@ -52,9 +59,44 @@ pub fn refuses(me: u64, voters: &[u64], committed: &[u64], sender: Option<u64>) 
     true
 }
 
+/// Whether node `me` refuses a snapshot sent by `sender` whose membership has
+/// the voters `voters`: it names `me` as the only voter, which no other node
+/// can lead.
+pub fn refuses_snapshot(me: u64, voters: &[u64], sender: Option<u64>) -> bool {
+    refuses(me, voters, &[], sender)
+}
+
+/// Whether the leader of a group whose committed voters are `committed` must
+/// replace its newest snapshot, whose membership has the voters `snapshot`
+/// (none: there is no snapshot).
+pub fn snapshot_is_superseded(snapshot: &[u64], committed: &[u64]) -> bool {
+    !snapshot.is_empty() && !committed.is_empty() && snapshot != committed
+}
+
 #[cfg(test)]
 mod tests {
-    use super::refuses;
+    use super::{refuses, refuses_snapshot, snapshot_is_superseded};
+
+    /// #4854: the snapshot the previous sole voter must not install is one the
+    /// new sole voter replaces, so the refusal always ends.
+    #[test]
+    fn a_refused_snapshot_is_one_its_leader_replaces() {
+        for me in 0..3u64 {
+            for leader in 0..3u64 {
+                for voter in 0..3u64 {
+                    let refused = refuses_snapshot(me, &[voter], Some(leader));
+                    assert_eq!(refused, voter == me && leader != me);
+                    if refused {
+                        assert!(snapshot_is_superseded(&[voter], &[leader]));
+                    }
+                }
+            }
+            assert!(!refuses_snapshot(me, &[], Some(1)));
+            assert!(!refuses_snapshot(me, &[0, 1, 2], Some(1)));
+            assert!(!snapshot_is_superseded(&[], &[me]));
+            assert!(!snapshot_is_superseded(&[me], &[me]));
+        }
+    }
 
     #[test]
     fn sole_voter_refuses_any_other_sender() {

@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="Definitions_parity-adhoc-compensation-inside" targetNamespace="http://bpmn.io/schema/bpmn" exporter="nano parity seed" exporterVersion="1.0.0">
+  <bpmn:process id="parity-adhoc-compensation-inside" name="Compensate inside an ad-hoc sub-process" isExecutable="true">
+    <bpmn:startEvent id="Start" name="Start" />
+    <bpmn:adHocSubProcess id="Tools" name="Tools">
+      <bpmn:extensionElements>
+        <zeebe:adHoc activeElementsCollection='=["A", "B"]' />
+      </bpmn:extensionElements>
+      <bpmn:serviceTask id="A" name="A">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="a" />
+          <zeebe:ioMapping>
+            <zeebe:output source="=result" target="aResult" />
+          </zeebe:ioMapping>
+        </bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:boundaryEvent id="A_Comp" name="Compensate A" attachedToRef="A">
+        <bpmn:compensateEventDefinition id="A_Comp_Def" />
+      </bpmn:boundaryEvent>
+      <bpmn:serviceTask id="UndoA" name="UndoA" isForCompensation="true">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="undoA" />
+        </bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:intermediateThrowEvent id="Undo_Path" name="Undo path">
+        <bpmn:compensateEventDefinition id="Undo_Path_Def" />
+      </bpmn:intermediateThrowEvent>
+      <bpmn:serviceTask id="B" name="B">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="b" />
+          <zeebe:ioMapping>
+            <zeebe:output source="=result" target="bResult" />
+          </zeebe:ioMapping>
+        </bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:boundaryEvent id="B_Comp" name="Compensate B" attachedToRef="B">
+        <bpmn:compensateEventDefinition id="B_Comp_Def" />
+      </bpmn:boundaryEvent>
+      <bpmn:serviceTask id="UndoB" name="UndoB" isForCompensation="true">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="undoB" />
+        </bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:sequenceFlow id="Flow_A_Undo_Path" sourceRef="A" targetRef="Undo_Path" />
+      <bpmn:association id="Assoc_A" associationDirection="One" sourceRef="A_Comp" targetRef="UndoA" />
+      <bpmn:association id="Assoc_B" associationDirection="One" sourceRef="B_Comp" targetRef="UndoB" />
+    </bpmn:adHocSubProcess>
+    <bpmn:intermediateThrowEvent id="Undo" name="Undo all">
+      <bpmn:compensateEventDefinition id="Undo_Def" />
+    </bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="End" name="End" />
+    <bpmn:sequenceFlow id="Flow_Start_Tools" sourceRef="Start" targetRef="Tools" />
+    <bpmn:sequenceFlow id="Flow_Tools_Undo" sourceRef="Tools" targetRef="Undo" />
+    <bpmn:sequenceFlow id="Flow_Undo_End" sourceRef="Undo" targetRef="End" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_1">
+    <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="parity-adhoc-compensation-inside">
+      <bpmndi:BPMNShape id="Start_di" bpmnElement="Start">
+        <dc:Bounds x="172" y="262" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Tools_di" bpmnElement="Tools" isExpanded="true">
+        <dc:Bounds x="260" y="80" width="660" height="420" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Undo_di" bpmnElement="Undo">
+        <dc:Bounds x="980" y="262" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_di" bpmnElement="End">
+        <dc:Bounds x="1080" y="262" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="A_di" bpmnElement="A">
+        <dc:Bounds x="310" y="140" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="A_Comp_di" bpmnElement="A_Comp">
+        <dc:Bounds x="342" y="202" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="UndoA_di" bpmnElement="UndoA">
+        <dc:Bounds x="310" y="340" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Undo_Path_di" bpmnElement="Undo_Path">
+        <dc:Bounds x="522" y="162" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="B_di" bpmnElement="B">
+        <dc:Bounds x="670" y="140" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="B_Comp_di" bpmnElement="B_Comp">
+        <dc:Bounds x="702" y="202" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="UndoB_di" bpmnElement="UndoB">
+        <dc:Bounds x="670" y="340" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="Assoc_A_di" bpmnElement="Assoc_A">
+        <di:waypoint x="360" y="238" />
+        <di:waypoint x="360" y="340" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Assoc_B_di" bpmnElement="Assoc_B">
+        <di:waypoint x="720" y="238" />
+        <di:waypoint x="720" y="340" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_A_Undo_Path_di" bpmnElement="Flow_A_Undo_Path">
+        <di:waypoint x="410" y="180" />
+        <di:waypoint x="522" y="180" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Start_Tools_di" bpmnElement="Flow_Start_Tools">
+        <di:waypoint x="208" y="280" />
+        <di:waypoint x="260" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Tools_Undo_di" bpmnElement="Flow_Tools_Undo">
+        <di:waypoint x="920" y="280" />
+        <di:waypoint x="980" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Undo_End_di" bpmnElement="Flow_Undo_End">
+        <di:waypoint x="1016" y="280" />
+        <di:waypoint x="1080" y="280" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

@@ -37,8 +37,8 @@ fn seed(c: &Connection) -> rusqlite::Result<()> {
             "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
              job_type, state, retries, process_definition_id, process_definition_key, \
              created_at_ms, last_update_ms, end_ms, deadline_ms, error_code, \
-             error_message, has_failed_with_retries_left) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 3, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             error_message, has_failed_with_retries_left, priority) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 3, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             rusqlite::params![
                 key,
                 (next() % 5) as i64 + 100,
@@ -62,6 +62,7 @@ fn seed(c: &Connection) -> rusqlite::Result<()> {
                 [None, Some("a"), Some("B"), Some(""), Some("a*b")][next() % 5],
                 [None, Some("ab"), Some("ä"), Some("a\0b")][next() % 4],
                 (next() % 2) as i64,
+                [None, Some(-3), Some(0), Some(4), Some(1000)][next() % 5],
             ],
         )?;
     }
@@ -88,6 +89,7 @@ fn value_of(j: &JobRow, field: &str) -> Value {
         "errorCode" => j.error_code.as_deref().map_or(Value::Null, t),
         "errorMessage" => j.error_message.as_deref().map_or(Value::Null, t),
         "hasFailedWithRetriesLeft" => Value::Int(i64::from(j.has_failed_with_retries_left)),
+        "priority" => j.priority.map_or(Value::Null, |v| Value::Int(v.into())),
         other => panic!("undeclared field {other}"),
     }
 }
@@ -233,7 +235,6 @@ fn every_declared_filter_uses_an_index() {
                     let served = INDEXES
                         .iter()
                         .map(|i| i.name)
-                        .chain(["idx_jobs_instance", "idx_jobs_open"])
                         .any(|i| plan_uses_index(&plan, i))
                         || plan.iter().any(|l| l.contains("INTEGER PRIMARY KEY"));
                     assert!(served, "{} {op:?}: {plan:?}", f.name);
@@ -359,8 +360,8 @@ fn seed_history(c: &Connection, completed: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The open-state searches nano-workforce issues (#3978): `state IN
-/// (CREATED, ACTIVATED)`, alone and with a `type`.
+/// The open-state searches nano-workforce issues (#3978, #4182): `state IN
+/// (CREATED, ACTIVATED)`, alone, with a `type` and with an instance.
 fn open_specs() -> Vec<QuerySpec> {
     let open = vec![
         Value::Int(state_code(JobState::Created)),
@@ -376,21 +377,31 @@ fn open_specs() -> Vec<QuerySpec> {
         op: Op::Eq,
         values: vec![Value::Text("probe".to_owned())],
     };
-    [vec![state.clone()], vec![ty, state]]
-        .into_iter()
-        .map(|predicates| QuerySpec {
-            predicates,
-            sort: Vec::new(),
-            cursor: None,
-            direction: PageDirection::After,
-            limit: 50,
-        })
-        .collect()
+    let instance = Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(1)]);
+    [
+        vec![state.clone()],
+        vec![ty, state.clone()],
+        vec![instance, state],
+    ]
+    .into_iter()
+    .map(|predicates| QuerySpec {
+        predicates,
+        sort: Vec::new(),
+        cursor: None,
+        direction: PageDirection::After,
+        limit: 50,
+    })
+    .collect()
 }
 
 /// SQLite VM steps to run `spec`'s phase-1 query to completion.
 fn vm_steps(c: &Connection, spec: &QuerySpec) -> i32 {
-    let q = compile(&JOBS, spec, None, spec.limit + 1).unwrap();
+    vm_steps_of(c, &JOBS, spec)
+}
+
+/// [`vm_steps`] on either job table.
+fn vm_steps_of(c: &Connection, resource: &ResourceDecl, spec: &QuerySpec) -> i32 {
+    let q = compile(resource, spec, None, spec.limit + 1).unwrap();
     let mut stmt = c.prepare(&q.sql).unwrap();
     let mut rows = stmt
         .query(rusqlite::params_from_iter(q.params.iter()))
@@ -423,6 +434,68 @@ fn open_job_searches_do_not_scale_with_completed_history() {
             spec.predicates
         );
     }
+}
+
+/// #4182: one instance's jobs in a closed state (the SLA check's FAILED and
+/// ERROR_THROWN lookups) never walk its completed jobs, hot or archived, and
+/// an open-state lookup never walks the archived ones.
+#[test]
+fn instance_job_state_searches_do_not_scale_with_completed_history() {
+    let states: [&[JobState]; 3] = [
+        &[JobState::Failed],
+        &[JobState::Errored],
+        &[JobState::Created, JobState::Activated],
+    ];
+    // VM steps of every (table, states, with an `elementId`) search.
+    let steps = |completed| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed_history(c, completed)?;
+                let cols = "key, instance_key, element_instance_key, element_id, job_type, \
+                            state, retries, process_definition_id, process_definition_key, \
+                            created_at_ms";
+                c.execute_batch(&format!(
+                    "INSERT INTO jobs_cold ({cols}) SELECT {cols} FROM jobs WHERE state = {}",
+                    state_code(JobState::Completed)
+                ))?;
+                let mut out = Vec::new();
+                for resource in [&JOBS, &JOBS_COLD] {
+                    for state in states {
+                        for element in [false, true] {
+                            let codes: Vec<_> =
+                                state.iter().map(|s| Value::Int(state_code(*s))).collect();
+                            let op = if codes.len() == 1 { Op::Eq } else { Op::In };
+                            let mut predicates = vec![
+                                Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(1)]),
+                                Predicate::new("state", op, codes),
+                            ];
+                            if element {
+                                let id = Value::Text("e".to_owned());
+                                predicates.push(Predicate::new("elementId", Op::Eq, vec![id]));
+                            }
+                            let spec = QuerySpec {
+                                predicates,
+                                limit: 50,
+                                ..QuerySpec::default()
+                            };
+                            out.push((
+                                format!("{} {state:?} elementId={element}", resource.name),
+                                vm_steps_of(c, resource, &spec),
+                            ));
+                        }
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap()
+    };
+    let grows: Vec<_> = steps(1_000)
+        .into_iter()
+        .zip(steps(4_000))
+        .filter(|((_, small), (_, large))| *large > small + small / 10)
+        .collect();
+    assert!(grows.is_empty(), "{grows:#?}");
 }
 
 /// #3978: the open-state searches read through an open-jobs partial index.
