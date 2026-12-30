@@ -220,6 +220,12 @@ where C: RaftTypeConfig
         let new_term = self.state.vote.leader_id().term + 1;
         let new_vote = Vote::new(new_term, self.config.id.clone());
 
+        // nanobpmn patch (nano-bpm#4891): a leader that campaigns again stops leading now. The
+        // candidate keeps the membership and the last log id of this moment. If the old leader
+        // appended logs until the votes arrive, the new leader would replicate to nodes that were
+        // removed meanwhile and would reuse the indexes of those logs.
+        self.leader = None;
+
         let candidate = self.new_candidate(new_vote.clone());
 
         tracing::info!("{}, new candidate: {}", func_name!(), candidate);

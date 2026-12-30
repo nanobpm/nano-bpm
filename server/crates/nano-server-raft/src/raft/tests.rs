@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 
 /// #4552: logs compacted between choosing a range to replicate and reading it.
 mod compacted_while_sending;
+/// #4891: a panic in a Raft core task fails the test run.
+mod core_panic;
 /// #4295: a leadership change between a batch's gate gather and its proposal.
 mod gate_term_race;
 /// #3133: identity replication across failover and snapshot recovery.
@@ -14,6 +16,8 @@ mod large_append;
 mod log_gap;
 
 mod promotion_crash;
+/// #4891: a leader that campaigns again while its membership changes.
+mod reelect_membership;
 
 use nanobpmn_engine_core::ProcessBuilder;
 

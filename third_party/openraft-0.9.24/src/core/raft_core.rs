@@ -920,9 +920,13 @@ where
         &mut self,
         target: C::NodeId,
         progress_entry: ProgressEntry<C::NodeId>,
-    ) -> ReplicationHandle<C> {
-        // Safe unwrap(): target must be in membership
-        let target_node = self.engine.state.membership_state.effective().get_node(&target).unwrap();
+    ) -> Option<ReplicationHandle<C>> {
+        // nanobpmn patch (nano-bpm#4891): a target that left the membership needs no stream, and
+        // must not stop this task.
+        let Some(target_node) = self.engine.state.membership_state.effective().get_node(&target) else {
+            tracing::error!(target = display(&target), "do not replicate to a node that is not a member");
+            return None;
+        };
 
         let membership_log_id = self.engine.state.membership_state.effective().log_id();
         let network = self.network.new_client(target.clone(), target_node).await;
@@ -932,7 +936,7 @@ where
 
         let session_id = ReplicationSessionId::new(leader.vote.clone(), membership_log_id.clone());
 
-        ReplicationCore::<C, N>::spawn(
+        let handle = ReplicationCore::<C, N>::spawn(
             target.clone(),
             session_id,
             self.config.clone(),
@@ -945,7 +949,8 @@ where
             self.sm_handle.new_snapshot_reader(),
             self.tx_notify.clone(),
             tracing::span!(parent: &self.span, Level::DEBUG, "replication", id=display(&self.id), target=display(&target)),
-        )
+        );
+        Some(handle)
     }
 
     /// Remove all replication.
@@ -1828,7 +1833,12 @@ where
                 self.apply_to_state_machine(seq, already_committed.next_index(), upto.index).await?;
             }
             Command::Replicate { req, target } => {
-                let node = self.replications.get(&target).expect("replication to target node exists");
+                let node = self.replications.get(&target);
+                if node.is_none() && self.engine.state.membership_state.effective().get_node(&target).is_none() {
+                    // See `spawn_replication_stream()`: only a node that is not a member has no stream.
+                    return Ok(None);
+                }
+                let node = node.expect("replication to target node exists");
 
                 match req {
                     Inflight::None => {
@@ -1849,8 +1859,9 @@ where
                 self.remove_all_replication().await;
 
                 for (target, matching) in targets.iter() {
-                    let handle = self.spawn_replication_stream(target.clone(), matching.clone()).await;
-                    self.replications.insert(target.clone(), handle);
+                    if let Some(handle) = self.spawn_replication_stream(target.clone(), matching.clone()).await {
+                        self.replications.insert(target.clone(), handle);
+                    }
                 }
             }
             Command::StateMachine { command } => {

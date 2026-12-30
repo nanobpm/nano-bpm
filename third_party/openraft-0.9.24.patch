@@ -1,3 +1,14 @@
+diff -ruN third_party/openraft-0.9.24/Cargo.toml third_party/openraft-0.9.24/Cargo.toml
+--- third_party/openraft-0.9.24/Cargo.toml
++++ third_party/openraft-0.9.24/Cargo.toml
+@@ -51,6 +51,7 @@
+ ]
+ 
+ [features]
++abort-on-core-panic = []
+ bench = []
+ bt = [
+     "anyerror/backtrace",
 diff -ruN third_party/openraft-0.9.24/src/config/config.rs third_party/openraft-0.9.24/src/config/config.rs
 --- third_party/openraft-0.9.24/src/config/config.rs
 +++ third_party/openraft-0.9.24/src/config/config.rs
@@ -87,19 +98,19 @@ diff -ruN third_party/openraft-0.9.24/src/config/config.rs third_party/openraft-
      /// The minimal number of applied logs to purge in a batch.
      #[clap(long, default_value = "1")]
      pub purge_batch_size: u64,
-@@ -262,6 +313,12 @@
+@@ -260,6 +311,12 @@
+     /// Get the timeout for sending and installing the last snapshot segment.
+     pub fn install_snapshot_timeout(&self) -> Duration {
          Duration::from_millis(self.install_snapshot_timeout)
-     }
- 
++    }
++
 +    /// Get the per-RPC AppendEntries timeout, decoupled from the heartbeat
 +    /// cadence so a busy-but-alive follower is not guillotined at one heartbeat.
 +    pub fn append_entries_timeout(&self) -> Duration {
 +        Duration::from_millis(self.append_entries_timeout)
-+    }
-+
+     }
+ 
      /// Get the timeout for sending a non-last snapshot segment.
-     #[deprecated(
-         since = "0.9.0",
 diff -ruN third_party/openraft-0.9.24/src/config/config_test.rs third_party/openraft-0.9.24/src/config/config_test.rs
 --- third_party/openraft-0.9.24/src/config/config_test.rs
 +++ third_party/openraft-0.9.24/src/config/config_test.rs
@@ -314,12 +325,29 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
          tracing::debug!(
              entries = display(DisplaySlice::<_>(entries.as_slice())),
              "about to apply"
-@@ -824,10 +932,11 @@
+@@ -812,9 +920,13 @@
+         &mut self,
+         target: C::NodeId,
+         progress_entry: ProgressEntry<C::NodeId>,
+-    ) -> ReplicationHandle<C> {
+-        // Safe unwrap(): target must be in membership
+-        let target_node = self.engine.state.membership_state.effective().get_node(&target).unwrap();
++    ) -> Option<ReplicationHandle<C>> {
++        // nanobpmn patch (nano-bpm#4891): a target that left the membership needs no stream, and
++        // must not stop this task.
++        let Some(target_node) = self.engine.state.membership_state.effective().get_node(&target) else {
++            tracing::error!(target = display(&target), "do not replicate to a node that is not a member");
++            return None;
++        };
+ 
+         let membership_log_id = self.engine.state.membership_state.effective().log_id();
+         let network = self.network.new_client(target.clone(), target_node).await;
+@@ -824,10 +936,11 @@
  
          let session_id = ReplicationSessionId::new(leader.vote.clone(), membership_log_id.clone());
  
 -        ReplicationCore::<C, N, LS>::spawn(
-+        ReplicationCore::<C, N>::spawn(
++        let handle = ReplicationCore::<C, N>::spawn(
              target.clone(),
              session_id,
              self.config.clone(),
@@ -327,7 +355,17 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
              self.engine.state.committed().cloned(),
              progress_entry.matching,
              network,
-@@ -885,6 +994,7 @@
+@@ -836,7 +949,8 @@
+             self.sm_handle.new_snapshot_reader(),
+             self.tx_notify.clone(),
+             tracing::span!(parent: &self.span, Level::DEBUG, "replication", id=display(&self.id), target=display(&target)),
+-        )
++        );
++        Some(handle)
+     }
+ 
+     /// Remove all replication.
+@@ -885,6 +999,7 @@
              if let Some(cmd) = res {
                  tracing::debug!("early return: postpone command: {:?}", cmd);
                  self.engine.output.postpone_command(cmd);
@@ -335,7 +373,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
  
                  if tracing::enabled!(Level::DEBUG) {
                      for c in self.engine.output.iter_commands().take(8) {
-@@ -896,6 +1006,11 @@
+@@ -896,6 +1011,11 @@
              }
          }
  
@@ -347,7 +385,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
          Ok(())
      }
  
-@@ -1329,6 +1444,20 @@
+@@ -1329,6 +1449,20 @@
                          }
                      }
  
@@ -368,7 +406,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
                      replication::Response::StorageError { error } => {
                          tracing::error!(
                              error = display(&error),
-@@ -1482,6 +1611,19 @@
+@@ -1482,6 +1616,19 @@
                  return;
              }
  
@@ -388,6 +426,32 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
              tracing::info!("election timeout passed, check if it is a voter for election");
          }
  
+@@ -1686,7 +1833,12 @@
+                 self.apply_to_state_machine(seq, already_committed.next_index(), upto.index).await?;
+             }
+             Command::Replicate { req, target } => {
+-                let node = self.replications.get(&target).expect("replication to target node exists");
++                let node = self.replications.get(&target);
++                if node.is_none() && self.engine.state.membership_state.effective().get_node(&target).is_none() {
++                    // See `spawn_replication_stream()`: only a node that is not a member has no stream.
++                    return Ok(None);
++                }
++                let node = node.expect("replication to target node exists");
+ 
+                 match req {
+                     Inflight::None => {
+@@ -1707,8 +1859,9 @@
+                 self.remove_all_replication().await;
+ 
+                 for (target, matching) in targets.iter() {
+-                    let handle = self.spawn_replication_stream(target.clone(), matching.clone()).await;
+-                    self.replications.insert(target.clone(), handle);
++                    if let Some(handle) = self.spawn_replication_stream(target.clone(), matching.clone()).await {
++                        self.replications.insert(target.clone(), handle);
++                    }
+                 }
+             }
+             Command::StateMachine { command } => {
 diff -ruN third_party/openraft-0.9.24/src/defensive.rs third_party/openraft-0.9.24/src/defensive.rs
 --- third_party/openraft-0.9.24/src/defensive.rs
 +++ third_party/openraft-0.9.24/src/defensive.rs
@@ -399,10 +463,13 @@ diff -ruN third_party/openraft-0.9.24/src/defensive.rs third_party/openraft-0.9.
  pub fn check_range_matches_entries<C: RaftTypeConfig, RB: RangeBounds<u64> + Debug + OptionalSend>(
      range: RB,
      entries: &[C::Entry],
-@@ -63,5 +64,21 @@
-         }
-     }
- 
+@@ -60,6 +61,22 @@
+                     .into(),
+                 );
+             }
++        }
++    }
++
 +    // nano-bpm local patch: the ends alone do not prove the range is complete. Without this, a gap
 +    // in the middle of the log is applied across silently.
 +    for pair in entries.windows(2) {
@@ -416,11 +483,9 @@ diff -ruN third_party/openraft-0.9.24/src/defensive.rs third_party/openraft-0.9.
 +                })
 +                .into(),
 +            );
-+        }
-+    }
-+
-     Ok(())
- }
+         }
+     }
+ 
 diff -ruN third_party/openraft-0.9.24/src/engine/engine_config.rs third_party/openraft-0.9.24/src/engine/engine_config.rs
 --- third_party/openraft-0.9.24/src/engine/engine_config.rs
 +++ third_party/openraft-0.9.24/src/engine/engine_config.rs
@@ -463,7 +528,20 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
  use crate::LogIdOptionExt;
  use crate::Membership;
  use crate::RaftLogId;
-@@ -429,7 +430,17 @@
+@@ -219,6 +220,12 @@
+         let new_term = self.state.vote.leader_id().term + 1;
+         let new_vote = Vote::new(new_term, self.config.id.clone());
+ 
++        // nanobpmn patch (nano-bpm#4891): a leader that campaigns again stops leading now. The
++        // candidate keeps the membership and the last log id of this moment. If the old leader
++        // appended logs until the votes arrive, the new leader would replicate to nodes that were
++        // removed meanwhile and would reuse the indexes of those logs.
++        self.leader = None;
++
+         let candidate = self.new_candidate(new_vote.clone());
+ 
+         tracing::info!("{}, new candidate: {}", func_name!(), candidate);
+@@ -429,7 +436,17 @@
          let is_ok = res.is_ok();
  
          if let Some(tx) = tx {
@@ -482,7 +560,7 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
              self.output.push_command(Command::Respond {
                  when: None,
                  resp: Respond::new(Ok(resp), tx),
-@@ -566,11 +577,32 @@
+@@ -566,9 +583,30 @@
              return false;
          }
  
@@ -491,8 +569,8 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
 +        self.log_handler().schedule_policy_based_purge(retain_from);
          self.try_purge_log();
          true
-     }
- 
++    }
++
 +    /// Compute the log-retention floor for a lagging replication target, or `None`
 +    /// to disable retention (stock purge behavior).
 +    ///
@@ -511,15 +589,13 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
 +        let min_needed = leader.progress.iter().map(|(_, e)| e.matching.next_index()).min()?;
 +        let head_next = self.state.snapshot_meta.last_log_id.next_index();
 +        Some(min_needed.max(head_next.saturating_sub(cap)))
-+    }
-+
+     }
+ 
      /// Try to purge logs up to the expected position.
-     ///
-     /// If the node is a leader, it will only purge logs when no replication tasks are using them.
 diff -ruN third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
 --- third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
 +++ third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
-@@ -67,7 +67,7 @@
+@@ -67,13 +67,46 @@
              eng.state.purged_next = last_purged.index + 1;
          }
          eng.state.snapshot_meta.last_log_id = snapshot_last_log_id;
@@ -528,10 +604,12 @@ diff -ruN third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_
  
          assert_eq!(
              want, got,
-@@ -77,4 +77,37 @@
-     }
- 
-     Ok(())
+             "case: last_purged: {:?}, snapshot_last_log_id: {:?}, max_keep: {}",
+             last_purged, snapshot_last_log_id, max_keep
+         );
++    }
++
++    Ok(())
 +}
 +
 +#[test]
@@ -562,10 +640,9 @@ diff -ruN third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_
 +
 +        let got = eng.log_handler().calc_purge_upto(retain_from);
 +        assert_eq!(want, got, "case: retain_from: {:?}", retain_from);
-+    }
-+
-+    Ok(())
- }
+     }
+ 
+     Ok(())
 diff -ruN third_party/openraft-0.9.24/src/engine/handler/log_handler/mod.rs third_party/openraft-0.9.24/src/engine/handler/log_handler/mod.rs
 --- third_party/openraft-0.9.24/src/engine/handler/log_handler/mod.rs
 +++ third_party/openraft-0.9.24/src/engine/handler/log_handler/mod.rs
@@ -661,6 +738,62 @@ diff -ruN third_party/openraft-0.9.24/src/engine/handler/replication_handler/mod
      /// Update replication streams to reflect replication progress change.
      #[tracing::instrument(level = "debug", skip_all)]
      pub(crate) fn rebuild_replication_streams(&mut self) {
+diff -ruN third_party/openraft-0.9.24/src/engine/tests/elect_test.rs third_party/openraft-0.9.24/src/engine/tests/elect_test.rs
+--- third_party/openraft-0.9.24/src/engine/tests/elect_test.rs
++++ third_party/openraft-0.9.24/src/engine/tests/elect_test.rs
+@@ -10,6 +10,7 @@
+ use crate::engine::Engine;
+ use crate::engine::LogIdList;
+ use crate::raft::VoteRequest;
++use crate::raft::VoteResponse;
+ use crate::testing::log_id;
+ use crate::utime::UTime;
+ use crate::CommittedLeaderId;
+@@ -146,5 +147,44 @@
+             eng.output.take_commands()
+         );
+     }
++    Ok(())
++}
++
++/// nanobpmn patch (nano-bpm#4891): a leader that campaigns again must stop leading.
++///
++/// The candidate takes its voters, learners and last log id when the election starts. A leader
++/// that kept appending until the votes arrived left all three outdated: the new leader started
++/// replication to a removed node, which is a panic in `RaftCore`, and gave its first log the index
++/// of a log that was already there.
++#[test]
++fn test_elect_again_by_leader_stops_leading() -> anyhow::Result<()> {
++    let m1_learner2 = Membership::new(vec![btreeset! {1}], btreeset! {2});
++
++    let mut eng = eng();
++    eng.config.id = 1;
++    eng.state
++        .membership_state
++        .set_effective(Arc::new(EffectiveMembership::new(Some(log_id(0, 1, 1)), m1_learner2)));
++    eng.state.vote = UTime::new(TokioInstant::now(), Vote::new_committed(1, 1));
++    eng.testing_new_leader();
++    eng.state.server_state = ServerState::Leader;
++    assert!(eng.leader_handler().is_ok(), "precondition: node 1 leads");
++
++    eng.elect();
++
++    assert!(eng.leader_handler().is_err(), "no log is appended during the election");
++    assert_eq!(ServerState::Candidate, eng.state.server_state);
++    assert!(eng.output.take_commands().contains(&Command::QuitLeader));
++
++    eng.handle_vote_resp(1, VoteResponse::new(Vote::new(2, 1), None, true));
++
++    assert_eq!(Vote::new_committed(2, 1), *eng.leader_handler().unwrap().leader.vote_ref());
++    let targets = eng.output.take_commands().into_iter().find_map(|c| match c {
++        Command::RebuildReplicationStreams { targets } => Some(targets),
++        _ => None,
++    });
++    let targets = targets.unwrap().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
++    assert_eq!(vec![2], targets);
++
+     Ok(())
+ }
 diff -ruN third_party/openraft-0.9.24/src/error.rs third_party/openraft-0.9.24/src/error.rs
 --- third_party/openraft-0.9.24/src/error.rs
 +++ third_party/openraft-0.9.24/src/error.rs
@@ -724,10 +857,12 @@ diff -ruN third_party/openraft-0.9.24/src/network/snapshot_transport.rs third_pa
  
              let resp = match res {
                  Err(outer_err) => {
-@@ -777,6 +799,115 @@
-         assert_eq!(net.received_offset, vec![0]);
-     }
+@@ -775,6 +797,115 @@
  
+         assert!(matches!(err, StreamingError::Network(_)));
+         assert_eq!(net.received_offset, vec![0]);
++    }
++
 +    /// A network where only the FINAL (`done`) InstallSnapshot segment is slow,
 +    /// mimicking a receiver that deserializes+applies the whole state machine on
 +    /// the last chunk. Non-final chunks return quickly.
@@ -835,11 +970,9 @@ diff -ruN third_party/openraft-0.9.24/src/network/snapshot_transport.rs third_pa
 +        let (res_slow, _) =
 +            run_final_segment(Duration::from_millis(15), Duration::from_millis(2), Duration::from_millis(120)).await;
 +        assert!(matches!(res_slow, Err(StreamingError::Network(_))), "an over-budget install must still time out");
-+    }
-+
-     struct PayloadTooLargeNetwork {
-         received_offset: Vec<u64>,
      }
+ 
+     struct PayloadTooLargeNetwork {
 diff -ruN third_party/openraft-0.9.24/src/progress/entry/mod.rs third_party/openraft-0.9.24/src/progress/entry/mod.rs
 --- third_party/openraft-0.9.24/src/progress/entry/mod.rs
 +++ third_party/openraft-0.9.24/src/progress/entry/mod.rs
@@ -892,10 +1025,12 @@ diff -ruN third_party/openraft-0.9.24/src/progress/entry/mod.rs third_party/open
              self.inflight.conflict(request_id, conflict)?;
          }
  
-@@ -235,6 +261,25 @@
-         Ok(&self.inflight)
-     }
+@@ -233,6 +259,25 @@
+         self.inflight = Inflight::logs(prev, last).with_id(self.curr_inflight_id);
  
+         Ok(&self.inflight)
++    }
++
 +    /// Give up the inflight logs starting at `first_missing`, and send a snapshot instead.
 +    ///
 +    /// Return `None` and leave nothing inflight if the snapshot does not cover `first_missing`.
@@ -913,11 +1048,9 @@ diff -ruN third_party/openraft-0.9.24/src/progress/entry/mod.rs third_party/open
 +        self.curr_inflight_id += 1;
 +        self.inflight = Inflight::snapshot(snapshot_last).with_id(self.curr_inflight_id);
 +        Some(&self.inflight)
-+    }
-+
+     }
+ 
      /// Return the index range(`[start,end]`) of the first log in the next AppendEntries.
-     ///
-     /// The returned range is left close and right close.
 diff -ruN third_party/openraft-0.9.24/src/progress/entry/tests.rs third_party/openraft-0.9.24/src/progress/entry/tests.rs
 --- third_party/openraft-0.9.24/src/progress/entry/tests.rs
 +++ third_party/openraft-0.9.24/src/progress/entry/tests.rs
@@ -1019,10 +1152,12 @@ diff -ruN third_party/openraft-0.9.24/src/progress/entry/tests.rs third_party/op
  /// LogStateReader impl for testing
  struct LogState {
      last: Option<LogId<u64>>,
-@@ -320,3 +411,22 @@
+@@ -318,5 +409,24 @@
+         let res = pe.next_send(&LogState::new(6, 10, 20), 5);
+         assert_eq!(Ok(&inflight_logs(7, 12).with_id(1)), res);
      }
-     Ok(())
- }
++    Ok(())
++}
 +
 +#[test]
 +fn test_fallback_to_snapshot() -> anyhow::Result<()> {
@@ -1040,8 +1175,8 @@ diff -ruN third_party/openraft-0.9.24/src/progress/entry/tests.rs third_party/op
 +        assert_eq!(Inflight::None, pe.inflight);
 +    }
 +
-+    Ok(())
-+}
+     Ok(())
+ }
 diff -ruN third_party/openraft-0.9.24/src/progress/inflight/mod.rs third_party/openraft-0.9.24/src/progress/inflight/mod.rs
 --- third_party/openraft-0.9.24/src/progress/inflight/mod.rs
 +++ third_party/openraft-0.9.24/src/progress/inflight/mod.rs
@@ -1133,7 +1268,7 @@ diff -ruN third_party/openraft-0.9.24/src/raft/message/append_entries.rs third_p
 diff -ruN third_party/openraft-0.9.24/src/raft/mod.rs third_party/openraft-0.9.24/src/raft/mod.rs
 --- third_party/openraft-0.9.24/src/raft/mod.rs
 +++ third_party/openraft-0.9.24/src/raft/mod.rs
-@@ -299,6 +299,8 @@
+@@ -299,12 +299,17 @@
              tx_server_metrics,
  
              command_state: CommandState::default(),
@@ -1142,6 +1277,47 @@ diff -ruN third_party/openraft-0.9.24/src/raft/mod.rs third_party/openraft-0.9.2
              span: core_span,
  
              _p: Default::default(),
+         };
+ 
+-        let core_handle = C::AsyncRuntime::spawn(core.main(rx_shutdown).instrument(trace_span!("spawn").or_current()));
++        let core_main = core.main(rx_shutdown);
++        #[cfg(feature = "abort-on-core-panic")]
++        let core_main = abort_on_panic(core_main);
++        let core_handle = C::AsyncRuntime::spawn(core_main.instrument(trace_span!("spawn").or_current()));
+ 
+         let inner = RaftInner {
+             id,
+@@ -905,5 +910,30 @@
+         // TODO(xp): API change: replace `JoinError` with `Fatal`,
+         //           to let the caller know the return value of RaftCore task.
+         Ok(())
++    }
++}
++
++/// nanobpmn patch (nano-bpm#4891): run `core_main`, and abort the process if it panics.
++///
++/// A panic ends only the `RaftCore` task, so a test that does not use that Raft group afterwards
++/// passes. Only test builds enable the feature.
++#[cfg(feature = "abort-on-core-panic")]
++async fn abort_on_panic<F: Future>(core_main: F) -> F::Output {
++    use std::io::Write;
++
++    use futures::FutureExt;
++
++    match std::panic::AssertUnwindSafe(core_main).catch_unwind().await {
++        Ok(output) => output,
++        Err(panic) => {
++            let message = panic
++                .downcast_ref::<String>()
++                .map(String::as_str)
++                .or_else(|| panic.downcast_ref::<&str>().copied())
++                .unwrap_or("unknown");
++            // Not `eprintln!`: the test harness captures it, and the capture is lost on abort.
++            let _ = writeln!(std::io::stderr(), "abort: the RaftCore task panicked: {message}");
++            std::process::abort();
++        }
+     }
+ }
 diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraft-0.9.24/src/replication/mod.rs
 --- third_party/openraft-0.9.24/src/replication/mod.rs
 +++ third_party/openraft-0.9.24/src/replication/mod.rs
@@ -1426,15 +1602,13 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
          let option = RPCOption::new(the_timeout);
          let res = C::timeout(the_timeout, self.network.append_entries(payload, option)).await;
  
-@@ -481,11 +582,36 @@
+@@ -481,16 +582,65 @@
                      sender_vote: self.session_id.vote_ref().clone(),
                  }))
              }
 -            AppendEntriesResponse::Conflict => {
 -                let conflict = sending_range.prev.clone();
 -                debug_assert!(conflict.is_some(), "prev_log_id=None never conflict");
--
--                let conflict = conflict.unwrap();
 +            AppendEntriesResponse::Conflict(follower_last) => {
 +                // A conflict answers a non-empty probe: `prev_log_id=None` (an
 +                // empty request / heartbeat) can never conflict. Guard it in every
@@ -1447,7 +1621,8 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
 +                    );
 +                    return Ok(None);
 +                };
-+
+ 
+-                let conflict = conflict.unwrap();
 +                // The follower's real last log id is the conflict hint: the leader
 +                // shrinks its search window to the follower's actual frontier (plus
 +                // one, the next index to probe) instead of walking down one RPC per
@@ -1468,10 +1643,10 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
                  self.send_progress(request_id, ReplicationResult::new(leader_time, Err(conflict)));
  
                  Ok(None)
-@@ -493,6 +619,30 @@
+             }
          }
-     }
- 
++    }
++
 +    /// Return the first and last log id of `logs`, if they are contiguous from index `start`.
 +    ///
 +    /// A log reader is allowed to return only the first few of the requested logs, but never none
@@ -1494,11 +1669,9 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
 +                session_id: self.session_id.clone(),
 +            },
 +        });
-+    }
-+
+     }
+ 
      /// Send the error result to RaftCore.
-     /// RaftCore will then submit another replication command.
-     fn send_progress_error(&mut self, request_id: RequestId, err: RPCError<C::NodeId, C::Node>) {
 diff -ruN third_party/openraft-0.9.24/src/replication/response.rs third_party/openraft-0.9.24/src/replication/response.rs
 --- third_party/openraft-0.9.24/src/replication/response.rs
 +++ third_party/openraft-0.9.24/src/replication/response.rs
@@ -1524,10 +1697,13 @@ diff -ruN third_party/openraft-0.9.24/src/replication/response.rs third_party/op
      /// [`StorageError`] error has taken place locally(not on remote node) when replicating, and
      /// [`RaftCore`](`crate::core::RaftCore`) needs to shutdown. Sent by a replication task
      /// [`crate::replication::ReplicationCore`].
-@@ -85,6 +100,17 @@
-                 )
-             }
- 
+@@ -82,6 +97,17 @@
+                 format!(
+                     "UpdateReplicationProgress: target: {}, id: {}, result: {:?}, session_id: {}",
+                     target, id, result, session_id,
++                )
++            }
++
 +            Self::LogsMissing {
 +                target,
 +                request_id,
@@ -1536,12 +1712,9 @@ diff -ruN third_party/openraft-0.9.24/src/replication/response.rs third_party/op
 +                format!(
 +                    "ReplicationLogsMissing: target: {}, id: {}, session_id: {}",
 +                    target, request_id, session_id
-+                )
-+            }
-+
-             Self::StorageError { error } => format!("ReplicationStorageError: {}", error),
+                 )
+             }
  
-             Self::HigherVote {
 diff -ruN third_party/openraft-0.9.24/src/storage/helper.rs third_party/openraft-0.9.24/src/storage/helper.rs
 --- third_party/openraft-0.9.24/src/storage/helper.rs
 +++ third_party/openraft-0.9.24/src/storage/helper.rs
