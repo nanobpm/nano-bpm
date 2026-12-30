@@ -1362,7 +1362,7 @@ pub(super) fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedIt
         // partitions. Refuse it retryably until the cluster runs the ordered
         // semantics.
         return Some(ReplicatedItem {
-            events: Vec::new(),
+            events: Arc::default(),
             error: Some((
                 503,
                 "configuration writes need every cluster member to support \

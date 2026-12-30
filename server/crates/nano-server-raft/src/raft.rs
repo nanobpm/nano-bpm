@@ -103,6 +103,7 @@ mod capability_activation;
 mod command;
 mod debug_stall;
 mod digest_ledger;
+mod event_disposal;
 mod first_copy;
 mod halt;
 mod inbound;
@@ -125,6 +126,7 @@ pub use capability_activation::{
 pub use command::*;
 pub use debug_stall::{DEBUG_CORE_RELEASED_LINE, DEBUG_CORE_STALLED_LINE, DEBUG_STALL_CORE_ENV};
 pub use digest_ledger::*;
+pub use event_disposal::free_off_worker;
 pub use first_copy::{LeaderCommit, PartialCopy};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use halt::InstallBarrier;

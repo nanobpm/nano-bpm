@@ -1472,7 +1472,7 @@ impl RaftPartition {
     /// as soon as the local log write lands. Routed through the per-partition
     /// [`Batcher`], so a flood of concurrent proposes coalesces into batched
     /// entries; a lone proposer forms a batch of one.
-    pub async fn propose(&self, command: Command, now: u64) -> anyhow::Result<Vec<Event>> {
+    pub async fn propose(&self, command: Command, now: u64) -> anyhow::Result<Arc<Vec<Event>>> {
         Ok(self.propose_result_ref(command, now, None).await?.events)
     }
 

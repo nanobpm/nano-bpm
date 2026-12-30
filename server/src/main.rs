@@ -25,6 +25,7 @@ macro_rules! page_or_400 {
     };
 }
 
+mod applied_events;
 mod archive_target;
 mod backlog_shed;
 mod base_copy_trigger;
@@ -237,6 +238,7 @@ use nanobpmn_search::user_task::user_task_result;
 use nanobpmn_search::variable::{truncate_value, variable_result};
 use nanobpmn_search::{convert::epoch, incident::incident_result, query};
 
+use crate::applied_events::AppliedEvents;
 use crate::archive_target::{ArchiveTarget, archive_target_from_env, resolve_archive_target};
 use crate::backpressure::{
     AdaptiveController, BacklogGovernor, Backpressure, BackpressureSetting, GlobalGuard,
@@ -1796,8 +1798,10 @@ impl std::fmt::Display for CorrelateError {
 /// from there.
 /// Outcome of [`ServerImpl::apply_routed_command`] (#1307).
 enum RoutedApply {
-    /// Applied (replicated, under Raft) on this node; carries the produced events.
-    Applied(Vec<Event>),
+    /// Applied (replicated, under Raft) on this node; carries the produced
+    /// events, shared with the apply so an async worker never copies nor frees
+    /// an oversized command's (#4789).
+    Applied(Arc<Vec<Event>>),
     /// This node does not accept writes for the target partition (not the owner,
     /// or — under Raft — not its current leader); route to the writer instead.
     NotHere,
@@ -5029,7 +5033,8 @@ impl ServerImpl {
         // is the LAST await-free step before the answer: any await after it
         // (e.g. the snapshot feature sync above, which can block on another
         // partition's engine probe) would reopen the window. Guarded by
-        // `the_suspension_gate_is_the_last_step_before_a_raft_answer`.
+        // `the_suspension_gate_is_the_last_step_before_a_raft_answer` and
+        // `a_snapshot_installed_before_the_adoption_is_not_acknowledged_after_it`.
         if part.is_suspended() {
             return Err((
                 500u16,
@@ -12428,7 +12433,7 @@ impl ServerImpl {
             &MessageBuffering::default(),
         )
         .await
-        .map(|outcome| outcome.events)
+        .map(|outcome| outcome.events.iter().cloned().collect())
     }
 
     /// [`Self::correlate_message_everywhere`], additionally reporting which
@@ -12539,13 +12544,18 @@ impl ServerImpl {
                 return Err(error);
             }
         }
-        let all_events = &outcome.events;
         // Drive the token advance for any subscription whose instance lives on
         // another partition (the publish settled it here via
         // `RemoteMessageCorrelation`), plus any start-instance dispatch a
         // message-start fan-out produced. A no-op single-partition.
-        if Self::has_routable_subscription_events(all_events) {
-            self.drive_subscription_routing(Self::routable_events(all_events), operation_reference)
+        let follow_ups: Vec<Event> = outcome
+            .events
+            .iter()
+            .filter(|e| Self::is_routable_event(e))
+            .cloned()
+            .collect();
+        if !follow_ups.is_empty() {
+            self.drive_subscription_routing(follow_ups, operation_reference)
                 .await;
         }
         Ok(outcome)
@@ -12711,17 +12721,17 @@ impl ServerImpl {
         // A resumed delivery (#1943) that partition 0 applied reuses the
         // existing key, so it is the publication's key.
         let message_key = applied_publication_key(
-            message_key_of(events),
+            events.find(message_key_of),
             !outcome.applied.is_empty(),
             outcome.resumed_key,
             message_key,
         );
-        let instance = correlated_instance_of(events);
+        let instance = events.find(correlated_instance_of);
         Ok(LocalPublish {
             message_key,
             instance,
-            correlated: correlation_delivered(events),
-            deadline: buffered_deadline_of(events),
+            correlated: events.any(correlation_delivered),
+            deadline: events.find(buffered_deadline_of),
             applied: outcome.applied,
             failed: outcome.failed,
             resumed_key: outcome.resumed_key,
@@ -14046,7 +14056,7 @@ impl ServerImpl {
                         panic!("injected mid-cascade routing pump failure (test)");
                     }
                     release(&event);
-                    for follow_up in produced.into_iter().rev() {
+                    for follow_up in Self::routable_events(&produced).into_iter().rev() {
                         work.push_front(follow_up);
                     }
                 }
@@ -14233,7 +14243,7 @@ impl ServerImpl {
         command: Command,
         event: Event,
         operation_reference: Option<i64>,
-    ) -> Result<Vec<Event>, RouteFailure> {
+    ) -> Result<Arc<Vec<Event>>, RouteFailure> {
         let mut last = String::new();
         // An unkeyed (zero / legacy) routed command has no dedup, so a retry
         // after an ambiguous outcome could apply it twice: deliver it at most
@@ -14249,7 +14259,7 @@ impl ServerImpl {
             // target may unpin and evict its dedup entry, so a stale queued
             // retry or a late-finishing pump must not deliver it again.
             if self.start_dispatch_acknowledged(&event).await {
-                return Ok(Vec::new());
+                return Ok(Arc::default());
             }
             let outcome = match self
                 .apply_routed_command(target, command.clone(), operation_reference)
@@ -14266,7 +14276,7 @@ impl ServerImpl {
                 }
             };
             match outcome {
-                RouteAttempt::Delivered => return Ok(Vec::new()),
+                RouteAttempt::Delivered => return Ok(Arc::default()),
                 RouteAttempt::Rejected(status, message) => {
                     tracing::warn!(
                         "subscription routing on partition {target} rejected ({status}): {message}"
@@ -14687,15 +14697,29 @@ impl ServerImpl {
         }
     }
 
-    /// Removes the routable follow-ups from a proposal result whose detached
-    /// proposer owns their routing (#1582), so the observer never re-routes them.
-    fn strip_routable(
-        result: Result<crate::raft::ReplicatedItem, crate::raft::ProposeError>,
-    ) -> Result<crate::raft::ReplicatedItem, crate::raft::ProposeError> {
-        result.map(|mut item| {
-            item.events.retain(|e| !Self::is_routable_event(e));
-            item
+    /// Splits applied events whose detached applier owns the routing (#1582):
+    /// what its observer gets, without the routable follow-ups so it never
+    /// re-routes them, and those follow-ups. Events shared with the journal or
+    /// the apply may be oversized, so what is kept of them is copied, and
+    /// later freed, on the blocking pool (#4789).
+    async fn split_routable(mut events: Arc<Vec<Event>>) -> (Arc<Vec<Event>>, Vec<Event>) {
+        if !Self::has_routable_subscription_events(&events) {
+            return (events, Vec::new());
+        }
+        if let Some(owned) = Arc::get_mut(&mut events) {
+            let follow_ups = Self::routable_events(owned);
+            owned.retain(|e| !Self::is_routable_event(e));
+            return (events, follow_ups);
+        }
+        let (rest, follow_ups) = tokio::task::spawn_blocking(move || {
+            let (follow_ups, rest): (Vec<_>, Vec<_>) =
+                events.iter().cloned().partition(Self::is_routable_event);
+            (Arc::new(rest), follow_ups)
         })
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+        crate::raft::free_off_worker(vec![Arc::clone(&rest)]);
+        (rest, follow_ups)
     }
 
     /// Classifies a Raft proposal result into a [`RoutedApply`].
@@ -14812,14 +14836,15 @@ impl ServerImpl {
                         let _ = release.await;
                     }
                 }
-                let result = part
+                let mut result = part
                     .propose_result_ref(command, now_millis(), operation_reference)
                     .await;
-                let follow_ups = match &result {
-                    Ok(item) if item.error.is_none() => Self::routable_events(&item.events),
-                    _ => Vec::new(),
-                };
-                let _ = tx.send(Self::strip_routable(result));
+                let mut follow_ups = Vec::new();
+                if let Ok(item) = &mut result {
+                    let events = std::mem::take(&mut item.events);
+                    (item.events, follow_ups) = Self::split_routable(events).await;
+                }
+                let _ = tx.send(result);
                 if !follow_ups.is_empty() {
                     server
                         .route_late_follow_ups(follow_ups, operation_reference)
@@ -14878,9 +14903,8 @@ impl ServerImpl {
         nano_server_storage::caller_scope::spawn(async move {
             let applied = Self::apply_direct(&handle, target, command, operation_reference).await;
             let (applied, follow_ups) = match applied {
-                RoutedApply::Applied(mut events) => {
-                    let follow_ups = Self::routable_events(&events);
-                    events.retain(|e| !Self::is_routable_event(e));
+                RoutedApply::Applied(events) => {
+                    let (events, follow_ups) = Self::split_routable(events).await;
                     (RoutedApply::Applied(events), follow_ups)
                 }
                 other => (other, Vec::new()),
@@ -14944,7 +14968,7 @@ impl ServerImpl {
             return RoutedApply::Failed(503, format!("partition {target} write not durable"));
         }
         match result {
-            Ok(events) => RoutedApply::Applied(events.iter().cloned().collect()),
+            Ok(events) => RoutedApply::Applied(events),
             Err(error) => {
                 let (status, message) = crate::raft::engine_error_status(&error);
                 RoutedApply::Failed(status, message)
@@ -15040,7 +15064,9 @@ impl ServerImpl {
             .await
         {
             RoutedApply::Applied(produced) => {
-                self.drive_subscription_routing(produced, operation_reference)
+                let follow_ups = Self::routable_events(&produced);
+                drop(produced);
+                self.drive_subscription_routing(follow_ups, operation_reference)
                     .await;
                 self.signal_jobs_available();
                 (200, String::new())
@@ -18671,7 +18697,7 @@ impl ServerImpl {
         if let Some((status, message)) = response.error {
             return Err(Other((status, message)));
         }
-        Ok(Arc::new(response.events))
+        Ok(response.events)
     }
 
     /// [`apply_create_command`](Self::apply_create_command) followed by the
@@ -33614,7 +33640,7 @@ impl ServerImpl {
         self.spawn_routing_if_needed(&response.events, operation_reference);
         self.observe_job_sojourn(&response.events, now_millis());
         self.record_adhoc_events(&response.events);
-        Ok((Arc::new(response.events), response.deployment))
+        Ok((response.events, response.deployment))
     }
 
     async fn job_worker_metadata(&self, job_key: Key) -> Option<(String, Option<String>)> {
@@ -46065,7 +46091,7 @@ async fn apply_publish_targets<F, Fut>(
     message_key: Option<u64>,
     reauthorize_each: bool,
     apply: F,
-) -> (Vec<Event>, Vec<u64>, bool, Option<(u16, String)>)
+) -> (AppliedEvents, Vec<u64>, bool, Option<(u16, String)>)
 where
     F: FnMut(u64, Option<u64>) -> Fut,
     Fut: std::future::Future<Output = RoutedApply>,
@@ -46085,7 +46111,7 @@ where
     // targets correlated nothing delivered nothing, so a later partition's
     // refusal (its caller lacks the matched process's permission) stands.
     let delivered =
-        !out.applied.is_empty() && !(reauthorize_each && !correlation_delivered(&out.events));
+        !out.applied.is_empty() && !(reauthorize_each && !out.events.any(correlation_delivered));
     let partial = out.rejected.is_some() && (delivered || !out.failed.is_empty());
     let rejected = if partial { None } else { out.rejected };
     (
@@ -46101,7 +46127,7 @@ where
 /// duplicate-`messageId` rejection named, and — when the delivery was a
 /// resume of an existing publication — that publication's key.
 struct PublishApply {
-    events: Vec<Event>,
+    events: AppliedEvents,
     applied: Vec<u64>,
     failed: bool,
     /// The existing publication a duplicate `message_id` named: its key and,
@@ -46254,7 +46280,7 @@ mod direct_admission_tests;
 #[derive(Debug, Default)]
 pub(crate) struct KeyedApply {
     /// The events every applied target produced.
-    pub(crate) events: Vec<Event>,
+    pub(crate) events: AppliedEvents,
     /// The targets that provably applied.
     pub(crate) applied: Vec<u64>,
     /// The targets whose apply FAILED ambiguously (indeterminate: each may
@@ -46313,7 +46339,7 @@ where
                     key = key_of(&events);
                 }
                 out.applied.push(target);
-                out.events.extend(events)
+                out.events.push(events)
             }
             RoutedApply::NotHere => {}
             // A 403 (#3454, #4084) is the engine's authorization refusal,
