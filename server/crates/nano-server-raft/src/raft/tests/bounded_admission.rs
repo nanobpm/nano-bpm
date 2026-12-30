@@ -301,6 +301,80 @@ const RACED: usize = 240;
 /// The window the submissions, and so their queue deadlines, are spread over.
 const SPREAD: Duration = Duration::from_millis(300);
 
+/// What one race knows, so that a single failure is enough to diagnose it: each
+/// report names the seed, the commands, their answers and what was applied.
+struct Race {
+    seed: u64,
+    part: Arc<RaftPartition>,
+    engine: DeepthiHandle,
+    raced: Vec<Raced>,
+    answers: Vec<Option<Result<ReplicatedItem, ProposeError>>>,
+}
+
+impl Race {
+    /// How often each command was applied, `None` if the engine does not answer.
+    async fn applied(&self) -> Option<Vec<usize>> {
+        let commands = self.raced.clone();
+        let read = self
+            .engine
+            .try_with(move |journal| commands.iter().map(|c| c.applied(journal)).collect());
+        tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// What is wrong with `command`'s `answer`, given how often it was applied.
+    fn violation(
+        command: Raced,
+        answer: Option<&Result<ReplicatedItem, ProposeError>>,
+        applied: usize,
+    ) -> Option<&'static str> {
+        match answer {
+            None => Some("never answered"),
+            Some(Err(ProposeError::Overloaded)) => (applied != 0).then_some("shed AND applied"),
+            Some(Err(_)) => Some("failed"),
+            Some(Ok(item)) if item.error.is_some() => Some("rejected"),
+            Some(Ok(item)) if !command.answered_by(&item.events) => Some("got another outcome"),
+            Some(Ok(_)) => (applied != 1).then_some("not applied exactly once"),
+        }
+    }
+
+    /// Fails the race. The stall must be released, or nothing can be read.
+    async fn fail(&self, what: &str) -> ! {
+        use std::fmt::Write as _;
+
+        let applied = self.applied().await;
+        let mut report = format!("seed {}: {what}\n", self.seed);
+        {
+            let metrics = self.part.raft.metrics();
+            let m = metrics.borrow();
+            let _ = writeln!(
+                report,
+                "raft: {:?} in term {}, leader {:?}, last log {:?}, applied {:?}, running {:?}; \
+                 lanes hold {}",
+                m.state,
+                m.current_term,
+                m.current_leader,
+                m.last_log_index,
+                m.last_applied,
+                m.running_state,
+                self.part.batcher().queued(),
+            );
+        }
+        for (n, (command, answer)) in self.raced.iter().zip(&self.answers).enumerate() {
+            let times = applied.as_ref().map(|a| a[n]);
+            let wrong = times.and_then(|times| Self::violation(*command, answer.as_ref(), times));
+            let _ = writeln!(
+                report,
+                "{} {command:?}: applied {times:?}, answered {answer:?}",
+                wrong.unwrap_or("-"),
+            );
+        }
+        panic!("{report}");
+    }
+}
+
 /// Races the deadlines of [`RACED`] commands against the batcher of a partition
 /// whose engine is stalled until a `seed`-chosen part of them has expired.
 async fn race_deadlines_against_the_batcher(seed: u64) {
@@ -313,24 +387,39 @@ async fn race_deadlines_against_the_batcher(seed: u64) {
             .await
             .expect("bootstrap single-voter raft"),
     );
-    part.propose_result(waiting_process("waiting"), 1)
-        .await
-        .expect("deploy");
-    let mut raced = Vec::new();
+    let mut race = Race {
+        seed,
+        part: Arc::clone(&part),
+        engine: engine.clone(),
+        raced: Vec::new(),
+        answers: Vec::new(),
+    };
+    if let Err(e) = part.propose_result(waiting_process("waiting"), 1).await {
+        race.fail(&format!("the first deploy failed: {e:?}")).await;
+    }
     for n in 0..RACED {
-        raced.push(match n % 3 {
+        let command = match n % 3 {
             0 => Raced::Create(n),
             1 => Raced::Deploy(n),
             _ => {
                 let started = part.propose_result(create(format!("cancel-{n}")), 1).await;
-                let events = started.expect("create").events;
-                let key = events.iter().find_map(|event| match event {
-                    Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
-                    _ => None,
+                let key = started.as_ref().ok().and_then(|item| {
+                    item.events.iter().find_map(|event| match event {
+                        Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                        _ => None,
+                    })
                 });
-                Raced::Cancel(key.expect("an instance key"))
+                match key {
+                    Some(key) => Raced::Cancel(key),
+                    None => {
+                        race.fail(&format!("no instance to cancel for {n}: {started:?}"))
+                            .await
+                    }
+                }
             }
-        });
+        };
+        race.raced.push(command);
+        race.answers.push(None);
     }
 
     let (release, stalled) = std::sync::mpsc::channel::<()>();
@@ -339,7 +428,7 @@ async fn race_deadlines_against_the_batcher(seed: u64) {
     });
     let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
     let mut internal = Vec::new();
-    for (n, command) in raced.iter().copied().enumerate() {
+    for (n, command) in race.raced.iter().copied().enumerate() {
         let delay = Duration::from_micros(random(n, SPREAD.as_micros() as u64));
         let (submitter, answer) = (Arc::clone(&part), answer.clone());
         tokio::spawn(caller_scope::ingress(None, async move {
@@ -365,64 +454,65 @@ async fn race_deadlines_against_the_batcher(seed: u64) {
     // still releases the stall among them.
     let expire_first = 1 + random(RACED, RACED as u64 / 2) as usize;
     let mut release = Some(release);
-    let mut results: Vec<Option<_>> = raced.iter().map(|_| None).collect();
     let mut answered = 0;
     while answered < RACED {
-        let (n, result) = tokio::time::timeout(Duration::from_secs(60), answers.recv())
-            .await
-            .expect("every command is answered")
-            .expect("every submitter answers");
-        assert!(results[n].replace(result).is_none(), "answered twice");
+        let (n, result) = match tokio::time::timeout(Duration::from_secs(60), answers.recv()).await
+        {
+            Ok(Some(answer)) => answer,
+            stuck => {
+                drop(release.take());
+                let what = format!("after {answered} answers, no more: {stuck:?}");
+                race.fail(&what).await
+            }
+        };
+        if let Some(first) = race.answers[n].replace(result) {
+            drop(release.take());
+            race.fail(&format!("command {n} was answered twice, first {first:?}"))
+                .await;
+        }
         answered += 1;
         if answered == expire_first {
-            assert!(
-                results
-                    .iter()
-                    .flatten()
-                    .all(|r| matches!(r, Err(ProposeError::Overloaded))),
-                "seed {seed}: only the deadline answers during the stall"
-            );
+            let early = race.answers.iter().flatten();
+            let early = early.filter(|r| !matches!(r, Err(ProposeError::Overloaded)));
+            let early = early.count();
             drop(release.take());
+            if early > 0 {
+                let what = format!("{early} of {answered} answers came not from the deadline");
+                race.fail(&format!("{what} during the stall")).await;
+            }
         }
     }
     for work in internal {
-        let item = work.await.expect("join").expect("engine work is not shed");
-        assert_eq!(item.error, None, "seed {seed}");
+        match work.await {
+            Ok(Ok(ReplicatedItem { error: None, .. })) => {}
+            other => race.fail(&format!("engine work got {other:?}")).await,
+        }
     }
 
     // Withdrawn entries leave their lane when the batcher gets to them.
-    tokio::time::timeout(Duration::from_secs(60), async {
+    let drained = tokio::time::timeout(Duration::from_secs(60), async {
         while part.batcher().queued() > 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    })
-    .await
-    .expect("lane depth returns to zero");
+    });
+    if drained.await.is_err() {
+        race.fail("lane depth does not return to zero").await;
+    }
     // Behind this entry, nothing dequeued before it can still be applied.
-    part.propose_result(create("last".into()), 3)
-        .await
-        .expect("the batcher still runs");
-    assert_eq!(part.batcher().queued(), 0, "seed {seed}");
+    if let Err(e) = part.propose_result(create("last".into()), 3).await {
+        race.fail(&format!("the batcher no longer runs: {e:?}"))
+            .await;
+    }
+    if part.batcher().queued() != 0 {
+        race.fail("a lane slot leaked").await;
+    }
 
-    let commands = raced.clone();
-    let applied: Vec<usize> = engine
-        .with(move |journal| commands.iter().map(|c| c.applied(journal)).collect())
-        .await;
-    for ((command, result), applied) in raced.into_iter().zip(results).zip(applied) {
-        match result.expect("answered") {
-            Err(ProposeError::Overloaded) => {
-                assert_eq!(applied, 0, "seed {seed}: {command:?} was shed AND applied");
-            }
-            Ok(item) => {
-                assert_eq!(item.error, None, "seed {seed}: {command:?}");
-                assert!(
-                    command.answered_by(&item.events),
-                    "seed {seed}: {command:?} got another outcome: {:?}",
-                    item.events
-                );
-                assert_eq!(applied, 1, "seed {seed}: {command:?}");
-            }
-            Err(other) => panic!("seed {seed}: {command:?} failed: {other}"),
+    let Some(applied) = race.applied().await else {
+        race.fail("the engine does not answer").await
+    };
+    for ((command, answer), applied) in race.raced.iter().zip(&race.answers).zip(applied) {
+        if let Some(wrong) = Race::violation(*command, answer.as_ref(), applied) {
+            race.fail(&format!("{command:?} {wrong}")).await;
         }
     }
 }
@@ -436,5 +526,21 @@ async fn racing_deadlines_against_the_batcher_never_misreports_a_command() {
     let races = (0..6).map(|seed| tokio::spawn(race_deadlines_against_the_batcher(seed)));
     for race in races.collect::<Vec<_>>() {
         race.await.expect("the race holds");
+    }
+}
+
+/// #4781: a sole voter leads by the time its bootstrap returns, so the first
+/// command is never refused as leaderless. The volatile bootstrap returned while
+/// the election was still in flight, which failed the race above now and then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_voter_leads_when_its_bootstrap_returns() {
+    for round in 0..200 {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine)
+            .await
+            .expect("bootstrap");
+        let leader = part.raft.metrics().borrow().current_leader;
+        assert_eq!(leader, Some(0), "round {round}: leaderless after bootstrap");
+        part.raft.shutdown().await.expect("shutdown");
     }
 }
