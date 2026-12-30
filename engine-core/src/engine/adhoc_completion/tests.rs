@@ -139,3 +139,17 @@ fn a_cancel_request_keeps_the_listener_as_pre_extraction_exhaustively() {
     }
     assert_eq!(keeps, 1);
 }
+
+#[test]
+fn a_refusal_records_the_cancellation_as_pre_extraction_exhaustively() {
+    let mut records = 0;
+    for bits in 0..1 << 4 {
+        let [cancel, refused, end_listeners_done, wait] = flags(bits);
+        // The pre-extraction condition, verbatim over the same facts.
+        let pre = cancel && refused && !end_listeners_done && wait;
+        let got = refusal_records_cancel(cancel, refused, end_listeners_done, wait);
+        assert_eq!(got, pre, "{bits:04b}");
+        records += u32::from(got);
+    }
+    assert_eq!(records, 1);
+}

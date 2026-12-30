@@ -1525,10 +1525,14 @@ async fn reader_loop(
                     },
                 };
                 // #4020: every queue in front of the engine bounds the wait
-                // of a client's inbound command.
-                nano_server_raft::caller::ingress_as(
+                // of a client's inbound command. #4575: a peer can also mark a
+                // frame as the continuation of an accepted request, which only
+                // exempts it from strict enforcement, never from shedding.
+                let continuation = frame_is_internal_work(channel, &text, &frame);
+                nano_server_raft::caller::forwarded(
                     caller,
                     client,
+                    continuation,
                     handle_client_frame(server, registry, conn, default_worker, frame, channel),
                 )
                 .await;
@@ -1825,6 +1829,7 @@ async fn handle_client_frame_body(
         ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
         ClientFrame::RaftReadIndex { .. } => "raft_read_index",
         ClientFrame::ReplicaLineage { .. } => "replica_lineage",
+        ClientFrame::ReplicaStatus { .. } => "replica_status",
         ClientFrame::LayoutGroup { .. } => "layout_group",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
@@ -1861,6 +1866,19 @@ async fn handle_client_frame_body(
         ClientFrame::HandoffFailed { .. } => "handoff_failed",
     };
     crate::metrics::record_stream_frame(frame_type);
+    #[cfg(test)]
+    if let Some(probe) = server
+        .frame_work_kind_for_test
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        let _ = probe.send((
+            frame_type,
+            nano_server_storage::caller_scope::is_client_command(),
+            nano_server_storage::caller_scope::is_continuation(),
+        ));
+    }
 
     match frame {
         ClientFrame::Subscribe {
@@ -3024,10 +3042,11 @@ async fn handle_client_frame_body(
                     applied,
                     failed: local_failed,
                     rejected,
+                    late,
                 } = server
                     .broadcast_signal_local(
-                        signal_name,
-                        to_engine_vars(variables),
+                        signal_name.clone(),
+                        to_engine_vars(variables.clone()),
                         only_partitions,
                         operation_reference,
                         signal_key,
@@ -3036,6 +3055,16 @@ async fn handle_client_frame_body(
                 let signal_key = signal_key.or_else(|| crate::signal_key_of(&events));
                 // Correlation may have advanced a token onto a service task.
                 server.signal_jobs_available();
+                if !late.is_empty() {
+                    server.continue_peer_signal_broadcast(
+                        signal_name,
+                        variables,
+                        operation_reference,
+                        signal_key,
+                        !applied.is_empty(),
+                        late,
+                    );
+                }
                 conn.send(ServerFrame::CommandResult {
                     corr,
                     // A failed local apply is ambiguous: never a 200 (see
@@ -3241,13 +3270,15 @@ async fn handle_client_frame_body(
         // each Raft core, bounded, which must not stall the reader loop.
         ClientFrame::ReplicaLineage { corr, seal } => {
             let server = server.clone();
-            let conn = conn.clone();
-            nano_server_raft::caller::spawn(async move {
-                conn.send(ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: Some(server.replica_lineage_report(seal).await),
-                });
+            spawn_partition_report(conn, corr, async move {
+                server.replica_lineage_report(seal).await
+            });
+        }
+        // The state of this node's own replicas (#4888): reads memory only.
+        ClientFrame::ReplicaStatus { corr } => {
+            let server = server.clone();
+            spawn_partition_report(conn, corr, async move {
+                serde_json::to_value(server.own_replica_status()).unwrap_or(Value::Null)
             });
         }
         ClientFrame::LayoutGroup { corr, rpc } => {
@@ -4287,6 +4318,22 @@ where
     });
 }
 
+/// Answers a peer with a report that has an entry per partition, so it grows
+/// with the cluster. A message over the peer's limit would close the Raft lane
+/// it shares, so the report is sliced to the smallest limit a peer can have.
+fn spawn_partition_report<F>(conn: &Arc<Connection>, corr: u64, report: F)
+where
+    F: std::future::Future<Output = Value> + Send + 'static,
+{
+    let cap = nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES;
+    spawn_committed_reply(
+        conn,
+        corr,
+        Some(cap),
+        async move { (200, Some(report.await)) },
+    );
+}
+
 /// Sends a committed reply (see [`spawn_committed_reply`]); every frame,
 /// including each slice of a sliced reply, waits for writer capacity (never
 /// dropped). Only a closed connection loses them.
@@ -4514,7 +4561,38 @@ pub(crate) fn strict_admits_on(
     }
     let operator =
         matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_operator(text);
-    operator || strict_admits(server, frame)
+    // #4575: the continuation of a request this cluster already accepted
+    // (marked `internalWork` by a peer on `/cluster`) is not a new client
+    // write. `internalOrigin` only stops shedding and earns nothing here.
+    operator || frame_is_internal_work(channel, text, frame) || strict_admits(server, frame)
+}
+
+/// Whether a frame received on `channel` runs as the continuation of an
+/// accepted request, exempt from strict enforcement (#4575): only
+/// a peer on the authenticated cluster channel can mark it
+/// ([`nano_falcon_protocol::INTERNAL_WORK_MEMBER`]); a client never can.
+///
+/// A Raft frame never carries the mark (`encode_forwarded_work` never marks
+/// one), so it is answered without parsing the text again: replication RPCs
+/// pay no extra JSON parse.
+pub(crate) fn frame_is_internal_work(channel: Channel, text: &str, frame: &ClientFrame) -> bool {
+    frame_is_internal_work_with(
+        channel,
+        text,
+        frame,
+        nano_falcon_protocol::decode_frame_internal_work,
+    )
+}
+
+/// [`frame_is_internal_work`] with the text probe injected, so a test can
+/// prove the probe is never called for a frame that cannot carry the mark.
+pub(crate) fn frame_is_internal_work_with(
+    channel: Channel,
+    text: &str,
+    frame: &ClientFrame,
+    probe: impl FnOnce(&str) -> bool,
+) -> bool {
+    matches!(channel, Channel::Cluster) && !matches!(frame, ClientFrame::Raft { .. }) && probe(text)
 }
 
 /// Refuses a frame before it runs, handing back a create's submission credit
@@ -5546,6 +5624,67 @@ mod registry_tests {
         };
         assert!(count > 4);
         assert_eq!(done, (200, Some(expected)));
+    }
+
+    /// #4888: a report with an entry per partition reaches a peer on the
+    /// smallest message limit. One frame over it closes the peer's Raft lane,
+    /// and the next report closes it again.
+    #[tokio::test]
+    async fn a_report_of_many_partitions_fits_the_smallest_peer_limit() {
+        const PARTITIONS: u64 = 4096;
+        let cap = nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES;
+        // A replica of every partition that leads only a few of them.
+        let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
+            node_id: 0,
+            peers: (0..64).map(|n| format!("http://n{n}")).collect(),
+            num_partitions: PARTITIONS,
+            replication_factor: 64,
+            observers: Vec::new(),
+        });
+        let journals = topology
+            .local_partitions()
+            .iter()
+            .map(|p| crate::Journal::in_memory_partition(*p))
+            .collect();
+        let server = crate::build_server_in_memory(journals, topology);
+        let registry = Registry::new();
+
+        for frame in [
+            ClientFrame::ReplicaStatus { corr: 9 },
+            ClientFrame::ReplicaLineage {
+                corr: 9,
+                seal: None,
+            },
+        ] {
+            let name = format!("{frame:?}");
+            let (conn, mut rx) = reply_test_connection(1);
+            handle_client_frame(&server, &registry, &conn, "w", frame, Channel::Cluster).await;
+            let mut slices = nano_falcon_protocol::reply_transfer::ReplyReassembly::new(usize::MAX);
+            let (status, body) = loop {
+                let frame = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let len = serde_json::to_string(&frame).unwrap().len();
+                assert!(len <= cap, "{name}: a {len}-byte frame, the limit is {cap}");
+                let ServerFrame::CommandResultSlice {
+                    corr,
+                    seq,
+                    bytes,
+                    last,
+                } = frame
+                else {
+                    panic!("{name}: the report is too small to test the limit");
+                };
+                assert_eq!(corr, 9);
+                if let Some(done) = slices.accept(corr, seq, &bytes, last).unwrap() {
+                    break done;
+                }
+            };
+            assert_eq!(status, 200);
+            let reported = body.unwrap()["partitions"].as_object().unwrap().len();
+            assert_eq!(reported as u64, PARTITIONS, "{name}");
+        }
     }
 
     fn test_connection(id: ConnId) -> Arc<Connection> {

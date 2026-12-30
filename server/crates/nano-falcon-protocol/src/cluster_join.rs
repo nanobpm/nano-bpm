@@ -702,6 +702,11 @@ pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
 /// leader-durable node asks before it leads; a peer that does not advertise
 /// it counts as one that did not answer.
 pub const FEATURE_REPLICA_LINEAGE: &str = "replica-lineage-v1";
+/// Replica status report (#4888): this binary answers the intra-cluster
+/// `ReplicaStatus` frame with the role and health of its own replicas, for the
+/// peers' `GET /v2/topology`. A connected peer that does not advertise it is
+/// listed there with its health unknown (`unhealthy`).
+pub const FEATURE_REPLICA_STATUS: &str = "replica-status-v1";
 /// The layout group (#4714, ADR 0076): this binary answers the intra-cluster
 /// `LayoutGroup` frame. While a member does not advertise it, a fresh cluster
 /// does not form the group; the partitions run as before.
@@ -919,6 +924,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_SUBSCRIPTION_PROCESS_ID,
     FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
     FEATURE_REPLICA_LINEAGE,
+    FEATURE_REPLICA_STATUS,
     FEATURE_FENCED_INSTANCE_READ,
     FEATURE_ADHOC_COMPENSATION,
     FEATURE_ADHOC_EVENT_SUBPROCESS,

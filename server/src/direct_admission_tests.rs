@@ -136,3 +136,91 @@ async fn a_command_the_actor_died_running_is_never_reported_retryable() {
         Err((503, PARTITION_ENGINE_UNAVAILABLE.to_string()))
     );
 }
+
+/// #4575 (R9356): the two marks a peer puts on a forwarded command have
+/// separate jobs on the receiver. While strict enforcement waits and the
+/// partition is stalled, a frame with only `internalOrigin` is refused, one
+/// with only `internalWork` is admitted but shed at the queue deadline, and a
+/// continuation, which carries both, is neither refused nor shed.
+#[tokio::test]
+async fn a_forwarded_continuation_is_neither_refused_nor_shed() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use nano_falcon_protocol::{ClientFrame, encode_forwarded_work};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use crate::clustered_startup_tests::{serve_router, versioned_cluster_request};
+
+    let server = ServerImpl::default();
+    server
+        .engine_enforcement
+        .configure(crate::engine_enforcement::Setting {
+            desired: Some(true),
+            strict: true,
+        });
+    assert!(!server.refresh_engine_enforcement_effective().await);
+    let registry = crate::falcon::Registry::new();
+    let app = crate::falcon::cluster_router(server.clone(), registry, None);
+    let (_, port) = serve_router(app).await;
+    let request = versioned_cluster_request(&format!("ws://127.0.0.1:{port}/cluster"));
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+    let release = stall(server.engine.by_key(1));
+    // Sends one cancellation with the marks; its reply within `bound`, if any.
+    let mut forward = async |corr, internal, continuation, bound| {
+        let cancel = ClientFrame::CancelInstance {
+            corr,
+            instance_key: "1".into(),
+            operation_reference: None,
+        };
+        let text = encode_forwarded_work(&cancel, None, false, internal, continuation).unwrap();
+        ws.send(Message::text(text)).await.unwrap();
+        tokio::time::timeout(bound, next_result(&mut ws, corr)).await
+    };
+    let past_deadline = DEFAULT_MAX_QUEUE_WAIT * 3;
+    for (corr, internal) in [(1, false), (2, true)] {
+        let refused = forward(corr, internal, false, past_deadline).await.unwrap();
+        assert_eq!(refused["status"], 503, "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains(crate::engine_enforcement::STRICT_REFUSAL),
+            "internalOrigin={internal}: {refused}"
+        );
+    }
+    let shed = forward(3, false, true, past_deadline).await.unwrap();
+    assert_eq!(shed["status"], 503, "{shed}");
+    assert!(shed.to_string().contains(OVERLOADED_DETAIL), "{shed}");
+
+    let held = forward(
+        4,
+        true,
+        true,
+        DEFAULT_MAX_QUEUE_WAIT + Duration::from_secs(1),
+    )
+    .await;
+    assert!(
+        held.is_err(),
+        "still queued past the client budget: {held:?}"
+    );
+    drop(release);
+    let ran = tokio::time::timeout(past_deadline, next_result(&mut ws, 4))
+        .await
+        .unwrap();
+    assert_eq!(ran["status"], 404, "it still ran: {ran}");
+
+    async fn next_result<S>(ws: &mut S, corr: u64) -> serde_json::Value
+    where
+        S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + Unpin,
+    {
+        loop {
+            let message = ws.next().await.expect("open").expect("reads");
+            if let Message::Text(text) = message {
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if frame["type"] == "commandResult" && frame["corr"] == corr {
+                    return frame;
+                }
+            }
+        }
+    }
+}

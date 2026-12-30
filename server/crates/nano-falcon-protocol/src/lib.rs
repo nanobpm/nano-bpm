@@ -290,6 +290,16 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #4888: the replica-status request round-trips on the wire.
+    #[test]
+    fn replica_status_round_trips_on_the_wire() {
+        let wire = serde_json::json!({ "type": "replicaStatus", "corr": 9 });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(frame, ClientFrame::ReplicaStatus { corr: 9 }));
+        assert_eq!(frame.corr(), 9);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #2925: the leader-quorum probe round-trips on the wire in its camelCase
     /// spelling.
     #[test]
@@ -1926,6 +1936,13 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seal: Option<LineageSeal>,
     },
+    /// **Intra-cluster only.** Asks the peer for the role and health of its own
+    /// replicas (#4888), for this node's `GET /v2/topology`. Answered by a
+    /// `CommandResult`: 200 with a JSON report. Sent only to peers advertising
+    /// [`cluster_join::FEATURE_REPLICA_STATUS`].
+    ReplicaStatus {
+        corr: u64,
+    },
     /// **Intra-cluster only.** A request of the layout group (#4714, ADR 0076),
     /// in the format of `nano-server-raft::layout_group`. Answered by a
     /// `CommandResult`: 200 with the answer, 503 with the reason otherwise. Sent
@@ -2571,6 +2588,7 @@ impl ClientFrame {
             Self::ConfirmLeaderQuorum { corr, .. } => *corr,
             Self::RaftReadIndex { corr, .. } => *corr,
             Self::ReplicaLineage { corr, .. } => *corr,
+            Self::ReplicaStatus { corr } => *corr,
             Self::LayoutGroup { corr, .. } => *corr,
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
@@ -2703,6 +2721,7 @@ impl ClientFrame {
             | F::AwaitPendingOpens { .. }
             | F::RaftReadIndex { .. }
             | F::ReplicaLineage { .. }
+            | F::ReplicaStatus { .. }
             | F::LayoutGroup { .. }
             | F::ConfirmLeaderQuorum { .. }
             // The cluster control plane.
@@ -2972,8 +2991,35 @@ pub fn encode_forwarded_frame(
     operator: bool,
     internal: bool,
 ) -> serde_json::Result<String> {
+    encode_forwarded_work(frame, caller, operator, internal, false)
+}
+
+/// Marks a forwarded frame as the continuation of a request some partition
+/// already accepted (#4575), so the receiving owner does not hold it while
+/// strict engine enforcement waits. That is its ONLY job: whether the receiver
+/// may shed the frame is [`INTERNAL_MEMBER`]'s, and neither mark implies the
+/// other. Opt-in: set only inside an explicit continuation scope, never for
+/// unscoped work. Additive like [`OPERATOR_MEMBER`]: an older peer ignores it,
+/// and it is honoured ONLY on the authenticated cluster channel; a
+/// client-supplied member is ignored.
+pub const INTERNAL_WORK_MEMBER: &str = "internalWork";
+
+/// [`encode_forwarded_frame`], plus `"internalWork": true` when
+/// `continuation`.
+pub fn encode_forwarded_work(
+    frame: &ClientFrame,
+    caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    operator: bool,
+    internal: bool,
+    continuation: bool,
+) -> serde_json::Result<String> {
     let internal = internal && frame.is_client_command();
-    if caller.is_none() && !operator && !internal {
+    // A Raft RPC is replication traffic, never forwarded client work: it
+    // carries no markers, so it keeps the direct serializer (no payload-sized
+    // `Value` copy per AppendEntries).
+    if matches!(frame, ClientFrame::Raft { .. })
+        || (caller.is_none() && !operator && !internal && !continuation)
+    {
         return serde_json::to_string(frame);
     }
     let mut value = serde_json::to_value(frame)?;
@@ -2986,6 +3032,9 @@ pub fn encode_forwarded_frame(
         }
         if internal {
             members.insert(INTERNAL_MEMBER.to_string(), Value::Bool(true));
+        }
+        if continuation {
+            members.insert(INTERNAL_WORK_MEMBER.to_string(), Value::Bool(true));
         }
     }
     serde_json::to_string(&value)
@@ -3003,6 +3052,21 @@ pub fn decode_frame_operator(text: &str) -> bool {
     serde_json::from_str::<Probe>(text)
         .ok()
         .and_then(|p| p.operator)
+        .is_some_and(|v| v == Value::Bool(true))
+}
+
+/// Whether a received frame's text carries `"internalWork": true`. Fails
+/// closed: an absent, non-boolean or unparsable member is `false`, so the
+/// frame is held like any client write while strict enforcement waits.
+pub fn decode_frame_internal_work(text: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Probe {
+        #[serde(default, rename = "internalWork")]
+        continuation: Option<Value>,
+    }
+    serde_json::from_str::<Probe>(text)
+        .ok()
+        .and_then(|p| p.continuation)
         .is_some_and(|v| v == Value::Bool(true))
 }
 
@@ -3070,6 +3134,43 @@ mod caller_member_tests {
         ));
         assert_eq!(decode_frame_caller(&text).unwrap(), Some(alice));
         assert!(decode_frame_caller(r#"{"type":"heartbeat","caller":7}"#).is_err());
+    }
+
+    /// #4575: the continuation mark round-trips, is additive, fails closed on
+    /// anything but `true`, and is not the internal-origin mark.
+    #[test]
+    fn internal_work_member_round_trips_and_fails_closed() {
+        let frame = ClientFrame::Heartbeat;
+        let plain = encode_forwarded_work(&frame, None, false, false, false).unwrap();
+        assert!(!decode_frame_internal_work(&plain));
+        assert_eq!(plain, serde_json::to_string(&frame).unwrap());
+        let marked = encode_forwarded_work(&frame, None, false, false, true).unwrap();
+        let raft = ClientFrame::Raft {
+            corr: 1,
+            partition: 0,
+            rpc: "{}".into(),
+            zip: false,
+        };
+        assert_eq!(
+            encode_forwarded_work(&raft, None, true, true, true).unwrap(),
+            serde_json::to_string(&raft).unwrap(),
+            "a Raft RPC never carries forwarded-work markers"
+        );
+        assert!(decode_frame_internal_work(&marked));
+        assert!(!decode_frame_operator(&marked));
+        // R9356: the two marks are independent, in both directions.
+        assert!(!decode_frame_origin(&marked).unwrap().internal);
+        let origin_only = encode_forwarded_frame(&frame, None, false, true).unwrap();
+        assert!(decode_frame_origin(&origin_only).unwrap().internal);
+        assert!(!decode_frame_internal_work(&origin_only));
+        assert!(matches!(
+            serde_json::from_str::<ClientFrame>(&marked).unwrap(),
+            ClientFrame::Heartbeat
+        ));
+        assert!(!decode_frame_internal_work(
+            r#"{"type":"heartbeat","internalWork":"true"}"#
+        ));
+        assert!(!decode_frame_internal_work("not json"));
     }
 
     /// #4092: the operator-origin member round-trips, is additive, and fails
