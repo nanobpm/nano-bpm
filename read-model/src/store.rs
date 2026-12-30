@@ -2353,17 +2353,23 @@ thread_local! {
     static FAIL_RECONCILE_AFTER_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// At most `limit` entries of the retraction queue under the `meta` key
-/// `prefix`, in key order, as `read` makes them from `(k, v)`; an entry it
-/// returns `None` for is skipped. A range over the `meta` index, cut by
-/// stepping the cursor (see [`rowids_page`]), so a deep queue, this one or
-/// another, costs only the entries read (#4551).
+/// Entries of a retraction queue: each one's stored `meta` key, and what was
+/// read from it.
+type QueuePage<T> = Vec<(String, T)>;
+
+/// The first `limit` entries of the retraction queue under the `meta` key
+/// `prefix`, in key order: each one's stored key, by which
+/// [`clear_retraction_entries`] removes it, and what `read` makes of `(k, v)`.
+/// Every row visited is returned, so `limit` bounds the rows visited and an
+/// entry the caller cannot read is still its to clear. A range over the `meta`
+/// index, cut by stepping the cursor (see [`rowids_page`]), so a deep queue,
+/// this one or another, costs only the entries read (#4551).
 fn retraction_queue_page<T>(
     conn: &Connection,
     prefix: &str,
     limit: usize,
-    read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<Option<T>>,
-) -> rusqlite::Result<Vec<T>> {
+    read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<QueuePage<T>> {
     let mut stmt = conn.prepare_cached(RETRACTION_QUEUE_PAGE_SQL)?;
     // Every entry sorts between the prefix and the prefix with its final `:`
     // replaced by the next character.
@@ -2371,7 +2377,7 @@ fn retraction_queue_page<T>(
     let mut page = Vec::new();
     while page.len() < limit {
         let Some(row) = rows.next()? else { break };
-        page.extend(read(row)?);
+        page.push((row.get(0)?, read(row)?));
     }
     #[cfg(test)]
     LARGEST_ROWIDS_PAGE.with(|m| m.set(m.get().max(page.len())));
@@ -2384,15 +2390,20 @@ const RETRACTION_QUEUE_PAGE_SQL: &str =
 
 /// The outbox's queued archive-retraction keys (see [`ARCHIVE_RETRACTION_PREFIX`]).
 fn pending_archive_retractions(conn: &Connection) -> rusqlite::Result<Vec<Key>> {
-    let mut keys = pending_archive_retractions_page(conn, usize::MAX)?;
+    let entries = pending_archive_retractions_page(conn, usize::MAX)?;
+    let mut keys: Vec<Key> = entries.into_iter().map(|(_, key)| key).collect();
     keys.sort_unstable();
     Ok(keys)
 }
 
-/// At most `limit` of [`pending_archive_retractions`], in queue order.
-fn pending_archive_retractions_page(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Key>> {
+/// At most `limit` of [`pending_archive_retractions`], in queue order, each
+/// with its stored key.
+fn pending_archive_retractions_page(
+    conn: &Connection,
+    limit: usize,
+) -> rusqlite::Result<QueuePage<Key>> {
     retraction_queue_page(conn, ARCHIVE_RETRACTION_PREFIX, limit, |r| {
-        Ok(Some(r.get::<_, i64>(1)? as Key))
+        Ok(r.get::<_, i64>(1)? as Key)
     })
 }
 
@@ -2469,12 +2480,13 @@ fn delete_archived_history(
     Ok((rows, keys.len()))
 }
 
-/// Removes `keys` from the archive-retraction outbox, once the archive half
-/// ([`delete_archived_history`]) has committed.
-fn clear_archive_retractions(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
+/// Removes `entries` of a [`retraction_queue_page`] from their queue, once the
+/// archive half has committed. By stored key, so an entry always leaves the
+/// queue, however its key was written.
+fn clear_retraction_entries<T>(conn: &Connection, entries: &[(String, T)]) -> rusqlite::Result<()> {
     let mut clear = conn.prepare_cached("DELETE FROM main.meta WHERE k = ?1")?;
-    for k in keys {
-        clear.execute(params![format!("{ARCHIVE_RETRACTION_PREFIX}{k}")])?;
+    for (stored_key, _) in entries {
+        clear.execute(params![stored_key])?;
     }
     Ok(())
 }
@@ -2494,16 +2506,17 @@ fn apply_history_retractions_before_capture(
     conn: &Connection,
     max_rows: usize,
 ) -> rusqlite::Result<(usize, bool)> {
-    let keys = pending_archive_retractions_page(conn, TERMINAL_CAPTURE_HOLD_INSTANCES)?;
-    if keys.is_empty() {
+    let entries = pending_archive_retractions_page(conn, TERMINAL_CAPTURE_HOLD_INSTANCES)?;
+    if entries.is_empty() {
         return Ok((0, true));
     }
+    let keys: Vec<Key> = entries.iter().map(|&(_, key)| key).collect();
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let body = delete_archived_history(conn, &keys, max_rows);
     let (rows, finished) = commit_or_rollback(conn, body)?;
-    if let Some(finished) = keys.get(..finished).filter(|f| !f.is_empty()) {
+    if let Some(finished) = entries.get(..finished).filter(|f| !f.is_empty()) {
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let body = clear_archive_retractions(conn, finished);
+        let body = clear_retraction_entries(conn, finished);
         commit_or_rollback(conn, body)?;
     }
     let done = pending_archive_retractions_page(conn, 1)?.is_empty();
@@ -2521,14 +2534,12 @@ fn apply_history_retractions_before_capture(
 const ARCHIVE_PARENT_RETRACTION_PREFIX: &str = "pending_archive_parent_retraction:";
 
 /// At most `limit` of the queued parent-row retractions (see
-/// [`ARCHIVE_PARENT_RETRACTION_PREFIX`]).
+/// [`ARCHIVE_PARENT_RETRACTION_PREFIX`]), each with its stored key.
 fn pending_archive_parent_retractions(
     conn: &Connection,
     limit: usize,
-) -> rusqlite::Result<Vec<i64>> {
-    retraction_queue_page(conn, ARCHIVE_PARENT_RETRACTION_PREFIX, limit, |r| {
-        r.get(1).map(Some)
-    })
+) -> rusqlite::Result<QueuePage<i64>> {
+    retraction_queue_page(conn, ARCHIVE_PARENT_RETRACTION_PREFIX, limit, |r| r.get(1))
 }
 
 /// `meta` key prefix of the decision-evaluation half of the archive-retraction
@@ -2757,16 +2768,18 @@ fn retract_resolved_decision_evaluation(
 /// The outbox's queued decision-evaluation retractions, as
 /// `(instance_key, decision_evaluation_key)` (see
 /// [`ARCHIVE_DECISION_RETRACTION_PREFIX`]). An entry whose key does not parse
-/// is skipped (it was never written by this binary).
+/// is skipped (it was never written by this binary); the next drain removes it.
 fn pending_archive_decision_retractions(conn: &Connection) -> rusqlite::Result<Vec<(Key, Key)>> {
-    pending_archive_decision_retractions_page(conn, usize::MAX)
+    let entries = pending_archive_decision_retractions_page(conn, usize::MAX)?;
+    Ok(entries.into_iter().filter_map(|(_, pair)| pair).collect())
 }
 
-/// At most `limit` of [`pending_archive_decision_retractions`].
+/// The first `limit` entries behind [`pending_archive_decision_retractions`],
+/// each with its stored key, and `None` for one whose key does not parse.
 fn pending_archive_decision_retractions_page(
     conn: &Connection,
     limit: usize,
-) -> rusqlite::Result<Vec<(Key, Key)>> {
+) -> rusqlite::Result<QueuePage<Option<(Key, Key)>>> {
     retraction_queue_page(conn, ARCHIVE_DECISION_RETRACTION_PREFIX, limit, |r| {
         let k: String = r.get(0)?;
         Ok(k.strip_prefix(ARCHIVE_DECISION_RETRACTION_PREFIX)
@@ -3325,17 +3338,29 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
 /// for a time proportional to either. The entries need their own limit: one
 /// with nothing archived uses no rows. Returns whether all the queues are now
 /// empty; what is left stays queued for the next export or capture hold.
+///
+/// A decision entry whose key does not parse names nothing to retract. It is
+/// removed with the others (a schema rebuild does not keep it either): left
+/// in place, it would use up every later export's limit.
 fn drain_archive_retractions_up_to(
     conn: &Connection,
     archive: Option<&Path>,
     max_rows: usize,
     max_entries: usize,
 ) -> rusqlite::Result<bool> {
-    let keys = pending_archive_retractions_page(conn, max_entries)?;
+    let histories = pending_archive_retractions_page(conn, max_entries)?;
     let evaluations = pending_archive_decision_retractions_page(conn, max_entries)?;
     let parents = pending_archive_parent_retractions(conn, max_entries)?;
-    if keys.is_empty() && evaluations.is_empty() && parents.is_empty() {
+    if histories.is_empty() && evaluations.is_empty() && parents.is_empty() {
         return Ok(true);
+    }
+    let keys: Vec<Key> = histories.iter().map(|&(_, key)| key).collect();
+    let unreadable = evaluations.iter().filter(|(_, e)| e.is_none()).count();
+    if unreadable > 0 {
+        tracing::warn!(
+            unreadable,
+            "removing queued decision retractions whose key names no evaluation (#4551)"
+        );
     }
     let mut finished = keys.len();
     let present = match archive {
@@ -3348,13 +3373,15 @@ fn drain_archive_retractions_up_to(
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let body = (|| -> rusqlite::Result<()> {
                 (_, finished) = delete_archived_history(conn, &keys, max_rows)?;
-                for &k in &parents {
+                for &(_, k) in &parents {
                     conn.execute(
                         "DELETE FROM terminal_archive.process_instances WHERE key = ?1",
                         params![k],
                     )?;
                 }
-                for &(instance_key, evaluation) in &evaluations {
+                for &(instance_key, evaluation) in
+                    evaluations.iter().filter_map(|(_, e)| e.as_ref())
+                {
                     retract_resolved_decision_evaluation(
                         conn,
                         "terminal_archive",
@@ -3373,19 +3400,9 @@ fn drain_archive_retractions_up_to(
         detach_archive(conn);
         result?;
     }
-    clear_archive_retractions(conn, keys.get(..finished).unwrap_or(&keys))?;
-    for k in &parents {
-        conn.execute(
-            "DELETE FROM main.meta WHERE k = ?1",
-            params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{k}")],
-        )?;
-    }
-    for &(instance_key, evaluation) in &evaluations {
-        conn.execute(
-            "DELETE FROM main.meta WHERE k = ?1",
-            params![archive_decision_retraction_key(instance_key, evaluation)],
-        )?;
-    }
+    clear_retraction_entries(conn, histories.get(..finished).unwrap_or(&histories))?;
+    clear_retraction_entries(conn, &parents)?;
+    clear_retraction_entries(conn, &evaluations)?;
     Ok(pending_archive_retractions_page(conn, 1)?.is_empty()
         && pending_archive_decision_retractions_page(conn, 1)?.is_empty()
         && pending_archive_parent_retractions(conn, 1)?.is_empty())
@@ -3700,7 +3717,7 @@ fn rebuild_schema_queueing_retractions(
         }
         enqueue_archive_retractions(conn, &pending)?;
         enqueue_archive_retractions(conn, retract)?;
-        for k in &pending_parents {
+        for (_, k) in &pending_parents {
             conn.execute(
                 "INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)",
                 params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{k}"), k],
@@ -49802,6 +49819,72 @@ mod terminal_capture_tests {
                 n[queue] = left;
                 assert_eq!(queued_retractions(&store), n);
             }
+        }
+    }
+
+    /// The number of `meta` rows whose key starts with `prefix`, readable or not.
+    fn stored_entries(store: &ReadStore, prefix: &str) -> usize {
+        let conn = store.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM meta WHERE substr(k, 1, length(?1)) = ?1",
+            [prefix],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap() as usize
+    }
+
+    /// #4551 review: a decision entry whose key names no evaluation costs an
+    /// export as much as any other, so it counts against the limit. The export
+    /// removes it, so it is not read again and the entries after it are reached.
+    #[test]
+    fn unreadable_queue_entries_count_against_the_limit_and_are_removed() {
+        let d = dir("unreadable-retraction-entries");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        finish(&store);
+        let prefix = super::ARCHIVE_DECISION_RETRACTION_PREFIX;
+        let limit = super::TERMINAL_CAPTURE_HOLD_INSTANCES;
+        // `!` sorts before every digit, so these come first.
+        for i in 0..2 * limit + 1 {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES (?1, 1)",
+                [format!("{prefix}!{i}")],
+            )
+            .unwrap();
+        }
+        queue_retractions(&store, [0, 0, 1]);
+        for (key, left) in [(20, limit + 2), (21, 2), (22, 0)] {
+            super::LARGEST_ROWIDS_PAGE.with(|m| m.set(0));
+            store.export(&[&created(key)]).unwrap();
+            let read = super::LARGEST_ROWIDS_PAGE.with(std::cell::Cell::get);
+            assert!(read <= limit, "one export read {read} entries of a queue");
+            assert_eq!(stored_entries(&store, prefix), left);
+        }
+    }
+
+    /// #4551 review: an entry is removed by the key it is stored under. One
+    /// written differently from how this binary writes it would otherwise stay
+    /// queued, and the drain would never report the queues empty.
+    #[test]
+    fn a_drain_removes_an_entry_by_its_stored_key() {
+        for (prefix, suffix) in [
+            (super::ARCHIVE_RETRACTION_PREFIX, "007"),
+            (super::ARCHIVE_PARENT_RETRACTION_PREFIX, "007"),
+            (super::ARCHIVE_DECISION_RETRACTION_PREFIX, "007:07"),
+        ] {
+            let store = ReadStore::open(None).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES (?1, 7)",
+                [format!("{prefix}{suffix}")],
+            )
+            .unwrap();
+            let empty =
+                super::drain_archive_retractions_up_to(&conn, None, usize::MAX, 64).unwrap();
+            drop(conn);
+            assert!(empty, "{prefix}");
+            assert_eq!(stored_entries(&store, prefix), 0, "{prefix}");
         }
     }
 
