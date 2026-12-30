@@ -515,7 +515,10 @@ mod tests {
         assert!(!taken.lock().unwrap().is_empty());
 
         let target = dir.join("archive");
-        while pass(&store, 0, Some(&mut archive_at(&target))).unwrap() || shown() > 0 {}
+        // One archive for all passes, as in production: the directory has one
+        // writer at a time.
+        let mut archive = archive_at(&target);
+        while pass(&store, 0, Some(&mut archive)).unwrap() || shown() > 0 {}
         assert_eq!(store.split_history_bytes(), 0);
         let mut archived = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(&target).unwrap() {
