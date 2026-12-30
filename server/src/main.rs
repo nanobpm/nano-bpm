@@ -26279,6 +26279,11 @@ impl ServerImpl {
                 && leader == Some(me)
                 && !self.lineage_unpublished(p)
             {
+                // #4854: before a restarted former leader asks for it.
+                if let Some(part) = self.raft.get(p) {
+                    part.refresh_superseded_snapshot(self_promotion_server::RECEIVED_BUDGET)
+                        .await;
+                }
                 // Dispatch by promotion epoch, not ownership: a reclaimed owner
                 // leads a FRESH lineage (epoch > 0) just like a failover leader,
                 // so a member that missed the reclaim still hosts the previous
@@ -26432,7 +26437,10 @@ impl ServerImpl {
             // Never fail over a partition still in initial formation: only an
             // established group (its owner formed it, then its leader was lost) is
             // a genuine failover. This is the cold-start split-brain guard.
-            if !state.established.contains(&p) {
+            // #4854: after a full stop this also covers a partition whose only
+            // copy is on a node that is still off, so say what it waits for.
+            if !state.established.contains(&p) && !self.may_form_from_empty(p, view.as_ref()).await
+            {
                 continue;
             }
             // Leaderless past the grace window. Promote iff this node is the

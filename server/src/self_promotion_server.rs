@@ -23,9 +23,10 @@ const REPORT_BUDGET: Duration = Duration::from_secs(1);
 /// How long boot waits for peers that are still reading their disks before it
 /// leaves the rest to the recovery tick.
 const BOOT_WAIT: Duration = Duration::from_secs(10);
-/// How long a hosted member may take to say how much of the log it received.
-/// Shorter than [`REPORT_BUDGET`], so the report still arrives without it.
-const RECEIVED_BUDGET: Duration = Duration::from_millis(500);
+/// How long a hosted member's raft core may take to answer, e.g. how much of the
+/// log it received. Shorter than [`REPORT_BUDGET`], so the report still arrives
+/// without it.
+pub(crate) const RECEIVED_BUDGET: Duration = Duration::from_millis(500);
 /// How long one attempt to apply the received log before a promotion may take.
 /// The recovery tick tries again.
 const APPLY_BUDGET: Duration = Duration::from_secs(5);
@@ -576,6 +577,15 @@ impl ServerImpl {
             })
             .collect();
         let mut verdict = decide(local, &peers, rank);
+        // Nobody holds anything: the owner, which answers, forms the partition.
+        if verdict == LineageVerdict::Lead
+            && local.entries == 0
+            && rank > 0
+            && peers.first() == Some(&PeerLineage::Empty)
+        {
+            let reason = "every replica is empty, and its owner forms it".to_string();
+            return (LineageVerdict::Wait, None, reason);
+        }
         // Without a data directory a silent peer has nothing to come back with.
         if matches!(verdict, LineageVerdict::Refuse(_))
             && (lead_from_empty() || !self.lineage_gated())
@@ -1265,6 +1275,18 @@ impl ServerImpl {
     pub(crate) async fn may_take_over(&self, p: u64, view: &LineageView) -> bool {
         let reclaim = !self.reclaim_via_handoff && self.engine.topology().is_local(p);
         self.outranks_peers(p, view, reclaim).await
+    }
+
+    /// Recovery tick, for a partition that had no leader since this node
+    /// started (#4854): once every peer had its time to start, records why
+    /// this node does not take it over, which names the silent node the
+    /// partition waits for. `true` only when the operator gave that node's
+    /// data up.
+    pub(crate) async fn may_form_from_empty(&self, p: u64, view: Option<&LineageView>) -> bool {
+        let Some(view) = view else { return false };
+        self.lineage.peers_settled.load(Ordering::SeqCst)
+            && self.may_take_over(p, view).await
+            && lead_from_empty()
     }
 
     /// Whether this node wins the ranking for `p` against `view`; says why not.
