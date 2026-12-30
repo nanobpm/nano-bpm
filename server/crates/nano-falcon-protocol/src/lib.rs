@@ -51,6 +51,14 @@ mod lease_contract_tests {
         });
         let frame: ClientFrame = serde_json::from_value(new.clone()).unwrap();
         assert_eq!(serde_json::to_value(&frame).unwrap(), new);
+
+        // #4902: `activatedAt` is additive in the same way.
+        let new = serde_json::json!({
+            "type": "leaseDigest", "partition": 0, "leases": [[7, 1000]], "sentAt": 5,
+            "workers": [[7, "alice"]], "activatedAt": [[7, 400]]
+        });
+        let frame: ClientFrame = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&frame).unwrap(), new);
     }
 
     /// #1307: `PublishMessage` gained an additive `onlyPartitions` list (the
@@ -2041,8 +2049,8 @@ pub enum ClientFrame {
         corr: u64,
         job_key: String,
         worker: String,
-        /// The lock deadline the activation was granted (epoch ms).
-        deadline: u64,
+        /// When the leader granted the activation (epoch ms, its own clock).
+        activated_at: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lease_token: Option<String>,
     },
@@ -2225,6 +2233,11 @@ pub enum ClientFrame {
         /// unattributed) and omitted on the wire when empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         workers: Vec<(u64, String)>,
+        /// When each lease was activated `(jobKey, epoch ms)`, so the promoted
+        /// leader can end exactly that activation (#4902). Additive like
+        /// `workers`: a lease without it can only time out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        activated_at: Vec<(u64, u64)>,
     },
     /// **Intra-cluster only.** A best-effort retirement digest broadcast by a
     /// partition leader to its followers under RF>1. Carries the instance keys the
@@ -2888,6 +2901,10 @@ pub enum ServerFrame {
     Job {
         #[schemars(with = "serde_json::Map<String, Value>")]
         job: Box<serde_json::value::RawValue>,
+        /// When the job was activated (epoch ms, its leader's clock), for the
+        /// gateway to give it up if it is never written (#4902). Never sent.
+        #[serde(skip)]
+        activated_at: Option<u64>,
     },
     /// Ack/result for a create/complete/fail/throwError, correlated by `corr`.
     #[serde(rename_all = "camelCase")]

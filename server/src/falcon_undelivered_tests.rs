@@ -4,7 +4,7 @@
 //! Every test uses a lock of [`LOCK_MS`], far longer than the test may run, so
 //! the job can only come back because it was given up, never by lease expiry.
 
-use nanobpmn_engine_core::{Key, partition_of};
+use nanobpmn_engine_core::{Command, Key, partition_of};
 
 use super::*;
 use crate::{ActivationPolicy, Journal, TickPath, build_server_in_memory, cluster};
@@ -189,7 +189,7 @@ async fn activated(
     let jobs = server
         .activate_for_stream_with_lease(JOB_TYPE, worker, 1, lock_ms, None, with_lease)
         .await;
-    UndeliveredJob::of(jobs.first().expect("the job is available"))
+    UndeliveredJob::of(jobs.first().expect("the job is available"), lock_ms)
 }
 
 /// The deadline of the job's current lock, on its leader.
@@ -232,17 +232,19 @@ async fn a_late_release_never_ends_a_later_activation() {
 
 async fn assert_kept(server: &ServerImpl, stale: UndeliveredJob, current: &UndeliveredJob) {
     let key: Key = current.job_key.parse().expect("key");
+    let granted = lock_deadline(server, key).await;
+    assert!(granted.is_some());
     release_undelivered_jobs(server, vec![stale]).await;
     assert_eq!(
         lock_deadline(server, key).await,
-        Some(current.deadline),
+        granted,
         "the later activation keeps its whole lock"
     );
     release_undelivered_jobs(server, vec![current.clone()]).await;
     assert!(
         lock_deadline(server, key)
             .await
-            .is_some_and(|d| d < current.deadline),
+            .is_some_and(|d| Some(d) < granted),
         "its own release does end it"
     );
 }
@@ -349,7 +351,7 @@ async fn assert_release_reaches_the_log_only_if_durable(
                 job.key,
                 nanobpmn_engine_core::ActivationIdentity {
                     worker: job.worker.clone().expect("worker"),
-                    deadline: job.deadline.expect("locked"),
+                    activated_at: job.activated_at.expect("locked"),
                     lease_token: job.lease_token.clone(),
                 },
             )
@@ -380,6 +382,160 @@ async fn assert_release_reaches_the_log_only_if_durable(
     assert!(part.divergence().is_none());
 }
 
+/// A single Raft member that leads partition 0, with the job of one instance.
+async fn raft_node_with_a_job() -> (ServerImpl, Key) {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
+        node_id: 0,
+        peers: vec!["http://127.0.0.1:1".into()],
+        num_partitions: 1,
+        replication_factor: 1,
+        observers: Vec::new(),
+    });
+    let server = build_server_in_memory(vec![Journal::in_memory_partition(0)], topology);
+    server.raft_bootstrap().await;
+    let settled = std::time::Instant::now() + Duration::from_secs(20);
+    while server.led_partitions().is_empty() {
+        assert!(std::time::Instant::now() < settled, "the member leads");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    deploy(&server).await;
+    let instance = create(&server).await;
+    let key = server
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(move |journal| {
+            let jobs = &journal.state().jobs;
+            jobs.values()
+                .find(|job| job.instance_key == instance)
+                .map(|job| job.key)
+        })
+        .await
+        .expect("the job");
+    (server, key)
+}
+
+/// A new leader can have its predecessor's activation in the log and not yet in
+/// its engine: the job still looks free. The release must wait for it, not drop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_waits_for_a_committed_activation_that_is_not_applied_yet() {
+    let (server, key) = raft_node_with_a_job().await;
+    let handle = server.engine_handle_for(0).expect("hosted");
+    let part = server.raft.get(0).expect("hosted");
+    // Hold the engine, so nothing committed from here on is applied.
+    let (held_tx, held) = tokio::sync::oneshot::channel::<()>();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+    let holder = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            handle
+                .with(move |_| {
+                    held_tx.send(()).expect("the test waits");
+                    resumed.recv().expect("the test resumes the engine");
+                })
+                .await;
+        }
+    });
+    held.await.expect("the engine is held");
+
+    let now = now_millis();
+    let activation = nanobpmn_engine_core::ActivationIdentity {
+        worker: "gone".into(),
+        activated_at: now,
+        lease_token: None,
+    };
+    // The first poll queues the release's comparison, ahead of the apply.
+    let mut release = Box::pin(server.release_job_activation(key, activation));
+    assert!(futures_util::poll!(release.as_mut()).is_pending());
+    let before = part.raft.metrics().borrow().last_log_index;
+    let proposal = tokio::spawn({
+        let part = part.clone();
+        async move {
+            // Straight into the log, as the predecessor left it: a proposal of
+            // this member would first ask the engine.
+            let entry = crate::raft::ReplicatedCommand::new(
+                Command::ActivateJobsByKey {
+                    job_keys: vec![key],
+                    worker: "gone".into(),
+                    timeout: LOCK_MS,
+                    now,
+                    fetch_variables: Vec::new(),
+                    with_lease: false,
+                },
+                now,
+            );
+            part.raft
+                .client_write(crate::raft::ReplicatedBatch::new(vec![entry]))
+                .await
+                .map(|written| written.data.items.iter().all(|item| item.error.is_none()))
+                .map_err(|e| e.to_string())
+        }
+    });
+    let logged = std::time::Instant::now() + Duration::from_secs(10);
+    while part.raft.metrics().borrow().last_log_index == before {
+        assert!(std::time::Instant::now() < logged, "the entry is logged");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    resume.send(()).expect("the engine is held");
+
+    assert_eq!(release.await, Ok(true), "the activation was released");
+    holder.await.expect("holder");
+    assert!(proposal.await.expect("proposal").expect("activated"));
+    assert!(
+        lock_deadline(&server, key)
+            .await
+            .is_none_or(|deadline| deadline < now + LOCK_MS),
+        "the job stayed leased to a worker that never got it"
+    );
+}
+
+/// After a takeover the new leader knows a soft lease from its predecessor's
+/// digest only. A release ends it whether or not it was recovered yet, and the
+/// next tick must not recover it again.
+#[tokio::test]
+async fn a_lease_known_from_a_digest_is_released_for_good() {
+    for recovered_first in [false, true] {
+        let (server, key) = raft_node_with_a_job().await;
+        let now = now_millis();
+        server.record_lease_digest(
+            0,
+            vec![(key, now + LOCK_MS)],
+            vec![(key, "gone".into())],
+            vec![(key, now)],
+            now,
+        );
+        if recovered_first {
+            server.run_lease_digest(now).await;
+            assert_eq!(lock_deadline(&server, key).await, Some(now + LOCK_MS));
+        }
+        let activation = |activated_at| nanobpmn_engine_core::ActivationIdentity {
+            worker: "gone".into(),
+            activated_at,
+            lease_token: None,
+        };
+        assert_eq!(
+            server
+                .release_job_activation(key, activation(now - 1))
+                .await,
+            Ok(false),
+            "another activation is not the digest's"
+        );
+        assert_eq!(
+            server.release_job_activation(key, activation(now)).await,
+            Ok(true)
+        );
+        let handle = server.engine_handle_for(0).expect("hosted");
+        handle
+            .with(|journal| journal.expire_jobs(now_millis()))
+            .await;
+        server.run_lease_digest(now_millis()).await;
+        assert_eq!(
+            lock_deadline(&server, key).await,
+            None,
+            "recovered_first={recovered_first}: the released lease came back"
+        );
+    }
+}
+
 /// A job frame as the dispatcher queues it.
 fn job_frame(key: u64) -> ServerFrame {
     let job = serde_json::json!({
@@ -390,6 +546,7 @@ fn job_frame(key: u64) -> ServerFrame {
     });
     ServerFrame::Job {
         job: serde_json::value::to_raw_value(&job).expect("raw job"),
+        activated_at: Some(0),
     }
 }
 

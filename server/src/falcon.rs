@@ -3713,14 +3713,14 @@ async fn handle_client_frame_body(
             corr,
             job_key,
             worker,
-            deadline,
+            activated_at,
             lease_token,
         } => {
             let server = server.clone();
             let conn = conn.clone();
             let activation = nanobpmn_engine_core::ActivationIdentity {
                 worker,
-                deadline,
+                activated_at,
                 lease_token,
             };
             // The gateway's own action: no caller to attribute it to. Never
@@ -3900,11 +3900,12 @@ async fn handle_client_frame_body(
             leases,
             sent_at,
             workers,
+            activated_at,
         } => {
             // Best-effort soft lease digest from this partition's current leader.
             // Store it; on promotion this node recovers the leases (see the tick
             // driver). Fire-and-forget: no reply.
-            server.record_lease_digest(partition, leases, workers, sent_at);
+            server.record_lease_digest(partition, leases, workers, activated_at, sent_at);
         }
         ClientFrame::RetirementDigest { partition, keys } => {
             // Best-effort retirement digest from this partition's leader: drop the
@@ -4898,11 +4899,27 @@ async fn refresh_assigned_scopes(server: &ServerImpl, registry: &Registry) {
 /// and enqueues it to the connection. The writer then emits the raw bytes
 /// verbatim, so a job is serialized once total on the hot dispatch path. Returns
 /// whether the outbound buffer accepted it.
-fn send_job<T: serde::Serialize>(conn: &Connection, job: &T) -> bool {
+fn send_job(
+    conn: &Connection,
+    job: &nanobpm_gateway_rest::models::ActivatedJobResult,
+    timeout: u64,
+) -> bool {
     match serde_json::value::to_raw_value(job) {
-        Ok(job) => conn.send(ServerFrame::Job { job }),
+        Ok(raw) => conn.send(ServerFrame::Job {
+            job: raw,
+            activated_at: activated_at(job, timeout),
+        }),
         Err(_) => false,
     }
+}
+
+/// When `job` was activated with a lock of `timeout`, by its leader's clock: the
+/// leader grants the deadline as that instant plus the timeout.
+fn activated_at(
+    job: &nanobpm_gateway_rest::models::ActivatedJobResult,
+    timeout: u64,
+) -> Option<u64> {
+    u64::try_from(job.deadline).ok()?.checked_sub(timeout)
 }
 
 /// A job activated for a stream worker that was never written to its socket.
@@ -4912,17 +4929,18 @@ struct UndeliveredJob {
     job_key: String,
     // What identifies THIS activation: a later one of the job is never touched.
     worker: String,
-    deadline: u64,
+    #[serde(skip)]
+    activated_at: Option<u64>,
     #[serde(default)]
     job_lease_token: Option<String>,
 }
 
 impl UndeliveredJob {
-    fn of(job: &nanobpm_gateway_rest::models::ActivatedJobResult) -> Self {
+    fn of(job: &nanobpm_gateway_rest::models::ActivatedJobResult, timeout: u64) -> Self {
         Self {
             job_key: job.job_key.0.clone(),
             worker: job.worker.clone(),
-            deadline: u64::try_from(job.deadline).unwrap_or_default(),
+            activated_at: activated_at(job, timeout),
             job_lease_token: match &job.job_lease_token {
                 nanobpm_gateway_rest::types::Nullable::Present(fence) => Some(fence.clone()),
                 nanobpm_gateway_rest::types::Nullable::Null => None,
@@ -4933,7 +4951,10 @@ impl UndeliveredJob {
     /// The job a queued frame carries, if it is a job push.
     fn of_frame(frame: &ServerFrame) -> Option<Self> {
         match frame {
-            ServerFrame::Job { job } => serde_json::from_str(job.get()).ok(),
+            ServerFrame::Job { job, activated_at } => Some(Self {
+                activated_at: *activated_at,
+                ..serde_json::from_str(job.get()).ok()?
+            }),
             _ => None,
         }
     }
@@ -4947,12 +4968,12 @@ impl UndeliveredJob {
 /// leader right now) leaves the job to its lock timeout.
 async fn release_undelivered_jobs(server: &ServerImpl, jobs: Vec<UndeliveredJob>) {
     for job in jobs {
-        let Ok(key) = job.job_key.parse::<u64>() else {
+        let (Ok(key), Some(activated_at)) = (job.job_key.parse::<u64>(), job.activated_at) else {
             continue;
         };
         let activation = nanobpmn_engine_core::ActivationIdentity {
             worker: job.worker,
-            deadline: job.deadline,
+            activated_at,
             lease_token: job.job_lease_token,
         };
         // The server's own action, not the worker's: no caller to authorize.
@@ -4986,12 +5007,13 @@ fn push_jobs(
     server: &ServerImpl,
     conn: &Connection,
     jobs: Vec<nanobpm_gateway_rest::models::ActivatedJobResult>,
+    timeout: u64,
 ) -> usize {
     let activated = jobs.len();
     let undelivered: Vec<UndeliveredJob> = jobs
         .iter()
-        .filter(|job| !send_job(conn, job))
-        .map(UndeliveredJob::of)
+        .filter(|job| !send_job(conn, job, timeout))
+        .map(|job| UndeliveredJob::of(job, timeout))
         .collect();
     let pushed = activated - undelivered.len();
     if !undelivered.is_empty() {
@@ -5073,7 +5095,7 @@ async fn dispatch_job_type(
                 sub.with_lease,
             )
             .await;
-        pushed += push_jobs(server, conn, local) as i64;
+        pushed += push_jobs(server, conn, local, sub.timeout) as i64;
 
         // 2. Cluster: pull the shortfall from peers' partitions so a worker
         //    attached to this gateway is fed by the whole cluster. The peer
@@ -5104,7 +5126,7 @@ async fn dispatch_job_type(
                         sub.with_lease,
                     )
                     .await;
-                let accepted = push_jobs(server, conn, jobs);
+                let accepted = push_jobs(server, conn, jobs, sub.timeout);
                 pushed += accepted as i64;
                 remaining = remaining.saturating_sub(accepted);
             }
@@ -5202,7 +5224,7 @@ async fn dispatch_job_type(
                     )
                     .await
             };
-            pushed += push_jobs(server, conn, jobs) as i64;
+            pushed += push_jobs(server, conn, jobs, sub.timeout) as i64;
         }
     }
 
@@ -7279,6 +7301,7 @@ mod asyncapi_spec_guard {
             },
             ServerFrame::Job {
                 job: serde_json::value::to_raw_value(&json!({})).unwrap(),
+                activated_at: None,
             },
             ServerFrame::CommandResult {
                 corr: 1,

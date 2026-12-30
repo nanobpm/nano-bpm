@@ -99,10 +99,7 @@ impl Engine {
         self.state
             .jobs
             .values()
-            .filter(|j| {
-                j.state == state::JobState::Activated
-                    && !self.job_requires_durable_activation(j.key)
-            })
+            .filter(|j| j.state == state::JobState::Activated && !j.has_replicated_lock())
             .filter_map(|j| j.deadline.map(|d| (j.key, d)))
             .collect()
     }
@@ -609,10 +606,21 @@ impl Engine {
             .collect()
     }
 
+    /// When each soft lease this engine holds was activated, broadcast in the
+    /// lease digest so a promoted leader can still tell that activation from a
+    /// later one (#4902, [`Self::activation_hold`]).
+    pub fn activated_lease_instants(&self) -> Vec<(Key, u64)> {
+        self.activated_leases()
+            .into_iter()
+            .filter_map(|(key, _)| Some((key, self.state.jobs.get(&key)?.activated_at?)))
+            .collect()
+    }
+
     /// Recovers a soft activation lease from a digest: if `job_key` is currently
     /// [`state::JobState::Created`], requires no durable activation, and `deadline` is still in the future, marks
     /// it [`state::JobState::Activated`] until `deadline` under the digest's
-    /// `worker` (or a non-attributable sentinel when the digest has none).
+    /// `worker` (or a non-attributable sentinel when the digest has none), with
+    /// the original `activated_at` when the digest has it.
     /// Returns `true` if a lease was set.
     ///
     /// This is a pure leader-local soft-state mutation — it emits and journals
@@ -628,6 +636,7 @@ impl Engine {
         job_key: Key,
         deadline: u64,
         worker: Option<&str>,
+        activated_at: Option<u64>,
         now: u64,
     ) -> bool {
         if self.job_requires_durable_activation(job_key) {
@@ -647,6 +656,7 @@ impl Engine {
                         .to_string(),
                 );
                 job.deadline = Some(deadline);
+                job.activated_at = activated_at;
                 job.activated = true;
                 self.state.activated_jobs.insert(job_key);
                 return true;
@@ -659,9 +669,9 @@ impl Engine {
     /// that lock has to be ended (#4902). A lock that expired, was settled or
     /// was taken by a later activation is [`ActivationHold::Gone`].
     pub fn activation_hold(&self, job_key: Key, activation: &ActivationIdentity) -> ActivationHold {
-        let held = self.state.jobs.get(&job_key).is_some_and(|job| {
+        let held = self.state.jobs.get(&job_key).filter(|job| {
             job.state == state::JobState::Activated
-                && job.deadline == Some(activation.deadline)
+                && job.activated_at == Some(activation.activated_at)
                 && job.lease_token.as_deref().filter(|t| !t.is_empty())
                     == activation.lease_token.as_deref().filter(|t| !t.is_empty())
                 // A lock restored from a digest without a worker has none to compare.
@@ -669,10 +679,12 @@ impl Engine {
                     .attribution_worker()
                     .is_none_or(|worker| worker == activation.worker)
         });
-        match (held, self.job_requires_durable_activation(job_key)) {
-            (false, _) => ActivationHold::Gone,
-            (true, true) => ActivationHold::Durable,
-            (true, false) => ActivationHold::Soft,
+        // The lock itself decides, not the model: a soft lock stays soft when its
+        // job is migrated onto an element that requires durable activation.
+        match held {
+            None => ActivationHold::Gone,
+            Some(job) if job.has_replicated_lock() => ActivationHold::Durable,
+            Some(_) => ActivationHold::Soft,
         }
     }
 
@@ -694,7 +706,7 @@ impl Engine {
         let Some(job) = self.state.jobs.get_mut(&job_key) else {
             return false;
         };
-        job.deadline = Some(now.min(activation.deadline));
+        job.deadline = Some(job.deadline.map_or(now, |deadline| deadline.min(now)));
         true
     }
 
@@ -1069,7 +1081,9 @@ impl Engine {
                 let deadline = job.deadline.filter(|deadline| *deadline <= now)?;
                 (job.state == state::JobState::Activated
                     && durable.is_none_or(|durable| {
-                        durable == self.job_requires_durable_activation(*key)
+                        // The lock, not the model: a replicated expiry of a
+                        // soft lock would diverge the replicas.
+                        durable == job.has_replicated_lock()
                     }))
                 .then_some((deadline, job.key))
             })
@@ -1340,12 +1354,15 @@ impl ColdTopology for NoColdTopology {
 }
 
 /// What tells one activation of a job from another, with or without a lease
-/// token: once a lock's deadline has passed, a later activation has a later
-/// deadline, even for the same worker.
+/// token: when it was granted. Unlike the lock's deadline, which `UpdateJob` can
+/// move, that never changes while the lock lasts.
+/// Two locks of one worker granted within the same millisecond look alike; ending
+/// the later one instead costs a redelivery, never a lost job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivationIdentity {
     pub worker: String,
-    pub deadline: u64,
+    /// The leader's clock when it granted the lock (epoch ms).
+    pub activated_at: u64,
     pub lease_token: Option<String>,
 }
 

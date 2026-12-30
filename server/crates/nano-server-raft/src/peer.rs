@@ -1017,6 +1017,7 @@ impl PeerLink {
         partition: u64,
         leases: Vec<(u64, u64)>,
         workers: Vec<(u64, String)>,
+        activated_at: Vec<(u64, u64)>,
         sent_at: u64,
     ) -> Result<(), PeerError> {
         self.try_send_oneway(ClientFrame::LeaseDigest {
@@ -1024,6 +1025,7 @@ impl PeerLink {
             leases,
             sent_at,
             workers,
+            activated_at,
         })
     }
 
@@ -2168,7 +2170,7 @@ impl PeerLink {
                 corr,
                 job_key,
                 worker: activation.worker,
-                deadline: activation.deadline,
+                activated_at: activation.activated_at,
                 lease_token: activation.lease_token,
             }
         })
@@ -4507,12 +4509,14 @@ mod tests {
         link.out_app = out_app;
         // Fill the queue: the first frame fits, the lane is now stalled.
         assert!(
-            link.send_lease_digest(0, vec![(1, 2)], Vec::new(), 0)
+            link.send_lease_digest(0, vec![(1, 2)], Vec::new(), Vec::new(), 0)
                 .await
                 .is_ok()
         );
         let sends = async {
-            let a = link.send_lease_digest(0, vec![(1, 2)], Vec::new(), 0).await;
+            let a = link
+                .send_lease_digest(0, vec![(1, 2)], Vec::new(), Vec::new(), 0)
+                .await;
             let b = link.send_retirement_digest(0, vec![1]).await;
             let c = link.send_retirement_watermark(0, 1, None).await;
             (a, b, c)

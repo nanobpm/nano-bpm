@@ -1669,32 +1669,21 @@ impl ServerImpl {
         if part.raft.metrics().borrow().current_leader != Some(node_id) {
             return Err(not_led());
         }
-        let soft = activation.clone();
-        let hold = handle
-            .with(move |journal| {
-                let hold = journal.engine().activation_hold(job_key, &soft);
-                if hold == ActivationHold::Soft {
-                    journal.end_soft_activation(job_key, &soft, now_millis());
-                }
-                hold
-            })
-            .await;
-        match hold {
-            ActivationHold::Gone => return Ok(false),
+        match self.end_soft_hold(&handle, p, job_key, &activation).await {
             ActivationHold::Soft => return Ok(true),
-            ActivationHold::Durable => {}
+            ActivationHold::Gone | ActivationHold::Durable => {}
         }
-        // A new leader may not have applied its predecessor's last entries, and
-        // one of them may be a later activation: compare again once it has.
+        // A new leader may not have applied its predecessor's last entries. One of
+        // them may be this very activation, or a later one: only the state after
+        // them decides.
         tokio::time::timeout(crate::falcon::job_ack_timeout(), part.ensure_linearizable())
             .await
             .map_err(|_| (503, "The partition's log did not catch up in time.".into()))?
             .map_err(|e| (503, e))?;
-        let hold = handle
-            .with(move |journal| journal.engine().activation_hold(job_key, &activation))
-            .await;
-        if hold != ActivationHold::Durable {
-            return Ok(false);
+        match self.end_soft_hold(&handle, p, job_key, &activation).await {
+            ActivationHold::Gone => return Ok(false),
+            ActivationHold::Soft => return Ok(true),
+            ActivationHold::Durable => {}
         }
         // Awaited to its end under the guard, like `activate_on_raft`.
         let applied = part
@@ -1706,6 +1695,37 @@ impl ServerImpl {
             Some(_) => Ok(false),
             None => Ok(true),
         }
+    }
+
+    /// How `activation` holds `job_key` now; a soft lock is ended in the same
+    /// engine turn. A lease this leader has only in its predecessor's digest is
+    /// soft too: forgetting it there keeps the next tick from recovering it.
+    async fn end_soft_hold(
+        &self,
+        handle: &DeepthiHandle,
+        p: u64,
+        job_key: Key,
+        activation: &ActivationIdentity,
+    ) -> ActivationHold {
+        let activation = activation.clone();
+        let digests = self.lease_digests.clone();
+        handle
+            .with(move |journal| {
+                let in_digest = digests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&p)
+                    .is_some_and(|digest| digest.forget(job_key, &activation));
+                match journal.engine().activation_hold(job_key, &activation) {
+                    ActivationHold::Soft => {
+                        journal.end_soft_activation(job_key, &activation, now_millis());
+                        ActivationHold::Soft
+                    }
+                    ActivationHold::Gone if in_digest => ActivationHold::Soft,
+                    hold => hold,
+                }
+            })
+            .await
     }
 
     /// Compares and ends an activation's lock in ONE engine turn, so no later

@@ -8575,6 +8575,31 @@ struct ReceivedDigest {
     /// `(job_key, worker)` attribution for the leases (#963); empty from an
     /// older sender.
     workers: std::collections::HashMap<u64, String>,
+    /// `(job_key, activated_at)` of the leases (#4902); empty from an older
+    /// sender.
+    activated_at: std::collections::HashMap<u64, u64>,
+}
+
+impl ReceivedDigest {
+    /// Forgets the lease `activation` holds on `job_key`, so that it is not
+    /// recovered (again) after its release (#4902). Returns whether it had one.
+    fn forget(
+        &mut self,
+        job_key: u64,
+        activation: &nanobpmn_engine_core::ActivationIdentity,
+    ) -> bool {
+        let same = activation.lease_token.is_none()
+            && self.activated_at.get(&job_key) == Some(&activation.activated_at)
+            && self
+                .workers
+                .get(&job_key)
+                .is_none_or(|worker| *worker == activation.worker);
+        let before = self.leases.len();
+        if same {
+            self.leases.retain(|(key, _)| *key != job_key);
+        }
+        self.leases.len() != before
+    }
 }
 
 /// The resolved active-backlog admission policy (see
@@ -30392,6 +30417,7 @@ impl ServerImpl {
         partition: u64,
         leases: Vec<(u64, u64)>,
         workers: Vec<(u64, String)>,
+        activated_at: Vec<(u64, u64)>,
         _sent_at: u64,
     ) {
         if !self.lease_digest {
@@ -30405,6 +30431,7 @@ impl ServerImpl {
                 ReceivedDigest {
                     leases,
                     workers: workers.into_iter().collect(),
+                    activated_at: activated_at.into_iter().collect(),
                 },
             );
     }
@@ -30434,40 +30461,43 @@ impl ServerImpl {
                 None => continue,
             };
             // 1. Recover a received digest (only present just after a promotion).
-            let stored = self
+            let has_digest = self
                 .lease_digests
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&p)
-                .cloned();
-            if let Some(digest) = stored {
-                let leases = digest.leases.clone();
-                let workers = digest.workers.clone();
-                let recover_handle = handle.clone();
-                recover_handle
+                .contains_key(&p);
+            if has_digest {
+                let digests = self.lease_digests.clone();
+                handle
                     .with(move |journal| {
-                        for (job_key, deadline) in &leases {
-                            let worker = workers.get(job_key).map(String::as_str);
-                            journal.recover_lease(*job_key, *deadline, worker, now);
+                        // Read in the engine turn that recovers: a release
+                        // forgets its lease in one turn too, so a lease can
+                        // never come back after its release (#4902).
+                        let mut digests = digests.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(digest) = digests.get(&p) else {
+                            return;
+                        };
+                        for (job_key, deadline) in &digest.leases {
+                            let worker = digest.workers.get(job_key).map(String::as_str);
+                            let activated_at = digest.activated_at.get(job_key).copied();
+                            journal.recover_lease(*job_key, *deadline, worker, activated_at, now);
+                        }
+                        // Drop the digest once every lease in it has expired:
+                        // there is nothing left to recover and we must not pin
+                        // stale state.
+                        if digest.leases.iter().all(|(_, deadline)| *deadline <= now) {
+                            digests.remove(&p);
                         }
                     })
                     .await;
-                // Drop the digest once every lease in it has expired: there is
-                // nothing left to recover and we must not pin stale state.
-                let max_deadline = digest.leases.iter().map(|(_, d)| *d).max().unwrap_or(0);
-                if max_deadline <= now {
-                    self.lease_digests
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&p);
-                }
             }
             // 2. Broadcast our current leases to this partition's followers.
-            let (leases, workers) = handle
+            let (leases, workers, activated_at) = handle
                 .with(|journal| {
                     (
                         journal.activated_leases(),
                         journal.activated_lease_workers(),
+                        journal.activated_lease_instants(),
                     )
                 })
                 .await;
@@ -30484,7 +30514,13 @@ impl ServerImpl {
                 if let Ok(link) = self.peers.link(follower).await {
                     // Fire-and-forget: a failed send just skips this round.
                     let _ = link
-                        .send_lease_digest(p, leases.clone(), workers.clone(), now)
+                        .send_lease_digest(
+                            p,
+                            leases.clone(),
+                            workers.clone(),
+                            activated_at.clone(),
+                            now,
+                        )
                         .await;
                 }
             }

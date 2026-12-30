@@ -8424,8 +8424,7 @@ impl Engine {
             };
             let activatable = (job.state == state::JobState::Created
                 && job_backoff_elapsed(job, now))
-                || (job.state == state::JobState::Activated
-                    && !self.job_requires_durable_activation(job_key));
+                || (job.state == state::JobState::Activated && !job.has_replicated_lock());
             if !activatable || (!options.with_lease && job.lease_token.is_some()) {
                 continue;
             }

@@ -2893,7 +2893,7 @@ fn recover_lease_restores_a_soft_lease_and_holds_redelivery_until_the_deadline()
     let job_key = engine.pending_jobs()[0].key;
 
     // when it recovers the lease from the digest at t=0
-    assert!(engine.recover_lease(job_key, 1_000, None, 0));
+    assert!(engine.recover_lease(job_key, 1_000, None, None, 0));
 
     // then the job is no longer activatable (held until the deadline), so a
     // worker activation before the deadline gets nothing
@@ -2922,7 +2922,7 @@ fn a_soft_activation_is_ended_only_by_its_own_identity() {
     let job = engine.activate_jobs("payment", "W", 1, 1_000, 0).remove(0);
     let own = ActivationIdentity {
         worker: "W".into(),
-        deadline: job.deadline,
+        activated_at: 0,
         lease_token: None,
     };
     let others = [
@@ -2931,7 +2931,7 @@ fn a_soft_activation_is_ended_only_by_its_own_identity() {
             ..own.clone()
         },
         ActivationIdentity {
-            deadline: job.deadline - 1,
+            activated_at: 1,
             ..own.clone()
         },
         ActivationIdentity {
@@ -2948,6 +2948,81 @@ fn a_soft_activation_is_ended_only_by_its_own_identity() {
     assert_eq!(engine.expire_jobs(10).len(), 1, "the next tick frees it");
     assert_eq!(engine.activation_hold(job.key, &own), ActivationHold::Gone);
     assert_eq!(engine.activation_hold(999_999, &own), ActivationHold::Gone);
+}
+
+/// `UpdateJob` can move a lock's deadline, so a later activation of the same
+/// worker can end up with the very deadline the first one was granted.
+#[test]
+fn a_release_never_ends_a_later_activation_with_the_same_deadline() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(linear_with_task()))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance("order"))
+        .unwrap();
+    let first = engine.activate_jobs("payment", "W", 1, 1_000, 0).remove(0);
+    engine
+        .apply_command_at(
+            Command::UpdateJob {
+                job_key: first.key,
+                retries: None,
+                timeout: Some(100),
+                priority: None,
+                lease_token: None,
+            },
+            0,
+        )
+        .unwrap();
+    assert_eq!(engine.expire_jobs(100).len(), 1);
+    let second = engine.activate_jobs("payment", "W", 1, 900, 100).remove(0);
+    assert_eq!(second.key, first.key);
+    assert_eq!(second.deadline, first.deadline, "the same deadline");
+
+    let stale = ActivationIdentity {
+        worker: "W".into(),
+        activated_at: 0,
+        lease_token: None,
+    };
+    assert_eq!(
+        engine.activation_hold(first.key, &stale),
+        ActivationHold::Gone
+    );
+    assert!(!engine.end_soft_activation(first.key, &stale, 200));
+    assert_eq!(engine.state().jobs[&first.key].deadline, Some(1_000));
+    let own = ActivationIdentity {
+        activated_at: 100,
+        ..stale
+    };
+    assert!(engine.end_soft_activation(first.key, &own, 200));
+}
+
+/// A lease recovered from a digest is the same activation, and can be given up
+/// after a takeover; without its instant it can only time out.
+#[test]
+fn a_recovered_lease_keeps_the_identity_of_its_activation() {
+    for (instant, hold) in [
+        (Some(0), ActivationHold::Soft),
+        (None, ActivationHold::Gone),
+    ] {
+        let mut engine = Engine::new();
+        engine
+            .apply_command(Command::DeployProcess(linear_with_task()))
+            .unwrap();
+        engine
+            .apply_command(Command::create_instance("order"))
+            .unwrap();
+        let key = engine.pending_jobs()[0].key;
+        assert!(engine.recover_lease(key, 1_000, Some("W"), instant, 10));
+        let own = ActivationIdentity {
+            worker: "W".into(),
+            activated_at: 0,
+            lease_token: None,
+        };
+        assert_eq!(engine.activation_hold(key, &own), hold);
+        let instants: Vec<_> = instant.map(|at| (key, at)).into_iter().collect();
+        assert_eq!(engine.activated_lease_instants(), instants);
+    }
 }
 
 #[test]
@@ -2979,7 +3054,7 @@ fn a_leased_activation_is_never_ended_softly() {
     let job = &engine.state().jobs[&key];
     let own = ActivationIdentity {
         worker: "W".into(),
-        deadline: job.deadline.unwrap(),
+        activated_at: job.activated_at.unwrap(),
         lease_token: job.lease_token.clone(),
     };
     let token_free = ActivationIdentity {
@@ -3007,19 +3082,19 @@ fn recover_lease_is_idempotent_and_respects_an_expired_deadline() {
     let job_key = engine.pending_jobs()[0].key;
 
     // a lease whose deadline has already passed is not recovered
-    assert!(!engine.recover_lease(job_key, 1_000, None, 1_000));
+    assert!(!engine.recover_lease(job_key, 1_000, None, None, 1_000));
     assert_eq!(engine.pending_jobs().len(), 1);
 
     // a live lease is recovered and surfaces in activated_leases
-    assert!(engine.recover_lease(job_key, 2_000, None, 1_000));
+    assert!(engine.recover_lease(job_key, 2_000, None, None, 1_000));
     assert_eq!(engine.activated_leases(), vec![(job_key, 2_000)]);
 
     // recovering again on an already-activated job is a no-op
-    assert!(!engine.recover_lease(job_key, 3_000, None, 1_000));
+    assert!(!engine.recover_lease(job_key, 3_000, None, None, 1_000));
     assert_eq!(engine.activated_leases(), vec![(job_key, 2_000)]);
 
     // an unknown key is a no-op
-    assert!(!engine.recover_lease(999_999, 5_000, None, 1_000));
+    assert!(!engine.recover_lease(999_999, 5_000, None, None, 1_000));
 }
 
 #[test]
