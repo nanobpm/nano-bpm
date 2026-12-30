@@ -365,6 +365,16 @@ older_commit() {
   echo "$commit"
 }
 
+# Whether REF is exactly the name of a release tag. Another REF can start the
+# same way (`v0.31.0^{commit}`, a branch `v0.31.0-fix`), so the shape of the name
+# is not enough.
+is_release_tag() {
+  case "$1" in
+    v[0-9]*) git -C "$ROOT" show-ref --verify --quiet "refs/tags/$1" ;;
+    *) return 1 ;;
+  esac
+}
+
 # Where publish-c8ctl-binaries.yml publishes the server binaries of release
 # vX.Y.Z: the release `nanobpmn-vX.Y.Z` of this repository.
 PUBLISHED_REPO=jwulf/c8ctl-plugin-nano
@@ -645,14 +655,13 @@ cmd_go_live_run() {
   fi
   echo "older source for the cross-release go-live: $tag" >&2
   local old listed kind
-  case "$tag" in
-    v[0-9]*)
-      kind="the published binary of $tag"
-      old=$(published_binary "$out" "$tag") ;;
-    *)
-      kind="a source build of $tag"
-      old=$(build_ref "$out" "$tag") ;;
-  esac
+  if is_release_tag "$tag"; then
+    kind="the published binary of $tag"
+    old=$(published_binary "$out" "$tag")
+  else
+    kind="a source build of $tag"
+    old=$(build_ref "$out" "$tag")
+  fi
   cd "$ROOT/server"
   # A filter that matches no test passes, so check that it matches.
   listed=$(cargo test --test standby_go_live_e2e -- --ignored --list cross_release_)

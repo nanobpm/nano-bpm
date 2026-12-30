@@ -897,6 +897,19 @@ test("go-live-run builds a commit from source and says so (#5033)", () => {
   } finally { f.cleanup(); }
 });
 
+test("go-live-run builds a REF that only starts like a release tag from source (#5033)", () => {
+  const f = publishedFixture();
+  try {
+    f.git("branch", "v0.2.1-fix", "HEAD~1");
+    for (const ref of ["v0.2.1^{commit}", "refs/tags/v0.2.1^{commit}", "v0.2.1~0", "v0.2.1-fix"]) {
+      const r = f.goLive([ref]);
+      assert.equal(r.status, 0, `${ref}: ${r.stderr}`);
+      assert.match(r.stdout, /ran with: source build/, ref);
+      assert.deepEqual(f.lines("requests"), [], ref);
+    }
+  } finally { f.cleanup(); }
+});
+
 test("the harness downloads from where the publish workflow uploads (#5033)", () => {
   const sh = readFileSync(resolve(root, "scripts/upgrade-harness.sh"), "utf8");
   const yml = readFileSync(resolve(root, ".github/workflows/publish-c8ctl-binaries.yml"), "utf8");
