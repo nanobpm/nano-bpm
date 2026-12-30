@@ -6760,9 +6760,6 @@ fn same_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-
     use nanobpmn_engine_core::{
         Command, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
         PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
@@ -6798,6 +6795,48 @@ pub(crate) mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// Makes the OS itself refuse to open a file for reading, without changing
+    /// its contents, until this drops: no permissions on Unix; on Windows, which
+    /// has no file modes, a handle that shares the file with nobody.
+    struct Unreadable {
+        #[cfg(unix)]
+        path: PathBuf,
+        #[cfg(windows)]
+        _exclusive: File,
+    }
+
+    impl Unreadable {
+        /// The raw OS error of the refused open: `EACCES`, or
+        /// `ERROR_SHARING_VIOLATION`.
+        const OS_ERROR: i32 = if cfg!(windows) { 32 } else { 13 };
+
+        #[cfg(unix)]
+        fn new(path: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            Self {
+                path: path.to_path_buf(),
+            }
+        }
+
+        #[cfg(windows)]
+        fn new(path: &Path) -> Self {
+            use std::os::windows::fs::OpenOptionsExt;
+            let exclusive = fs::OpenOptions::new().read(true).share_mode(0).open(path);
+            Self {
+                _exclusive: exclusive.unwrap(),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Unreadable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
+        }
     }
 
     /// A fresh segmented dir adopts and recovers a deploy + instance across a
@@ -8569,15 +8608,14 @@ pub(crate) mod tests {
 
     /// RED/GREEN for the #1065 defect (raised in the #1066 review): a snapshot that is
     /// present but *unreadable by the OS* (e.g. wrong permissions) must fail loud **with
-    /// the underlying OS error kind preserved** — operators need the actionable
-    /// cause (`PermissionDenied`), not a re-mapped `InvalidData` that looks
+    /// the underlying OS error preserved** — operators need the actionable
+    /// cause (e.g. `PermissionDenied`), not a re-mapped `InvalidData` that looks
     /// like schema drift.
-    #[cfg(unix)]
     #[test]
     fn recover_reports_the_os_cause_for_an_unreadable_snapshot() {
         let (dir, _key1, _key2) = compacted_dir_with_two_instances("unreadable-snap");
         let snap = snapshot_file(&dir);
-        fs::set_permissions(&snap, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = Unreadable::new(&snap);
 
         let err = match crate::journal::Journal::open_segmented(&dir) {
             Ok(_) => {
@@ -8586,35 +8624,34 @@ pub(crate) mod tests {
             Err(e) => e,
         };
         assert_eq!(
-            err.kind(),
-            io::ErrorKind::PermissionDenied,
-            "the OS error kind must survive the fail-loud wrapping: {err}"
+            err.raw_os_error(),
+            Some(Unreadable::OS_ERROR),
+            "the OS error must survive the fail-loud wrapping: {err}"
         );
 
-        fs::set_permissions(&snap, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(unreadable);
         let _ = fs::remove_dir_all(&dir);
     }
 
     /// Same guard for the multi-partition snapshot path: a present-but-unreadable
-    /// multi-snapshot must fail loud with the OS error kind preserved.
-    #[cfg(unix)]
+    /// multi-snapshot must fail loud with the OS error preserved.
     #[test]
     fn load_multi_snapshot_reports_the_os_cause_for_an_unreadable_file() {
         let dir = temp_dir("unreadable-msnap");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(MULTI_SNAP_NAME);
         fs::write(&path, b"opaque").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = Unreadable::new(&path);
 
         let err = load_multi_snapshot(&dir)
             .expect_err("an unreadable multi-snapshot must fail loud, not vanish");
         assert_eq!(
-            err.kind(),
-            io::ErrorKind::PermissionDenied,
-            "the OS error kind must survive the fail-loud wrapping: {err}"
+            err.raw_os_error(),
+            Some(Unreadable::OS_ERROR),
+            "the OS error must survive the fail-loud wrapping: {err}"
         );
 
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(unreadable);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -15769,8 +15806,16 @@ pub(crate) mod tests {
     /// `RaftEntryApplied` record of the same frame.
     fn digest_entry(journal: &mut crate::journal::Journal, index: u64, cmd: Command) {
         journal.begin_raft_entry();
-        let _ = journal.apply_synced(cmd).unwrap();
+        // Not `apply_synced`: it writes past the entry's buffer, so the digest
+        // would cover no event.
+        let (events, commit) = journal.apply_command_at(cmd, 0).unwrap();
+        commit.blocking_wait();
         let digest = journal.raft_entry_digest(index, false);
+        assert_eq!(digest.events, events.len() as u64);
+        assert_ne!(
+            digest.events, 0,
+            "the digest must cover the command's events"
+        );
         let state = serde_json::json!({ "digest": digest }).to_string();
         let (_, commit) = journal.commit_raft_entry(index, state).unwrap();
         commit.blocking_wait();
@@ -15822,6 +15867,188 @@ pub(crate) mod tests {
             Ok(_) => panic!("a tampered journal must fail closed"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A process whose ad-hoc sub-process holds a compensable tool.
+    fn adhoc_compensation() -> nanobpmn_engine_core::ProcessDefinition {
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+              <bpmn:process id="comp">
+                <bpmn:startEvent id="s" />
+                <bpmn:adHocSubProcess id="host">
+                  <bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["a"]' /></bpmn:extensionElements>
+                  <bpmn:serviceTask id="a"><bpmn:extensionElements><zeebe:taskDefinition type="a" /></bpmn:extensionElements></bpmn:serviceTask>
+                  <bpmn:boundaryEvent id="a-comp" attachedToRef="a"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+                  <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo" /></bpmn:extensionElements></bpmn:serviceTask>
+                  <bpmn:association id="assoc" sourceRef="a-comp" targetRef="undo" />
+                </bpmn:adHocSubProcess>
+                <bpmn:endEvent id="e" />
+                <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="host" />
+                <bpmn:sequenceFlow id="f2" sourceRef="host" targetRef="e" />
+              </bpmn:process>
+            </bpmn:definitions>"#,
+        )
+        .unwrap()
+        .remove(0);
+        assert!(def.adhoc[0].compensation);
+        def
+    }
+
+    /// Rewrites a stored `ProcessDeployed` line of [`adhoc_compensation`] to
+    /// the plain form `main` builds wrote between
+    /// <https://github.com/nanobpm/nano-bpm/pull/4731> and
+    /// <https://github.com/nanobpm/nano-bpm/pull/4813>: no fence around
+    /// `impl_type`, and `compensation` as the container's last field.
+    fn plain_compensation_form(line: &str) -> String {
+        let mut plain = line.to_owned();
+        for (fenced, unfenced) in [
+            (
+                r#""impl_type":{"Compensating":"BpmnTask"}"#,
+                r#""impl_type":"BpmnTask""#,
+            ),
+            (
+                r#""inner_flows":[]"#,
+                r#""inner_flows":[],"compensation":true"#,
+            ),
+        ] {
+            assert_eq!(plain.matches(fenced).count(), 1, "{fenced} in {plain}");
+            plain = plain.replace(fenced, unfenced);
+        }
+        plain
+    }
+
+    /// Rewrites the active segment of `dir` as a build that stored each
+    /// `ProcessDeployed` line as `form(line)` would have written it: every
+    /// entry's digest covers those bytes, continuing from `chain`. Returns the
+    /// chain recorded for each entry before and after the rewrite.
+    fn rewrite_deployments(
+        dir: &Path,
+        mut chain: Option<crate::digest::ChainDigest>,
+        form: impl Fn(&str) -> String,
+    ) -> Vec<(crate::digest::ChainDigest, crate::digest::ChainDigest)> {
+        let path = dir.join(ACTIVE_NAME);
+        let stored = decode_segment_bytes(&path, TailPolicy::Strict).unwrap();
+        let (mut file, mut chains, mut lines) = (Vec::new(), Vec::new(), Vec::new());
+        for line in std::str::from_utf8(&stored).unwrap().lines() {
+            let Event::RaftEntryApplied {
+                index,
+                raft_state,
+                start_dispatch_rr,
+            } = nanobpmn_engine_core::decode_event_json(line).unwrap()
+            else {
+                lines.push(if line.starts_with(r#"{"ProcessDeployed":"#) {
+                    form(line)
+                } else {
+                    line.to_owned()
+                });
+                continue;
+            };
+            let mut digest = crate::digest::entry_digest_of(&raft_state).unwrap();
+            assert_eq!(digest.events, lines.len() as u64);
+            let before = digest.chain;
+            digest.chain = chain
+                .unwrap_or_else(|| crate::digest::ChainDigest::genesis(index))
+                .fold_lines(index, start_dispatch_rr, &lines);
+            chain = Some(digest.chain);
+            chains.push((before, digest.chain));
+            let record = Event::RaftEntryApplied {
+                index,
+                raft_state: serde_json::json!({ "digest": digest }).to_string(),
+                start_dispatch_rr,
+            };
+            lines.push(serde_json::to_string(&record).unwrap());
+            let payload = lines.join("\n") + "\n";
+            file.extend(frame_atomic(payload.as_bytes(), lines.len() as u64, false).unwrap());
+            lines.clear();
+        }
+        assert!(lines.is_empty(), "every event belongs to an entry");
+        fs::write(&path, file).unwrap();
+        chains
+    }
+
+    /// #4822: the chain digest covers the STORED form of an event. A journal
+    /// that deploys an ad-hoc compensation definition recovers in the current
+    /// form. The plain form still decodes to the same definition, but is
+    /// written back fenced, so a digest recorded over it does not re-derive
+    /// and recovery is refused, as `docs/upgrading/cluster-version-24.md` says.
+    #[test]
+    fn replay_refuses_a_digest_over_the_unfenced_adhoc_compensation_form() {
+        // The deployment is replayed from scratch (entry 1), or from the tail
+        // after a snapshot (entry 2).
+        for (case, deploy_index) in [("scratch", 1), ("tail", 2)] {
+            let dir = temp_dir(&format!("digest-adhoc-{case}"));
+            let (seed, live) = {
+                let (mut journal, _r) =
+                    crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+                let mut seed = None;
+                if case == "tail" {
+                    digest_entry(&mut journal, 1, Command::DeployProcess(demo()));
+                    let (snap, covered) = journal.snapshot_and_rotate().expect("snapshot");
+                    write_snapshot(&dir, snap, covered).expect("write snapshot");
+                    seed = journal
+                        .engine()
+                        .raft_applied()
+                        .and_then(|(_, state)| crate::digest::chain_of_raft_state(state));
+                    assert!(seed.is_some(), "the snapshot base carries a chain");
+                }
+                digest_entry(
+                    &mut journal,
+                    deploy_index,
+                    Command::DeployProcess(adhoc_compensation()),
+                );
+                digest_entry(
+                    &mut journal,
+                    deploy_index + 1,
+                    Command::create_instance("comp"),
+                );
+                (
+                    seed,
+                    serde_json::to_value(journal.engine().state()).unwrap(),
+                )
+            };
+            let assert_recovers = |what: &str| {
+                let (engine, _) = recover(&dir).unwrap_or_else(|e| panic!("{case}, {what}: {e}"));
+                assert_eq!(
+                    serde_json::to_value(engine.state()).unwrap(),
+                    live,
+                    "{case}, {what}"
+                );
+            };
+            assert_recovers("as journaled");
+
+            // Control: the rewrite itself keeps the chain and the journal valid.
+            for (before, after) in rewrite_deployments(&dir, seed, str::to_owned) {
+                assert_eq!(before, after, "{case}");
+            }
+            assert_recovers("rewritten in the current form");
+
+            let chains = rewrite_deployments(&dir, seed, plain_compensation_form);
+            let (fenced, plain) = chains[0];
+            assert_ne!(fenced, plain);
+            let Err(err) = recover(&dir) else {
+                panic!("{case}: a digest over the plain form must be refused");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{case}: {err}");
+            // Refused at the deployment, and only for its stored form: replay
+            // derives exactly the digest of the current form.
+            assert_eq!(
+                err.get_ref()
+                    .and_then(|e| e.downcast_ref::<crate::digest::ChainVerifyError>()),
+                Some(&crate::digest::ChainVerifyError {
+                    index: deploy_index,
+                    recorded: plain.to_string(),
+                    derived: fenced.to_string(),
+                }),
+                "{case}"
+            );
+            assert!(
+                err.to_string()
+                    .contains(&format!("raft index {deploy_index}:")),
+                "{case} names the entry: {err}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// #1664 review: LEGACY (non-segmented) recovery verifies the recorded
@@ -16974,7 +17201,6 @@ pub(crate) mod tests {
     }
 
     /// Every file in `dir` with its contents.
-    #[cfg(unix)]
     fn dir_contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         fs::read_dir(dir)
             .unwrap()
@@ -16987,7 +17213,6 @@ pub(crate) mod tests {
     /// to read to its end is not an unusable one: it may be intact. Recovery
     /// reports the OS error and changes nothing, even with a staged base ready
     /// to be published. Once the file can be read again, recovery succeeds.
-    #[cfg(unix)]
     #[test]
     fn a_failed_checkpoint_read_is_reported_and_changes_nothing() {
         use crate::snapstream::read_fault;
@@ -17045,22 +17270,18 @@ pub(crate) mod tests {
             };
             let before = dir_contents(&dir);
 
-            if opens {
-                read_fault::arm(Some(failing));
-            } else {
-                fs::set_permissions(failing, fs::Permissions::from_mode(0o000)).unwrap();
-            }
+            let unreadable = (!opens).then(|| Unreadable::new(failing));
+            read_fault::arm(opens.then_some(failing.as_path()));
             let booted = boot(&dir, multi);
             read_fault::arm(None);
-            if !opens {
-                fs::set_permissions(failing, fs::Permissions::from_mode(0o600)).unwrap();
-            }
-            let err = booted.expect_err(&case);
-            if opens {
-                assert_eq!(err.raw_os_error(), Some(read_fault::OS_ERROR), "{case}");
+            drop(unreadable);
+            let expected = if opens {
+                read_fault::OS_ERROR
             } else {
-                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{case}");
-            }
+                Unreadable::OS_ERROR
+            };
+            let err = booted.expect_err(&case);
+            assert_eq!(err.raw_os_error(), Some(expected), "{case}: {err}");
             assert!(dir_contents(&dir) == before, "{case}: files changed");
 
             boot(&dir, multi).unwrap_or_else(|e| panic!("{case}: next boot: {e}"));
@@ -17092,7 +17313,6 @@ pub(crate) mod tests {
 
     /// #4610: a boundary file the OS fails to read is not a missing one, which
     /// would make recovery number the events after it from the wrong one.
-    #[cfg(unix)]
     #[test]
     fn a_failed_boundary_read_is_reported() {
         for (multi, name) in [
@@ -17116,9 +17336,15 @@ pub(crate) mod tests {
                 }
             };
             boot().unwrap_or_else(|e| panic!("{name}: readable: {e}"));
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = Unreadable::new(&path);
             let err = boot().expect_err(&name);
-            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{name}");
+            assert_eq!(
+                err.raw_os_error(),
+                Some(Unreadable::OS_ERROR),
+                "{name}: {err}"
+            );
+            drop(unreadable);
+            boot().unwrap_or_else(|e| panic!("{name}: next boot: {e}"));
             let _ = fs::remove_dir_all(&dir);
         }
     }
@@ -17280,6 +17506,10 @@ pub(crate) mod tests {
             }
             let sealed = sealed_paths(&dir);
             assert_eq!(sealed.len(), 3);
+            let head = read_head(&dir.join(HEAD_NAME)).unwrap().unwrap();
+            let starts: Vec<u64> = list_sealed(&dir).unwrap().iter().map(|s| s.0).collect();
+            let ends: Vec<u64> = starts[1..].iter().copied().chain([head]).collect();
+            let bytes: Vec<_> = sealed.iter().map(|p| fs::read(p).unwrap()).collect();
             for path in &sealed[lost.clone()] {
                 fs::remove_file(path).unwrap();
             }
@@ -17291,19 +17521,22 @@ pub(crate) mod tests {
                 "{lost:?}: the hole was skipped"
             );
 
+            let recovers_all = |case: &str| {
+                let engines: std::collections::BTreeMap<u64, Engine> =
+                    recover_multi(&dir, &[0, 1], 2, None)
+                        .unwrap_or_else(|e| panic!("{lost:?}: {case}: {e}"))
+                        .engines
+                        .into_iter()
+                        .collect();
+                for (p, key) in &keys {
+                    assert!(
+                        engines[p].instance(*key).is_some(),
+                        "{lost:?}: {case}: lost {key} of partition {p}"
+                    );
+                }
+            };
             fs::write(&current, &good).unwrap();
-            let engines: std::collections::BTreeMap<u64, Engine> =
-                recover_multi(&dir, &[0, 1], 2, None)
-                    .expect("a checkpoint above the hole")
-                    .engines
-                    .into_iter()
-                    .collect();
-            for (p, key) in &keys {
-                assert!(
-                    engines[p].instance(*key).is_some(),
-                    "{lost:?}: lost {key} of partition {p}"
-                );
-            }
+            recovers_all("a checkpoint above the hole");
 
             // Without the right counts at the hole's end nothing can be placed:
             // they are those of the seal before, or missing.
@@ -17315,6 +17548,7 @@ pub(crate) mod tests {
             let counts = sealed
                 .get(lost.end)
                 .map_or_else(|| dir.join(PPHEAD_NAME), meta);
+            let good_counts = fs::read(&counts).unwrap();
             fs::copy(meta(&sealed[lost.end - 1]), &counts).unwrap();
             for case in ["stale", "missing"] {
                 if case == "missing" {
@@ -17325,6 +17559,26 @@ pub(crate) mod tests {
                     .unwrap_or_else(|| panic!("{lost:?}: {case} counts are refused"));
                 assert!(err.to_string().contains("missing or wrong"), "{err}");
             }
+            fs::write(&counts, good_counts).unwrap();
+
+            // Compaction archives a segment before it removes it. An archive
+            // that ends inside the hole does not fill it.
+            damage(&current, false);
+            for i in 0..lost.end {
+                assert!(
+                    recover_multi(&dir, &[0, 1], 2, None).is_err(),
+                    "{lost:?}: {i} archived segments do not fill the hole"
+                );
+                let source = dir.join("source");
+                fs::write(&source, &bytes[i]).unwrap();
+                archive_cold_segment(&dir, &source, starts[i], ends[i]).unwrap();
+            }
+            recovers_all("the cold archive fills the hole");
+            // The rebuilt state was checkpointed: it no longer needs the archive.
+            for (_, _, path) in list_cold(&dir).unwrap() {
+                fs::remove_file(path).unwrap();
+            }
+            recovers_all("the boot after");
             let _ = fs::remove_dir_all(&dir);
         }
     }
@@ -18124,6 +18378,20 @@ pub(crate) mod tests {
             fail_after: Option<crate::journal::BaseStep>,
             before_adoption: impl FnOnce(),
         ) -> Self {
+            let (case, adopted) =
+                Self::try_run(dir, lean, checkpointed, fail_after, before_adoption);
+            assert_eq!(adopted.is_err(), fail_after.is_some(), "{adopted:?}");
+            case
+        }
+
+        /// [`run`](Self::run), returning how the adoption ended.
+        fn try_run(
+            dir: &Path,
+            lean: bool,
+            checkpointed: bool,
+            fail_after: Option<crate::journal::BaseStep>,
+            before_adoption: impl FnOnce(),
+        ) -> (Self, io::Result<()>) {
             use crate::journal::FAIL_AFTER_BASE_STEP;
             let (snap, donor_key, donor_vars) = donor_snapshot_with_vars("adopt-power-donor");
             let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
@@ -18169,16 +18437,16 @@ pub(crate) mod tests {
             FAIL_AFTER_BASE_STEP.with(|f| f.set(fail_after));
             let adopted = j0.adopt_snapshot_as_base(snap, Some(&permit));
             FAIL_AFTER_BASE_STEP.with(|f| f.set(None));
-            assert_eq!(adopted.is_err(), fail_after.is_some(), "{adopted:?}");
             drop((permit, j0, writer));
             close_var_store(varstore);
-            Self {
+            let case = Self {
                 lean,
                 checkpointed,
                 old_key,
                 donor_key,
                 donor_vars,
-            }
+            };
+            (case, adopted)
         }
 
         /// Boots `dir` twice, as the second boot proves the first one's result
@@ -18279,6 +18547,80 @@ pub(crate) mod tests {
                     assert!(states.iter().any(seen), "no image after {step}");
                 }
                 let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// #4625: a failed directory sync of the staged base or of the rebase floor
+    /// stops the adoption before it touches the variable store or the old
+    /// snapshot. The next boot, also after a power loss that drops the unsynced
+    /// name, recovers one whole state.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_directory_sync_stops_an_adoption_before_it_changes_any_state() {
+        use crate::durable_fs::sync_fault;
+        use crate::journal::BaseStep;
+        for lean in [true, false] {
+            for checkpointed in [false, true] {
+                for (step, expected) in [
+                    (BaseStep::Staged, Whole::Old),
+                    (BaseStep::Floor, Whole::Adopted),
+                ] {
+                    let what = format!("lean={lean} checkpointed={checkpointed} {step:?}");
+                    // The step's own sync is the last one before it is reached.
+                    let dir = temp_dir("adopt-sync-count");
+                    let mut counter = None;
+                    AdoptionCase::run(&dir, lean, checkpointed, Some(step), || {
+                        counter = Some(sync_fault::count(&dir));
+                    });
+                    let syncs = counter.expect("counted").counted();
+                    let _ = fs::remove_dir_all(&dir);
+
+                    let dir = temp_dir("adopt-sync-fails");
+                    // What an adoption must not touch before its floor is durable.
+                    let state = || {
+                        let vars = lean.then(|| {
+                            let store = open_var_store(&dir);
+                            (store.position(0).unwrap(), store.load_all())
+                        });
+                        (vars, fs::read(dir.join(MULTI_SNAP_NAME)).ok())
+                    };
+                    let recorder = crate::powerloss::Recorder::start(&dir);
+                    let (mut fault, mut before) = (None, None);
+                    let (case, adopted) =
+                        AdoptionCase::try_run(&dir, lean, checkpointed, None, || {
+                            before = Some(state());
+                            recorder.take_images();
+                            fault = Some(sync_fault::arm_nth(&dir, syncs - 1));
+                        });
+                    drop(fault);
+                    let images = recorder.take_images();
+                    drop(recorder);
+
+                    let err = adopted.expect_err(&what).to_string();
+                    assert!(
+                        err.contains("injected directory sync failure"),
+                        "{what}: {err}"
+                    );
+                    // The failed sync was the one meant: its file is in place, and
+                    // no floor is but the one an older checkpoint left.
+                    let staged = fs::read_dir(&dir).unwrap().flatten().any(|e| {
+                        let name = e.file_name();
+                        name.to_string_lossy()
+                            .starts_with(&staged_base_prefix(Some(0)))
+                    });
+                    assert!(staged, "{what}: the staged base is kept");
+                    assert_eq!(
+                        rebase_floor_path(&dir, Some(0)).exists(),
+                        step == BaseStep::Floor || checkpointed,
+                        "{what}: the rebase floor"
+                    );
+                    assert!(before == Some(state()), "{what}: the old state changed");
+
+                    case.boot_images(&images, &what);
+                    assert_eq!(case.boot(&dir, &what), expected, "{what}");
+                    let _ = fs::remove_dir_all(&dir);
+                }
             }
         }
     }

@@ -48,6 +48,7 @@ mod journal_compaction;
 mod json_size;
 mod keep_alive;
 mod layout_group;
+mod live_topology;
 #[cfg(any(test, feature = "console"))]
 mod owner_incident_lookup;
 #[cfg(test)]
@@ -2898,6 +2899,8 @@ pub struct ServerImpl {
     reclaim_via_handoff: bool,
     /// The leader-durable lineage gate (#4684), see [`self_promotion_server`].
     lineage: Arc<self_promotion_server::LineageState>,
+    /// What each peer last reported about its replicas, for `/v2/topology`.
+    peer_statuses: live_topology::SharedPeerStatuses,
     /// Incumbent side of an in-flight leadership hand-off: the partitions for which
     /// THIS node (the failover leader) is currently executing a hand-off to a
     /// returning owner, each mapped to its completion-pause deadline (ADR 0019).
@@ -3836,6 +3839,7 @@ impl ServerImpl {
                 replication_mode,
             ),
             lineage: Arc::default(),
+            peer_statuses: Arc::default(),
             handoff_gated: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             handoff_reserved: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             handoff_reservation: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -12274,14 +12278,15 @@ impl ServerImpl {
         )
     }
 
-    /// Reports the real cluster topology: one broker per node, each advertising
+    /// Reports the cluster as this gateway knows it now ([`live_topology`],
+    /// #4888): one broker per node it hears from, each advertising
     /// every partition it is a replica of (deterministic `replicas_of` placement).
     /// Partition ids are surfaced 1-based (Camunda convention) over nano's 0-based
-    /// internal partitions. The replica that leads a partition (`leader_of`, the
-    /// replica-set head today) is reported as `leader`; the other replicas under
-    /// RF>1 are reported as `follower`. `replication_factor` is the cluster's
-    /// `effective_rf()`. A single-node cluster reports one broker leading every
-    /// partition at RF=1.
+    /// internal partitions. A partition's `leader` is the node that reports to
+    /// lead it; none is reported when no node does. `replication_factor` is the
+    /// cluster's `effective_rf()`. A single-node cluster reports one broker
+    /// leading every partition at RF=1. It never waits for a peer: clients call
+    /// it to detect Nano.
     pub(crate) async fn get_topology_impl(&self) -> Result<apis::cluster::GetTopologyResponse, ()> {
         use apis::cluster::GetTopologyResponse as Resp;
 
@@ -12309,30 +12314,27 @@ impl ServerImpl {
             parse_host_port(url).unwrap_or(("0.0.0.0".to_string(), self_port))
         };
 
+        let live = self.live_topology();
         let brokers: Vec<models::BrokerInfo> = (0..num_nodes)
+            .filter(|&node| live.is_listed(node))
             .map(|node| {
                 // Every partition this node is a replica of (leader OR follower),
-                // not just the ones it owns. `leader_of` (== owner today) marks the
-                // leader; the other replicas in `replicas_of(p)` are followers. This
-                // makes replication visible in the topology under RF>1 instead of
-                // the old owner-only, all-"leader" view.
+                // not just the ones it owns.
                 // An observer (ADR 0072) is a learner of every partition: it
-                // lists them all as `follower` (never `leader`; the upstream
-                // role enum has no `learner`) with its lag when this gateway
-                // leads the partition.
+                // lists them all as `follower` (the upstream role enum has no
+                // `learner`) with its lag when this gateway leads the
+                // partition. It leads only after a promotion.
                 let observer = topology.is_observer(node);
                 let partitions: Vec<models::Partition> = (0..num_partitions)
                     .filter(|p| observer || topology.replicas_of(*p).contains(&node))
-                    .map(|p| models::Partition {
+                    .map(|p| (p, live.replica(node, p)))
+                    .map(|(p, replica)| models::Partition {
                         // 1-based partition id (Camunda convention).
                         partition_id: (p + 1) as i32,
-                        role: if !observer && topology.leader_of(p) == node {
-                            "leader".to_string()
-                        } else {
-                            "follower".to_string()
-                        },
-                        health: "healthy".to_string(),
-                        // Every replica Nano reports is serving; there is no
+                        role: replica.role.to_string(),
+                        health: replica.health.to_string(),
+                        // The state in the cluster configuration, not the live
+                        // one: every replica is a permanent member, there is no
                         // joining/leaving/learner phase to advertise.
                         state: "active".to_string(),
                         nano_replication_lag: if observer {
@@ -28494,14 +28496,15 @@ impl ServerImpl {
             );
             return None;
         }
-        // Fallible probe (`try_with`): the actor can die between the is_alive
+        // Fallible probe (`try_liveness_probe`, whose places in the queue no
+        // other caller can use up, #4819): the actor can die between the is_alive
         // check above and the queued probe running — its AliveGuard then drops
         // the probe's reply sender, and an infallible `with` would PANIC here,
         // unwinding the liveness supervisor and halting recovery for EVERY
         // partition (#1473 review). `None` is just an unhealthy engine.
         let fenced = match tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
-            handle.try_with(|journal| journal.is_fenced()),
+            handle.try_liveness_probe(|journal| journal.is_fenced()),
         )
         .await
         {
@@ -29913,22 +29916,25 @@ impl ServerImpl {
     /// promoted observer serves the partitions it leads through it
     /// ([`node_may_serve_led_partition`]).
     fn led_partitions(&self) -> Vec<u64> {
-        let topology = self.engine.topology();
-        let node_id = topology.node_id as u64;
-        (0..topology.num_partitions)
-            .filter(|&p| {
-                self.raft.get(p).is_some_and(|part| {
-                    // A staged observer lineage (#3590) is not served yet.
-                    !part.proposals_held()
-                        && part.raft.metrics().borrow().current_leader == Some(node_id)
-                        && node_may_serve_led_partition(
-                            topology.is_local_observer(),
-                            self.current_app_epoch(p),
-                            self.observer_lineage_staged(p),
-                        )
-                })
-            })
+        (0..self.engine.topology().num_partitions)
+            .filter(|&p| self.serves_led_partition(p))
             .collect()
+    }
+
+    /// Whether this node leads `p` and serves it: the member of
+    /// [`Self::led_partitions`]. The topology names no other leader (#4888).
+    fn serves_led_partition(&self, p: u64) -> bool {
+        let topology = self.engine.topology();
+        self.raft.get(p).is_some_and(|part| {
+            // A staged observer lineage (#3590) is not served yet.
+            !part.proposals_held()
+                && part.raft.metrics().borrow().current_leader == Some(u64::from(topology.node_id))
+                && node_may_serve_led_partition(
+                    topology.is_local_observer(),
+                    self.current_app_epoch(p),
+                    self.observer_lineage_staged(p),
+                )
+        })
     }
 
     /// The one guard every AUTOMATIC leadership path checks (#3590): whether
@@ -37955,45 +37961,50 @@ use nanobpmn_search::job::job_kind_enums;
 /// [`query::SortVal::Null`] (before every present value), and unknown fields
 /// fall back to the stable `job.key` tiebreak (#1344). Extracted from the
 /// handler so the ordering contract is unit-testable without a full deploy.
-fn job_sort_val(job: &readstore::JobRow, field: &str) -> query::SortVal {
+fn job_sort_field(field: &str) -> query::SortField<readstore::JobRow> {
     match field {
-        "processInstanceKey" => query::SortVal::Num(job.instance_key as i128),
-        "elementId" => query::SortVal::Str(job.element_id.clone()),
-        "elementInstanceKey" => query::SortVal::Num(job.element_instance_key as i128),
-        "type" => query::SortVal::Str(job.job_type.clone()),
-        "state" => query::SortVal::Str(job_state_enum(job.state).to_string()),
-        "retries" => query::SortVal::Num(job.retries as i128),
+        "processInstanceKey" => query::SortField::Num(|job| job.instance_key as i128),
+        "elementId" => query::SortField::Text(|job| job.element_id.clone()),
+        "elementInstanceKey" => query::SortField::Num(|job| job.element_instance_key as i128),
+        "type" => query::SortField::Text(|job| job.job_type.clone()),
+        "state" => query::SortField::Text(|job| job_state_enum(job.state).to_string()),
+        "retries" => query::SortField::Num(|job| job.retries as i128),
         // Sort the projected response value: `job_search_result` returns `""`
         // for both `None` and a legacy `Some("")`, so they must tie here too.
-        "worker" => query::SortVal::Str(job_worker(job)),
-        "processDefinitionId" => query::SortVal::Str(job.process_definition_id.clone()),
-        "processDefinitionKey" => query::key_sort_val(&job.process_definition_key),
-        "errorCode" => query::opt_str_sort_val(job.error_code.as_deref()),
-        "errorMessage" => query::opt_str_sort_val(job.error_message.as_deref()),
+        "worker" => query::SortField::Text(job_worker),
+        "processDefinitionId" => query::SortField::Text(|job| job.process_definition_id.clone()),
+        "processDefinitionKey" => query::SortField::Key(|job| &job.process_definition_key),
+        "errorCode" => query::SortField::OptText(|job| job.error_code.as_deref()),
+        "errorMessage" => query::SortField::OptText(|job| job.error_message.as_deref()),
         // Camunda-parity timing sort fields (#1344). Missing values sort as
         // `SortVal::Null`, before every present timestamp ascending.
-        "creationTime" => query::SortVal::Num(job.created_at_ms as i128),
-        "lastUpdateTime" => query::opt_num_sort_val(job.last_update_ms.map(|v| v as i128)),
-        "endTime" => query::opt_num_sort_val(job.end_ms.map(|v| v as i128)),
-        "deadline" => query::opt_num_sort_val(job.deadline_ms.map(|v| v as i128)),
+        "creationTime" => query::SortField::Num(|job| job.created_at_ms as i128),
+        "lastUpdateTime" => query::SortField::OptNum(|job| job.last_update_ms.map(|v| v as i128)),
+        "endTime" => query::SortField::OptNum(|job| job.end_ms.map(|v| v as i128)),
+        "deadline" => query::SortField::OptNum(|job| job.deadline_ms.map(|v| v as i128)),
         "hasFailedWithRetriesLeft" => {
-            query::SortVal::Num(i128::from(job.has_failed_with_retries_left))
+            query::SortField::Num(|job| i128::from(job.has_failed_with_retries_left))
         }
-        "kind" => query::SortVal::Str(job_kind_enums(&job.kind).0.to_string()),
-        "listenerEventType" => query::SortVal::Str(job_kind_enums(&job.kind).1.to_string()),
+        "kind" => query::SortField::Text(|job| job_kind_enums(&job.kind).0.to_string()),
+        "listenerEventType" => {
+            query::SortField::Text(|job| job_kind_enums(&job.kind).1.to_string())
+        }
         // A job that ended before priorities were stored (#4663) reads as 0 but
         // sorts last in both directions (`spec/jobs.yaml`).
-        "priority" => job
-            .priority
-            .map_or(query::SortVal::Last, |p| query::SortVal::Num(i128::from(p))),
+        "priority" => query::SortField::NumOrLast(|job| job.priority.map(i128::from)),
         // Constant in Nano: `job_search_result` always projects null
         // `isDenied` / `deniedReason`, so every row ties and the
         // job-key tiebreak orders them.
-        "isDenied" | "deniedReason" => query::SortVal::Num(0),
-        "jobKey" => query::SortVal::Num(job.key as i128),
-        "tenantId" => query::SortVal::Str("<default>".to_string()),
-        _ => query::SortVal::Num(job.key as i128),
+        "isDenied" | "deniedReason" => query::SortField::Num(|_| 0),
+        "jobKey" => query::SortField::Num(|job| job.key as i128),
+        "tenantId" => query::SortField::Text(|_| "<default>".to_string()),
+        _ => query::SortField::Num(|job| job.key as i128),
     }
+}
+
+/// The value of `job` on `field` (see [`job_sort_field`]).
+fn job_sort_val(job: &readstore::JobRow, field: &str) -> query::SortVal {
+    job_sort_field(field).value(job)
 }
 
 /// The `worker` value REST returns for a job: absent and legacy-empty both
@@ -43809,6 +43820,8 @@ async fn main() {
     // weighted placement steers creates toward nodes with headroom. No-op unless
     // NANOBPMN_CREATE_PLACEMENT=balanced with real peers.
     server.spawn_pressure_gossip();
+    // Keeps `/v2/topology` current without waiting for a peer in the request.
+    server.spawn_peer_status_refresh();
 
     // Self-contained single-node distribution: build the embedded web console
     // router (SPA + /console/api/*) before `server` is moved into the generated
