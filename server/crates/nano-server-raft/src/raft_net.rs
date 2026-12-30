@@ -720,11 +720,22 @@ impl PartitionConnection {
     /// replication stream into backoff, which drops the data events queued
     /// meanwhile and can leave the target's in-flight replication stuck, so
     /// the released member would never resume shipping to it.
+    ///
+    /// The reply waits on the gate too (#4312): a member suspended while an
+    /// RPC was in flight must not count that vote or acknowledgement towards
+    /// a quorum.
     async fn send(&self, req: RaftRpcRequest) -> Result<RaftRpcResponse, TransportError> {
+        self.outbound_opened().await;
+        let reply = self.transport.send(self.target, self.partition, req).await;
+        self.outbound_opened().await;
+        reply
+    }
+
+    /// Resolves once the outbound gate is open.
+    async fn outbound_opened(&self) {
         while !self.outbound_open.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        self.transport.send(self.target, self.partition, req).await
     }
 
     /// Maps a transport failure to a retryable openraft [`Unreachable`] error.

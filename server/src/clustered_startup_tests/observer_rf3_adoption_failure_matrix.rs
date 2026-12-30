@@ -1,0 +1,289 @@
+//! #4312: failure injection around the adopted-lineage record.
+//!
+//! A voter that adopts a promoted observer's lineage stops its old core, then
+//! records the adoption, then acknowledges it. These tests fail or crash each
+//! of those steps and check that the node never helps the old lineage once it
+//! adopted the new one: it grants no vote, acknowledges no append and is not
+//! counted towards a quorum. The tests for RPCs in flight and for a core that
+//! shuts down meanwhile are in `observer_rf3.rs`.
+
+use super::*;
+use crate::promoted_lineage::faults;
+use crate::self_promotion_server::LineageView;
+
+const EPOCH: u64 = 99;
+const PROMOTED: u64 = OBSERVER as u64;
+
+/// How the write of the adoption record fails.
+#[derive(Clone, Copy, Debug)]
+enum RecordFault {
+    /// The staged file cannot be written.
+    Write,
+    /// The staged file is written, but its fsync fails: nothing is renamed.
+    FileSync,
+    /// The record is renamed into place, but the directory fsync fails: it is
+    /// readable, and a power loss may still take it.
+    DirSync,
+}
+
+const RECORD_FAULTS: [RecordFault; 3] = [
+    RecordFault::Write,
+    RecordFault::FileSync,
+    RecordFault::DirSync,
+];
+
+impl RecordFault {
+    fn inject(self, root: &std::path::Path) {
+        let record = crate::adopted_lineage::record_path(root);
+        match self {
+            Self::Write => drop(block_record_writes(root)),
+            Self::FileSync => faults::arm(&record, faults::Op::SyncFile),
+            Self::DirSync => faults::arm(&record, faults::Op::SyncAfterRename),
+        }
+    }
+
+    fn heal(self, root: &std::path::Path) {
+        let record = crate::adopted_lineage::record_path(root);
+        match self {
+            Self::Write => {
+                std::fs::remove_dir(crate::promoted_lineage::atomic_staging_path(&record))
+                    .expect("writable again");
+            }
+            Self::FileSync | Self::DirSync => faults::clear(&record),
+        }
+    }
+}
+
+/// Proposes on `leader`; whether it committed within `secs`.
+async fn commits(leader: &crate::raft::RaftPartition, secs: u64) -> bool {
+    let write = leader.propose(deploy_cmd("adoption-failure"), 1_000);
+    tokio::time::timeout(std::time::Duration::from_secs(secs), write)
+        .await
+        .is_ok_and(|written| written.is_ok())
+}
+
+/// However the record write fails, the voter stops counting for the old
+/// lineage. It is the vote the old leader needs: with the third voter down, a
+/// write commits before the adoption and none does after it, while the node
+/// refuses the old leader's Vote and AppendEntries end to end. Shutdown
+/// recovery does not bring the old core back, and once the record can be
+/// written the re-announcement is acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_record_write_takes_the_voter_out_of_the_old_quorum() {
+    for fault in RECORD_FAULTS {
+        let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+        let node = &nodes[1];
+        let p = followed_partition(node);
+        let original = leader_view(&nodes[0], p).expect("original leader");
+        assert_ne!(original, 1, "the voter under test follows");
+        let third = (0..3u64)
+            .find(|n| *n != 1 && *n != original)
+            .expect("third voter");
+        let leader = nodes[original as usize]
+            .raft_registry()
+            .get(p)
+            .expect("leader");
+        let root = tempfile::tempdir().expect("tempdir");
+        set_promotion_root(node, root.path());
+
+        let down = nodes[third as usize].raft_registry().get(p).expect("third");
+        down.raft.shutdown().await.expect("the third voter stops");
+        assert!(commits(&leader, 20).await, "{fault:?}: two of three commit");
+
+        fault.inject(root.path());
+        assert!(
+            !node.handle_promotion(p, EPOCH, PROMOTED).await,
+            "{fault:?}: an unrecorded adoption is not acknowledged"
+        );
+        assert!(node.promotion_adoption_pending(p), "{fault:?}");
+        assert!(
+            !commits(&leader, 3).await,
+            "{fault:?}: the old leader counted the voter towards its quorum"
+        );
+        for request in [vote_from(original, 1_000), append_from(original, 1_000)] {
+            let reply = dispatch_to(node, p, request).await;
+            assert!(reply.is_err(), "{fault:?}: answered {reply:?}");
+        }
+        assert_old_core_is_inert(node, p).await;
+        assert!(
+            !node.recover_shutdown_partition(p).await || node.receiver_adopted_for(p).is_some(),
+            "{fault:?}: recovery hosted something other than the adopted lineage"
+        );
+        assert!(
+            !commits(&leader, 3).await,
+            "{fault:?}: recovery gave the old leader its quorum back"
+        );
+
+        fault.heal(root.path());
+        assert!(
+            node.handle_promotion(p, EPOCH, PROMOTED).await,
+            "{fault:?}: the retried write is acknowledged"
+        );
+        let reply = dispatch_to(node, p, append_from(original, 1_000)).await;
+        assert!(reply.is_err(), "{fault:?}: answered {reply:?}");
+        assert!(!commits(&leader, 3).await, "{fault:?}: still not counted");
+        shutdown_cluster(&nodes, handles).await;
+    }
+}
+
+/// A power loss at any point between stopping the old core and acknowledging
+/// the adoption leaves one of two disks. Without the record nothing was
+/// acknowledged and the old log is whole; a restarted node that hears the
+/// announcement again before it can write starts no core on that log. With the
+/// record the restarted node discards the old log and hosts a receiver, which
+/// refuses the old leader. From the moment the record write returned, every
+/// disk has the record.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_power_loss_at_any_step_of_an_adoption_never_revives_the_old_lineage() {
+    /// The steps of an adoption, in order, as the recorder names them.
+    const STEPS: [&str; 4] = ["stopped", "recorded", "discarded", "acknowledged"];
+
+    use nano_server_storage::powerloss::Recorder;
+
+    let node = unbooted_voter();
+    let p = followed_partition(&node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(&node, root.path());
+    let dir = node.raft_member_dir(p).expect("member dir");
+    write_leader_log(1, p, &dir, false).await;
+    let old_log: Vec<Vec<u8>> = dir_contents(&dir).into_values().collect();
+
+    let recorder = Recorder::start(root.path());
+    recorder.step(STEPS[0]);
+    assert!(node.persist_adopted_lineage(p, EPOCH, PROMOTED));
+    recorder.step(STEPS[1]);
+    crate::adopted_lineage::discard_voting_log(root.path(), p).expect("discarded");
+    recorder.step(STEPS[2]);
+    recorder.step(STEPS[3]);
+    let images = recorder.take_images();
+    drop(recorder);
+
+    let (mut without, mut with) = (0, 0);
+    for image in &images {
+        let at = format!("after {:?}, losing {:?}", image.after, image.loss);
+        let lost = tempfile::tempdir().expect("tempdir");
+        image.restore(lost.path());
+        let recorded = crate::adopted_lineage::is_recorded(lost.path(), p);
+        let written = image.after.as_deref() != Some(STEPS[0]);
+        assert!(recorded || !written, "{at}: a returned write was lost");
+
+        let node = unbooted_voter();
+        set_promotion_root(&node, lost.path());
+        let dir = node.raft_member_dir(p).expect("member dir");
+        let adopted = node.recover_adopted_lineages_at_boot(node.engine.topology());
+        assert_eq!(adopted.contains_key(&p), recorded, "{at}");
+        if let Some(entry) = adopted.get(&p) {
+            with += 1;
+            assert!(!dir.exists(), "{at}: boot keeps the old voting log");
+            let engine = node.replica_engine_for(p).await.expect("replica engine");
+            let transport = Arc::new(crate::raft_net::LocalCluster::default());
+            node.host_adopted_receiver(p, *entry, engine, transport)
+                .await;
+            assert_eq!(node.receiver_adopted_for(p), Some((EPOCH, PROMOTED)));
+            for request in [vote_from(0, 1_000), append_from(0, 1_000)] {
+                let reply = dispatch_to(&node, p, request).await;
+                assert!(reply.is_err(), "{at}: answered {reply:?}");
+            }
+        } else {
+            without += 1;
+            let found: Vec<Vec<u8>> = dir_contents(&dir).into_values().collect();
+            assert!(found == old_log, "{at}: the old log changed");
+            RecordFault::FileSync.inject(lost.path());
+            assert!(!node.handle_promotion(p, EPOCH, PROMOTED).await, "{at}");
+            assert!(node.boot_leaves_unhosted(p, None), "{at}: boot may host it");
+            assert!(!node.recover_shutdown_partition(p).await, "{at}");
+            assert!(node.raft_registry().get(p).is_none(), "{at}");
+            RecordFault::FileSync.heal(lost.path());
+        }
+        shutdown_cluster(std::slice::from_ref(&node), Vec::new()).await;
+    }
+    assert!(without > 0 && with > 0, "{without} without, {with} with");
+}
+
+/// A process that dies while it writes the record, at every change it makes to
+/// the disk: the restarted node finds either no record and the whole old log,
+/// or the record.
+#[test]
+fn a_crash_at_any_change_of_the_record_write_leaves_the_log_or_the_record() {
+    let mut finished = false;
+    for changes in 0..20 {
+        let root = tempfile::tempdir().expect("tempdir");
+        let log = crate::promoted_lineage::member_dir(root.path(), 0);
+        std::fs::create_dir_all(&log).expect("log dir");
+        std::fs::write(log.join("segment"), b"old lineage").expect("old log");
+        let done = faults::stop_after(changes, || {
+            crate::adopted_lineage::record_adoption(root.path(), 1, 0, EPOCH, PROMOTED)
+        });
+        let recorded = crate::adopted_lineage::is_recorded(root.path(), 0);
+        let boot = crate::adopted_lineage::recover_at_boot(root.path(), 1, 3).expect("boots");
+        assert_eq!(boot.is_some(), recorded, "after {changes} changes");
+        assert_eq!(log.exists(), !recorded, "after {changes} changes");
+        if let Some(result) = done {
+            result.expect("recorded");
+            assert!(recorded);
+            finished = true;
+            break;
+        }
+        assert!(!recorded, "after {changes} changes");
+    }
+    assert!(finished, "the write never finished");
+}
+
+/// The lineage gate (#4684) defers an owned partition at boot. If a promotion
+/// is announced meanwhile and cannot be recorded, the gate must not host the
+/// partition from its old log, whether it would lead it or follow the peer
+/// that leads the old lineage. Once the adoption is recorded, the gate must not
+/// replace its receiver either, which is blank until the promoted leader's
+/// first replication. Red before the fixes: it hosted both, and it replaced the
+/// blank receiver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lineage_gate_hosts_nothing_while_an_adoption_is_unrecorded() {
+    for old_leader_answers in [false, true] {
+        let mut node = unbooted_voter();
+        node.replication_mode = ReplicationMode::LeaderDurable;
+        let p = node.engine.topology().local_partitions()[0];
+        let root = tempfile::tempdir().expect("tempdir");
+        set_promotion_root(&node, root.path());
+        let dir = node.raft_member_dir(p).expect("member dir");
+        write_leader_log(1, p, &dir, false).await;
+        node.read_lineages_at_boot(|_| false).await;
+        node.settle_lineage_peers();
+        assert!(node.lineage_held(p), "the gate decides");
+        let before = dir_contents(&dir);
+
+        RecordFault::Write.inject(root.path());
+        assert!(!node.handle_promotion(p, EPOCH, PROMOTED).await);
+        assert!(node.peer_adoption_pending(p));
+        let entries = if old_leader_answers { 50 } else { 0 };
+        let report = serde_json::json!({ "partitions": { p.to_string(): {
+            "leads": old_leader_answers,
+            "history": { "epoch": 0, "term": 1, "entries": entries },
+        }}});
+        let view = node
+            .engine
+            .topology()
+            .replicas_of(p)
+            .into_iter()
+            .filter(|n| *n != 1)
+            .fold(LineageView::default(), |view, n| {
+                view.with_report(n, report.clone())
+            });
+        node.resolve_lineage(p, &view).await;
+        assert!(
+            node.raft_registry().get(p).is_none(),
+            "old leader answers {old_leader_answers}: hosted on the abandoned lineage"
+        );
+        assert!(node.lineage_held(p));
+        assert_eq!(dir_contents(&dir), before, "the log is untouched");
+
+        RecordFault::Write.heal(root.path());
+        assert!(node.handle_promotion(p, EPOCH, PROMOTED).await, "retried");
+        let receiver = node.raft_registry().get(p).expect("receiver");
+        assert!(!receiver.is_suspended() && !receiver.is_shutdown());
+        node.resolve_lineage(p, &view).await;
+        let kept = node.raft_registry().get(p).expect("receiver");
+        assert!(Arc::ptr_eq(&kept, &receiver), "the gate leaves it alone");
+        shutdown_cluster(std::slice::from_ref(&node), Vec::new()).await;
+    }
+}
