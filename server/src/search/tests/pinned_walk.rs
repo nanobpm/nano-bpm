@@ -801,7 +801,7 @@ fn mistyped<K: nanobpmn_search::query::CursorKey>(key: K, field: &str) -> String
 async fn check_resumes_at_the_middle_row<F: Future<Output = Json>>(
     server: &ServerImpl,
     search: impl Fn(ServerImpl, Json) -> F,
-    field: &str,
+    fields: &[&str],
     id: &str,
     cursor: String,
 ) {
@@ -811,15 +811,16 @@ async fn check_resumes_at_the_middle_row<F: Future<Output = Json>>(
         ("DESC", "after", FIRST_KEY + 2),
         ("DESC", "before", FIRST_KEY),
     ] {
-        let body = json!({
-            "sort": [{"field": field, "order": order}],
-            "page": {"limit": 5, side: cursor}
-        });
+        let sort: Vec<Json> = fields
+            .iter()
+            .map(|field| json!({"field": field, "order": order}))
+            .collect();
+        let body = json!({"sort": sort, "page": {"limit": 5, side: cursor}});
         let page = got(&search(server.clone(), body).await, &[id]);
         assert_eq!(
             page.ids,
             [[json!(want.to_string())]],
-            "{field} {order} {side}"
+            "{fields:?} {order} {side}"
         );
     }
 }
@@ -862,7 +863,7 @@ async fn a_mistyped_pin_falls_back_to_the_key() {
                 search_process_instances_impl,
                 apis::process_instance::SearchProcessInstancesResponse::Status200_TheProcessInstanceSearchResult
             ),
-            field,
+            &[field],
             "processInstanceKey",
             mistyped(FIRST_KEY + 1, field),
         )
@@ -873,7 +874,7 @@ async fn a_mistyped_pin_falls_back_to_the_key() {
                 search_element_instances_impl,
                 apis::element_instance::SearchElementInstancesResponse::Status200_TheElementInstanceSearchResult
             ),
-            field,
+            &[field],
             "elementInstanceKey",
             mistyped(FIRST_KEY + 1, field),
         )
@@ -886,12 +887,84 @@ async fn a_mistyped_pin_falls_back_to_the_key() {
                 search_correlated_message_subscriptions_impl,
                 Resp::Status200_TheCorrelatedMessageSubscriptionsSearchResult
             ),
-            field,
+            &[field],
             "subscriptionKey",
             mistyped((7, FIRST_KEY + 1), field),
         )
         .await;
     }
+
+    // A column no row has a value for still has its declared type.
+    for table in ["process_instances", "element_instances"] {
+        sql(
+            &server,
+            &format!("UPDATE {table} SET end_date_ms = NULL"),
+            [],
+        );
+    }
+    check_resumes_at_the_middle_row(
+        &server,
+        search!(
+            search_process_instances_impl,
+            apis::process_instance::SearchProcessInstancesResponse::Status200_TheProcessInstanceSearchResult
+        ),
+        &["endDate"],
+        "processInstanceKey",
+        mistyped(FIRST_KEY + 1, "endDate"),
+    )
+    .await;
+    check_resumes_at_the_middle_row(
+        &server,
+        search!(
+            search_element_instances_impl,
+            apis::element_instance::SearchElementInstancesResponse::Status200_TheElementInstanceSearchResult
+        ),
+        &["endDate"],
+        "elementInstanceKey",
+        mistyped(FIRST_KEY + 1, "endDate"),
+    )
+    .await;
+}
+
+/// Every pin of the request is checked, also one of a criterion the query
+/// layer drops from its sort (`tenantId` is the same for every variable): the
+/// other pins of such a cursor are not used either.
+#[tokio::test]
+async fn a_mistyped_pin_of_a_dropped_criterion_falls_back_to_the_key() {
+    use nanobpmn_search::query::{PinnedCursor, SortVal};
+    let server = ServerImpl::default();
+    for row in 0..3 {
+        sql(
+            &server,
+            "INSERT INTO variables (key, instance_key, scope_key, name, value, \
+             process_definition_id, process_definition_key) \
+             VALUES (?1, 100, 100, 'v' || ?1, '1', 'p', '9')",
+            [(FIRST_KEY + row) as i64],
+        );
+    }
+    // The pinned `value` is not the row's: resuming from it moves the page.
+    let cursor = PinnedCursor {
+        key: FIRST_KEY + 1,
+        pins: vec![
+            ("tenantId".to_string(), SortVal::Num(5)),
+            ("value".to_string(), SortVal::Str("9".into())),
+        ],
+    }
+    .encode();
+    check_resumes_at_the_middle_row(
+        &server,
+        search!(
+            search_variables_impl,
+            apis::variable::SearchVariablesResponse::Status200_TheVariableSearchResult,
+            models::SearchVariablesQueryParams {
+                truncate_values: None
+            }
+        ),
+        &["tenantId", "value"],
+        "variableKey",
+        cursor,
+    )
+    .await;
 }
 
 /// A walked correlated search (#4126) resumes from its pinned position too:

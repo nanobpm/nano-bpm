@@ -6813,9 +6813,6 @@ fn same_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-
     use nanobpmn_engine_core::{
         Command, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
         PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
@@ -6851,6 +6848,48 @@ pub(crate) mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// Makes the OS itself refuse to open a file for reading, without changing
+    /// its contents, until this drops: no permissions on Unix; on Windows, which
+    /// has no file modes, a handle that shares the file with nobody.
+    struct Unreadable {
+        #[cfg(unix)]
+        path: PathBuf,
+        #[cfg(windows)]
+        _exclusive: File,
+    }
+
+    impl Unreadable {
+        /// The raw OS error of the refused open: `EACCES`, or
+        /// `ERROR_SHARING_VIOLATION`.
+        const OS_ERROR: i32 = if cfg!(windows) { 32 } else { 13 };
+
+        #[cfg(unix)]
+        fn new(path: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            Self {
+                path: path.to_path_buf(),
+            }
+        }
+
+        #[cfg(windows)]
+        fn new(path: &Path) -> Self {
+            use std::os::windows::fs::OpenOptionsExt;
+            let exclusive = fs::OpenOptions::new().read(true).share_mode(0).open(path);
+            Self {
+                _exclusive: exclusive.unwrap(),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Unreadable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
+        }
     }
 
     /// A fresh segmented dir adopts and recovers a deploy + instance across a
@@ -8622,15 +8661,14 @@ pub(crate) mod tests {
 
     /// RED/GREEN for the #1065 defect (raised in the #1066 review): a snapshot that is
     /// present but *unreadable by the OS* (e.g. wrong permissions) must fail loud **with
-    /// the underlying OS error kind preserved** — operators need the actionable
-    /// cause (`PermissionDenied`), not a re-mapped `InvalidData` that looks
+    /// the underlying OS error preserved** — operators need the actionable
+    /// cause (e.g. `PermissionDenied`), not a re-mapped `InvalidData` that looks
     /// like schema drift.
-    #[cfg(unix)]
     #[test]
     fn recover_reports_the_os_cause_for_an_unreadable_snapshot() {
         let (dir, _key1, _key2) = compacted_dir_with_two_instances("unreadable-snap");
         let snap = snapshot_file(&dir);
-        fs::set_permissions(&snap, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = Unreadable::new(&snap);
 
         let err = match crate::journal::Journal::open_segmented(&dir) {
             Ok(_) => {
@@ -8639,35 +8677,34 @@ pub(crate) mod tests {
             Err(e) => e,
         };
         assert_eq!(
-            err.kind(),
-            io::ErrorKind::PermissionDenied,
-            "the OS error kind must survive the fail-loud wrapping: {err}"
+            err.raw_os_error(),
+            Some(Unreadable::OS_ERROR),
+            "the OS error must survive the fail-loud wrapping: {err}"
         );
 
-        fs::set_permissions(&snap, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(unreadable);
         let _ = fs::remove_dir_all(&dir);
     }
 
     /// Same guard for the multi-partition snapshot path: a present-but-unreadable
-    /// multi-snapshot must fail loud with the OS error kind preserved.
-    #[cfg(unix)]
+    /// multi-snapshot must fail loud with the OS error preserved.
     #[test]
     fn load_multi_snapshot_reports_the_os_cause_for_an_unreadable_file() {
         let dir = temp_dir("unreadable-msnap");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(MULTI_SNAP_NAME);
         fs::write(&path, b"opaque").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = Unreadable::new(&path);
 
         let err = load_multi_snapshot(&dir)
             .expect_err("an unreadable multi-snapshot must fail loud, not vanish");
         assert_eq!(
-            err.kind(),
-            io::ErrorKind::PermissionDenied,
-            "the OS error kind must survive the fail-loud wrapping: {err}"
+            err.raw_os_error(),
+            Some(Unreadable::OS_ERROR),
+            "the OS error must survive the fail-loud wrapping: {err}"
         );
 
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(unreadable);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -17382,7 +17419,6 @@ pub(crate) mod tests {
     }
 
     /// Every file in `dir` with its contents.
-    #[cfg(unix)]
     fn dir_contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         fs::read_dir(dir)
             .unwrap()
@@ -17395,7 +17431,6 @@ pub(crate) mod tests {
     /// to read to its end is not an unusable one: it may be intact. Recovery
     /// reports the OS error and changes nothing, even with a staged base ready
     /// to be published. Once the file can be read again, recovery succeeds.
-    #[cfg(unix)]
     #[test]
     fn a_failed_checkpoint_read_is_reported_and_changes_nothing() {
         use crate::snapstream::read_fault;
@@ -17453,22 +17488,18 @@ pub(crate) mod tests {
             };
             let before = dir_contents(&dir);
 
-            if opens {
-                read_fault::arm(Some(failing));
-            } else {
-                fs::set_permissions(failing, fs::Permissions::from_mode(0o000)).unwrap();
-            }
+            let unreadable = (!opens).then(|| Unreadable::new(failing));
+            read_fault::arm(opens.then_some(failing.as_path()));
             let booted = boot(&dir, multi);
             read_fault::arm(None);
-            if !opens {
-                fs::set_permissions(failing, fs::Permissions::from_mode(0o600)).unwrap();
-            }
-            let err = booted.expect_err(&case);
-            if opens {
-                assert_eq!(err.raw_os_error(), Some(read_fault::OS_ERROR), "{case}");
+            drop(unreadable);
+            let expected = if opens {
+                read_fault::OS_ERROR
             } else {
-                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{case}");
-            }
+                Unreadable::OS_ERROR
+            };
+            let err = booted.expect_err(&case);
+            assert_eq!(err.raw_os_error(), Some(expected), "{case}: {err}");
             assert!(dir_contents(&dir) == before, "{case}: files changed");
 
             boot(&dir, multi).unwrap_or_else(|e| panic!("{case}: next boot: {e}"));
@@ -17500,7 +17531,6 @@ pub(crate) mod tests {
 
     /// #4610: a boundary file the OS fails to read is not a missing one, which
     /// would make recovery number the events after it from the wrong one.
-    #[cfg(unix)]
     #[test]
     fn a_failed_boundary_read_is_reported() {
         for (multi, name) in [
@@ -17524,9 +17554,15 @@ pub(crate) mod tests {
                 }
             };
             boot().unwrap_or_else(|e| panic!("{name}: readable: {e}"));
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = Unreadable::new(&path);
             let err = boot().expect_err(&name);
-            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{name}");
+            assert_eq!(
+                err.raw_os_error(),
+                Some(Unreadable::OS_ERROR),
+                "{name}: {err}"
+            );
+            drop(unreadable);
+            boot().unwrap_or_else(|e| panic!("{name}: next boot: {e}"));
             let _ = fs::remove_dir_all(&dir);
         }
     }
@@ -17688,6 +17724,10 @@ pub(crate) mod tests {
             }
             let sealed = sealed_paths(&dir);
             assert_eq!(sealed.len(), 3);
+            let head = read_head(&dir.join(HEAD_NAME)).unwrap().unwrap();
+            let starts: Vec<u64> = list_sealed(&dir).unwrap().iter().map(|s| s.0).collect();
+            let ends: Vec<u64> = starts[1..].iter().copied().chain([head]).collect();
+            let bytes: Vec<_> = sealed.iter().map(|p| fs::read(p).unwrap()).collect();
             for path in &sealed[lost.clone()] {
                 fs::remove_file(path).unwrap();
             }
@@ -17699,19 +17739,22 @@ pub(crate) mod tests {
                 "{lost:?}: the hole was skipped"
             );
 
+            let recovers_all = |case: &str| {
+                let engines: std::collections::BTreeMap<u64, Engine> =
+                    recover_multi(&dir, &[0, 1], 2, None)
+                        .unwrap_or_else(|e| panic!("{lost:?}: {case}: {e}"))
+                        .engines
+                        .into_iter()
+                        .collect();
+                for (p, key) in &keys {
+                    assert!(
+                        engines[p].instance(*key).is_some(),
+                        "{lost:?}: {case}: lost {key} of partition {p}"
+                    );
+                }
+            };
             fs::write(&current, &good).unwrap();
-            let engines: std::collections::BTreeMap<u64, Engine> =
-                recover_multi(&dir, &[0, 1], 2, None)
-                    .expect("a checkpoint above the hole")
-                    .engines
-                    .into_iter()
-                    .collect();
-            for (p, key) in &keys {
-                assert!(
-                    engines[p].instance(*key).is_some(),
-                    "{lost:?}: lost {key} of partition {p}"
-                );
-            }
+            recovers_all("a checkpoint above the hole");
 
             // Without the right counts at the hole's end nothing can be placed:
             // they are those of the seal before, or missing.
@@ -17723,6 +17766,7 @@ pub(crate) mod tests {
             let counts = sealed
                 .get(lost.end)
                 .map_or_else(|| dir.join(PPHEAD_NAME), meta);
+            let good_counts = fs::read(&counts).unwrap();
             fs::copy(meta(&sealed[lost.end - 1]), &counts).unwrap();
             for case in ["stale", "missing"] {
                 if case == "missing" {
@@ -17733,6 +17777,26 @@ pub(crate) mod tests {
                     .unwrap_or_else(|| panic!("{lost:?}: {case} counts are refused"));
                 assert!(err.to_string().contains("missing or wrong"), "{err}");
             }
+            fs::write(&counts, good_counts).unwrap();
+
+            // Compaction archives a segment before it removes it. An archive
+            // that ends inside the hole does not fill it.
+            damage(&current, false);
+            for i in 0..lost.end {
+                assert!(
+                    recover_multi(&dir, &[0, 1], 2, None).is_err(),
+                    "{lost:?}: {i} archived segments do not fill the hole"
+                );
+                let source = dir.join("source");
+                fs::write(&source, &bytes[i]).unwrap();
+                archive_cold_segment(&dir, &source, starts[i], ends[i]).unwrap();
+            }
+            recovers_all("the cold archive fills the hole");
+            // The rebuilt state was checkpointed: it no longer needs the archive.
+            for (_, _, path) in list_cold(&dir).unwrap() {
+                fs::remove_file(path).unwrap();
+            }
+            recovers_all("the boot after");
             let _ = fs::remove_dir_all(&dir);
         }
     }

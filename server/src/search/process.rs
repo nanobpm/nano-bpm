@@ -453,12 +453,16 @@ impl ServerImpl {
                     // (#4235), not the row's current one: a boundary row
                     // whose sort value changed since would move the seek
                     // and skip or repeat the rows in between.
-                    let pinned = query::pinned_values(page_request, &sort_keys)
-                        .map(|sort_values| Cursor {
-                            sort_values,
-                            key: key_value(k),
-                        })
-                        .and_then(|c| query::seekable(&PROCESS_INSTANCES, sort.as_slice(), c));
+                    let pinned = query::pinned_values(
+                        page_request,
+                        &sort_keys,
+                        nanobpmn_search::process_instance::process_instance_sort_field,
+                    )
+                    .map(|sort_values| Cursor {
+                        sort_values,
+                        key: key_value(k),
+                    })
+                    .and_then(|c| query::seekable(&PROCESS_INSTANCES, sort.as_slice(), c));
                     if pinned.is_some() {
                         pinned
                     } else {
