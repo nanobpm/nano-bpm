@@ -891,6 +891,9 @@ pub struct Journal {
     disk_pressure: &'static crate::disk_pressure::DiskPressure,
     /// Leader-propose reporting of orphans found under replicated apply (#1447).
     orphans: OrphanReporting,
+    /// Recent instance ends of a replicated partition no exporter projects
+    /// here (#4716): the source of an awaited completion on such a member.
+    ended: Arc<crate::ended_watch::EndedInstances>,
     /// Off-heap rows a streaming capture already proved present (#3579), so the
     /// next capture peeks only new rows instead of the whole backlog.
     offheap_validated: OffheapValidated,
@@ -2155,6 +2158,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2213,6 +2217,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2344,6 +2349,10 @@ impl Journal {
         }
         self.engine = Engine::from_snapshot(snapshot);
         self.projection_ledger = None;
+        let instances = &self.engine.state().instances;
+        // The rest were projected and reaped, or their history was deleted in
+        // the entries this engine skipped: only the read model can tell.
+        self.ended.retain(|key| instances.contains_key(&key));
         self.engine.set_legacy_lenient_completion(legacy);
         self.engine
             .set_enforcement_policy_fence_inline(self.enforcement_policy_fence_inline);
@@ -2611,6 +2620,10 @@ impl Journal {
         // replay; only the pre-cutover legacy host flag is re-applied.
         self.engine = engine;
         self.projection_ledger = None;
+        let instances = &self.engine.state().instances;
+        // The rest were projected and reaped, or their history was deleted in
+        // the entries this engine skipped: only the read model can tell.
+        self.ended.retain(|key| instances.contains_key(&key));
         self.engine
             .set_legacy_lenient_completion(self.legacy_lenient_completion);
         self.engine
@@ -2717,6 +2730,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2784,6 +2798,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2859,6 +2874,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -2928,6 +2944,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            ended: Default::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
@@ -5024,6 +5041,7 @@ impl Journal {
     pub fn acknowledge_backfill(&mut self) {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
         self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
+        self.ended.all_projected();
     }
 
     /// The projection ledger (#4517), seeded at applied index `index` from the
@@ -5120,6 +5138,7 @@ impl Journal {
     /// replica actor). Returns how many were reaped.
     fn forget_reaped(&mut self, reaped: Vec<Key>) -> usize {
         let n = reaped.len();
+        self.ended.projected(&reaped);
         // A reaped instance is no longer resident, so it no longer awaits
         // projection here (#4517); dropping it keeps the ledger pruned without
         // a full scan per tick.
@@ -5797,6 +5816,39 @@ impl Journal {
     /// their events instead of journaling them.
     pub fn begin_raft_entry(&mut self) {
         self.raft_entry = Some((Vec::new(), Vec::new()));
+        // Per entry, so neither a snapshot install (a new engine) nor an
+        // exporter attached or detached later can leave the flag stale.
+        self.engine.set_track_ended_vars(!self.has_exporter());
+    }
+
+    /// The recent instance ends of this partition (#4716), shared with whoever
+    /// must [`hold`](crate::ended_watch::EndedInstances::hold) them.
+    pub fn ended_instances(&self) -> &Arc<crate::ended_watch::EndedInstances> {
+        &self.ended
+    }
+
+    /// Watches for the end of `instance_key` (#4716). Resolves at once when it
+    /// already ended: with its final variables while its end is recent, else
+    /// from the terminal shell, without them. Runs on the engine actor, so no
+    /// end can fall between the check and the registration.
+    pub fn watch_ended(&self, instance_key: Key) -> crate::ended_watch::EndedWatch {
+        let shell = self
+            .engine
+            .state()
+            .instances
+            .get(&instance_key)
+            .and_then(|i| match i.state {
+                ProcessInstanceState::Completed => Some(true),
+                ProcessInstanceState::Terminated => Some(false),
+                _ => None,
+            });
+        let mut watch = crate::ended_watch::EndedInstances::watch(&self.ended, instance_key, shell);
+        watch.resident = self.engine.instance(instance_key).is_some()
+            || self
+                .cold
+                .as_ref()
+                .is_some_and(|cold| cold.index.contains(instance_key));
+        watch
     }
 
     /// Journals the armed Raft entry as ONE atomic frame (#1405): every
@@ -5849,6 +5901,13 @@ impl Journal {
             self.persist(&events)
                 .map_err(|e| io::Error::other(e.to_string()))?
         };
+        self.ended.record(self.engine.take_ended_vars());
+        // Only an ended instance can be deleted, so a deletion follows its end.
+        for event in events.iter() {
+            if let Event::ProcessInstanceHistoryDeleted { instance_key } = event {
+                self.ended.forget(*instance_key);
+            }
+        }
         self.engine.set_raft_applied(index, raft_state);
         let ledger = self.projection_ledger_at(index);
         ledger.record(
@@ -5930,6 +5989,7 @@ impl Journal {
     pub fn abort_raft_entry(&mut self) {
         self.disarm_capability_envelopes();
         self.raft_entry = None;
+        self.engine.set_track_ended_vars(false);
         self.fenced = true;
     }
 

@@ -585,6 +585,15 @@ pub async fn dispatch(
              group, so the sender leads another lineage (#4105)"
         );
     }
+    if let RaftRpcRequest::InstallSnapshot(r) = &req {
+        let carried: Vec<NodeId> = r.meta.last_membership.membership().voter_ids().collect();
+        if crate::lineage_guard::refuses_snapshot(me, &carried, sender) {
+            anyhow::bail!(
+                "snapshot from node {sender:?} refused: it names node {me} as the only voter, \
+                 so it predates the lineage the sender leads (#4854)"
+            );
+        }
+    }
     Ok(match req {
         RaftRpcRequest::AppendEntries(r) => {
             RaftRpcResponse::AppendEntries(raft.append_entries(r).await?)

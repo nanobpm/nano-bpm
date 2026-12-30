@@ -1847,6 +1847,11 @@ pub struct AdHocSubProcessDef {
     /// The container is serialized only as part of its [`ProcessDefinition`]:
     /// whether it needs the other fences depends on the element graph (#4814).
     pub compensation: bool,
+    /// The `end` execution listeners of a *nested* container (#4862), in
+    /// declaration order. Such a container is pruned from the element graph, so
+    /// its listeners live here. Empty for a container in the graph, whose
+    /// listeners are on its [`Element`].
+    pub end_listeners: Vec<ExecutionListener>,
 }
 
 impl AdHocSubProcessDef {
@@ -1884,15 +1889,16 @@ impl AdHocSubProcessDef {
 /// capability, and only unwrapped while reading. A tool that declares a job
 /// priority (#4663), which such a binary would drop, and an event sub-process
 /// directly inside the container (#4717), which it would never arm, fence the
-/// container in the same derived way. A container that needs no fence keeps the
-/// previous form byte for byte.
+/// container in the same derived way. So do the `end` listeners of a nested
+/// container (#4862), which such a binary would never run. A container that
+/// needs no fence keeps the previous form byte for byte.
 #[cfg(feature = "serde")]
 mod adhoc_wire {
     use std::collections::BTreeSet;
 
     use super::{
         AdHocImplementationType, AdHocInnerFlow, AdHocSubProcessDef, AdHocTool, ElementId,
-        ProcessDefinition,
+        ExecutionListener, ProcessDefinition,
     };
 
     #[derive(serde::Serialize, serde::Deserialize)]
@@ -1906,6 +1912,9 @@ mod adhoc_wire {
         NestedSubProcessTool(Box<ImplType>),
         /// A tool declares a job priority (#4663). Inside the two above.
         PrioritizedTool(Box<ImplType>),
+        /// The container is nested and has `end` listeners (#4862). Inside the
+        /// three above.
+        NestedEndListeners(Box<ImplType>),
         /// An event sub-process sits directly in the container (#4717).
         /// Innermost when another fence applies too.
         EventSubProcessHost(Box<ImplType>),
@@ -1934,6 +1943,7 @@ mod adhoc_wire {
                 Self::Compensating(inner) => (inner.unfence().0, true),
                 Self::NestedSubProcessTool(inner)
                 | Self::PrioritizedTool(inner)
+                | Self::NestedEndListeners(inner)
                 | Self::EventSubProcessHost(inner) => inner.unfence(),
             }
         }
@@ -1962,6 +1972,8 @@ mod adhoc_wire {
         /// read, so such a definition keeps compensating, but never written.
         #[serde(default, skip_serializing)]
         pub compensation: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub end_listeners: Vec<ExecutionListener>,
     }
 
     /// The persisted form of `process`'s containers.
@@ -2002,10 +2014,14 @@ mod adhoc_wire {
                 tools,
                 inner_flows,
                 compensation,
+                end_listeners,
             } = def;
             let mut impl_type = ImplType::plain(impl_type);
             if hosts_event_subprocess {
                 impl_type = ImplType::EventSubProcessHost(Box::new(impl_type));
+            }
+            if !end_listeners.is_empty() {
+                impl_type = ImplType::NestedEndListeners(Box::new(impl_type));
             }
             if prioritized_tool {
                 impl_type = ImplType::PrioritizedTool(Box::new(impl_type));
@@ -2027,6 +2043,7 @@ mod adhoc_wire {
                 tools,
                 inner_flows,
                 compensation,
+                end_listeners,
             }
         }
     }
@@ -2044,6 +2061,7 @@ mod adhoc_wire {
                 tools,
                 inner_flows,
                 compensation,
+                end_listeners,
             } = def;
             let (impl_type, fenced) = impl_type.unfence();
             let compensation = compensation || fenced;
@@ -2058,6 +2076,7 @@ mod adhoc_wire {
                 tools,
                 inner_flows,
                 compensation,
+                end_listeners,
             }
         }
     }

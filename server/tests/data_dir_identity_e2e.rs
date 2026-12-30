@@ -61,8 +61,10 @@ fn a_node_with_another_members_data_directory_refuses_to_start() {
     let mut c = Cluster::new::<3>(3, &[("NANOBPMN_REPLICATION", "quorum".to_string())]);
     let file = c.members[1].data.join("node-identity.json");
     c.start(1);
-    wait_for("the identity file", Duration::from_secs(60), || {
-        file.exists()
+    // A first start writes the file twice: `layoutFile` turns true once the layout
+    // file exists. Stopped in between, the next start would complete it.
+    wait_for("the complete identity", Duration::from_secs(60), || {
+        file.exists() && c.identity(1)["layoutFile"] == true
     });
     c.stop(1);
     let identity = c.identity(1);

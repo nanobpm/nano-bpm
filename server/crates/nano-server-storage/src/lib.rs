@@ -21,6 +21,7 @@ pub mod coldspill;
 pub mod digest;
 pub mod disk_pressure;
 pub mod durable_fs;
+pub mod ended_watch;
 pub mod handover;
 pub mod history_archive;
 pub mod history_archive_s3;

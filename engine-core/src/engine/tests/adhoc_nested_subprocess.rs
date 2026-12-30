@@ -458,6 +458,10 @@ fn every_model_capability_is_fenced_in_the_stored_form() {
             ),
             JOB_PRIORITY_CAPABILITY => (super::job_priority::prioritized_tool(), "PrioritizedTool"),
             NESTED_ADHOC_SUBPROCESS_CAPABILITY => (nested("p"), "NestedSubProcessTool"),
+            NESTED_ADHOC_END_LISTENERS_CAPABILITY => (
+                super::adhoc_nested_end_listeners::nested(),
+                "NestedEndListeners",
+            ),
             other => panic!("`{other}` needs a fence in the stored form (#4814)"),
         };
         assert_eq!(def.required_model_capabilities(), [*cap]);

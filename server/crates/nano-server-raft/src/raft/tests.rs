@@ -12253,6 +12253,21 @@ fn adhoc_event_subprocess_process() -> nanobpmn_engine_core::ProcessDefinition {
     .remove(0)
 }
 
+/// An ad-hoc container with an `end` listener, nested in another one (#4862).
+fn nested_adhoc_end_listener_process() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:adHocSubProcess id="in"><bpmn:extensionElements><zeebe:executionListeners>
+        <zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners></bpmn:extensionElements>
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask></bpmn:adHocSubProcess>
+        </bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#,
+    )
+    .unwrap()
+    .remove(0)
+}
+
 /// #4663: an entry carrying an ad-hoc tool's job priority is stamped from its
 /// first build, so an unstamped one is refused, unlike the #4730 shapes.
 #[test]
@@ -12268,19 +12283,34 @@ fn a_prioritised_adhoc_tool_is_stamped_and_never_accepted_unstamped() {
     }
 }
 
-/// #4717: an entry carrying an event sub-process inside an ad-hoc container is
-/// stamped past the nested-tool version, whole and as fragments, and only that
-/// stamp is accepted: this shape was stamped from its first build, so there is
-/// no unstamped legacy form.
+/// #4717, #4862: an entry carrying an event sub-process inside an ad-hoc
+/// container, or a nested container with `end` listeners, is stamped with its
+/// own version, whole and as fragments, and only that stamp is accepted: these
+/// shapes were stamped from their first build, so there is no unstamped legacy
+/// form.
 #[test]
 fn adhoc_event_subprocess_entries_are_stamped_and_accept_no_other_stamp() {
-    let version = CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS;
+    assert_only_stamp_accepted(
+        adhoc_event_subprocess_process(),
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS,
+    );
+}
+
+#[test]
+fn nested_adhoc_end_listener_entries_are_stamped_and_accept_no_other_stamp() {
+    assert_only_stamp_accepted(
+        nested_adhoc_end_listener_process(),
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS,
+    );
+}
+
+fn assert_only_stamp_accepted(process: nanobpmn_engine_core::ProcessDefinition, version: u32) {
     let current = format!(r#","cluster_version":{version}"#);
     assert_eq!(
         current.len() as u64,
         MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
     );
-    for command in commands_carrying(adhoc_event_subprocess_process()) {
+    for command in commands_carrying(process) {
         let json = serde_json::to_string(&ReplicatedCommand::new(command.clone(), 1)).unwrap();
         assert_eq!(json.matches(&current).count(), 1, "{json}");
         let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
@@ -12420,7 +12450,11 @@ fn fanout_cluster_version_is_single_sourced() {
     );
     assert_eq!(
         SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS
+    );
+    assert_eq!(
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS,
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS + 1
     );
     assert_eq!(
         CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS,
@@ -14443,6 +14477,84 @@ async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
     let after = part.raft.metrics().borrow().clone();
     assert_eq!(after.current_leader, Some(0));
     assert_eq!(after.vote.leader_id().term, own_term);
+    part.raft.shutdown().await.ok();
+}
+
+/// #4854: the previous leader restarts as an empty receiver, and the new
+/// leader's newest snapshot still names it as the only voter. Installed, it
+/// would make the receiver elect itself beside the leader and refuse it.
+#[tokio::test]
+async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
+    use openraft::{CommittedLeaderId, LogId, SnapshotMeta, StoredMembership, Vote};
+
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_member(
+        2,
+        0,
+        engine,
+        Arc::new(crate::raft_net::NullTransport),
+        None,
+    )
+    .await
+    .expect("empty receiver");
+    let snapshot_naming = |voter: u64| {
+        let log_id = LogId::new(CommittedLeaderId::new(1, 2), 1);
+        let voters = std::collections::BTreeSet::from([voter]);
+        crate::raft_net::RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
+            vote: Vote::new_committed(2, 1),
+            meta: SnapshotMeta {
+                last_log_id: Some(log_id),
+                last_membership: StoredMembership::new(
+                    Some(log_id),
+                    openraft::Membership::new(vec![voters], ()),
+                ),
+                snapshot_id: format!("names-{voter}"),
+            },
+            offset: 0,
+            data: vec![0],
+            done: false,
+        })
+    };
+    let refused = crate::raft_net::dispatch(&part.raft, snapshot_naming(2)).await;
+    assert!(
+        refused.is_err_and(|e| e.to_string().contains("only voter")),
+        "a snapshot from before the hand-off is refused"
+    );
+    crate::raft_net::dispatch(&part.raft, snapshot_naming(1))
+        .await
+        .expect("a snapshot of the sender's own lineage is accepted");
+    part.raft.shutdown().await.ok();
+}
+
+/// #4854 review: the recovery supervisor refreshes snapshots partition by
+/// partition, so one stalled core must not keep it from the next partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshing_a_snapshot_behind_a_stalled_core_is_bounded() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_member(
+        2,
+        0,
+        engine,
+        Arc::new(crate::raft_net::NullTransport),
+        None,
+    )
+    .await
+    .expect("member");
+    let (resume, stalled) = std::sync::mpsc::channel::<()>();
+    let (entered, core_stalled) = tokio::sync::oneshot::channel();
+    part.raft.external_request(move |_| {
+        entered.send(()).ok();
+        stalled.recv().ok();
+    });
+    core_stalled.await.expect("the core is stalled");
+    let refreshed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        part.refresh_superseded_snapshot(std::time::Duration::from_millis(50)),
+    )
+    .await;
+    // Before the assertion, so a failure does not leave the core blocked.
+    resume.send(()).expect("the core still waits");
+    refreshed.expect("the refresh gives up within its budget");
     part.raft.shutdown().await.ok();
 }
 

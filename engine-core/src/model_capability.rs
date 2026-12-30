@@ -44,6 +44,7 @@ pub const MODEL_CAPABILITIES: &[&str] = &[
     ADHOC_COMPENSATION_CAPABILITY,
     ADHOC_EVENT_SUBPROCESS_CAPABILITY,
     NESTED_ADHOC_SUBPROCESS_CAPABILITY,
+    NESTED_ADHOC_END_LISTENERS_CAPABILITY,
 ];
 
 /// The capability a peer must advertise to decode `ElementKind::ReceiveTask`
@@ -72,6 +73,10 @@ pub const ADHOC_EVENT_SUBPROCESS_CAPABILITY: &str = "adhoc-event-subprocess-v1";
 /// older peer decodes the shape but takes the tool's flow scope to be the outer
 /// container, so it would plan a modification or migration of it differently.
 pub const NESTED_ADHOC_SUBPROCESS_CAPABILITY: &str = "adhoc-nested-subprocess-v1";
+
+/// `end` execution listeners on a *nested* ad-hoc container (#4862): an older
+/// peer completes the container without running them.
+pub const NESTED_ADHOC_END_LISTENERS_CAPABILITY: &str = "adhoc-nested-end-listeners-v1";
 
 /// The requirement a model capability this build does not know resolves to
 /// ([`resolve_model_capability`]). No peer ever advertises it, so a record
@@ -187,6 +192,10 @@ pub(crate) fn adhoc_container_capabilities(
         (
             def.has_nested_subprocess_tool(container),
             NESTED_ADHOC_SUBPROCESS_CAPABILITY,
+        ),
+        (
+            !container.end_listeners.is_empty(),
+            NESTED_ADHOC_END_LISTENERS_CAPABILITY,
         ),
     ]
     .into_iter()
@@ -425,7 +434,8 @@ mod tests {
                 JOB_PRIORITY_CAPABILITY,
                 ADHOC_COMPENSATION_CAPABILITY,
                 ADHOC_EVENT_SUBPROCESS_CAPABILITY,
-                NESTED_ADHOC_SUBPROCESS_CAPABILITY
+                NESTED_ADHOC_SUBPROCESS_CAPABILITY,
+                NESTED_ADHOC_END_LISTENERS_CAPABILITY
             ]
         );
         assert!(def(true).required_model_capabilities().is_empty());
