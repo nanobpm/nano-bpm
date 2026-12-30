@@ -324,7 +324,8 @@ promoted survivor's log was in memory only. Both lost replicated work.
   covers everything committed before. Until it holds everything up to there, it does
   not lead while a replica is silent, unless a peer that answers did complete its copy
   of the same lineage. Once complete it stays so until the next restart or lineage,
-  however far it falls behind later, so an ordinary failover is not delayed. The
+  however far it falls behind later, so an ordinary failover is not delayed; only a
+  member that stopped before it applied that much counts as partial again. The
   position travels in every AppendEntries, so a leader on an older release announces
   it too. The `ReplicaLineage` report says `caught_up`; a peer on an older release
   does not, and then vouches for nothing. Such a peer also still leads from a partial

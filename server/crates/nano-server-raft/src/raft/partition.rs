@@ -1153,19 +1153,17 @@ impl RaftPartition {
     ///
     /// With it, how far this member's first copy got (#4878): `None` once it
     /// held everything its leader had committed when it joined, or led the
-    /// group itself. Never forgotten for this member; a restart or another
-    /// lineage hosts a new one.
+    /// group itself. Never forgotten for this member, unless it stopped before
+    /// it applied that much; a restart or another lineage hosts a new one.
     pub async fn received_copy(
         &self,
         budget: std::time::Duration,
     ) -> anyhow::Result<(Option<openraft::LogId<NodeId>>, Option<PartialCopy>)> {
         let (last, _) = self.received(budget).await?;
-        self.first_copy.holds(
-            self.is_recovering(),
-            super::first_copy::entries_through(last),
-        );
+        let entries = super::first_copy::entries_through(last);
+        self.first_copy.holds(self.is_recovering(), entries);
         let leader = self.raft.metrics().borrow().vote.leader_id().node_id;
-        Ok((last, self.first_copy.partial(leader)))
+        Ok((last, self.first_copy.partial(leader, entries)))
     }
 
     /// [`received_copy`](Self::received_copy), and the vote of the leader

@@ -14764,6 +14764,74 @@ async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
     leader.raft.shutdown().await.ok();
 }
 
+/// #4878: a member that received all of its first copy but stopped before it
+/// applied it holds only what it applied, so its copy is partial again.
+#[tokio::test]
+async fn a_member_stopped_before_it_applied_its_first_copy_holds_part_of_it() {
+    use openraft::raft::AppendEntriesRequest;
+    use openraft::{CommittedLeaderId, LogId, Membership, Vote};
+
+    use crate::raft_net::{RaftRpcRequest, dispatch};
+
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+    let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
+    let entry = |index: u64| Entry::<RaftConfig> {
+        log_id: lid(index),
+        payload: match index {
+            0 => EntryPayload::Membership(Membership::new(vec![BTreeSet::from([0])], None)),
+            _ => EntryPayload::Blank,
+        },
+    };
+    // It receives 100 entries and applies `applied` of them before it stops.
+    for (applied, partial_of) in [(50, Some(100)), (100, None)] {
+        let part = RaftPartition::bootstrap_member(
+            1,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            Arc::new(NullTransport),
+            None,
+        )
+        .await
+        .expect("empty receiver");
+        // Node 0 announces 100 committed entries with the first `applied`; the
+        // rest arrives without a commit position, so it is not applied.
+        for (from, to, commit) in [(0, applied, Some(lid(99))), (applied, 100, None)] {
+            let req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: (from > 0).then(|| lid(from - 1)),
+                entries: (from..to).map(entry).collect(),
+                leader_commit: commit,
+            });
+            let announced = RaftPartition::leader_commit_of(&req);
+            let resp = dispatch(&part.raft, req).await.expect("accepted");
+            part.observe_leader_commit(announced, &resp);
+        }
+        part.raft
+            .wait(Some(BUDGET))
+            .metrics(|m| m.last_applied == Some(lid(applied - 1)), "applied")
+            .await
+            .expect("applied");
+        assert_eq!(
+            part.received_copy(BUDGET).await.expect("the core answers"),
+            (Some(lid(99)), None),
+            "a running member can still apply what it received"
+        );
+
+        part.raft.shutdown().await.expect("stops");
+        assert_eq!(
+            part.received_copy(BUDGET).await.expect("it stopped"),
+            (
+                Some(lid(applied - 1)),
+                partial_of.map(|of| PartialCopy {
+                    of: Some(of),
+                    from: 0
+                })
+            ),
+            "a stopped member holds what it applied"
+        );
+    }
+}
+
 /// #4854 review: the recovery supervisor refreshes snapshots partition by
 /// partition, so one stalled core must not keep it from the next partition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

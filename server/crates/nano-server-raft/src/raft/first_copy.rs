@@ -64,11 +64,15 @@ impl FirstCopy {
         }
     }
 
-    pub(super) fn partial(&self, from: u64) -> Option<PartialCopy> {
-        (!self.complete.load(Ordering::SeqCst)).then(|| PartialCopy {
-            of: self.target.get().copied(),
-            from,
-        })
+    /// How far the copy got, for a member that can still use `entries` log
+    /// entries; `None`: it is complete. A member that stopped before it applied
+    /// all it received can use fewer than it held, so having been complete once
+    /// is not enough: the copy must still reach the target.
+    pub(super) fn partial(&self, from: u64, entries: u64) -> Option<PartialCopy> {
+        let of = self.target.get().copied();
+        let whole =
+            self.complete.load(Ordering::SeqCst) && of.is_none_or(|target| entries >= target);
+        (!whole).then_some(PartialCopy { of, from })
     }
 }
 
@@ -89,19 +93,26 @@ mod tests {
     fn a_copy_is_complete_at_the_first_position_the_leader_announced() {
         let copy = FirstCopy::default();
         copy.holds(false, 1_000);
-        assert_eq!(copy.partial(7), Some(PartialCopy { of: None, from: 7 }));
+        assert_eq!(
+            copy.partial(7, 1_000),
+            Some(PartialCopy { of: None, from: 7 })
+        );
         copy.announced(commit(100, true));
         // Later commits do not move it: under load a follower is always behind.
         copy.announced(commit(500, true));
         copy.holds(false, 99);
-        assert_eq!(copy.partial(7).and_then(|p| p.of), Some(100));
+        assert_eq!(copy.partial(7, 99).and_then(|p| p.of), Some(100));
         copy.holds(true, 100);
-        assert!(copy.partial(7).is_some(), "the snapshot is still due");
+        assert!(copy.partial(7, 100).is_some(), "the snapshot is still due");
         copy.holds(false, 100);
-        assert_eq!(copy.partial(7), None);
+        assert_eq!(copy.partial(7, 100), None);
         copy.announced(commit(900, true));
-        copy.holds(false, 1);
-        assert_eq!(copy.partial(7), None, "caught up once is enough");
+        assert_eq!(copy.partial(7, 100), None, "caught up once is enough");
+        assert_eq!(
+            copy.partial(7, 99).and_then(|p| p.of),
+            Some(100),
+            "it can no longer use all it received"
+        );
     }
 
     #[test]
@@ -109,9 +120,9 @@ mod tests {
         let copy = FirstCopy::default();
         copy.announced(commit(3, false));
         copy.holds(false, 3);
-        assert_eq!(copy.partial(0).map(|p| p.of), Some(None));
+        assert_eq!(copy.partial(0, 3).map(|p| p.of), Some(None));
         copy.announced(commit(100, true));
-        assert_eq!(copy.partial(0).and_then(|p| p.of), Some(100));
+        assert_eq!(copy.partial(0, 3).and_then(|p| p.of), Some(100));
     }
 
     #[test]
@@ -121,21 +132,21 @@ mod tests {
         copy.holds(false, 50);
         copy.announced(commit(120, true));
         assert_eq!(
-            copy.partial(2),
+            copy.partial(2, 50),
             Some(PartialCopy {
                 of: Some(100),
                 from: 2
             })
         );
         copy.holds(false, 100);
-        assert_eq!(copy.partial(2), None);
+        assert_eq!(copy.partial(2, 100), None);
     }
 
     #[test]
     fn a_member_that_led_has_nothing_to_copy() {
         let copy = FirstCopy::default();
         copy.led();
-        assert_eq!(copy.partial(0), None);
+        assert_eq!(copy.partial(0, 0), None);
     }
 
     #[test]
@@ -143,8 +154,8 @@ mod tests {
         let copy = FirstCopy::default();
         copy.announced(commit(100, true));
         copy.led();
-        assert_eq!(copy.partial(1).and_then(|p| p.of), Some(100));
+        assert_eq!(copy.partial(1, 0).and_then(|p| p.of), Some(100));
         copy.holds(false, 100);
-        assert_eq!(copy.partial(1), None);
+        assert_eq!(copy.partial(1, 100), None);
     }
 }
