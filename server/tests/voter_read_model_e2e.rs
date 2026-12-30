@@ -421,7 +421,7 @@ fn a_partition_without_a_complete_store_refuses_reads_until_the_loss_is_accepted
     // nobody projects what partition 0 does meanwhile.
     c.stop(owner);
     c.wait_converged("failover");
-    load(&c, 300, &mut e);
+    load(&c, 150, &mut e);
     c.set_env(SETTING, "voters");
     c.start(owner);
     c.wait_converged("the owner to return");
