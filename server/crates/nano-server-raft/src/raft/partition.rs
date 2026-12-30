@@ -1311,7 +1311,8 @@ impl RaftPartition {
     /// [`Batcher`], so a flood of concurrent proposes coalesces into batched
     /// entries; a lone proposer forms a batch of one.
     pub async fn propose(&self, command: Command, now: u64) -> anyhow::Result<Vec<Event>> {
-        Ok(self.propose_result_ref(command, now, None).await?.events)
+        let item = self.propose_result_ref(command, now, None).await?;
+        Ok(Arc::unwrap_or_clone(item.events))
     }
 
     /// Whether the batcher would stamp the disk-pressure start-admission

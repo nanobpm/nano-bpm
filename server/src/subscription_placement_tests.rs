@@ -4928,8 +4928,8 @@ fn only_keyed_routed_commands_are_observation_bounded() {
 /// #1582: the observer of a detached proposal never sees routable
 /// follow-ups — the proposer task alone routes them, so a result that
 /// races the observer's timeout cannot drop them nor route them twice.
-#[test]
-fn observed_proposal_result_excludes_routable_follow_ups() {
+#[tokio::test]
+async fn observed_proposal_result_excludes_routable_follow_ups() {
     let opening = Event::MessageSubscriptionOpening {
         start_message_key: None,
         subscription_key: 1,
@@ -4948,13 +4948,15 @@ fn observed_proposal_result_excludes_routable_follow_ups() {
     };
     assert!(ServerImpl::is_routable_event(&opening));
     let item = crate::raft::ReplicatedItem {
-        events: vec![opening, other.clone()],
+        events: Arc::new(vec![opening, other.clone()]),
         error: None,
         error_title: None,
         deployment: None,
     };
-    let stripped = ServerImpl::strip_routable(Ok(item)).expect("ok preserved");
-    assert_eq!(stripped.events, vec![other]);
+    let stripped = ServerImpl::strip_routable(Ok(item))
+        .await
+        .expect("ok preserved");
+    assert_eq!(*stripped.events, vec![other]);
 }
 
 /// #1582: transient non-delivery (5xx, the 503 leader race, transport

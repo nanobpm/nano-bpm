@@ -102,6 +102,7 @@ mod caller_gate;
 mod capability_activation;
 mod command;
 mod digest_ledger;
+mod event_disposal;
 mod halt;
 mod inbound;
 mod install;

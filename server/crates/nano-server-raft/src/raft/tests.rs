@@ -10,6 +10,8 @@ mod identity_replication;
 mod install_power_loss;
 /// #4711: leadership survives a large command's own log append.
 mod large_append;
+#[cfg(not(target_env = "msvc"))]
+mod large_events;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
 
@@ -5255,7 +5257,7 @@ async fn budget_semantics_stamp_yields_identical_events_on_every_replica() {
             out.push(Some(
                 applied
                     .into_iter()
-                    .flat_map(|r| r.items.into_iter().map(|i| i.events))
+                    .flat_map(|r| r.items.into_iter().map(|i| Arc::unwrap_or_clone(i.events)))
                     .collect(),
             ));
         }

@@ -1746,6 +1746,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tikv-jemalloc-ctl",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",

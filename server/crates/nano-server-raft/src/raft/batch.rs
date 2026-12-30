@@ -205,7 +205,10 @@ impl ReplicatedBatch {
 /// so replicas stay in lockstep; only the leader surfaces the rejection.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReplicatedItem {
-    pub events: Vec<Event>,
+    /// Shared with the apply, never deep-copied: the copy of an oversized
+    /// command's events took seconds of an async worker on EVERY replica, and
+    /// a follower only discards it (#4789).
+    pub events: Arc<Vec<Event>>,
     #[serde(default)]
     pub error: Option<(u16, String)>,
     /// The rejection class of `error` (its ProblemDetail title, e.g.
@@ -332,7 +335,7 @@ pub fn engine_error_status_for(kind: &str, e: &nanobpmn_engine_core::EngineError
 pub fn rejected_item(kind: &str, e: &nanobpmn_engine_core::EngineError) -> ReplicatedItem {
     let p = e.problem_for(kind);
     ReplicatedItem {
-        events: Vec::new(),
+        events: Arc::default(),
         error: Some((p.status, p.detail)),
         error_title: Some(p.kind.title().to_string()),
         deployment: None,

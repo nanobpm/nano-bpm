@@ -14765,25 +14765,40 @@ impl ServerImpl {
         }
     }
 
+    /// The events of a proposal result, owned. An oversized command's are still
+    /// shared with their disposer, so they are copied, off the async worker
+    /// (#4789).
+    async fn owned_events(events: Arc<Vec<Event>>) -> Vec<Event> {
+        match Arc::try_unwrap(events) {
+            Ok(events) => events,
+            Err(shared) => tokio::task::spawn_blocking(move || shared.to_vec())
+                .await
+                .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())),
+        }
+    }
+
     /// Removes the routable follow-ups from a proposal result whose detached
     /// proposer owns their routing (#1582), so the observer never re-routes them.
-    fn strip_routable(
+    async fn strip_routable(
         result: Result<crate::raft::ReplicatedItem, crate::raft::ProposeError>,
     ) -> Result<crate::raft::ReplicatedItem, crate::raft::ProposeError> {
-        result.map(|mut item| {
-            item.events.retain(|e| !Self::is_routable_event(e));
-            item
-        })
+        let mut item = result?;
+        if item.events.iter().any(Self::is_routable_event) {
+            let mut events = Self::owned_events(item.events).await;
+            events.retain(|e| !Self::is_routable_event(e));
+            item.events = Arc::new(events);
+        }
+        Ok(item)
     }
 
     /// Classifies a Raft proposal result into a [`RoutedApply`].
-    fn classify_proposal(
+    async fn classify_proposal(
         result: Result<crate::raft::ReplicatedItem, crate::raft::ProposeError>,
     ) -> RoutedApply {
         match result {
             Ok(item) => match item.error {
                 Some((status, message)) => RoutedApply::Failed(status, message),
-                None => RoutedApply::Applied(item.events),
+                None => RoutedApply::Applied(Self::owned_events(item.events).await),
             },
             Err(crate::raft::ProposeError::Leader) => RoutedApply::NotHere,
             Err(other) => RoutedApply::Failed(other.status(), other.to_string()),
@@ -14845,7 +14860,8 @@ impl ServerImpl {
                 return Self::classify_proposal(
                     part.propose_result_ref(command, now_millis(), operation_reference)
                         .await,
-                );
+                )
+                .await;
             }
             // Exactly ONE routing owner for the produced follow-ups: the
             // detached task ALWAYS routes them itself, whether or not the
@@ -14883,7 +14899,7 @@ impl ServerImpl {
                     Ok(item) if item.error.is_none() => Self::routable_events(&item.events),
                     _ => Vec::new(),
                 };
-                let _ = tx.send(Self::strip_routable(result));
+                let _ = tx.send(Self::strip_routable(result).await);
                 if !follow_ups.is_empty() {
                     server
                         .route_late_follow_ups(follow_ups, operation_reference)
@@ -14894,7 +14910,7 @@ impl ServerImpl {
             });
             return match tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, rx).await {
                 Ok(Ok(result)) => {
-                    let applied = Self::classify_proposal(result);
+                    let applied = Self::classify_proposal(result).await;
                     if wants_barrier && matches!(applied, RoutedApply::Applied(_)) {
                         Self::await_routing_barrier(target, done_rx).await;
                     }
@@ -18766,7 +18782,7 @@ impl ServerImpl {
         if let Some((status, message)) = response.error {
             return Err(Other((status, message)));
         }
-        Ok(Arc::new(response.events))
+        Ok(response.events)
     }
 
     /// [`apply_create_command`](Self::apply_create_command) followed by the
@@ -33669,7 +33685,7 @@ impl ServerImpl {
         self.spawn_routing_if_needed(&response.events, operation_reference);
         self.observe_job_sojourn(&response.events, now_millis());
         self.record_adhoc_events(&response.events);
-        Ok((Arc::new(response.events), response.deployment))
+        Ok((response.events, response.deployment))
     }
 
     async fn job_worker_metadata(&self, job_key: Key) -> Option<(String, Option<String>)> {
