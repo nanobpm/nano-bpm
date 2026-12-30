@@ -3817,7 +3817,7 @@ fn a_rehearsal_may_take_longer_than_a_test() {
     let attach = std::panic::AssertUnwindSafe(|| pair.attach_within(Duration::ZERO));
     let why = std::panic::catch_unwind(attach).unwrap_err();
     let why = why.downcast_ref::<String>().unwrap();
-    assert!(why.contains("did not end within 0ns"), "{why}");
+    assert!(why.contains("not done within 0ns"), "{why}");
 }
 
 /// Manual large-data mode: rehearses a move on a copy of a real data
