@@ -1148,6 +1148,7 @@ impl ServerImpl {
     /// copy whose vote is another node's cannot. Fails when a peer's promotion
     /// suspended the core meanwhile (#4312): the copy is of an abandoned
     /// lineage, so this node neither leads it nor takes the partition over.
+    /// Fails too when the core stopped: what it holds is unknown then.
     /// Called with the partition's rebuild lock held.
     async fn host_local_lineage(&self, p: u64, local: LocalLineage) -> anyhow::Result<bool> {
         let me = u64::from(self.engine.topology().node_id);
@@ -1200,9 +1201,12 @@ impl ServerImpl {
         if local.kind == LocalKind::Stamped {
             locked(&self.lineage.stamped).insert(p, local.history.epoch);
         }
-        if !crate::promoted_lineage_server::is_live_sole_voter(&part, me) {
-            // An announcement may have suspended it since.
-            not_suspended()?;
+        // From the core, not from its metrics: it answers `initialize` before
+        // it publishes them, so they may still name no voter (#5007).
+        let voters = part.effective_voter_ids().await;
+        // An announcement may have suspended, and so stopped, it since.
+        not_suspended()?;
+        if voters? != [me] {
             return Ok(false);
         }
         tracing::info!(

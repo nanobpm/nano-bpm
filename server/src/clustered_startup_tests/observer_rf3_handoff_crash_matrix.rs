@@ -796,6 +796,40 @@ fn both_peers_empty(p: u64) -> LineageView {
         .with_report(2, empty())
 }
 
+/// #5007: the first boot of an owned partition forms its group and leads it,
+/// without a promotion over it. The Raft core answers `initialize` before it
+/// publishes its metrics; on this one-thread runtime it then waits for the
+/// append of its first leader entry, so the gate runs on while the metrics
+/// still name no voter. Red before the fix: the gate read them, took the
+/// partition over and claimed an epoch.
+#[tokio::test(flavor = "current_thread")]
+async fn a_first_boot_does_not_take_over_the_group_it_forms() {
+    let mut node = unbooted_voter();
+    node.replication_mode = ReplicationMode::LeaderDurable;
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(&node, root.path());
+    let p = node.engine.topology().local_partitions()[0];
+    node.read_lineages_at_boot(|_| false).await;
+    node.settle_lineage_peers();
+    assert!(node.lineage_held(p), "precondition: the gate decides");
+
+    let view = both_peers_empty(p);
+    assert_eq!(
+        node.resolve_lineage(p, &view).await,
+        Some(crate::lineage_gate::LineageVerdict::Lead)
+    );
+    assert!(!node.lineage_held(p), "{}", node.held_lineage_debug());
+    let claimed = node
+        .promotion_epoch
+        .lock()
+        .expect("register")
+        .get(&p)
+        .copied();
+    assert_eq!(claimed, None, "it promoted itself over its own new group");
+    assert!(eventually(|| node.i_lead_raft(p)).await, "it leads");
+    shutdown_cluster(std::slice::from_ref(&node), Vec::new()).await;
+}
+
 /// #4773 review: the first read of an owned partition's disk fails. The
 /// recovery tick reads it again, so the partition leads from its own data once
 /// the disk works, without a restart or an announcement.
