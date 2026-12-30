@@ -101,6 +101,7 @@ mod batcher;
 mod caller_gate;
 mod capability_activation;
 mod command;
+mod debug_stall;
 mod digest_ledger;
 mod first_copy;
 mod halt;
@@ -122,6 +123,7 @@ pub use capability_activation::{
     is_latchable,
 };
 pub use command::*;
+pub use debug_stall::{DEBUG_CORE_RELEASED_LINE, DEBUG_CORE_STALLED_LINE, DEBUG_STALL_CORE_ENV};
 pub use digest_ledger::*;
 pub use first_copy::{LeaderCommit, PartialCopy};
 #[cfg(any(test, feature = "test-hooks"))]

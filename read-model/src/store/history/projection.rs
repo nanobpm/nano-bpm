@@ -52,8 +52,9 @@ pub(in crate::store) struct SplitBatch<'a> {
 /// Where an instance is that is not hot.
 enum Held {
     Yes(HeldUnit),
-    /// Only as a copy that its own or an ancestor's deletion hides.
-    Deleted,
+    /// Only as a copy that its own or an ancestor's deletion hides. Has the
+    /// ancestors.
+    Deleted(Vec<Key>),
     No,
     Unreadable(HistoryError),
 }
@@ -128,6 +129,39 @@ impl<'a> SplitBatch<'a> {
         }
     }
 
+    /// Records the deletion of the descendants of `key` in the history, whose
+    /// lineage is only there. The removal pass does it for those in a file that
+    /// cannot be read now.
+    fn tombstone_descendants(
+        &self,
+        conn: &Connection,
+        key: Key,
+        now_ms: u64,
+    ) -> Result<(), HistoryError> {
+        let own = hot::ownership_in_batch(conn, None)?;
+        for s in &own.segments {
+            let view = match self.split.store.view(&own, Scope::Segment(s.id)) {
+                Ok(v) => v,
+                Err(e @ HistoryError::Unreadable { .. }) => {
+                    tracing::warn!(instance = key, error = %e, "a deletion waits for a history file");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            for h in view.descendants(key)? {
+                // A void copy says nothing. The projection finds the hot ones.
+                if is_owned(&own, &h) && !self.is_hot(conn, h.instance_key)? {
+                    match h.id {
+                        UnitId::Instance(k) => hot::tombstone_descendant(conn, k, now_ms)?,
+                        // Its instance is of another partition.
+                        UnitId::Correlation(..) => hot::tombstone(conn, h.instance_key)?,
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Decides what `event` at `position` does, taking its instance back from
     /// the history first when it changes it.
     pub(in crate::store) fn route(
@@ -145,7 +179,9 @@ impl<'a> SplitBatch<'a> {
         }
         if let Event::ProcessInstanceHistoryDeleted { .. } = event {
             // Hides every copy, here and in the history, from this commit on.
-            hot::tombstone(conn, key)?;
+            if hot::tombstone(conn, key)? {
+                self.tombstone_descendants(conn, key, now_ms)?;
+            }
             return Ok(Route::Project);
         }
         let created = matches!(event, Event::ProcessInstanceCreated { .. });
@@ -171,15 +207,16 @@ impl<'a> SplitBatch<'a> {
         // Before anything may skip it: a deletion of its ancestor must still
         // reach the descendants replayed after it.
         note_lineage(conn, event)?;
-        if hot::tombstoned(conn, key, &hot::ancestors(conn, key)?)? {
-            hot::tombstone(conn, key)?;
+        let ancestors = hot::ancestors(conn, key)?;
+        if hot::tombstoned(conn, key, &ancestors)? {
+            hot::tombstone_found_later(conn, key, &ancestors, now_ms)?;
             return Ok(Route::Skip);
         }
         match self.find(conn, UnitId::Instance(key), key)? {
             Held::Yes(h) if position <= h.revision => Ok(Route::Skip),
-            Held::Deleted => {
+            Held::Deleted(ancestors) => {
                 // The copy that shows it will be removed.
-                hot::tombstone(conn, key)?;
+                hot::tombstone_found_later(conn, key, &ancestors, now_ms)?;
                 Ok(Route::Skip)
             }
             Held::Yes(h) => {
@@ -253,6 +290,7 @@ impl<'a> SplitBatch<'a> {
         conn: &Connection,
         event: &Event,
         position: u64,
+        now_ms: u64,
     ) -> rusqlite::Result<()> {
         if let Some((message, subscription)) = consumption(event)
             && partition_of(message) != self.split.config.partition
@@ -279,7 +317,7 @@ impl<'a> SplitBatch<'a> {
                  (SELECT key FROM split_ancestors WHERE ancestor = ?1)",
                 [*instance_key as i64],
             )?;
-            for k in hot::delete_tree(conn, *instance_key)? {
+            for k in hot::delete_tree(conn, *instance_key, now_ms)? {
                 self.hot.remove(&k);
             }
         }
@@ -337,7 +375,7 @@ impl<'a> SplitBatch<'a> {
             let gone = hot::tombstoned(conn, instance as Key, &[])?
                 || hot::expired(conn, id)?
                 || match self.find(conn, id, instance as Key)? {
-                    Held::Yes(_) | Held::Deleted => true,
+                    Held::Yes(_) | Held::Deleted(_) => true,
                     Held::No => false,
                     // Committing it could show it twice; the export retries.
                     Held::Unreadable(e) => return Err(e),
@@ -434,7 +472,7 @@ fn pick(
     view: &dyn HistoryView,
     id: UnitId,
 ) -> Result<Held, HistoryError> {
-    let mut deleted = false;
+    let mut deleted = None;
     for h in view.find(id)? {
         if !is_owned(own, &h) {
             continue;
@@ -442,9 +480,9 @@ fn pick(
         if !hot::tombstoned(conn, h.instance_key, &h.ancestors)? {
             return Ok(Held::Yes(h));
         }
-        deleted = true;
+        deleted = Some(h.ancestors);
     }
-    Ok(if deleted { Held::Deleted } else { Held::No })
+    Ok(deleted.map_or(Held::No, Held::Deleted))
 }
 
 fn queue(

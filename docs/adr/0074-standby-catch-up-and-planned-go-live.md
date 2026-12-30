@@ -561,7 +561,10 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   held segment and document bytes pass `NANOBPMN_STANDBY_HOLD_BYTES` (default 512 MiB)
   the hold is released, at the next compaction or tail request, and every
   later tail answers 410 until a new base copy. The source never waits on
-  the standby. The decision is the pure kernel `standby_tail::decide_hold`
+  the standby. An attach applies the same budget: a copy already past it is never handed out.
+  Before a new copy the source waits up to 60 s for its exporter, then refuses
+  (https://github.com/nanobpm/nano-bpm/issues/4777). A copy that a standby followed past its start
+  is not handed out again either. The decision is the pure kernel `standby_tail::decide_hold`
   (Kani harness `decide_hold_is_total_and_bounded`).
 - **Document tail.** (https://github.com/nanobpm/nano-bpm/issues/4454)
   While a standby is held, the source's `local` document store records every
