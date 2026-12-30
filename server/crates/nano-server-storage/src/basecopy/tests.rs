@@ -2335,12 +2335,8 @@ fn a_power_loss_while_a_split_read_model_is_copied_leaves_no_partial_copy() {
         Ok(())
     };
     check(None).unwrap();
-    let barriers: [(&str, fn(&str) -> bool); 2] = [
-        ("a history file", |p| p.contains(".history.")),
-        ("the names", str::is_empty),
-    ];
-    for (name, ignored) in barriers {
-        let e = check(Some(ignored)).expect_err(name);
-        println!("without the sync of {name}: {e}");
-    }
+    let without_a_file = check(Some(|p| p.contains(".history.")));
+    println!("{}", without_a_file.expect_err("a history file"));
+    let without_the_names = check(Some(str::is_empty));
+    println!("{}", without_the_names.expect_err("the names in the copy"));
 }
