@@ -565,6 +565,27 @@ async fn a_crash_after_the_replacement_record_keeps_the_newer_copy() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #5007: an announced lineage that began from nothing does not hold this
+/// node's older copy, so adopting it keeps the copy, though its epoch looks
+/// like that of an ordinary failover, whose predecessor is discarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_announced_lineage_that_began_from_nothing_keeps_the_older_copy() {
+    for (origin, kept) in [(0, 0), (200, 1)] {
+        let (nodes, handles, p, _root) = owned_with_root().await;
+        let node = &nodes[1];
+        let dir = crash_with_a_seeded_reservation(node, p).await;
+        node.promotion_epoch.lock().expect("register").remove(&p);
+        nodes[OBSERVER as usize].set_lineage_origin_for_test(p, origin);
+
+        assert!(
+            node.handle_promotion(p, 200, u64::from(OBSERVER)).await,
+            "adopted"
+        );
+        assert_eq!(kept_copies(&dir).len(), kept, "origin {origin}");
+        shutdown_cluster(&nodes, handles).await;
+    }
+}
+
 /// #4773 review: a seeded target that crashed before the vote moved holds a
 /// partial copy of the incumbent's lineage. It ranks as one, so a longer copy
 /// of that lineage leads, whatever epoch the hand-off had reserved.

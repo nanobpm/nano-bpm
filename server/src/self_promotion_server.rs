@@ -442,7 +442,8 @@ impl ServerImpl {
             let held = self
                 .engine
                 .topology()
-                .replica_partitions()
+                // An observer too: once promoted, it says what it leads.
+                .hosted_partitions()
                 .into_iter()
                 .filter(|&p| !unreadable(p))
                 .map(|p| async move {
@@ -725,6 +726,11 @@ impl ServerImpl {
 
     fn lineage_origin(&self, p: u64) -> u64 {
         locked(&self.lineage.origins).get(&p).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_lineage_origin_for_test(&self, p: u64, origin: u64) {
+        locked(&self.lineage.origins).insert(p, origin);
     }
 
     /// Before a receiver of `leader`'s lineage at `epoch` replaces this node's
