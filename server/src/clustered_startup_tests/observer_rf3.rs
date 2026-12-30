@@ -11,6 +11,8 @@
 //!   and `leader-durable`) never moves ownership or leadership to the
 //!   observer, re-adds it as a learner and lets it catch up once healed.
 
+use nano_server_raft::raft_logstore::assert_no_open_files;
+
 use super::*;
 
 const OBSERVER: u32 = 3;
@@ -44,21 +46,127 @@ async fn start_observer_cluster() -> [ServerImpl; 4] {
 /// Starts three voters (RF=3, `quorum`) plus the `observers` (node ids
 /// `3..`), in process.
 async fn start_cluster_with_observers(observers: &[u32]) -> Vec<ServerImpl> {
-    start_served_cluster_with_observers(observers).await.0
+    start_served_cluster_with_observers(observers).await.nodes
+}
+
+/// Counts the open sockets a [`TrackedListener`] accepted. Each socket holds
+/// its own count, so it stays counted until the last task owning any part of it
+/// (the HTTP connection, the Falcon reader or its detached writer) lets go;
+/// `falcon::Registry` forgets a connection before its writer has ended.
+#[derive(Clone, Default)]
+struct AcceptedSockets(Arc<std::sync::atomic::AtomicUsize>);
+
+impl AcceptedSockets {
+    fn open(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct TrackedListener {
+    listener: tokio::net::TcpListener,
+    accepted: AcceptedSockets,
+}
+
+impl axum::serve::Listener for TrackedListener {
+    type Io = TrackedSocket;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
+        self.accepted
+            .0
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let open = OpenSocket(self.accepted.clone());
+        (
+            TrackedSocket {
+                stream,
+                _open: open,
+            },
+            addr,
+        )
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+/// One counted socket of [`AcceptedSockets`].
+struct OpenSocket(AcceptedSockets);
+
+impl Drop for OpenSocket {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// An accepted socket. `stream` is declared, so closed, before the count drops.
+struct TrackedSocket {
+    stream: tokio::net::TcpStream,
+    _open: OpenSocket,
+}
+
+impl tokio::io::AsyncRead for TrackedSocket {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TrackedSocket {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Serves `app` on `listener`, returning the serve task and the count of the
+/// sockets it accepted.
+fn serve_tracked(
+    app: axum::Router,
+    listener: tokio::net::TcpListener,
+) -> (tokio::task::JoinHandle<()>, AcceptedSockets) {
+    let accepted = AcceptedSockets::default();
+    let listener = TrackedListener {
+        listener,
+        accepted: accepted.clone(),
+    };
+    let serving = tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    (serving, accepted)
 }
 
 /// Serves `server`'s peer-facing app (Falcon `/cluster` included) on
-/// `listener`, returning the serve task.
+/// `listener`, returning the serve task and the count of the sockets it
+/// accepted.
 fn serve_peer_facing(
     server: &ServerImpl,
     listener: tokio::net::TcpListener,
-) -> tokio::task::JoinHandle<()> {
+) -> (tokio::task::JoinHandle<()>, AcceptedSockets) {
     let registry = falcon::Registry::new();
     falcon::spawn_dispatcher(server.clone(), registry.clone());
-    let app = peer_facing_app(server.clone(), registry);
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.ok();
-    })
+    serve_tracked(peer_facing_app(server.clone(), registry), listener)
 }
 
 /// A second handle to `listener`'s socket. While it lives the port stays
@@ -70,16 +178,21 @@ fn same_socket(listener: &std::net::TcpListener) -> tokio::net::TcpListener {
     tokio::net::TcpListener::from_std(clone).expect("register listener")
 }
 
-/// [`start_cluster_with_observers`], also returning a second handle to each
-/// node's listening socket ([`same_socket`]) and its serve task, so a test can
-/// stop a node's process and serve a restarted one on the same address.
-async fn start_served_cluster_with_observers(
-    observers: &[u32],
-) -> (
-    Vec<ServerImpl>,
-    Vec<std::net::TcpListener>,
-    Vec<tokio::task::JoinHandle<()>>,
-) {
+/// A served cluster, indexed by node id: what a test needs to stop one node's
+/// process and serve a restarted one on the same address.
+struct ServedCluster {
+    nodes: Vec<ServerImpl>,
+    /// A second handle to each node's listening socket ([`same_socket`]).
+    listeners: Vec<std::net::TcpListener>,
+    /// Each node's serve task.
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    /// The sockets each node has accepted. They run on detached tasks, so they
+    /// outlive an aborted serve task.
+    accepted: Vec<AcceptedSockets>,
+}
+
+/// [`start_cluster_with_observers`], keeping what serves each node.
+async fn start_served_cluster_with_observers(observers: &[u32]) -> ServedCluster {
     let count = 3 + observers.len() as u32;
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
@@ -109,13 +222,19 @@ async fn start_served_cluster_with_observers(
         build_server_in_memory(journals, topology)
     };
     let nodes: Vec<ServerImpl> = (0..count).map(build_node).collect();
-    let mut handles = Vec::new();
-    for (server, listener) in nodes.iter().zip(&listeners) {
-        handles.push(serve_peer_facing(server, same_socket(listener)));
-    }
+    let (handles, accepted) = nodes
+        .iter()
+        .zip(&listeners)
+        .map(|(server, listener)| serve_peer_facing(server, same_socket(listener)))
+        .unzip();
     futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
 
-    (nodes, listeners, handles)
+    ServedCluster {
+        nodes,
+        listeners,
+        handles,
+        accepted,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2433,6 +2552,107 @@ async fn shutdown_partitions(nodes: &[&ServerImpl]) {
     }
 }
 
+/// Stops node `i`'s process on a cluster whose nodes are all cut off from each
+/// other, and checks that nothing of it survives to act on its successor: it
+/// serves nothing, no peer socket is open, and nothing holds `root` (#4677).
+async fn stop_isolated_process(cluster: &mut ServedCluster, i: usize, root: &std::path::Path) {
+    cluster.handles[i].abort();
+    let _ = (&mut cluster.handles[i]).await;
+
+    // Every link was cut, but a dial then under way may have cached its link
+    // since: cut again until no node has an accepted socket left. A socket
+    // is dialled by one node and accepted by another, so that covers both ends.
+    let mut open = Vec::new();
+    for _ in 0..500 {
+        for (from, node) in cluster.nodes.iter().enumerate() {
+            for to in (0..cluster.nodes.len()).filter(|to| *to != from) {
+                node.peers.fail_node(to as u32).await;
+            }
+        }
+        open = cluster.accepted.iter().map(AcceptedSockets::open).collect();
+        if open.iter().all(|n| *n == 0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        open.iter().all(|n| *n == 0),
+        "peer sockets outlive the stopped process (open per node): {open:?}"
+    );
+
+    let node = &cluster.nodes[i];
+    {
+        // Under the rebuild locks, so no rebuild is writing to `root` now, and
+        // a later one finds neither a member nor a data root to reopen.
+        let mut rebuilds = Vec::new();
+        for p in 0..3u64 {
+            rebuilds.push(node.partition_rebuild_lock(p).lock_owned().await);
+        }
+        crash_members(node).await;
+        for p in 0..3u64 {
+            node.raft_registry().remove_for_test(p);
+        }
+        *node
+            .rebuild_depth_probe
+            .promotion_data_root
+            .lock()
+            .expect("probe lock") = None;
+    }
+    assert!(
+        node.raft_registry().is_empty(),
+        "the old node hosts nothing"
+    );
+    assert_eq!(node.observer_promotion_root(), None);
+    assert_no_open_files(&root.canonicalize().expect("promotion root"));
+}
+
+/// #4677: a socket counts as open from its accept until its last owner is gone,
+/// not only while `falcon::Registry` lists its connection: before the upgrade,
+/// and while a detached writer outlives the connection's handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_socket_is_open_until_its_last_task_lets_go() {
+    use futures_util::StreamExt;
+
+    let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
+
+    // Accepted, but never upgraded: no Falcon connection is registered.
+    let listener = bind().await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (serving, accepted) = serve_peer_facing(&ServerImpl::default(), listener);
+    let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    assert!(eventually(|| accepted.open() == 1).await, "accepted");
+    drop(client);
+    assert!(eventually(|| accepted.open() == 0).await, "closed");
+    serving.abort();
+
+    // Upgraded, and its handler gone, but a detached task holds the write half.
+    let (hand_over, mut halves) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| async move {
+            ws.on_upgrade(move |socket| async move {
+                let (write_half, _read_half) = socket.split();
+                hand_over.send(write_half).expect("the test is listening");
+            })
+        }),
+    );
+    let listener = bind().await.expect("bind");
+    let url = format!("ws://{}/", listener.local_addr().expect("addr"));
+    let (serving, accepted) = serve_tracked(app, listener);
+    let (client, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("upgrade");
+    let write_half = halves.recv().await.expect("the write half");
+    drop(client);
+    serving.abort();
+    let _ = serving.await;
+    // The handler and the HTTP connection task have ended by then.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(accepted.open(), 1, "the writer still owns the socket");
+    drop(write_half);
+    assert!(eventually(|| accepted.open() == 0).await, "closed");
+}
+
 /// #4443: a REAL restart of the promoted observer A, not a toggled flag. The
 /// restarted process serves the cluster channel before its bootstrap has
 /// recovered the durable promoted lineage: B's promotion must refuse as
@@ -2441,11 +2661,10 @@ async fn shutdown_partitions(nodes: &[&ServerImpl]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recovers() {
     use nano_server_runtime::observer_promotion::PromotionRefusal;
-    let (nodes, listeners, mut handles) = start_served_cluster_with_observers(&[3, 4]).await;
-    let (a, b) = (&nodes[3], &nodes[4]);
+    let mut cluster = start_served_cluster_with_observers(&[3, 4]).await;
     let root = tempfile::tempdir().expect("tempdir");
-    set_promotion_root(a, root.path());
-    observer_a_promotes_while_b_is_cut_off(&nodes).await;
+    set_promotion_root(&cluster.nodes[3], root.path());
+    observer_a_promotes_while_b_is_cut_off(&cluster.nodes).await;
     assert!(
         crate::promoted_lineage::read_marker(root.path())
             .expect("readable marker")
@@ -2453,11 +2672,16 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
         "A's promotion is durable"
     );
 
-    // Stop A's process: its Raft cores and its serve task. `listeners` keeps
-    // A's port bound until the restarted process serves it.
-    shutdown_partitions(&[a]).await;
-    handles[3].abort();
-    let _ = (&mut handles[3]).await;
+    // Stop A's process. `listeners` keeps A's port bound until the restarted
+    // process serves it.
+    stop_isolated_process(&mut cluster, 3, root.path()).await;
+    let ServedCluster {
+        nodes,
+        listeners,
+        mut handles,
+        ..
+    } = cluster;
+    let (a, b) = (&nodes[3], &nodes[4]);
     // Restart it over the same data root and address, serving the cluster
     // channel before its bootstrap runs (as a booting process does).
     // Built in Raft mode, as production observers are: its lineage state then
@@ -2471,7 +2695,7 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
     for i in [0u32, 1, 2, 4] {
         restarted.peers.fail_node(i).await;
     }
-    handles[3] = serve_peer_facing(&restarted, same_socket(&listeners[3]));
+    (handles[3], _) = serve_peer_facing(&restarted, same_socket(&listeners[3]));
 
     forget_a_promotion_on_b(b).await;
     b.peers.heal_node(3).await;
@@ -2573,7 +2797,9 @@ async fn assert_answers_lineages_like_an_unknown_frame(port: u16) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_without_promotion_lineages_makes_discovery_inconclusive() {
     use nano_server_runtime::observer_promotion::PromotionRefusal;
-    let (nodes, listeners, _handles) = start_served_cluster_with_observers(&[3, 4]).await;
+    let ServedCluster {
+        nodes, listeners, ..
+    } = start_served_cluster_with_observers(&[3, 4]).await;
     let (a, b) = (&nodes[3], &nodes[4]);
     observer_a_promotes_while_b_is_cut_off(&nodes).await;
     a.rebuild_depth_probe
@@ -3049,7 +3275,7 @@ async fn restart_with_snapshot_only_requirement(
             .await
             .expect("the learner joins the promoted group");
     }
-    shutdown_members(observer).await;
+    crash_members(observer).await;
 
     let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
     set_promotion_root(&restarted, root);
@@ -3327,13 +3553,21 @@ async fn fail_generation_5_at_p2(observer: &ServerImpl, root: &std::path::Path) 
 
 /// Stops every Raft member of `node` before a successor reopens its data root.
 /// A plain `raft.shutdown()` leaves the log flusher running, which could still
-/// write the old `state.json` over the successor's; `crash` joins it.
+/// write the old `state.json` over the successor's; `crash` joins it. Checks
+/// that each member let go of its directory (#4677).
 async fn crash_members(node: &ServerImpl) {
     for p in 0..3u64 {
         if let Some(part) = node.raft_registry().get(p) {
             part.crash()
                 .await
                 .unwrap_or_else(|e| panic!("p{p} stops: {e}"));
+            assert!(
+                !part.has_durable_log() || part.log_is_closed(),
+                "p{p}'s log can still be written"
+            );
+            if let Some(dir) = node.raft_member_dir(p).and_then(|d| d.canonicalize().ok()) {
+                assert_no_open_files(&dir);
+            }
         }
     }
 }
