@@ -100,24 +100,50 @@ impl ChainDigest {
         I: IntoIterator<Item = &'a Event>,
         I::IntoIter: ExactSizeIterator,
     {
-        let events = events.into_iter();
+        self.fold_with(
+            index,
+            start_dispatch_rr,
+            events.into_iter(),
+            |sink, event| {
+                // Streams the canonical (slice 3) JSON straight into the hasher:
+                // no intermediate buffer. Serializing an in-memory `Event` into an
+                // infallible sink cannot fail; a hypothetical error still folds a
+                // distinct marker so it can never silently alias another encoding.
+                if serde_json::to_writer(&mut *sink, event).is_err() {
+                    sink.0.update(b"\xffunencodable");
+                }
+            },
+        )
+    }
+
+    /// [`fold`](Self::fold) over records that are already serialized: the
+    /// chain a build with another stored form of the same events recorded.
+    #[cfg(test)]
+    pub(crate) fn fold_lines(&self, index: u64, start_dispatch_rr: u64, lines: &[String]) -> Self {
+        self.fold_with(index, start_dispatch_rr, lines.iter(), |sink, line| {
+            sink.0.update(line.as_bytes());
+        })
+    }
+
+    /// The one definition of the chain hash; `write` hashes a record's JSON.
+    fn fold_with<R>(
+        &self,
+        index: u64,
+        start_dispatch_rr: u64,
+        records: impl ExactSizeIterator<Item = R>,
+        write: impl Fn(&mut HashSink<'_>, R),
+    ) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(DOMAIN_V1);
         hasher.update(self.hash);
         hasher.update(index.to_le_bytes());
         hasher.update(start_dispatch_rr.to_le_bytes());
-        hasher.update((events.len() as u64).to_le_bytes());
+        hasher.update((records.len() as u64).to_le_bytes());
         let mut sink = HashSink(&mut hasher);
-        for event in events {
-            // Streams the canonical (slice 3) JSON straight into the hasher:
-            // no intermediate buffer. Compact JSON never contains a raw '\n',
-            // so the newline terminator is an unambiguous record separator.
-            // Serializing an in-memory `Event` into an infallible sink cannot
-            // fail; a hypothetical error still folds a distinct marker so it
-            // can never silently alias another encoding.
-            if serde_json::to_writer(&mut sink, event).is_err() {
-                sink.0.update(b"\xffunencodable");
-            }
+        for record in records {
+            write(&mut sink, record);
+            // Compact JSON never contains a raw '\n', so the terminator is an
+            // unambiguous record separator.
             sink.0.update(b"\n");
         }
         Self {
