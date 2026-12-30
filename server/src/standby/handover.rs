@@ -1132,7 +1132,7 @@ pub(super) async fn post_async(
     timeout: Duration,
 ) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
     let req = remote
-        .request(reqwest::Method::POST, path)
+        .post(path)
         .timeout(timeout)
         .header("content-type", "application/json")
         .body(serde_json::to_vec(body).map_err(|e| (None, e.to_string()))?);

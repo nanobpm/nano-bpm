@@ -39,6 +39,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -1123,6 +1124,12 @@ async fn file(
     if let Err(r) = secret_gate(&headers) {
         return r.into_response();
     }
+    offered_file(q).await
+}
+
+/// The answer to an authorized [`file`] request. It waits while a base copy is
+/// written or checked for another attach.
+async fn offered_file(q: FileQuery) -> Response {
     let (Some(outbox), Some(manifest)) = (OUTBOX.get().cloned(), VERIFIED.lock().await.clone())
     else {
         return (
@@ -1281,31 +1288,116 @@ pub(crate) async fn run_cli(args: &[String]) -> Option<i32> {
     }
 }
 
+/// How long a source may stay silent before a standby gives up on it (#4895).
+/// A healthy source answers most requests within seconds.
+const SILENCE: Duration = Duration::from_secs(30);
+/// [`SILENCE`] for the event tail: it needs the source's read-model
+/// connection, which a long scan or history deletion can hold for minutes.
+const TAIL_SILENCE: Duration = Duration::from_secs(5 * 60);
+/// [`SILENCE`] for a file of the base copy: the source answers only once it no
+/// longer writes or checks a copy for another attach (it holds [`VERIFIED`]).
+const FILE_SILENCE: Duration = Duration::from_secs(60 * 60);
+
+/// The time `limit` allows, or a short one under the test hook.
+fn silence(limit: Duration) -> Duration {
+    if nano_server_storage::handover::hooked("standby-short-silence") {
+        return Duration::from_secs(2);
+    }
+    limit
+}
+
+/// What a standby reads from its source. Each has its own silence limit.
+#[derive(Clone, Copy)]
+enum Resource {
+    File,
+    Tail,
+    Document,
+}
+
+impl Resource {
+    fn path(self) -> &'static str {
+        match self {
+            Self::File => FILE_PATH,
+            Self::Tail => TAIL_PATH,
+            Self::Document => DOCUMENT_PATH,
+        }
+    }
+
+    fn silence_limit(self) -> Duration {
+        match self {
+            Self::File => FILE_SILENCE,
+            Self::Tail => TAIL_SILENCE,
+            Self::Document => SILENCE,
+        }
+    }
+}
+
+/// Why no whole answer came from the source.
+fn no_answer(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        format!("the source did not answer in time: {e}")
+    } else {
+        e.to_string()
+    }
+}
+
 #[derive(Clone)]
 struct Remote {
     client: reqwest::Client,
+    /// One client per [`Resource`], as reqwest limits silence per client.
+    files: reqwest::Client,
+    tail: reqwest::Client,
+    documents: reqwest::Client,
     base: String,
 }
 
 impl Remote {
     fn new(base: String) -> Result<Self, String> {
-        let mut builder = nano_tls::reqwest_client_builder();
         let mut base = base;
         let tls = nano_server_net::cluster_tls::ClusterTls::effective();
-        if let Some(cfg) = tls.client_config().map_err(|e| e.to_string())? {
-            builder = builder.use_preconfigured_tls((*cfg).clone());
-            if let Some(up) = nano_server_net::cluster_tls::upgrade_plaintext_url(&base) {
-                base = up;
-            }
+        let tls = tls.client_config().map_err(|e| e.to_string())?;
+        let builder = || match &tls {
+            Some(cfg) => nano_tls::reqwest_client_builder().use_preconfigured_tls((**cfg).clone()),
+            None => nano_tls::reqwest_client_builder(),
+        };
+        if tls.is_some()
+            && let Some(up) = nano_server_net::cluster_tls::upgrade_plaintext_url(&base)
+        {
+            base = up;
         }
+        let reader = |what: Resource| {
+            builder()
+                .read_timeout(silence(what.silence_limit()))
+                .build()
+                .map_err(|e| e.to_string())
+        };
         Ok(Self {
-            client: builder.build().map_err(|e| e.to_string())?,
+            client: builder().build().map_err(|e| e.to_string())?,
+            files: reader(Resource::File)?,
+            tail: reader(Resource::Tail)?,
+            documents: reader(Resource::Document)?,
             base,
         })
     }
 
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let mut req = self.client.request(method, format!("{}{path}", self.base));
+    /// A `GET` of `what`, which fails when the source stays silent for longer
+    /// than [`Resource::silence_limit`] (#4895).
+    fn read(&self, what: Resource) -> reqwest::RequestBuilder {
+        let client = match what {
+            Resource::File => &self.files,
+            Resource::Tail => &self.tail,
+            Resource::Document => &self.documents,
+        };
+        self.authorized(client.get(format!("{}{}", self.base, what.path())))
+    }
+
+    /// A `POST`. It has no time limit of its own: a source is silent while it
+    /// writes a base copy or drains, for as long as that takes.
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        self.authorized(self.client.post(format!("{}{path}", self.base)))
+    }
+
+    fn authorized(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         // The installed secret set (config file or env), as peer probes send it.
         if let Some((header, value)) = nano_server_net::secret::outbound_peer_credential() {
             req = req.header(header, value);
@@ -1318,9 +1410,9 @@ impl Remote {
         &self,
         req: reqwest::RequestBuilder,
     ) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
-        let resp = req.send().await.map_err(|e| (None, e.to_string()))?;
+        let resp = req.send().await.map_err(|e| (None, no_answer(&e)))?;
         let status = resp.status();
-        let body = resp.bytes().await.map_err(|e| (None, e.to_string()))?;
+        let body = resp.bytes().await.map_err(|e| (None, no_answer(&e)))?;
         if !status.is_success() {
             let code = StatusCode::from_u16(status.as_u16()).ok();
             return Err((
@@ -1343,7 +1435,7 @@ impl Remote {
         let resp = req
             .send()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, no_answer(&e)))?;
         let id = resp
             .headers()
             .get(JOURNAL_ID_HEADER)
@@ -1353,7 +1445,7 @@ impl Remote {
         let body = resp
             .bytes()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, no_answer(&e)))?;
         if !status.is_success() {
             return Err(io::Error::other(format!(
                 "the source answered {status}: {}",
@@ -1370,12 +1462,12 @@ impl Remote {
         let resp = req
             .send()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, no_answer(&e)))?;
         let status = resp.status();
         let body = resp
             .bytes()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, no_answer(&e)))?;
         if !status.is_success() {
             return Err(io::Error::other(format!(
                 "the source answered {status}: {}",
@@ -1393,7 +1485,8 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
     let raw = remote
         .send(
             remote
-                .request(reqwest::Method::POST, ATTACH_PATH)
+                .post(ATTACH_PATH)
+                .timeout(silence(SILENCE))
                 .header("content-type", "application/json")
                 .body(body),
         )
@@ -1408,7 +1501,7 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
         source.release, source.snapshot_format
     );
     let (manifest_raw, journal_id) = remote
-        .send_with_journal(remote.request(reqwest::Method::POST, BASE_COPY_PATH))
+        .send_with_journal(remote.post(BASE_COPY_PATH))
         .await
         .map_err(|e| e.to_string())?;
     let _: Manifest = serde_json::from_slice(&manifest_raw)
@@ -1646,7 +1739,7 @@ fn follow_blocking(
         // base copy's `R`..`B`), so those events are projected too.
         let after = (store.exported_position() as u64).min(own);
         let req = remote
-            .request(reqwest::Method::GET, TAIL_PATH)
+            .read(Resource::Tail)
             .query(&[("after", after), ("max", TAIL_MAX)])
             .query(&[("journal", journal.as_str())])
             .query(&docs_seq.map(|seq| [("docs_after", seq)]));
@@ -1772,7 +1865,7 @@ fn apply_documents(
         let size = change.put.as_ref().map_or(0, |p| p.bytes);
         while (content.len() as u64) < size {
             let req = remote
-                .request(reqwest::Method::GET, DOCUMENT_PATH)
+                .read(Resource::Document)
                 .query(&[("seq", change.seq), ("offset", content.len() as u64)])
                 .query(&[("journal", journal)]);
             let chunk = match handle.block_on(remote.send_status(req)) {
@@ -1833,7 +1926,7 @@ impl HttpSource {
     fn chunk(&self, path: &str, offset: u64) -> io::Result<bytes::Bytes> {
         let req = self
             .remote
-            .request(reqwest::Method::GET, FILE_PATH)
+            .read(Resource::File)
             .query(&[("path", path)])
             .query(&[("offset", offset), ("len", CHUNK_MAX)]);
         self.handle.block_on(self.remote.send(req))
@@ -1842,11 +1935,10 @@ impl HttpSource {
 
 impl CopySource for HttpSource {
     fn manifest(&mut self) -> io::Result<Manifest> {
-        let (raw, id) =
-            self.handle
-                .block_on(self.remote.send_with_journal(
-                    self.remote.request(reqwest::Method::POST, BASE_COPY_PATH),
-                ))?;
+        let (raw, id) = self.handle.block_on(
+            self.remote
+                .send_with_journal(self.remote.post(BASE_COPY_PATH)),
+        )?;
         if id != self.journal_id {
             return Err(io::Error::other(
                 "the source's journal changed during the attach; attach again",
@@ -1898,6 +1990,33 @@ impl Read for ChunkReader {
 mod tests {
     /// #4455 review: an outbox copy is reused only under a live hold this
     /// process installed; a restarted source (no hold) regenerates it.
+    /// A healthy source may be silent for long on these two only: see
+    /// [`TAIL_SILENCE`] and [`FILE_SILENCE`] (#4895).
+    #[test]
+    fn only_the_tail_and_files_may_wait_for_a_busy_source() {
+        assert_eq!(Resource::Document.silence_limit(), SILENCE);
+        assert!(Resource::Tail.silence_limit() >= Duration::from_secs(5 * 60));
+        assert!(Resource::File.silence_limit() >= Duration::from_secs(60 * 60));
+    }
+
+    /// The file route waits while the source writes a base copy for another
+    /// attach, so a pull may not give up on it as on a document (#4895).
+    #[tokio::test(start_paused = true)]
+    async fn a_file_request_waits_out_another_base_copy() {
+        let copying = VERIFIED.lock().await;
+        let answer = offered_file(FileQuery {
+            path: "x".into(),
+            offset: 0,
+            len: None,
+        });
+        tokio::pin!(answer);
+        let given_up = tokio::time::timeout(SILENCE * 2, &mut answer).await;
+        assert!(given_up.is_err(), "it answered during the copy");
+        drop(copying);
+        let limit = Resource::File.silence_limit();
+        assert!(tokio::time::timeout(limit, answer).await.is_ok());
+    }
+
     #[test]
     fn an_outbox_copy_is_reused_only_under_a_live_hold() {
         assert!(!may_reuse_copy(None));
