@@ -293,7 +293,7 @@ impl Hosts {
 
     /// Starts a node that dies before it listens.
     fn dies_at_start(&self, dir: &Path, env: &[(&str, &str)]) {
-        let mut child = self.with_source_env(env, |all| Node::spawn(None, dir, all));
+        let child = self.with_source_env(env, |all| Node::spawn(None, dir, all));
         until("the power is cut", || child.exited().is_some());
     }
 

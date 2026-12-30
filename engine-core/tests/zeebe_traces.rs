@@ -980,7 +980,7 @@ impl<'a> NanoRun<'a> {
                 self.terminating.insert(*instance_key);
                 vec![self.lifecycle("ELEMENT_TERMINATING", &pid, *instance_key, *instance_key)]
             }
-            Event::ProcessInstanceTerminated { instance_key } => {
+            Event::ProcessInstanceTerminated { instance_key, .. } => {
                 let pid = self
                     .element_ids
                     .get(instance_key)
@@ -1072,6 +1072,7 @@ impl<'a> NanoRun<'a> {
                 instance_key,
                 element_instance_key,
                 element_id,
+                ..
             } => {
                 self.active_elements
                     .retain(|(eik, _, _)| eik != element_instance_key);
@@ -1110,6 +1111,7 @@ impl<'a> NanoRun<'a> {
                 instance_key,
                 element_instance_key,
                 element_id,
+                ..
             } => {
                 self.active_elements
                     .retain(|(eik, _, _)| eik != element_instance_key);
@@ -3879,6 +3881,7 @@ fn multi_instance_body_outgoing_flow_uses_the_enclosing_scope() {
         element_id: "mi".into(),
         scope,
         race: None,
+        started_at: 0,
     };
     run.render(&activating(body, sub));
     run.render(&activating(child, body));
@@ -3886,11 +3889,13 @@ fn multi_instance_body_outgoing_flow_uses_the_enclosing_scope() {
         instance_key: inst,
         element_instance_key: child,
         element_id: "mi".into(),
+        ended_at: 0,
     });
     run.render(&Event::ElementCompleted {
         instance_key: inst,
         element_instance_key: body,
         element_id: "mi".into(),
+        ended_at: 0,
     });
     let out = run.render(&Event::SequenceFlowTaken {
         instance_key: inst,

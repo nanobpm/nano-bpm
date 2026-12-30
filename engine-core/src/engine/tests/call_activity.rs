@@ -73,7 +73,7 @@ fn subprocess_terminate_end_terminates_a_call_activity_child_in_its_scope() {
     // job cancelled with it.
     assert!(events.iter().any(|e| matches!(
         e,
-        Event::ProcessInstanceTerminated { instance_key: ik } if *ik == child_key
+        Event::ProcessInstanceTerminated { instance_key: ik, .. } if *ik == child_key
     )));
     assert_eq!(
         engine.instance(child_key).unwrap().state,
@@ -92,7 +92,7 @@ fn subprocess_terminate_end_terminates_a_call_activity_child_in_its_scope() {
     )));
     assert!(!events.iter().any(|e| matches!(
         e,
-        Event::ProcessInstanceTerminated { instance_key: ik } if *ik == instance_key
+        Event::ProcessInstanceTerminated { instance_key: ik, .. } if *ik == instance_key
     )));
     assert_eq!(
         engine.instance(instance_key).unwrap().state,
@@ -160,13 +160,13 @@ fn top_level_terminate_end_in_a_called_process_completes_the_parent_call_activit
     )));
     assert!(!events.iter().any(|e| matches!(
         e,
-        Event::ProcessInstanceTerminated { instance_key: ik } if *ik == child_key
+        Event::ProcessInstanceTerminated { instance_key: ik, .. } if *ik == child_key
     )));
     // ...and the terminate does NOT propagate to the parent: the call activity
     // completes and the parent runs to ordinary completion.
     assert!(!events.iter().any(|e| matches!(
         e,
-        Event::ProcessInstanceTerminated { instance_key: ik } if *ik == parent_key
+        Event::ProcessInstanceTerminated { instance_key: ik, .. } if *ik == parent_key
     )));
     assert!(events.iter().any(|e| matches!(
         e,
@@ -804,11 +804,11 @@ fn cancelling_a_call_activity_parent_cancels_its_child() {
     // Cancelling the parent cascades to the in-flight child (Zeebe parity).
     assert!(cancel.iter().any(|e| matches!(
         e,
-        Event::ProcessInstanceTerminated { instance_key } if *instance_key == parent_key
+        Event::ProcessInstanceTerminated { instance_key, .. } if *instance_key == parent_key
     )));
     assert!(cancel.iter().any(|e| matches!(
         e,
-        Event::ProcessInstanceTerminated { instance_key } if *instance_key == child_key
+        Event::ProcessInstanceTerminated { instance_key, .. } if *instance_key == child_key
     )));
     assert_eq!(
         engine.instance(parent_key).unwrap().state,
