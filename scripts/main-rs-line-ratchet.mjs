@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** The ceiling: main.rs's line count after the last move. Only lower it. */
-export const MAX_LINES = 47960;
+export const MAX_LINES = 47560;
 
 /** How far below the ceiling main.rs may drop before the ceiling must follow. */
 export const SLACK = 250;
