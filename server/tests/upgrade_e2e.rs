@@ -64,6 +64,12 @@
 //! cluster: once the voters delegate to the engine its links carry no command,
 //! and after its own upgrade and promotion it admits no ungranted caller.
 //!
+//! `a_former_leader_waits_for_a_new_snapshot_of_a_leader_without_the_refresh` and
+//! `a_former_leader_rejoins_once_the_leader_without_the_refresh_is_upgraded`
+//! (#4880) cover `leader-durable`: an upgraded former leader refuses the old
+//! leader's snapshot from before the hand-off, never leads beside it, and
+//! rejoins once that leader takes a new snapshot or is upgraded.
+//!
 //! Ignored by default: it needs the old binary. Run it through
 //! `scripts/upgrade-harness.sh run <outdir>` (workflow
 //! `upgrade-harness.yml`, nightly and on merge batches).
@@ -122,12 +128,13 @@ fn envelope_field() -> &'static str {
 
 /// `NANO_UPGRADE_FEATURE` values that select a scenario but name no capability
 /// latch, so the generic latch test skips them.
-const NOT_A_LATCH: [&str; 7] = [
+const NOT_A_LATCH: [&str; 8] = [
     ENFORCEMENT_FEATURE,
     DELEGATION_FEATURE,
     SEQUENCE_FLOW_IDS_FEATURE,
     STANDBY_ATTACH_FEATURE,
     LAYOUT_ADOPTION_FEATURE,
+    HAND_OFF_REJOIN_FEATURE,
     // Capabilities that gate a deployment ([`GatedModel`]), not latches: their
     // entries carry a cluster version but no envelope field.
     EVENT_SUBPROCESS_FEATURE,
@@ -8013,6 +8020,243 @@ fn a_cluster_adopts_its_layout_across_a_real_rolling_upgrade() {
             || (0..members).any(|id| instance_state(&c, id, key) == Some("ACTIVE".into())),
             &c,
         );
+    }
+    c.assert_no_divergence("at the end");
+}
+
+// ---------------------------------------------------------------------------
+// #4880: a former leader rejoins a leader that runs a release without the
+// snapshot refresh of #4854, in `leader-durable` mode.
+// ---------------------------------------------------------------------------
+
+/// `NANO_UPGRADE_FEATURE` of the #4880 scenarios. Not a capability: the CI
+/// matrix pins the last release without the refresh.
+const HAND_OFF_REJOIN_FEATURE: &str = "leader-durable-hand-off-rejoin";
+/// A log message only a build with the refresh contains
+/// (`RaftPartition::refresh_superseded_snapshot`).
+const SNAPSHOT_REFRESH_MARK: &str = "cannot replace a snapshot from before a hand-off";
+/// The partition that is handed off, and the node that owns it.
+const HANDED_OFF: usize = 1;
+
+/// The `/debug/raft` value `key` of [`HANDED_OFF`] on member `id`.
+fn handed_off_row(c: &Cluster, id: usize, key: &str) -> Option<String> {
+    let (200, body) = request(c.port(id), "GET", "/debug/raft", None)? else {
+        return None;
+    };
+    let row = format!("partition={HANDED_OFF} ");
+    let line = body.lines().find(|l| l.starts_with(&row))?;
+    line.split_whitespace()
+        .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+        .map(str::to_string)
+}
+
+fn leads_handed_off(c: &Cluster, id: usize) -> bool {
+    handed_off_row(c, id, "state").as_deref() == Some("Leader")
+}
+
+/// Waits until all members agree on every partition's leader and applied index.
+fn await_caught_up(c: &Cluster, phase: &str) {
+    wait_for(
+        &format!("every member to catch up {phase}"),
+        Duration::from_secs(120),
+        || {
+            let views: Vec<_> = (0..NODES).map(|id| raft_status(c, id)).collect();
+            views[0].as_ref().is_some_and(|v| {
+                v.iter()
+                    .all(|&(leader, applied)| leader >= 0 && applied >= 0)
+            }) && views.iter().all(|v| *v == views[0])
+        },
+        c,
+    );
+}
+
+fn assert_all_active(c: &Cluster, keys: &[String]) {
+    for key in keys {
+        wait_for(
+            &format!("instance {key} to be active"),
+            Duration::from_secs(90),
+            || (0..NODES).any(|id| instance_state(c, id, key) == Some("ACTIVE".into())),
+            c,
+        );
+    }
+}
+
+/// A cluster whose former leader of [`HANDED_OFF`] runs this build and is
+/// refusing the snapshot of the leader, which runs the old release.
+struct RefusedRejoin {
+    c: Cluster,
+    /// The survivor that led during the owner's outage and handed back.
+    former: usize,
+    /// The third member, still on the old release.
+    other: usize,
+    keys: Vec<String>,
+}
+
+/// Builds [`RefusedRejoin`] and checks what holds during the refusal: the
+/// former leader stays an empty follower, the old release alone leads, and
+/// writes go on. `None` when another scenario is selected.
+fn refused_rejoin(name: &str) -> Option<RefusedRejoin> {
+    if feature() != HAND_OFF_REJOIN_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={HAND_OFF_REJOIN_FEATURE})",
+            feature()
+        );
+        return None;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    let new = std::fs::read(Bin::New.path()).expect("read the new binary");
+    assert!(
+        !binary_carries_feature(&old, SNAPSHOT_REFRESH_MARK)
+            && binary_carries_feature(&new, SNAPSHOT_REFRESH_MARK),
+        "harness precondition: only the new binary may refresh the snapshot"
+    );
+
+    let mut c = Cluster::new(name);
+    c.env.extend([
+        ("NANOBPMN_REPLICATION", "leader-durable"),
+        // The old release hands a partition back only on request.
+        ("NANOBPMN_RECLAIM_HANDOFF", "1"),
+        // By default an idle leader takes a new snapshot within 10 s, which
+        // ends the refusal. Here only the number of entries triggers one, so
+        // the test decides when.
+        ("NANOBPMN_RAFT_COMPACT_TICK_MS", "0"),
+        ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "50"),
+        ("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0"),
+    ]);
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_on_every_partition(&c, 0, "demo");
+    await_caught_up(&c, "on the old release");
+
+    c.kill(HANDED_OFF);
+    let survivors = [0, 2];
+    let mut former = None;
+    wait_for(
+        "a survivor to take the partition over",
+        Duration::from_secs(90),
+        || {
+            former = survivors.into_iter().find(|&id| leads_handed_off(&c, id));
+            former.is_some()
+        },
+        &c,
+    );
+    let former = former.unwrap();
+    let other = if former == 0 { 2 } else { 0 };
+    keys.extend(create_on_every_partition(&c, other, "demo"));
+
+    c.start(HANDED_OFF, Bin::Old);
+    wait_for(
+        "the owner to get the partition back",
+        Duration::from_secs(90),
+        || leads_handed_off(&c, HANDED_OFF) && !leads_handed_off(&c, former),
+        &c,
+    );
+    let logged = c.log_of_boot(HANDED_OFF, c.last_boot(HANDED_OFF));
+    assert!(
+        logged.contains("leadership hand-off received"),
+        "the owner must lead through a hand-off, not by promoting itself\n{}",
+        tail(&logged)
+    );
+    let snapshot = handed_off_row(&c, HANDED_OFF, "snapshot").expect("the leader's snapshot");
+
+    c.kill(former);
+    c.start(former, Bin::New);
+    wait_ready(&c, former);
+    let rejected = format!("status 500 (partition {HANDED_OFF}, target {former})");
+    wait_for(
+        "the former leader to refuse the snapshot",
+        Duration::from_secs(90),
+        || {
+            c.log_of_boot(HANDED_OFF, c.last_boot(HANDED_OFF))
+                .lines()
+                .any(|l| l.contains("failed to send snapshot") && l.contains(&rejected))
+        },
+        &c,
+    );
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        assert!(
+            !leads_handed_off(&c, former),
+            "the former leader leads beside node {HANDED_OFF}\n{}",
+            tail(&c.all_logs())
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    keys.extend(create_on_every_partition(&c, other, "demo"));
+    assert!(leads_handed_off(&c, HANDED_OFF));
+    assert_eq!(
+        handed_off_row(&c, HANDED_OFF, "snapshot"),
+        Some(snapshot),
+        "the old release must not have replaced its snapshot yet"
+    );
+    assert_eq!(
+        handed_off_row(&c, former, "applied").as_deref(),
+        Some("-1"),
+        "the former leader must still be empty"
+    );
+    Some(RefusedRejoin {
+        c,
+        former,
+        other,
+        keys,
+    })
+}
+
+/// The refusal ends without a restart, once the old leader takes a snapshot.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_former_leader_waits_for_a_new_snapshot_of_a_leader_without_the_refresh() {
+    let Some(RefusedRejoin {
+        c,
+        former,
+        other,
+        mut keys,
+    }) = refused_rejoin("hand-off-new-snapshot")
+    else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while handed_off_row(&c, former, "applied").is_none_or(|a| a == "-1") {
+        assert!(
+            Instant::now() < deadline,
+            "the former leader never rejoined\n{}",
+            tail(&c.all_logs())
+        );
+        keys.extend(create_on_every_partition(&c, other, "demo"));
+    }
+    await_caught_up(&c, "after the leader's new snapshot");
+    assert!(leads_handed_off(&c, HANDED_OFF));
+    assert_all_active(&c, &keys);
+    c.assert_no_divergence("at the end");
+}
+
+/// The refusal ends when the leader is upgraded, and the roll can finish.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_former_leader_rejoins_once_the_leader_without_the_refresh_is_upgraded() {
+    let Some(RefusedRejoin {
+        mut c,
+        other,
+        mut keys,
+        ..
+    }) = refused_rejoin("hand-off-upgrade")
+    else {
+        return;
+    };
+    for id in [HANDED_OFF, other] {
+        c.kill(id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        await_caught_up(&c, &format!("after upgrading node {id}"));
+        keys.extend(create_on_every_partition(&c, id, "demo"));
+        assert_all_active(&c, &keys);
     }
     c.assert_no_divergence("at the end");
 }
