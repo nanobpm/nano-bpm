@@ -13639,6 +13639,7 @@ impl ServerImpl {
             indeterminate: Default::default(),
             rejected: None,
             late: Vec::new(),
+            peer_owned: Default::default(),
         };
         fanout.absorb_local(local);
         if self.peers.has_peers() {
@@ -17222,7 +17223,10 @@ impl ServerImpl {
         })
         .await
         .unwrap_or_else(|e| {
-            tracing::error!("signal broadcast task ended: {e}");
+            tracing::error!(
+                signal_name = %body.signal_name,
+                "signal broadcast task ended, so any partition may lack the signal: {e}"
+            );
             SignalBroadcastOutcome {
                 signal_key: None,
                 indeterminate: true,
@@ -17239,10 +17243,6 @@ impl ServerImpl {
                         .to_string(),
                 )));
             }
-            // A partition may have committed under a key it never returned: a
-            // retry could fire an already-delivered boundary again, so report
-            // the unknown outcome without advising one (mirrors the create
-            // path, #1582).
             // A definite refusal applied nothing anywhere (#2609).
             // The engine's authorization refusal (#4084): no typed 403
             // variant, so the FORBIDDEN problem rides the 500 variant and the
@@ -17261,15 +17261,16 @@ impl ServerImpl {
                     detail,
                 )));
             }
+            // A partition may have committed under a key it never returned: a
+            // retry could fire an already-delivered boundary again, so report
+            // the unknown outcome without advising one (mirrors the create
+            // path, #1582).
             SignalBroadcastReply::Unknown => {
                 return Ok(
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                         "Signal outcome unknown",
                         500,
-                        "the signal broadcast's outcome is unknown: a partition may have \
-                         applied it. Do not retry: once that partition's outcome is known, \
-                         the engine delivers the signal to the partitions still missing it"
-                            .to_string(),
+                        signal_broadcast::OUTCOME_UNKNOWN_DETAIL.to_string(),
                     )),
                 );
             }
