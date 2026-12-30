@@ -100,7 +100,7 @@ async fn start_on(leader: &ServerImpl, p: u64, process_id: &str) -> Vec<Event> {
             .await
             .expect("create commits");
         if item.error.is_none() {
-            return item.events;
+            return Arc::unwrap_or_clone(item.events);
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }

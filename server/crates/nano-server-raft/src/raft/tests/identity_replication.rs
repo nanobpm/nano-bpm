@@ -32,7 +32,7 @@ impl ProposeOk for RaftPartition {
             Some((status, message)) => {
                 anyhow::bail!("engine rejected the proposal: {status} {message}")
             }
-            None => Ok(item.events),
+            None => Ok(Arc::unwrap_or_clone(item.events)),
         }
     }
 }
