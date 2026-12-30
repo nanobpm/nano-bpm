@@ -496,7 +496,7 @@ impl ReadStore {
             if batch.route(&tx, &event, position as u64, at as u64)? == Route::Project {
                 // Not the audit trail: that took the record when it was queued.
                 crate::store::project_state(&tx, &event, position as u64, at as u64)?;
-                batch.projected(&tx, &event, position as u64)?;
+                batch.projected(&tx, &event, position as u64, at as u64)?;
             }
             let end = hot::exported(&tx)?;
             batch.finish(&tx, end)?;

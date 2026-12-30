@@ -382,8 +382,10 @@ pub(crate) fn spawn_exchange(server: ServerImpl) {
 
 #[cfg(test)]
 mod tests {
+    use nano_server_storage::history_archive::read_segment;
     use nano_server_storage::split_history::SplitConfig;
     use nanobpmn_engine_core::Event;
+    use nanobpmn_read_model::history::Scope;
 
     use super::*;
 
@@ -475,5 +477,116 @@ mod tests {
         }
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn archive_at(dir: &std::path::Path) -> BoundedArchive {
+        let archive = DirArchive::open(dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        BoundedArchive::new(archive, Duration::from_secs(60), unix_now_ms).unwrap()
+    }
+
+    /// `archive` mode with today's targets: a file goes only after the target
+    /// acknowledged every instance in it, and a target that fails keeps it.
+    #[test]
+    fn a_pass_deletes_only_files_the_archive_acknowledged() {
+        let (dir, store) = completed("split-pass-archive");
+        store.set_split_limits(limits(
+            crate::ShardRetention::Adaptive { high_bytes: 0 },
+            true,
+        ));
+        let shown = || {
+            let view = store.split_view(Scope::All).unwrap();
+            view.instances().unwrap().len()
+        };
+        // The target takes a batch and does not acknowledge it.
+        let taken = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lines = Arc::clone(&taken);
+        let mut failing = BoundedArchive::spawn(
+            Box::new(move |batch: &[String]| {
+                lines.lock().unwrap().extend_from_slice(batch);
+                Err(std::io::Error::other("no acknowledgement"))
+            }),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(pass(&store, 0, Some(&mut failing)).is_err());
+            assert_eq!(shown(), 3);
+        }
+        assert!(!taken.lock().unwrap().is_empty());
+
+        let target = dir.join("archive");
+        // One archive for all passes, as in production: the directory has one
+        // writer at a time.
+        let mut archive = archive_at(&target);
+        while pass(&store, 0, Some(&mut archive)).unwrap() || shown() > 0 {}
+        assert_eq!(store.split_history_bytes(), 0);
+        let mut archived = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&target).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_string_lossy().ends_with(".ndjson.gz") {
+                let report = read_segment(&path, 1 << 20, |record| {
+                    archived.insert(record.instance_key);
+                });
+                assert_eq!(report.unwrap().corrupt, 0);
+            }
+        }
+        assert_eq!(archived.into_iter().collect::<Vec<_>>(), [1, 2, 3]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The incomplete records go before any file of the history, and the log
+    /// says how many.
+    #[test]
+    fn a_pass_logs_the_incomplete_records_it_deletes_first() {
+        for retention in [
+            crate::ShardRetention::Adaptive { high_bytes: 0 },
+            crate::ShardRetention::Fixed(1),
+        ] {
+            let (dir, store) = completed("split-pass-incomplete");
+            while move_backlog(&store, Duration::ZERO).unwrap() {}
+            let file = dir.join("read-model.incomplete.sqlite");
+            let conn = rusqlite::Connection::open(&file).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE process_instances (key INTEGER); \
+                 INSERT INTO process_instances VALUES (8), (9);",
+            )
+            .unwrap();
+            drop(conn);
+            store.set_split_limits(limits(retention, false));
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || pass(&store, 0, None)).unwrap();
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            let incomplete = log
+                .find("retention deletes the incomplete records")
+                .unwrap();
+            let line = log[incomplete..].lines().next().unwrap();
+            assert!(line.contains("records=2"), "{log}");
+            if let Some(files) = log.find("DELETED history files") {
+                assert!(incomplete < files, "{log}");
+            }
+            assert!(!file.exists());
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

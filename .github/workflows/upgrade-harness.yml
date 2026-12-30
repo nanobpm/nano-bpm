@@ -125,6 +125,11 @@ jobs:
             allow-unreleased: '1'
           - feature: job-priority-v1
             allow-unreleased: '1'
+          # #4834: by-key instance reads through an upgraded gateway beside
+          # members of a release without fenced survivor reads (#4706), with
+          # the owner stopped, a Raft core stalled or an old observer promoted.
+          - feature: fenced-instance-read-v1
+            allow-unreleased: '1'
           # #4700: a signal broadcast whose first partition commits after its
           # client was answered, between an old and an upgraded member. Not a
           # capability: pin the last release without the background delivery
