@@ -54,9 +54,14 @@ impl FirstCopy {
         }
     }
 
-    /// The member is its group's only voter: there is nothing to copy.
+    /// The member is its group's only voter and follows nobody: there is
+    /// nothing to copy. Not if a leader announced a position: then only
+    /// [`holds`](Self::holds) decides, because an old membership in a partial
+    /// log can make the member elect itself.
     pub(super) fn led(&self) {
-        self.complete.store(true, Ordering::SeqCst);
+        if self.target.get().is_none() {
+            self.complete.store(true, Ordering::SeqCst);
+        }
     }
 
     pub(super) fn partial(&self, from: u64) -> Option<PartialCopy> {
@@ -131,5 +136,15 @@ mod tests {
         let copy = FirstCopy::default();
         copy.led();
         assert_eq!(copy.partial(0), None);
+    }
+
+    #[test]
+    fn leading_from_part_of_an_announced_copy_does_not_complete_it() {
+        let copy = FirstCopy::default();
+        copy.announced(commit(100, true));
+        copy.led();
+        assert_eq!(copy.partial(1).and_then(|p| p.of), Some(100));
+        copy.holds(false, 100);
+        assert_eq!(copy.partial(1), None);
     }
 }

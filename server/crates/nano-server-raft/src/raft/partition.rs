@@ -1199,25 +1199,28 @@ impl RaftPartition {
             let whole_log = follows || sole_voter(me);
             // Stricter than `sole_voter`: during a hand-off this member may be
             // only one half of a joint membership, and still be copying from
-            // the leader that is the other half (#4878).
+            // the leader that is the other half (#4878). While it follows
+            // another leader, a membership that names only this member may be
+            // an old one from the part of the log it was sent so far.
             let halves = ms.effective().membership().get_joint_config();
-            let whole_group = !halves.is_empty()
+            let own_group = leader == me
+                && !halves.is_empty()
                 && halves
                     .iter()
                     .all(|voters| voters.len() == 1 && voters.contains(&me));
-            (s.committed, whole_log, follows.then_some(vote), whole_group)
+            (s.committed, whole_log, follows.then_some(vote), own_group)
         });
-        let (committed, whole_log, vote, whole_group) =
-            match tokio::time::timeout(budget, read).await {
-                Ok(Ok(read)) => read,
-                // It stopped while it was asked.
-                Ok(Err(_)) => (None, false, None, false),
-                Err(_) => anyhow::bail!(
-                    "partition {}: the raft core did not report its log within {budget:?}",
-                    self.partition_id
-                ),
-            };
-        if whole_group {
+        let (committed, whole_log, vote, own_group) = match tokio::time::timeout(budget, read).await
+        {
+            Ok(Ok(read)) => read,
+            // It stopped while it was asked.
+            Ok(Err(_)) => (None, false, None, false),
+            Err(_) => anyhow::bail!(
+                "partition {}: the raft core did not report its log within {budget:?}",
+                self.partition_id
+            ),
+        };
+        if own_group {
             self.first_copy.led();
         }
         // The core publishes its log position before it takes a request, so

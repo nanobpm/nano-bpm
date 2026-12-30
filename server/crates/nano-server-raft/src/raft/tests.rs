@@ -14697,15 +14697,46 @@ async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
     );
     joint.raft.shutdown().await.ok();
 
-    // A completed hand-off to node 1. No position was announced, so only the
-    // membership can say that the copy is complete.
+    // The same log cut before the joint entry: node 1 once was the only voter,
+    // and that old membership is all it knows so far. That holds whether or
+    // not node 0 announced a position yet.
+    for (commit, of) in [(Some(100), Some(101)), (None, None)] {
+        let prefix = receive(vec![membership(0, &[1])], commit).await;
+        let (_, partial) = prefix
+            .received_copy(BUDGET)
+            .await
+            .expect("the core answers");
+        assert_eq!(
+            partial,
+            Some(PartialCopy { of, from: 0 }),
+            "an old membership does not complete the copy"
+        );
+        // Leading from that prefix does not complete it either.
+        if of.is_some() {
+            prefix.raft.trigger().elect().await.expect("elect");
+            assert!(
+                prefix
+                    .wait_for_self_leadership(BUDGET)
+                    .await
+                    .expect("the core runs")
+            );
+            let (_, partial) = prefix
+                .received_copy(BUDGET)
+                .await
+                .expect("the core answers");
+            assert_eq!(partial.and_then(|p| p.of), of);
+        }
+        prefix.raft.shutdown().await.ok();
+    }
+
+    // A completed hand-off to node 1, which holds all that node 0 committed.
     let target = receive(
         vec![
             membership(0, &[0]),
             membership(1, &[0, 1]),
             membership(2, &[1]),
         ],
-        None,
+        Some(2),
     )
     .await;
     let (_, partial) = target
