@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ApiBindingSection } from "./ApiBindingSection";
 import CodeEditor from "./CodeEditor";
 import { Badge, Button, SectionLabel } from "@nanobpm/process-explorer/ui";
 import { projectFileEx } from "../lib/api";
@@ -268,6 +269,8 @@ export default function AppManifestEditor({
               </ul>
             )}
           </section>
+
+          <ApiBindingSection manifest={parsed} />
 
           <ManifestInspector idx={idx} parsed={parsed} />
         </aside>
