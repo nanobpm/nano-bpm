@@ -44,6 +44,8 @@ on:
       - 'server/crates/nano-server-storage/src/marker_files.rs'
       - 'server/crates/nano-server-storage/src/seglog.rs'
       - 'server/crates/nano-server-storage/src/snapstream.rs'
+  # The jobs skip drafts: this gives a draft PR its Windows evidence (#4781).
+  workflow_dispatch:
 
 permissions:
   contents: read
