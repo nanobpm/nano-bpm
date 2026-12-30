@@ -20615,7 +20615,29 @@ async fn rf3_transfer_leadership_polling(
             .iter()
             .all(|m| m.as_ref().and_then(|m| m.current_leader) == Some(to as u64))
         {
-            return;
+            // The views alone do not prove a settled leader (#4766): an
+            // election triggered from a stale view may still be queued in the
+            // target's core, and running it deposes the target. The core
+            // handles its queue in order and only this loop adds elections,
+            // so its answer comes after the last of them.
+            let part = nodes[to].raft_registry().get(p).expect("target hosts it");
+            let led_term = part.raft.with_raft_state(|s| {
+                (s.server_state == openraft::ServerState::Leader)
+                    .then(|| s.vote_ref().leader_id().term)
+            });
+            let led_term = tokio::time::timeout_at(deadline.into(), led_term)
+                .await
+                .expect("the target's core answers before the deadline")
+                .expect("the target's core is running");
+            if led_term.is_some()
+                && views
+                    .iter()
+                    .all(|m| m.as_ref().map(|m| m.current_term) == led_term)
+            {
+                return;
+            }
+            tokio::time::sleep(poll).await;
+            continue;
         }
         let max_peer_last_log = views
             .iter()
@@ -29214,6 +29236,43 @@ fn identity_sync_limit_is_capped_by_the_seed_batch() {
     assert_eq!(identity_sync_limit_bytes(0), 0);
 }
 
+/// Exact serialized size of the largest event in `state`'s whole-state sync.
+fn identity_sync_event_bytes(state: &nanobpmn_engine_core::identity::IdentityState) -> usize {
+    identity_sync_sizing_events(state)
+        .map(|event| serde_json::to_vec(&event).expect("serializes").len())
+        .max()
+        .unwrap_or(0)
+}
+
+/// #4632: refusing growth of an oversized identity state must not serialize
+/// it. That took about half a second in a debug build on an idle machine, on
+/// the partition-0 actor, so on a loaded one the caller got a 500 "outcome
+/// unknown" instead of the 400. The unescaped walk alone decides it, down to
+/// the first byte over the limit, on a state holding stamped revisions.
+#[test]
+fn an_oversized_identity_state_is_refused_without_serializing_it() {
+    use nanobpmn_engine_core::identity::{IdentityCommand, IdentityInitialization};
+    let mut state = nanobpmn_engine_core::identity::IdentityState::default();
+    // The default roles bring authorizations (a map with number keys).
+    for command in [
+        IdentityCommand::Initialize(IdentityInitialization::default()),
+        IdentityCommand::CreateGroup {
+            group_id: "eng".into(),
+            name: "Engineering".into(),
+            description: "d".repeat(1024),
+        },
+    ] {
+        state = state.project(&command, false).expect("accepted");
+    }
+    assert!(!state.authorizations.is_empty() && !state.entity_revisions.is_empty());
+    let size = identity_sync_event_bytes(&state);
+    assert_eq!(identity_sync_oversize(&state, size), None);
+    assert_eq!(
+        identity_sync_oversize(&state, size - 1),
+        Some(json_size::Oversize::Unescaped(size))
+    );
+}
+
 /// #3169 review: driven through `apply_identity_command_local` on a
 /// multi-partition server whose partition-0 identity state already STARTS
 /// above the sync bound (e.g. accumulated before the bound shipped) and
@@ -29253,13 +29312,15 @@ async fn oversized_identity_state_still_admits_deletions_but_refuses_growth() {
     let description = "d".repeat(64 * 1024);
     let mut seeded = 0usize;
     loop {
-        let size = p0
-            .with(|j| Ok::<_, ()>(identity_sync_event_bytes(&j.engine().state().identity)))
-            .await
-            .expect("read");
         // Past the bound by at least two groups, so one deletion leaves
         // the state still oversized.
-        if size > limit + 3 * description.len() {
+        let past = limit + 3 * description.len();
+        let seeded_past = p0
+            .with(move |j| {
+                json_size::unescaped_bytes(&j.engine().state().identity).expect("sized") > past
+            })
+            .await;
+        if seeded_past {
             break;
         }
         let command = IdentityCommand::CreateGroup {
