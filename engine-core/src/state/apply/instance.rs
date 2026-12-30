@@ -164,6 +164,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 gateway_subscriptions: BTreeMap::new(),
                 gateway_triggers: BTreeMap::new(),
                 latched_activations: Default::default(),
+                element_started_at: Default::default(),
                 incidents: Vec::new(),
                 variables_spilled: false,
                 multi_instances: BTreeMap::new(),
@@ -440,6 +441,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 // its own incidents explicitly (`IncidentResolved` events emitted
                 // ahead of this record — see `complete_terminate_end`).
                 instance.active.clear();
+                instance.element_started_at.clear();
                 instance.scopes.clear();
                 // #2165: only a live instance can be stranded after its end.
                 instance.last_root_completed = None;
@@ -967,7 +969,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             // source flow scope, so the preserved tree stays consistent.
         }
 
-        Event::ProcessInstanceTerminated { instance_key } => {
+        Event::ProcessInstanceTerminated { instance_key, .. } => {
             state.note_terminated(*instance_key);
             // #2118: a cancelled child's retained output must never release
             // its parent (a cut after `CallReleaseOutputsRetained`, then a
@@ -990,6 +992,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 instance.state = ProcessInstanceState::Terminated;
                 instance.suspended_at = None;
                 instance.active.clear();
+                instance.element_started_at.clear();
                 instance.scopes.clear();
                 // #2165: only a live instance can be stranded after its end.
                 instance.last_root_completed = None;
@@ -1430,11 +1433,17 @@ mod pending_orphan_supersede_tests {
         }
         apply(
             &mut state,
-            &Event::ProcessInstanceTerminated { instance_key: 10 },
+            &Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         );
         apply(
             &mut state,
-            &Event::ProcessInstanceTerminated { instance_key: 30 },
+            &Event::ProcessInstanceTerminated {
+                instance_key: 30,
+                terminated_at: 0,
+            },
         );
         state.backfill_settled_orphan_episodes(local_history.iter());
         assert!(state.pending_orphan_supersedes.is_empty());
@@ -1464,7 +1473,10 @@ mod pending_orphan_supersede_tests {
                 incident_key: 99,
                 episode: 8,
             },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
             Event::VariablesLostQuarantined {
                 instance_key: 20,
                 incident_key: 98,

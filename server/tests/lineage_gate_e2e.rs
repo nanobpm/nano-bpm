@@ -359,10 +359,10 @@ fn a_failure_report_tells_an_exited_member_from_a_running_one() {
     let report = c.report();
     let nodes: Vec<&str> = report.split("--- node ").skip(1).collect();
     assert_eq!(nodes.len(), NODES, "{report}");
-    assert!(nodes[0].starts_with("0 (exited ("), "{report}");
+    assert!(nodes[0].starts_with("0: exited ("), "{report}");
     assert!(nodes[0].contains("failed to bind"), "{report}");
-    assert!(nodes[1].starts_with("1 (running)"), "{report}");
+    assert!(nodes[1].starts_with("1: running"), "{report}");
     assert!(nodes[1].contains("partition="), "{report}");
     assert!(nodes[1].contains("LISTENING_PORT="), "{report}");
-    assert!(nodes[2].starts_with("2 (stopped)"), "{report}");
+    assert!(nodes[2].starts_with("2: stopped"), "{report}");
 }

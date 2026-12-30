@@ -237,6 +237,7 @@ impl Engine {
             instance_key,
             element_instance_key,
             element_id: element_id.clone(),
+            ended_at: 0,
         }];
         self.throw_error_from_end_event(
             instance_key,
@@ -417,6 +418,7 @@ impl Engine {
             instance_key,
             element_instance_key,
             element_id: element_id.clone(),
+            ended_at: 0,
         }];
         let (resume_events, followups) = self.resume_compensation_throw(
             instance_key,

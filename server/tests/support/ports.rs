@@ -24,26 +24,27 @@ const REFUSAL: Duration = Duration::from_millis(if cfg!(windows) { 5_000 } else 
 /// lease ends when the socket is dropped. Every allocator here goes through
 /// this, so their ranges may overlap.
 ///
-/// The lease is the UDP port of the same number: the servers under test only
-/// use TCP, and the kernel gives it to one process of the host. A lock file
-/// excludes only the processes that agree on its directory, and test runs with
-/// a temp directory of their own do not (#4993).
+/// The lease is the UDP port of the same number: a server binds only the TCP
+/// port, so it is not in its way. The kernel gives it to one process at a time,
+/// whatever temp directory that process uses (#4929), and takes it back when
+/// the process ends.
 pub fn lease(port: u16) -> Option<UdpSocket> {
     let lease = UdpSocket::bind(("127.0.0.1", port)).ok()?;
-    // A listener answers (or stalls) a connect; a socket bound but not listening only
-    // fails a trial `bind`. std opens sockets close-on-exec, so a server
-    // another thread spawns meanwhile does not keep the probe open.
+    // A socket that is bound but does not listen only fails a trial `bind`.
+    // port-owner: the lease. This only checks that the port is free.
+    drop(TcpListener::bind(("127.0.0.1", port)).ok()?);
+    // A listener answers (or stalls) a connect. This check comes last, because
+    // the trial listener can still be open: macOS cannot open a socket
+    // close-on-exec, so a server another thread spawned meanwhile may have
+    // inherited it, and would hold the port for as long as it runs (#4929).
     // Bounded: a listener with a full accept backlog never answers, so an
     // unbounded connect would wait for the OS TCP timeout while the caller
     // holds `LEASES`. Only a prompt refusal proves nothing listens.
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     match TcpStream::connect_timeout(&addr, REFUSAL) {
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
-        _ => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Some(lease),
+        _ => None,
     }
-    // port-owner: the lease. This only checks that the port is free.
-    drop(TcpListener::bind(("127.0.0.1", port)).ok()?);
-    Some(lease)
 }
 
 /// Reserves `N` distinct free ports for as long as this process lives, also

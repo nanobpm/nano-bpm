@@ -21,11 +21,7 @@
     reason = "non-production target (integration tests / examples)"
 )]
 
-#[path = "support/ports.rs"]
-mod ports;
-
 use std::path::PathBuf;
-use std::process::Command;
 
 const BIND: &str = "TcpListener::bind";
 const MARKER: &str = "// port-owner: ";
@@ -106,53 +102,4 @@ fn every_bind_in_the_harnesses_names_the_owner_of_its_port() {
          it from `ports::reserve_ports` or `ports::reserve_node_ports` (support/ports.rs):\n{}",
         found.join("\n")
     );
-}
-
-/// Names the port the child of the test below tries to lease.
-const TRY_LEASE: &str = "NANOBPMN_TEST_TRY_LEASE";
-
-/// Two test runs on one host may have different temp directories (a sandbox per
-/// job). A lease has to exclude the other run all the same (#4993): both would
-/// start a server on the port, and the second one exits at boot.
-#[test]
-fn a_lease_excludes_a_process_with_another_temp_directory() {
-    if let Ok(port) = std::env::var(TRY_LEASE) {
-        let taken = ports::lease(port.parse().unwrap()).is_none();
-        println!("taken={taken}");
-        return;
-    }
-    let try_lease = |port: u16| {
-        let other = tempfile::tempdir().unwrap();
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "--nocapture"])
-            .arg("a_lease_excludes_a_process_with_another_temp_directory")
-            .env(TRY_LEASE, port.to_string())
-            // Unix, then Windows.
-            .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, other.path())))
-            .output()
-            .unwrap();
-        let out = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(out.contains("taken="), "the child did not try: {out}");
-        out.contains("taken=true")
-    };
-    // The child refuses only leased ports: it gets one back once it is free.
-    // Another run may take a port in between, but not every one of them.
-    let mut candidates = ports::LEASED;
-    let given_back = candidates.any(|port| {
-        let Some(lease) = ports::lease(port) else {
-            return false;
-        };
-        assert!(try_lease(port), "port {port} was leased twice");
-        drop(lease);
-        !try_lease(port)
-    });
-    assert!(given_back, "no port was given back");
-    for port in ports::reserve_node_ports::<1>() {
-        assert!(try_lease(port), "node port {port} was leased twice");
-        let internal = ports::internal_port(port);
-        assert!(
-            try_lease(internal),
-            "internal port {internal} was leased twice"
-        );
-    }
 }

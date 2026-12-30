@@ -31,10 +31,33 @@ pub fn keep_output(cmd: &mut Command, data: &Path) {
     cmd.stdout(out).stderr(log);
 }
 
+fn log_text(data: &Path) -> String {
+    let bytes = std::fs::read(log_path(data)).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Why the member with data directory `data` stopped, if it exited: its status,
+/// and the last panic in its log without the backtrace, which can fill the
+/// whole log tail.
+pub fn exit_reason(guard: &ServerGuard, data: &Path) -> Option<String> {
+    let status = guard.exited()?;
+    let panic = last_panic(&log_text(data)).map_or(String::new(), |p| format!(": {p}"));
+    Some(format!("exited ({status}){panic}"))
+}
+
+/// The last panic message in `log`: its `panicked at` line up to the backtrace.
+pub fn last_panic(log: &str) -> Option<String> {
+    let lines: Vec<&str> = log.lines().collect();
+    let start = lines.iter().rposition(|l| l.contains("panicked at"))?;
+    let message = lines[start..].iter().take_while(|l| {
+        !l.is_empty() && !l.starts_with("stack backtrace:") && !l.starts_with("note: ")
+    });
+    Some(message.copied().collect::<Vec<_>>().join("\n"))
+}
+
 /// The last `lines` lines of the log of the member with data directory `data`.
 pub fn log_tail(data: &Path, lines: usize) -> String {
-    let bytes = std::fs::read(log_path(data)).unwrap_or_default();
-    let text = String::from_utf8_lossy(&bytes);
+    let text = log_text(data);
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }
@@ -43,17 +66,17 @@ pub fn log_tail(data: &Path, lines: usize) -> String {
 /// running one) and the end of its log.
 pub fn member_report(
     id: usize,
-    guard: Option<&mut ServerGuard>,
+    guard: Option<&ServerGuard>,
     data: &Path,
     debug_raft: impl FnOnce() -> Option<String>,
 ) -> String {
-    let (state, answer) = match guard.map(ServerGuard::exited) {
+    let (state, answer) = match guard.map(|guard| exit_reason(guard, data)) {
         None => ("stopped".to_string(), None),
-        Some(Some(status)) => (format!("exited ({status})"), None),
+        Some(Some(reason)) => (reason, None),
         Some(None) => ("running".to_string(), debug_raft()),
     };
     format!(
-        "--- node {id} ({state})\n/debug/raft: {}\nend of its log:\n{}",
+        "--- node {id}: {state}\n/debug/raft: {}\nend of its log:\n{}",
         answer.as_deref().unwrap_or("no answer"),
         log_tail(data, 60)
     )

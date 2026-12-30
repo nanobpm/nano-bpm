@@ -50,10 +50,10 @@ impl Drop for Cluster {
 
 impl Cluster {
     /// Every member's process state, `/debug/raft` answer and end of log.
-    pub fn report(&mut self) -> String {
-        let reports = self.members.iter_mut().enumerate().map(|(id, m)| {
+    pub fn report(&self) -> String {
+        let reports = self.members.iter().enumerate().map(|(id, m)| {
             let port = m.port;
-            member_report::member_report(id, m.guard.as_mut(), &m.data, || {
+            member_report::member_report(id, m.guard.as_ref(), &m.data, || {
                 request(port, "GET", "/debug/raft", None).map(|(_, body)| body)
             })
         });
@@ -158,8 +158,8 @@ impl Cluster {
     }
 
     /// Waits until member `id` has ended by itself.
-    pub fn wait_exited(&mut self, id: usize) {
-        let guard = self.members[id].guard.as_mut().expect("a started member");
+    pub fn wait_exited(&self, id: usize) {
+        let guard = self.members[id].guard.as_ref().expect("a started member");
         wait_for("the member to exit", Duration::from_secs(60), || {
             guard.exited().is_some()
         });
@@ -175,9 +175,9 @@ impl Cluster {
             .collect()
     }
 
-    pub fn assert_running(&mut self) {
-        for (id, m) in self.members.iter_mut().enumerate() {
-            if let Some(guard) = m.guard.as_mut() {
+    pub fn assert_running(&self) {
+        for (id, m) in self.members.iter().enumerate() {
+            if let Some(guard) = &m.guard {
                 assert!(guard.exited().is_none(), "node {id} exited unexpectedly");
             }
         }
@@ -269,6 +269,7 @@ pub fn wait_leads(c: &Cluster, leader: usize, what: &str) -> RaftView {
 pub fn wait_leads_of(c: &Cluster, p: u64, leader: usize, what: &str) -> RaftView {
     let mut out = None;
     wait_for(what, Duration::from_secs(90), || {
+        c.assert_running();
         let views: Option<Vec<_>> = c
             .running()
             .iter()

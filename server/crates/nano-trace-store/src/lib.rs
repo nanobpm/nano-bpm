@@ -1133,7 +1133,7 @@ impl Inner {
             Event::ProcessInstanceCompleted { instance_key } => {
                 self.finalize_instance(*instance_key, Outcome::Completed, now);
             }
-            Event::ProcessInstanceTerminated { instance_key } => {
+            Event::ProcessInstanceTerminated { instance_key, .. } => {
                 self.finalize_instance(*instance_key, Outcome::Terminated, now);
             }
             // --- Tier 2 recorded-input stimuli (only when enabled) -------------
@@ -1984,6 +1984,7 @@ mod tests {
                     instance_key: 1,
                     element_instance_key: 2,
                     element_id: "task-classify".into(),
+                    ended_at: 0,
                 },
             ],
             1020,
@@ -2067,6 +2068,7 @@ mod tests {
                     instance_key: 1,
                     element_instance_key: 2,
                     element_id: "task-noop".into(),
+                    ended_at: 0,
                 },
             ],
             1020,
@@ -2140,11 +2142,13 @@ mod tests {
                     instance_key: 1,
                     element_instance_key: 3,
                     element_id: "search_recipe".into(),
+                    ended_at: 0,
                 },
                 &Event::ElementCompleted {
                     instance_key: 1,
                     element_instance_key: 4,
                     element_id: "book_table".into(),
+                    ended_at: 0,
                 },
             ],
             1030,
@@ -2187,6 +2191,7 @@ mod tests {
                 element_id: "task".into(),
                 scope: 2,
                 race: None,
+                started_at: 0,
             }],
             1010,
         );
@@ -2199,6 +2204,7 @@ mod tests {
                 element_id: "task".into(),
                 scope: 0,
                 race: None,
+                started_at: 0,
             }],
             1020,
         );
@@ -2253,7 +2259,10 @@ mod tests {
     }
 
     fn terminated(key: u64) -> Event {
-        Event::ProcessInstanceTerminated { instance_key: key }
+        Event::ProcessInstanceTerminated {
+            instance_key: key,
+            terminated_at: 0,
+        }
     }
 
     fn terminating(key: u64) -> Event {
