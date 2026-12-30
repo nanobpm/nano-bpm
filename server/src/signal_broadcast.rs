@@ -401,7 +401,7 @@ impl SignalFanout {
     /// Folds in one local apply.
     pub(crate) fn absorb_local(&mut self, out: KeyedApply) {
         if self.signal_key.is_none() {
-            self.signal_key = signal_key_of(&out.events);
+            self.signal_key = out.events.find(signal_key_of);
         }
         self.accepted |= !out.applied.is_empty();
         self.completed.extend(out.applied);
@@ -418,7 +418,7 @@ impl SignalFanout {
             RoutedApply::Applied(events) => {
                 self.indeterminate.remove(&p);
                 self.absorb_local(KeyedApply {
-                    events,
+                    events: AppliedEvents::from(events),
                     applied: vec![p],
                     ..Default::default()
                 });

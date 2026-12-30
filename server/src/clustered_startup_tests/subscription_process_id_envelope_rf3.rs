@@ -86,7 +86,9 @@ async fn open_routed(nodes: [&ServerImpl; 3], nth: usize) -> Vec<Option<String>>
     };
     // The gateway routes the opening to the message partition, as the
     // REST create path does.
-    nodes[0].drive_subscription_routing(events, None).await;
+    nodes[0]
+        .drive_subscription_routing(events.to_vec(), None)
+        .await;
     for _ in 0..500 {
         let mut seen = Vec::new();
         for n in nodes {
