@@ -637,7 +637,7 @@ pub const NANO_SHAPES_NS: &str = "https://nanobpm.io/schema/shapes/1.0";
 
 /// The Zeebe extension XML namespace (`xmlns:zeebe`); task definitions,
 /// headers and envelope-binding properties are recognised only in it.
-pub const ZEEBE_NS: &str = "http://camunda.org/schema/zeebe/1.0";
+pub use nanobpmn_engine_core::bpmn::ZEEBE_NS;
 
 /// Resolve the namespace URI of a qualified element name against the active
 /// prefix index (innermost declaration wins); `None` when undeclared.
