@@ -412,6 +412,9 @@ async fn a_membership_change_completes_after_the_leaders_slow_append_of_it() {
     group.assert_leader_kept("while the leader appends the membership entry");
     assert!(!change.is_finished(), "changed before it was durable");
     for follower in &group.parts[1..] {
+        // The held entry is the joint configuration, whose voters are the union
+        // of the old and the new ones: the voters alone would not show it.
+        assert!(!follower.in_joint_config(), "replicated before durable");
         assert_eq!(voters(follower), [0, 1, 2], "replicated before durable");
     }
 
@@ -453,11 +456,13 @@ async fn a_member_is_removed_while_its_replication_read_is_held() {
     assert!(wait_until(5_000, passed).await, "member 1 has the entry");
     // From here on only member 2 needs a read that starts this early.
     let reads = append_gate::hold_reads_up_to(&group.dirs[0], index);
-    group.reconnect(2);
+    // Member 2 stays cut off until its read is held: a read that passed before
+    // the hold would otherwise still deliver the entry.
     assert!(
         wait_until(10_000, || reads.waiting() == 1).await,
         "read held"
     );
+    group.reconnect(2);
     tokio::time::sleep(HELD).await;
     group.assert_leader_kept("while the read for member 2 waits");
     assert_eq!(reads.waiting(), 1, "the read still waits");
