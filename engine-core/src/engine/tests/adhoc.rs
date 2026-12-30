@@ -8990,6 +8990,7 @@ fn adhoc_path_seed_dropped_at_inner_instance_teardown() {
             instance_key: inst,
             element_instance_key: inner[0],
             element_id,
+            ended_at: 0,
         },
     );
     assert!(

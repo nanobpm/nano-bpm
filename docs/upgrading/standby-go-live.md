@@ -197,6 +197,11 @@ STANDBY_BASE_POSITION=<n>
 STANDBY_READINESS=...
 ```
 
+A copy starts where the old node's read model is. If that is more than the journal budget behind
+(`NANOBPMN_STANDBY_HOLD_BYTES`, 512 MiB), the new node could not follow the copy. The attach then waits up
+to 60 seconds for the read model to catch up. If that is not enough, it
+[refuses](#the-attach-is-refused-because-of-the-hold-budget), and the old node serves on.
+
 Go on soon. If the new node falls more than 512 MiB of journal behind, the old node stops holding the
 journal for it, and you have to attach again. To wait longer, keep the command in step 4 running without
 `--until-caught-up`, and stop it before the go-live.
@@ -475,6 +480,17 @@ long each command waits depends on the request:
 
 If the new data directory's `external/documents` goes missing after the attach, `follow`, `go-live` and a
 start fail rather than go on with an empty store. Restore it, or attach again before the go-live.
+
+### The attach is refused because of the hold budget
+
+The attach exits with 1, and the message contains `past the hold budget`. The old node serves on.
+Do what fits the message, then run the same `attach` command again:
+
+| The message says | What to do |
+|---|---|
+| The read model is still behind its journal. | Wait until it has caught up, for example at a quieter time. If it does not catch up, look for `read-model export failed` in the old node's log and fix that first. |
+| The current journal segment is too large. | Wait for the old node's next snapshot. This happens only if the budget is smaller than a journal segment, or if you turned off the size limit of segments (`NANOBPMN_JOURNAL_SEGMENT_BYTES=0`). |
+| The journal and documents grew past the budget during the copy. | Attach at a quieter time. If it happens again, restart the old node with a larger `NANOBPMN_STANDBY_HOLD_BYTES`, and plan the disk space for it. |
 
 ### The old host is lost
 

@@ -5,10 +5,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use nanobpmn_engine_core::{Command, Event, ProcessBuilder, ProcessDefinition};
+use nanobpmn_engine_core::{Command, Event, ProcessBuilder, ProcessDefinition, Value};
 use nanobpmn_read_model::ReadStore;
 use nanobpmn_read_model::history::Scope;
-use nanobpmn_read_model::history::split::{LogRange, SplitConfig};
+use nanobpmn_read_model::history::copy::digest_files;
+use nanobpmn_read_model::history::split::{LogRange, RetentionLimits, RetentionMode, SplitConfig};
 
 use super::*;
 use crate::journal::Journal;
@@ -2266,4 +2267,160 @@ fn the_copy_of_a_split_read_model_fits_together_while_instances_move() {
     assert!(verify_base_copy(&dest).is_err());
     fs::remove_file(&segment).unwrap();
     assert!(verify_base_copy(&dest).is_err());
+}
+
+/// A node with a split read model whose `keys` completed: 20 of 40, 12 moved.
+fn split_node(tag: &str) -> (Node, Vec<u64>) {
+    let mut node = Node::loaded_with(tag, 0, |path| open_split(path, 0));
+    let keys: Vec<u64> = shown(&node.store).into_iter().take(20).collect();
+    for key in &keys {
+        node.apply(Command::cancel_instance(*key));
+    }
+    node.export_up_to(node.events.len());
+    for _ in 0..6 {
+        assert_eq!(node.store.move_completed().unwrap().moved, 2);
+    }
+    (node, keys)
+}
+
+fn shown(store: &ReadStore) -> Vec<u64> {
+    let view = store.split_view(Scope::All).unwrap();
+    let mut keys: Vec<u64> = view.instances().unwrap().iter().map(|i| i.0).collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn digest(path: &Path) -> nanobpmn_read_model::digest::HistoryDigest {
+    let conn = Connection::open(path).unwrap();
+    let schema = nanobpmn_read_model::digest::schema_info(&conn).unwrap();
+    let plan = nanobpmn_read_model::digest::DigestPlan::full(&schema);
+    digest_files(path, &plan).unwrap()
+}
+
+/// Copies `node` while `meanwhile` runs, after the hot store was copied and
+/// before the history files are, and checks that the copy is the state at the
+/// barrier.
+fn copy_split_during(node: &Node, tag: &str, meanwhile: impl Fn(&ReadStore)) -> PathBuf {
+    let source = node.dir.join("read-model.sqlite");
+    let before = (shown(&node.store), digest(&source));
+    let dest = temp_dir(tag);
+    let manifest = node
+        .copy_with(&dest, &node.sources(), &|stage| {
+            if stage == CopyStage::Copying {
+                meanwhile(&node.store);
+            }
+        })
+        .unwrap();
+    verify_base_copy(&dest).unwrap();
+    let copy = dest.join("read-model.sqlite");
+    assert_ne!(digest(&source), before.1, "the source did not change");
+    assert_eq!(digest(&copy), before.1);
+    let copied = open_split(&copy, manifest.base_position);
+    assert_eq!(shown(&copied), before.0);
+    drop(copied);
+    dest
+}
+
+/// ADR 0075 (L3): late changes, deletions, retention and new files during the
+/// copy. The files are pinned with the hot store, so none of it reaches the
+/// copy, not even in a file that is copied after it.
+#[test]
+fn every_writer_of_a_split_read_model_may_run_during_the_copy() {
+    let (node, keys) = split_node("split-writers");
+    let segments = || {
+        let names = fs::read_dir(&node.dir).unwrap();
+        names
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("read-model.history.") && n.ends_with(".sqlite"))
+            .collect::<BTreeSet<_>>()
+    };
+    let before = segments();
+    copy_split_during(&node, "split-writers-dest", |store| {
+        let late = Event::VariablesUpdated {
+            instance_key: keys[0],
+            variables: std::collections::BTreeMap::from([("late".to_string(), Value::Int(1))]),
+        };
+        let deletion = Event::ProcessInstanceHistoryDeleted {
+            instance_key: keys[2],
+        };
+        store.export(&[&late, &deletion]).unwrap();
+        while store.move_completed().unwrap().moved > 0 {}
+        store.set_split_limits(RetentionLimits {
+            mode: RetentionMode::Off,
+            max_bytes: 0,
+            max_instances: 6,
+        });
+        assert!(store.enforce_retention(None).unwrap().segments > 0);
+    });
+    let after = segments();
+    assert!(before.difference(&after).next().is_some(), "none dropped");
+    assert!(after.difference(&before).next().is_some(), "none created");
+}
+
+/// A wipe and the retraction of lost events during the copy leave it alone. A
+/// copy that starts before the rebuild ended is refused.
+#[test]
+fn a_wipe_and_a_retraction_during_the_copy_do_not_reach_it() {
+    let (node, keys) = split_node("split-wipe");
+    // The log loses the last cancellations.
+    let end = node.events.len() - 30;
+    let log: Vec<&Event> = node.events[..end].iter().collect();
+    let begin = |store: &ReadStore| {
+        store.set_split_log_range(LogRange {
+            floor: 0,
+            end: end as u64,
+        });
+        store.reset().unwrap();
+        store.begin_split_rebuild().unwrap();
+    };
+    copy_split_during(&node, "split-wipe-dest", |store| {
+        begin(store);
+        store.export(&log).unwrap();
+        store.finish_split_rebuild().unwrap();
+        while store.move_completed().unwrap().moved > 0 {}
+    });
+    assert_eq!(shown(&node.store).len(), 40);
+    let moved = node.store.split_view(Scope::Instance(keys[19])).unwrap();
+    assert!(
+        moved
+            .instances()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| *k == keys[19]),
+        "the withdrawn completion hid its instance"
+    );
+
+    begin(&node.store);
+    let dest = temp_dir("split-wipe-refused");
+    let refused = node.copy(&dest).unwrap_err().to_string();
+    assert!(refused.contains("rebuil"), "{refused}");
+    assert!(verify_base_copy(&dest).is_err());
+}
+
+/// Retention deletes what is left of the terminal archive during the copy.
+#[test]
+fn the_incomplete_records_expire_during_the_copy_and_stay_in_it() {
+    let (mut node, _) = split_node("split-incomplete");
+    let path = node.dir.join("read-model.sqlite");
+    let records = |dir: &Path| dir.join("read-model.incomplete.sqlite");
+    let conn = Connection::open(records(&node.dir)).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE process_instances (key INTEGER); \
+         INSERT INTO process_instances VALUES (8), (9);",
+    )
+    .unwrap();
+    drop(conn);
+    node.store = ReadStore::open(None).unwrap();
+    node.store = open_split(&path, node.events.len() as u64);
+    assert_eq!(node.store.incomplete_records().unwrap().0, 2);
+    let dest = copy_split_during(&node, "split-incomplete-dest", |store| {
+        store.set_split_limits(RetentionLimits {
+            mode: RetentionMode::Drop,
+            max_bytes: 0,
+            max_instances: 0,
+        });
+        assert_eq!(store.enforce_retention(None).unwrap().incomplete, 2);
+    });
+    assert!(!records(&node.dir).exists());
+    assert_eq!(dump_tables(&records(&dest))[0].1.len(), 2);
 }

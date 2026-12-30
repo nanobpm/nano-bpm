@@ -12,6 +12,8 @@ use super::split::{LogRange, Place, RetentionMode, Split, SplitConfig};
 use super::{HistoryError, Scope, TableRows, UnitId, codec, hot, sqlite};
 use crate::store::ReadStore;
 
+mod failure_cases;
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// A log and the pair of stores that project it.
@@ -524,13 +526,16 @@ fn a_replica_that_moved_at_another_time_has_the_same_rows_and_revision() {
 
 #[test]
 fn a_change_waits_for_a_missing_file_and_reads_name_it() {
-    for mode in [
-        RetentionMode::Off,
-        RetentionMode::Drop,
-        RetentionMode::Archive,
+    // `Off` with a count is the fixed cap.
+    for (mode, max_instances) in [
+        (RetentionMode::Off, 0),
+        (RetentionMode::Off, 1),
+        (RetentionMode::Drop, 0),
+        (RetentionMode::Archive, 0),
     ] {
         let mut rig = Rig::with(SplitConfig {
             retention: mode,
+            max_instances,
             ..SplitConfig::default()
         });
         run(&mut rig, 1..=1);
@@ -1730,8 +1735,11 @@ fn the_digest_does_not_depend_on_where_an_instance_is() {
         ..SplitConfig::default()
     });
     run(&mut start, 1..=4);
+    // A tree, whose deletion is recorded for each instance of it.
+    start.push([created(7, None), created(8, Some(7))]);
+    start.push([completed(8), completed(7)]);
     start.drain();
-    start.push([updated(1, 7), deleted(2), created(9, None)]);
+    start.push([updated(1, 7), deleted(2), deleted(7), created(9, None)]);
     run(&mut start, 5..=6);
     let want = {
         let plain = plain(&start.log);
@@ -3084,8 +3092,59 @@ fn an_empty_file_left_by_a_crash_does_not_stop_retention() {
     }
 }
 
+/// Every other test here runs without disk syncs. This one creates, fills and
+/// deletes history files as production does, with `synchronous=FULL`, and loses
+/// the hot store in between.
+#[test]
+fn a_move_and_the_removal_of_a_file_work_with_the_sync_of_production() {
+    let level = |conn: &rusqlite::Connection| -> i64 {
+        conn.query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap()
+    };
+    sqlite::with_production_sync(|| {
+        let mut rig = Rig::with(SplitConfig {
+            batch_units: 1,
+            segment_instances: 1,
+            ..SplitConfig::default()
+        });
+        run(&mut rig, 1..=4);
+        rig.drain();
+        let files = rig.files("segment");
+        assert_eq!(files.len(), 4);
+        // Both sides of the hand-off commit with FULL (2).
+        for file in files.iter().chain(&rig.files("ledger")) {
+            assert_eq!(level(&sqlite::open_existing(file).unwrap()), 2);
+        }
+        let hot = hot::durably(&mut rig.store().conn.lock().unwrap(), |tx| Ok(level(tx)));
+        assert_eq!(hot.unwrap(), 2);
+
+        rig.push([updated(1, 7), deleted(2)]);
+        rig.drain();
+        rig.crash();
+        rig.check("moved, changed and deleted");
+        lose_and_open(&mut rig);
+        rig.check("the hot store is lost");
+        rig.drain();
+
+        let before = rig.files("segment").len();
+        rig.store().set_split_limits(super::split::RetentionLimits {
+            mode: RetentionMode::Off,
+            max_bytes: 0,
+            max_instances: 1,
+        });
+        let done = rig.store().enforce_retention(None).unwrap();
+        assert!(done.segments > 0);
+        assert_eq!(rig.files("segment").len(), before - done.segments);
+        assert_eq!(rig.places().len(), 1);
+        rig.crash();
+        assert_eq!(rig.places().len(), 1);
+    });
+}
+
 /// Windows flushes a file only through a handle that may write. Here a file
 /// that may only be written stands for it: a handle opened for reading fails.
+/// Windows has no such mode, and needs no stand-in: there every other test that
+/// creates a history file fails without a handle that may write.
 #[cfg(unix)]
 #[test]
 fn a_file_is_synced_through_a_handle_that_may_write() {
@@ -3214,6 +3273,35 @@ fn a_dropped_file_that_could_not_be_deleted_is_deleted_later() {
     assert_eq!(rig.store().enforce_retention(None).unwrap().segments, 1);
     assert_eq!(rig.files("segment"), files[2..]);
     assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [3]);
+}
+
+/// Unix deletes a file that a reader has open, Windows refuses to. On both the
+/// reader sees all it saw before, and the file is gone after it.
+#[test]
+fn a_file_dropped_under_a_reader_is_deleted_at_the_latest_after_it() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        max_instances: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=2);
+    rig.drain();
+    let files = rig.files("segment");
+    assert_eq!(files.len(), 2);
+    let view = rig.store().split_view(Scope::All).unwrap();
+    assert!(view.read(UnitId::Instance(1)).unwrap().is_some());
+    let done = rig.store().enforce_retention(None);
+    assert_eq!(done.is_err(), cfg!(windows), "{done:?}");
+    assert_eq!(files[0].exists(), cfg!(windows));
+    assert!(view.read(UnitId::Instance(1)).unwrap().is_some());
+    // New readers do not see it any more, also while the file is still there.
+    assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [2]);
+    drop(view);
+    rig.store().enforce_retention(None).unwrap();
+    assert_eq!(rig.files("segment"), files[1..]);
+    rig.crash();
+    assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [2]);
 }
 
 /// So is a file whose creation failed before it was listed.

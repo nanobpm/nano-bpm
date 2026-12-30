@@ -48,6 +48,7 @@ mod journal_compaction;
 mod json_size;
 mod keep_alive;
 mod layout_group;
+mod live_topology;
 #[cfg(any(test, feature = "console"))]
 mod owner_incident_lookup;
 #[cfg(test)]
@@ -2898,6 +2899,8 @@ pub struct ServerImpl {
     reclaim_via_handoff: bool,
     /// The leader-durable lineage gate (#4684), see [`self_promotion_server`].
     lineage: Arc<self_promotion_server::LineageState>,
+    /// What each peer last reported about its replicas, for `/v2/topology`.
+    peer_statuses: live_topology::SharedPeerStatuses,
     /// Incumbent side of an in-flight leadership hand-off: the partitions for which
     /// THIS node (the failover leader) is currently executing a hand-off to a
     /// returning owner, each mapped to its completion-pause deadline (ADR 0019).
@@ -3836,6 +3839,7 @@ impl ServerImpl {
                 replication_mode,
             ),
             lineage: Arc::default(),
+            peer_statuses: Arc::default(),
             handoff_gated: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             handoff_reserved: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             handoff_reservation: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -4991,10 +4995,22 @@ impl ServerImpl {
                 .await
                 .map_err(|e| (500u16, format!("raft dispatch failed: {e}"))),
         )?;
-        part.observe_leader_commit(leader_commit, &resp);
         if is_snapshot {
             let _required = self.required_cluster_features().await;
         }
+        // #4312: admitted before the member was suspended, answered after: the
+        // abandoned lineage's leader must not count this acknowledgement. This
+        // is the LAST await-free step before the answer: any await after it
+        // (e.g. the snapshot feature sync above, which can block on another
+        // partition's engine probe) would reopen the window. Guarded by
+        // `the_suspension_gate_is_the_last_step_before_a_raft_answer`.
+        if part.is_suspended() {
+            return Err((
+                500u16,
+                format!("partition {partition}: this member's lineage is abandoned (#4312)"),
+            ));
+        }
+        part.observe_leader_commit(leader_commit, &resp);
         serde_json::to_value(resp).map_err(|e| (500u16, format!("encode raft response: {e}")))
     }
 }
@@ -11835,22 +11851,17 @@ impl ServerImpl {
         }
         match result {
             Some(instance) if !visible.admits(&instance.process_id) => Ok(forbidden()),
-            // #4502: an ACTIVE row the hosted Raft member does not confirm may
-            // lag a completion a survivor already served: unavailable, not stale.
-            Some(instance)
-                if instance.state == ProcessInstanceState::Active
-                    && !self.owner_active_row_current(key).await =>
-            {
-                Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                        ProblemKind::Unavailable,
-                        format!(
-                            "process instance {key}: this node's read model is catching up \
+            // #4502, #4919: a live row the hosted Raft member does not confirm
+            // may lag a change a survivor already served: unavailable, not stale.
+            Some(instance) if !self.owner_row_current(key, instance.state).await => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                    ProblemKind::Unavailable,
+                    format!(
+                        "process instance {key}: this node's read model is catching up \
                              with its partition; retry"
-                        ),
-                    )),
-                )
-            }
+                    ),
+                )),
+            ),
             Some(instance) => Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
                 process_instance_result(
                     &instance,
@@ -12274,14 +12285,15 @@ impl ServerImpl {
         )
     }
 
-    /// Reports the real cluster topology: one broker per node, each advertising
+    /// Reports the cluster as this gateway knows it now ([`live_topology`],
+    /// #4888): one broker per node it hears from, each advertising
     /// every partition it is a replica of (deterministic `replicas_of` placement).
     /// Partition ids are surfaced 1-based (Camunda convention) over nano's 0-based
-    /// internal partitions. The replica that leads a partition (`leader_of`, the
-    /// replica-set head today) is reported as `leader`; the other replicas under
-    /// RF>1 are reported as `follower`. `replication_factor` is the cluster's
-    /// `effective_rf()`. A single-node cluster reports one broker leading every
-    /// partition at RF=1.
+    /// internal partitions. A partition's `leader` is the node that reports to
+    /// lead it; none is reported when no node does. `replication_factor` is the
+    /// cluster's `effective_rf()`. A single-node cluster reports one broker
+    /// leading every partition at RF=1. It never waits for a peer: clients call
+    /// it to detect Nano.
     pub(crate) async fn get_topology_impl(&self) -> Result<apis::cluster::GetTopologyResponse, ()> {
         use apis::cluster::GetTopologyResponse as Resp;
 
@@ -12309,30 +12321,27 @@ impl ServerImpl {
             parse_host_port(url).unwrap_or(("0.0.0.0".to_string(), self_port))
         };
 
+        let live = self.live_topology();
         let brokers: Vec<models::BrokerInfo> = (0..num_nodes)
+            .filter(|&node| live.is_listed(node))
             .map(|node| {
                 // Every partition this node is a replica of (leader OR follower),
-                // not just the ones it owns. `leader_of` (== owner today) marks the
-                // leader; the other replicas in `replicas_of(p)` are followers. This
-                // makes replication visible in the topology under RF>1 instead of
-                // the old owner-only, all-"leader" view.
+                // not just the ones it owns.
                 // An observer (ADR 0072) is a learner of every partition: it
-                // lists them all as `follower` (never `leader`; the upstream
-                // role enum has no `learner`) with its lag when this gateway
-                // leads the partition.
+                // lists them all as `follower` (the upstream role enum has no
+                // `learner`) with its lag when this gateway leads the
+                // partition. It leads only after a promotion.
                 let observer = topology.is_observer(node);
                 let partitions: Vec<models::Partition> = (0..num_partitions)
                     .filter(|p| observer || topology.replicas_of(*p).contains(&node))
-                    .map(|p| models::Partition {
+                    .map(|p| (p, live.replica(node, p)))
+                    .map(|(p, replica)| models::Partition {
                         // 1-based partition id (Camunda convention).
                         partition_id: (p + 1) as i32,
-                        role: if !observer && topology.leader_of(p) == node {
-                            "leader".to_string()
-                        } else {
-                            "follower".to_string()
-                        },
-                        health: "healthy".to_string(),
-                        // Every replica Nano reports is serving; there is no
+                        role: replica.role.to_string(),
+                        health: replica.health.to_string(),
+                        // The state in the cluster configuration, not the live
+                        // one: every replica is a permanent member, there is no
                         // joining/leaving/learner phase to advertise.
                         state: "active".to_string(),
                         nano_replication_lag: if observer {
@@ -15566,22 +15575,30 @@ impl ServerImpl {
     /// Peer-side of query forwarding: answers a GET-by-key read for a key this
     /// node owns from its local read model. Returns `(200, entity-json)` or
     /// `(404, None)` (or `(500, None)` on a serialization error). The gateway
-    /// reconstructs the typed REST response from the status + body.
+    /// reconstructs the typed REST response from the status + body. `state`
+    /// receives the state of the instance row an instance read answered from:
+    /// the body names it as REST does, where a cancelling instance is already
+    /// TERMINATED.
     pub(crate) fn read_by_key_local(
         &self,
         kind: crate::falcon::ReadKind,
         key: u64,
+        state: &mut Option<ProcessInstanceState>,
     ) -> (u16, Option<serde_json::Value>) {
         use crate::falcon::ReadKind;
         let body = match kind {
             ReadKind::ProcessInstance => self.store.process_instance(key).map(|x| {
+                *state = Some(x.state);
                 serde_json::to_value(process_instance_result(
                     &x,
                     &readstore::RootResolver::new(|k| self.store.process_instance(k)),
                 ))
             }),
             ReadKind::ProcessInstanceHistory => match self.store.try_process_instance_any(key) {
-                Ok(row) => row.map(|x| Ok(history_state_body(x.state))),
+                Ok(row) => row.map(|x| {
+                    *state = Some(x.state);
+                    Ok(history_state_body(x.state))
+                }),
                 Err(_) => return (500, None),
             },
             ReadKind::Incident => self
@@ -25243,7 +25260,8 @@ impl ServerImpl {
                 if let Some(epoch) = promoted.as_ref().and_then(|m| m.epoch_of(p)) {
                     server
                         .resume_promoted_partition(p, epoch, engine, transport.clone())
-                        .await;
+                        .await
+                        .unwrap_or_else(|e| refuse_to_start(&e));
                     continue;
                 }
                 if let Some(entry) = adopted.get(&p) {
@@ -25319,12 +25337,15 @@ impl ServerImpl {
                 if server.raft_registry().get(p).is_some() {
                     continue;
                 }
+                if server.boot_leaves_unhosted(p, None) {
+                    continue;
+                }
                 let hosted = if owner_legacy {
                     // #2241: replication held until the legacy log is compacted.
                     let Some(dir) = log_dir else {
                         continue;
                     };
-                    host_legacy_partition_owner(
+                    promoted_lineage_server::host_legacy_partition_owner(
                         topology.node_id as u64,
                         p,
                         engine,
@@ -25342,6 +25363,7 @@ impl ServerImpl {
                         log_dir,
                     )
                     .await
+                    .map(crate::raft::HeldPartition::from)
                 };
                 match hosted {
                     Ok(part) => {
@@ -25357,7 +25379,9 @@ impl ServerImpl {
                         {
                             refuse_to_start(&e);
                         }
-                        server.install_member(Arc::new(part));
+                        if !server.publish_booted_or_bar_gc(p, part).await {
+                            continue;
+                        }
                         tracing::info!(
                             "raft: node {} hosting a member for partition {p}",
                             topology.node_id
@@ -25435,6 +25459,9 @@ impl ServerImpl {
                     if server.raft_registry().get(p).is_some() || server.lineage_held(p) {
                         continue;
                     }
+                    if server.boot_leaves_unhosted(p, None) {
+                        continue;
+                    }
                     let Some(engine) = server.engine.local_for_partition(p).cloned() else {
                         continue;
                     };
@@ -25451,6 +25478,7 @@ impl ServerImpl {
                             transport.clone(),
                         )
                         .await
+                        .map(crate::raft::HeldPartition::from)
                     } else {
                         // #2241/#2284: resuming the owner's on-disk lineage takes
                         // the same legacy cutover as the non-deferred loop.
@@ -25461,7 +25489,9 @@ impl ServerImpl {
                     };
                     match hosted {
                         Ok(part) => {
-                            server.install_member(Arc::new(part));
+                            if !server.publish_booted_or_bar_gc(p, part).await {
+                                continue;
+                            }
                             tracing::info!(
                                 "raft: node {} hosting owned partition {p} ({})",
                                 topology.node_id,
@@ -25502,7 +25532,7 @@ impl ServerImpl {
             // forms the group as the SOLE voter and adds the other replicas as
             // learners (below), so a write acks on the leader alone and ships to the
             // learners asynchronously — `acks=1` for the workflow log.
-            for p in topology.replica_partitions() {
+            'form: for p in topology.replica_partitions() {
                 if topology.leader_of(p) != topology.node_id {
                     continue;
                 }
@@ -25513,7 +25543,13 @@ impl ServerImpl {
                 // leadership hand-off (recovery tick) instead of forming a competing
                 // group. Leave the member an uninitialized receiver.
                 // #3704: likewise an adopted lineage never forms the old group.
-                if adopted.contains_key(&p) || led.as_ref().is_some_and(|led| !led.contains(&p)) {
+                // #4312: nor does one adopted, or pending, since boot began.
+                let superseded =
+                    || server.peer_adoption_pending(p) || server.receiver_adopted_for(p).is_some();
+                if adopted.contains_key(&p)
+                    || superseded()
+                    || led.as_ref().is_some_and(|led| !led.contains(&p))
+                {
                     continue;
                 }
                 if handoff_incumbents.contains(&p) {
@@ -25551,6 +25587,11 @@ impl ServerImpl {
                             break;
                         }
                         Err(e) => {
+                            // #4312: an adoption stopped this core; its
+                            // group is never formed.
+                            if superseded() {
+                                continue 'form;
+                            }
                             tracing::warn!("raft: initialize partition {p} failed: {e}; retrying");
                         }
                     }
@@ -28493,14 +28534,15 @@ impl ServerImpl {
             );
             return None;
         }
-        // Fallible probe (`try_with`): the actor can die between the is_alive
+        // Fallible probe (`try_liveness_probe`, whose places in the queue no
+        // other caller can use up, #4819): the actor can die between the is_alive
         // check above and the queued probe running — its AliveGuard then drops
         // the probe's reply sender, and an infallible `with` would PANIC here,
         // unwinding the liveness supervisor and halting recovery for EVERY
         // partition (#1473 review). `None` is just an unhealthy engine.
         let fenced = match tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
-            handle.try_with(|journal| journal.is_fenced()),
+            handle.try_liveness_probe(|journal| journal.is_fenced()),
         )
         .await
         {
@@ -29080,6 +29122,18 @@ impl ServerImpl {
         } else {
             raft_log_dir_for(p)
         };
+        // #4312: a resumed log is the OLD lineage, so no core starts on it
+        // while a peer's adoption is pending. The partition stays down, its
+        // files untouched, until a re-announcement records the adoption and
+        // installs the receiver.
+        if log_dir.is_some() && self.peer_adoption_pending(p) {
+            tracing::warn!(
+                partition = p,
+                "raft partition core is stopped and a peer's promotion is pending; not \
+                 resuming the abandoned lineage (#4312)"
+            );
+            return false;
+        }
         // A quorum VOTER with no durable log (an in-memory deployment) has nothing
         // to resume: rebuilding it would hand the group an EMPTY voter — no log,
         // no persisted vote — that can vote twice in a term or help elect a stale
@@ -29912,22 +29966,25 @@ impl ServerImpl {
     /// promoted observer serves the partitions it leads through it
     /// ([`node_may_serve_led_partition`]).
     fn led_partitions(&self) -> Vec<u64> {
-        let topology = self.engine.topology();
-        let node_id = topology.node_id as u64;
-        (0..topology.num_partitions)
-            .filter(|&p| {
-                self.raft.get(p).is_some_and(|part| {
-                    // A staged observer lineage (#3590) is not served yet.
-                    !part.proposals_held()
-                        && part.raft.metrics().borrow().current_leader == Some(node_id)
-                        && node_may_serve_led_partition(
-                            topology.is_local_observer(),
-                            self.current_app_epoch(p),
-                            self.observer_lineage_staged(p),
-                        )
-                })
-            })
+        (0..self.engine.topology().num_partitions)
+            .filter(|&p| self.serves_led_partition(p))
             .collect()
+    }
+
+    /// Whether this node leads `p` and serves it: the member of
+    /// [`Self::led_partitions`]. The topology names no other leader (#4888).
+    fn serves_led_partition(&self, p: u64) -> bool {
+        let topology = self.engine.topology();
+        self.raft.get(p).is_some_and(|part| {
+            // A staged observer lineage (#3590) is not served yet.
+            !part.proposals_held()
+                && part.raft.metrics().borrow().current_leader == Some(u64::from(topology.node_id))
+                && node_may_serve_led_partition(
+                    topology.is_local_observer(),
+                    self.current_app_epoch(p),
+                    self.observer_lineage_staged(p),
+                )
+        })
     }
 
     /// The one guard every AUTOMATIC leadership path checks (#3590): whether
@@ -37954,45 +38011,50 @@ use nanobpmn_search::job::job_kind_enums;
 /// [`query::SortVal::Null`] (before every present value), and unknown fields
 /// fall back to the stable `job.key` tiebreak (#1344). Extracted from the
 /// handler so the ordering contract is unit-testable without a full deploy.
-fn job_sort_val(job: &readstore::JobRow, field: &str) -> query::SortVal {
+fn job_sort_field(field: &str) -> query::SortField<readstore::JobRow> {
     match field {
-        "processInstanceKey" => query::SortVal::Num(job.instance_key as i128),
-        "elementId" => query::SortVal::Str(job.element_id.clone()),
-        "elementInstanceKey" => query::SortVal::Num(job.element_instance_key as i128),
-        "type" => query::SortVal::Str(job.job_type.clone()),
-        "state" => query::SortVal::Str(job_state_enum(job.state).to_string()),
-        "retries" => query::SortVal::Num(job.retries as i128),
+        "processInstanceKey" => query::SortField::Num(|job| job.instance_key as i128),
+        "elementId" => query::SortField::Text(|job| job.element_id.clone()),
+        "elementInstanceKey" => query::SortField::Num(|job| job.element_instance_key as i128),
+        "type" => query::SortField::Text(|job| job.job_type.clone()),
+        "state" => query::SortField::Text(|job| job_state_enum(job.state).to_string()),
+        "retries" => query::SortField::Num(|job| job.retries as i128),
         // Sort the projected response value: `job_search_result` returns `""`
         // for both `None` and a legacy `Some("")`, so they must tie here too.
-        "worker" => query::SortVal::Str(job_worker(job)),
-        "processDefinitionId" => query::SortVal::Str(job.process_definition_id.clone()),
-        "processDefinitionKey" => query::key_sort_val(&job.process_definition_key),
-        "errorCode" => query::opt_str_sort_val(job.error_code.as_deref()),
-        "errorMessage" => query::opt_str_sort_val(job.error_message.as_deref()),
+        "worker" => query::SortField::Text(job_worker),
+        "processDefinitionId" => query::SortField::Text(|job| job.process_definition_id.clone()),
+        "processDefinitionKey" => query::SortField::Key(|job| &job.process_definition_key),
+        "errorCode" => query::SortField::OptText(|job| job.error_code.as_deref()),
+        "errorMessage" => query::SortField::OptText(|job| job.error_message.as_deref()),
         // Camunda-parity timing sort fields (#1344). Missing values sort as
         // `SortVal::Null`, before every present timestamp ascending.
-        "creationTime" => query::SortVal::Num(job.created_at_ms as i128),
-        "lastUpdateTime" => query::opt_num_sort_val(job.last_update_ms.map(|v| v as i128)),
-        "endTime" => query::opt_num_sort_val(job.end_ms.map(|v| v as i128)),
-        "deadline" => query::opt_num_sort_val(job.deadline_ms.map(|v| v as i128)),
+        "creationTime" => query::SortField::Num(|job| job.created_at_ms as i128),
+        "lastUpdateTime" => query::SortField::OptNum(|job| job.last_update_ms.map(|v| v as i128)),
+        "endTime" => query::SortField::OptNum(|job| job.end_ms.map(|v| v as i128)),
+        "deadline" => query::SortField::OptNum(|job| job.deadline_ms.map(|v| v as i128)),
         "hasFailedWithRetriesLeft" => {
-            query::SortVal::Num(i128::from(job.has_failed_with_retries_left))
+            query::SortField::Num(|job| i128::from(job.has_failed_with_retries_left))
         }
-        "kind" => query::SortVal::Str(job_kind_enums(&job.kind).0.to_string()),
-        "listenerEventType" => query::SortVal::Str(job_kind_enums(&job.kind).1.to_string()),
+        "kind" => query::SortField::Text(|job| job_kind_enums(&job.kind).0.to_string()),
+        "listenerEventType" => {
+            query::SortField::Text(|job| job_kind_enums(&job.kind).1.to_string())
+        }
         // A job that ended before priorities were stored (#4663) reads as 0 but
         // sorts last in both directions (`spec/jobs.yaml`).
-        "priority" => job
-            .priority
-            .map_or(query::SortVal::Last, |p| query::SortVal::Num(i128::from(p))),
+        "priority" => query::SortField::NumOrLast(|job| job.priority.map(i128::from)),
         // Constant in Nano: `job_search_result` always projects null
         // `isDenied` / `deniedReason`, so every row ties and the
         // job-key tiebreak orders them.
-        "isDenied" | "deniedReason" => query::SortVal::Num(0),
-        "jobKey" => query::SortVal::Num(job.key as i128),
-        "tenantId" => query::SortVal::Str("<default>".to_string()),
-        _ => query::SortVal::Num(job.key as i128),
+        "isDenied" | "deniedReason" => query::SortField::Num(|_| 0),
+        "jobKey" => query::SortField::Num(|job| job.key as i128),
+        "tenantId" => query::SortField::Text(|_| "<default>".to_string()),
+        _ => query::SortField::Num(|job| job.key as i128),
     }
+}
+
+/// The value of `job` on `field` (see [`job_sort_field`]).
+fn job_sort_val(job: &readstore::JobRow, field: &str) -> query::SortVal {
+    job_sort_field(field).value(job)
 }
 
 /// The `worker` value REST returns for a job: absent and legacy-empty both
@@ -43808,6 +43870,8 @@ async fn main() {
     // weighted placement steers creates toward nodes with headroom. No-op unless
     // NANOBPMN_CREATE_PLACEMENT=balanced with real peers.
     server.spawn_pressure_gossip();
+    // Keeps `/v2/topology` current without waiting for a peer in the request.
+    server.spawn_peer_status_refresh();
 
     // Self-contained single-node distribution: build the embedded web console
     // router (SPA + /console/api/*) before `server` is moved into the generated
@@ -45808,97 +45872,6 @@ enum P0Hosting {
     /// subscriptions, timer arming and allocator state must never become
     /// leader. The next boot retries the repair.
     Fenced,
-}
-
-/// Hosts this node's member of `partition` — which it statically owns — from
-/// its unmarked legacy directory (#2241; every partition since #2284, whose
-/// legacy logs predate deployments reaching them through their own log) with outbound replication HELD, compacts its log to a
-/// freshly built snapshot, and only then releases replication. The legacy log
-/// lacks pre-#2229 deployments, so a resyncing replica must reach the owner's
-/// state through that snapshot, never by replaying the log — and a restored
-/// leader would start replaying it to peers the moment its core runs. Fails
-/// closed: if compaction fails the member is retired and NOT returned, so
-/// partition 0 is not hosted on this node this boot (the next boot retries)
-/// rather than replicating a log that rebuilds replicas without deployments.
-async fn host_legacy_partition_owner(
-    node_id: u64,
-    partition: u64,
-    engine: DeepthiHandle,
-    transport: Arc<dyn crate::raft_net::RaftTransport>,
-    dir: PathBuf,
-    deploy_source: Option<(u64, DeepthiHandle)>,
-) -> anyhow::Result<crate::raft::RaftPartition> {
-    let seed_target = engine.clone();
-    let part = crate::raft::RaftPartition::bootstrap_member_held(
-        node_id,
-        partition,
-        engine,
-        transport,
-        Some(dir.clone()),
-    )
-    .await?;
-    // A legacy SIBLING's definitions reached it out of the log (#2284 round
-    // 6): durably they live only in the node's deployment-copy journal —
-    // partition 0's on its owner, else the node's FIRST owned partition's
-    // (round 8, see [`legacy_deploy_source_partition`]) — and this boot no
-    // longer installs them out of the log. Restore them from that locally
-    // recovered state BEFORE the cutover snapshot, so the snapshot (what
-    // every replica resyncs from) never holds retained instances without the
-    // definitions they resolve. Version-guarded: never regresses newer state.
-    if let Some((source_partition, source)) = deploy_source
-        && source_partition != partition
-    {
-        let events = source
-            .with(|journal| deployment_replication_events(journal))
-            .await;
-        if !events.is_empty()
-            && let Err(e) = seed_target
-                .with(move |journal| journal.install_deployment_if_newer(&events))
-                .await
-        {
-            tracing::error!(error = %e, "deployment install refused: partition fenced (#2447)");
-        }
-    }
-    // Stamp the marker BEFORE replication is released (fail closed): once the
-    // member votes or acks, an unmarked dir would be moved aside on a later
-    // non-owner boot, discarding acknowledged entries and its vote.
-    let compacted = match part.compact_to_applied(30_000).await {
-        Ok(index) => {
-            legacy_owner_snapshot_check(index, crate::raft::durable_snapshot_index(&dir), &dir)
-                .and_then(|index| {
-                    write_deploy_raft_log_marker(&dir)
-                        .map(|()| index)
-                        .map_err(|e| {
-                            anyhow::anyhow!("stamping the deploy-through-Raft-log marker: {e}")
-                        })
-                })
-        }
-        Err(e) => Err(anyhow::anyhow!(e)),
-    };
-    match compacted {
-        Ok(index) => {
-            tracing::info!(
-                "raft: compacted partition {partition}'s legacy log through index {index} so \
-                 replicas resync from the owner's snapshot (#2241, #2284)"
-            );
-            if let Err(e) = part.release_outbound().await {
-                tracing::warn!("raft: releasing partition {partition} replication: {e} (#2241)");
-            }
-            Ok(part)
-        }
-        Err(e) => {
-            if let Err(re) = part.retire().await {
-                tracing::error!(
-                    "raft: retiring partition {partition} after a failed compaction: {re}"
-                );
-            }
-            anyhow::bail!(
-                "could not compact partition {partition}'s legacy log ({e}); not hosting it \
-                 this boot so no replica replays it without its pre-upgrade deployments, \
-                 retried on the next boot (#2241, #2284)"
-            )
-        }
-    }
 }
 
 /// Verifies a legacy owner's compaction left a durable snapshot covering

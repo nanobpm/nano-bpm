@@ -72,7 +72,7 @@ pub fn search_user_tasks_visible<S: ReadSource + ?Sized>(
         body.and_then(|q| q.page.as_ref()),
         &sort,
         "userTaskKey",
-        |r, f| user_task_sort_val(r, f),
+        user_task_sort_field,
     )?;
     // One resolver spans the whole page so tasks sharing a parent chain walk
     // it once (mirrors the process-instance search; issue #1095).
@@ -86,26 +86,35 @@ pub fn search_user_tasks_visible<S: ReadSource + ?Sized>(
 }
 
 /// The `searchUserTasks` sort projection.
-pub fn user_task_sort_val(task: &readstore::UserTaskRow, field: &str) -> query::SortVal {
+pub fn user_task_sort_field(field: &str) -> query::SortField<readstore::UserTaskRow> {
     match field {
-        "processInstanceKey" => query::SortVal::Num(task.instance_key as i128),
-        "elementId" => query::SortVal::Str(task.element_id.clone()),
-        "state" => query::SortVal::Str(user_task_state_enum(task.state).to_string()),
-        "creationDate" => query::SortVal::Num(task.created_at_ms as i128),
-        "businessId" => query::opt_str_sort_val(task.business_id.as_deref()),
+        "processInstanceKey" => query::SortField::Num(|task| task.instance_key as i128),
+        "elementId" => query::SortField::Text(|task| task.element_id.clone()),
+        "state" => query::SortField::Text(|task| user_task_state_enum(task.state).to_string()),
+        "creationDate" => query::SortField::Num(|task| task.created_at_ms as i128),
+        "businessId" => query::SortField::OptText(|task| task.business_id.as_deref()),
         // Sort on the value `user_task_result` returns (clamped to
         // 0..=100) so rows reporting equal priorities tie.
-        "priority" => query::SortVal::Num(i128::from(user_task_priority(task.priority))),
+        "priority" => query::SortField::Num(|task| i128::from(user_task_priority(task.priority))),
         // Sort on the instant, not the stored string, so differing
         // offsets/precision still order chronologically.
-        "dueDate" => query::opt_num_sort_val(rfc3339_ns(task.due_date.as_deref())),
-        "followUpDate" => query::opt_num_sort_val(rfc3339_ns(task.follow_up_date.as_deref())),
-        "completionDate" => query::opt_num_sort_val(task.completion_date_ms.map(|v| v as i128)),
+        "dueDate" => query::SortField::OptNum(|task| rfc3339_ns(task.due_date.as_deref())),
+        "followUpDate" => {
+            query::SortField::OptNum(|task| rfc3339_ns(task.follow_up_date.as_deref()))
+        }
+        "completionDate" => {
+            query::SortField::OptNum(|task| task.completion_date_ms.map(|v| v as i128))
+        }
         // Constant in Nano: `user_task_result` always projects `name` as null,
         // so every row ties and the task-key tiebreak orders them.
-        "name" => query::SortVal::Num(0),
-        _ => query::SortVal::Num(task.key as i128),
+        "name" => query::SortField::Num(|_| 0),
+        _ => query::SortField::Num(|task| task.key as i128),
     }
+}
+
+/// The value of `task` on `field` (see [`user_task_sort_field`]).
+pub fn user_task_sort_val(task: &readstore::UserTaskRow, field: &str) -> query::SortVal {
+    user_task_sort_field(field).value(task)
 }
 
 /// The user-task filter predicate over one AND-group of fields, shared by the
@@ -545,7 +554,10 @@ mod suspension_tests {
         assert_eq!(store.suspended_among(&[1, 2]), vec![1]);
         assert!(store.suspended_among(&[2]).is_empty());
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 1 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: 0,
+            }])
             .unwrap();
         let row = store.process_instance(1).unwrap();
         assert!(

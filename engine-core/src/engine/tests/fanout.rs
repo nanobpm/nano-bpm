@@ -972,7 +972,7 @@ fn cancel_budgets_call_activity_descendants_and_halts_them_from_chunk_one() {
         assert_eq!(
             count(&log, |e| matches!(
                 e,
-                Event::ProcessInstanceTerminated { instance_key } if instance_key == k
+                Event::ProcessInstanceTerminated { instance_key, .. } if instance_key == k
             )),
             1
         );
@@ -1874,6 +1874,7 @@ fn descendant_teardown_iter_matches_discard_events() {
     let mut full = engine.discard_instance_token_events(child);
     full.push(Event::ProcessInstanceTerminated {
         instance_key: child,
+        terminated_at: 0,
     });
     // Every phase is non-empty, so a predicate or ordering drift in any of
     // them fails the equivalence below.

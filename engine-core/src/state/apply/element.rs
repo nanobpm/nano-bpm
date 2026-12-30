@@ -42,6 +42,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             element_instance_key,
             element_id,
             scope,
+            started_at,
             race,
         } => {
             register_token(
@@ -55,6 +56,11 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 instance.last_root_completed = None;
                 instance.activating.insert(*element_instance_key);
+                if *started_at != 0 {
+                    instance
+                        .element_started_at
+                        .insert(*element_instance_key, *started_at);
+                }
                 if latched {
                     instance.latched_activations.insert(*element_instance_key);
                 }
@@ -114,6 +120,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                     _ => None,
                 };
                 instance.active.remove(element_instance_key);
+                instance.element_started_at.remove(element_instance_key);
                 instance.activating.remove(element_instance_key);
                 instance.latched_activations.remove(element_instance_key);
                 let parent_scope = instance.scopes.remove(element_instance_key);
@@ -311,6 +318,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                 for eik in parked {
                     instance.parked_joins.remove(&eik);
                     instance.active.remove(&eik);
+                    instance.element_started_at.remove(&eik);
                     instance.activating.remove(&eik);
                     instance.latched_activations.remove(&eik);
                     instance.scopes.remove(&eik);

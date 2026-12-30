@@ -56,7 +56,7 @@ pub fn search_variables_visible<S: ReadSource + ?Sized>(
         body.and_then(|q| q.page.as_ref()),
         &sort,
         "variableKey",
-        |r, f| variable_sort_val(r, f),
+        variable_sort_field,
     )?;
     let items: Vec<models::VariableSearchResult> = page
         .items
@@ -86,16 +86,21 @@ pub fn match_variable_filter(
 }
 
 /// The `searchVariables` sort projection.
-pub fn variable_sort_val(v: &readstore::VariableRow, field: &str) -> query::SortVal {
+pub fn variable_sort_field(field: &str) -> query::SortField<readstore::VariableRow> {
     match field {
-        "name" => query::SortVal::Str(v.name.clone()),
-        "value" => query::SortVal::Str(v.value.clone()),
-        "tenantId" => query::SortVal::Str("<default>".to_string()),
-        "scopeKey" => query::SortVal::Num(v.scope_key as i128),
-        "processInstanceKey" => query::SortVal::Num(v.instance_key as i128),
-        "variableKey" => query::SortVal::Num(v.key as i128),
-        _ => query::SortVal::Num(v.key as i128),
+        "name" => query::SortField::Text(|v| v.name.clone()),
+        "value" => query::SortField::Text(|v| v.value.clone()),
+        "tenantId" => query::SortField::Text(|_| "<default>".to_string()),
+        "scopeKey" => query::SortField::Num(|v| v.scope_key as i128),
+        "processInstanceKey" => query::SortField::Num(|v| v.instance_key as i128),
+        "variableKey" => query::SortField::Num(|v| v.key as i128),
+        _ => query::SortField::Num(|v| v.key as i128),
     }
+}
+
+/// The value of `v` on `field` (see [`variable_sort_field`]).
+pub fn variable_sort_val(v: &readstore::VariableRow, field: &str) -> query::SortVal {
+    variable_sort_field(field).value(v)
 }
 
 /// Whether `value` would be truncated given the current `truncate` setting.

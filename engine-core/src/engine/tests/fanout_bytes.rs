@@ -8,6 +8,7 @@
 use super::*;
 use crate::engine::fanout::journal_bytes;
 use crate::engine::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES;
+use crate::engine::scope_plan::{ScopePlan, ScopeTarget};
 
 /// The test's own measure of the journal bytes `events` occupy (independent
 /// of the engine's `journal_bytes`, which it pins).
@@ -1119,7 +1120,7 @@ fn an_oversized_recipient_teardown_is_split_across_commands() {
         let mut terminated: Vec<Key> = log
             .iter()
             .filter_map(|e| match e {
-                Event::ProcessInstanceTerminated { instance_key } => Some(*instance_key),
+                Event::ProcessInstanceTerminated { instance_key, .. } => Some(*instance_key),
                 _ => None,
             })
             .collect();
@@ -1485,7 +1486,10 @@ fn agent_cleanup_sizing_covers_the_completed_form() {
     let (instance_key, agent) = active_agent_instance(&mut engine);
     assert_eq!(agent.completed_at, 0);
     engine.now = u64::MAX / 2;
-    let terminated = Event::ProcessInstanceTerminated { instance_key };
+    let terminated = Event::ProcessInstanceTerminated {
+        instance_key,
+        terminated_at: 0,
+    };
     let sized = engine.emission_bytes(&terminated);
     let mut log = Vec::new();
     engine.emit(&mut log, terminated);
@@ -1515,8 +1519,10 @@ fn forced_cancel_finalization_is_byte_bounded() {
     let finalization = engine.emission_bytes(&Event::FanoutContinuationCleared {
         partition: engine.partition_id,
         key: instance_key,
-    }) + engine
-        .emission_bytes(&Event::ProcessInstanceTerminated { instance_key });
+    }) + engine.emission_bytes(&Event::ProcessInstanceTerminated {
+        instance_key,
+        terminated_at: 0,
+    });
     // Each part fits a chunk alone; both together do not.
     let budget = discard.max(finalization);
     engine.set_fanout_byte_budget(budget);
@@ -1906,6 +1912,125 @@ fn a_chunked_scope_teardown_terminates_parents_before_children() {
             );
         }
         assert!(nested >= WIDE, "{shape}: the nesting was exercised");
+    }
+}
+
+/// A wall-clock-sized command instant (#4906): thirteen digits on each record.
+const CLOCK: u64 = 1_790_000_000_000;
+
+/// [`drive_rounds`] with every command stamped at [`CLOCK`].
+fn drive_rounds_at_clock(
+    engine: &mut Engine,
+    variables: &BTreeMap<String, Value>,
+) -> Vec<Vec<Event>> {
+    let mut commands = vec![engine
+        .apply_command_at(broadcast(variables), CLOCK)
+        .unwrap()];
+    loop {
+        let keys = engine.pending_fanout_keys();
+        if keys.is_empty() {
+            return commands;
+        }
+        for key in keys {
+            commands.push(
+                engine
+                    .apply_command_at(Command::ContinueFanout { key }, CLOCK)
+                    .unwrap(),
+            );
+        }
+        assert!(commands.len() < 1_000, "the chain terminates");
+    }
+}
+
+/// Red/green for #4906 (PR #4958 review): the instants `emit` stamps on the
+/// lifecycle records count against a scope teardown's byte budget. Sweeps the
+/// budget across more than one member's teardown, so some value sits right at
+/// the edge where the unstamped records fit and the stamped ones do not.
+#[test]
+fn lifecycle_instants_count_against_the_scope_teardown_budget() {
+    for (shape, def) in [
+        ("boundary", wide_scope(true, false)),
+        ("event sub-process", wide_scope(false, false)),
+    ] {
+        for budget in (8 * 1024..9 * 1024).step_by(8) {
+            let (engine, commands, _) =
+                drive_teardown_with(&def, 1, budget, 4, true, drive_rounds_at_clock);
+            for out in &commands {
+                let bytes = bytes_without_continuation(out);
+                assert!(
+                    bytes <= budget,
+                    "{shape}: a command emitted {bytes} > budget {budget}"
+                );
+            }
+            assert!(engine.state().pending_fanouts.is_empty(), "{shape}");
+        }
+    }
+}
+
+/// #4906 (PR #4958 review): both scope-teardown planners size what `emit`
+/// journals once the lifecycle instants are recorded. Until a replicated
+/// partition activates them they keep the previous release's sizing of the
+/// raw records: it decides where a chunk ends, so replicas on both releases
+/// must agree on it.
+#[test]
+fn scope_teardown_sizing_switches_with_the_lifecycle_instants_latch() {
+    let def = ProcessBuilder::new("p")
+        .start_event("start")
+        .parallel_gateway("fork")
+        // The oldest member is left to the trigger, so the chunk takes `work`.
+        .service_task("reserved", "reserved")
+        .service_task("work", "work")
+        .end_event("end")
+        .connect("start", "fork")
+        .connect("fork", "work")
+        .connect("fork", "reserved")
+        .connect("reserved", "end")
+        .connect("work", "end")
+        .build()
+        .unwrap();
+    for (host, latched) in [(false, false), (false, true), (true, false)] {
+        let mut engine = Engine::new();
+        engine.set_element_lifecycle_instants(host);
+        if latched {
+            engine
+                .state
+                .activated_capabilities
+                .insert(crate::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY.into());
+        }
+        engine
+            .apply_command_at(Command::DeployProcess(def.clone()), CLOCK)
+            .unwrap();
+        engine
+            .apply_command_at(Command::create_instance("p"), CLOCK)
+            .unwrap();
+        // A durably activated job carries a terminal deadline, which `emit` adds too.
+        let job = engine
+            .activate_jobs_with_options("work", "w", 1, 1_000, CLOCK, lease_options())
+            .remove(0);
+        let members = [job.element_instance_key];
+        let raw = engine.element_teardown_events(job.instance_key, &members, None);
+        let whole = engine.scope_members_teardown_bytes(job.instance_key, &members);
+        let target = ScopeTarget {
+            instance_key: job.instance_key,
+            scope_eik: 0,
+            includes_scope: false,
+        };
+        let plan = ScopePlan::derive(&engine, target, &engine.scope_target_members(target));
+        let prefix = engine.scope_teardown_prefix(&plan);
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0].1, raw, "the chunk takes the job's element");
+        assert_eq!(prefix[0].0, whole, "both planners size alike");
+        let mut log = Vec::new();
+        for event in raw.clone() {
+            engine.emit(&mut log, event);
+        }
+        assert!(journal_bytes(&raw) < journal_bytes(&log));
+        let expected = if host || latched { &log } else { &raw };
+        assert_eq!(
+            whole,
+            journal_bytes(expected),
+            "host={host} latched={latched}"
+        );
     }
 }
 
