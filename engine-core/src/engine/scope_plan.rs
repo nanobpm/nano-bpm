@@ -57,15 +57,17 @@ pub(super) struct ScopePlan {
     /// The depth inside the scope of every member that held others when the
     /// plan was derived. A member never moves, so it stays true.
     depths: BTreeMap<Key, usize>,
-    /// How many live called instances each element instance parks.
+    /// How many live called instances each member parks. Like `user_tasks`
+    /// and `incidents`, it leaves out the rest of the instance: one plan is
+    /// kept per pending teardown, so sibling scopes would each copy it.
     calling: BTreeMap<Key, usize>,
     /// The members with nothing nested inside them and no called instance.
     leaves: BTreeSet<Key>,
     /// The members holding others whose `ElementTerminating` no pending
     /// continuation records, by depth inside the scope, then key.
     outstanding: BTreeSet<(usize, Key)>,
-    /// User tasks and incidents by element instance. A superset of the live
-    /// ones: a reader still checks each record's state.
+    /// User tasks and incidents by member. A superset of the live ones: a
+    /// reader still checks each record's state.
     user_tasks: BTreeMap<Key, BTreeSet<Key>>,
     incidents: BTreeMap<Key, BTreeSet<Key>>,
 }
@@ -91,7 +93,10 @@ impl ScopePlan {
             .into_iter()
             .flatten()
         {
-            if let Some((_, call)) = engine.live_call_of(*child) {
+            if let Some((_, call)) = engine
+                .live_call_of(*child)
+                .filter(|(_, call)| parents.contains_key(call))
+            {
                 let count = calling.entry(call).or_insert(0);
                 *count = count.saturating_add(1);
             }
@@ -103,7 +108,7 @@ impl ScopePlan {
             .collect();
         let mut user_tasks: BTreeMap<Key, BTreeSet<Key>> = BTreeMap::new();
         for task in engine.state.user_tasks_of(instance_key) {
-            if user_task_live(task) {
+            if user_task_live(task) && parents.contains_key(&task.element_instance_key) {
                 user_tasks
                     .entry(task.element_instance_key)
                     .or_default()
@@ -116,6 +121,7 @@ impl ScopePlan {
                 .incidents
                 .iter()
                 .filter_map(|k| engine.state.incidents.get(k))
+                .filter(|i| parents.contains_key(&i.element_instance_key))
             {
                 incidents
                     .entry(incident.element_instance_key)
@@ -187,6 +193,7 @@ impl ScopePlan {
         self.leaves.remove(&member);
         self.user_tasks.remove(&member);
         self.incidents.remove(&member);
+        self.calling.remove(&member);
         let emptied = match self.nested.get_mut(&parent) {
             Some(count) => {
                 *count = count.saturating_sub(1);
@@ -229,7 +236,11 @@ impl ScopePlan {
     }
 
     /// Records that a called instance of `call` started or stopped living.
+    /// Ignored when `call` is not a member.
     fn set_call(&mut self, call: Key, live: bool) {
+        if !self.parents.contains_key(&call) {
+            return;
+        }
         let count = self.calling.entry(call).or_insert(0);
         *count = if live {
             count.saturating_add(1)
@@ -253,6 +264,17 @@ impl ScopePlan {
             return live.then(|| scope.unwrap_or(0));
         }
         scope.filter(|s| *s == self.target.scope_eik || self.parents.contains_key(s))
+    }
+
+    /// The element instances the plan keeps user tasks, incidents and called
+    /// instances of.
+    #[cfg(test)]
+    pub(super) fn resource_holders(&self) -> [(&'static str, BTreeSet<Key>); 3] {
+        [
+            ("user tasks", self.user_tasks.keys().copied().collect()),
+            ("incidents", self.incidents.keys().copied().collect()),
+            ("calls", self.calling.keys().copied().collect()),
+        ]
     }
 }
 
@@ -504,7 +526,7 @@ impl Engine {
                 user_task_key,
                 element_instance_key,
                 ..
-            } => {
+            } if plan.parents.contains_key(element_instance_key) => {
                 plan.user_tasks
                     .entry(*element_instance_key)
                     .or_default()
@@ -514,7 +536,7 @@ impl Engine {
                 incident_key,
                 element_instance_key,
                 ..
-            } => {
+            } if plan.parents.contains_key(element_instance_key) => {
                 plan.incidents
                     .entry(*element_instance_key)
                     .or_default()
@@ -731,6 +753,12 @@ impl Engine {
                 self.state.pending_fanouts.contains_key(subscription_key),
                 "scope plan of {subscription_key} outlived its teardown"
             );
+            for (what, holders) in plan.resource_holders() {
+                assert!(
+                    holders.iter().all(|h| plan.parents.contains_key(h)),
+                    "scope plan of {subscription_key} holds {what} outside its scope"
+                );
+            }
             let Some(target) = self.signal_recipient_target(*subscription_key) else {
                 continue;
             };

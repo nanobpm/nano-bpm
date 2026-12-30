@@ -4506,3 +4506,152 @@ fn a_cached_teardown_plan_emits_what_a_fresh_derivation_does() {
     assert!(planned > 100, "{planned} interleavings met a cached plan");
     assert!(with_calls > 20, "{with_calls} met a called instance");
 }
+
+/// Two sibling sub-processes, each torn down by its own signal (`sig-a`,
+/// `sig-b`) and holding a failing job, a called instance and `WIDE` user
+/// tasks, next to a job that fails and one that leads to a user task and a
+/// called instance outside both.
+fn sibling_scopes_with_own_signals() -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .parallel_gateway("split")
+        .service_task("fails", "fails")
+        .service_task("opens", "opens")
+        .parallel_gateway("opened")
+        .user_task("late")
+        .call_activity("late_call", "child")
+        .connect("start", "split")
+        .connect("split", "fails")
+        .connect("split", "opens")
+        .connect("opens", "opened")
+        .connect("opened", "late")
+        .connect("opened", "late_call");
+    for scope in ["a", "b"] {
+        let id = |part: &str| format!("{scope}_{part}");
+        b = b
+            .sub_process(scope, id("start"))
+            .start_event(id("start"))
+            .parallel_gateway(id("fork"))
+            .service_task(id("fails"), id("fails"))
+            .call_activity(id("call"), "child")
+            .end_event(id("after"))
+            .signal_boundary_event(id("sig"), scope, format!("sig-{scope}"))
+            .connect("split", scope)
+            .connect(id("sig"), id("after"))
+            .connect(id("start"), id("fork"));
+        for part in ["start", "fork", "fails", "call"] {
+            b = b.contained_in(id(part), scope);
+        }
+        for i in 0..WIDE {
+            let task = id(&format!("t{i}"));
+            b = b
+                .user_task(task.clone())
+                .connect(id("fork"), task.clone())
+                .contained_in(task, scope);
+        }
+        // The last flows are taken first, and a teardown runs newest first:
+        // these two outlive its first chunks.
+        b = b
+            .connect(id("fork"), id("fails"))
+            .connect(id("fork"), id("call"));
+    }
+    b.build().unwrap()
+}
+
+/// #4799 review: one plan is kept per pending teardown, so a plan holding
+/// the user tasks, incidents or called instances of the whole instance would
+/// cost `K` sibling teardowns `K` copies of them. Each plan holds only its
+/// own members', also after others appear outside its scope between chunks.
+#[test]
+fn a_teardown_plan_holds_only_the_resources_of_its_own_members() {
+    let defs = [child(), sibling_scopes_with_own_signals()];
+    let (mut engine, _) = planned_engine(&defs, 0, true, false);
+    let job = |engine: &mut Engine, job_type: &str| {
+        let out = engine
+            .apply_command(Command::ActivateJobs {
+                job_type: job_type.into(),
+                worker: "w".into(),
+                max_jobs: 1,
+                timeout: 60_000,
+                now: 0,
+                fetch_variables: Vec::new(),
+                with_lease: false,
+            })
+            .unwrap();
+        out.iter()
+            .find_map(|e| match e {
+                Event::JobActivated { job_key, .. } => Some(*job_key),
+                _ => None,
+            })
+            .unwrap()
+    };
+    for scope in ["a", "b"] {
+        let failing = job(&mut engine, &format!("{scope}_fails"));
+        engine
+            .apply_command(Command::fail_job(failing, 0, "boom"))
+            .unwrap();
+    }
+    for scope in ["a", "b"] {
+        engine
+            .apply_command(Command::BroadcastSignal {
+                signal_name: format!("sig-{scope}"),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            })
+            .unwrap();
+    }
+    let teardowns = scope_teardown_keys(&engine);
+    assert_eq!(teardowns.len(), 2, "both teardowns are pending");
+    let chunk_of_each = |engine: &mut Engine| {
+        for key in teardowns.clone() {
+            let out = engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            assert!(!out.is_empty(), "a chunk of {key} progresses");
+        }
+    };
+    let assert_own = |engine: &Engine, when: &str| {
+        for key in &teardowns {
+            let plan = engine.scope_plans.get(key).expect("the plan is cached");
+            let members: BTreeSet<Key> = engine
+                .scope_target_members(plan.target)
+                .into_iter()
+                .collect();
+            for (what, holders) in plan.resource_holders() {
+                assert!(!holders.is_empty(), "{when}: {key} has no {what} left");
+                assert!(
+                    holders.is_subset(&members),
+                    "{when}: the plan of {key} holds {what} of {:?}, outside its scope",
+                    holders.difference(&members).collect::<Vec<_>>()
+                );
+            }
+        }
+    };
+    chunk_of_each(&mut engine);
+    assert_own(&engine, "derived");
+
+    let (tasks, incidents, instances) = {
+        let state = engine.state();
+        (
+            state.user_tasks.len(),
+            state.incidents.len(),
+            state.instances.len(),
+        )
+    };
+    let (fails, opens) = (job(&mut engine, "fails"), job(&mut engine, "opens"));
+    engine
+        .apply_command(Command::fail_job(fails, 0, "boom"))
+        .unwrap();
+    assert_eq!(engine.state().incidents.len(), incidents + 1);
+    assert_own(&engine, "an incident outside");
+    engine.apply_command(Command::complete_job(opens)).unwrap();
+    // The late user task, and that of the late called instance.
+    assert_eq!(engine.state().user_tasks.len(), tasks + 2);
+    assert_eq!(engine.state().instances.len(), instances + 1);
+    assert_own(&engine, "a user task and a call outside");
+    chunk_of_each(&mut engine);
+    assert_own(&engine, "the next chunk");
+
+    continue_all(&mut engine, &mut Vec::new());
+    assert!(engine.scope_plans.is_empty(), "both teardowns end");
+}
