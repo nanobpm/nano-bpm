@@ -27,6 +27,8 @@ pub mod history_archive;
 pub mod history_archive_s3;
 pub mod history_cold;
 pub mod history_cold_remote;
+#[cfg(all(test, unix))]
+mod history_power_loss;
 pub mod history_seal;
 pub mod journal;
 pub mod marker_files;

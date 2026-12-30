@@ -83,6 +83,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::durable_fs::sync_file;
 use crate::readstore::shard_db_path;
 use crate::seglog::{
     self, ACTIVE_NAME, CheckpointPermit, HEAD_NAME, INCARNATION_NAME, MULTI_SNAP_NAME,
@@ -873,7 +874,7 @@ impl PinnedDb {
             .map_err(to_io)?;
         drop(to);
         // A writable handle: Windows refuses `sync_all` on a read-only one.
-        OpenOptions::new().write(true).open(dst)?.sync_all()
+        sync_file(&OpenOptions::new().write(true).open(dst)?)
     }
 }
 
@@ -1544,7 +1545,7 @@ fn copy_pinned(file: PinnedFile, dest: &Path) -> io::Result<ManifestFile> {
             file.name, file.len
         )));
     }
-    to.sync_all()?;
+    sync_file(&to)?;
     drop(to);
     fs::set_permissions(&target, file.file.metadata()?.permissions())?;
     manifest_entry(dest, &file.name)
@@ -1616,7 +1617,7 @@ fn copy_journal(
                 tail_file.name
             )));
         }
-        to.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        sync_file(&to.into_inner().map_err(|e| e.into_error())?)?;
         files.push(manifest_entry(dest, ACTIVE_NAME)?);
     }
     write_synced(&dest.join(HEAD_NAME), tail_start.to_string().as_bytes())?;
@@ -1724,7 +1725,7 @@ fn claim_dest(dest: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(not_empty()),
         Err(e) => return Err(e),
     };
-    f.sync_all()?;
+    sync_file(&f)?;
     drop(f);
     seglog::fsync_dir(dest)?;
     let mut others = false;
@@ -1761,12 +1762,12 @@ pub fn remove_base_copy(dir: &Path) -> io::Result<()> {
         return seglog::fsync_dir(parent_dir_of(dir));
     }
     let marker = dir.join(IN_PROGRESS_NAME);
-    fs::OpenOptions::new()
+    let marked = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&marker)?
-        .sync_all()?;
+        .open(&marker)?;
+    sync_file(&marked)?;
     seglog::fsync_dir(dir)?;
     persisted("stale copy marked")?;
     for entry in fs::read_dir(dir)? {
@@ -1808,7 +1809,7 @@ fn restrict_dest(_dest: &Path) -> io::Result<()> {
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = File::create(path)?;
     f.write_all(bytes)?;
-    f.sync_all()
+    sync_file(&f)
 }
 
 fn sha256_file(path: &Path) -> io::Result<(u64, String)> {
@@ -1850,7 +1851,7 @@ fn write_manifest(dest: &Path, manifest: &Manifest) -> io::Result<()> {
     {
         let mut w = BufWriter::new(File::create(&tmp)?);
         w.write_all(&json)?;
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        sync_file(&w.into_inner().map_err(|e| e.into_error())?)?;
     }
     fs::rename(&tmp, dest.join(MANIFEST_NAME))?;
     seglog::fsync_dir(dest)

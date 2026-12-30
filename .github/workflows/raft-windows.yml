@@ -120,6 +120,12 @@ jobs:
             completed_instances_move_and_running_ones_stay
             what_only_the_archive_holds_is_kept_apart_until_a_user_deletes_it
             a_directory_that_cannot_be_synced_is_an_error
+            a_crash_at_every_step_of_a_move
+            a_crash_at_every_step_of_a_move_with_a_late_change
+            the_loss_of_the_hot_store_at_every_step_of_a_move
+            the_loss_of_the_hot_store_at_every_step_of_a_move_with_a_late_change
+            a_rebuild_at_every_step_of_a_move
+            every_step_of_retention_survives_a_crash_and_a_loss
         run: |
           set -euo pipefail
           read -ra names <<<"$TESTS"

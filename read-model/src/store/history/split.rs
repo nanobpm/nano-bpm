@@ -105,13 +105,13 @@ pub struct Split {
     /// This process began the rebuild that is under way.
     pub(super) replaying: AtomicBool,
     /// Test-only: called at every step of a move or removal.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) on_step: Mutex<Option<StepHook>>,
 }
 
 /// See [`Split::step`].
-#[cfg(test)]
-pub(super) type StepHook = Box<dyn FnMut(&'static str) -> Result<(), HistoryError> + Send>;
+#[cfg(any(test, feature = "test-hooks"))]
+pub type StepHook = Box<dyn FnMut(&'static str) -> Result<(), HistoryError> + Send>;
 
 impl Split {
     pub(super) fn new(store: Box<dyn HistoryStore>, config: SplitConfig, log: LogRange) -> Self {
@@ -130,7 +130,7 @@ impl Split {
             mover: Mutex::new(()),
             confirmed: AtomicU64::new(0),
             log: Mutex::new(log),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             on_step: Mutex::new(None),
         }
     }
@@ -145,17 +145,18 @@ impl Split {
 
     /// Names a step, so that tests can stop or look there. An error stands for
     /// a crash: nothing after the step runs.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn step(&self, name: &'static str) -> Result<(), HistoryError> {
-        let hook = self.on_step.lock().unwrap().take();
+        let slot = || self.on_step.lock().unwrap_or_else(|e| e.into_inner());
+        let hook = slot().take();
         let Some(mut hook) = hook else { return Ok(()) };
         let result = hook(name);
-        *self.on_step.lock().unwrap() = Some(hook);
+        *slot() = Some(hook);
         result
     }
 
     /// See the test version.
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     #[allow(clippy::unnecessary_wraps, reason = "the test version can fail")]
     pub(super) fn step(&self, _name: &'static str) -> Result<(), HistoryError> {
         Ok(())
@@ -519,6 +520,14 @@ impl ReadStore {
     pub fn split_view(&self, scope: Scope) -> Result<SplitView, HistoryError> {
         let (split, path) = self.split_on()?;
         SplitView::open(path, split, scope)
+    }
+
+    /// Test-only: calls `hook` at every step of a move or removal.
+    #[cfg(feature = "test-hooks")]
+    pub fn on_split_step(&self, hook: StepHook) {
+        if let Some(split) = &self.split {
+            *split.on_step.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        }
     }
 
     /// Tells the split which part of the log exists, before a rebuild.

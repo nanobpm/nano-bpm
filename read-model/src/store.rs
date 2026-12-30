@@ -9664,7 +9664,7 @@ impl ReadStore {
         std::fs::OpenOptions::new()
             .write(true)
             .open(wal)
-            .and_then(|f| f.sync_all())
+            .and_then(|f| crate::dir_sync::sync_file(&f))
             .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", wal.display())))?;
         #[cfg(unix)]
         if let Some(dir) = wal.parent() {
@@ -9673,7 +9673,7 @@ impl ReadStore {
             } else {
                 dir
             };
-            std::fs::File::open(dir)?.sync_all()?;
+            crate::dir_sync::sync_file(&std::fs::File::open(dir)?)?;
         }
         Ok(())
     }

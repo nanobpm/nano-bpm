@@ -6,7 +6,8 @@
 //! as of the directory's last fsync. A [`Recorder`] watches one directory tree
 //! and tracks exactly that, from two sources: our own barriers
 //! ([`crate::durable_fs::sync_file`]) and SQLite's, through a VFS that forwards
-//! to the default one ([`store_uri`]). A rename must stay within one directory:
+//! to the default one ([`store_uri`] for one store,
+//! [`Recorder::start_with_stores`] for all of them). A rename must stay within one directory:
 //! one across directories is seen as an unrelated creation and removal.
 //!
 //! Around every barrier, and at each [`step`], it captures the disks a power
@@ -14,7 +15,8 @@
 //!
 //! A barrier the recorder does not see makes its model lose MORE than a real
 //! disk would, so a missing hook shows up as a failing test, never as a
-//! falsely passing one.
+//! falsely passing one. [`Recorder::ignore_syncs`] uses that to prove that a
+//! test needs a barrier: it must fail without it.
 
 #![allow(
     clippy::unwrap_used,
@@ -104,6 +106,8 @@ struct Disk {
     images: Vec<Image>,
     /// Whether syncing the directory fails.
     broken: bool,
+    /// The paths below the root whose syncs are not recorded.
+    ignored: Option<fn(&str) -> bool>,
 }
 
 impl Disk {
@@ -163,6 +167,10 @@ impl Disk {
     fn synced(&mut self, ino: u64) {
         let (tree, paths) = self.listing();
         if let Some(path) = paths.get(&ino) {
+            let below = path.strip_prefix(&self.root).unwrap_or(path);
+            if self.ignored.is_some_and(|f| f(&below.to_string_lossy())) {
+                return;
+            }
             self.capture();
             self.sync_node(&tree, path, ino);
             self.capture();
@@ -274,6 +282,10 @@ impl Recorder {
     /// Starts watching `dir`, creating it if needed. What it already holds
     /// counts as synced.
     pub fn start(dir: &Path) -> Self {
+        nanobpmn_read_model::dir_sync::watch(nanobpmn_read_model::dir_sync::Watch {
+            before: check_sync,
+            synced,
+        });
         fs::create_dir_all(dir).unwrap();
         let root = dir.canonicalize().unwrap();
         let mut disk = Disk {
@@ -285,6 +297,7 @@ impl Recorder {
             after: None,
             images: Vec::new(),
             broken: false,
+            ignored: None,
         };
         let (tree, paths) = disk.listing();
         for (ino, path) in &paths {
@@ -292,6 +305,25 @@ impl Recorder {
         }
         disks().push(disk);
         Self { root }
+    }
+
+    /// [`Self::start`], recording the syncs of every SQLite file opened from now
+    /// on, for code that opens its stores itself. The recording VFS stays the
+    /// default one of this process.
+    pub fn start_with_stores(dir: &Path) -> Self {
+        let vfs = register_vfs();
+        // SAFETY: a registered VFS, which is never freed; registering it again
+        // only makes it the default.
+        assert_eq!(unsafe { ffi::sqlite3_vfs_register(vfs, 1) }, ffi::SQLITE_OK);
+        Self::start(dir)
+    }
+
+    /// Records no sync of a path (below the directory, empty for itself) that
+    /// `ignored` names, as if the code had left it out.
+    pub fn ignore_syncs(&self, ignored: fn(&str) -> bool) {
+        let mut disks = disks();
+        let disk = disks.iter_mut().find(|d| d.root == self.root).unwrap();
+        disk.ignored = Some(ignored);
     }
 
     /// Makes every later sync of the directory fail, or succeed again.
@@ -323,7 +355,7 @@ impl Drop for Recorder {
 }
 
 /// Fails when `file` is a watched directory whose syncs a test broke.
-pub fn check_sync(file: &File) -> std::io::Result<()> {
+fn check_sync(file: &File) -> std::io::Result<()> {
     let disks = disks();
     if disks.iter().any(|d| d.broken) {
         let ino = file.metadata()?.ino();
@@ -335,7 +367,7 @@ pub fn check_sync(file: &File) -> std::io::Result<()> {
 }
 
 /// Records that `file`, or the directory it is a handle of, was synced.
-pub fn synced(file: &File) {
+fn synced(file: &File) {
     let mut disks = disks();
     if disks.is_empty() {
         return;
@@ -363,12 +395,10 @@ pub fn store_uri(path: &Path) -> PathBuf {
     PathBuf::from(format!("file:{}?vfs=power-loss", path.display()))
 }
 
-type SyncFn = unsafe extern "C" fn(*mut ffi::sqlite3_file, c_int) -> c_int;
-
-/// The files open through the VFS, by `sqlite3_file` address: the default
-/// VFS's sync, the path, and whether the file's first sync also syncs its
+/// The files open through the VFS, by `sqlite3_file` address: the path,
+/// and whether the file's first sync also syncs its
 /// directory (as SQLite does for a journal or WAL it created).
-type OpenFiles = BTreeMap<usize, (SyncFn, PathBuf, bool)>;
+type OpenFiles = BTreeMap<usize, (PathBuf, bool)>;
 
 fn open_files() -> MutexGuard<'static, OpenFiles> {
     static OPEN: OnceLock<Mutex<OpenFiles>> = OnceLock::new();
@@ -383,9 +413,9 @@ fn default_vfs() -> *mut ffi::sqlite3_vfs {
     *DEFAULT.get_or_init(find) as *mut ffi::sqlite3_vfs
 }
 
-fn register_vfs() {
-    static REGISTERED: OnceLock<()> = OnceLock::new();
-    REGISTERED.get_or_init(|| {
+fn register_vfs() -> *mut ffi::sqlite3_vfs {
+    static REGISTERED: OnceLock<usize> = OnceLock::new();
+    let vfs = *REGISTERED.get_or_init(|| {
         // SAFETY: the copy keeps every callback and the private data of the
         // default VFS, so those callbacks behave the same through it; it is
         // leaked, as SQLite keeps the pointer.
@@ -398,8 +428,10 @@ fn register_vfs() {
             vfs.xDelete = Some(vfs_delete);
             let vfs = Box::into_raw(Box::new(vfs));
             assert_eq!(ffi::sqlite3_vfs_register(vfs, 0), ffi::SQLITE_OK);
+            vfs as usize
         }
     });
+    vfs as *mut ffi::sqlite3_vfs
 }
 
 unsafe extern "C" fn vfs_open(
@@ -416,30 +448,28 @@ unsafe extern "C" fn vfs_open(
         let rc = (*default_vfs()).xOpen.unwrap()(vfs, name, file, flags, out_flags);
         if rc == ffi::SQLITE_OK && !name.is_null() {
             let mut methods = *(*file).pMethods;
-            let real = methods.xSync.replace(file_sync).unwrap();
+            methods.xSync = Some(file_sync);
             (*file).pMethods = Box::into_raw(Box::new(methods));
             let created = flags & ffi::SQLITE_OPEN_CREATE != 0
                 && flags & (ffi::SQLITE_OPEN_MAIN_JOURNAL | ffi::SQLITE_OPEN_WAL) != 0;
-            open_files().insert(file as usize, (real, path_of(name), created));
+            open_files().insert(file as usize, (path_of(name), created));
         }
         rc
     }
 }
 
-unsafe extern "C" fn file_sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
-    let (real, path, with_dir) = open_files().get(&(file as usize)).cloned().unwrap();
-    // SAFETY: the default VFS's own sync, on the file it opened.
-    let rc = unsafe { real(file, flags) };
-    if rc == ffi::SQLITE_OK {
-        synced_path(&path);
-        if with_dir {
-            synced_path(path.parent().unwrap());
-            if let Some(open) = open_files().get_mut(&(file as usize)) {
-                open.2 = false;
-            }
+/// Records the sync and does not do it: what survives a loss is up to the
+/// model, and the tests start hundreds of nodes.
+unsafe extern "C" fn file_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
+    let (path, with_dir) = open_files().get(&(file as usize)).cloned().unwrap();
+    synced_path(&path);
+    if with_dir {
+        synced_path(path.parent().unwrap());
+        if let Some(open) = open_files().get_mut(&(file as usize)) {
+            open.1 = false;
         }
     }
-    rc
+    ffi::SQLITE_OK
 }
 
 unsafe extern "C" fn vfs_delete(
@@ -465,8 +495,14 @@ unsafe fn path_of(name: *const c_char) -> PathBuf {
 
 /// [`synced`], by path. Opens no handle: closing one would drop SQLite's locks.
 fn synced_path(path: &Path) {
-    let ino = fs::metadata(path).unwrap().ino();
-    disks().iter_mut().for_each(|d| d.synced(ino));
+    let mut disks = disks();
+    if disks.is_empty() {
+        return;
+    }
+    // A file deleted while it is open has no name to survive under.
+    let Ok(meta) = fs::metadata(path) else { return };
+    let ino = meta.ino();
+    disks.iter_mut().for_each(|d| d.synced(ino));
 }
 
 #[cfg(test)]

@@ -98,16 +98,14 @@ pub struct SqliteHistory {
 
 /// `PRAGMA synchronous` for every commit that ownership depends on. The unit
 /// tests stop the process's work, not the machine, so they need no disk sync,
-/// and the exhaustive ones would take an hour with it.
+/// and the exhaustive ones would take an hour with it. Power loss is tested with
+/// the production setting, by `history_power_loss` in `nano-server-storage`.
 pub(super) const DURABLE: &str = if cfg!(test) { "OFF" } else { "FULL" };
 
 /// Makes the content of the file at `path` durable. The handle may write:
 /// Windows refuses to flush through one that only reads.
 pub(super) fn sync_file(path: &Path) -> std::io::Result<()> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)?
-        .sync_all()
+    crate::dir_sync::sync_file(&std::fs::OpenOptions::new().write(true).open(path)?)
 }
 
 /// Makes a file created, renamed or deleted at `path` durable. Fails where the
