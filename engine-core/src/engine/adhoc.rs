@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::adhoc_completion::{
     cancel_keeps_end_listener, closes_after_listeners, drained_step, event_host_drained,
-    runs_end_listeners, waits_for_tools, DrainedStep, HostFacts,
+    refusal_records_cancel, runs_end_listeners, waits_for_tools, DrainedStep, HostFacts,
 };
 use super::resolve::{JobProps, ResolvedUserTask};
 use super::{boundary, expression, Engine, EngineError, IoMappingFailure, Step};
@@ -4232,11 +4232,12 @@ impl Engine {
             let refused = !more
                 .iter()
                 .any(|e| matches!(e, Event::AdHocToolCompleted { .. }));
-            if cancel
-                && refused
-                && !end_listeners_done
-                && self.adhoc_completion_wait_active(instance_key, container_key)
-            {
+            if refusal_records_cancel(
+                cancel,
+                refused,
+                end_listeners_done,
+                self.adhoc_completion_wait_active(instance_key, container_key),
+            ) {
                 events.extend(self.adhoc_remaining_cancelled(instance_key, container_key, &active));
             }
             events.extend(more);
