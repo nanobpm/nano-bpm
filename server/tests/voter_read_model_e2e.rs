@@ -9,7 +9,9 @@
 //!    rows and comes back complete;
 //! 4. an owner-only cluster restarted with the setting fills every voter;
 //! 5. a hard exporting pause stops the store of every voter until the resume;
-//! 6. a read that another node answers obeys the caller's authorizations.
+//! 6. a read that another node answers obeys the caller's authorizations;
+//! 7. with no complete store of a partition left, reads are refused until the
+//!    operator accepts the loss on its owner.
 
 #![allow(
     clippy::unwrap_used,
@@ -394,6 +396,74 @@ fn an_owner_only_cluster_fills_its_other_voters_in_the_background() {
             "node {id} copied nothing: the load was not longer than the log"
         );
     }
+}
+
+#[test]
+fn a_partition_without_a_complete_store_refuses_reads_until_the_loss_is_accepted() {
+    let mut c = boot(&[
+        ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "20".to_string()),
+        ("NANOBPMN_RAFT_KEEP_LOGS", "50".to_string()),
+        ("NANOBPMN_RAFT_LAGGING_RETAIN", "0".to_string()),
+    ]);
+    let mut e = Expected::default();
+    load(&c, 30, &mut e);
+    c.wait_caught_up("all nodes before the owner stops");
+    let owner = 0;
+    let before: BTreeSet<_> = e
+        .created
+        .iter()
+        .filter(|k| partition_of(**k) == owner)
+        .copied()
+        .collect();
+    assert!(!before.is_empty(), "partition {owner} took no work");
+    assert_finds(&c, owner, &json!({}), &before, Instant::now() + RECOVERY);
+    // Away for longer than the log is kept, while only owners have a store:
+    // nobody projects what partition 0 does meanwhile.
+    c.stop(owner);
+    c.wait_converged("failover");
+    load(&c, 300, &mut e);
+    c.set_env(SETTING, "voters");
+    c.start(owner);
+    c.wait_converged("the owner to return");
+    for id in 1..NODES {
+        c.wait_caught_up(&format!("all nodes before stopping node {id}"));
+        c.stop(id);
+        c.wait_converged("the others to go on");
+        c.start(id);
+        c.wait_converged(&format!("upgraded node {id}"));
+    }
+    // The other partitions get their copies; no node has one of partition 0.
+    for id in 0..NODES {
+        wait_for("the other partitions to fill", RECOVERY, || {
+            metric(&c, id, "current") == [0, 1, 1]
+        });
+        assert_eq!(metric(&c, id, "complete"), [0, 1, 1], "node {id}");
+    }
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        for id in 0..NODES {
+            let refused = search(&c, id, "process-instances", &json!({})).unwrap_err();
+            assert!(refused.contains("503"), "node {id}: {refused}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // The way out in the runbook: the owner's own rows were kept.
+    c.set_env("NANOBPMN_READ_MODEL_LOSSY_REBUILD", "1");
+    c.stop(owner);
+    c.wait_converged("the others to go on");
+    c.start(owner);
+    c.wait_converged("the owner to accept the loss");
+    wait_all_complete(&c);
+    let kept: BTreeSet<_> = e
+        .created
+        .iter()
+        .filter(|k| before.contains(k) || partition_of(**k) != owner)
+        .copied()
+        .collect();
+    for id in 0..NODES {
+        assert_finds(&c, id, &json!({}), &kept, Instant::now() + RECOVERY);
+    }
+    assert_identical(&c, "after the loss was accepted");
 }
 
 #[test]
