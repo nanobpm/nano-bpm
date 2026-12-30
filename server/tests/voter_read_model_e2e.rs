@@ -372,6 +372,10 @@ fn an_owner_only_cluster_fills_its_other_voters_in_the_background() {
     assert!(metric(&c, 0, "current").is_empty(), "owner-only by default");
     c.set_env(SETTING, "voters");
     for id in 0..NODES {
+        // As the runbook asks. An owner that is still behind when another node
+        // stops can be sent a snapshot in place of the entries it lacks. Then
+        // no complete store is left, and reads correctly stay at 503.
+        c.wait_caught_up(&format!("all nodes before stopping node {id}"));
         c.stop(id);
         c.wait_converged("the others to go on");
         c.start(id);

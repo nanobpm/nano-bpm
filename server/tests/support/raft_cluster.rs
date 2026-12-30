@@ -304,6 +304,31 @@ impl Cluster {
         agreed
     }
 
+    /// Every member runs, and all hold and applied the same Raft entries of
+    /// every partition: what an operator checks before taking the next node
+    /// down (`docs/runbook-cluster.md`). [`wait_converged`](Self::wait_converged)
+    /// is not enough for that: a node that agrees on the leader can still be
+    /// behind, and a new leader may have cleaned up the entries it lacks. Use
+    /// it without load.
+    pub fn wait_caught_up(&self, what: &str) {
+        assert_eq!(self.running().len(), self.members.len(), "{what}: all run");
+        self.wait_converged(what);
+        wait_for(what, Duration::from_secs(90), || {
+            let logs: Option<Vec<_>> = (0..self.members.len())
+                .map(|id| {
+                    Some((
+                        self.raft_field(id, "last_log")?,
+                        self.raft_field(id, "applied")?,
+                    ))
+                })
+                .collect();
+            logs.is_some_and(|logs| {
+                let (held, applied) = &logs[0];
+                held == applied && !held.contains(&-1) && logs.iter().all(|log| log == &logs[0])
+            })
+        });
+    }
+
     /// The active instances member `id` holds in its own engines (at most 20
     /// per partition), whichever member owns or leads the partition. A read
     /// over the API does not show this: a member forwards it to the owner.
