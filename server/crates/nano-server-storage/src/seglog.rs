@@ -15769,8 +15769,16 @@ pub(crate) mod tests {
     /// `RaftEntryApplied` record of the same frame.
     fn digest_entry(journal: &mut crate::journal::Journal, index: u64, cmd: Command) {
         journal.begin_raft_entry();
-        let _ = journal.apply_synced(cmd).unwrap();
+        // Not `apply_synced`: it writes past the entry's buffer, so the digest
+        // would cover no event.
+        let (events, commit) = journal.apply_command_at(cmd, 0).unwrap();
+        commit.blocking_wait();
         let digest = journal.raft_entry_digest(index, false);
+        assert_eq!(digest.events, events.len() as u64);
+        assert_ne!(
+            digest.events, 0,
+            "the digest must cover the command's events"
+        );
         let state = serde_json::json!({ "digest": digest }).to_string();
         let (_, commit) = journal.commit_raft_entry(index, state).unwrap();
         commit.blocking_wait();
@@ -15822,6 +15830,188 @@ pub(crate) mod tests {
             Ok(_) => panic!("a tampered journal must fail closed"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A process whose ad-hoc sub-process holds a compensable tool.
+    fn adhoc_compensation() -> nanobpmn_engine_core::ProcessDefinition {
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+              <bpmn:process id="comp">
+                <bpmn:startEvent id="s" />
+                <bpmn:adHocSubProcess id="host">
+                  <bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["a"]' /></bpmn:extensionElements>
+                  <bpmn:serviceTask id="a"><bpmn:extensionElements><zeebe:taskDefinition type="a" /></bpmn:extensionElements></bpmn:serviceTask>
+                  <bpmn:boundaryEvent id="a-comp" attachedToRef="a"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+                  <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo" /></bpmn:extensionElements></bpmn:serviceTask>
+                  <bpmn:association id="assoc" sourceRef="a-comp" targetRef="undo" />
+                </bpmn:adHocSubProcess>
+                <bpmn:endEvent id="e" />
+                <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="host" />
+                <bpmn:sequenceFlow id="f2" sourceRef="host" targetRef="e" />
+              </bpmn:process>
+            </bpmn:definitions>"#,
+        )
+        .unwrap()
+        .remove(0);
+        assert!(def.adhoc[0].compensation);
+        def
+    }
+
+    /// Rewrites a stored `ProcessDeployed` line of [`adhoc_compensation`] to
+    /// the plain form `main` builds wrote between
+    /// <https://github.com/nanobpm/nano-bpm/pull/4731> and
+    /// <https://github.com/nanobpm/nano-bpm/pull/4813>: no fence around
+    /// `impl_type`, and `compensation` as the container's last field.
+    fn plain_compensation_form(line: &str) -> String {
+        let mut plain = line.to_owned();
+        for (fenced, unfenced) in [
+            (
+                r#""impl_type":{"Compensating":"BpmnTask"}"#,
+                r#""impl_type":"BpmnTask""#,
+            ),
+            (
+                r#""inner_flows":[]"#,
+                r#""inner_flows":[],"compensation":true"#,
+            ),
+        ] {
+            assert_eq!(plain.matches(fenced).count(), 1, "{fenced} in {plain}");
+            plain = plain.replace(fenced, unfenced);
+        }
+        plain
+    }
+
+    /// Rewrites the active segment of `dir` as a build that stored each
+    /// `ProcessDeployed` line as `form(line)` would have written it: every
+    /// entry's digest covers those bytes, continuing from `chain`. Returns the
+    /// chain recorded for each entry before and after the rewrite.
+    fn rewrite_deployments(
+        dir: &Path,
+        mut chain: Option<crate::digest::ChainDigest>,
+        form: impl Fn(&str) -> String,
+    ) -> Vec<(crate::digest::ChainDigest, crate::digest::ChainDigest)> {
+        let path = dir.join(ACTIVE_NAME);
+        let stored = decode_segment_bytes(&path, TailPolicy::Strict).unwrap();
+        let (mut file, mut chains, mut lines) = (Vec::new(), Vec::new(), Vec::new());
+        for line in std::str::from_utf8(&stored).unwrap().lines() {
+            let Event::RaftEntryApplied {
+                index,
+                raft_state,
+                start_dispatch_rr,
+            } = nanobpmn_engine_core::decode_event_json(line).unwrap()
+            else {
+                lines.push(if line.starts_with(r#"{"ProcessDeployed":"#) {
+                    form(line)
+                } else {
+                    line.to_owned()
+                });
+                continue;
+            };
+            let mut digest = crate::digest::entry_digest_of(&raft_state).unwrap();
+            assert_eq!(digest.events, lines.len() as u64);
+            let before = digest.chain;
+            digest.chain = chain
+                .unwrap_or_else(|| crate::digest::ChainDigest::genesis(index))
+                .fold_lines(index, start_dispatch_rr, &lines);
+            chain = Some(digest.chain);
+            chains.push((before, digest.chain));
+            let record = Event::RaftEntryApplied {
+                index,
+                raft_state: serde_json::json!({ "digest": digest }).to_string(),
+                start_dispatch_rr,
+            };
+            lines.push(serde_json::to_string(&record).unwrap());
+            let payload = lines.join("\n") + "\n";
+            file.extend(frame_atomic(payload.as_bytes(), lines.len() as u64, false).unwrap());
+            lines.clear();
+        }
+        assert!(lines.is_empty(), "every event belongs to an entry");
+        fs::write(&path, file).unwrap();
+        chains
+    }
+
+    /// #4822: the chain digest covers the STORED form of an event. A journal
+    /// that deploys an ad-hoc compensation definition recovers in the current
+    /// form. The plain form still decodes to the same definition, but is
+    /// written back fenced, so a digest recorded over it does not re-derive
+    /// and recovery is refused, as `docs/upgrading/cluster-version-24.md` says.
+    #[test]
+    fn replay_refuses_a_digest_over_the_unfenced_adhoc_compensation_form() {
+        // The deployment is replayed from scratch (entry 1), or from the tail
+        // after a snapshot (entry 2).
+        for (case, deploy_index) in [("scratch", 1), ("tail", 2)] {
+            let dir = temp_dir(&format!("digest-adhoc-{case}"));
+            let (seed, live) = {
+                let (mut journal, _r) =
+                    crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+                let mut seed = None;
+                if case == "tail" {
+                    digest_entry(&mut journal, 1, Command::DeployProcess(demo()));
+                    let (snap, covered) = journal.snapshot_and_rotate().expect("snapshot");
+                    write_snapshot(&dir, snap, covered).expect("write snapshot");
+                    seed = journal
+                        .engine()
+                        .raft_applied()
+                        .and_then(|(_, state)| crate::digest::chain_of_raft_state(state));
+                    assert!(seed.is_some(), "the snapshot base carries a chain");
+                }
+                digest_entry(
+                    &mut journal,
+                    deploy_index,
+                    Command::DeployProcess(adhoc_compensation()),
+                );
+                digest_entry(
+                    &mut journal,
+                    deploy_index + 1,
+                    Command::create_instance("comp"),
+                );
+                (
+                    seed,
+                    serde_json::to_value(journal.engine().state()).unwrap(),
+                )
+            };
+            let assert_recovers = |what: &str| {
+                let (engine, _) = recover(&dir).unwrap_or_else(|e| panic!("{case}, {what}: {e}"));
+                assert_eq!(
+                    serde_json::to_value(engine.state()).unwrap(),
+                    live,
+                    "{case}, {what}"
+                );
+            };
+            assert_recovers("as journaled");
+
+            // Control: the rewrite itself keeps the chain and the journal valid.
+            for (before, after) in rewrite_deployments(&dir, seed, str::to_owned) {
+                assert_eq!(before, after, "{case}");
+            }
+            assert_recovers("rewritten in the current form");
+
+            let chains = rewrite_deployments(&dir, seed, plain_compensation_form);
+            let (fenced, plain) = chains[0];
+            assert_ne!(fenced, plain);
+            let Err(err) = recover(&dir) else {
+                panic!("{case}: a digest over the plain form must be refused");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{case}: {err}");
+            // Refused at the deployment, and only for its stored form: replay
+            // derives exactly the digest of the current form.
+            assert_eq!(
+                err.get_ref()
+                    .and_then(|e| e.downcast_ref::<crate::digest::ChainVerifyError>()),
+                Some(&crate::digest::ChainVerifyError {
+                    index: deploy_index,
+                    recorded: plain.to_string(),
+                    derived: fenced.to_string(),
+                }),
+                "{case}"
+            );
+            assert!(
+                err.to_string()
+                    .contains(&format!("raft index {deploy_index}:")),
+                "{case} names the entry: {err}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// #1664 review: LEGACY (non-segmented) recovery verifies the recorded
