@@ -40,7 +40,8 @@ pub(super) struct ScopeChildren {
     /// guard against a scope change the watch never observed.
     len: usize,
     /// Read since the last command started; unread counts are dropped at
-    /// the next command so the cache stays bounded by what commands touch.
+    /// the next command so the cache stays bounded by what commands touch
+    /// and by the pending scope teardowns (see [`DrainWatch::reset`]).
     used: bool,
 }
 
@@ -171,13 +172,17 @@ impl DrainWatch {
     /// The child counts read by the previous command survive (they describe
     /// state, which only [`Self::observe`]d events change between commands;
     /// see [`Self::forget_counts`]), so a `ContinueFanout` chain reuses them.
-    pub(super) fn reset(&mut self) {
+    /// So do the counts of an instance `chunked` holds for (#4799): a scope
+    /// teardown is pending in it, and the continuations that only wait for
+    /// one another between its chunks read no counts.
+    pub(super) fn reset(&mut self, chunked: impl Fn(Key) -> bool) {
         self.candidates.clear();
         self.untracked.clear();
         self.bounded = std::mem::take(&mut self.settled);
         self.parked_hosts.clear();
         self.swept_to = 0;
-        self.children.retain(|_, c| std::mem::take(&mut c.used));
+        self.children
+            .retain(|instance, c| std::mem::take(&mut c.used) || chunked(*instance));
     }
 
     /// Drops every kept child count: state changed outside `Engine::emit`

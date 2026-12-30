@@ -3642,8 +3642,8 @@ fn a_wide_teardown_reads_the_scope_a_constant_number_of_times_per_command() {
 
 /// #4058 review: a chunk does not list the scope's innermost members when
 /// that list cannot matter. A retry on a suspended instance with no spent
-/// stage only resolves the scope, and with incremental stage cleanup off an
-/// announcement-only chunk skips the pass the cleanup check needs.
+/// stage reads nothing of the scope (#4799), and with incremental stage
+/// cleanup off an announcement-only chunk skips the pass the cleanup check needs.
 #[test]
 fn a_chunk_that_terminates_nothing_does_not_list_the_leaves() {
     use crate::engine::flow_scope::SCOPE_ENTRIES_READ;
@@ -3692,24 +3692,15 @@ fn a_chunk_that_terminates_nothing_does_not_list_the_leaves() {
             engine
                 .apply_command(Command::SuspendInstance { instance_key })
                 .unwrap();
-            SCOPE_ENTRIES_READ.with(|c| c.set(0));
-            let members = engine.signal_recipient_scope(key).unwrap().2.len();
-            let resolve = SCOPE_ENTRIES_READ.with(std::cell::Cell::get);
-            assert!(
-                resolve > 0,
-                "boundary {boundary}: the scope read is counted"
-            );
             let (out, read) = reads(&mut engine, Command::ContinueFanout { key });
             assert!(out.is_empty(), "a suspended teardown waits");
             assert_eq!(
-                read, resolve,
-                "boundary {boundary}, cleanup {cleanup}: the retry only resolves the scope"
+                read, 0,
+                "boundary {boundary}, cleanup {cleanup}: the retry reads the cached plan"
             );
 
-            // The broadcast waiting on that teardown resolves the scope once
-            // and lists its leaves (one `scope_of` per member) to see that
-            // chunks are left. It does not enumerate the scope again for the
-            // called instances.
+            // The broadcast waiting on that teardown reads one leaf to see
+            // that chunks are left, and does not enumerate the scope (#4799).
             let waiting: Vec<Key> = engine
                 .pending_fanout_keys()
                 .into_iter()
@@ -3721,10 +3712,8 @@ fn a_chunk_that_terminates_nothing_does_not_list_the_leaves() {
             let (out, read) = reads(&mut engine, Command::ContinueFanout { key: broadcast_key });
             assert!(out.is_empty(), "the broadcast waits for the teardown");
             assert_eq!(
-                read,
-                resolve + members,
-                "boundary {boundary}, cleanup {cleanup}: the waiting broadcast \
-                 enumerates the scope once"
+                read, 1,
+                "boundary {boundary}, cleanup {cleanup}: the waiting broadcast reads one leaf"
             );
         }
 
@@ -3743,7 +3732,7 @@ fn a_chunk_that_terminates_nothing_does_not_list_the_leaves() {
             "the chunk only announces"
         );
         assert!(
-            lazy + 2 * N <= eager,
+            lazy < eager && eager <= 2,
             "boundary {boundary}: {lazy} reads without cleanup, {eager} with it"
         );
     }
@@ -3867,11 +3856,8 @@ fn a_running_teardown_with_members_left_does_not_read_its_stages() {
         engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
         let key = scope_teardown_keys(&engine)[0];
         let (mut chunks, mut with_spent_stages) = (0usize, 0usize);
-        while let Some((instance_key, _, members, _)) = engine.signal_recipient_scope(key) {
-            if engine
-                .chunkable_scope_members(instance_key, &members)
-                .is_empty()
-            {
+        while let Some(scope) = engine.signal_recipient_scope(key) {
+            if engine.chunkable_scope_members(&scope).is_empty() {
                 break;
             }
             // Checked before the final reset: it reads the stages itself.
@@ -3900,4 +3886,290 @@ fn a_running_teardown_with_members_left_does_not_read_its_stages() {
             "boundary {boundary}: no chunk ran while spent stages were pending"
         );
     }
+}
+
+/// An engine about to tear down a scope of `defs` in many chunks, and its
+/// journal. `fresh` derives the plan of every chunk from state instead of
+/// caching it (#4799).
+fn planned_engine(
+    defs: &[ProcessDefinition],
+    items: usize,
+    cleanup: bool,
+    fresh: bool,
+) -> (Engine, Vec<Event>) {
+    let mut engine = Engine::new();
+    let mut log = Vec::new();
+    engine.scope_plans_disabled = fresh;
+    configure_sibling_engine(&mut engine, 4 * 1024, true);
+    engine.set_scope_teardown_stage_cleanup(cleanup);
+    for def in defs {
+        log.extend(
+            engine
+                .apply_command(Command::DeployProcess(def.clone()))
+                .unwrap(),
+        );
+    }
+    let items = (0..items as i64).map(Value::Int).collect();
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::from([("items".to_string(), Value::List(items))]),
+            ))
+            .unwrap(),
+    );
+    (engine, log)
+}
+
+/// The most scope entries one chunk after the first round reads (by the
+/// teardown and by the drained sub-process sweep after it), over a whole
+/// staged teardown of `n` siblings, and the number of commands.
+fn worst_chunk_reads(boundary: bool, n: usize, fresh: bool) -> (usize, usize) {
+    use crate::engine::drain_watch::{drain_sweep_visits, reset_drain_sweep_visits};
+    use crate::engine::flow_scope::SCOPE_ENTRIES_READ;
+    let defs = [wide_multi_instance_scope(boundary)];
+    let (mut engine, _) = planned_engine(&defs, n, true, fresh);
+    engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
+    // The first round derives the plan.
+    let (mut worst, mut commands, mut most_stages) = (0usize, 0usize, 0usize);
+    loop {
+        let keys = engine.pending_fanout_keys();
+        if keys.is_empty() {
+            break;
+        }
+        for key in keys {
+            SCOPE_ENTRIES_READ.with(|c| c.set(0));
+            reset_drain_sweep_visits();
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            commands += 1;
+            if commands > 2 {
+                let swept = usize::try_from(drain_sweep_visits()).unwrap();
+                worst = worst.max(SCOPE_ENTRIES_READ.with(std::cell::Cell::get) + swept);
+            }
+            assert!(engine.state().scope_teardown_targets.len() <= 1);
+            most_stages = most_stages.max(engine.state().pending_fanouts.len());
+        }
+        assert!(commands < 5_000, "the chain terminates");
+    }
+    assert!(most_stages > 5, "the containers were announced in stages");
+    (worst, commands)
+}
+
+/// #4799: a chunk of a staged teardown reads its own stage, however many
+/// members the scope still holds. Deriving the plan per chunk (what every
+/// chunk did before) reads more the wider the scope is.
+#[test]
+fn a_teardown_chunk_reads_its_stage_not_the_remaining_scope() {
+    for boundary in [true, false] {
+        let (small, few) = worst_chunk_reads(boundary, 100, false);
+        let (large, many) = worst_chunk_reads(boundary, 400, false);
+        assert!(many > 2 * few, "{many} against {few} commands");
+        assert!(
+            large <= small.saturating_add(8),
+            "boundary {boundary}: {large} reads in a scope of 400, {small} in one of 100"
+        );
+        let (derived, _) = worst_chunk_reads(boundary, 400, true);
+        assert!(
+            derived >= 800 && large * 4 < derived,
+            "boundary {boundary}: {large} reads cached, {derived} derived"
+        );
+    }
+}
+
+/// Members at several depths, a called instance and a leaf each.
+fn scope_with_calls(boundary: bool) -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .end_event("end")
+        .sub_process("outer", "outer_start")
+        .start_event("outer_start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("outer_end")
+        .connect("start", "outer")
+        .connect("outer", "end")
+        .connect("outer_start", "fork")
+        .connect("join", "outer_end");
+    for id in ["outer_start", "fork", "join", "outer_end"] {
+        b = b.contained_in(id, "outer");
+    }
+    for i in 0..12 {
+        let id = |part: &str| format!("{part}{i}");
+        b = b
+            .sub_process(id("s"), id("ss"))
+            .start_event(id("ss"))
+            .sub_process(id("n"), id("ns"))
+            .start_event(id("ns"))
+            .user_task(id("u"))
+            .end_event(id("ne"))
+            .end_event(id("se"))
+            .connect("fork", id("s"))
+            .connect(id("s"), "join")
+            .connect(id("ss"), id("n"))
+            .connect(id("n"), id("se"))
+            .connect(id("ns"), id("u"))
+            .connect(id("u"), id("ne"))
+            .contained_in(id("s"), "outer")
+            .contained_in(id("ss"), id("s"))
+            .contained_in(id("n"), id("s"))
+            .contained_in(id("se"), id("s"))
+            .contained_in(id("ns"), id("n"))
+            .contained_in(id("u"), id("n"))
+            .contained_in(id("ne"), id("n"));
+    }
+    // One branch arrives at the join at once and parks there.
+    b = b.connect("fork", "join");
+    for i in 0..3 {
+        let call = format!("call{i}");
+        b = b
+            .call_activity(call.clone(), "child")
+            .connect("fork", call.clone())
+            .connect(call.clone(), "join")
+            .contained_in(call, "outer");
+    }
+    if boundary {
+        b.end_event("after")
+            .signal_boundary_event("sig", "outer", "all-clear")
+            .connect("sig", "after")
+    } else {
+        b.event_sub_process(
+            "esp",
+            "esp_start",
+            crate::model::EventSubProcessTrigger::Signal {
+                signal_name: "all-clear".into(),
+            },
+            true,
+        )
+        .start_event("esp_start")
+        .end_event("esp_end")
+        .connect("esp_start", "esp_end")
+        .contained_in("esp_start", "esp")
+        .contained_in("esp_end", "esp")
+    }
+    .build()
+    .unwrap()
+}
+
+/// #4799: the cached plan is only an accelerator. Whatever runs between two
+/// chunks (a suspension, a command on a member, a cancel of a called
+/// instance or of the whole one, a new instance, a snapshot restore), an
+/// engine that caches its plans emits exactly what one deriving every chunk
+/// afresh does, and replaying the journal rebuilds the state. Every command
+/// also compares each cached plan with a derivation.
+#[test]
+fn a_cached_teardown_plan_emits_what_a_fresh_derivation_does() {
+    let (mut planned, mut with_calls) = (0usize, 0usize);
+    for boundary in [true, false] {
+        for cleanup in [true, false] {
+            for (defs, items) in [
+                (vec![wide_multi_instance_scope(boundary)], 40),
+                (vec![child(), scope_with_calls(boundary)], 0),
+            ] {
+                for action in 0..8usize {
+                    for at in [1usize, 3, 6, 10] {
+                        let what = format!(
+                            "boundary {boundary}, cleanup {cleanup}, {} definitions, \
+                             action {action} at {at}",
+                            defs.len()
+                        );
+                        let (mut cached, mut log) = planned_engine(&defs, items, cleanup, false);
+                        let (mut fresh, _) = planned_engine(&defs, items, cleanup, true);
+                        let root = *cached.state().instances.keys().next().unwrap();
+                        let mut step = |cached: &mut Engine, fresh: &mut Engine, c: Command| {
+                            let out = cached.apply_command(c.clone());
+                            assert_eq!(out, fresh.apply_command(c), "{what}");
+                            log.extend(out.into_iter().flatten());
+                        };
+                        step(&mut cached, &mut fresh, broadcast(&BTreeMap::new()));
+                        let mut round = 0usize;
+                        loop {
+                            let keys = cached.pending_fanout_keys();
+                            assert_eq!(keys, fresh.pending_fanout_keys(), "{what}");
+                            if keys.is_empty() {
+                                break;
+                            }
+                            round += 1;
+                            assert!(round < 1_000, "{what}: the chain terminates");
+                            if round == at {
+                                planned += usize::from(!cached.scope_plans.is_empty());
+                                let state = cached.state();
+                                let task = state.user_tasks.keys().next_back().copied();
+                                let called = state
+                                    .instances
+                                    .values()
+                                    .find(|i| i.parent_process_instance_key.is_some())
+                                    .map(|i| i.key);
+                                with_calls += usize::from(called.is_some());
+                                let cancel = |instance_key| Command::CancelInstance {
+                                    instance_key,
+                                    terminate_suspended: false,
+                                };
+                                let commands = match action {
+                                    0 => vec![],
+                                    1 => vec![Command::SuspendInstance { instance_key: root }],
+                                    2 => task
+                                        .map(|user_task_key| Command::CompleteUserTask {
+                                            user_task_key,
+                                            variables: BTreeMap::new(),
+                                        })
+                                        .into_iter()
+                                        .collect(),
+                                    3 => called.map(cancel).into_iter().collect(),
+                                    4 => vec![cancel(root)],
+                                    5 => vec![
+                                        Command::create_instance_with(
+                                            "await-signal",
+                                            BTreeMap::from([(
+                                                "items".to_string(),
+                                                Value::List(vec![Value::Int(1)]),
+                                            )]),
+                                        ),
+                                        broadcast(&BTreeMap::new()),
+                                    ],
+                                    6 => {
+                                        cached.forget_scope_plans();
+                                        vec![]
+                                    }
+                                    _ => {
+                                        let snapshot = cached.snapshot();
+                                        let mut restored = Engine::from_snapshot(snapshot);
+                                        configure_sibling_engine(&mut restored, 4 * 1024, true);
+                                        restored.set_scope_teardown_stage_cleanup(cleanup);
+                                        cached = restored;
+                                        vec![]
+                                    }
+                                };
+                                for command in commands {
+                                    step(&mut cached, &mut fresh, command);
+                                }
+                            }
+                            for key in keys {
+                                step(&mut cached, &mut fresh, Command::ContinueFanout { key });
+                            }
+                            if round == at && action == 1 {
+                                step(
+                                    &mut cached,
+                                    &mut fresh,
+                                    Command::ResumeInstance { instance_key: root },
+                                );
+                            }
+                        }
+                        assert_eq!(cached.state(), fresh.state(), "{what}");
+                        assert!(cached.scope_plans.is_empty(), "{what}: a plan leaked");
+                        let replayed = Engine::replay(log.iter().cloned());
+                        assert_eq!(
+                            replayed.state().instances,
+                            cached.state().instances,
+                            "{what}"
+                        );
+                        assert!(replayed.state().pending_fanouts.is_empty(), "{what}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(planned > 100, "{planned} interleavings met a cached plan");
+    assert!(with_calls > 20, "{with_calls} met a called instance");
 }

@@ -69,6 +69,7 @@ mod multi_instance;
 mod publication_decision;
 mod resolve;
 pub mod resource_deletion;
+mod scope_plan;
 mod setup;
 mod signal_output_chunk;
 mod signal_output_stage;
@@ -716,6 +717,12 @@ pub struct Engine {
     /// instance visits what the recipient changed, not the whole instance.
     /// Per-command scratch.
     drain_watch: drain_watch::DrainWatch,
+    /// The plan of each pending staged scope teardown, by its subscription
+    /// key (#4799). Derived from the state, never journaled or snapshotted.
+    scope_plans: BTreeMap<Key, scope_plan::ScopePlan>,
+    /// Test-only: derive every chunk's plan afresh, to compare the events.
+    #[cfg(test)]
+    scope_plans_disabled: bool,
 }
 
 /// A unit of internal work in the processing loop — one transition of the BPMN

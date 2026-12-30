@@ -154,6 +154,9 @@ impl Engine {
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             drain_watch: Default::default(),
+            scope_plans: BTreeMap::new(),
+            #[cfg(test)]
+            scope_plans_disabled: false,
             raft_applied: None,
         }
     }
@@ -277,6 +280,7 @@ impl Engine {
         // Arbitrary direct mutation: the spill index cannot attribute it.
         self.spill_index.invalidate();
         self.drain_watch.forget_counts();
+        self.forget_scope_plans();
         &mut self.state
     }
 
@@ -1487,6 +1491,9 @@ impl Engine {
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             drain_watch: Default::default(),
+            scope_plans: BTreeMap::new(),
+            #[cfg(test)]
+            scope_plans_disabled: false,
             raft_applied,
         }
     }

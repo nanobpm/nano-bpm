@@ -250,6 +250,9 @@ impl Engine {
             buffer_candidates: std::collections::BTreeMap::new(),
             sweep_from: 0,
             drain_watch: Default::default(),
+            scope_plans: BTreeMap::new(),
+            #[cfg(test)]
+            scope_plans_disabled: false,
             raft_applied: snapshot.raft_applied,
         }
     }
@@ -389,6 +392,7 @@ impl Engine {
     where
         I: IntoIterator<Item = Event>,
     {
+        self.forget_scope_plans();
         for event in events {
             // A Raft applied-entry record (#1405) only reseeds `raft_applied`;
             // it carries no keys and mutates no state.
@@ -772,6 +776,7 @@ impl Engine {
         victims: &BTreeSet<Key>,
         parent_is_cold: &dyn Fn(Key) -> bool,
     ) -> BTreeSet<Key> {
+        self.forget_scope_plans();
         let mut closed: BTreeSet<Key> = BTreeSet::new();
         for &victim in victims {
             if closed.contains(&victim) {
@@ -1504,6 +1509,7 @@ impl Engine {
 
     fn lift_instance(&mut self, key: Key) -> Option<state::InstanceSnapshot> {
         self.spill_index.forget(key);
+        self.forget_scope_plans();
         let mut jobs = Vec::new();
         if let Some(job_keys) = self.state.jobs_by_instance.remove(&key) {
             for job_key in job_keys {
@@ -1586,6 +1592,7 @@ impl Engine {
         // path that adds subscriptions outside key-minting order must drop the
         // index so the next evaluation rebuilds it from the full state.
         self.conditional_index = None;
+        self.forget_scope_plans();
         let key = snapshot.instance.key;
         state::restore_instance_snapshot(&mut self.state, snapshot);
         // #3237: rehydration records tokens without an event; bound them.
