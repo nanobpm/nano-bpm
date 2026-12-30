@@ -33,9 +33,7 @@ fn reference(
     );
     let sorted: Vec<(u64, &readstore::JobRow)> =
         matched.into_iter().map(|job| (job.key, job)).collect();
-    let page = query::paginate_pinned(sorted, q.page.as_ref(), &sort, "jobKey", |job, field| {
-        job_sort_val(job, field)
-    })?;
+    let page = query::paginate_pinned(sorted, q.page.as_ref(), &sort, "jobKey", job_sort_field)?;
     Ok((
         page.items.iter().map(|j| j.key).collect(),
         page.response.total_items,

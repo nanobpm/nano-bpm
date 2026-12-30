@@ -703,7 +703,7 @@ fn pinned_cursor(
     key: u64,
     sort: &[query::SortKey],
 ) -> Option<Cursor> {
-    let pinned = query::pinned_position::<u64>(page, sort)?;
+    let pinned = query::pinned_position::<u64, _>(page, sort, job_sort_field)?;
     let sort_values = pinned
         .iter()
         .zip(sort)
@@ -1468,9 +1468,8 @@ impl ServerImpl {
             let sorted: Vec<(u64, &readstore::JobRow)> =
                 matched.into_iter().map(|job| (job.key, job)).collect();
             let page =
-                match query::paginate_pinned(sorted, page_request, &sort, "jobKey", |job, field| {
-                    job_sort_val(job, field)
-                }) {
+                match query::paginate_pinned(sorted, page_request, &sort, "jobKey", job_sort_field)
+                {
                     Ok(page) => page,
                     Err(e) => {
                         observe(&stats);

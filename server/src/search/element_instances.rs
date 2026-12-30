@@ -448,7 +448,7 @@ impl ServerImpl {
             body.as_ref().and_then(|q| q.page.as_ref()),
             &sort,
             "elementInstanceKey",
-            |ei, field| element_instance_sort_val(ei, field),
+            element_instance_sort_field,
         );
         stats.rows_returned = page.as_ref().map_or(0, |p| p.items.len() as u64);
         super::observe_query("searchElementInstances", &stats, started.elapsed());
@@ -681,26 +681,31 @@ struct LayerPlan {
 
 /// The [`query::SortVal`] of `ei` on a REST sort field: the in-memory order,
 /// and the values both read paths pin in their cursors.
-fn element_instance_sort_val(ei: &readstore::ElementInstanceRow, field: &str) -> query::SortVal {
+fn element_instance_sort_field(field: &str) -> query::SortField<readstore::ElementInstanceRow> {
     match field {
-        "processInstanceKey" => query::SortVal::Num(ei.instance_key as i128),
-        "processDefinitionKey" => query::key_sort_val(&ei.process_definition_key),
-        "processDefinitionId" => query::SortVal::Str(ei.process_definition_id.clone()),
-        "elementId" => query::SortVal::Str(ei.element_id.clone()),
-        "elementName" => query::SortVal::Str(
+        "processInstanceKey" => query::SortField::Num(|ei| ei.instance_key as i128),
+        "processDefinitionKey" => query::SortField::Key(|ei| &ei.process_definition_key),
+        "processDefinitionId" => query::SortField::Text(|ei| ei.process_definition_id.clone()),
+        "elementId" => query::SortField::Text(|ei| ei.element_id.clone()),
+        "elementName" => query::SortField::Text(|ei| {
             ei.element_name
                 .clone()
-                .unwrap_or_else(|| ei.element_id.clone()),
-        ),
-        "type" => query::SortVal::Str(ei.element_type.clone()),
-        "state" => query::SortVal::Str(element_instance_state_enum(ei.state).to_string()),
-        "startDate" => query::SortVal::Num(ei.start_date_ms as i128),
-        "endDate" => query::opt_num_sort_val(ei.end_date_ms.map(|v| v as i128)),
-        "incidentKey" => query::opt_num_sort_val(ei.incident_key.map(|k| k as i128)),
-        "elementInstanceKey" => query::SortVal::Num(ei.element_instance_key as i128),
-        "tenantId" => query::SortVal::Str(ei.tenant_id.clone()),
-        _ => query::SortVal::Num(ei.element_instance_key as i128),
+                .unwrap_or_else(|| ei.element_id.clone())
+        }),
+        "type" => query::SortField::Text(|ei| ei.element_type.clone()),
+        "state" => query::SortField::Text(|ei| element_instance_state_enum(ei.state).to_string()),
+        "startDate" => query::SortField::Num(|ei| ei.start_date_ms as i128),
+        "endDate" => query::SortField::OptNum(|ei| ei.end_date_ms.map(|v| v as i128)),
+        "incidentKey" => query::SortField::OptNum(|ei| ei.incident_key.map(|k| k as i128)),
+        "elementInstanceKey" => query::SortField::Num(|ei| ei.element_instance_key as i128),
+        "tenantId" => query::SortField::Text(|ei| ei.tenant_id.clone()),
+        _ => query::SortField::Num(|ei| ei.element_instance_key as i128),
     }
+}
+
+/// The value of `ei` on `field` (see [`element_instance_sort_field`]).
+fn element_instance_sort_val(ei: &readstore::ElementInstanceRow, field: &str) -> query::SortVal {
+    element_instance_sort_field(field).value(ei)
 }
 
 /// The layer plan of a request, `None` when the layer cannot serve it, or an
@@ -770,7 +775,7 @@ fn layer_plan(
         },
         residual,
         cursor,
-        pinned: query::pinned_values(page, keys),
+        pinned: query::pinned_values(page, keys, element_instance_sort_field),
         sort: keys.to_vec(),
     }))
 }
