@@ -646,8 +646,10 @@ fn drive(server: &Server, order: &str, stage: usize) -> u64 {
     key
 }
 
-/// The answers of every registered search route: whole, sorted both ways and
-/// page by page, with every key its path can take.
+/// The answers of every registered search route over the read model: whole,
+/// sorted both ways and page by page, with every key its path can take. The
+/// sorts are asked under the first key that has rows: under each one they would
+/// only take longer.
 fn answers(server: &Server) -> BTreeMap<String, String> {
     // The values a path parameter can take, and the field of each that is a
     // stable order.
@@ -683,6 +685,11 @@ fn answers(server: &Server) -> BTreeMap<String, String> {
         parsed
     };
     for route in search_routes::FAMILIES.iter().flat_map(|f| f.routes) {
+        // A server keeps its batch operations in memory only: every restart
+        // forgets them, with or without the split.
+        if route.path.starts_with("/batch-operation") {
+            continue;
+        }
         let paths = match route.path.split_once('{') {
             None => vec![route.path.to_owned()],
             Some((before, rest)) => {
@@ -706,6 +713,7 @@ fn answers(server: &Server) -> BTreeMap<String, String> {
             }
         };
         let mut rows = 0;
+        let mut sorted = false;
         for path in &paths {
             let whole = ask(route.method, path, &json!({}));
             let items = whole.as_ref().and_then(|w| w["items"].as_array());
@@ -717,8 +725,10 @@ fn answers(server: &Server) -> BTreeMap<String, String> {
             let fields: Vec<String> = items
                 .and_then(|i| i.first())
                 .and_then(Value::as_object)
+                .filter(|_| !sorted)
                 .map(|o| o.keys().cloned().collect())
                 .unwrap_or_default();
+            sorted |= !fields.is_empty();
             for field in &fields {
                 for order in ["ASC", "DESC"] {
                     let sort = json!([{ "field": field, "order": order }]);
@@ -759,33 +769,19 @@ fn answers(server: &Server) -> BTreeMap<String, String> {
         ("user-tasks", "userTaskKey", "/form"),
         ("agent-instances", "agentInstanceKey", ""),
         ("audit-logs", "auditLogKey", ""),
-        ("batch-operations", "batchOperationKey", ""),
         ("decision-instances", "decisionEvaluationInstanceKey", ""),
     ] {
         for key in keys(&format!("/v2/{search}/search"), field) {
             ask("GET", &format!("/{search}/{key}{path}"), &json!({}));
         }
     }
-    for task in keys("/v2/user-tasks/search", "userTaskKey") {
-        for kind in ["variables", "effective-variables"] {
-            ask(
-                "POST",
-                &format!("/user-tasks/{task}/{kind}/search"),
-                &json!({}),
-            );
-        }
-    }
     for instance in keys("/v2/process-instances/search", "processInstanceKey") {
-        ask(
-            "POST",
-            &format!("/process-instances/{instance}/incidents/search"),
-            &json!({}),
-        );
         for (path, body) in [
             ("process-instances", json!({ "state": "COMPLETED" })),
             ("element-instances", json!({ "elementId": "work" })),
             ("variables", json!({ "name": "order" })),
             ("jobs", json!({ "type": "everything-work" })),
+            ("incidents", json!({ "elementId": "work" })),
         ] {
             let mut filter = body;
             filter["processInstanceKey"] = json!(instance);
