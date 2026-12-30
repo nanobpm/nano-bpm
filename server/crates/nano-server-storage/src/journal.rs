@@ -5954,6 +5954,16 @@ impl Journal {
     /// `cutover` marks a replicated digest cutover entry (#1692): the chain
     /// re-bases at `index` instead of continuing the previous record's.
     pub fn raft_entry_digest(&self, index: u64, cutover: bool) -> crate::digest::EntryDigest {
+        self.sized_raft_entry_digest(index, cutover).0
+    }
+
+    /// [`raft_entry_digest`](Self::raft_entry_digest), plus the serialized size
+    /// in bytes of the command events the entry buffered.
+    pub fn sized_raft_entry_digest(
+        &self,
+        index: u64,
+        cutover: bool,
+    ) -> (crate::digest::EntryDigest, u64) {
         let prev = self.engine.raft_applied().map(|(_, state)| state.as_str());
         let events: &[Event] = self
             .raft_entry
@@ -5963,11 +5973,7 @@ impl Journal {
         // The cursor `commit_raft_entry` journals in the same frame (#1664
         // review): it is replayed state, so it is part of the chain.
         let rr = self.engine.start_dispatch_rr();
-        if cutover {
-            crate::digest::cutover_entry_digest(index, rr, events)
-        } else {
-            crate::digest::next_entry_digest(prev, index, rr, events)
-        }
+        crate::digest::sized_entry_digest(prev, index, rr, events, cutover)
     }
 
     /// TEST-ONLY divergence injection (#1664): perturbs THIS replica's

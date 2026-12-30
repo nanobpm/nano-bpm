@@ -104,10 +104,14 @@ async fn publish_until_dispatch_to(n0: &ServerImpl, target: u64) -> (Event, usiz
         else {
             panic!("the publication applies on partition 0's leader");
         };
-        if let Some(dispatch) = events.into_iter().find(|e| {
-            matches!(e, Event::StartInstanceDispatched { delivery_key, target_partition, .. }
+        if let Some(dispatch) = events
+            .iter()
+            .find(|e| {
+                matches!(e, Event::StartInstanceDispatched { delivery_key, target_partition, .. }
                 if *delivery_key != 0 && *target_partition == target)
-        }) {
+            })
+            .cloned()
+        {
             return (dispatch, i + 1);
         }
     }
