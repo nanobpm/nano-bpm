@@ -217,7 +217,7 @@ impl Cluster {
     pub fn stop(&mut self, id: usize) {
         let m = &mut self.members[id];
         m.paused = false;
-        let ended = m.guard.as_mut().and_then(ServerGuard::exited);
+        let ended = m.guard.as_ref().and_then(ServerGuard::exited);
         if ended.is_some_and(server_guard::crashed) {
             eprintln!("--- node {id}, stderr tail:\n{}", m.log_tail(80));
         }

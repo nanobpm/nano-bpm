@@ -210,7 +210,8 @@ jobs:
           # All but one: `a_file_is_synced_through_a_handle_that_may_write`
           # needs a Unix file mode (see there). The count comes from the source,
           # so no other test can be left out on Windows unnoticed.
-          all=$(cat read-model/src/store/history/*.rs | grep -cE '^ *#\[test\]')
+          # Read every directory level: tests also live in `history/tests/`.
+          all=$(grep -rhE --include='*.rs' '^ *#\[test\]' read-model/src/store/history | wc -l)
           cargo test --manifest-path read-model/Cargo.toml --lib -- \
             store::history:: 2>&1 | tee "$RUNNER_TEMP/history.log"
           grep -qF "test result: ok. $((all - 1)) passed; 0 failed; 0 ignored" "$RUNNER_TEMP/history.log" ||

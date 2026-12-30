@@ -26,7 +26,7 @@ fn stop_after(script: &str, ends: bool) -> Option<String> {
         .process_group(0)
         .spawn()
         .unwrap();
-    let mut guard = server_guard::ServerGuard::new(child);
+    let guard = server_guard::ServerGuard::new(child);
     let started = Instant::now();
     while ends && guard.exited().is_none() {
         assert!(started.elapsed() < Duration::from_secs(30), "never ended");

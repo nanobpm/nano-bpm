@@ -18,6 +18,8 @@ mod log_gap;
 mod promotion_crash;
 /// #4891: a leader that campaigns again while its membership changes.
 mod reelect_membership;
+/// #4797: writes still waiting when a snapshot covers them.
+mod snapshot_over_pending_write;
 
 use nanobpmn_engine_core::ProcessBuilder;
 

@@ -144,7 +144,7 @@ fn boot(scratch: &ScratchDir, port: u16, env: &[(&str, &str)]) -> ServerGuard {
 }
 
 fn exit_code_within(child: Child, timeout: Duration) -> Option<i32> {
-    let mut gw = ServerGuard::new(child);
+    let gw = ServerGuard::new(child);
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Some(status) = gw.exited() {

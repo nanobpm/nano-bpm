@@ -196,6 +196,20 @@ where
     /// When writing a change-membership entry.
     #[error(transparent)]
     ChangeMembershipError(#[from] ChangeMembershipError<NID>),
+
+    /// nano-bpm (#4797): an installed snapshot covers the written entry.
+    #[error(transparent)]
+    WriteOutcomeUnknown(#[from] WriteOutcomeUnknown),
+}
+
+/// nano-bpm (#4797): a snapshot was installed over a log entry whose writer was still waiting. The
+/// snapshot carries no per-entry result and does not tell whether it includes this very entry, so the
+/// write may or may not have been applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[error("the write's outcome is unknown: a snapshot was installed over log index {log_index}")]
+pub struct WriteOutcomeUnknown {
+    pub log_index: u64,
 }
 
 impl<NID, N> TryAsRef<ForwardToLeader<NID, N>> for ClientWriteError<NID, N>
