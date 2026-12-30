@@ -154,7 +154,7 @@ impl Group {
         &self,
         at: usize,
         command: Command,
-    ) -> tokio::task::JoinHandle<anyhow::Result<Vec<Event>>> {
+    ) -> tokio::task::JoinHandle<anyhow::Result<Arc<Vec<Event>>>> {
         let part = Arc::clone(&self.parts[at]);
         tokio::spawn(async move { part.propose(command, 2_000).await })
     }

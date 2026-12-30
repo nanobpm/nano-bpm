@@ -4586,6 +4586,100 @@ async fn an_rpc_admitted_before_the_adoption_is_not_acknowledged(
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #4701: the same for an InstallSnapshot, which the receiver installs before
+/// the adoption arrives. Its answer then waits in the snapshot feature sync, on
+/// ANOTHER partition's stalled engine probe, while the adoption suspends the
+/// member: the abandoned lineage's leader must not get an acknowledgement. Red
+/// when `dispatch_raft_rpc` checks the suspension before that sync only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_installed_before_the_adoption_is_not_acknowledged_after_it() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+    let node = &nodes[1];
+    // Node 1 follows partition 2; the feature sync probes partition 0 first.
+    let p = 2;
+    let original = leader_view(&nodes[0], p).expect("original leader");
+    assert_ne!(original, 1, "node 1 follows partition {p}");
+    let leader = &nodes[usize::try_from(original).expect("node id")];
+    let leader0 = leader_view(&nodes[0], 0).expect("leader of partition 0");
+    deploy_obs(&nodes[usize::try_from(leader0).expect("node id")]).await;
+    create_obs_on(leader, p).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let _blocked = block_record_writes(root.path());
+
+    // Node 1 misses a write, so the leader's snapshot is news to it.
+    for other in [0u32, 2, OBSERVER] {
+        node.peers.fail_node(other).await;
+        nodes[other as usize].peers.fail_node(1).await;
+    }
+    create_obs_on(leader, p).await;
+    let sending = leader.raft_registry().get(p).expect("leader hosts p");
+    let covered = sending.raft.metrics().borrow().last_applied;
+    sending.raft.trigger().snapshot().await.expect("snapshot");
+    assert!(
+        eventually(|| sending.raft.metrics().borrow().snapshot >= covered).await,
+        "the leader built its snapshot"
+    );
+    let mut snapshot = sending
+        .raft
+        .get_snapshot()
+        .await
+        .expect("get snapshot")
+        .expect("a snapshot");
+    let mut data = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut snapshot.snapshot, &mut data)
+        .await
+        .expect("snapshot body");
+    let covered = snapshot.meta.last_log_id;
+    let part = node.raft_registry().get(p).expect("hosted");
+    assert!(
+        part.raft.metrics().borrow().last_applied < covered,
+        "node 1 is behind the snapshot"
+    );
+    let request =
+        crate::raft_net::RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
+            // Above every term the cut-off node 1 campaigned in.
+            vote: openraft::Vote::new_committed(1_000, original),
+            meta: snapshot.meta,
+            offset: 0,
+            data,
+            done: true,
+        });
+
+    // Dropping `release` on a failed assertion releases the engine too.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    *node
+        .feature_probe_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = held.recv();
+    }));
+    let receiving = node.clone();
+    let rpc = tokio::spawn(async move { dispatch_to(&receiving, p, request).await });
+    entered.await.expect("a feature probe is stalled");
+    assert!(
+        eventually(|| part.raft.metrics().borrow().last_applied >= covered).await,
+        "the snapshot is installed"
+    );
+    assert!(!part.is_suspended(), "installed before the adoption");
+
+    assert!(
+        !node.handle_promotion(p, 99, u64::from(OBSERVER)).await,
+        "the record is unwritable"
+    );
+    assert!(part.is_suspended(), "the adoption suspends the old core");
+    assert!(!rpc.is_finished(), "the answer waits in the feature sync");
+    let _ = release.send(());
+    let reply = rpc.await.expect("join");
+    assert!(
+        matches!(&reply, Err((500, e)) if e.contains("lineage is abandoned")),
+        "acknowledged the old leader: {reply:?}"
+    );
+    shutdown_cluster(&nodes, handles).await;
+}
+
 /// Rehosts voter 1 of `p` on a durable log (the harness boots volatile ones) and
 /// waits until the leader backfilled its membership. Returns it and its directory.
 async fn rehost_on_a_durable_log(
