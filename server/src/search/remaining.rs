@@ -974,9 +974,11 @@ pub(crate) mod layer {
         };
         let mut split = allowance_of(limit);
 
-        // Count: key-only, capped. A residual count that would read more
-        // candidates than its budget is not an error: the page below still
-        // answers, and the total is then reported as a lower bound.
+        // Count: key-only, capped. Running out of the budget is not an error
+        // where a count can cost more than its rows (a scan budget, or the
+        // files of a split store): the page below still answers, and the total
+        // is then reported as a lower bound.
+        let bounded = scan_budget.is_some() || store.is_split();
         let count_spec = QuerySpec {
             predicates: predicates.clone(),
             limit: TOTAL_CAP,
@@ -994,7 +996,7 @@ pub(crate) mod layer {
         );
         let (counted, mut stats) = match counted {
             Ok((page, stats)) => (Some(page), stats),
-            Err(ReadModelError::RowBudgetExceeded { .. }) if scan_budget.is_some() => {
+            Err(ReadModelError::RowBudgetExceeded { .. }) if bounded => {
                 (None, QueryStats::default())
             }
             Err(e) => return Err(e.into()),
@@ -6020,6 +6022,10 @@ mod resources_layer_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/split_totals.rs"]
+mod split_total_tests;
 
 #[cfg(test)]
 #[path = "tests/variables.rs"]

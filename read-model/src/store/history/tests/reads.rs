@@ -804,6 +804,12 @@ fn totals_include_the_segments_the_page_did_not_open() {
         .unwrap();
     assert_eq!(capped, (4, true));
     assert_eq!(rig.store().instance_count(), 6);
+    // A search counts within an allowance, which its stores share.
+    assert_eq!(rig.store().instance_total(), (6, false));
+    let left = &mut Allowance::for_rows(8);
+    assert_eq!(rig.store().instance_total_within(left), (6, false));
+    let (n, more) = rig.store().instance_total_within(left);
+    assert!(n < 6 && more, "{n} {more}");
 }
 
 /// L1: a missing file fails the queries that need it and no others.

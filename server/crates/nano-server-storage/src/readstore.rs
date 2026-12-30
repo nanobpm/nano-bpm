@@ -2868,14 +2868,23 @@ impl ReadModel {
         self.topo().shards.iter().map(|s| s.instance_count()).sum()
     }
 
-    /// [`Self::instance_count`] that never queues behind a shard's writer
-    /// (#4392), for searches.
-    pub fn instance_count_nonblocking(&self) -> usize {
-        self.topo()
-            .shards
-            .iter()
-            .map(|s| s.instance_count_nonblocking())
-            .sum()
+    /// [`Self::instance_count`] for searches: it never queues behind a shard's
+    /// writer (#4392), and split shards are counted within one allowance.
+    /// `(count, more)`, where `more` means the count is a lower bound.
+    pub fn instance_total(&self) -> (usize, bool) {
+        let mut split = nanobpmn_read_model::query::Allowance::for_files(0);
+        let (mut total, mut more) = (0_usize, false);
+        for shard in &self.topo().shards {
+            let (n, bounded) = shard.instance_total_within(&mut split);
+            total = total.saturating_add(n);
+            more |= bounded;
+        }
+        (total, more)
+    }
+
+    /// Whether a shard keeps its history in files of its own (ADR 0075).
+    pub fn is_split(&self) -> bool {
+        self.topo().shards.iter().any(|s| s.is_split())
     }
 
     /// One newest-first page across every shard: each shard contributes at

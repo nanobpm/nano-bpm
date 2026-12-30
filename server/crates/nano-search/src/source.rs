@@ -15,9 +15,13 @@ use nanobpmn_read_model::{
 /// The read-model queries the shared search/get pipelines need.
 pub trait ReadSource {
     fn process_instance(&self, key: Key) -> Option<ProcessInstanceRow>;
-    /// Total number of process instances (unfiltered). Never waits for the
+    /// Total number of process instances (unfiltered), and whether there may be
+    /// more: only a split store (ADR 0075) stops counting. Never waits for the
     /// writer: while it is busy this is the last committed export's count (#4392).
-    fn instance_count(&self) -> usize;
+    fn instance_total(&self) -> (usize, bool);
+    /// Whether the history is in files of its own (ADR 0075), so that a read
+    /// can cost more than its page.
+    fn is_split(&self) -> bool;
     /// Unfiltered newest-first (`key DESC`) page, bounded in the store.
     fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow>;
     /// Unfiltered oldest-first (`key ASC`) page, bounded in the store (#3103).
@@ -68,9 +72,13 @@ macro_rules! impl_read_source {
                 let $s = self;
                 $inner.process_instance(key)
             }
-            fn instance_count(&self) -> usize {
+            fn instance_total(&self) -> (usize, bool) {
                 let $s = self;
-                $inner.instance_count_nonblocking()
+                $inner.instance_total()
+            }
+            fn is_split(&self) -> bool {
+                let $s = self;
+                $inner.is_split()
             }
             fn newest_process_instances(
                 &self,

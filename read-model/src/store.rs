@@ -8716,7 +8716,7 @@ pub struct ReadStore {
     /// queueing behind an export batch that holds `conn`.
     active_count_snapshot: std::sync::atomic::AtomicUsize,
     /// Total instance count published with `active_count_snapshot`, read by
-    /// [`Self::instance_count_nonblocking`] (#4392).
+    /// [`Self::instance_total`] (#4392).
     total_count_snapshot: std::sync::atomic::AtomicUsize,
     /// The shard's on-disk path (None for `:memory:`). Retained so the decoupled
     /// adaptive pruner can open its own second connection to the same WAL file and
@@ -11937,20 +11937,37 @@ impl ReadStore {
         n
     }
 
-    /// [`Self::instance_count`] for searches, which must never queue behind
-    /// whoever holds `conn` (#4392): the live count when `conn` is free,
-    /// otherwise the count published by the last export commit.
-    pub fn instance_count_nonblocking(&self) -> usize {
+    /// [`Self::instance_count`] for searches: `(count, more)`, where `more`
+    /// means the count is a lower bound.
+    pub fn instance_total(&self) -> (usize, bool) {
+        self.instance_total_within(&mut crate::query::Allowance::for_files(0))
+    }
+
+    /// [`Self::instance_total`], where a count over several files is paid from
+    /// `split`, which the stores of one request share. One table has its count
+    /// ready and pays nothing.
+    ///
+    /// It never queues behind whoever holds `conn` (#4392): it is the live
+    /// count when `conn` is free, otherwise the one the last export published.
+    pub fn instance_total_within(&self, split: &mut crate::query::Allowance) -> (usize, bool) {
         if self.is_split() {
-            return self.split_instance_count();
+            let (n, more) = crate::query::count_matching_within(
+                &self.read_conn(),
+                &crate::query::resources::process::PROCESS_INSTANCES,
+                &[],
+                split,
+            )
+            .or_corrupt("count the instances of a split store");
+            return (usize::try_from(n).unwrap_or(usize::MAX), more);
         }
-        match self.conn.try_lock() {
+        let n = match self.conn.try_lock() {
             Ok(conn) => self.count_total_on(&conn),
             Err(std::sync::TryLockError::Poisoned(e)) => self.count_total_on(&e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => self
                 .total_count_snapshot
                 .load(std::sync::atomic::Ordering::Relaxed),
-        }
+        };
+        (n, false)
     }
 
     /// The number of non-terminal (Active) process instances currently in the

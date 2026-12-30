@@ -213,8 +213,11 @@ impl ReadSource for Spy {
     fn process_instance(&self, key: Key) -> Option<ProcessInstanceRow> {
         ReadSource::process_instance(&self.store, key)
     }
-    fn instance_count(&self) -> usize {
-        ReadSource::instance_count(&self.store)
+    fn instance_total(&self) -> (usize, bool) {
+        ReadSource::instance_total(&self.store)
+    }
+    fn is_split(&self) -> bool {
+        ReadSource::is_split(&self.store)
     }
     fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
         ReadSource::newest_process_instances(&self.store, offset, limit)

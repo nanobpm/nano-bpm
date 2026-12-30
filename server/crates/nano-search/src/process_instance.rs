@@ -85,18 +85,20 @@ fn unfiltered_store_page<S: ReadSource + ?Sized>(
 ) -> Option<models::ProcessInstanceSearchQueryResult> {
     let (descending, offset, limit) = unfiltered_store_window(body)?;
     let rows = if limit == 0 {
-        // Count-only request: the total comes from `instance_count`.
+        // Count-only request: the total comes from `instance_total`.
         Vec::new()
     } else if descending {
         store.newest_process_instances(offset, limit)
     } else {
         store.oldest_process_instances(offset, limit)
     };
-    let response = query::page_response(
-        i64::try_from(store.instance_count()).unwrap_or(i64::MAX),
+    let (total, more) = total_with_page(store.instance_total(), offset, limit, rows.len());
+    let mut response = query::page_response(
+        i64::try_from(total).unwrap_or(i64::MAX),
         rows.first().map(|r| r.key),
         rows.last().map(|r| r.key),
     );
+    response.has_more_total_items = more;
     let roots = readstore::RootResolver::new(|k| store.process_instance(k));
     let items = rows
         .iter()
@@ -105,6 +107,26 @@ fn unfiltered_store_page<S: ReadSource + ?Sized>(
     Some(models::ProcessInstanceSearchQueryResult::new(
         response, items,
     ))
+}
+
+/// The `(total, more)` of an unfiltered page of `rows` rows. Where the count
+/// stopped early, the page can say more: the total is no less than what it
+/// reached, and a short page is the end.
+fn total_with_page(
+    (counted, more): (usize, bool),
+    offset: usize,
+    limit: usize,
+    rows: usize,
+) -> (usize, bool) {
+    if !more || rows == 0 {
+        return (counted, more);
+    }
+    let seen = offset.saturating_add(rows);
+    if rows < limit {
+        (seen, false)
+    } else {
+        (counted.max(seen), true)
+    }
 }
 
 /// The most rows (`offset + limit`) an unfiltered key-ordered page may walk
@@ -190,8 +212,10 @@ fn matched_process_instances<'a, S: ReadSource + ?Sized>(
 ///
 /// With no filter there is no predicate to apply, so the page is pushed into
 /// the store (`key DESC LIMIT/OFFSET` over the primary-key index) and the total
-/// is a `COUNT(*)`: the unfiltered list (and the console's poll) stays bounded
-/// instead of loading every row. A filtered page scans via the shared matcher.
+/// is the store's own count: the unfiltered list (and the console's poll) stays
+/// bounded instead of loading every row. Where that count stopped early (a split
+/// store, ADR 0075), the total is one past a full page at least, so the pager
+/// goes on. A filtered page scans via the shared matcher.
 pub fn process_instance_rows_page<S: ReadSource + ?Sized>(
     store: &S,
     filter: Option<&models::ProcessInstanceFilter>,
@@ -199,10 +223,15 @@ pub fn process_instance_rows_page<S: ReadSource + ?Sized>(
     limit: usize,
 ) -> (Vec<readstore::ProcessInstanceRow>, usize) {
     if filter.is_none() {
-        return (
-            store.newest_process_instances(offset, limit),
-            store.instance_count(),
-        );
+        let rows = store.newest_process_instances(offset, limit);
+        let (total, more) = total_with_page(store.instance_total(), offset, limit, rows.len());
+        let next = offset.saturating_add(rows.len()).saturating_add(1);
+        let total = if more && !rows.is_empty() {
+            total.max(next)
+        } else {
+            total
+        };
+        return (rows, total);
     }
     let instances = process_instance_candidates(store, filter);
     let mut page_keys: Vec<u64> = matched_process_instances(store, &instances, filter)
@@ -1495,8 +1524,11 @@ mod scan_guard_tests {
         fn process_instance(&self, key: Key) -> Option<nanobpmn_read_model::ProcessInstanceRow> {
             self.inner.process_instance(key)
         }
-        fn instance_count(&self) -> usize {
-            self.inner.instance_count()
+        fn instance_total(&self) -> (usize, bool) {
+            self.inner.instance_total()
+        }
+        fn is_split(&self) -> bool {
+            self.inner.is_split()
         }
         fn newest_process_instances(
             &self,
@@ -1799,5 +1831,22 @@ mod end_date_tests {
         assert!(hit(&row(1, Some(5_000))), "matching terminal instance");
         assert!(!hit(&row(2, Some(6_000))), "non-matching terminal instance");
         assert!(!hit(&row(3, None)), "running instance has no endDate");
+    }
+}
+
+#[cfg(test)]
+mod total_tests {
+    use super::total_with_page;
+
+    /// Only a count that stopped early is corrected by its page.
+    #[test]
+    fn a_page_corrects_a_total_that_is_a_lower_bound() {
+        let of = |counted, offset, rows| total_with_page(counted, offset, 10, rows);
+        assert_eq!(of((7, false), 20, 10), (7, false));
+        assert_eq!(of((100, true), 20, 10), (100, true));
+        assert_eq!(of((100, true), 200, 10), (210, true));
+        assert_eq!(of((100, true), 200, 3), (203, false));
+        assert_eq!(of((100, true), 200, 0), (100, true));
+        assert_eq!(total_with_page((100, true), 200, 0, 0), (100, true));
     }
 }
