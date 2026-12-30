@@ -109,6 +109,9 @@ pub mod faults {
         Rename,
         /// [`super::remove_file_if_present`]: the file cannot be removed.
         Remove,
+        /// [`super::remove_file_durably`]: the file is removed, the directory
+        /// sync fails.
+        SyncAfterRemove,
     }
 
     static ARMED: std::sync::Mutex<Vec<(PathBuf, Op)>> = std::sync::Mutex::new(Vec::new());
@@ -188,6 +191,15 @@ pub fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Removes `path` if present, then syncs its directory. Always syncs, so a
+/// retry after a removal whose sync failed runs the barrier again.
+pub fn remove_file_durably(path: &Path) -> std::io::Result<()> {
+    remove_file_if_present(path)?;
+    #[cfg(any(test, feature = "test-hooks"))]
+    faults::check(path, faults::Op::SyncAfterRemove)?;
+    sync_marker_parent_dir(path.parent())
 }
 
 #[cfg(test)]
