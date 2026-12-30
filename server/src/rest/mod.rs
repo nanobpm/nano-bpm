@@ -4,8 +4,11 @@
 //! helpers; `main.rs` keeps wiring only. Tests for an area go in a sibling
 //! `<area>_tests.rs` file, never inline.
 
+mod incidents;
 mod jobs;
 
+#[cfg(test)]
+pub(crate) use incidents::java_string_hash;
 pub(crate) use jobs::JobChanges;
 
 #[cfg(test)]
@@ -15,4 +18,7 @@ mod tests;
 /// (`bare_spawn_caller_guard`, `no_direct_engine_apply_guard`): handler code
 /// moved out of `main.rs` must stay under the same guards.
 #[cfg(test)]
-pub(crate) const AREA_SOURCES: &[(&str, &str)] = &[("jobs.rs", include_str!("jobs.rs"))];
+pub(crate) const AREA_SOURCES: &[(&str, &str)] = &[
+    ("incidents.rs", include_str!("incidents.rs")),
+    ("jobs.rs", include_str!("jobs.rs")),
+];
