@@ -6,11 +6,16 @@
 # `cargo xwin clippy` (ci.yml) only type-checks the Windows code: it cannot show
 # that NTFS accepts FlushFileBuffers on a directory handle, that FILE_ID_INFO
 # identity works, or that an installed snapshot is read back after a restart.
-# This job runs exactly those tests on a real NTFS volume, and those that create
-# and take over the read model's history files (#4593) or interrupt a hand-off,
-# retention, a rebuild or a retraction (#4899): NTFS flushes a file only through
-# a handle that may write. It also runs the tests of the layout group's
-# store (#4840), whose votes need the same proven directory sync. Nothing else.
+# The first job runs exactly those tests on a real NTFS volume. It also runs the
+# tests of the layout group's store (#4840), whose votes need the same proven
+# directory sync.
+#
+# The history jobs run every test of the read model's history files (#4593,
+# #4873), including those that interrupt a hand-off, retention, a rebuild or a
+# retraction (#4899), and the real server on them: it is killed, restarted, and
+# loses its read model. Those files are renamed and deleted while SQLite uses them, NTFS
+# flushes a file only through a handle that may write, and it refuses to delete
+# a file that is open.
 #
 # NOT a required gate (see `optionalChecks` in AGENTS.md). No retries.
 
@@ -26,6 +31,10 @@ on:
       - 'server/crates/nano-server-raft/**'
       - 'read-model/src/store/history/**'
       - 'read-model/src/dir_sync.rs'
+      - 'server/src/split_history_tasks.rs'
+      - 'server/tests/history_split_e2e.rs'
+      - 'server/tests/server_guard/**'
+      - 'server/tests/support/ports.rs'
       - 'server/crates/nano-server-storage/src/basecopy_transfer.rs'
       - 'server/crates/nano-server-storage/src/durable_fs.rs'
       - 'server/crates/nano-server-storage/src/marker_files.rs'
@@ -128,29 +137,86 @@ jobs:
           grep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed" "$RUNNER_TEMP/layout-store.log" ||
             { echo "::error::no layout store test ran"; exit 1; }
 
-      - name: Run the history file tests on NTFS
-        if: ${{ !cancelled() }}
-        shell: bash
-        env:
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          TESTS: >-
-            completed_instances_move_and_running_ones_stay
-            what_only_the_archive_holds_is_kept_apart_until_a_user_deletes_it
-            a_directory_that_cannot_be_synced_is_an_error
-            a_crash_at_every_step_of_a_move
-            a_crash_at_every_step_of_a_move_with_a_late_change
-            the_loss_of_the_hot_store_at_every_step_of_a_move
-            the_loss_of_the_hot_store_at_every_step_of_a_move_with_a_late_change
-            a_rebuild_at_every_step_of_a_move
-            every_step_of_retention_survives_a_crash_and_a_loss
-            a_rebuild_interrupted_anywhere_is_not_taken_for_an_older_hot_store
-            a_reused_key_does_not_inherit_the_ancestors_of_the_lost_instance
+  history-windows-codegen:
+    # As in publish-c8ctl-binaries.yml: the Windows runner has no reliable
+    # toolchain for the codegen.
+    name: REST codegen for the native Windows history tests
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rest-codegen
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate the console API and check the server's inputs
         run: |
           set -euo pipefail
-          read -ra names <<<"$TESTS"
+          ./scripts/generate-console.sh
+          for f in server/src/stub_impls.rs server/src/response_contract_schema.json; do
+            test -f "$f" || { echo "::error::the codegen did not produce $f"; exit 1; }
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: history-windows-generated
+          include-hidden-files: true
+          retention-days: 1
+          path: |
+            generated/
+            generated-console/
+            server/src/stub_impls.rs
+            server/src/response_contract_schema.json
+
+  history-windows:
+    name: split history files (native Windows)
+    needs: history-windows-codegen
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: history-windows-generated
+          path: .
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+
+      - name: Run all history file tests on NTFS
+        shell: bash
+        run: |
+          set -euo pipefail
+          # All but one: `a_file_is_synced_through_a_handle_that_may_write`
+          # needs a Unix file mode (see there). The count comes from the source,
+          # so no other test can be left out on Windows unnoticed.
+          all=$(cat read-model/src/store/history/*.rs | grep -cE '^ *#\[test\]')
           cargo test --manifest-path read-model/Cargo.toml --lib -- \
-            --exact "${names[@]/#/store::history::tests::}" 2>&1 | tee "$RUNNER_TEMP/history.log"
-          grep -qF "test result: ok. ${#names[@]} passed; 0 failed" "$RUNNER_TEMP/history.log" ||
-            { echo "::error::expected exactly ${#names[@]} tests to run and pass"; exit 1; }
+            store::history:: 2>&1 | tee "$RUNNER_TEMP/history.log"
+          grep -qF "test result: ok. $((all - 1)) passed; 0 failed; 0 ignored" "$RUNNER_TEMP/history.log" ||
+            { echo "::error::expected exactly $((all - 1)) tests to run and pass"; exit 1; }
+
+      - name: Kill, restart and rebuild the real server on NTFS
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The server guard's own unit tests are compiled into the harness too.
+          # Those marked `#[cfg(unix)]` do not exist on Windows.
+          all=$(awk '/^#\[test\]/ && prev !~ /^#\[cfg\(unix\)\]/ { n++ } { prev = $0 } END { print n + 0 }' \
+            server/tests/history_split_e2e.rs server/tests/server_guard/mod.rs)
+          cargo test --manifest-path server/Cargo.toml -p nanobpm-gateway-rest-server \
+            --test history_split_e2e 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+          grep -qF "test result: ok. $all passed; 0 failed; 0 ignored" "$RUNNER_TEMP/e2e.log" ||
+            { echo "::error::expected exactly $all tests to run and pass"; exit 1; }
