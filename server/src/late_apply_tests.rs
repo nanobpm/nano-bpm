@@ -95,6 +95,72 @@ fn a_peers_confirmed_apply_accepts_the_broadcast() {
     assert!(fanout.accepted);
 }
 
+/// Bytes this thread has allocated and freed so far.
+#[cfg(not(target_env = "msvc"))]
+fn thread_bytes() -> (u64, u64) {
+    use tikv_jemalloc_ctl::thread::{allocatedp, deallocatedp};
+    let allocated = allocatedp::read().expect("jemalloc thread.allocatedp");
+    let freed = deallocatedp::read().expect("jemalloc thread.deallocatedp");
+    (allocated.get(), freed.get())
+}
+
+/// #4789: the fan-out of an oversized signal broadcast neither copies nor frees
+/// its events on the async worker, which every Raft group shares, whether or not
+/// routable follow-ups have to be taken out of them.
+#[cfg(not(target_env = "msvc"))]
+#[tokio::test(flavor = "current_thread")]
+async fn an_oversized_broadcast_is_neither_copied_nor_freed_on_the_async_worker() {
+    const SIZE: usize = 4 << 20;
+    let routable = Event::StartInstanceDispatched {
+        process_id: "p".into(),
+        start_element_id: "start".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        target_partition: 1,
+        message_start: None,
+        delivery_key: 7,
+        source_definition_key: 0,
+        ack_protocol: true,
+    };
+    assert!(ServerImpl::is_routable_event(&routable));
+    for follow_ups in [vec![], vec![routable]] {
+        let routed = follow_ups.len();
+        let mut events = vec![Event::SignalBroadcast {
+            signal_key: 7,
+            signal_name: "s".repeat(SIZE),
+        }];
+        events.extend(follow_ups);
+        let events = Arc::new(events);
+        // As the apply does with an oversized entry's events.
+        crate::raft::free_off_worker(vec![Arc::clone(&events)]);
+        let gone = Arc::downgrade(&events);
+        let mut fanout = SignalFanout {
+            indeterminate: [1].into(),
+            ..fanout(None)
+        };
+        let (allocated, freed) = thread_bytes();
+        let (observed, follow_ups) = ServerImpl::split_routable(events).await;
+        assert_eq!(follow_ups.len(), routed);
+        let item = crate::raft::ReplicatedItem {
+            events: observed,
+            ..Default::default()
+        };
+        fanout.absorb_late(1, signal_broadcast::classify_broadcast(Ok(item)));
+        while gone.strong_count() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let (allocated_after, freed_after) = thread_bytes();
+        assert_eq!(fanout.signal_key, Some(7));
+        let (allocated, freed) = (allocated_after - allocated, freed_after - freed);
+        assert!(
+            allocated < SIZE as u64,
+            "{routed} routed: copied {allocated}"
+        );
+        assert!(freed < SIZE as u64, "{routed} routed: freed {freed}");
+    }
+}
+
 /// Giving up names the signal, the partitions that may lack it and those that
 /// do (#4797); a finished broadcast logs nothing.
 #[test]

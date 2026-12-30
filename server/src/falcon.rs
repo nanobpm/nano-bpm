@@ -3046,7 +3046,7 @@ async fn handle_client_frame_body(
                         signal_key,
                     )
                     .await;
-                let signal_key = signal_key.or_else(|| crate::signal_key_of(&out.events));
+                let signal_key = signal_key.or_else(|| out.events.find(crate::signal_key_of));
                 // Correlation may have advanced a token onto a service task.
                 server.signal_jobs_available();
                 conn.send(ServerFrame::CommandResult {

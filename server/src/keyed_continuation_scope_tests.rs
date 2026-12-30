@@ -54,7 +54,7 @@ async fn later_targets_continue_unattributed_after_the_first_accepts() {
                     if target == 3 {
                         RoutedApply::NotHere
                     } else {
-                        RoutedApply::Applied(Vec::new())
+                        RoutedApply::Applied(Default::default())
                     }
                 }
             },
