@@ -11,8 +11,14 @@
 //! page walks O(page) index entries. The partial-index predicates are spelled
 //! exactly as the reader's open-row predicates (pinned by a test).
 
+use std::ops::ControlFlow;
+
 use crate::query::testing::QueryShape;
-use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
+use crate::query::{
+    Allowance, ColumnType, FieldDecl, IndexDecl, Op, Predicate, ReadModelError, ResourceDecl,
+    predicate_clauses,
+};
+use crate::store::history::sources;
 
 /// Operators every agent-instance filter field pushes into SQL: the REST
 /// equality forms (a bare value, `$eq`, `$in`). Every other operator keeps
@@ -583,30 +589,92 @@ pub fn replace_element_keys(
 }
 
 /// The agent instances associated with ANY of `element_keys`, ascending and
-/// deduplicated, and the association rows read. `None` once more than `max`
-/// distinct agents match (the caller keeps its unindexed path): the read
-/// stops there, so it costs O(matches), never O(table).
+/// deduplicated, and the rows read. `None` once more than `max` distinct
+/// agents match (the caller keeps its unindexed path): the read of the
+/// association stops there, so it costs O(matches), never O(table).
+///
+/// The association covers the hot rows only. The agents that moved to the
+/// history of a split store (ADR 0075) are found by their stored key lists,
+/// among those that match `predicates`, paid from `split`; `None` as well when
+/// that runs out.
 pub fn agents_for_element_keys(
     conn: &rusqlite::Connection,
     element_keys: &[i64],
     max: usize,
-) -> rusqlite::Result<(Option<Vec<i64>>, u64)> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT agent_instance_key FROM main.{ELEMENT_KEYS_TABLE} WHERE element_instance_key = ?1"
-    ))?;
+    predicates: &[Predicate],
+    split: &mut Allowance,
+) -> Result<(Option<Vec<i64>>, u64), ReadModelError> {
     let mut out = std::collections::BTreeSet::new();
     let mut read = 0u64;
-    for k in element_keys {
-        let mut rows = stmt.query([*k])?;
-        while let Some(r) = rows.next()? {
-            read = read.saturating_add(1);
-            out.insert(r.get::<_, i64>(0)?);
-            if out.len() > max {
-                return Ok((None, read));
+    {
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT agent_instance_key FROM main.{ELEMENT_KEYS_TABLE} WHERE element_instance_key = ?1"
+        ))?;
+        for k in element_keys {
+            let mut rows = stmt.query([*k])?;
+            while let Some(r) = rows.next()? {
+                read = read.saturating_add(1);
+                out.insert(r.get::<_, i64>(0)?);
+                if out.len() > max {
+                    return Ok((None, read));
+                }
             }
         }
     }
-    Ok((Some(out.into_iter().collect()), read))
+    if let Some(request) = sources::placed(conn, &AGENT_INSTANCES) {
+        let wanted: std::collections::BTreeSet<i64> = element_keys.iter().copied().collect();
+        // What SQL cannot check is left to the search: more is read, no less.
+        let filter = predicate_clauses(&AGENT_INSTANCES, predicates)?;
+        let filter_sql = if filter.clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", filter.clauses.join(" AND "))
+        };
+        let mut hot = true;
+        let scanned = request.visit(
+            conn,
+            &AGENT_INSTANCES,
+            predicates,
+            &|_| false,
+            &mut |c, named| {
+                if std::mem::take(&mut hot) {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                split.pay(|cost| {
+                    let mut stmt = c.prepare_cached(&format!(
+                        "SELECT agent_instance_key, element_instance_keys_json FROM {}{filter_sql}",
+                        named.table
+                    ))?;
+                    let mut n = 0usize;
+                    let mut rows = stmt.query(rusqlite::params_from_iter(filter.params.iter()))?;
+                    while let Some(r) = rows.next()? {
+                        n = n.saturating_add(1);
+                        let keys = crate::store::decode_element_instance_keys(
+                            r.get_ref(1)?.as_str().unwrap_or_default(),
+                        );
+                        if keys.iter().any(|k| wanted.contains(&(*k as i64))) {
+                            out.insert(r.get::<_, i64>(0)?);
+                        }
+                    }
+                    drop(rows);
+                    cost.add_statement(&stmt, n);
+                    read = read.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    Ok(())
+                })?;
+                Ok(if out.len() > max {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            },
+        );
+        match scanned {
+            Err(ReadModelError::RowBudgetExceeded { .. }) => return Ok((None, read)),
+            r => r?,
+        }
+    }
+    let keys = (out.len() <= max).then(|| out.into_iter().collect());
+    Ok((keys, read))
 }
 
 #[cfg(test)]

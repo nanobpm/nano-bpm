@@ -5,7 +5,7 @@
 //! read-model query layer edits this file, never `main.rs`.
 
 use nanobpmn_read_model::query::resources::message_subscriptions as layer;
-use nanobpmn_read_model::query::{Op, Predicate, ReadModelError, Value};
+use nanobpmn_read_model::query::{Allowance, Op, Predicate, ReadModelError, Value};
 
 #[allow(
     unused_imports,
@@ -1235,6 +1235,16 @@ fn walk_admitted(order: layer::CorrelationOrder, pushed: &Pushed) -> bool {
 /// a logarithmic number of times, never once per page row.
 const WALK_CHUNK: usize = 256;
 
+/// The first chunk of a walk that keeps `keep` matches. Every store of a split
+/// shard reads a whole chunk, so a small page starts with a small one.
+fn first_chunk(shard: &ReadStore, keep: usize) -> usize {
+    if shard.is_split() && keep > 0 {
+        keep.min(WALK_CHUNK)
+    } else {
+        WALK_CHUNK
+    }
+}
+
 /// A correlated search page and its response envelope.
 struct CorrPage {
     items: Vec<CorrEntry>,
@@ -1450,8 +1460,8 @@ impl ServerImpl {
         shard: &ReadStore,
         walk: &CorrWalk<'_>,
         from: Option<layer::CorrelationPos>,
-        keep: usize,
-        count_upto: usize,
+        (keep, count_upto): (usize, usize),
+        split: &mut Allowance,
     ) -> Result<WalkOut<CorrEntry>, NarrowFilter> {
         let mut pos = from;
         let mut out = WalkOut {
@@ -1460,7 +1470,7 @@ impl ServerImpl {
             budget_stopped: false,
         };
         let mut scanned = 0usize;
-        let mut chunk = WALK_CHUNK;
+        let mut chunk = first_chunk(shard, keep);
         // Up to `budget + 1` rows are read: the extra row is only a probe
         // that another candidate exists, so a shard holding exactly
         // `budget` candidates is served (and counted) exactly, as the
@@ -1468,19 +1478,26 @@ impl ServerImpl {
         let reach = walk.budget.saturating_add(1);
         while out.counted < count_upto.max(keep) {
             let n = chunk.min(reach.saturating_sub(scanned));
-            let mut rows = shard
-                .with_read_conn(|c| {
-                    layer::correlations_in_order(
-                        c,
-                        walk.predicates,
-                        walk.order,
-                        walk.descending,
-                        walk.backwards,
-                        pos.as_ref(),
-                        (n, walk.budget),
-                    )
-                })
-                .map_err(narrow)?;
+            let read = shard.with_read_conn(|c| {
+                layer::correlations_in_order(
+                    c,
+                    walk.predicates,
+                    walk.order,
+                    walk.descending,
+                    walk.backwards,
+                    pos.as_ref(),
+                    (n, walk.budget),
+                    split,
+                )
+            });
+            let mut rows = match read.map_err(narrow) {
+                // Nothing is left to count with: the total is a lower bound.
+                Err(NarrowFilter::Budget(_)) if split.is_spent() && out.kept.len() >= keep => {
+                    out.budget_stopped = true;
+                    break;
+                }
+                r => r?,
+            };
             let exhausted = rows.len() < n;
             let in_budget = walk.budget.saturating_sub(scanned);
             let over = rows.len() > in_budget;
@@ -1626,6 +1643,9 @@ impl ServerImpl {
             backwards,
             budget,
         };
+        // One allowance for all the split stores; the page is paid first.
+        let mut split = Allowance::for_files(budget.saturating_add(1));
+        let page_first = shards.iter().any(|s| s.is_split());
         // (from, backwards, keep, whether this walk also counts the total)
         let (from, backwards, keep, counts) = match window {
             PageWindow::Forward {
@@ -1650,6 +1670,7 @@ impl ServerImpl {
                 false,
             ),
         };
+        let counts = counts && !page_first;
         // Every shard counts under its own budget, exactly as the reference
         // path reads each shard under its own budget, and the counts sum
         // unclipped: a shard that stopped at its budget makes the total a
@@ -1663,8 +1684,13 @@ impl ServerImpl {
             } else {
                 keep
             };
-            let out =
-                self.walk_correlations(shard, &walk(backwards), from.clone(), keep, count_upto)?;
+            let out = self.walk_correlations(
+                shard,
+                &walk(backwards),
+                from.clone(),
+                (keep, count_upto),
+                &mut split,
+            )?;
             if counts {
                 total = total.saturating_add(out.counted);
                 capped |= out.budget_stopped;
@@ -1673,8 +1699,13 @@ impl ServerImpl {
         }
         if !counts {
             for shard in &shards {
-                let out =
-                    self.walk_correlations(shard, &walk(false), None, 0, budget.saturating_add(1))?;
+                let out = self.walk_correlations(
+                    shard,
+                    &walk(false),
+                    None,
+                    (0, budget.saturating_add(1)),
+                    &mut split,
+                )?;
                 total = total.saturating_add(out.counted);
                 capped |= out.budget_stopped;
             }
@@ -1689,6 +1720,9 @@ impl ServerImpl {
                 found.into_iter().skip(skip).collect()
             }
         };
+        if capped {
+            total = total.max(items.len());
+        }
         let mut response = query::pinned_page_response(
             i64::try_from(total).unwrap_or(i64::MAX),
             sort,
@@ -1836,8 +1870,8 @@ impl ServerImpl {
         shard: &ReadStore,
         walk: &SubWalk<'_>,
         pos: Option<&layer::SubscriptionPos>,
-        n: usize,
-        in_budget: usize,
+        (n, in_budget): (usize, usize),
+        split: &mut Allowance,
     ) -> Result<SubChunk, NarrowFilter> {
         let read = layer::SubscriptionWalk {
             order: walk.order,
@@ -1850,7 +1884,7 @@ impl ServerImpl {
             SubSource::Open => {
                 let mut rows = shard
                     .with_read_conn(|c| {
-                        layer::open_subscriptions_in_order(c, walk.predicates, read)
+                        layer::open_subscriptions_in_order(c, walk.predicates, read, split)
                     })
                     .map_err(narrow)?;
                 let returned = rows.len();
@@ -1869,7 +1903,7 @@ impl ServerImpl {
             SubSource::Settled => {
                 let mut rows = shard
                     .with_read_conn(|c| {
-                        layer::settled_correlations_in_order(c, walk.predicates, read)
+                        layer::settled_correlations_in_order(c, walk.predicates, read, split)
                     })
                     .map_err(narrow)?;
                 let returned = rows.len();
@@ -1898,7 +1932,7 @@ impl ServerImpl {
                 for part in keys.chunks(batch) {
                     let got = shard
                         .with_read_conn(|c| {
-                            layer::latest_settled_correlations(c, walk.predicates, part)
+                            layer::latest_settled_correlations(c, walk.predicates, part, split)
                         })
                         .map_err(narrow)?;
                     by_key.extend(got.into_iter().map(|r| (r.subscription_key, r)));
@@ -1932,6 +1966,7 @@ impl ServerImpl {
         from: Option<layer::SubscriptionPos>,
         (keep, count_upto): (usize, usize),
         seen: &mut std::collections::HashSet<u64>,
+        split: &mut Allowance,
     ) -> Result<WalkOut<MsgSubEntry>, NarrowFilter> {
         let mut pos = from;
         let mut out = WalkOut {
@@ -1940,12 +1975,20 @@ impl ServerImpl {
             budget_stopped: false,
         };
         let mut scanned = 0usize;
-        let mut chunk = WALK_CHUNK;
+        let mut chunk = first_chunk(shard, keep);
         let reach = walk.budget.saturating_add(1);
         while out.counted < count_upto.max(keep) {
             let n = chunk.min(reach.saturating_sub(scanned));
             let in_budget = walk.budget.saturating_sub(scanned);
-            let got = self.subscription_chunk(shard, walk, pos.as_ref(), n, in_budget)?;
+            let read = self.subscription_chunk(shard, walk, pos.as_ref(), (n, in_budget), split);
+            let got = match read {
+                // Nothing is left to count with: the total is a lower bound.
+                Err(NarrowFilter::Budget(_)) if split.is_spent() && out.kept.len() >= keep => {
+                    out.budget_stopped = true;
+                    break;
+                }
+                r => r?,
+            };
             let exhausted = got.read < n;
             let over = got.read > in_budget;
             scanned = scanned.saturating_add(got.kept_rows);
@@ -1995,8 +2038,8 @@ impl ServerImpl {
         filter: Option<&models::MessageSubscriptionFilter>,
         (wants_open, settled): (bool, Option<&[Predicate]>),
         starts: &[MsgSubEntry],
-        key: u64,
-        field: &'static str,
+        (key, field): (u64, &'static str),
+        split: &mut Allowance,
     ) -> Result<MsgSubEntry, CorrPageError> {
         let invalid = || CorrPageError::Cursor(query::InvalidCursor { field });
         if let Some(e) = starts.iter().find(|e| e.subscription_key == key) {
@@ -2023,7 +2066,7 @@ impl ServerImpl {
         };
         for (_, shard) in self.store.shards() {
             let row = shard
-                .with_read_conn(|c| layer::latest_settled_correlation(c, predicates, key))
+                .with_read_conn(|c| layer::latest_settled_correlation(c, predicates, key, split))
                 .map_err(narrow)?;
             if let Some(row) = row {
                 return self
@@ -2073,13 +2116,15 @@ impl ServerImpl {
         } else {
             Vec::new()
         };
-        let cursor_entry = |key: u64, field: &'static str| {
+        // One allowance for all the split stores; the page is paid first.
+        let mut split = Allowance::for_files(budget.saturating_add(1));
+        let mut cursor_entry = |key: u64, field: &'static str| {
             self.subscription_cursor_entry(
                 filter,
                 (wants.open, settled_preds.as_deref()),
                 &starts,
-                key,
-                field,
+                (key, field),
+                &mut split,
             )
         };
         // (cursor, backwards, keep, whether this walk also counts the total)
@@ -2123,6 +2168,7 @@ impl ServerImpl {
         }
         let shards: Vec<std::sync::Arc<ReadStore>> =
             self.store.shards().into_iter().map(|(_, s)| s).collect();
+        let counts = counts && !shards.iter().any(|s| s.is_split());
         // Every source and shard counts under its own budget, exactly as the
         // reference path reads each under its own budget, and the counts sum
         // unclipped: one that stopped at its budget makes the total a lower
@@ -2155,6 +2201,7 @@ impl ServerImpl {
                     from.clone(),
                     (keep, count_upto),
                     &mut seen,
+                    &mut split,
                 )?;
                 if counts {
                     total = total.saturating_add(out.counted);
@@ -2181,6 +2228,7 @@ impl ServerImpl {
                         None,
                         (0, budget.saturating_add(1)),
                         &mut seen,
+                        &mut split,
                     )?;
                     total = total.saturating_add(out.counted);
                     capped |= out.budget_stopped;
@@ -2220,6 +2268,9 @@ impl ServerImpl {
                 found.into_iter().skip(skip).collect()
             }
         };
+        if capped {
+            total = total.max(items.len());
+        }
         let mut response = query::pinned_page_response(
             i64::try_from(total).unwrap_or(i64::MAX),
             sort,
@@ -2912,6 +2963,7 @@ mod tests {
                     None,
                     (usize::MAX, usize::MAX),
                     seen,
+                    &mut Allowance::for_files(0),
                 )
                 .unwrap_or_else(|_| panic!("walk"))
         };
@@ -2978,14 +3030,28 @@ mod tests {
             let mut keys = keys;
             keys.push(42); // no correlation at all
             let batched: std::collections::HashMap<u64, (u64, u64)> = shard
-                .with_read_conn(|c| layer::latest_settled_correlations(c, &preds, &keys))
+                .with_read_conn(|c| {
+                    layer::latest_settled_correlations(
+                        c,
+                        &preds,
+                        &keys,
+                        &mut Allowance::for_files(0),
+                    )
+                })
                 .expect("batched")
                 .into_iter()
                 .map(|r| (r.subscription_key, (r.message_key, r.subscription_key)))
                 .collect();
             for k in &keys {
                 let one = shard
-                    .with_read_conn(|c| layer::latest_settled_correlation(c, &preds, *k))
+                    .with_read_conn(|c| {
+                        layer::latest_settled_correlation(
+                            c,
+                            &preds,
+                            *k,
+                            &mut Allowance::for_files(0),
+                        )
+                    })
                     .expect("single")
                     .map(|r| (r.message_key, r.subscription_key));
                 assert_eq!(batched.get(k).copied(), one, "{k}");

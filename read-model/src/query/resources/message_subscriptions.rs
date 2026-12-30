@@ -22,8 +22,8 @@ use rusqlite::Connection;
 
 use crate::query::testing::QueryShape;
 use crate::query::{
-    ColumnType, FieldDecl, IndexDecl, Op, Predicate, QuerySpec, ReadModelError, ResourceDecl,
-    Value, compile,
+    Allowance, ColumnType, FieldDecl, IndexDecl, Op, Predicate, QuerySpec, QueryStats,
+    ReadModelError, ResourceDecl, Value, compile,
 };
 use crate::store::history::sources;
 use crate::store::{
@@ -885,7 +885,7 @@ fn order_terms(
 /// past the caller's candidate budget. Every predicate must be
 /// pushed into SQL (a residual is an error): the caller's matcher checks the
 /// rest over each bounded chunk, so a search never reads every candidate to
-/// serve one page.
+/// serve one page. On a split store every store's part is paid from `split`.
 pub fn correlations_in_order(
     conn: &Connection,
     predicates: &[Predicate],
@@ -894,6 +894,7 @@ pub fn correlations_in_order(
     backwards: bool,
     from: Option<&CorrelationPos>,
     (limit, group_budget): (usize, usize),
+    split: &mut Allowance,
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
     let where_ = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
     if let Some(p) = where_.residual.first() {
@@ -911,6 +912,7 @@ pub fn correlations_in_order(
             (descending, backwards),
             from,
             (limit, group_budget),
+            split,
         );
     }
     let terms = order_terms(order, descending, backwards, from);
@@ -952,16 +954,71 @@ pub fn correlations_in_order(
         format!(" WHERE {}", clauses.join(" AND "))
     };
     params.push(Value::Int(i64::try_from(limit).unwrap_or(i64::MAX)));
-    let sql = format!(
-        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST}{where_sql} ORDER BY {} LIMIT ?",
-        order_by.join(", ")
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let rows = stmt.query_map(
-        rusqlite::params_from_iter(params.iter()),
-        map_correlated_message_subscription,
-    )?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let (column, is_key) = order.column();
+    first_of_all_stores(
+        conn,
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        predicates,
+        (column, descending != backwards, limit),
+        // No range of this order's column is kept.
+        |_| None,
+        |a, b| {
+            let along = value_cmp(&order.row_pos(a).at, &order.row_pos(b).at, is_key);
+            let tie = (a.message_key, a.subscription_key).cmp(&(b.message_key, b.subscription_key));
+            let along = if descending == backwards {
+                along
+            } else {
+                along.reverse()
+            };
+            along.then(if backwards { tie.reverse() } else { tie })
+        },
+        |conn, table, cost| {
+            let sql = format!(
+                "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {table}{where_sql} \
+                 ORDER BY {} LIMIT ?",
+                order_by.join(", ")
+            );
+            read_rows(
+                conn,
+                &sql,
+                &params,
+                map_correlated_message_subscription,
+                cost,
+            )
+        },
+        split,
+    )
+}
+
+/// The order SQLite gives two values of one column, engine keys unsigned.
+fn value_cmp(a: &Value, b: &Value, is_key: bool) -> std::cmp::Ordering {
+    let rank = |v: &Value| match v {
+        Value::Null => 0,
+        Value::Text(_) => 2,
+        _ => 1,
+    };
+    match (a, b) {
+        (Value::Int(a), Value::Int(b)) if is_key => (*a as u64).cmp(&(*b as u64)),
+        (Value::Int(a), Value::Int(b)) => a.cmp(b),
+        (Value::Text(a), Value::Text(b)) => a.cmp(b),
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+/// The rows of one statement, whose work is added to `cost`.
+fn read_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: &[Value],
+    map: impl FnMut(&rusqlite::Row) -> rusqlite::Result<T>,
+    cost: &mut QueryStats,
+) -> Result<Vec<T>, ReadModelError> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), map)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    cost.add_statement(&stmt, rows.len());
+    Ok(rows)
 }
 
 /// The signed half of the key column an index-served walk reads, in walk
@@ -1005,11 +1062,11 @@ pub(crate) fn index_range_sql(
 /// The SQL of one index-served group read: the rows matching `clauses`
 /// whose `column` equals the bound value (an index equality seek), at most
 /// `LIMIT ?` rows (the group budget plus one probe row).
-pub(crate) fn index_group_sql(clauses: &[String], column: &str) -> String {
+pub(crate) fn index_group_sql(table: &str, clauses: &[String], column: &str) -> String {
     let mut all: Vec<String> = clauses.to_vec();
     all.push(format!("{column} = ?"));
     format!(
-        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST} WHERE {} LIMIT ?",
+        "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {table} WHERE {} LIMIT ?",
         all.join(" AND ")
     )
 }
@@ -1045,6 +1102,7 @@ fn walk_index_served(
     dirs: (bool, bool),
     from: Option<&CorrelationPos>,
     (limit, group_budget): (usize, usize),
+    split: &mut Allowance,
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
     let (descending, backwards) = dirs;
     let ascending = descending == backwards;
@@ -1065,19 +1123,36 @@ fn walk_index_served(
             _ => r.message_key as i64,
         }
     };
-    let group = |value: i64| -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let group = |value: i64,
+                 split: &mut Allowance|
+     -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
         let mut params = where_.params.clone();
         params.push(Value::Int(value));
         params.push(Value::Int(
             i64::try_from(group_budget.saturating_add(1)).unwrap_or(i64::MAX),
         ));
-        let mut stmt = conn.prepare_cached(&index_group_sql(&where_.clauses, column))?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params_from_iter(params.iter()),
-                map_correlated_message_subscription,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut rows = Vec::new();
+        over_stores(
+            conn,
+            &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+            predicates,
+            &|ranges| ranges.lacks(HIST, column, value),
+            &|conn, table, cost| {
+                let sql = index_group_sql(table, &where_.clauses, column);
+                read_rows(
+                    conn,
+                    &sql,
+                    &params,
+                    map_correlated_message_subscription,
+                    cost,
+                )
+            },
+            &mut |more| {
+                rows.extend(more);
+                rows.len() <= group_budget
+            },
+            split,
+        )?;
         if rows.len() > group_budget {
             // One tie group alone exceeds the candidate budget.
             return Err(ReadModelError::RowBudgetExceeded {
@@ -1103,7 +1178,7 @@ fn walk_index_served(
         };
         let start = (at as u64, from.message_key, from.subscription_key);
         // The rest of the start position's own group, then strictly past it.
-        let mut rows = group(at)?;
+        let mut rows = group(at, split)?;
         rows.retain(|r| walk_cmp(dirs, place(r), start) == std::cmp::Ordering::Greater);
         rows.sort_by(cmp);
         out.extend(rows);
@@ -1127,15 +1202,16 @@ fn walk_index_served(
             }
             params.push(Value::Int(i64::try_from(n).unwrap_or(i64::MAX)));
             let bounded = range_bound.is_some();
-            let read = |conn: &Connection, table: &str| {
+            let read = |conn: &Connection, table: &str, cost: &mut QueryStats| {
                 let sql =
                     index_range_sql(table, &where_.clauses, column, negative, bounded, ascending);
-                let mut stmt = conn.prepare_cached(&sql)?;
-                let rows = stmt.query_map(
-                    rusqlite::params_from_iter(params.iter()),
+                read_rows(
+                    conn,
+                    &sql,
+                    &params,
                     map_correlated_message_subscription,
-                )?;
-                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                    cost,
+                )
             };
             // Within one half, the signed order is the unsigned one.
             let along = |a: &CorrelatedMessageSubscriptionRow,
@@ -1151,6 +1227,7 @@ fn walk_index_served(
                 |r| Some(key_of(r)),
                 along,
                 read,
+                split,
             )?;
             let full = rows.len() == n;
             let Some(last) = rows.last().map(key_of) else {
@@ -1159,7 +1236,7 @@ fn walk_index_served(
             if full {
                 // `LIMIT` may have split the last group: read it whole.
                 rows.retain(|r| key_of(r) != last);
-                rows.extend(group(last)?);
+                rows.extend(group(last, split)?);
             }
             rows.sort_by(cmp);
             out.extend(rows);
@@ -1292,6 +1369,7 @@ fn subscriptions_in_order<T>(
     walk: SubscriptionWalk<'_>,
     map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
     place: fn(&T, SubscriptionOrder) -> SubscriptionPos,
+    split: &mut Allowance,
 ) -> Result<Vec<T>, ReadModelError> {
     let (column, is_key) = walk.order.column();
     let descending = walk.descending != walk.backwards;
@@ -1315,16 +1393,20 @@ fn subscriptions_in_order<T>(
             let along = if descending { along.reverse() } else { along };
             along.then(if walk.backwards { tie.reverse() } else { tie })
         },
-        |conn, table| {
-            subscriptions_in_one_store(conn, (resource, table, cols, extra), predicates, walk, map)
+        |conn, table, cost| {
+            let from = (resource, table, cols, extra);
+            subscriptions_in_one_store(conn, from, predicates, walk, map, cost)
         },
+        split,
     )
 }
 
 /// The first `limit` rows, in the order `cmp`, of what `read` finds in the
 /// table it is given: `resource` itself, or on a split store each store's own
 /// (ADR 0075). `column` leads the order, going down if `descending`; `at` is a
-/// row's value in it if it is an integer.
+/// row's value in it if it is an integer. Every store's rows are paid from
+/// `split` before any is dropped.
+#[allow(clippy::too_many_arguments)]
 fn first_of_all_stores<T>(
     conn: &Connection,
     resource: &ResourceDecl,
@@ -1332,13 +1414,14 @@ fn first_of_all_stores<T>(
     (column, descending, limit): (&str, bool, usize),
     at: impl Fn(&T) -> Option<i64>,
     cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
-    read: impl Fn(&Connection, &str) -> Result<Vec<T>, ReadModelError>,
+    read: impl Fn(&Connection, &str, &mut QueryStats) -> Result<Vec<T>, ReadModelError>,
+    split: &mut Allowance,
 ) -> Result<Vec<T>, ReadModelError> {
-    let Some(request) = sources::placed(conn, resource) else {
-        return read(conn, resource.table);
-    };
+    if sources::placed(conn, resource).is_none() {
+        return read(conn, resource.table, &mut QueryStats::default());
+    }
     let merged = std::cell::RefCell::new(Vec::new());
-    request.visit(
+    over_stores(
         conn,
         resource,
         predicates,
@@ -1348,16 +1431,47 @@ fn first_of_all_stores<T>(
             last.and_then(&at)
                 .is_some_and(|v| ranges.all_after(resource.table, column, descending, v))
         },
-        &mut |c, named| {
-            let rows = read(c, named.table)?;
+        &read,
+        &mut |rows| {
             let mut all = merged.borrow_mut();
             all.extend(rows);
             all.sort_by(&cmp);
             all.truncate(limit);
-            Ok(std::ops::ControlFlow::Continue(()))
+            true
         },
+        split,
     )?;
     Ok(merged.into_inner())
+}
+
+/// Reads rows of the table it is given, adding what that cost.
+type ReadStoreRows<'a, T> =
+    dyn Fn(&Connection, &str, &mut QueryStats) -> Result<Vec<T>, ReadModelError> + 'a;
+
+/// Gives `each` what `read` finds in the table of `resource`, or on a split
+/// store (ADR 0075) in each store's own, paid from `split`, until `each` wants
+/// no more. `skip` is asked before a segment is opened.
+fn over_stores<T>(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    skip: &dyn Fn(&sources::Ranges) -> bool,
+    read: &ReadStoreRows<'_, T>,
+    each: &mut dyn FnMut(Vec<T>) -> bool,
+    split: &mut Allowance,
+) -> Result<(), ReadModelError> {
+    let Some(request) = sources::placed(conn, resource) else {
+        each(read(conn, resource.table, &mut QueryStats::default())?);
+        return Ok(());
+    };
+    request.visit(conn, resource, predicates, skip, &mut |c, named| {
+        let rows = split.pay(|cost| read(c, named.table, cost))?;
+        Ok(if each(rows) {
+            std::ops::ControlFlow::Continue(())
+        } else {
+            std::ops::ControlFlow::Break(())
+        })
+    })
 }
 
 /// [`subscriptions_in_order`] over `table`, one store's.
@@ -1367,6 +1481,7 @@ fn subscriptions_in_one_store<T>(
     predicates: &[Predicate],
     walk: SubscriptionWalk<'_>,
     map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
+    cost: &mut QueryStats,
 ) -> Result<Vec<T>, ReadModelError> {
     let where_ = crate::query::predicate_clauses(resource, predicates)?;
     if let Some(p) = where_.residual.first() {
@@ -1396,11 +1511,7 @@ fn subscriptions_in_one_store<T>(
     let history_index = (resource.table == HIST && sources::is_indexed(conn, table))
         .then(|| settled_key_order_index(resource, predicates));
     let primary_ascending = walk.descending == walk.backwards;
-    let run = |sql: &str, params: Vec<Value>| -> Result<Vec<T>, ReadModelError> {
-        let mut stmt = conn.prepare_cached(sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), map)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    };
+    let mut run = |sql: &str, params: Vec<Value>| read_rows(conn, sql, &params, map, cost);
     let limit_value = |n: usize| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
     if walk.order.index_served() {
         let bound = walk.from.map(|p| p.subscription_key as i64);
@@ -1623,6 +1734,7 @@ pub fn open_subscriptions_in_order(
     conn: &Connection,
     predicates: &[Predicate],
     walk: SubscriptionWalk<'_>,
+    split: &mut Allowance,
 ) -> Result<Vec<MessageSubscriptionRow>, ReadModelError> {
     subscriptions_in_order(
         conn,
@@ -1634,6 +1746,7 @@ pub fn open_subscriptions_in_order(
             at: order.open_value(r),
             subscription_key: r.subscription_key,
         },
+        split,
     )
 }
 
@@ -1648,6 +1761,7 @@ pub fn settled_correlations_in_order(
     conn: &Connection,
     predicates: &[Predicate],
     walk: SubscriptionWalk<'_>,
+    split: &mut Allowance,
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
     subscriptions_in_order(
         conn,
@@ -1663,6 +1777,7 @@ pub fn settled_correlations_in_order(
             at: order.correlation_value(r),
             subscription_key: r.subscription_key,
         },
+        split,
     )
 }
 
@@ -1674,9 +1789,10 @@ pub fn latest_settled_correlation(
     conn: &Connection,
     predicates: &[Predicate],
     subscription_key: u64,
+    split: &mut Allowance,
 ) -> Result<Option<CorrelatedMessageSubscriptionRow>, ReadModelError> {
     Ok(
-        latest_settled_correlations(conn, predicates, &[subscription_key])?
+        latest_settled_correlations(conn, predicates, &[subscription_key], split)?
             .into_iter()
             .next(),
     )
@@ -1693,6 +1809,7 @@ pub fn latest_settled_correlations(
     conn: &Connection,
     predicates: &[Predicate],
     subscription_keys: &[u64],
+    split: &mut Allowance,
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
     if subscription_keys.is_empty() {
         return Ok(Vec::new());
@@ -1730,27 +1847,28 @@ pub fn latest_settled_correlations(
             reason: TOO_MANY_VALUES,
         });
     }
-    let read = |conn: &Connection, table: &str| {
-        let mut stmt = conn.prepare_cached(&latest_settled_sql(
+    let read = |conn: &Connection, table: &str, cost: &mut QueryStats| {
+        let sql = latest_settled_sql(
             table,
             sources::is_indexed(conn, table),
             subscription_keys.len(),
             &clauses,
             &key_where.clauses,
-        ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+        );
+        let map = |r: &rusqlite::Row| {
             let rowid: i64 = r.get("rowid")?;
             Ok((rowid, map_correlated_message_subscription(r)?))
-        })?;
-        Ok::<_, ReadModelError>(rows.collect::<Result<Vec<_>, _>>()?)
+        };
+        read_rows(conn, &sql, &params, map, cost)
     };
     let resource = &CORRELATED_MESSAGE_SUBSCRIPTIONS;
-    let Some(request) = sources::placed(conn, resource) else {
-        return Ok(read(conn, HIST)?.into_iter().map(|(_, r)| r).collect());
-    };
+    if sources::placed(conn, resource).is_none() {
+        let rows = read(conn, HIST, &mut QueryStats::default())?;
+        return Ok(rows.into_iter().map(|(_, r)| r).collect());
+    }
     // The rowid moves with the row, so it says which is the latest anywhere.
     let mut latest = std::collections::BTreeMap::new();
-    request.visit(
+    over_stores(
         conn,
         resource,
         predicates,
@@ -1759,8 +1877,9 @@ pub fn latest_settled_correlations(
                 .iter()
                 .all(|k| ranges.lacks(HIST, "subscription_key", *k as i64))
         },
-        &mut |c, named| {
-            for (rowid, row) in read(c, named.table)? {
+        &read,
+        &mut |rows| {
+            for (rowid, row) in rows {
                 match latest.entry(row.subscription_key) {
                     std::collections::btree_map::Entry::Vacant(e) => {
                         e.insert((rowid, row));
@@ -1772,8 +1891,9 @@ pub fn latest_settled_correlations(
                     }
                 }
             }
-            Ok(std::ops::ControlFlow::Continue(()))
+            true
         },
+        split,
     )?;
     Ok(latest.into_values().map(|(_, r)| r).collect())
 }

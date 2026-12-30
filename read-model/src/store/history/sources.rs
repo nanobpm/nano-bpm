@@ -24,8 +24,9 @@ use super::{HistoryError, HistoryStore, Purge, Segment, UnitId, codec, hot, sqli
 use crate::query::{Predicate, ReadModelError, ResourceDecl};
 use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
 
-/// Segments one request keeps open. It reads any number, one after another.
-const OPEN_PER_REQUEST: usize = 16;
+/// Segments the requests of one thread keep open together: a search over many
+/// shards holds a request on each. It reads any number, one after another.
+const OPEN_PER_THREAD: usize = 16;
 
 /// Segment connections kept for the next request, over all segments.
 const IDLE: usize = 32;
@@ -350,23 +351,59 @@ impl Request {
 
     /// Segment `s`, opened if it is not.
     pub(super) fn source(&self, s: &Segment) -> Result<Rc<Source>, HistoryError> {
-        let mut open = self.open.borrow_mut();
-        if let Some(i) = open.iter().position(|(id, _)| *id == s.id) {
-            let found = open.remove(i);
-            let source = Rc::clone(&found.1);
-            open.push(found);
-            return Ok(source);
-        }
-        // One with a statement still running stays.
-        if open.len() >= OPEN_PER_REQUEST
-            && let Some(i) = open.iter().position(|(_, s)| Rc::strong_count(s) == 1)
         {
-            let (id, source) = open.remove(i);
-            self.release(id, source);
+            let mut open = self.open.borrow_mut();
+            if let Some(i) = open.iter().position(|(id, _)| *id == s.id) {
+                let found = open.remove(i);
+                let source = Rc::clone(&found.1);
+                open.push(found);
+                return Ok(source);
+            }
         }
+        self.make_room()?;
         let source = Rc::new(self.open_source(s)?);
-        open.push((s.id, Rc::clone(&source)));
+        self.open.borrow_mut().push((s.id, Rc::clone(&source)));
         Ok(source)
+    }
+
+    /// Closes segments nothing reads, of this request first, until this thread
+    /// may open one more. One with a statement still running stays.
+    fn make_room(&self) -> Result<(), HistoryError> {
+        // Closed outside the borrow, like an ended request.
+        let all: Vec<Rc<Request>> =
+            REQUESTS.with(|r| r.borrow().iter().map(|(_, q)| Rc::clone(q)).collect());
+        let others = || {
+            all.iter()
+                .map(Rc::as_ref)
+                .filter(|q| q.token() != self.token())
+        };
+        let count = |q: &Request| q.open.borrow().len();
+        while others().map(count).sum::<usize>() + count(self) >= OPEN_PER_THREAD {
+            if !self.close_unused() && !others().any(Self::close_unused) {
+                return Err(HistoryError::Blocked(format!(
+                    "this request reads {OPEN_PER_THREAD} history segments at once"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Which request this is, over all stores.
+    fn token(&self) -> (*const Sources, u64) {
+        (Arc::as_ptr(&self.shared), self.token)
+    }
+
+    /// Closes the least recently used segment nothing reads; whether one was.
+    fn close_unused(&self) -> bool {
+        let unused = {
+            let mut open = self.open.borrow_mut();
+            let at = open.iter().position(|(_, s)| Rc::strong_count(s) == 1);
+            at.map(|i| open.remove(i))
+        };
+        unused.is_some_and(|(id, source)| {
+            self.release(id, source);
+            true
+        })
     }
 
     #[cfg(test)]

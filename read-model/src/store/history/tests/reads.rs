@@ -5,14 +5,18 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::query::resources::FAMILIES;
+use crate::query::resources::agent_wait::agents_for_element_keys;
 use crate::query::resources::decisions::DECISION_INSTANCES;
 use crate::query::resources::jobs::JOBS;
-use crate::query::resources::message_subscriptions::CORRELATED_MESSAGE_SUBSCRIPTIONS;
+use crate::query::resources::message_subscriptions::{
+    CORRELATED_MESSAGE_SUBSCRIPTIONS, CorrelationOrder, SubscriptionOrder, SubscriptionWalk,
+    correlations_in_order, latest_settled_correlations, settled_correlations_in_order,
+};
 use crate::query::resources::process::PROCESS_INSTANCES;
 use crate::query::{
-    ColumnType, Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError,
-    ReadOptions, ResourceDecl, RowBudget, Sort, Value as Sql, count_matching,
-    count_matching_capped, select_page,
+    Allowance, ColumnType, Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats,
+    ReadModelError, ReadOptions, ResourceDecl, RowBudget, Sort, Value as Sql, count_matching,
+    count_matching_capped, count_matching_capped_within, select_page,
 };
 use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
 
@@ -890,4 +894,156 @@ fn only_the_store_implementation_opens_a_history_file() {
         4,
         "a new open in the history store: use open_existing"
     );
+}
+
+/// `n` completed instances with a job each, one segment per instance.
+fn jobs_in_segments(n: u64) -> Rig {
+    let mut rig = narrow();
+    for k in 1..=n {
+        rig.push([created(k, None), job(k, 100 + k), completed(k)]);
+        rig.drain();
+    }
+    rig
+}
+
+/// Q4: a total over two shards reads no more rows than the request has left.
+#[test]
+fn the_row_allowance_is_shared_by_the_counts_of_two_stores() {
+    let (a, b) = (jobs_in_segments(8), jobs_in_segments(8));
+    let mut left = Allowance::for_rows(10);
+    let mut count = |rig: &Rig| {
+        let conn = rig.store().read_conn();
+        let read = count_matching_capped_within(&conn, &JOBS, &[], 100, &mut left);
+        read.map(|(n, more, _)| (n, more)).unwrap()
+    };
+    assert_eq!(count(&a), (8, false));
+    let (n, more) = count(&b);
+    assert!(n <= 3 && more, "{n} {more}");
+}
+
+/// The segments held open are counted over all shards one search reads.
+#[test]
+fn two_stores_read_at_once_share_the_open_segments() {
+    let (a, b) = (jobs_in_segments(12), jobs_in_segments(12));
+    let (a, b) = (a.store().read_conn(), b.store().read_conn());
+    let open = |c: &Connection| {
+        let request = super::super::sources::placed(c, &JOBS).unwrap();
+        request.open_segments()
+    };
+    for _ in 0..2 {
+        for conn in [&a, &b] {
+            assert_eq!(count_matching(conn, &JOBS, &[]).unwrap(), 12);
+            assert!(open(&a) + open(&b) <= 16, "{} {}", open(&a), open(&b));
+        }
+    }
+}
+
+/// Q4: a walk pays for the rows of every store, not only those it returns, and
+/// all walks and probes of a request pay from one allowance.
+#[test]
+fn subscription_walks_and_probes_share_one_allowance() {
+    let rig = only_correlations(SplitConfig::default(), 6);
+    let conn = rig.store().read_conn();
+    let by_key = |left: &mut Allowance, order| {
+        correlations_in_order(&conn, &[], order, false, false, None, (1, 100), left)
+    };
+    let walk = SubscriptionWalk {
+        order: SubscriptionOrder::SubscriptionKey,
+        descending: false,
+        backwards: false,
+        from: None,
+        limit: 1,
+    };
+    let latest = [compose_key(0, 700)];
+    let spent = |r: Result<usize, ReadModelError>, left: &Allowance| {
+        assert!(
+            matches!(r, Err(ReadModelError::RowBudgetExceeded { .. })),
+            "{r:?}"
+        );
+        assert!(left.is_spent());
+    };
+    for order in [CorrelationOrder::MessageKey, CorrelationOrder::MessageName] {
+        // Six stores hold one row each, and the page is one row.
+        let left = &mut Allowance::for_rows(11);
+        assert_eq!(by_key(left, order).unwrap().len(), 1);
+        spent(by_key(left, order).map(|r| r.len()), left);
+    }
+    let left = &mut Allowance::for_rows(5);
+    let read = settled_correlations_in_order(&conn, &[], walk, left);
+    spent(read.map(|r| r.len()), left);
+    let left = &mut Allowance::for_rows(5);
+    let read = latest_settled_correlations(&conn, &[], &latest, left);
+    spent(read.map(|r| r.len()), left);
+}
+
+/// An agent is found by any of its element instances after it moved, too.
+#[test]
+fn a_moved_agent_is_found_by_its_element_instances() {
+    let mut rig = narrow();
+    for k in 1..=3 {
+        let agent = agent_of(k);
+        rig.push([
+            created(k, None),
+            Event::AgentInstanceCreated {
+                instance_key: k,
+                agent_instance: agent,
+            },
+        ]);
+        if k < 3 {
+            rig.push([completed(k)]);
+        }
+    }
+    let find = |rig: &Rig, keys: &[i64], max, rows| {
+        let conn = rig.store().read_conn();
+        let left = &mut Allowance::for_rows(rows);
+        agents_for_element_keys(&conn, keys, max, &[], left)
+            .unwrap()
+            .0
+    };
+    let all = [2042, 1042, 3042, 1041];
+    assert_eq!(find(&rig, &all, 3, 100), Some(vec![101, 102, 103]));
+    rig.drain();
+    let hot = rig.query("SELECT COUNT(*) FROM main.agent_instances");
+    assert_eq!(hot, 1, "two agents moved");
+    assert_eq!(find(&rig, &all, 3, 100), Some(vec![101, 102, 103]));
+    assert_eq!(find(&rig, &[2042], 3, 100), Some(vec![102]));
+    assert_eq!(find(&rig, &[7], 3, 100), Some(vec![]));
+    assert_eq!(find(&rig, &all, 2, 100), None, "too many");
+    assert_eq!(find(&rig, &all, 3, 1), None, "the allowance ran out");
+}
+
+fn agent_of(instance: Key) -> nanobpmn_engine_core::AgentInstance {
+    use nanobpmn_engine_core::{
+        AgentDefinition, AgentInstance, AgentInstanceLimits, AgentInstanceMetrics,
+        AgentInstanceStatus, AgentType,
+    };
+    AgentInstance {
+        agent_instance_key: 100 + instance,
+        agent_definition_key: 7,
+        element_instance_key: instance * 1000 + 41,
+        element_instance_keys: vec![instance * 1000 + 41, instance * 1000 + 42],
+        element_id: "a".into(),
+        process_instance_key: instance,
+        root_process_instance_key: instance,
+        bpmn_process_id: "p".to_string(),
+        process_definition_key: 99,
+        process_definition_version: 1,
+        process_definition_version_tag: None,
+        tenant_id: "<default>".to_string(),
+        agent_type: AgentType::AiAgentTask,
+        status: AgentInstanceStatus::Completed,
+        definition: AgentDefinition {
+            model: None,
+            provider: None,
+            system_prompt: None,
+        },
+        limits: AgentInstanceLimits::default(),
+        metrics: AgentInstanceMetrics::default(),
+        tools: Vec::new(),
+        job_key: 0,
+        job_lease: String::new(),
+        created_at: 1,
+        last_updated_at: 1,
+        completed_at: 2,
+    }
 }

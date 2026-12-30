@@ -1227,7 +1227,8 @@ pub(crate) fn agent_layer_page(
     };
     let store_err = |_| AgentLayerError::Store;
     let conns = snapshot.connections().map_err(|_| AgentLayerError::Store)?;
-    let (predicates, association_reads) = agent_element_key_predicates(&conns, plan)?;
+    let mut split = Allowance::for_files(plan.limit.saturating_add(2));
+    let (predicates, association_reads) = agent_element_key_predicates(&conns, plan, &mut split)?;
     let cursor = match plan.cursor {
         None => None,
         Some((key, direction)) => {
@@ -1282,7 +1283,6 @@ pub(crate) fn agent_layer_page(
         explain: false,
         split: None,
     };
-    let mut split = Allowance::for_files(plan.limit.saturating_add(2));
     let mut pages = Vec::with_capacity(conns.len());
     for conn in &conns {
         let page = select_page(
@@ -1354,6 +1354,7 @@ pub(crate) fn agent_layer_page(
 fn agent_element_key_predicates(
     conns: &[&nanobpmn_read_model::query::rusqlite::Connection],
     plan: &AgentLayerPlan,
+    split: &mut nanobpmn_read_model::query::Allowance,
 ) -> Result<(Vec<nanobpmn_read_model::query::Predicate>, u64), AgentLayerError> {
     use nanobpmn_read_model::query::resources::agent_wait::agents_for_element_keys;
     use nanobpmn_read_model::query::{Op, Predicate, Value};
@@ -1368,8 +1369,8 @@ fn agent_element_key_predicates(
     for set in &plan.element_keys {
         let mut found = std::collections::BTreeSet::new();
         for conn in conns {
-            let (keys, n) =
-                agents_for_element_keys(conn, set, max).map_err(|_| AgentLayerError::Store)?;
+            let (keys, n) = agents_for_element_keys(conn, set, max, &plan.predicates, split)
+                .map_err(|_| AgentLayerError::Store)?;
             read = read.saturating_add(n);
             found.extend(keys.ok_or(AgentLayerError::TooBroad)?);
             if found.len() > max {

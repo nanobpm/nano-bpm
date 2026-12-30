@@ -46720,6 +46720,7 @@ mod agent_instance_search_tests {
     #[test]
     fn element_key_lookup_reads_only_its_matches() {
         use crate::query::resources::agent_wait::agents_for_element_keys;
+        let left = &mut crate::query::Allowance::for_rows(10);
         let store = store(2_000, 0);
         store
             .with_read_conn(|c| {
@@ -46737,14 +46738,15 @@ mod agent_instance_search_tests {
                     "{plan}"
                 );
                 // A non-owning (re-entry) key finds its agent.
-                let (keys, read) = agents_for_element_keys(c, &[201_234], 10)?;
+                let (keys, read) = agents_for_element_keys(c, &[201_234], 10, &[], left)?;
                 assert_eq!(keys, Some(vec![1_234]));
                 assert_eq!(read, 1);
-                let (keys, read) = agents_for_element_keys(c, &[101_234, 100_007, 5], 10)?;
+                let (keys, read) =
+                    agents_for_element_keys(c, &[101_234, 100_007, 5], 10, &[], left)?;
                 assert_eq!(keys, Some(vec![7, 1_234]));
                 assert_eq!(read, 2);
                 // More matches than allowed: the caller keeps its own path.
-                let (keys, _) = agents_for_element_keys(c, &[100_001, 100_002], 1)?;
+                let (keys, _) = agents_for_element_keys(c, &[100_001, 100_002], 1, &[], left)?;
                 assert_eq!(keys, None);
                 Ok(())
             })

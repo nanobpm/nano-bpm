@@ -90,6 +90,44 @@ impl Allowance {
         self.rows = self.rows.saturating_sub(rows);
         self.steps = self.steps.saturating_sub(cost.vm_steps);
     }
+
+    /// Whether a read ran out of it.
+    pub fn is_spent(&self) -> bool {
+        self.steps == 0
+    }
+
+    /// Runs one store's `read`, which says what it cost, on what is left.
+    /// Running out is [`ReadModelError::RowBudgetExceeded`], and from then on
+    /// nothing is left.
+    pub(crate) fn pay<T>(
+        &mut self,
+        read: impl FnOnce(&mut QueryStats) -> Result<T, ReadModelError>,
+    ) -> Result<T, ReadModelError> {
+        let overrun = ReadModelError::RowBudgetExceeded {
+            budget: self.budget,
+        };
+        if self.is_spent() {
+            return Err(overrun);
+        }
+        let mut cost = QueryStats::default();
+        let (result, spent) = with_step_budget(self.steps, || read(&mut cost));
+        // The progress handler does not see a statement too short for it.
+        cost.vm_steps = cost.vm_steps.max(spent.steps);
+        match result {
+            Err(e) if !(spent.exhausted && is_interrupt(&e)) => return Err(e),
+            Ok(v)
+                if !spent.exhausted
+                    && cost.vm_steps <= self.steps
+                    && usize::try_from(cost.rows_scanned).is_ok_and(|n| n <= self.rows) =>
+            {
+                self.charge(&cost);
+                return Ok(v);
+            }
+            _ => {}
+        }
+        (self.rows, self.steps) = (0, 0);
+        Err(overrun)
+    }
 }
 
 /// What one search cost: the metrics-bench task wires these into per-route
@@ -605,9 +643,13 @@ pub fn count_matching_capped_within(
     cap: u64,
     split: &mut Allowance,
 ) -> Result<(u64, bool, QueryStats), ReadModelError> {
-    let steps = match sources::placed(conn, resource) {
-        Some(_) => split.steps,
-        None => steps_for_rows(cap),
+    let (cap, steps) = match sources::placed(conn, resource) {
+        // Past the rows the other counts left, the total is a lower bound.
+        Some(_) => (
+            cap.min(u64::try_from(split.rows).unwrap_or(u64::MAX)),
+            split.steps,
+        ),
+        None => (cap, steps_for_rows(cap)),
     };
     let (n, capped, _, stats) = capped_count(conn, resource, predicates, cap, steps)?;
     split.charge(&stats);

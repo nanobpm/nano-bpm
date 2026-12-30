@@ -742,6 +742,7 @@ fn ordered_correlation_walks_match_the_reference_sort() {
                             false,
                             got.last().map(|r| order.row_pos(r)).as_ref(),
                             (7, 10_000),
+                            &mut Allowance::for_rows(100_000),
                         )?;
                         let done = chunk.len() < 7;
                         got.extend(chunk);
@@ -760,6 +761,7 @@ fn ordered_correlation_walks_match_the_reference_sort() {
                             false,
                             Some(&order.row_pos(row)),
                             (1, 10_000),
+                            &mut Allowance::for_rows(100_000),
                         )?;
                         assert_eq!(next.first(), want.get(i + 1), "{order:?} after {i}");
                         let prev = correlations_in_order(
@@ -770,6 +772,7 @@ fn ordered_correlation_walks_match_the_reference_sort() {
                             true,
                             Some(&order.row_pos(row)),
                             (1, 10_000),
+                            &mut Allowance::for_rows(100_000),
                         )?;
                         let expected = i.checked_sub(1).and_then(|j| want.get(j));
                         assert_eq!(prev.first(), expected, "{order:?} before {i}");
@@ -837,7 +840,8 @@ fn ordered_correlation_reads_reject_residual_predicates() {
                 false,
                 false,
                 None,
-                (5, 10_000)
+                (5, 10_000),
+                &mut Allowance::for_rows(100_000),
             ),
             Err(ReadModelError::InvalidValue { .. })
         ));
@@ -874,7 +878,16 @@ fn seek_params_is_exactly_what_a_cursor_walk_binds() {
             let room = MAX_CANDIDATE_PARAMS - 1 - order.seek_params();
             let read = |n: usize| {
                 let from = order.row_pos(&from);
-                correlations_in_order(c, &[keys(n)], order, false, false, Some(&from), (5, 10_000))
+                correlations_in_order(
+                    c,
+                    &[keys(n)],
+                    order,
+                    false,
+                    false,
+                    Some(&from),
+                    (5, 10_000),
+                    &mut Allowance::for_rows(100_000),
+                )
             };
             assert!(read(room).is_ok(), "{field}: {room} values fit");
             assert!(
@@ -911,7 +924,7 @@ fn index_served_walks_neither_scan_nor_sort_the_history() {
                     }
                 }
             }
-            let sql = index_group_sql(&[], column);
+            let sql = index_group_sql(HIST, &[], column);
             plans.push((
                 sql.clone(),
                 crate::query::explain(c, &sql, &[Value::Int(5), Value::Int(10)])?,
@@ -965,7 +978,16 @@ fn index_served_group_reads_are_bounded_by_the_group_budget() {
             let from = &order.row_pos(from);
             for backwards in [false, true] {
                 let read = |budget| {
-                    correlations_in_order(c, &[], order, false, backwards, Some(from), (1, budget))
+                    correlations_in_order(
+                        c,
+                        &[],
+                        order,
+                        false,
+                        backwards,
+                        Some(from),
+                        (1, budget),
+                        &mut Allowance::for_rows(100_000),
+                    )
                 };
                 assert!(
                     matches!(
@@ -1198,7 +1220,7 @@ fn latest_settled_correlations_seek_one_row_per_key() {
                 "{preds:?}: {sql}: {plan:?}"
             );
         }
-        let got = latest_settled_correlations(c, &[], &[77777])?;
+        let got = latest_settled_correlations(c, &[], &[77777], &mut Allowance::for_rows(100_000))?;
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].message_key, 20499, "the newest correlation wins");
         let none = latest_settled_correlations(
@@ -1209,6 +1231,7 @@ fn latest_settled_correlations_seek_one_row_per_key() {
                 vec![Value::Text("nope".into())],
             )],
             &[77777],
+            &mut Allowance::for_rows(100_000),
         )?;
         assert!(none.is_empty());
         let in_key = |keys: Vec<i64>| {
@@ -1220,6 +1243,7 @@ fn latest_settled_correlations_seek_one_row_per_key() {
                     keys.into_iter().map(Value::Int).collect(),
                 )],
                 &[77777],
+                &mut Allowance::for_rows(100_000),
             )
         };
         assert_eq!(in_key(vec![77777, 5])?.len(), 1, "a key the filter admits");
