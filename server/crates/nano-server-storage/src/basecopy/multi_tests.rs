@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nanobpmn_engine_core::{Command, Event};
+use nanobpmn_read_model::history::Scope;
 
-use super::tests::{demo, dump_tables, temp_dir};
+use super::tests::{demo, dump_tables, open_split_shard, temp_dir};
 use super::*;
 use crate::journal::{ExportBatch, Journal, SharedWriter};
 use crate::seglog::{compact_multi, write_multi_snapshot};
@@ -28,6 +29,10 @@ struct MultiNode {
 
 impl MultiNode {
     fn loaded(tag: &str) -> Self {
+        Self::loaded_with(tag, |path, _| ReadStore::open(Some(path)).unwrap())
+    }
+
+    fn loaded_with(tag: &str, open: impl Fn(&Path, u64) -> ReadStore) -> Self {
         let dir = temp_dir(tag);
         let (writer, recovery) =
             SharedWriter::open_segmented(&dir, &[0, 1], PARTITIONS as u64, None).unwrap();
@@ -45,7 +50,7 @@ impl MultiNode {
         let shards = (0..PARTITIONS as u64)
             .map(|p| {
                 let path = dir.join(shard_file(p));
-                (p, Arc::new(ReadStore::open(Some(&path)).unwrap()))
+                (p, Arc::new(open(&path, p)))
             })
             .collect();
         let mut node = Self {
@@ -105,13 +110,17 @@ impl MultiNode {
     }
 
     fn copy(&self, dest: &Path) -> io::Result<Manifest> {
+        self.copy_with(dest, &|_| {})
+    }
+
+    fn copy_with(&self, dest: &Path, stage: &dyn Fn(CopyStage)) -> io::Result<Manifest> {
         create_multi_base_copy(
             &self.shared,
             self.shared.try_checkpoint_permit().unwrap(),
             &self.shards,
             dest,
             &BaseCopySources::default(),
-            &|_| {},
+            stage,
         )
     }
 
@@ -162,6 +171,97 @@ fn a_copy_of_several_partitions_recovers_each_at_its_base_position() {
             "engine of partition {p}"
         );
     }
+}
+
+/// ADR 0075 (L3) with several partitions: every shard is copied with its own
+/// history files, as they fit together at the barrier, while instances move.
+#[test]
+fn a_copy_of_several_split_shards_keeps_each_with_its_own_history() {
+    let places = |store: &ReadStore| {
+        let mut list = store.split_view(Scope::All).unwrap().instances().unwrap();
+        list.sort_by_key(|(key, _)| *key);
+        list
+    };
+    let mut node = MultiNode::loaded_with("multi-split", |path, p| open_split_shard(path, p, 0));
+    for (p, cancelled) in [(0, 5), (1, 7)] {
+        let keys = places(&node.shards[p].1);
+        for (key, _) in &keys[..cancelled] {
+            node.apply(p, Command::cancel_instance(*key));
+        }
+    }
+    node.export_all();
+    // Both shards have a history file 1 when the copy starts, with other
+    // instances in it; the rest move while the copy runs.
+    for (_, shard) in &node.shards {
+        assert_eq!(shard.move_completed().unwrap().moved, 2);
+    }
+    assert_eq!(unclassified(&node.dir).unwrap(), Vec::<String>::new());
+    let all = |node: &MultiNode| -> Vec<_> { node.shards.iter().map(|(_, s)| places(s)).collect() };
+    let at_barrier = all(&node);
+    let dest = temp_dir("multi-split-dest");
+    let manifest = node
+        .copy_with(&dest, &|stage| {
+            if stage == CopyStage::Copying {
+                for (_, shard) in &node.shards {
+                    while shard.move_completed().unwrap().moved > 0 {}
+                }
+            }
+        })
+        .unwrap();
+    assert_ne!(all(&node), at_barrier, "the source moved on");
+    let names: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    for name in [
+        "read-model.p0.history.ledger.sqlite",
+        "read-model.p0.history.1.sqlite",
+        "read-model.p1.history.ledger.sqlite",
+        "read-model.p1.history.1.sqlite",
+    ] {
+        assert!(names.contains(&name), "{name} is not in {names:?}");
+    }
+    recover_multi_base_copy(&dest, None, no_varstore).unwrap();
+    for ((p, base), want) in (0u64..).zip(bases(&manifest)).zip(at_barrier) {
+        let copied = open_split_shard(&dest.join(shard_file(p)), p, base);
+        assert_eq!(places(&copied), want, "partition {p}");
+    }
+
+    // A history file of another shard in place of its own is refused, also
+    // when the manifest lists it.
+    let dest = temp_dir("multi-split-swapped");
+    let mut manifest = node.copy(&dest).unwrap();
+    let other = "read-model.p0.history.1.sqlite";
+    let own = "read-model.p1.history.1.sqlite";
+    fs::copy(dest.join(other), dest.join(own)).unwrap();
+    for file in &mut manifest.files {
+        if file.path == own {
+            *file = manifest_entry(&dest, own).unwrap();
+        }
+    }
+    let json = serde_json::to_vec(&manifest).unwrap();
+    fs::write(dest.join(MANIFEST_NAME), json).unwrap();
+    let e = verify_base_copy(&dest).unwrap_err().to_string();
+    assert!(e.contains("read-model.p1.sqlite digest"), "{e}");
+}
+
+/// The history files belong to one layout as their read model does.
+#[test]
+fn history_files_belong_to_the_layout_of_their_read_model() {
+    for (part, disposition) in [
+        ("history.ledger.sqlite", Disposition::Sqlite),
+        ("history.1.sqlite", Disposition::Sqlite),
+        ("history.1.sqlite-wal", Disposition::Transient),
+        ("history.2.new", Disposition::Transient),
+        ("incomplete.sqlite", Disposition::Sqlite),
+    ] {
+        for (name, partitioned) in [
+            (format!("read-model.{part}"), false),
+            (format!("read-model.p12.{part}"), true),
+        ] {
+            assert_eq!(classify(&name), Some(disposition), "{name}");
+            assert!(!is_other_layout(&name, partitioned), "{name}");
+            assert!(is_other_layout(&name, !partitioned), "{name}");
+        }
+    }
+    assert_eq!(classify("read-model.p01.history.1.sqlite"), None);
 }
 
 /// With no sealed segment left, the counts come from `journal.pphead`.

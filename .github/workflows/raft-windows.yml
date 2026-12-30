@@ -6,7 +6,9 @@
 # `cargo xwin clippy` (ci.yml) only type-checks the Windows code: it cannot show
 # that NTFS accepts FlushFileBuffers on a directory handle, that FILE_ID_INFO
 # identity works, or that an installed snapshot is read back after a restart.
-# This job runs exactly those tests on a real NTFS volume, and nothing else.
+# This job runs exactly those tests on a real NTFS volume, and two that create
+# and take over the read model's history files (#4593): NTFS flushes a file only
+# through a handle that may write. Nothing else.
 #
 # NOT a required gate (see `optionalChecks` in AGENTS.md). No retries.
 
@@ -20,6 +22,8 @@ on:
     paths:
       - '.github/workflows/raft-windows.yml'
       - 'server/crates/nano-server-raft/**'
+      - 'read-model/src/store/history/**'
+      - 'read-model/src/dir_sync.rs'
       - 'server/crates/nano-server-storage/src/durable_fs.rs'
       - 'server/crates/nano-server-storage/src/marker_files.rs'
       - 'server/crates/nano-server-storage/src/seglog.rs'
@@ -104,3 +108,22 @@ jobs:
           }
           run nano-server-storage "${storage[@]}"
           run nano-server-raft "${raft[@]/#/raft::tests::}" "${promotion[@]}"
+
+      - name: Run the history file tests on NTFS
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          TESTS: >-
+            completed_instances_move_and_running_ones_stay
+            what_only_the_archive_holds_is_kept_apart_until_a_user_deletes_it
+            a_directory_that_cannot_be_synced_is_an_error
+        run: |
+          set -euo pipefail
+          read -ra names <<<"$TESTS"
+          cargo test --manifest-path read-model/Cargo.toml --lib -- \
+            --exact "${names[@]/#/store::history::tests::}" 2>&1 | tee "$RUNNER_TEMP/history.log"
+          grep -qF "test result: ok. ${#names[@]} passed; 0 failed" "$RUNNER_TEMP/history.log" ||
+            { echo "::error::expected exactly ${#names[@]} tests to run and pass"; exit 1; }

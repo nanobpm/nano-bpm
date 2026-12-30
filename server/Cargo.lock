@@ -1989,9 +1989,11 @@ dependencies = [
  "js-sys",
  "nanobpmn-engine-core",
  "rusqlite",
+ "serde",
  "serde_json",
  "sqlite-wasm-rs",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

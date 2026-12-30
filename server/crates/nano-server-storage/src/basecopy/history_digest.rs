@@ -26,6 +26,7 @@ use nanobpmn_read_model::digest::{
     self as rm_digest, DigestPlan, HISTORY_DIGEST_RULES, HistoryComparison, HistoryDigest,
     NotCompared, SchemaInfo, TableDigest,
 };
+use nanobpmn_read_model::history::{HistoryError, copy as split_copy};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -149,14 +150,21 @@ pub fn differing_tables(
 /// runs ([`rm_digest::interruptible`]): once it reports
 /// an error (a pinned WAL past the budget), the scan is interrupted and that
 /// error returned, so the pins are released before the WALs grow further.
+///
+/// `segments` are the pinned history files of a store with the split (ADR
+/// 0075); their rows count as if the hot store held them.
 pub(crate) fn digest_pinned(
     conn: &mut Connection,
+    segments: &mut BTreeMap<u64, &mut Connection>,
     over_budget: impl Fn() -> Option<String> + Send + 'static,
 ) -> Result<CopyDigest, String> {
-    rm_digest::interruptible(conn, over_budget, |conn| {
+    let ids: Vec<u64> = segments.keys().copied().collect();
+    let mut files: Vec<&mut Connection> = segments.values_mut().map(|c| &mut **c).collect();
+    rm_digest::interruptible_all(conn, &mut files, over_budget, |conn, files| {
         let schema = rm_digest::schema_info(conn)?;
-        let d = rm_digest::digest_in_snapshot(conn, &DigestPlan::full(&schema))?;
-        Ok(CopyDigest::from_parts(&schema, &d))
+        let segments = ids.iter().copied().zip(files.iter().copied()).collect();
+        let d = split_copy::digest_in_snapshot(conn, &segments, &DigestPlan::full(&schema))?;
+        Ok::<_, HistoryError>(CopyDigest::from_parts(&schema, &d))
     })
 }
 
@@ -182,7 +190,8 @@ pub(crate) fn check_copy(db: &Path, recorded: &CopyDigest) -> Result<(), String>
             schema.version, expected.version
         ));
     }
-    let ours = rm_digest::digest(&conn, &DigestPlan::full(&schema)).map_err(|e| e.to_string())?;
+    let ours =
+        split_copy::digest_files(db, &DigestPlan::full(&schema)).map_err(|e| e.to_string())?;
     if ours.exported_position != recorded.exported_position {
         return Err(format!(
             "the copied read model is at {}, the source digested it at {}",
