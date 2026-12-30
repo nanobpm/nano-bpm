@@ -5003,7 +5003,8 @@ impl ServerImpl {
         // is the LAST await-free step before the answer: any await after it
         // (e.g. the snapshot feature sync above, which can block on another
         // partition's engine probe) would reopen the window. Guarded by
-        // `the_suspension_gate_is_the_last_step_before_a_raft_answer`.
+        // `the_suspension_gate_is_the_last_step_before_a_raft_answer` and
+        // `a_snapshot_installed_before_the_adoption_is_not_acknowledged_after_it`.
         if part.is_suspended() {
             return Err((
                 500u16,
