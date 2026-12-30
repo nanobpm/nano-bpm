@@ -146,7 +146,7 @@ impl Split {
     /// Names a step, so that tests can stop or look there. An error stands for
     /// a crash: nothing after the step runs.
     #[cfg(test)]
-    pub(super) fn step(&self, name: &'static str) -> Result<(), HistoryError> {
+    pub(in crate::store) fn step(&self, name: &'static str) -> Result<(), HistoryError> {
         let hook = self.on_step.lock().unwrap().take();
         let Some(mut hook) = hook else { return Ok(()) };
         let result = hook(name);
@@ -157,7 +157,7 @@ impl Split {
     /// See the test version.
     #[cfg(not(test))]
     #[allow(clippy::unnecessary_wraps, reason = "the test version can fail")]
-    pub(super) fn step(&self, _name: &'static str) -> Result<(), HistoryError> {
+    pub(in crate::store) fn step(&self, _name: &'static str) -> Result<(), HistoryError> {
         Ok(())
     }
 }
