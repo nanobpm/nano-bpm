@@ -2749,7 +2749,7 @@ impl ReadModel {
             let Some(local) = shard_local_spec(resource, spec, pid)? else {
                 continue;
             };
-            let (page, stats) = left.spend(shard, |opts| {
+            let (page, stats) = left.spend(&shard, |opts| {
                 shard.select_keys(resource, &local, opts, residual)
             })?;
             let map = |c: q::Cursor| q::Cursor {

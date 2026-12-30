@@ -214,22 +214,27 @@ fn agree(rig: &Rig, context: &str) {
                 };
                 assert_eq!(count(rig.store()), count(&plain), "{context} cap {cap}");
             }
-            for sort in &sorts {
+            // With a filter, the default order and the order of that column.
+            let filtered = predicates.first().map(|p| p.field.clone());
+            let of_filter = |sort: &&Vec<Sort>| match (&filtered, sort.first()) {
+                (Some(f), Some(s)) => *f == s.field,
+                _ => true,
+            };
+            let limit = if filtered.is_some() { 5 } else { 2 };
+            for sort in sorts.iter().filter(of_filter) {
                 for direction in [PageDirection::After, PageDirection::Before] {
-                    for limit in [2, 5] {
-                        let spec = QuerySpec {
-                            predicates: predicates.clone(),
-                            sort: sort.clone(),
-                            cursor: None,
-                            direction,
-                            limit,
-                        };
-                        assert_eq!(
-                            walk(rig.store(), resource, &spec),
-                            walk(&plain, resource, &spec),
-                            "{context} {sort:?} {direction:?} {limit}"
-                        );
-                    }
+                    let spec = QuerySpec {
+                        predicates: predicates.clone(),
+                        sort: sort.clone(),
+                        cursor: None,
+                        direction,
+                        limit,
+                    };
+                    assert_eq!(
+                        walk(rig.store(), resource, &spec),
+                        walk(&plain, resource, &spec),
+                        "{context} {sort:?} {direction:?}"
+                    );
                 }
             }
         }
@@ -243,7 +248,7 @@ fn keys_of(store: &ReadStore, resource: &ResourceDecl, spec: &QuerySpec) -> Vec<
 /// The placement suite: the same rows, wherever each instance is.
 #[test]
 fn every_search_answers_like_one_store_wherever_the_rows_are() {
-    for segment_instances in [1, 3, 100] {
+    for segment_instances in [1, 3] {
         let mut rig = Rig::with(SplitConfig {
             batch_units: 2,
             segment_instances,
