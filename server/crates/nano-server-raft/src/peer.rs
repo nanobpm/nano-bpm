@@ -1944,6 +1944,19 @@ impl PeerLink {
         .await
     }
 
+    /// Asks this peer for the role and health of its own replicas (#4888). On
+    /// the Raft lane, like [`replica_lineage`](Self::replica_lineage).
+    pub async fn replica_status(&self, budget: Duration) -> Result<PeerResult, PeerError> {
+        self.request_on(
+            &self.out_raft,
+            &self.pending_raft,
+            &self.raft_connected,
+            budget,
+            |corr| ClientFrame::ReplicaStatus { corr },
+        )
+        .await
+    }
+
     /// Sends a layout-group request (ADR 0076) on the Raft lane, like
     /// [`raft_read_index`](Self::raft_read_index).
     pub async fn layout_group(

@@ -290,6 +290,16 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #4888: the replica-status request round-trips on the wire.
+    #[test]
+    fn replica_status_round_trips_on_the_wire() {
+        let wire = serde_json::json!({ "type": "replicaStatus", "corr": 9 });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(frame, ClientFrame::ReplicaStatus { corr: 9 }));
+        assert_eq!(frame.corr(), 9);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #2925: the leader-quorum probe round-trips on the wire in its camelCase
     /// spelling.
     #[test]
@@ -1926,6 +1936,13 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seal: Option<LineageSeal>,
     },
+    /// **Intra-cluster only.** Asks the peer for the role and health of its own
+    /// replicas (#4888), for this node's `GET /v2/topology`. Answered by a
+    /// `CommandResult`: 200 with a JSON report. Sent only to peers advertising
+    /// [`cluster_join::FEATURE_REPLICA_STATUS`].
+    ReplicaStatus {
+        corr: u64,
+    },
     /// **Intra-cluster only.** A request of the layout group (#4714, ADR 0076),
     /// in the format of `nano-server-raft::layout_group`. Answered by a
     /// `CommandResult`: 200 with the answer, 503 with the reason otherwise. Sent
@@ -2557,6 +2574,7 @@ impl ClientFrame {
             Self::ConfirmLeaderQuorum { corr, .. } => *corr,
             Self::RaftReadIndex { corr, .. } => *corr,
             Self::ReplicaLineage { corr, .. } => *corr,
+            Self::ReplicaStatus { corr } => *corr,
             Self::LayoutGroup { corr, .. } => *corr,
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
@@ -2688,6 +2706,7 @@ impl ClientFrame {
             | F::AwaitPendingOpens { .. }
             | F::RaftReadIndex { .. }
             | F::ReplicaLineage { .. }
+            | F::ReplicaStatus { .. }
             | F::LayoutGroup { .. }
             | F::ConfirmLeaderQuorum { .. }
             // The cluster control plane.

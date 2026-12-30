@@ -12,7 +12,8 @@
 //! This makes "standalone console" the runtime sibling of the build-time
 //! *observe* profile, sourced from remote scrapes rather than a local engine.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -34,6 +35,10 @@ use super::{
 struct WireTopology {
     #[serde(default)]
     brokers: Vec<WireBroker>,
+    /// Every configured node; `brokers` lists only the ones the gateway hears
+    /// from.
+    #[serde(default)]
+    cluster_size: u32,
     #[serde(default)]
     partitions_count: u64,
     #[serde(default)]
@@ -231,6 +236,9 @@ fn now_ms() -> u64 {
 /// membership, which then drives per-node `/metrics` scrapes.
 pub struct RemoteCluster {
     seeds: Vec<String>,
+    /// The last URL of every node seen so far. The topology leaves out a node
+    /// that is down (#4888); the console must still show it, as unreachable.
+    known: Mutex<BTreeMap<u32, String>>,
 }
 
 impl RemoteCluster {
@@ -241,7 +249,25 @@ impl RemoteCluster {
                 .map(|s| s.trim_end_matches('/').to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
+            known: Mutex::default(),
         }
+    }
+
+    /// The URL of every node of the cluster: the ones `wire` lists, and the
+    /// ones it leaves out at their last known URL (empty if never seen, which a
+    /// probe reports as unreachable).
+    fn all_node_urls(&self, wire: &WireTopology, queried_url: &str) -> Vec<(u32, String)> {
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        known.extend(node_urls_from_topology(wire, queried_url));
+        // A smaller cluster than before no longer has the last nodes.
+        known.retain(|&id, _| {
+            id < wire.cluster_size || wire.brokers.iter().any(|b| b.node_id == id)
+        });
+        let mut urls = known.clone();
+        for id in 0..wire.cluster_size {
+            urls.entry(id).or_default();
+        }
+        urls.into_iter().collect()
     }
 
     /// Fetches `/v2/topology` from the first reachable seed, returning the parsed
@@ -263,7 +289,7 @@ impl RemoteCluster {
     /// the raw seed list (indexed) when no seed answers.
     async fn resolve_nodes(&self) -> Vec<(u32, String)> {
         match self.fetch_topology().await {
-            Some((wire, url)) => node_urls_from_topology(&wire, &url),
+            Some((wire, url)) => self.all_node_urls(&wire, &url),
             None => self
                 .seeds
                 .iter()
@@ -278,7 +304,7 @@ impl RemoteCluster {
     async fn topology(&self) -> TopologyDto {
         match self.fetch_topology().await {
             Some((wire, url)) => {
-                let node_urls = node_urls_from_topology(&wire, &url);
+                let node_urls = self.all_node_urls(&wire, &url);
                 topology_dto_from_wire(&wire, &node_urls)
             }
             None => TopologyDto {
@@ -564,6 +590,31 @@ mod tests {
             (1, "http://10.0.0.11:8080".to_string()),
             "peer => advertised"
         );
+    }
+
+    #[test]
+    fn a_node_the_topology_leaves_out_is_still_shown() {
+        const ONE_DOWN: &str = r#"{
+            "brokers": [{"nodeId": 0, "host": "0.0.0.0", "port": 8080,
+                         "partitions": [{"partitionId": 1, "role": "leader"},
+                                        {"partitionId": 2, "role": "follower"}]}],
+            "clusterSize": 2, "partitionsCount": 2, "replicationFactor": 2
+        }"#;
+        let cluster = RemoteCluster::new(vec!["http://seed:8080".to_string()]);
+        let node0 = (0, "http://seed:8080".to_string());
+        assert_eq!(
+            cluster.all_node_urls(&wire(ONE_DOWN), "http://seed:8080"),
+            vec![node0.clone(), (1, String::new())],
+            "never seen: no address"
+        );
+        cluster.all_node_urls(&wire(TOPO), "http://seed:8080");
+        let urls = cluster.all_node_urls(&wire(ONE_DOWN), "http://seed:8080");
+        assert_eq!(urls, vec![node0, (1, "http://10.0.0.11:8080".to_string())]);
+
+        let dto = topology_dto_from_wire(&wire(ONE_DOWN), &urls);
+        assert_eq!(dto.num_nodes, 2);
+        assert_eq!(dto.partitions[1].leader, None);
+        assert!(dto.partitions[1].recovering);
     }
 
     #[test]

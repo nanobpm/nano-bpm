@@ -48,6 +48,7 @@ mod journal_compaction;
 mod json_size;
 mod keep_alive;
 mod layout_group;
+mod live_topology;
 #[cfg(any(test, feature = "console"))]
 mod owner_incident_lookup;
 #[cfg(test)]
@@ -2865,6 +2866,8 @@ pub struct ServerImpl {
     reclaim_via_handoff: bool,
     /// The leader-durable lineage gate (#4684), see [`self_promotion_server`].
     lineage: Arc<self_promotion_server::LineageState>,
+    /// What each peer last reported about its replicas, for `/v2/topology`.
+    peer_statuses: live_topology::SharedPeerStatuses,
     /// Incumbent side of an in-flight leadership hand-off: the partitions for which
     /// THIS node (the failover leader) is currently executing a hand-off to a
     /// returning owner, each mapped to its completion-pause deadline (ADR 0019).
@@ -3793,6 +3796,7 @@ impl ServerImpl {
                 replication_mode,
             ),
             lineage: Arc::default(),
+            peer_statuses: Arc::default(),
             handoff_gated: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             handoff_reserved: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             handoff_reservation: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -12208,14 +12212,15 @@ impl ServerImpl {
         )
     }
 
-    /// Reports the real cluster topology: one broker per node, each advertising
+    /// Reports the cluster as this gateway knows it now ([`live_topology`],
+    /// #4888): one broker per node it hears from, each advertising
     /// every partition it is a replica of (deterministic `replicas_of` placement).
     /// Partition ids are surfaced 1-based (Camunda convention) over nano's 0-based
-    /// internal partitions. The replica that leads a partition (`leader_of`, the
-    /// replica-set head today) is reported as `leader`; the other replicas under
-    /// RF>1 are reported as `follower`. `replication_factor` is the cluster's
-    /// `effective_rf()`. A single-node cluster reports one broker leading every
-    /// partition at RF=1.
+    /// internal partitions. A partition's `leader` is the node that reports to
+    /// lead it; none is reported when no node does. `replication_factor` is the
+    /// cluster's `effective_rf()`. A single-node cluster reports one broker
+    /// leading every partition at RF=1. It never waits for a peer: clients call
+    /// it to detect Nano.
     pub(crate) async fn get_topology_impl(&self) -> Result<apis::cluster::GetTopologyResponse, ()> {
         use apis::cluster::GetTopologyResponse as Resp;
 
@@ -12243,30 +12248,27 @@ impl ServerImpl {
             parse_host_port(url).unwrap_or(("0.0.0.0".to_string(), self_port))
         };
 
+        let live = self.live_topology();
         let brokers: Vec<models::BrokerInfo> = (0..num_nodes)
+            .filter(|&node| live.is_listed(node))
             .map(|node| {
                 // Every partition this node is a replica of (leader OR follower),
-                // not just the ones it owns. `leader_of` (== owner today) marks the
-                // leader; the other replicas in `replicas_of(p)` are followers. This
-                // makes replication visible in the topology under RF>1 instead of
-                // the old owner-only, all-"leader" view.
+                // not just the ones it owns.
                 // An observer (ADR 0072) is a learner of every partition: it
-                // lists them all as `follower` (never `leader`; the upstream
-                // role enum has no `learner`) with its lag when this gateway
-                // leads the partition.
+                // lists them all as `follower` (the upstream role enum has no
+                // `learner`) with its lag when this gateway leads the
+                // partition. It leads only after a promotion.
                 let observer = topology.is_observer(node);
                 let partitions: Vec<models::Partition> = (0..num_partitions)
                     .filter(|p| observer || topology.replicas_of(*p).contains(&node))
-                    .map(|p| models::Partition {
+                    .map(|p| (p, live.replica(node, p)))
+                    .map(|(p, replica)| models::Partition {
                         // 1-based partition id (Camunda convention).
                         partition_id: (p + 1) as i32,
-                        role: if !observer && topology.leader_of(p) == node {
-                            "leader".to_string()
-                        } else {
-                            "follower".to_string()
-                        },
-                        health: "healthy".to_string(),
-                        // Every replica Nano reports is serving; there is no
+                        role: replica.role.to_string(),
+                        health: replica.health.to_string(),
+                        // The state in the cluster configuration, not the live
+                        // one: every replica is a permanent member, there is no
                         // joining/leaving/learner phase to advertise.
                         state: "active".to_string(),
                         nano_replication_lag: if observer {
@@ -43773,6 +43775,8 @@ async fn main() {
     // weighted placement steers creates toward nodes with headroom. No-op unless
     // NANOBPMN_CREATE_PLACEMENT=balanced with real peers.
     server.spawn_pressure_gossip();
+    // Keeps `/v2/topology` current without waiting for a peer in the request.
+    server.spawn_peer_status_refresh();
 
     // Self-contained single-node distribution: build the embedded web console
     // router (SPA + /console/api/*) before `server` is moved into the generated

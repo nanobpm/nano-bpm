@@ -326,6 +326,9 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
         .filter(|p| leader_view(gateway, *p) == Some(0))
         .collect();
     assert!(!led_by_gateway.is_empty(), "node 0 leads a partition");
+    for peer in 1..=OBSERVER {
+        gateway.refresh_peer_status(peer).await;
+    }
     let t = match gateway.get_topology_impl().await.expect("topology") {
         Resp::Status200_ObtainsTheCurrentTopologyOfTheClusterTheGatewayIsPartOf(t) => t,
         other => panic!("expected 200 topology, got {other:?}"),

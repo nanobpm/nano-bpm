@@ -114,6 +114,9 @@ Two other views are easy to misread:
 
 - `/v2/topology` reports the version of **the node you ask** for every member.
   To check versions, ask each node itself.
+- `/v2/topology` lists only the nodes that the node you ask hears from. A node that
+  stops disappears from it after about 5 seconds, and one that starts appears within
+  about a second of its first answer. It does not show whether a node has caught up.
 - A process-instance search counts only the partitions of the node you ask. In
   one drill the three nodes reported 33, 30 and 27 of 90 instances. Add them up.
   With fewer partitions than nodes, a node that is the preferred leader of none
@@ -617,9 +620,12 @@ copy in memory. So if you stop all nodes and start them without one:
   partitions. They recover by themselves within seconds of its return, with
   everything they held.
 
-`/v2/topology` and `/health` do not show this: they still report the missing node as
-a healthy leader. From about 30 seconds after the start, the log and `/debug/raft` on
-the waiting nodes name the node they wait for:
+`/v2/topology` shows this: the missing node is not in `brokers`, although `clusterSize`
+still counts it, and no node has the role `leader` for the partition. (Up to server
+0.30.1 it still reported the missing node as a healthy leader.) `/health` does not show
+it, on purpose: a probe that restarted the waiting nodes would not help. From about 30
+seconds after the start, the log and `/debug/raft` on the waiting nodes name the node
+they wait for:
 
 ```text
 lineage_gate=held partition=1 node=1 reason="this node holds no data for it and node 2, which may, does not answer; ..."

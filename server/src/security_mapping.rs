@@ -491,6 +491,7 @@ pub fn falcon_engine_checked(frame: &ClientFrame) -> bool {
         | F::ConfirmLeaderQuorum { .. }
         | F::RaftReadIndex { .. }
         | F::ReplicaLineage { .. }
+        | F::ReplicaStatus { .. }
         | F::LayoutGroup { .. }
         | F::Raft { .. }
         | F::LeaseDigest { .. }
@@ -589,6 +590,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::ConfirmLeaderQuorum { .. }
         | F::RaftReadIndex { .. }
         | F::ReplicaLineage { .. }
+        | F::ReplicaStatus { .. }
         | F::LayoutGroup { .. }
         | F::Raft { .. }
         | F::LeaseDigest { .. }

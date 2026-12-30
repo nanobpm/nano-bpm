@@ -1825,6 +1825,7 @@ async fn handle_client_frame_body(
         ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
         ClientFrame::RaftReadIndex { .. } => "raft_read_index",
         ClientFrame::ReplicaLineage { .. } => "replica_lineage",
+        ClientFrame::ReplicaStatus { .. } => "replica_status",
         ClientFrame::LayoutGroup { .. } => "layout_group",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
@@ -3247,6 +3248,14 @@ async fn handle_client_frame_body(
                     status: 200,
                     body: Some(server.replica_lineage_report(seal).await),
                 });
+            });
+        }
+        // The state of this node's own replicas (#4888): reads memory only.
+        ClientFrame::ReplicaStatus { corr } => {
+            conn.send(ServerFrame::CommandResult {
+                corr,
+                status: 200,
+                body: serde_json::to_value(server.own_replica_status()).ok(),
             });
         }
         ClientFrame::LayoutGroup { corr, rpc } => {
