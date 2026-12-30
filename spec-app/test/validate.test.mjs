@@ -444,3 +444,26 @@ test("data.query alias validation is intra-manifest (runs without an index)", ()
   const result = validateManifest(m); // no index
   assert.deepEqual(codesFor(result, "/triggers/1/action/correlationKey"), ["unknown-datasource"]);
 });
+
+// ADR 0059: `api: { enabled: true }` binds the conventional openapi.yaml (#4907).
+const withApi = (api) => validateManifest({ ...manifest(), api });
+
+test("api accepts enabled:true without spec (ADR 0059)", () => {
+  assert.deepEqual(withApi({ enabled: true }).diagnostics, []);
+  assert.deepEqual(withApi({ enabled: true, dir: "ops" }).diagnostics, []);
+  assert.deepEqual(withApi({ enabled: false }).diagnostics, []);
+});
+
+test("api still validates an explicit spec, with or without enabled", () => {
+  assert.deepEqual(withApi({ spec: "openapi.json" }).diagnostics, []);
+  assert.deepEqual(withApi({ enabled: true, spec: "api/spec.yaml" }).diagnostics, []);
+  assert.deepEqual(codesFor(withApi({ spec: 42 }), "/api/spec"), ["schema"]);
+  assert.deepEqual(codesFor(withApi({ enabled: true, spec: 42 }), "/api/spec"), ["schema"]);
+});
+
+test("api rejects a non-boolean enabled, an unknown key, and a block that binds nothing", () => {
+  assert.deepEqual(codesFor(withApi({ enabled: "yes" }), "/api/enabled"), ["schema"]);
+  assert.deepEqual(codesFor(withApi({ enabled: true, nope: 1 }), "/api/nope"), ["schema"]);
+  assert.deepEqual(codesFor(withApi({}), "/api/spec"), ["schema"]);
+  assert.deepEqual(codesFor(withApi({ dir: "operations" }), "/api/spec"), ["schema"]);
+});

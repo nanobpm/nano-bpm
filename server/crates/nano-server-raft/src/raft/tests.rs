@@ -11347,6 +11347,114 @@ async fn a_mixed_version_group_never_latches_a_capability() {
     }
 }
 
+/// Activates the idle ad-hoc tool `sub` of a running container by a
+/// modification, through the log, and returns per replica whether the tool
+/// joined the container and all the events its journal exported.
+async fn adhoc_tool_activated_by_modification(
+    parts: &[RaftPartition],
+    exports: &[std::sync::mpsc::Receiver<nano_server_storage::journal::ExportBatch>],
+) -> Vec<(bool, Vec<Event>)> {
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      <bpmn:process id="p"><bpmn:startEvent id="s" />
+      <bpmn:adHocSubProcess id="host">
+        <bpmn:extensionElements><zeebe:adHoc activeElementsCollection="=[&#34;B&#34;]" /></bpmn:extensionElements>
+        <bpmn:serviceTask id="B"><bpmn:extensionElements><zeebe:taskDefinition type="B" /></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />
+          <bpmn:serviceTask id="A"><bpmn:extensionElements><zeebe:taskDefinition type="A" /></bpmn:extensionElements></bpmn:serviceTask>
+          <bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="A" />
+        </bpmn:subProcess>
+      </bpmn:adHocSubProcess>
+      <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" />
+      </bpmn:process></bpmn:definitions>"#;
+    let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+        .expect("parse")
+        .remove(0);
+    let leader = &parts[0];
+    leader
+        .propose(Command::DeployProcess(def), 2_000)
+        .await
+        .expect("deploy");
+    leader
+        .propose(Command::create_instance("p"), 2_001)
+        .await
+        .expect("create");
+    let instance_key = leader
+        .sm_engine()
+        .with(|j| j.engine().state().instances.keys().next().copied())
+        .await
+        .expect("the instance runs");
+    let item = leader
+        .propose_result(
+            Command::modify_instance(
+                instance_key,
+                vec![nanobpmn_engine_core::ActivateElementInstruction {
+                    element_id: "sub".into(),
+                    ..Default::default()
+                }],
+                Vec::new(),
+            ),
+            2_002,
+        )
+        .await
+        .expect("modify");
+    assert!(item.error.is_none(), "{:?}", item.error);
+    let idx = last_log_index(leader);
+    let mut seen = Vec::new();
+    for (p, rx) in parts.iter().zip(exports) {
+        assert!(applied_at_least(p, idx).await, "every replica applies");
+        let members = p
+            .sm_engine()
+            .with(move |j| {
+                j.engine().state().instances[&instance_key]
+                    .adhoc_instances
+                    .values()
+                    .map(|a| a.active.len())
+                    .sum::<usize>()
+            })
+            .await;
+        let events = rx.try_iter().flat_map(|b| b.events.to_vec()).collect();
+        seen.push((members == 2, events));
+    }
+    seen
+}
+
+/// #4801: a modification that activates an ad-hoc tool registers it with its
+/// container on every replica once the partition activated the capability, and
+/// on none while one member lacks it. The replicas journal the same events
+/// either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_modification_registers_an_adhoc_tool_only_once_every_member_can() {
+    use nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TERMINATED_TOOL_RELEASE;
+
+    use crate::raft_net::LocalCluster;
+    for mixed in [false, true] {
+        let cluster = LocalCluster::default();
+        let transport: Arc<dyn RaftTransport> = if mixed {
+            Arc::new(LacksFeature {
+                inner: cluster.clone(),
+                legacy: 2,
+                feature: FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
+            })
+        } else {
+            Arc::new(cluster.clone())
+        };
+        let (parts, exports) = latch_group(&cluster, transport).await;
+        parts[0]
+            .propose(Command::TriggerTimers { now: 1_000 }, 1_000)
+            .await
+            .expect("activation entry");
+        let seen = adhoc_tool_activated_by_modification(&parts, &exports).await;
+        for (id, (registered, events)) in seen.iter().enumerate() {
+            assert_eq!(*registered, !mixed, "node {id}, mixed: {mixed}");
+            assert!(!events.is_empty(), "node {id} exports its journal");
+            assert_eq!(events, &seen[0].1, "node {id} journals what node 0 does");
+        }
+        for p in parts {
+            p.raft.shutdown().await.ok();
+        }
+    }
+}
+
 /// #2700 mixed-version fence: an older replica ignores the replicated
 /// `caller` and journals no `CallerAttributed` record, so its entry
 /// digest chain would diverge from an upgraded replica's. While any group

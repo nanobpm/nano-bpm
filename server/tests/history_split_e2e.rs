@@ -1,9 +1,8 @@
 //! Real-process tests of separate history files (ADR 0075,
 //! <https://github.com/nanobpm/nano-bpm/issues/4593>): the server is started
 //! with `NANOBPMN_HISTORY_SPLIT`, killed, and started again, and the files are
-//! checked from outside.
+//! checked from outside. `.github/workflows/raft-windows.yml` runs them on NTFS.
 
-#![cfg(unix)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

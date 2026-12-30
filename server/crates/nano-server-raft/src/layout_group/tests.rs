@@ -4,6 +4,8 @@ use nano_server_runtime::cluster::ClusterSettings;
 
 use super::*;
 
+mod formation_model;
+
 fn settings(nodes: u32, observers: &[u32], member: u32) -> LayoutSettings {
     LayoutSettings {
         cluster_id: "cluster".into(),
@@ -36,7 +38,11 @@ pub(super) fn record(nodes: u32) -> Genesis {
 /// The members of one process. A member that is not in the map is down. Like a
 /// WebSocket link with the smallest size limit, it drops a larger message.
 #[derive(Default)]
-struct Wire(Mutex<BTreeMap<u32, Arc<LayoutGroup>>>);
+struct Wire(
+    Mutex<BTreeMap<u32, Arc<LayoutGroup>>>,
+    /// A request that reaches this member right after its next answer.
+    Mutex<Option<(u32, Value)>>,
+);
 
 struct From(Arc<Wire>);
 
@@ -54,14 +60,18 @@ impl LayoutTransport for From {
             if !fits(&request) {
                 return Err("the request is too large".into());
             }
-            tokio::time::timeout(timeout, group.handle(request))
+            let answer = tokio::time::timeout(timeout, group.handle(request))
                 .await
-                .map_err(|e| e.to_string())?
-                .and_then(|a| {
-                    fits(&a)
-                        .then_some(a)
-                        .ok_or("the answer is too large".into())
-                })
+                .map_err(|e| e.to_string())?;
+            let late = self.0.1.lock().unwrap().take_if(|(to, _)| *to == target);
+            if let Some((_, late)) = late {
+                group.handle(late).await?;
+            }
+            answer.and_then(|a| {
+                fits(&a)
+                    .then_some(a)
+                    .ok_or("the answer is too large".into())
+            })
         })
     }
 }
@@ -91,7 +101,13 @@ impl Cluster {
 
     fn start_with(&mut self, settings: LayoutSettings) {
         let member = settings.topology.node_id;
-        let group = self.open(settings);
+        self.open(settings);
+        self.run(member);
+    }
+
+    /// Lets an open member take its own steps.
+    fn run(&mut self, member: u32) {
+        let group = self.group(member);
         self.tasks
             .insert(member, tokio::spawn(async move { group.run().await }));
     }
@@ -124,6 +140,27 @@ impl Cluster {
 
     fn empty(&self, member: u32) {
         std::fs::remove_dir_all(self.root.path().join(member.to_string())).unwrap();
+    }
+
+    /// Stops `member`, empties its directory and opens it again, with a new
+    /// directory id.
+    async fn lose_disk(&mut self, member: u32) {
+        self.stop(member).await;
+        self.empty(member);
+        let mut emptied = settings(self.nodes, &self.observers, member);
+        emptied.directory_id = "emptied".into();
+        self.open(emptied);
+    }
+
+    /// The [`Hello`] that `member` sends now.
+    fn hello_of(&self, member: u32) -> Value {
+        to_wire(&LayoutRequest::Hello(self.group(member).hello())).unwrap()
+    }
+
+    /// Whether `member` has no part in the group: no Raft node and no layout.
+    fn is_out(&self, member: u32) -> bool {
+        let group = self.group(member);
+        group.raft.get().is_none() && group.store.layout().is_none()
     }
 
     fn group(&self, member: u32) -> Arc<LayoutGroup> {
@@ -343,6 +380,133 @@ async fn the_group_survives_restarts_and_an_emptied_member_stays_out() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert_eq!(c.group(1).store.layout(), before);
+}
+
+/// A member loses its disk while the group forms. If nobody else holds the
+/// record, a new one is made with the new directory. Otherwise the others form
+/// the group with the first record, and the emptied member stays out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_emptied_while_the_group_forms_never_makes_a_second_layout() {
+    // Who agreed to the record of member 0, and who is emptied then.
+    let cases: [(Option<u32>, u32); 3] = [(None, 0), (Some(1), 0), (Some(1), 1)];
+    let runs = cases.map(|(agreed, emptied)| async move {
+        let mut c = Cluster::new(3, &[]);
+        for m in 0..3 {
+            c.open(settings(3, &[], m));
+        }
+        c.group(0).step().await.unwrap_err();
+        let first = c.group(0).store.record().unwrap();
+        assert!((1..3).all(|m| c.group(m).store.record().is_none()));
+        if let Some(m) = agreed {
+            c.group(m).handle(c.hello_of(0)).await.unwrap();
+            assert_eq!(c.group(m).store.record().as_ref(), Some(&first));
+        }
+        c.lose_disk(emptied).await;
+        for m in 0..3 {
+            c.run(m);
+        }
+        let (members, record) = if agreed.is_some() {
+            let others: Vec<u32> = (0..3).filter(|&m| m != emptied).collect();
+            (others, first)
+        } else {
+            let mut second = first;
+            second.members[0].directory_id = "emptied".into();
+            (vec![0, 1, 2], second)
+        };
+        c.wait("the group is complete", |c| c.stored(&members))
+            .await;
+        for &m in &members {
+            assert_eq!(c.group(m).store.layout(), record.layout(), "member {m}");
+        }
+        if agreed.is_some() {
+            c.wait("the emptied member knows it is out", |c| {
+                c.group(emptied).status()["waitingFor"]
+                    .as_str()
+                    .is_some_and(|w| w.contains("another data directory"))
+            })
+            .await;
+            assert!(c.is_out(emptied));
+            assert!(c.group(emptied).store.record().is_none());
+        }
+    });
+    futures_util::future::join_all(runs).await;
+}
+
+/// Member 0 made a record, lost its disk and made another one, and only then the
+/// `Hello` with the first record arrives. Members 1 and 2 get the two in every
+/// order. One record is committed, by the members that agreed to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delayed_hello_never_commits_a_second_layout() {
+    let orders = [[false, false], [false, true], [true, false], [true, true]];
+    let runs = orders.map(|old_first| async move {
+        let mut c = Cluster::new(3, &[]);
+        for m in 0..3 {
+            c.open(settings(3, &[], m));
+        }
+        c.group(0).step().await.unwrap_err();
+        let old = (c.hello_of(0), c.group(0).store.record().unwrap());
+        c.lose_disk(0).await;
+        c.group(0).step().await.unwrap_err();
+        let new = (c.hello_of(0), c.group(0).store.record().unwrap());
+        assert_ne!(old.1, new.1);
+
+        let mut agreed = vec![new.1.clone()];
+        for (m, old_first) in (1..).zip(old_first) {
+            let (first, second) = if old_first {
+                (&old, &new)
+            } else {
+                (&new, &old)
+            };
+            for (hello, _) in [first, second] {
+                c.group(m).handle(hello.clone()).await.unwrap();
+            }
+            assert_eq!(c.group(m).store.record().as_ref(), Some(&first.1));
+            agreed.push(first.1.clone());
+        }
+        let committed = if old_first == [true, true] {
+            old.1
+        } else {
+            new.1
+        };
+        for m in 0..3 {
+            c.run(m);
+        }
+        let (members, out): (Vec<u32>, Vec<u32>) =
+            (0u32..3).partition(|&m| agreed[m as usize] == committed);
+        c.wait("the group is complete", |c| c.stored(&members))
+            .await;
+        for m in members {
+            assert_eq!(c.group(m).store.layout(), committed.layout(), "member {m}");
+        }
+        for m in out {
+            c.group(m).step().await.unwrap_err();
+            assert!(c.is_out(m), "member {m}");
+            assert_eq!(
+                c.group(m).store.record().as_ref(),
+                Some(&agreed[m as usize])
+            );
+        }
+    });
+    futures_util::future::join_all(runs).await;
+}
+
+/// Member 1 agrees to an old record right after it answered that it holds none.
+/// Member 0 must not make another record from that answer: while it waits for the
+/// others, the old one can be committed.
+#[tokio::test]
+async fn no_record_is_made_from_an_answer_that_is_out_of_date() {
+    let mut c = Cluster::new(3, &[]);
+    for m in 0..3 {
+        c.open(settings(3, &[], m));
+    }
+    c.group(0).step().await.unwrap_err();
+    let old = c.group(0).store.record();
+    let hello = c.hello_of(0);
+    c.lose_disk(0).await;
+    *c.wire.1.lock().unwrap() = Some((1, hello));
+    c.group(0).step().await.unwrap_err();
+    assert_eq!(c.group(1).store.record(), old);
+    assert_eq!(c.group(0).store.record(), None);
 }
 
 /// Adoption: no layout is made while a member has other settings, because the

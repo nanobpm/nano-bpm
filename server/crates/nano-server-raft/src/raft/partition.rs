@@ -1684,8 +1684,8 @@ impl RaftPartition {
     }
 
     /// TEST-ONLY (#4684): whether the durable log is fenced against writes.
-    #[cfg(test)]
-    pub(super) fn log_is_closed(&self) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn log_is_closed(&self) -> bool {
         self.log_flusher.as_ref().is_some_and(|f| f.is_stopped())
     }
 

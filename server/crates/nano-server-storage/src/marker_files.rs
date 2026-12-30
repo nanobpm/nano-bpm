@@ -109,8 +109,14 @@ pub mod faults {
         SyncFile,
         /// [`super::write_atomic`]: the rename lands, the directory sync fails.
         SyncAfterRename,
+        /// [`crate::basecopy_transfer::write_atomic_proven`] and its siblings: the
+        /// temp file is written and synced, the rename does not happen.
+        Rename,
         /// [`super::remove_file_if_present`]: the file cannot be removed.
         Remove,
+        /// [`super::remove_file_durably`]: the file is removed, the directory
+        /// sync fails.
+        SyncAfterRemove,
     }
 
     static ARMED: std::sync::Mutex<Vec<(PathBuf, Op)>> = std::sync::Mutex::new(Vec::new());
@@ -155,7 +161,7 @@ pub mod faults {
         }
     }
 
-    pub(super) fn check(path: &Path, op: Op) -> std::io::Result<()> {
+    pub(crate) fn check(path: &Path, op: Op) -> std::io::Result<()> {
         if armed().iter().any(|(p, o)| p == path && *o == op) {
             return Err(std::io::Error::other(format!(
                 "injected {op:?} fault on {}",
@@ -190,6 +196,15 @@ pub fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Removes `path` if present, then syncs its directory. Always syncs, so a
+/// retry after a removal whose sync failed runs the barrier again.
+pub fn remove_file_durably(path: &Path) -> std::io::Result<()> {
+    remove_file_if_present(path)?;
+    #[cfg(any(test, feature = "test-hooks"))]
+    faults::check(path, faults::Op::SyncAfterRemove)?;
+    sync_marker_parent_dir(path.parent())
 }
 
 #[cfg(test)]

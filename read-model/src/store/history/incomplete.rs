@@ -147,7 +147,7 @@ pub(super) fn open(path: &Path) -> Result<Option<Connection>, HistoryError> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    conn.pragma_update(None, "synchronous", sqlite::DURABLE)?;
+    conn.pragma_update(None, "synchronous", sqlite::durable())?;
     Ok(Some(conn))
 }
 
