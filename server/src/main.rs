@@ -29914,22 +29914,25 @@ impl ServerImpl {
     /// promoted observer serves the partitions it leads through it
     /// ([`node_may_serve_led_partition`]).
     fn led_partitions(&self) -> Vec<u64> {
-        let topology = self.engine.topology();
-        let node_id = topology.node_id as u64;
-        (0..topology.num_partitions)
-            .filter(|&p| {
-                self.raft.get(p).is_some_and(|part| {
-                    // A staged observer lineage (#3590) is not served yet.
-                    !part.proposals_held()
-                        && part.raft.metrics().borrow().current_leader == Some(node_id)
-                        && node_may_serve_led_partition(
-                            topology.is_local_observer(),
-                            self.current_app_epoch(p),
-                            self.observer_lineage_staged(p),
-                        )
-                })
-            })
+        (0..self.engine.topology().num_partitions)
+            .filter(|&p| self.serves_led_partition(p))
             .collect()
+    }
+
+    /// Whether this node leads `p` and serves it: the member of
+    /// [`Self::led_partitions`]. The topology names no other leader (#4888).
+    fn serves_led_partition(&self, p: u64) -> bool {
+        let topology = self.engine.topology();
+        self.raft.get(p).is_some_and(|part| {
+            // A staged observer lineage (#3590) is not served yet.
+            !part.proposals_held()
+                && part.raft.metrics().borrow().current_leader == Some(u64::from(topology.node_id))
+                && node_may_serve_led_partition(
+                    topology.is_local_observer(),
+                    self.current_app_epoch(p),
+                    self.observer_lineage_staged(p),
+                )
+        })
     }
 
     /// The one guard every AUTOMATIC leadership path checks (#3590): whether

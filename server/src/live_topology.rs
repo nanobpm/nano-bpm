@@ -39,7 +39,7 @@ const QUORUM_ACK_TTL: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReplicaStatus {
-    /// It leads the partition, with a quorum.
+    /// It leads the partition, with a quorum, and serves it.
     #[serde(default)]
     leads: bool,
     /// It takes part in the partition: its Raft member is installed.
@@ -204,8 +204,10 @@ impl ServerImpl {
                 let running = metrics.running_state.is_ok()
                     && metrics.state != openraft::ServerState::Shutdown;
                 let claims = metrics.state == openraft::ServerState::Leader;
+                // A promotion that can still be undone does not lead yet.
                 let leads = leads_with_quorum(&metrics, me)
-                    && !self.lineage_forming(p)
+                    && self.serves_led_partition(p)
+                    && !self.lineage_unpublished(p)
                     && !self.promotion_adoption_pending(p);
                 let status = ReplicaStatus {
                     leads,

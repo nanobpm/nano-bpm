@@ -5879,6 +5879,77 @@ async fn a_rollback_never_destroys_a_receiver_installed_while_it_waited() {
     assert!(observer.promotion_epoch_is(0, 2 * ours, 1));
 }
 
+/// #4888: the topology names a leader only once it serves. While a manual
+/// promotion builds a later partition, the earlier ones already lead their
+/// fresh logs but refuse every write and can still be rolled back; the same
+/// holds for any other member whose proposals are held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_topology_reports_a_promoted_leader_only_once_it_serves() {
+    async fn reported(node: &ServerImpl, p: u64) -> (String, String) {
+        use apis::cluster::GetTopologyResponse as Resp;
+        let Ok(Resp::Status200_ObtainsTheCurrentTopologyOfTheClusterTheGatewayIsPartOf(t)) =
+            node.get_topology_impl().await
+        else {
+            panic!("expected 200 topology");
+        };
+        t.brokers
+            .iter()
+            .find(|b| b.node_id == OBSERVER as i32)
+            .and_then(|b| b.partitions.iter().find(|x| x.partition_id == p as i32 + 1))
+            .map(|x| (x.role.clone(), x.health.clone()))
+            .expect("the observer lists every partition")
+    }
+    let view = |role: &str, health: &str| (role.to_string(), health.to_string());
+
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    kill_every_voter(&nodes).await;
+
+    let held = observer.partition_rebuild_lock(2).lock_owned().await;
+    let promoting = {
+        let observer = observer.clone();
+        tokio::spawn(async move { observer.promote_observer(1).await })
+    };
+    assert!(
+        eventually(|| observer.observer_lineage_staged(2)).await,
+        "partitions 0 and 1 are staged, partition 2 is building"
+    );
+    for p in 0..2u64 {
+        assert!(observer.i_lead_raft(p), "p{p} leads its fresh log");
+        assert_eq!(
+            reported(observer, p).await,
+            view("follower", "unhealthy"),
+            "p{p} is staged, not published"
+        );
+    }
+    drop(held);
+    promoting
+        .await
+        .expect("the promotion task does not panic")
+        .expect("promoted");
+    for p in 0..3u64 {
+        assert_eq!(
+            reported(observer, p).await,
+            view("leader", "healthy"),
+            "p{p} is published"
+        );
+    }
+
+    let part = observer.raft_registry().get(0).expect("promoted p0");
+    part.hold_proposals();
+    assert_eq!(
+        reported(observer, 0).await,
+        view("follower", "unhealthy"),
+        "a leader that refuses every write"
+    );
+    part.release_proposals();
+    assert_eq!(reported(observer, 0).await, view("leader", "healthy"));
+}
+
 /// What happens to partition 0, already staged, while partition 2 builds.
 #[derive(Clone, Copy, PartialEq)]
 enum StagedInterference {
