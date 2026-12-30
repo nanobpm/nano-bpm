@@ -604,7 +604,7 @@ fn terminating_the_last_child_terminates_the_flow_scopes() {
     assert_eq!(activated(&events, "oe"), 0);
     assert_eq!(activated(&events, "e"), 0);
     assert!(events.iter().any(
-        |e| matches!(e, Event::ProcessInstanceTerminated { instance_key } if *instance_key == inst)
+        |e| matches!(e, Event::ProcessInstanceTerminated { instance_key, .. } if *instance_key == inst)
     ));
     assert!(engine.instance(inst).unwrap().active.is_empty());
 }

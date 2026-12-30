@@ -1544,7 +1544,10 @@ fn cancel_terminates_instance_and_cancels_its_job() {
         canceled_at: 0,
         deadline: None,
     }));
-    assert!(events.contains(&Event::ProcessInstanceTerminated { instance_key }));
+    assert!(events.contains(&Event::ProcessInstanceTerminated {
+        instance_key,
+        terminated_at: 0
+    }));
     assert!(!events
         .iter()
         .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. })));
