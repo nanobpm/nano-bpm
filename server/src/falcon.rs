@@ -1525,10 +1525,14 @@ async fn reader_loop(
                     },
                 };
                 // #4020: every queue in front of the engine bounds the wait
-                // of a client's inbound command.
-                nano_server_raft::caller::ingress_as(
+                // of a client's inbound command. #4575: a peer can also mark a
+                // frame as the continuation of an accepted request, which only
+                // exempts it from strict enforcement, never from shedding.
+                let continuation = frame_is_internal_work(channel, &text, &frame);
+                nano_server_raft::caller::forwarded(
                     caller,
                     client,
+                    continuation,
                     handle_client_frame(server, registry, conn, default_worker, frame, channel),
                 )
                 .await;
@@ -1861,6 +1865,19 @@ async fn handle_client_frame_body(
         ClientFrame::HandoffFailed { .. } => "handoff_failed",
     };
     crate::metrics::record_stream_frame(frame_type);
+    #[cfg(test)]
+    if let Some(probe) = server
+        .frame_work_kind_for_test
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        let _ = probe.send((
+            frame_type,
+            nano_server_storage::caller_scope::is_client_command(),
+            nano_server_storage::caller_scope::is_continuation(),
+        ));
+    }
 
     match frame {
         ClientFrame::Subscribe {
@@ -3024,10 +3041,11 @@ async fn handle_client_frame_body(
                     applied,
                     failed: local_failed,
                     rejected,
+                    late,
                 } = server
                     .broadcast_signal_local(
-                        signal_name,
-                        to_engine_vars(variables),
+                        signal_name.clone(),
+                        to_engine_vars(variables.clone()),
                         only_partitions,
                         operation_reference,
                         signal_key,
@@ -3036,6 +3054,16 @@ async fn handle_client_frame_body(
                 let signal_key = signal_key.or_else(|| crate::signal_key_of(&events));
                 // Correlation may have advanced a token onto a service task.
                 server.signal_jobs_available();
+                if !late.is_empty() {
+                    server.continue_peer_signal_broadcast(
+                        signal_name,
+                        variables,
+                        operation_reference,
+                        signal_key,
+                        !applied.is_empty(),
+                        late,
+                    );
+                }
                 conn.send(ServerFrame::CommandResult {
                     corr,
                     // A failed local apply is ambiguous: never a 200 (see
@@ -4514,7 +4542,38 @@ pub(crate) fn strict_admits_on(
     }
     let operator =
         matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_operator(text);
-    operator || strict_admits(server, frame)
+    // #4575: the continuation of a request this cluster already accepted
+    // (marked `internalWork` by a peer on `/cluster`) is not a new client
+    // write. `internalOrigin` only stops shedding and earns nothing here.
+    operator || frame_is_internal_work(channel, text, frame) || strict_admits(server, frame)
+}
+
+/// Whether a frame received on `channel` runs as the continuation of an
+/// accepted request, exempt from strict enforcement (#4575): only
+/// a peer on the authenticated cluster channel can mark it
+/// ([`nano_falcon_protocol::INTERNAL_WORK_MEMBER`]); a client never can.
+///
+/// A Raft frame never carries the mark (`encode_forwarded_work` never marks
+/// one), so it is answered without parsing the text again: replication RPCs
+/// pay no extra JSON parse.
+pub(crate) fn frame_is_internal_work(channel: Channel, text: &str, frame: &ClientFrame) -> bool {
+    frame_is_internal_work_with(
+        channel,
+        text,
+        frame,
+        nano_falcon_protocol::decode_frame_internal_work,
+    )
+}
+
+/// [`frame_is_internal_work`] with the text probe injected, so a test can
+/// prove the probe is never called for a frame that cannot carry the mark.
+pub(crate) fn frame_is_internal_work_with(
+    channel: Channel,
+    text: &str,
+    frame: &ClientFrame,
+    probe: impl FnOnce(&str) -> bool,
+) -> bool {
+    matches!(channel, Channel::Cluster) && !matches!(frame, ClientFrame::Raft { .. }) && probe(text)
 }
 
 /// Refuses a frame before it runs, handing back a create's submission credit
