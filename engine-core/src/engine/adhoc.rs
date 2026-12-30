@@ -4226,6 +4226,19 @@ impl Engine {
                 cancel,
                 reported_cancelled,
             );
+            // The parent refused the result, so the container stays, without
+            // the tools it just cancelled: still in its active set, they would
+            // hold it open for good once the incident is resolved (#4768).
+            let refused = !more
+                .iter()
+                .any(|e| matches!(e, Event::AdHocToolCompleted { .. }));
+            if cancel
+                && refused
+                && !end_listeners_done
+                && self.adhoc_completion_wait_active(instance_key, container_key)
+            {
+                events.extend(self.adhoc_remaining_cancelled(instance_key, container_key, &active));
+            }
             events.extend(more);
             return (events, followups);
         }
