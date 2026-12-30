@@ -1635,7 +1635,9 @@ impl ServerImpl {
     /// A soft lock is ended in memory only: no other replica has it, so a
     /// replicated change would be refused by them and diverge the group. A
     /// durable lock is ended through the log. The activation guard is held from
-    /// the comparison to the apply, so no activation can come in between.
+    /// the comparison to the apply, so this node cannot activate the job in
+    /// between; the proposal is refused outside the leadership term of the
+    /// comparison, so no other leader can have done so either.
     pub(crate) async fn release_job_activation_local(
         &self,
         job_key: Key,
@@ -1684,10 +1686,15 @@ impl ServerImpl {
         // A new leader may not have applied its predecessor's last entries. One of
         // them may be this very activation, or a later one: only the state after
         // them decides.
-        tokio::time::timeout(crate::falcon::job_ack_timeout(), part.ensure_linearizable())
-            .await
-            .map_err(|_| (503, "The partition's log did not catch up in time.".into()))?
-            .map_err(|e| (503, e))?;
+        // The read index is never older than this leadership's first entry, so its
+        // term is the one this node leads in.
+        let term =
+            tokio::time::timeout(crate::falcon::job_ack_timeout(), part.ensure_linearizable())
+                .await
+                .map_err(|_| (503, "The partition's log did not catch up in time.".into()))?
+                .map_err(|e| (503, e))?
+                .map(|read_index| read_index.leader_id.term)
+                .ok_or_else(not_led)?;
         match self
             .end_soft_hold(&handle, p, job_key, &activation, deadline)
             .await
@@ -1696,9 +1703,14 @@ impl ServerImpl {
             ActivationHold::Soft => return Ok(true),
             ActivationHold::Durable => {}
         }
+        #[cfg(test)]
+        if let Ok(park) = BEFORE_LOCK_END.try_with(Clone::clone) {
+            park.reached.notify_one();
+            park.resume.notified().await;
+        }
         // Awaited to its end under the guard, like `activate_on_raft`.
         let applied = part
-            .propose_result(end_lock, now_millis())
+            .propose_result_in_term(end_lock, now_millis(), term)
             .await
             .map_err(|e| (503, e.to_string()))?;
         match applied.error {
@@ -2297,6 +2309,19 @@ fn job_type_equality(filter: &Option<models::StringFilterProperty>) -> Option<St
         Some(models::StringFilterProperty::AdvancedStringFilter(a)) => a.dollar_eq.clone(),
         None => None,
     }
+}
+
+/// Parks a release between its last comparison and its proposal (#4902).
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct ReleasePark {
+    pub(crate) reached: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) resume: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BEFORE_LOCK_END: ReleasePark;
 }
 
 #[cfg(test)]

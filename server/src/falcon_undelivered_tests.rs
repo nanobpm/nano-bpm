@@ -488,6 +488,86 @@ async fn a_release_waits_for_a_committed_activation_that_is_not_applied_yet() {
     );
 }
 
+/// This node compares the activation, loses its leadership, and leads again
+/// before it proposes the end of the lock. Meanwhile another leader gave the job
+/// to the next worker. Neither activation has a lease token, so nothing in the
+/// command itself protects the later one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_compared_in_an_earlier_term_never_ends_a_later_activation() {
+    let (server, key) = raft_node_with_a_job().await;
+    let part = server.raft.get(0).expect("hosted");
+    let activate = |worker: &str, now: u64| Command::ActivateJobsByKey {
+        job_keys: vec![key],
+        worker: worker.into(),
+        timeout: LOCK_MS,
+        now,
+        fetch_variables: Vec::new(),
+        with_lease: false,
+    };
+    let identity = |worker: &str, activated_at: u64| nanobpmn_engine_core::ActivationIdentity {
+        worker: worker.into(),
+        activated_at,
+        lease_token: None,
+    };
+    let commit = async |command: Command, now: u64| {
+        let applied = part.propose_result(command, now).await.expect("committed");
+        assert_eq!(applied.error, None);
+    };
+    let granted = now_millis();
+    commit(activate("gone", granted), granted).await;
+
+    let park = crate::rest::ReleasePark::default();
+    let release = tokio::spawn(crate::rest::BEFORE_LOCK_END.scope(park.clone(), {
+        let server = server.clone();
+        let stale = identity("gone", granted);
+        async move {
+            server
+                .release_job_activation(key, stale, granted + LOCK_MS)
+                .await
+        }
+    }));
+    park.reached.notified().await;
+
+    let compared_in = part.raft.metrics().borrow().current_term;
+    part.raft.trigger().elect().await.expect("a new election");
+    part.raft
+        .wait(Some(Duration::from_secs(10)))
+        .metrics(
+            |m| m.current_term > compared_in && m.state == openraft::ServerState::Leader,
+            "leads again in a later term",
+        )
+        .await
+        .expect("re-elected");
+    // Written to the log as the other leader would have: the release holds this
+    // node's activation guard.
+    let expired = granted + LOCK_MS + 1;
+    commit(Command::ExpireJobs { now: expired }, expired).await;
+    commit(activate("next", expired), expired).await;
+    assert_eq!(lock_deadline(&server, key).await, Some(expired + LOCK_MS));
+
+    park.resume.notify_one();
+    let outcome = release.await.expect("the release ends");
+    assert_eq!(
+        lock_deadline(&server, key).await,
+        Some(expired + LOCK_MS),
+        "the later activation keeps its whole lock"
+    );
+    assert_eq!(outcome.map_err(|(status, _)| status), Err(503));
+
+    // Compared in the current term, a release does end the lock.
+    assert_eq!(
+        server
+            .release_job_activation(key, identity("next", expired), expired + LOCK_MS)
+            .await,
+        Ok(true)
+    );
+    assert!(
+        lock_deadline(&server, key)
+            .await
+            .is_none_or(|deadline| deadline < expired + LOCK_MS)
+    );
+}
+
 /// After a takeover the new leader knows a soft lease from its predecessor's
 /// digest only. A release ends it whether or not it was recovered yet, and the
 /// next tick must not recover it again.

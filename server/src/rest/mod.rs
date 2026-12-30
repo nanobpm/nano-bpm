@@ -6,10 +6,11 @@
 
 mod incidents;
 mod jobs;
-
 #[cfg(test)]
 pub(crate) use incidents::java_string_hash;
 pub(crate) use jobs::JobChanges;
+#[cfg(test)]
+pub(crate) use jobs::{BEFORE_LOCK_END, ReleasePark};
 
 #[cfg(test)]
 mod tests;

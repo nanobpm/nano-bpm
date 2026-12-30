@@ -1521,7 +1521,22 @@ impl RaftPartition {
         caller: Option<nanobpmn_engine_core::CallerClaims>,
     ) -> Result<ReplicatedItem, ProposeError> {
         self.batcher
-            .submit(command, now, operation_reference, caller)
+            .submit(command, now, operation_reference, caller, None)
+            .await
+    }
+
+    /// [`propose_result`](Self::propose_result) for a command decided on state
+    /// read in leadership term `term` (#4902). Refused with the retryable
+    /// [`ProposeError::Leader`] once that term ended, even when this node leads
+    /// again: another leader may have changed the state in between.
+    pub async fn propose_result_in_term(
+        &self,
+        command: Command,
+        now: u64,
+        term: u64,
+    ) -> Result<ReplicatedItem, ProposeError> {
+        self.batcher
+            .submit(command, now, None, crate::caller::current(), Some(term))
             .await
     }
 
