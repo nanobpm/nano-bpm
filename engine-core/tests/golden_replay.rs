@@ -151,7 +151,7 @@ fn archived_format_journals_remain_replayable_after_version_bumps() {
             .iter()
             .filter_map(|e| match e {
                 Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } => Some(*instance_key),
+                | Event::ProcessInstanceTerminated { instance_key, .. } => Some(*instance_key),
                 _ => None,
             })
             .collect();
@@ -167,7 +167,7 @@ fn archived_format_journals_remain_replayable_after_version_bumps() {
             let mut epoch = 0u64;
             for event in &journal {
                 if let Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } = event
+                | Event::ProcessInstanceTerminated { instance_key, .. } = event
                 {
                     epoch += 1;
                     terminal_epoch_by_instance.insert(*instance_key, epoch);

@@ -5,8 +5,7 @@
 // Each harness includes this module and uses a subset of it.
 #![allow(dead_code, reason = "shared test support; each harness uses a subset")]
 
-use std::fs::File;
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -14,36 +13,38 @@ use std::time::Duration;
 /// port 0 and no outgoing connection is ever given one of these ports.
 pub const LEASED: std::ops::Range<u16> = 20_000..30_000;
 
-/// The lock files of this process's leases, held until it exits.
-static LEASES: Mutex<Vec<File>> = Mutex::new(Vec::new());
+/// This process's leases, held until it exits.
+static LEASES: Mutex<Vec<UdpSocket>> = Mutex::new(Vec::new());
 
 /// How long [`lease`] waits for the refusal of a port nothing listens on.
 /// Windows repeats a refused connect for about two seconds before it reports it.
 const REFUSAL: Duration = Duration::from_millis(if cfg!(windows) { 5_000 } else { 200 });
 
 /// Takes `port` for this process if nothing uses it, or returns `None`. The
-/// lease ends when the file is dropped. Every allocator here goes through this,
-/// so their ranges may overlap: test processes that share a temp directory
-/// exclude each other with a lock file per port.
-pub fn lease(port: u16) -> Option<File> {
-    let dir = std::env::temp_dir().join("nanobpmn-test-ports");
-    std::fs::create_dir_all(&dir).unwrap();
-    let lease = File::create(dir.join(format!("{port}.lock"))).ok()?;
-    lease.try_lock().ok()?;
-    // A listener answers (or stalls) a connect; a socket bound but not listening only
-    // fails a trial `bind`. std opens sockets close-on-exec, so a server
-    // another thread spawns meanwhile does not keep the probe open.
+/// lease ends when the socket is dropped. Every allocator here goes through
+/// this, so their ranges may overlap.
+///
+/// The lease is the UDP port of the same number: a server binds only the TCP
+/// port, so it is not in its way. The kernel gives it to one process at a time,
+/// whatever temp directory that process uses (#4929), and takes it back when
+/// the process ends.
+pub fn lease(port: u16) -> Option<UdpSocket> {
+    let lease = UdpSocket::bind(("127.0.0.1", port)).ok()?;
+    // A socket that is bound but does not listen only fails a trial `bind`.
+    // port-owner: the lease. This only checks that the port is free.
+    drop(TcpListener::bind(("127.0.0.1", port)).ok()?);
+    // A listener answers (or stalls) a connect. This check comes last, because
+    // the trial listener can still be open: macOS cannot open a socket
+    // close-on-exec, so a server another thread spawned meanwhile may have
+    // inherited it, and would hold the port for as long as it runs (#4929).
     // Bounded: a listener with a full accept backlog never answers, so an
     // unbounded connect would wait for the OS TCP timeout while the caller
     // holds `LEASES`. Only a prompt refusal proves nothing listens.
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     match TcpStream::connect_timeout(&addr, REFUSAL) {
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
-        _ => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Some(lease),
+        _ => None,
     }
-    // port-owner: the lease. This only checks that the port is free.
-    drop(TcpListener::bind(("127.0.0.1", port)).ok()?);
-    Some(lease)
 }
 
 /// Reserves `N` distinct free ports for as long as this process lives, also

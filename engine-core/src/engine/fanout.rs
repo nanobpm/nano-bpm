@@ -1330,7 +1330,7 @@ impl Engine {
                 }
             }
             Event::ProcessInstanceCompleted { instance_key }
-            | Event::ProcessInstanceTerminated { instance_key } => {
+            | Event::ProcessInstanceTerminated { instance_key, .. } => {
                 if let Some(instance) = self.state.instances.get(instance_key) {
                     for agent in instance.agent_instances.values() {
                         if !agent.status.is_active() {
@@ -1475,10 +1475,25 @@ impl Engine {
     /// records: a live called instance's teardown, nested in its call
     /// activity's, is already charged by `call_teardown_bytes_capped`
     /// (#3612 review).
-    fn scope_members_teardown_bytes(&self, instance_key: Key, members: &[Key]) -> u64 {
+    pub(super) fn scope_members_teardown_bytes(&self, instance_key: Key, members: &[Key]) -> u64 {
         let mut events = self.element_teardown_events(instance_key, members, None);
         events.retain(|e| e.instance_key().is_none_or(|k| k == instance_key));
-        journal_bytes(&events)
+        self.scope_teardown_bytes(&events)
+    }
+
+    /// The journal bytes a scope teardown's planners charge for `events`:
+    /// what [`Self::emit`] writes for them ([`Self::emission_bytes`], the
+    /// lifecycle instants included) once those instants are recorded (#4906).
+    /// Until the partition activated them, the raw records' bytes, as the
+    /// previous release sizes them: the estimate decides where a chunk ends,
+    /// so replicas on both releases must agree on it.
+    fn scope_teardown_bytes(&self, events: &[Event]) -> u64 {
+        if !self.records_element_instants() {
+            return journal_bytes(events);
+        }
+        events.iter().fold(0u64, |total, event| {
+            total.saturating_add(self.emission_bytes(event))
+        })
     }
 
     /// Halts `scope_eik` of `instance_key` for an interrupting signal
@@ -1747,10 +1762,9 @@ impl Engine {
         }
         let leaves = listed.unwrap_or_else(|| self.chunkable_scope_members(instance_key, &members));
         let teardowns = self.scope_teardown_prefix(instance_key, &leaves, clears_compensation);
-        // Charge what `emit` actually journals (#3559 review): it stamps
-        // terminal deadlines and settles a canceled job's agent history, so
-        // the pre-emit estimate only decides whether the next member is
-        // tried; the bytes spent are measured off the log.
+        // Charge what `emit` actually journals (#3559 review): the pre-emit
+        // estimate (`scope_teardown_bytes`) only decides whether the next
+        // member is tried; the bytes spent are measured off the log.
         let mut spent = 0u64;
         let mut taken = 0usize;
         for (estimate, events) in teardowns {
@@ -1779,7 +1793,7 @@ impl Engine {
     /// boundary), each member also drops the compensation state scoped to
     /// it: once it is gone, the trigger's scope-wide cleanup can no longer
     /// see it.
-    fn scope_teardown_prefix(
+    pub(super) fn scope_teardown_prefix(
         &self,
         instance_key: Key,
         members: &[Key],
@@ -1802,7 +1816,7 @@ impl Engine {
                 // nested inside it.
                 self.push_scoped_compensation_cleared(&mut events, instance_key, *member, &[]);
             }
-            let bytes = journal_bytes(&events);
+            let bytes = self.scope_teardown_bytes(&events);
             let fits = fanout_budget::scope_teardown_member_fits(
                 spent,
                 bytes,
@@ -2069,7 +2083,13 @@ impl Engine {
                 return self.record_cancel_continuation_as(log, instance_key, true);
             }
             self.clear_fanout(log, instance_key);
-            self.emit(log, Event::ProcessInstanceTerminated { instance_key });
+            self.emit(
+                log,
+                Event::ProcessInstanceTerminated {
+                    instance_key,
+                    terminated_at: 0,
+                },
+            );
             return;
         }
         let mut phase = 0;
@@ -2109,7 +2129,13 @@ impl Engine {
         // Every chain is started: terminate now, or let the last running
         // chain to drain terminate the instance.
         if !self.canceling_chain_running(instance_key) {
-            self.emit(log, Event::ProcessInstanceTerminated { instance_key });
+            self.emit(
+                log,
+                Event::ProcessInstanceTerminated {
+                    instance_key,
+                    terminated_at: 0,
+                },
+            );
         }
     }
 
@@ -2126,9 +2152,12 @@ impl Engine {
             partition: self.partition_id,
             key: instance_key,
         };
-        let mut cost = self.emission_bytes(&clear).saturating_add(
-            self.emission_bytes(&Event::ProcessInstanceTerminated { instance_key }),
-        );
+        let mut cost = self
+            .emission_bytes(&clear)
+            .saturating_add(self.emission_bytes(&Event::ProcessInstanceTerminated {
+                instance_key,
+                terminated_at: 0,
+            }));
         // r4980592912: the lock release may append a `DeferredStartDrain`
         // continuation for the released queue; reserve it here.
         if let Some(holder) = self.state.message_start_lock_holders.get(&instance_key) {
@@ -2720,6 +2749,7 @@ impl Engine {
             .chain(user_tasks)
             .chain(std::iter::once(Event::ProcessInstanceTerminated {
                 instance_key: child,
+                terminated_at: 0,
             }))
     }
 
@@ -2941,7 +2971,13 @@ impl Engine {
         if canceling_starts.is_empty() {
             // No canceling listeners: terminate synchronously, exactly as
             // the pre-task-listener engine did (byte-identical).
-            self.emit(log, Event::ProcessInstanceTerminated { instance_key });
+            self.emit(
+                log,
+                Event::ProcessInstanceTerminated {
+                    instance_key,
+                    terminated_at: 0,
+                },
+            );
         } else {
             self.emit(log, Event::ProcessInstanceTerminating { instance_key });
             self.start_canceling_chains(log, instance_key, canceling_starts);

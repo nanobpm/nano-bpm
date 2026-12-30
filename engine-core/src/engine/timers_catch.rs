@@ -1535,6 +1535,7 @@ impl Engine {
             instance_key,
             element_instance_key: eik,
             element_id: eid,
+            ended_at: 0,
         });
         events
     }
