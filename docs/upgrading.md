@@ -24,6 +24,7 @@ Each change that needs operator action has its own page under
 [`docs/upgrading/`](upgrading/), so parallel changes do not collide in one
 file. Add a new page there and link it here, newest first.
 
+- [`leader-durable`: a former leader can wait for the leader's upgrade (#4880)](upgrading/leader-durable-hand-off-rejoin.md)
 - [Ad-hoc sub-processes run their `end` listeners when they cancel remaining instances (#4853)](upgrading/adhoc-cancelled-end-listeners.md)
 - [Listener jobs can no longer throw a BPMN error (#4839)](upgrading/listener-job-errors.md)
 - [Cluster version 27: event sub-processes directly inside an ad-hoc sub-process (#4717)](upgrading/cluster-version-27.md)
