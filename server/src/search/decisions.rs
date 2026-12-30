@@ -180,9 +180,10 @@ impl ServerImpl {
                 response: query::page_response::<u64>(0, None, None),
             });
         };
-        let opts = ReadOptions {
+        let mut opts = ReadOptions {
             budget: RowBudget(DECISION_ROW_BUDGET),
             explain: false,
+            split: None,
         };
         // Engine keys are `u64` stored as `i64`: keep the bit pattern.
         let cursor = after.map(|k| layer::Cursor {
@@ -209,7 +210,7 @@ impl ServerImpl {
                 Ok((page, _)) if page.items.is_empty() => {
                     return LayerRead::BadCursor(query::InvalidCursor { field: "after" });
                 }
-                Ok(_) => {}
+                Ok((_, cost)) => opts.charge(&cost),
                 Err(_) => return LayerRead::Failed,
             }
         }
@@ -499,9 +500,10 @@ impl ServerImpl {
                 query::page_response::<(u64, u64)>(0, None, None),
             );
         };
-        let opts = ReadOptions {
+        let mut opts = ReadOptions {
             budget: RowBudget(DECISION_ROW_BUDGET),
             explain: false,
+            split: None,
         };
         let started = std::time::Instant::now();
         // The cursor's resolution, its validation and the page's keys and
@@ -531,7 +533,7 @@ impl ServerImpl {
                         direction: layer::PageDirection::After,
                         limit: 1,
                     };
-                    let (hit, _) = layer::select_page(
+                    let (hit, cost) = layer::select_page(
                         conn,
                         &DECISION_INSTANCES,
                         &spec,
@@ -539,6 +541,7 @@ impl ServerImpl {
                         |_, _, _| Ok(true),
                         |_, keys| Ok(keys.to_vec()),
                     )?;
+                    opts.charge(&cost);
                     if hit.items.is_empty() {
                         return Ok(None);
                     }

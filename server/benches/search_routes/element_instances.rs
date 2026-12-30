@@ -14,7 +14,12 @@ use super::{PAGE, ProbeOutcome, SEARCH_BUDGET_MS, SearchRoute, fixture_keys, out
 /// keyset key walk, then one primary-key read per returned row.
 fn search_page(s: &ReadStore) -> ProbeOutcome {
     let Ok((counted, _, _)) = s.with_read_conn(|conn| {
-        ei_q::count_capped(conn, &QuerySpec::default(), ei_q::COUNT_SCAN_CAP)
+        ei_q::count_capped(
+            conn,
+            &QuerySpec::default(),
+            ei_q::COUNT_SCAN_CAP,
+            &mut nanobpmn_read_model::query::Allowance::for_rows(ei_q::COUNT_SCAN_CAP),
+        )
     }) else {
         return ProbeOutcome::default();
     };
@@ -25,6 +30,7 @@ fn search_page(s: &ReadStore) -> ProbeOutcome {
     let opts = ReadOptions {
         budget: RowBudget(50_000),
         explain: false,
+        split: None,
     };
     let mut residual = |_: &rq::rusqlite::Connection, _: i64, _: &[rq::Predicate]| Ok(true);
     let Ok((page, stats)) = s.select_keys(&ei_q::ELEMENT_INSTANCES, &spec, opts, &mut residual)

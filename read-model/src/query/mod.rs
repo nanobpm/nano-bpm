@@ -41,10 +41,10 @@ pub use field::{
     PrefixGuard, ResourceDecl, Value,
 };
 pub use read::{
-    Page, QueryStats, RESIDUAL_BATCH, RESIDUAL_CHUNK, ReadOptions, RowBudget, count_matching,
-    count_matching_capped, count_matching_capped_stats, count_matching_capped_steps,
-    cursor_sort_values, explain, merge_key_pages, merge_key_pages_sourced, select_page,
-    select_page_batched,
+    Allowance, Page, QueryStats, RESIDUAL_BATCH, RESIDUAL_CHUNK, ReadOptions, RowBudget,
+    count_matching, count_matching_capped, count_matching_capped_stats,
+    count_matching_capped_steps, count_matching_capped_within, cursor_sort_values, explain,
+    merge_key_pages, merge_key_pages_sourced, select_page, select_page_batched,
 };
 /// The SQL driver the layer speaks, re-exported so family code and tests in
 /// downstream crates use the same `rusqlite` the store links.

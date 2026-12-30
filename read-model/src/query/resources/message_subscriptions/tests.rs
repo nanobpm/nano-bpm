@@ -1342,25 +1342,28 @@ fn open_ordered_halves_follow_an_index_without_sorting() {
                     for ascending in [true, false] {
                         let mut clauses: Vec<String> =
                             filter.iter().map(|s| (*s).to_owned()).collect();
-                        clauses.extend(signed_half_clauses(OPEN, negative));
-                        let sql = subscription_range_sql(
-                            OPEN,
-                            MESSAGE_SUBSCRIPTION_COLS,
-                            &clauses,
-                            ascending,
-                            None,
-                        );
-                        let mut params: Vec<Value> =
-                            filter.iter().map(|_| Value::Text("x".into())).collect();
-                        params.push(Value::Int(10));
-                        let plan = crate::query::read::explain(c, &sql, &params)?;
-                        let text = format!("{plan:?}");
-                        assert!(
-                            !text.contains("TEMP B-TREE"),
-                            "{filter:?} negative={negative} asc={ascending} sorts: {plan:?}"
-                        );
-                        if !filter.is_empty() {
-                            assert!(!plan_scans(&plan, OPEN), "{filter:?} scans: {plan:?}");
+                        clauses.extend(signed_half_clauses(&MESSAGE_SUBSCRIPTIONS, negative));
+                        // Also under the name a split store reads it by.
+                        for table in [OPEN, "main.message_subscriptions"] {
+                            let sql = subscription_range_sql(
+                                table,
+                                MESSAGE_SUBSCRIPTION_COLS,
+                                &clauses,
+                                ascending,
+                                None,
+                            );
+                            let mut params: Vec<Value> =
+                                filter.iter().map(|_| Value::Text("x".into())).collect();
+                            params.push(Value::Int(10));
+                            let plan = crate::query::read::explain(c, &sql, &params)?;
+                            let text = format!("{plan:?}");
+                            assert!(
+                                !text.contains("TEMP B-TREE"),
+                                "{table} {filter:?} negative={negative} asc={ascending} sorts: {plan:?}"
+                            );
+                            if !filter.is_empty() {
+                                assert!(!plan_scans(&plan, OPEN), "{filter:?} scans: {plan:?}");
+                            }
                         }
                     }
                 }

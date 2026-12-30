@@ -22,6 +22,7 @@ fn opts(budget: RowBudget) -> ReadOptions {
     ReadOptions {
         budget,
         explain: false,
+        split: None,
     }
 }
 
@@ -473,13 +474,13 @@ fn more_segments_than_connections_answer_within_one_budget() {
     assert_eq!(stats.statements, 21, "the hot store and 20 segments");
     let one = page(&one, &JOBS, &spec, LARGE).unwrap().1;
     assert!(stats.vm_steps > one.vm_steps);
-    // Rows a residual refuses are charged to the one budget.
+    // Every candidate a store returned is charged, not only the page's.
     let every = QuerySpec {
         limit: 1,
         ..QuerySpec::default()
     };
     let (_, whole) = page(rig.store(), &JOBS, &every, LARGE).unwrap();
-    assert!(whole.rows_scanned <= 2, "{whole:?}");
+    assert_eq!(whole.rows_scanned, 20, "{whole:?}");
 }
 
 /// Q4: the instructions of all segments come out of one budget.
@@ -520,6 +521,136 @@ fn the_step_budget_is_shared_by_the_segments() {
     assert_eq!(n, 0);
     assert!(capped, "an unfinished count is a lower bound");
     assert!(spent <= 22_000, "{spent}");
+}
+
+/// Q4: statements too short for the progress handler are charged too, so many
+/// small segments cannot outspend the request.
+#[test]
+fn short_statements_are_charged_to_the_step_budget() {
+    let mut rig = narrow();
+    run(&mut rig, 1..=20);
+    rig.drain();
+    let count = |steps| {
+        rig.store()
+            .with_read_conn(|c| {
+                crate::query::count_matching_capped_steps(c, &PROCESS_INSTANCES, &[], 1_000, steps)
+            })
+            .unwrap()
+    };
+    let (n, capped, spent) = count(1_000_000);
+    assert_eq!((n, capped), (20, false));
+    let each = spent / 21;
+    assert!(
+        (1..1_000).contains(&each),
+        "every statement is short: {spent}"
+    );
+    let (n, capped, _) = count(spent / 2);
+    assert!(
+        capped && n < 20,
+        "{n}: a total beyond the budget is a bound"
+    );
+
+    let spec = QuerySpec {
+        sort: by("processDefinitionId", false),
+        limit: 5,
+        ..QuerySpec::default()
+    };
+    let (_, whole) = page(rig.store(), &PROCESS_INSTANCES, &spec, LARGE).unwrap();
+    let with_left = |steps: u64| {
+        // What the reads before this one spent of the request.
+        let mut opts = opts(RowBudget(1_000));
+        opts.charge(&QueryStats {
+            vm_steps: crate::query::step_budget::steps_for_rows(1_000) - steps,
+            ..QueryStats::default()
+        });
+        rig.store()
+            .select_keys(&PROCESS_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true))
+    };
+    assert!(with_left(whole.vm_steps).is_ok());
+    assert!(matches!(
+        with_left(whole.vm_steps / 2),
+        Err(ReadModelError::RowBudgetExceeded { budget: 1_000 })
+    ));
+}
+
+/// Q4: the rows of every segment are charged, also those the merge drops.
+#[test]
+fn dropped_candidates_are_charged_to_the_row_budget() {
+    let mut rig = narrow();
+    for k in [10, 20, 30] {
+        rig.push([created(k, None), job(k, k + 1), job(k, k + 2), completed(k)]);
+    }
+    rig.drain();
+    assert_eq!(rig.files("segment").len(), 3);
+    let spec = QuerySpec {
+        sort: by("type", false),
+        limit: 1,
+        ..QuerySpec::default()
+    };
+    assert!(matches!(
+        page(rig.store(), &JOBS, &spec, RowBudget(4)),
+        Err(ReadModelError::RowBudgetExceeded { budget: 4 })
+    ));
+    let (p, stats) = page(rig.store(), &JOBS, &spec, RowBudget(6)).unwrap();
+    assert_eq!((p.items.len(), p.has_more), (1, true));
+    assert_eq!(stats.rows_scanned, 6);
+}
+
+/// Q5: a reader older than a recall keeps the version it sees when the next
+/// hand-off is refused and its copy is taken back.
+#[test]
+fn a_refused_replacement_leaves_the_version_an_older_reader_sees() {
+    // The replacement goes into the file of the first copy.
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=1);
+    rig.drain();
+    let store = Arc::downgrade(rig.store());
+    let mut done = false;
+    rig.on_step(move |name| {
+        if name == "copy synced, hot still owns" && !std::mem::replace(&mut done, true) {
+            let s = store.upgrade().unwrap();
+            s.export_at_time(None, &[&updated(1, 10)], 1_000).unwrap();
+        }
+    });
+    let hooks = &rig.store().split_on().unwrap().0.on_step;
+    let spec = QuerySpec {
+        limit: 5,
+        ..QuerySpec::default()
+    };
+    let all = |c: &Connection| {
+        select_page(
+            c,
+            &PROCESS_INSTANCES,
+            &spec,
+            opts(LARGE),
+            &mut |_: &Connection, _: i64, _: &[Predicate]| Ok(true),
+            |_: &Connection, keys: &[i64]| Ok(keys.to_vec()),
+        )
+        .map(|(p, _)| p.items)
+    };
+    let store = rig.store();
+    let seen = store
+        .with_read_conn(|c| {
+            // Fixes the snapshot; no segment is open yet.
+            c.query_row("SELECT COUNT(*) FROM main.process_instances", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            store
+                .export_at_time(None, &[&updated(1, 9)], 1_000)
+                .unwrap();
+            assert!(store.move_completed().unwrap().refused);
+            // The next move takes the copy back, and stops there.
+            *hooks.lock().unwrap() = Some(Box::new(|name| match name {
+                "leftovers discarded" => Err(HistoryError::Database("stop".into())),
+                _ => Ok(()),
+            }));
+            assert!(store.move_completed().is_err());
+            all(c)
+        })
+        .unwrap();
+    assert_eq!(seen, [1]);
+    assert_eq!(store.with_read_conn(all).unwrap(), [1], "a new reader");
+    rig.no_hook();
 }
 
 /// Q5: the page and its rows come from one snapshot of every store.

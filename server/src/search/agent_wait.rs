@@ -1206,7 +1206,7 @@ pub(crate) fn agent_layer_page(
 > {
     use nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES;
     use nanobpmn_read_model::query::{
-        Cursor, PageDirection, QuerySpec, ReadOptions, RowBudget, count_matching,
+        Allowance, Cursor, PageDirection, QuerySpec, ReadOptions, RowBudget, count_matching,
         cursor_sort_values, merge_key_pages, select_page, validate,
     };
     let store_err = |_| AgentLayerError::Store;
@@ -1264,20 +1264,25 @@ pub(crate) fn agent_layer_page(
     let opts = ReadOptions {
         budget: RowBudget(plan.limit.saturating_add(2)),
         explain: false,
+        split: None,
     };
+    let mut split = Allowance::for_files(plan.limit.saturating_add(2));
     let mut pages = Vec::with_capacity(conns.len());
     for conn in &conns {
-        pages.push(
-            select_page(
-                conn,
-                &AGENT_INSTANCES,
-                &spec,
-                opts,
-                |_, _, _| Ok(true),
-                |_, keys| Ok(keys.to_vec()),
-            )
-            .map_err(store_err)?,
-        );
+        let page = select_page(
+            conn,
+            &AGENT_INSTANCES,
+            &spec,
+            ReadOptions {
+                split: Some(split),
+                ..opts
+            },
+            |_, _, _| Ok(true),
+            |_, keys| Ok(keys.to_vec()),
+        )
+        .map_err(store_err)?;
+        split.charge(&page.1);
+        pages.push(page);
     }
     let (keys, mut stats) = merge_key_pages(&AGENT_INSTANCES, &spec, pages);
     let page_keys: Vec<Key> = keys.items.iter().map(|k| *k as Key).collect();

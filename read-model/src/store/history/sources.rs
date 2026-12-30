@@ -458,6 +458,21 @@ fn overlay(conn: &Connection, snapshot: &Snapshot, s: &Segment) -> Result<bool, 
             hidden.insert(*id);
         }
     }
+    // Units without a copy in the tables: the batch that replaced it was
+    // refused and is gone again, but this snapshot still sees the replaced one.
+    let replaced = sqlite::units_where(
+        conn,
+        "body IS NOT NULL AND seq <= ?1 AND NOT EXISTS (SELECT 1 FROM split_units c \
+         WHERE c.kind = split_units.kind AND c.key = split_units.key \
+         AND c.sub = split_units.sub AND c.body IS NULL)",
+        &[committed],
+    )?;
+    hidden.extend(
+        replaced
+            .into_iter()
+            .filter(|copy| !void.contains(copy))
+            .map(|(id, _)| id),
+    );
     if hidden.is_empty() {
         return Ok(false);
     }

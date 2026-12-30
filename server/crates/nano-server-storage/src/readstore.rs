@@ -2170,7 +2170,8 @@ impl ReadModel {
         fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
     ) -> Result<(Vec<T>, bool), nanobpmn_read_model::query::ReadModelError> {
         use nanobpmn_read_model::query::{
-            PageDirection, QuerySpec, ReadOptions, RowBudget, select_page,
+            Allowance, PageDirection, QuerySpec, ReadModelError, ReadOptions, RowBudget,
+            select_page,
         };
         let chunk = MATCHING_CHUNK.min(cap.saturating_add(1)).max(1);
         // Every predicate is SQL (no residual), so a chunk scans at most
@@ -2178,8 +2179,11 @@ impl ReadModel {
         let opts = ReadOptions {
             budget: RowBudget(chunk.saturating_add(1).saturating_mul(2)),
             explain: false,
+            split: None,
         };
         let max_scan = cap.saturating_mul(MATCHING_SCAN_FACTOR).max(chunk);
+        // Over the files of split shards: one bound for all of them.
+        let mut left = Allowance::for_files(max_scan);
         let mut rows: Vec<T> = Vec::new();
         let mut more = false;
         for shard in shards {
@@ -2198,14 +2202,25 @@ impl ReadModel {
                         direction: PageDirection::After,
                         limit: chunk,
                     };
-                    let (page, _) = select_page(
+                    let read = select_page(
                         conn,
                         resource,
                         &spec,
-                        opts,
+                        ReadOptions {
+                            split: Some(left),
+                            ..opts
+                        },
                         |_, _, _| Ok(true),
                         |c, keys| fetch(c, keys).map_err(Into::into),
-                    )?;
+                    );
+                    let (page, cost) = match read {
+                        // The scan bound of the files.
+                        Err(ReadModelError::RowBudgetExceeded { .. }) if shard.is_split() => {
+                            return Ok(true);
+                        }
+                        read => read?,
+                    };
+                    left.charge(&cost);
                     scanned = scanned.saturating_add(page.items.len());
                     for row in page.items {
                         if keep(&row) {
@@ -2421,7 +2436,8 @@ impl ReadModel {
         fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
     ) -> Result<Vec<T>, nanobpmn_read_model::query::ReadModelError> {
         use nanobpmn_read_model::query::{
-            Op, PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Value, select_page,
+            Allowance, Op, PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Value,
+            select_page,
         };
         let LatestProbe {
             resource,
@@ -2468,6 +2484,7 @@ impl ReadModel {
             let opts = ReadOptions {
                 budget: RowBudget(batch.len().saturating_add(1).saturating_mul(2)),
                 explain: false,
+                split: Some(Allowance::for_files(batch.len())),
             };
             let spec_of = |preds: Vec<Predicate>| QuerySpec {
                 predicates: preds,
@@ -2708,7 +2725,7 @@ impl ReadModel {
             return self.select_shard_local_keys(resource, spec, opts, residual);
         }
         let mut pages = Vec::with_capacity(self.topo().shards.len());
-        let mut left = SplitBudget::new(spec, opts);
+        let mut left = SplitBudget { opts };
         for shard in &self.topo().shards {
             pages.push(left.spend(shard, |opts| {
                 shard.select_keys(resource, spec, opts, residual)
@@ -2744,7 +2761,7 @@ impl ReadModel {
         use nanobpmn_read_model::query as q;
         let global = |pid: u64, local: i64| compose_key(pid, local as u64) as i64;
         let mut pages = Vec::with_capacity(self.topo().shards.len());
-        let mut left = SplitBudget::new(spec, opts);
+        let mut left = SplitBudget { opts };
         for (pid, shard) in self.shards() {
             let Some(local) = shard_local_spec(resource, spec, pid)? else {
                 continue;
@@ -2802,7 +2819,7 @@ impl ReadModel {
         }
         let mut by_key = std::collections::BTreeMap::new();
         let mut pages = Vec::with_capacity(self.topo().shards.len());
-        let mut left = SplitBudget::new(spec, opts);
+        let mut left = SplitBudget { opts };
         for (source, shard) in self.topo().shards.iter().enumerate() {
             let (page, stats) = left.spend(shard, |opts| {
                 shard.with_read_conn(|conn| {
@@ -3191,29 +3208,14 @@ fn latest_per_id<S, T>(
     out
 }
 
-/// The row budget of one search over the shards of a split read model (ADR
-/// 0075, Q4). A shard then reads several files, so what it spends beyond one
-/// page is taken from the shards after it. Without the split every shard has
-/// the whole budget.
+/// What one search may spend over the shards (ADR 0075, Q4). A split shard
+/// reads several files, so all it reads comes out of one allowance for the
+/// request. Without the split every shard has the whole budget.
 struct SplitBudget {
     opts: nanobpmn_read_model::query::ReadOptions,
-    page: usize,
-    left: usize,
 }
 
 impl SplitBudget {
-    fn new(
-        spec: &nanobpmn_read_model::query::QuerySpec,
-        opts: nanobpmn_read_model::query::ReadOptions,
-    ) -> Self {
-        Self {
-            opts,
-            // One row more tells whether there is another page.
-            page: spec.limit.saturating_add(1),
-            left: opts.budget.0,
-        }
-    }
-
     fn spend<P>(
         &mut self,
         shard: &ReadStore,
@@ -3227,28 +3229,10 @@ impl SplitBudget {
         (P, nanobpmn_read_model::query::QueryStats),
         nanobpmn_read_model::query::ReadModelError,
     > {
-        use nanobpmn_read_model::query::step_budget::{MIN_STEPS, STEPS_PER_ROW};
-        use nanobpmn_read_model::query::{ReadModelError, RowBudget};
-        if !shard.is_split() {
-            return read(self.opts);
+        let (page, stats) = read(self.opts)?;
+        if shard.is_split() {
+            self.opts.charge(&stats);
         }
-        let whole = self.opts.budget.0;
-        let mut opts = self.opts;
-        // Every shard can read its page: one more than it, so that a page which
-        // ends the table is not taken for an overrun.
-        opts.budget = RowBudget(self.left.max(self.page.saturating_add(1)).min(whole));
-        let (page, stats) = read(opts).map_err(|e| match e {
-            ReadModelError::RowBudgetExceeded { .. } => {
-                ReadModelError::RowBudgetExceeded { budget: whole }
-            }
-            e => e,
-        })?;
-        let rows = usize::try_from(stats.rows_scanned).unwrap_or(usize::MAX);
-        let worked = stats.vm_steps.saturating_sub(MIN_STEPS) / STEPS_PER_ROW;
-        let spent = rows
-            .max(usize::try_from(worked).unwrap_or(usize::MAX))
-            .saturating_sub(self.page);
-        self.left = self.left.saturating_sub(spent);
         Ok((page, stats))
     }
 }
@@ -3609,6 +3593,7 @@ mod tests {
         let opts = q::ReadOptions {
             budget: q::RowBudget(1000),
             explain: false,
+            split: None,
         };
         let writer = shard.clone();
         // Commit the completion after the keys were selected, before the rows
@@ -3779,6 +3764,7 @@ mod tests {
         let opts = ReadOptions {
             budget: RowBudget(100),
             explain: false,
+            split: None,
         };
         let observer = ReadModel::from_shards(Vec::new());
         let store = ReadStore::open(None).unwrap();
@@ -3791,6 +3777,87 @@ mod tests {
                 .expect_err("an observer must reject the spec too");
             assert_eq!(got.to_string(), want.to_string(), "{spec:?}");
         }
+    }
+
+    /// All shards of a split read model are paid from one allowance: two that
+    /// each fit it alone, page and all, do not fit it together (ADR 0075, Q4).
+    #[test]
+    fn split_shards_share_one_allowance() {
+        use nanobpmn_read_model::query::resources::process::PROCESS_INSTANCES;
+        use nanobpmn_read_model::query::{
+            QuerySpec, QueryStats, ReadModelError, ReadOptions, RowBudget,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "nano-4594-allowance-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shards: Vec<_> = (0..2u64)
+            .map(|pid| {
+                let store = ReadStore::open_split(
+                    &dir.join(format!("{pid}.db")),
+                    crate::split_history::SplitConfig {
+                        partition: pid,
+                        ..Default::default()
+                    },
+                    crate::split_history::LogRange { floor: 0, end: 0 },
+                    0,
+                    Box::new(|| Some(u64::MAX)),
+                )
+                .unwrap();
+                let events: Vec<Event> = (1..=101)
+                    .map(|k| Event::ProcessInstanceCreated {
+                        instance_key: nanobpmn_engine_core::compose_key(pid, k),
+                        process_id: "p".to_string(),
+                        variables: BTreeMap::new(),
+                        created_at: 0,
+                        tags: Vec::new(),
+                        business_id: None,
+                        process_definition_key: 0,
+                        version: 0,
+                        parent_process_instance_key: None,
+                        parent_element_instance_key: None,
+                    })
+                    .collect();
+                store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+                (pid, Arc::new(store))
+            })
+            .collect();
+        let model = ReadModel::from_shards(shards);
+        let spec = QuerySpec {
+            limit: 100,
+            ..QuerySpec::default()
+        };
+        let mut opts = ReadOptions {
+            budget: RowBudget(150),
+            explain: false,
+            split: None,
+        };
+        let read =
+            |opts| model.select_keys(&PROCESS_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true));
+        assert!(matches!(
+            read(opts),
+            Err(ReadModelError::RowBudgetExceeded { budget: 150 })
+        ));
+        opts.budget = RowBudget(250);
+        let (page, stats) = read(opts).unwrap();
+        assert_eq!((page.items.len(), stats.rows_scanned), (100, 202));
+        // The same for instructions: no shard gets a minimum of its own.
+        opts.charge(&QueryStats {
+            vm_steps: nanobpmn_read_model::query::step_budget::steps_for_rows(250)
+                - stats.vm_steps * 3 / 4,
+            ..QueryStats::default()
+        });
+        assert!(matches!(
+            read(opts),
+            Err(ReadModelError::RowBudgetExceeded { budget: 250 })
+        ));
+        drop(model);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Readiness hooks armed per model: each target's address and the

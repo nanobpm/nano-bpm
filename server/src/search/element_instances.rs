@@ -267,6 +267,7 @@ impl ServerImpl {
             let opts = rq::ReadOptions {
                 budget: rq::RowBudget(SEARCH_ROW_BUDGET),
                 explain: false,
+                split: None,
             };
             let mut residual = residual_fn(filter);
             // Keys and rows come from one per-shard snapshot: a row fetched
@@ -342,10 +343,11 @@ impl ServerImpl {
         let mut total: i64 = 0;
         let mut complete = true;
         let mut cost = rq::QueryStats::default();
+        let mut split = rq::Allowance::for_rows(COUNT_SCAN_CAP);
         for (_, shard) in self.store.shards() {
             let n = shard.with_read_conn(|conn| {
                 if !residual {
-                    return ei_q::count_capped(conn, &pushed, COUNT_SCAN_CAP);
+                    return ei_q::count_capped(conn, &pushed, COUNT_SCAN_CAP, &mut split);
                 }
                 let q = rq::compile(&ei_q::ELEMENT_INSTANCES, &pushed, None, pushed.limit)?;
                 let mut stmt = conn.prepare(&q.sql)?;

@@ -797,9 +797,17 @@ fn read_failures_map_to_the_declared_statuses() {
 #[test]
 fn row_budget_is_shared_across_shards() {
     let mut b = SharedBudget::new(10);
-    assert_eq!(b.next_shard(), RowBudget(10));
-    b.charge(6); // shard 1 fits on its own
-    assert_eq!(b.next_shard(), RowBudget(4), "shard 2 gets only the rest");
+    let read = |rows_scanned| QueryStats {
+        rows_scanned,
+        ..QueryStats::default()
+    };
+    assert_eq!(b.next_shard().budget, RowBudget(10));
+    b.charge(&read(6)); // shard 1 fits on its own
+    assert_eq!(
+        b.next_shard().budget,
+        RowBudget(4),
+        "shard 2 gets only the rest"
+    );
     // Shard 2 would need 6 more (fits alone, not together): it exhausts.
     match b.exhausted() {
         JobsReadError::RowBudget { budget, scanned } => {
@@ -808,8 +816,12 @@ fn row_budget_is_shared_across_shards() {
         }
         other => panic!("{other:?}"),
     }
-    b.charge(u64::MAX);
-    assert_eq!(b.next_shard(), RowBudget(0), "saturates, never wraps");
+    b.charge(&read(u64::MAX));
+    assert_eq!(
+        b.next_shard().budget,
+        RowBudget(0),
+        "saturates, never wraps"
+    );
 }
 
 /// An exhausted budget is a 400 that still records the rows it scanned, on
@@ -826,6 +838,7 @@ async fn exhausted_budget_reports_rows_scanned() {
     let opts = ReadOptions {
         budget: RowBudget(2),
         explain: false,
+        split: None,
     };
     let mut residual = |_: &nanobpmn_read_model::query::rusqlite::Connection,
                         keys: &[i64],
@@ -925,6 +938,7 @@ async fn exact_totals_are_capped_and_flag_more() {
     let opts = ReadOptions {
         budget: RowBudget(JOB_SEARCH_ROW_BUDGET),
         explain: false,
+        split: None,
     };
     let batches = std::cell::Cell::new(0usize);
     let mut residual =
@@ -1018,6 +1032,7 @@ async fn fallback_cap_is_combined_across_shards() {
     let opts = ReadOptions {
         budget: RowBudget(JOB_SEARCH_ROW_BUDGET),
         explain: false,
+        split: None,
     };
     let mut residual = |_: &nanobpmn_read_model::query::rusqlite::Connection,
                         keys: &[i64],

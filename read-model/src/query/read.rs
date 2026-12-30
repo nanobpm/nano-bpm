@@ -38,6 +38,58 @@ pub struct ReadOptions {
     pub budget: RowBudget,
     /// Record `EXPLAIN QUERY PLAN` of the phase-1 query in [`QueryStats::plan`].
     pub explain: bool,
+    /// What a read of several files may spend, in place of `budget` (ADR 0075,
+    /// Q4). `None`: what `budget` allows. A read of one table ignores it.
+    pub split: Option<Allowance>,
+}
+
+impl ReadOptions {
+    /// Leaves the next read of the request what this one, which cost `cost`,
+    /// did not spend. Changes nothing for reads of one table.
+    pub fn charge(&mut self, cost: &QueryStats) {
+        let mut left = Allowance::of(*self);
+        left.charge(cost);
+        self.split = Some(left);
+    }
+}
+
+/// What is left for one request of the rows and the SQLite VM instructions it
+/// may read from the files of split stores, over every shard, table and page.
+/// All of its work is charged, so no part gets a fresh allowance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Allowance {
+    /// What the request had at first, as the error names it.
+    budget: usize,
+    rows: usize,
+    steps: u64,
+}
+
+impl Allowance {
+    pub fn for_rows(rows: usize) -> Self {
+        Self {
+            budget: rows,
+            rows,
+            steps: steps_for_rows(u64::try_from(rows).unwrap_or(u64::MAX)),
+        }
+    }
+
+    /// For a read whose `budget` is the size of its page, which one table
+    /// never exceeds: every file can have a page of candidates. At least `rows`.
+    pub fn for_files(rows: usize) -> Self {
+        Self::for_rows(rows.max(100_000))
+    }
+
+    /// The allowance a request with `opts` starts with.
+    pub fn of(opts: ReadOptions) -> Self {
+        opts.split.unwrap_or_else(|| Self::for_rows(opts.budget.0))
+    }
+
+    /// Takes off what a read cost.
+    pub fn charge(&mut self, cost: &QueryStats) {
+        let rows = usize::try_from(cost.rows_scanned).unwrap_or(usize::MAX);
+        self.rows = self.rows.saturating_sub(rows);
+        self.steps = self.steps.saturating_sub(cost.vm_steps);
+    }
 }
 
 /// What one search cost: the metrics-bench task wires these into per-route
@@ -182,7 +234,9 @@ pub fn select_page_batched<T>(
 type Candidate = (i64, Vec<Value>);
 
 /// Reads one keyset chunk from one store, charging `steps_left` and `stats`:
-/// the rows, and whether the step budget ran out.
+/// the rows, and whether the step budget ran out. With `exact` every
+/// instruction is charged, also of a statement too short for the progress
+/// handler, so the budget can run out although the statement succeeded.
 #[allow(
     clippy::type_complexity,
     reason = "a failed read still reports whether the budget ran out"
@@ -192,6 +246,7 @@ fn run_chunk(
     resource: &ResourceDecl,
     q: &CompiledQuery,
     width: usize,
+    exact: bool,
     steps_left: &mut u64,
     stats: &mut QueryStats,
 ) -> Result<(Result<Vec<Candidate>, ReadModelError>, bool), ReadModelError> {
@@ -214,14 +269,19 @@ fn run_chunk(
         }
         Ok::<_, ReadModelError>(out)
     });
-    stats.vm_steps = stats
-        .vm_steps
-        .saturating_add(status(&stmt, StatementStatus::VmStep));
+    let worked = status(&stmt, StatementStatus::VmStep);
+    stats.vm_steps = stats.vm_steps.saturating_add(worked);
     stats.fullscan_steps = stats
         .fullscan_steps
         .saturating_add(status(&stmt, StatementStatus::FullscanStep));
-    *steps_left = steps_left.saturating_sub(spent.steps);
-    Ok((rows, spent.exhausted))
+    let used = if exact {
+        spent.steps.max(worked)
+    } else {
+        spent.steps
+    };
+    let exhausted = spent.exhausted || (exact && used > *steps_left);
+    *steps_left = steps_left.saturating_sub(used);
+    Ok((rows, exhausted))
 }
 
 /// The one phase-1/phase-2 implementation behind [`select_page`] and
@@ -242,11 +302,18 @@ fn select_page_in_batches<T>(
     let mut hits: Vec<(i64, Vec<Value>)> = Vec::new();
     let width = order_criteria(resource, &spec.sort).len().max(1);
     let mut cursor = spec.cursor.clone();
-    let budget = opts.budget.0;
     let mut scanned = 0usize;
-    let mut steps_left = steps_for_rows(u64::try_from(budget).unwrap_or(u64::MAX));
     let has_residual = !compile(resource, spec, None, 0)?.residual.is_empty();
     let placed = sources::placed(conn, resource);
+    let Allowance {
+        budget: whole,
+        rows: budget,
+        steps: mut steps_left,
+    } = match placed {
+        Some(_) => Allowance::of(opts),
+        None => Allowance::for_rows(opts.budget.0),
+    };
+    let overrun = || ReadModelError::RowBudgetExceeded { budget: whole };
     let order = resolved_order(resource, spec);
     let backwards = spec.direction == PageDirection::Before;
     // The first sort column, and whether this walk goes down it.
@@ -258,7 +325,7 @@ fn select_page_in_batches<T>(
         // even if the table happened to end there too.
         let left = budget.saturating_sub(scanned);
         if left == 0 {
-            return Err(ReadModelError::RowBudgetExceeded { budget });
+            return Err(overrun());
         }
         let chunk = if has_residual {
             want.max(RESIDUAL_CHUNK)
@@ -281,12 +348,29 @@ fn select_page_in_batches<T>(
                 };
             }
         }
-        let (rows, exhausted) = match &placed {
-            None => run_chunk(conn, resource, &q, width, &mut steps_left, &mut stats)?,
+        let rows = match &placed {
+            None => {
+                let (rows, exhausted) = run_chunk(
+                    conn,
+                    resource,
+                    &q,
+                    width,
+                    false,
+                    &mut steps_left,
+                    &mut stats,
+                )?;
+                // The SQL filter examined more rows than the budget pays for
+                // (#4111): fail closed exactly as a candidate-row overrun does.
+                let rows = match rows {
+                    Err(e) if exhausted && is_interrupt(&e) => return Err(overrun()),
+                    r => r?,
+                };
+                scanned += rows.len();
+                rows
+            }
             Some(request) => {
                 // The chunk of one store: the first rows of every store's own.
                 let merged: RefCell<Vec<Candidate>> = RefCell::default();
-                let mut exhausted = None;
                 request.visit(
                     conn,
                     resource,
@@ -309,42 +393,34 @@ fn select_page_in_batches<T>(
                             )
                     },
                     &mut |c, named| {
-                        let q = compile(named, spec, cursor.as_ref(), fetch_n)?;
-                        let (rows, spent) =
-                            run_chunk(c, named, &q, width, &mut steps_left, &mut stats)?;
-                        match rows {
-                            Err(e) => {
-                                exhausted = Some((e, spent));
-                                return Ok(ControlFlow::Break(()));
-                            }
-                            Ok(rows) => {
-                                let mut all = merged.borrow_mut();
-                                all.extend(rows);
-                                all.sort_by(|(ka, a), (kb, b)| {
-                                    let o = row_order_resolved(&order, (a, *ka), (b, *kb));
-                                    if backwards { o.reverse() } else { o }
-                                });
-                                all.truncate(fetch_n);
-                            }
+                        // What each store returns is charged, also what the
+                        // merge drops. One row more shows an overrun.
+                        let left = budget.saturating_sub(scanned).saturating_add(1);
+                        let q = compile(named, spec, cursor.as_ref(), fetch_n.min(left))?;
+                        let (rows, exhausted) =
+                            run_chunk(c, named, &q, width, true, &mut steps_left, &mut stats)?;
+                        let rows = match rows {
+                            Err(e) if !(exhausted && is_interrupt(&e)) => return Err(e),
+                            Ok(rows) if !exhausted => rows,
+                            _ => return Err(overrun()),
+                        };
+                        scanned = scanned.saturating_add(rows.len());
+                        if scanned > budget {
+                            return Err(overrun());
                         }
+                        let mut all = merged.borrow_mut();
+                        all.extend(rows);
+                        all.sort_by(|(ka, a), (kb, b)| {
+                            let o = row_order_resolved(&order, (a, *ka), (b, *kb));
+                            if backwards { o.reverse() } else { o }
+                        });
+                        all.truncate(fetch_n);
                         Ok(ControlFlow::Continue(()))
                     },
                 )?;
-                match exhausted {
-                    Some((e, spent)) => (Err(e), spent),
-                    None => (Ok(merged.into_inner()), false),
-                }
+                merged.into_inner()
             }
         };
-        // The SQL filter examined more rows than the budget pays for (#4111):
-        // fail closed exactly as a candidate-row overrun does.
-        let rows = match rows {
-            Err(e) if exhausted && is_interrupt(&e) => {
-                return Err(ReadModelError::RowBudgetExceeded { budget });
-            }
-            r => r?,
-        };
-        scanned += rows.len();
         stats.rows_scanned = scanned as u64;
         let full_chunk = rows.len() == fetch_n;
         let mut done = false;
@@ -497,7 +573,7 @@ pub fn count_matching_capped(
 
 /// [`count_matching_capped`] with an explicit VM step budget, also returning
 /// the steps it spent (in [`STEP_GRANULARITY`](super::step_budget::STEP_GRANULARITY)
-/// units).
+/// units; exact when the rows are in several files).
 pub fn count_matching_capped_steps(
     conn: &Connection,
     resource: &ResourceDecl,
@@ -518,6 +594,24 @@ pub fn count_matching_capped_stats(
 ) -> Result<(u64, bool, QueryStats), ReadModelError> {
     capped_count(conn, resource, predicates, cap, steps_for_rows(cap))
         .map(|(n, capped, _, stats)| (n, capped, stats))
+}
+
+/// [`count_matching_capped_stats`], where a count over several files is paid
+/// from `split`, which the counts of one request share.
+pub fn count_matching_capped_within(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    cap: u64,
+    split: &mut Allowance,
+) -> Result<(u64, bool, QueryStats), ReadModelError> {
+    let steps = match sources::placed(conn, resource) {
+        Some(_) => split.steps,
+        None => steps_for_rows(cap),
+    };
+    let (n, capped, _, stats) = capped_count(conn, resource, predicates, cap, steps)?;
+    split.charge(&stats);
+    Ok((n, capped, stats))
 }
 
 /// The one capped count: `(count, capped, budget steps spent, stats)`.
@@ -542,10 +636,11 @@ fn capped_count(
             steps.saturating_sub(spent),
         )?;
         n = n.saturating_add(more);
-        spent = spent.saturating_add(used);
+        // Also what a statement too short for the progress handler did.
+        spent = spent.saturating_add(used.max(cost.vm_steps));
         stats.add(&cost);
-        capped = over;
-        Ok(if over {
+        capped = over || spent > steps;
+        Ok(if capped {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())

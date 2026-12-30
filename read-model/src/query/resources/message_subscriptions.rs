@@ -1418,7 +1418,7 @@ fn subscriptions_in_one_store<T>(
                 break;
             }
             let mut all = clauses.clone();
-            all.extend(signed_half_clauses(table, negative));
+            all.extend(signed_half_clauses(resource, negative));
             let mut params = where_.params.clone();
             if let Some(b) = range_bound {
                 all.push(format!(
@@ -1549,15 +1549,16 @@ pub(crate) fn settled_key_order_index(
     "qx_correlated_message_subscriptions_scoped_subscription"
 }
 
-/// The clauses confining a walk over `table` to one signed half of
+/// The clauses confining a walk over `resource`, under whatever name a store
+/// has its table, to one signed half of
 /// `subscription_key`. The open table's indexes lead (after any filter
 /// columns) with the sign expression [`KEY_SIGN`] (#3995), so that half
 /// pins it by equality: only then does `ORDER BY subscription_key` follow
 /// the index instead of sorting every match (#4234 review). The range keeps
 /// the half exact for any other plan.
-fn signed_half_clauses(table: &str, negative: bool) -> Vec<String> {
+fn signed_half_clauses(resource: &ResourceDecl, negative: bool) -> Vec<String> {
     let range = format!("{KEY} {} 0", if negative { "<" } else { ">=" });
-    if table == OPEN {
+    if resource.table == OPEN {
         vec![format!("{KEY_SIGN} = {}", i64::from(negative)), range]
     } else {
         vec![range]

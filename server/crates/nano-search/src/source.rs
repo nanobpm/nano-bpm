@@ -210,6 +210,7 @@ mod tests {
         let opts = ReadOptions {
             budget: RowBudget(100),
             explain: false,
+            split: None,
         };
         let (page, stats) = src
             .select_keys(&JOBS_BY_KEY, &spec, opts, &mut |_, _, _| Ok(true))

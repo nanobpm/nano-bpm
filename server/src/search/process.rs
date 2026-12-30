@@ -341,6 +341,7 @@ impl ServerImpl {
         let opts = ReadOptions {
             budget: RowBudget(spec.limit.saturating_add(1)),
             explain: false,
+            split: Some(qx::Allowance::for_files(spec.limit.saturating_add(1))),
         };
         let started = std::time::Instant::now();
         let (page, stats) = self
