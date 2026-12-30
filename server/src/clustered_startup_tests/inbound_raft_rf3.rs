@@ -274,3 +274,78 @@ async fn a_feature_probe_that_stalls_while_running_is_unknown() {
         "the released engine answers probes again"
     );
 }
+
+/// #4819: every request-driven engine read whose caller may give up is capped
+/// on a stalled engine, and the abandoned reads leave room for a Raft rebuild:
+/// its liveness probe has an allowance of its own, so an engine that is only
+/// busy is not taken for a dead one. Red before the fix: every abandoned read
+/// stayed queued.
+#[tokio::test]
+async fn abandoned_engine_reads_are_bounded_and_leave_room_for_a_rebuild() {
+    use futures_util::FutureExt;
+    use nano_server_runtime::deepthi::MAX_QUEUED_BOUNDED_JOBS;
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
+        node_id: 0,
+        peers: Vec::new(),
+        num_partitions: 1,
+        replication_factor: 1,
+        observers: Vec::new(),
+    });
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology);
+    let handle = server.engine_handle_for(0).expect("partition 0 hosted");
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
+    handle.spawn_job(move |_journal| {
+        let _ = in_tx.send(());
+        let _ = gate_rx.recv();
+    });
+    in_rx.await.expect("the engine is stalled");
+    let queued = || {
+        handle
+            .stats()
+            .hi_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let dispatch = Event::StartInstanceDispatched {
+        process_id: "p".into(),
+        start_element_id: "start".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        target_partition: 1,
+        message_start: None,
+        delivery_key: nanobpmn_engine_core::compose_key(0, 1),
+        source_definition_key: 0,
+        ack_protocol: true,
+    };
+
+    // Each caller gives up as soon as it had its first turn.
+    let mut held = Vec::new();
+    for _ in 0..MAX_QUEUED_BOUNDED_JOBS / 4 {
+        let _ = Box::pin(server.definition_catalogue(&[])).now_or_never();
+        let _ = Box::pin(server.read_exporting_phase(0, handle.clone())).now_or_never();
+        let _ = Box::pin(server.deferred_history_cleanup_pending(1)).now_or_never();
+        let _ =
+            Box::pin(server.await_read_model_projection(Duration::from_secs(60))).now_or_never();
+        let _ = Box::pin(server.start_dispatch_acknowledged(&dispatch)).now_or_never();
+        held.push(queued());
+        // A fresh task budget, so no read is put off before it reached the engine.
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(held.first(), Some(&5), "each read queues one job");
+    assert_eq!(
+        held.last(),
+        Some(&MAX_QUEUED_BOUNDED_JOBS),
+        "abandoned reads are capped"
+    );
+
+    let mut probe = Box::pin(server.healthy_engine_for_rebuild(0));
+    assert!(probe.as_mut().now_or_never().is_none(), "no answer yet");
+    assert_eq!(
+        queued(),
+        MAX_QUEUED_BOUNDED_JOBS + 1,
+        "the rebuild's probe is queued although the reads took every place"
+    );
+    gate_tx.send(()).expect("release the engine");
+    assert!(probe.await.is_some(), "a busy engine is not a dead one");
+}
