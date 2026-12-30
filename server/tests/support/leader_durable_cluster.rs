@@ -5,8 +5,10 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::{Duration, Instant};
+
+#[path = "member_report.rs"]
+mod member_report;
 
 use crate::common::server_command;
 use crate::ports::reserve_node_ports;
@@ -38,7 +40,28 @@ pub struct Cluster {
     _dir: tempfile::TempDir,
 }
 
+/// On a failing test, report every member (#4993), so a timeout says whether a
+/// node had exited, did not answer or named another leader.
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}", self.report());
+        }
+    }
+}
+
 impl Cluster {
+    /// Every member's process state, `/debug/raft` answer and end of log.
+    pub fn report(&self) -> String {
+        let reports = self.members.iter().enumerate().map(|(id, m)| {
+            let port = m.port;
+            member_report::member_report(id, m.guard.as_ref(), &m.data, || {
+                request(port, "GET", "/debug/raft", None).map(|(_, body)| body)
+            })
+        });
+        reports.collect::<Vec<_>>().join("\n")
+    }
+
     pub fn new(grace_ticks: u32, env: &[(&'static str, &'static str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let ports = reserve_node_ports::<NODES>();
@@ -73,8 +96,8 @@ impl Cluster {
         let m = &mut self.members[id];
         assert!(m.guard.is_none(), "node {id} already running");
         let mut cmd = server_command();
-        cmd.stdout(Stdio::null())
-            .env("NANOBPMN_DATA_DIR", &m.data)
+        member_report::keep_output(&mut cmd, &m.data);
+        cmd.env("NANOBPMN_DATA_DIR", &m.data)
             .env("NANOBPMN_NODES", &self.nodes)
             .env("NANOBPMN_NODE_ID", id.to_string())
             .env("NANOBPMN_RF", NODES.to_string())
@@ -134,6 +157,14 @@ impl Cluster {
                 let name = e.unwrap().file_name();
                 name.to_string_lossy().starts_with(&prefix)
             })
+    }
+
+    /// Waits until member `id` has ended by itself.
+    pub fn wait_exited(&self, id: usize) {
+        let guard = self.members[id].guard.as_ref().expect("a started member");
+        wait_for("the member to exit", Duration::from_secs(60), || {
+            guard.exited().is_some()
+        });
     }
 
     pub fn port(&self, id: usize) -> u16 {

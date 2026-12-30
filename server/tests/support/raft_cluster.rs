@@ -19,6 +19,9 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[path = "member_report.rs"]
+pub mod member_report;
+
 use crate::common::server_command;
 use crate::ports::reserve_node_ports;
 use crate::server_guard::{self, ServerGuard};
@@ -34,36 +37,20 @@ pub struct Member {
 /// `size` members, each owning `partitions / size` partitions, replicated to
 /// every member (RF = `size`).
 impl Member {
-    /// The file the member's stderr is appended to, across restarts.
+    /// The file the member's output is appended to, across restarts.
     pub fn log_path(&self) -> PathBuf {
-        self.data.with_file_name("stderr.log")
+        member_report::log_path(&self.data)
     }
 
-    /// The last `lines` lines of the member's stderr log.
+    /// The last `lines` lines of the member's log.
     pub fn log_tail(&self, lines: usize) -> String {
-        let text = std::fs::read_to_string(self.log_path()).unwrap_or_default();
-        let all: Vec<&str> = text.lines().collect();
-        all[all.len().saturating_sub(lines)..].join("\n")
+        member_report::log_tail(&self.data, lines)
     }
 
-    /// Why the member stopped, if it exited: its status, and the last panic in
-    /// its log without the backtrace, which can fill the whole log tail.
+    /// Why the member stopped, if it exited: its status and its last panic.
     fn exit_reason(&self) -> Option<String> {
-        let status = self.guard.as_ref()?.exited()?;
-        let text = std::fs::read_to_string(self.log_path()).unwrap_or_default();
-        let panic = last_panic(&text).map_or(String::new(), |p| format!(": {p}"));
-        Some(format!("exited ({status}){panic}"))
+        member_report::exit_reason(self.guard.as_ref()?, &self.data)
     }
-}
-
-/// The last panic message in `log`: its `panicked at` line up to the backtrace.
-pub fn last_panic(log: &str) -> Option<String> {
-    let lines: Vec<&str> = log.lines().collect();
-    let start = lines.iter().rposition(|l| l.contains("panicked at"))?;
-    let message = lines[start..].iter().take_while(|l| {
-        !l.is_empty() && !l.starts_with("stack backtrace:") && !l.starts_with("note: ")
-    });
-    Some(message.copied().collect::<Vec<_>>().join("\n"))
 }
 
 pub struct Cluster {
@@ -76,8 +63,8 @@ pub struct Cluster {
     _dir: tempfile::TempDir,
 }
 
-/// On a failing test, or when a member crashed, report every member's exit
-/// status and stderr tail (#4633), so a timeout or an unexpected exit says why.
+/// On a failing test, or when a member crashed, report every member (#4633), so
+/// a timeout or an unexpected exit says why.
 impl Drop for Cluster {
     fn drop(&mut self) {
         // A crashed member fails the test when its guard is dropped, after this.
@@ -87,11 +74,14 @@ impl Drop for Cluster {
             return;
         }
         for (id, m) in self.members.iter().enumerate() {
-            let state = match &m.guard {
-                None => "stopped".to_string(),
-                Some(_) => m.exit_reason().unwrap_or_else(|| "running".to_string()),
+            // A frozen member would only use up the request's time limit.
+            let ask = || {
+                let (_, body) =
+                    (!m.paused).then(|| request(m.port, "GET", "/debug/raft", None))??;
+                Some(body)
             };
-            eprintln!("--- node {id} ({state}), stderr tail:\n{}", m.log_tail(40));
+            let report = member_report::member_report(id, m.guard.as_ref(), &m.data, ask);
+            eprintln!("{report}");
         }
     }
 }
@@ -158,15 +148,8 @@ impl Cluster {
         let mut cmd = server_command();
         // Keep the member's output (#4633): an unexpected exit is reported
         // with its status and the log tail, not a bare "exited".
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(m.log_path())
-            .expect("open the member's stderr log");
-        let out = log.try_clone().expect("clone the member's log handle");
-        cmd.stdout(out)
-            .stderr(log)
-            .env("NANOBPMN_DATA_DIR", &m.data)
+        member_report::keep_output(&mut cmd, &m.data);
+        cmd.env("NANOBPMN_DATA_DIR", &m.data)
             .env("NANOBPMN_NODES", &self.nodes)
             .env("NANOBPMN_NODE_ID", id.to_string())
             .env("NANOBPMN_RF", size.to_string())
