@@ -271,7 +271,18 @@ pub mod sync_fault {
 
     /// Fails only the next [`super::sync_dir`] of `dir`.
     pub fn arm_once(dir: &Path) -> Guard {
-        arm_range(dir, 0, 1)
+        arm_nth(dir, 0)
+    }
+
+    /// Fails only the [`super::sync_dir`] of `dir` that follows `passes`
+    /// successful ones.
+    pub fn arm_nth(dir: &Path, passes: usize) -> Guard {
+        arm_range(dir, passes, 1)
+    }
+
+    /// Fails nothing, but counts the syncs of `dir` ([`Guard::counted`]).
+    pub fn count(dir: &Path) -> Guard {
+        arm_range(dir, usize::MAX, 0)
     }
 
     fn arm_range(dir: &Path, passes: usize, failures: usize) -> Guard {
@@ -301,6 +312,17 @@ pub mod sync_fault {
     }
 
     pub struct Guard(PathBuf);
+
+    impl Guard {
+        /// The syncs of a [`count`]ed directory so far.
+        pub fn counted(&self) -> usize {
+            let armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+            armed
+                .iter()
+                .find(|(d, ..)| d == &self.0)
+                .map_or(0, |(_, passes, _)| usize::MAX - passes)
+        }
+    }
 
     impl Drop for Guard {
         fn drop(&mut self) {

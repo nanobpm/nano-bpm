@@ -18124,6 +18124,20 @@ pub(crate) mod tests {
             fail_after: Option<crate::journal::BaseStep>,
             before_adoption: impl FnOnce(),
         ) -> Self {
+            let (case, adopted) =
+                Self::try_run(dir, lean, checkpointed, fail_after, before_adoption);
+            assert_eq!(adopted.is_err(), fail_after.is_some(), "{adopted:?}");
+            case
+        }
+
+        /// [`run`](Self::run), returning how the adoption ended.
+        fn try_run(
+            dir: &Path,
+            lean: bool,
+            checkpointed: bool,
+            fail_after: Option<crate::journal::BaseStep>,
+            before_adoption: impl FnOnce(),
+        ) -> (Self, io::Result<()>) {
             use crate::journal::FAIL_AFTER_BASE_STEP;
             let (snap, donor_key, donor_vars) = donor_snapshot_with_vars("adopt-power-donor");
             let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
@@ -18169,16 +18183,16 @@ pub(crate) mod tests {
             FAIL_AFTER_BASE_STEP.with(|f| f.set(fail_after));
             let adopted = j0.adopt_snapshot_as_base(snap, Some(&permit));
             FAIL_AFTER_BASE_STEP.with(|f| f.set(None));
-            assert_eq!(adopted.is_err(), fail_after.is_some(), "{adopted:?}");
             drop((permit, j0, writer));
             close_var_store(varstore);
-            Self {
+            let case = Self {
                 lean,
                 checkpointed,
                 old_key,
                 donor_key,
                 donor_vars,
-            }
+            };
+            (case, adopted)
         }
 
         /// Boots `dir` twice, as the second boot proves the first one's result
@@ -18279,6 +18293,80 @@ pub(crate) mod tests {
                     assert!(states.iter().any(seen), "no image after {step}");
                 }
                 let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// #4625: a failed directory sync of the staged base or of the rebase floor
+    /// stops the adoption before it touches the variable store or the old
+    /// snapshot. The next boot, also after a power loss that drops the unsynced
+    /// name, recovers one whole state.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_directory_sync_stops_an_adoption_before_it_changes_any_state() {
+        use crate::durable_fs::sync_fault;
+        use crate::journal::BaseStep;
+        for lean in [true, false] {
+            for checkpointed in [false, true] {
+                for (step, expected) in [
+                    (BaseStep::Staged, Whole::Old),
+                    (BaseStep::Floor, Whole::Adopted),
+                ] {
+                    let what = format!("lean={lean} checkpointed={checkpointed} {step:?}");
+                    // The step's own sync is the last one before it is reached.
+                    let dir = temp_dir("adopt-sync-count");
+                    let mut counter = None;
+                    AdoptionCase::run(&dir, lean, checkpointed, Some(step), || {
+                        counter = Some(sync_fault::count(&dir));
+                    });
+                    let syncs = counter.expect("counted").counted();
+                    let _ = fs::remove_dir_all(&dir);
+
+                    let dir = temp_dir("adopt-sync-fails");
+                    // What an adoption must not touch before its floor is durable.
+                    let state = || {
+                        let vars = lean.then(|| {
+                            let store = open_var_store(&dir);
+                            (store.position(0).unwrap(), store.load_all())
+                        });
+                        (vars, fs::read(dir.join(MULTI_SNAP_NAME)).ok())
+                    };
+                    let recorder = crate::powerloss::Recorder::start(&dir);
+                    let (mut fault, mut before) = (None, None);
+                    let (case, adopted) =
+                        AdoptionCase::try_run(&dir, lean, checkpointed, None, || {
+                            before = Some(state());
+                            recorder.take_images();
+                            fault = Some(sync_fault::arm_nth(&dir, syncs - 1));
+                        });
+                    drop(fault);
+                    let images = recorder.take_images();
+                    drop(recorder);
+
+                    let err = adopted.expect_err(&what).to_string();
+                    assert!(
+                        err.contains("injected directory sync failure"),
+                        "{what}: {err}"
+                    );
+                    // The failed sync was the one meant: its file is in place, and
+                    // no floor is but the one an older checkpoint left.
+                    let staged = fs::read_dir(&dir).unwrap().flatten().any(|e| {
+                        let name = e.file_name();
+                        name.to_string_lossy()
+                            .starts_with(&staged_base_prefix(Some(0)))
+                    });
+                    assert!(staged, "{what}: the staged base is kept");
+                    assert_eq!(
+                        rebase_floor_path(&dir, Some(0)).exists(),
+                        step == BaseStep::Floor || checkpointed,
+                        "{what}: the rebase floor"
+                    );
+                    assert!(before == Some(state()), "{what}: the old state changed");
+
+                    case.boot_images(&images, &what);
+                    assert_eq!(case.boot(&dir, &what), expected, "{what}");
+                    let _ = fs::remove_dir_all(&dir);
+                }
             }
         }
     }
