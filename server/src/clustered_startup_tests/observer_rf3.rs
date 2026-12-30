@@ -6053,15 +6053,48 @@ async fn promoted_observer_never_answers_a_peer_from_a_stale_projection() {
         .await;
 
     // A hard-paused exporter holds every fence until it resumes, so a read
-    // enqueues none and answers at once.
+    // must enqueue none. Asserted on the exporter channel, not by how fast the
+    // read answers (#4915): its leader fences and engine turns may each take
+    // up to `ENGINE_HEALTH_PROBE_BOUND` on a starved machine, and a read that
+    // did wait behind the pause would answer the same 503 at its own bound.
     let set_phase = async |phase, revision| {
         part.propose_result(Command::SetExportingPhase { phase, revision }, now_millis())
             .await
             .expect("the phase commits");
     };
     set_phase(nanobpmn_engine_core::ExportingPhase::Paused, 1).await;
-    let paused = tokio::time::timeout(std::time::Duration::from_secs(2), read(ended)).await;
-    assert_eq!(paused, Ok((503, None)), "no fence waits behind the pause");
+    let (tap, tapped) = std::sync::mpsc::channel();
+    let wired = part
+        .sm_engine()
+        .with(move |j| {
+            let wired = j.exporter_sender();
+            j.set_exporter(tap, Arc::default());
+            wired
+        })
+        .await
+        .expect("an exporter is wired");
+    assert_eq!(read(ended).await, (503, None));
+    let (refused, enqueued) = part
+        .sm_engine()
+        .with(move |j| {
+            // The fence a read takes, in case the read above ran out of time
+            // before it reached this step.
+            let mut fence = j.projection_fence().expect("an exporter is wired");
+            let refused = matches!(
+                fence.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            );
+            let mut enqueued = 0;
+            for batch in tapped.try_iter() {
+                enqueued += usize::from(batch.fence.is_some());
+                wired.0.send(batch).expect("the exporter runs");
+            }
+            j.set_exporter(wired.0, wired.1);
+            (refused, enqueued)
+        })
+        .await;
+    assert!(refused, "a fence taken during the pause is refused at once");
+    assert_eq!(enqueued, 0, "no fence waits behind the pause");
     set_phase(nanobpmn_engine_core::ExportingPhase::Exporting, 2).await;
     assert_eq!(read(ended).await, (200, Some("TERMINATED".to_string())));
 
