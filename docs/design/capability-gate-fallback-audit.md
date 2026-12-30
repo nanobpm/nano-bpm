@@ -76,7 +76,8 @@ Resolved by https://github.com/nanobpm/nano-bpm/pull/4256 (cluster version
   cancels its remaining instances runs its `end` listeners) and
   `element-lifecycle-instants-v1`
   (https://github.com/nanobpm/nano-bpm/issues/4906: element lifecycle records
-  carry the instant they happened).
+  carry the instant they happened, and scope-teardown chunks are sized with the
+  records as journaled rather than as planned).
 - **The dedicated latches** (MESSAGE_CORRELATION_ACK, EVENT_GATEWAY_RUNTIME,
   BOUNDARY_CANCELING_LISTENERS, SUBSCRIPTION_PROCESS_ID_ENVELOPE,
   MESSAGE_CORRELATION_ACK_V2, START_DISPATCH_ACK, ADHOC_CONTAINER_OUTPUTS)

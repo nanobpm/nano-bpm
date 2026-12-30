@@ -6722,9 +6722,16 @@ fn terminal_instant(event_at: u64, now_ms: u64) -> u64 {
 }
 
 /// The instant a record carries, else (`0`, unknown) the batch observation
-/// time. Also dates an element instance's start and end (#4906).
+/// time.
 fn record_instant(event_at: u64, now_ms: u64) -> u64 {
     if event_at != 0 { event_at } else { now_ms }
+}
+
+/// [`record_instant`] as an `element_instances` date column stores it (#4906):
+/// the only way an element's start or end is written. Saturated, so an instant
+/// past `i64::MAX` never wraps to a negative value that SQL orders first.
+fn element_date(event_at: u64, now_ms: u64) -> i64 {
+    i64::try_from(record_instant(event_at, now_ms)).unwrap_or(i64::MAX)
 }
 
 /// The single backward-clock policy for a job's `creationTime` (#1494), shared
@@ -15594,7 +15601,7 @@ fn instance_def(tx: &rusqlite::Transaction, instance_key: Key) -> (String, Strin
 /// the row's terminal state and dates (only `scope_key` is refreshed).
 fn upsert_element_instance(
     tx: &rusqlite::Transaction,
-    started_ms: u64,
+    started_ms: i64,
     instance_key: Key,
     element_instance_key: Key,
     element_id: &str,
@@ -15639,7 +15646,7 @@ fn upsert_element_instance(
             element_name,
             element_type,
             element_instance_state_code(ElementInstanceState::Active),
-            started_ms as i64,
+            started_ms,
             scope.unwrap_or(0) as i64,
             scope.is_some(),
         ],
@@ -16046,7 +16053,7 @@ fn reconcile_retained_instances(
             tx.cexecute(
                 "UPDATE element_instances SET start_date_ms = ?2 \
                  WHERE element_instance_key = ?1 AND state = ?3 AND start_date_ms != ?2",
-                params![*eik as i64, *started_at as i64, active_el],
+                params![*eik as i64, element_date(*started_at, now_ms), active_el],
             )?;
         }
         // An element the snapshot no longer holds open ended on the leader:
@@ -16078,7 +16085,7 @@ fn reconcile_retained_instances(
                 params![
                     eik,
                     element_instance_state_code(closed),
-                    now_ms as i64,
+                    element_date(0, now_ms),
                     active_el
                 ],
             )?;
@@ -17219,7 +17226,7 @@ fn project_engine_state_rows(
             let started_at = inst.element_started_at.get(eik).copied().unwrap_or(0);
             upsert_element_instance(
                 tx,
-                record_instant(started_at, now_ms),
+                element_date(started_at, now_ms),
                 inst.key,
                 *eik,
                 element_id.as_str(),
@@ -19070,7 +19077,7 @@ fn project_event(
                 params![
                     *instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Terminated),
-                    record_instant(*terminated_at, now_ms) as i64,
+                    element_date(*terminated_at, now_ms),
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -19159,7 +19166,7 @@ fn project_event(
             // and must not overwrite an already-known scope on replay.
             upsert_element_instance(
                 tx,
-                record_instant(*started_at, now_ms),
+                element_date(*started_at, now_ms),
                 *instance_key,
                 *element_instance_key,
                 element_id,
@@ -19177,7 +19184,7 @@ fn project_event(
             // (older journals); upsert so the row exists, and stamp the scope.
             upsert_element_instance(
                 tx,
-                now_ms,
+                element_date(0, now_ms),
                 *instance_key,
                 *element_instance_key,
                 element_id,
@@ -19198,7 +19205,7 @@ fn project_event(
                 params![
                     *element_instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Completed),
-                    record_instant(*ended_at, now_ms) as i64,
+                    element_date(*ended_at, now_ms),
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -19217,7 +19224,7 @@ fn project_event(
                 params![
                     *element_instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Terminated),
-                    record_instant(*ended_at, now_ms) as i64,
+                    element_date(*ended_at, now_ms),
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -40956,6 +40963,117 @@ mod read_surface_tests {
         assert!(start > 1_000_000_000_000, "projection time: {start}");
         assert_eq!(end, Some(start));
         assert_eq!(dates(15), (1_000, None));
+    }
+
+    /// #4906 (PR #4958 review): an instant past `i64::MAX` is stored as
+    /// `i64::MAX`, never as a wrapped negative value that sorts first and lets
+    /// an element end before it started. Every terminal record is covered.
+    #[test]
+    fn oversized_element_instants_saturate() {
+        const OVER: u64 = 1 << 63;
+        const MAX: u64 = i64::MAX as u64;
+        let activating = |k: Key, started_at| Event::ElementActivating {
+            instance_key: 1,
+            element_instance_key: k,
+            element_id: "t".into(),
+            scope: 0,
+            started_at,
+            race: None,
+        };
+        let log = [
+            activating(10, OVER),
+            Event::ElementCompleted {
+                instance_key: 1,
+                element_instance_key: 10,
+                element_id: "t".into(),
+                ended_at: MAX,
+            },
+            activating(11, 1_000),
+            Event::ElementCompleted {
+                instance_key: 1,
+                element_instance_key: 11,
+                element_id: "t".into(),
+                ended_at: OVER,
+            },
+            activating(12, 1_000),
+            Event::ElementTerminated {
+                instance_key: 1,
+                element_instance_key: 12,
+                element_id: "t".into(),
+                ended_at: u64::MAX,
+            },
+            activating(13, 1_000),
+            Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: OVER,
+            },
+        ];
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        store
+            .export(&log.iter().collect::<Vec<_>>())
+            .expect("project log");
+        let dates = |k| {
+            let row = store.element_instance(k).expect("row");
+            (row.start_date_ms, row.end_date_ms)
+        };
+        assert_eq!(dates(10), (MAX, Some(MAX)));
+        for k in [11, 12, 13] {
+            assert_eq!(dates(k), (1_000, Some(MAX)), "{k}");
+        }
+    }
+
+    /// As [`oversized_element_instants_saturate`], for a snapshot: both a fresh
+    /// seed and a live reconcile that corrects a row already projected.
+    #[test]
+    fn oversized_element_starts_saturate_when_seeded_from_a_snapshot() {
+        let mut engine = nanobpmn_engine_core::Engine::new();
+        let def = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("start")
+            .service_task("t", "t")
+            .end_event("end")
+            .connect("start", "t")
+            .connect("t", "end")
+            .build()
+            .expect("valid process");
+        let mut log = engine
+            .apply_command_at(nanobpmn_engine_core::Command::DeployProcess(def), 1)
+            .expect("deploy");
+        log.extend(
+            engine
+                .apply_command_at(
+                    nanobpmn_engine_core::Command::create_instance("p"),
+                    u64::MAX,
+                )
+                .expect("create"),
+        );
+        // The element as a log without the instant would have projected it.
+        for event in &mut log {
+            if let Event::ElementActivating { started_at, .. } = event {
+                *started_at = 0;
+            }
+        }
+        let task = engine
+            .state()
+            .instances
+            .values()
+            .flat_map(|i| i.active.keys().copied())
+            .next()
+            .expect("the open task");
+        for projected in [false, true] {
+            let store = ReadStore::open(None).expect("in-memory read store opens");
+            if projected {
+                store
+                    .export(&log.iter().collect::<Vec<_>>())
+                    .expect("project log");
+                store
+                    .reconcile_from_engine_state(engine.state())
+                    .expect("reconcile");
+            } else {
+                store.seed_from_engine_state(engine.state()).expect("seed");
+            }
+            let row = store.element_instance(task).expect("row");
+            assert_eq!(row.start_date_ms, i64::MAX as u64, "projected={projected}");
+        }
     }
 
     /// A terminal task created at `u64::MAX` reseeds with a saturated

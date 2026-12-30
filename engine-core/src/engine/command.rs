@@ -8120,16 +8120,21 @@ impl Engine {
         )
     }
 
-    /// The instant element lifecycle records carry (#4906): the command's
-    /// `now`, or `0` (unknown) while this host defers to the partition's
+    /// Whether element lifecycle records carry their instant (#4906): always,
+    /// unless this host defers to the partition's
     /// [`super::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY`] latch and it is unset.
-    fn element_instant(&self) -> u64 {
-        let active = self.element_lifecycle_instants
+    pub(super) fn records_element_instants(&self) -> bool {
+        self.element_lifecycle_instants
             || self
                 .state
                 .activated_capabilities
-                .contains(super::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY);
-        if active {
+                .contains(super::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY)
+    }
+
+    /// The instant element lifecycle records carry (#4906): the command's
+    /// `now`, or `0` (unknown) while they carry none.
+    fn element_instant(&self) -> u64 {
+        if self.records_element_instants() {
             self.now
         } else {
             0

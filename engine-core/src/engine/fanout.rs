@@ -1475,10 +1475,25 @@ impl Engine {
     /// records: a live called instance's teardown, nested in its call
     /// activity's, is already charged by `call_teardown_bytes_capped`
     /// (#3612 review).
-    fn scope_members_teardown_bytes(&self, instance_key: Key, members: &[Key]) -> u64 {
+    pub(super) fn scope_members_teardown_bytes(&self, instance_key: Key, members: &[Key]) -> u64 {
         let mut events = self.element_teardown_events(instance_key, members, None);
         events.retain(|e| e.instance_key().is_none_or(|k| k == instance_key));
-        journal_bytes(&events)
+        self.scope_teardown_bytes(&events)
+    }
+
+    /// The journal bytes a scope teardown's planners charge for `events`:
+    /// what [`Self::emit`] writes for them ([`Self::emission_bytes`], the
+    /// lifecycle instants included) once those instants are recorded (#4906).
+    /// Until the partition activated them, the raw records' bytes, as the
+    /// previous release sizes them: the estimate decides where a chunk ends,
+    /// so replicas on both releases must agree on it.
+    fn scope_teardown_bytes(&self, events: &[Event]) -> u64 {
+        if !self.records_element_instants() {
+            return journal_bytes(events);
+        }
+        events.iter().fold(0u64, |total, event| {
+            total.saturating_add(self.emission_bytes(event))
+        })
     }
 
     /// Halts `scope_eik` of `instance_key` for an interrupting signal
@@ -1747,10 +1762,9 @@ impl Engine {
         }
         let leaves = listed.unwrap_or_else(|| self.chunkable_scope_members(instance_key, &members));
         let teardowns = self.scope_teardown_prefix(instance_key, &leaves, clears_compensation);
-        // Charge what `emit` actually journals (#3559 review): it stamps
-        // terminal deadlines and settles a canceled job's agent history, so
-        // the pre-emit estimate only decides whether the next member is
-        // tried; the bytes spent are measured off the log.
+        // Charge what `emit` actually journals (#3559 review): the pre-emit
+        // estimate (`scope_teardown_bytes`) only decides whether the next
+        // member is tried; the bytes spent are measured off the log.
         let mut spent = 0u64;
         let mut taken = 0usize;
         for (estimate, events) in teardowns {
@@ -1779,7 +1793,7 @@ impl Engine {
     /// boundary), each member also drops the compensation state scoped to
     /// it: once it is gone, the trigger's scope-wide cleanup can no longer
     /// see it.
-    fn scope_teardown_prefix(
+    pub(super) fn scope_teardown_prefix(
         &self,
         instance_key: Key,
         members: &[Key],
@@ -1802,7 +1816,7 @@ impl Engine {
                 // nested inside it.
                 self.push_scoped_compensation_cleared(&mut events, instance_key, *member, &[]);
             }
-            let bytes = journal_bytes(&events);
+            let bytes = self.scope_teardown_bytes(&events);
             let fits = fanout_budget::scope_teardown_member_fits(
                 spent,
                 bytes,
