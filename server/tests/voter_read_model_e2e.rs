@@ -30,7 +30,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use nano_server_net::security::basic::hash_secret;
 use raft_cluster::{Cluster, partition_of, request, request_with, service_task_bpmn, wait_for};
 use serde_json::{Value, json};
 
@@ -471,18 +470,28 @@ fn needs_a_peer(c: &Cluster, id: usize) -> bool {
     complete.len() == PARTITIONS as usize && complete.contains(&0)
 }
 
+/// The users, each with its own name as the password. The hashes have the
+/// lowest cost argon2id allows: a debug build needs a second to check one of
+/// normal cost, and every request checks one.
+const USERS: [(&str, &str); 2] = [
+    (
+        "root",
+        "$argon2id$v=19$m=8,t=1,p=1$dGVzdC1zYWx0LXJvb3Q$kn6P2kULwZrZuudjl/sIy9qEeyc3H4BJhKdgiB33r34",
+    ),
+    (
+        "ann",
+        "$argon2id$v=19$m=8,t=1,p=1$dGVzdC1zYWx0LWFubg$ytF7rpG6eEt6FaNpYA1moaNPHxuhu24Ef+Tod5i7/9c",
+    ),
+];
+
 #[test]
 fn a_forwarded_read_obeys_the_callers_authorizations_as_on_the_owner() {
     const OPEN: &str = "demo";
     const CLOSED: &str = "secret";
     let dir = tempfile::tempdir().unwrap();
     let users = dir.path().join("users.toml");
-    let entries = ["root", "ann"].map(|u| {
-        format!(
-            "[[user]]\nusername = \"{u}\"\nhash = \"{}\"\n",
-            hash_secret(u).unwrap()
-        )
-    });
+    let entries =
+        USERS.map(|(u, hash)| format!("[[user]]\nusername = \"{u}\"\nhash = \"{hash}\"\n"));
     std::fs::write(&users, entries.concat()).unwrap();
     let config = dir.path().join("nanobpm.toml");
     std::fs::write(

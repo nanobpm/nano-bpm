@@ -16111,6 +16111,7 @@ pub(crate) mod tests {
                 index,
                 raft_state,
                 start_dispatch_rr,
+                at_ms,
             } = nanobpmn_engine_core::decode_event_json(line).unwrap()
             else {
                 lines.push(if line.starts_with(r#"{"ProcessDeployed":"#) {
@@ -16132,6 +16133,7 @@ pub(crate) mod tests {
                 index,
                 raft_state: serde_json::json!({ "digest": digest }).to_string(),
                 start_dispatch_rr,
+                at_ms,
             };
             lines.push(serde_json::to_string(&record).unwrap());
             let payload = lines.join("\n") + "\n";
