@@ -65,6 +65,7 @@ fn request_owned_tasks_spawn_through_the_caller_scope() {
         for (_, src) in crate::search::FAMILY_SOURCES
             .iter()
             .chain(crate::rest::AREA_SOURCES)
+            .chain(&[("signal_broadcast.rs", include_str!("signal_broadcast.rs"))])
         {
             offenders.extend(offending_sites(src, is_bare_spawn, ALLOWED));
         }
