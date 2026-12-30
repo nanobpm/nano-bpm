@@ -10628,7 +10628,7 @@ impl ReadStore {
             let terminal = terminal_transition_key(&tx, event)?;
             let d = project(&tx, event, position, now)?;
             if let Some(batch) = split.as_mut() {
-                batch.projected(&tx, event, position)?;
+                batch.projected(&tx, event, position, now)?;
             }
             inflight_delta += d;
             if let Some(k) = terminal {
@@ -12964,6 +12964,9 @@ impl ReadStore {
         if !self.instance_history_tombstones_reclaimable()? {
             return Ok(0);
         }
+        if let Some(split) = &self.split {
+            split.step("tombstones may be reclaimed, not read")?;
+        }
         let cutoff = now_ms().saturating_sub(min_age_ms);
         // Snapshot the tombstones, then decide retention with the shard's
         // connection released: `retained` may be arbitrarily costly and must
@@ -12992,6 +12995,12 @@ impl ReadStore {
             }
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
+            // A descendant in a history file that cannot be read is still to be
+            // named, with the time of the entry of its ancestor. Checked here,
+            // so that no deletion comes between the check and the reclaim.
+            if self.split.is_some() && history::hot::removals_pending(&tx)? {
+                break;
+            }
             for key in chunk {
                 dropped += tx.execute(
                     "DELETE FROM deleted_process_instances WHERE key = ?1 AND deleted_at_ms <= ?2",

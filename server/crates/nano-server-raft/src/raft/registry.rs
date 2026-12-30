@@ -66,6 +66,7 @@ impl RaftRegistry {
 
     /// Hosts `part`, keyed by its partition id.
     pub fn insert(&self, part: Arc<RaftPartition>) {
+        super::debug_stall::watch(&part);
         let mut partitions = self.partitions.lock().unwrap_or_else(|e| e.into_inner());
         if partitions.is_empty() {
             tracing::info!(target: super::LOG_TARGET, "{FIRST_REGISTRATION_LOG} partition={}", part.partition_id);

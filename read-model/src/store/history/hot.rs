@@ -635,7 +635,7 @@ pub(super) fn revoke_lost_expiries(conn: &Connection, end: u64) -> rusqlite::Res
 }
 
 /// Whether a segment may still hold copies that are void.
-pub(super) fn removals_pending(conn: &Connection) -> rusqlite::Result<bool> {
+pub(in crate::store) fn removals_pending(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM split_purges) OR EXISTS ( \
            SELECT 1 FROM split_tombstones WHERE revoked = 0 AND version > \
@@ -657,6 +657,54 @@ pub(super) fn tombstone(conn: &Connection, key: Key) -> rusqlite::Result<bool> {
         params![key as i64, version as i64],
     )?;
     Ok(true)
+}
+
+/// [`tombstone`] for an instance of this partition that an ancestor's deletion
+/// reached. Reads of the archive go by the table that this also fills.
+pub(super) fn tombstone_descendant(
+    conn: &Connection,
+    key: Key,
+    now_ms: u64,
+) -> rusqlite::Result<bool> {
+    conn.execute(
+        "INSERT OR IGNORE INTO deleted_process_instances (key, deleted_at_ms) VALUES (?1, ?2)",
+        params![key as i64, now_ms as i64],
+    )?;
+    tombstone(conn, key)
+}
+
+/// [`tombstone_descendant`] when the deletion of one of `ancestors` came
+/// before. It has the time of the first deletion that reached it, its own
+/// included, so replicas agree whenever each of them finds the descendant. The
+/// versions have the order of the deletions; the times need not, because the
+/// clock may go back. `now_ms` is only for a deletion without an entry, as one
+/// of another partition.
+pub(super) fn tombstone_found_later(
+    conn: &Connection,
+    key: Key,
+    ancestors: &[Key],
+    now_ms: u64,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT t.version, d.deleted_at_ms FROM split_tombstones t \
+         JOIN deleted_process_instances d USING (key) WHERE t.key = ?1 AND t.revoked = 0",
+    )?;
+    let mut first: Option<(i64, i64)> = None;
+    for k in std::iter::once(&key).chain(ancestors) {
+        let deletion = stmt
+            .query_row([*k as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        first = first.into_iter().chain(deletion).min();
+    }
+    if let Some((_, at)) = first {
+        // Its own deletion may have come in between.
+        conn.prepare_cached(
+            "UPDATE deleted_process_instances SET deleted_at_ms = ?2 \
+             WHERE key = ?1 AND deleted_at_ms <> ?2",
+        )?
+        .execute([key as i64, at])?;
+    }
+    tombstone_descendant(conn, key, first.map_or(now_ms, |(_, at)| at.max(0) as u64))
 }
 
 /// The log creates `key` at a position it never had before in this lineage.
@@ -692,7 +740,7 @@ pub(super) fn supersede(conn: &Connection, key: Key) -> rusqlite::Result<()> {
 /// and the remote correlations of all of them. Records the deletion of each
 /// instance it reaches, because their lineage goes with the rows. Returns the
 /// instances it reached.
-pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<Vec<Key>> {
+pub(super) fn delete_tree(conn: &Connection, key: Key, now_ms: u64) -> rusqlite::Result<Vec<Key>> {
     let mut doomed: Vec<Key> = vec![key];
     doomed.extend(
         conn.prepare_cached("SELECT key FROM split_ancestors WHERE ancestor = ?1")?
@@ -735,8 +783,10 @@ pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<Vec<K
         // entry of the deletion, which outlives them.
         if k != key {
             super::codec::delete_rows(conn, UnitId::Instance(k))?;
+            tombstone_descendant(conn, k, now_ms)?;
+        } else {
+            tombstone(conn, k)?;
         }
-        tombstone(conn, k)?;
         forget(conn, k)?;
     }
     Ok(doomed)

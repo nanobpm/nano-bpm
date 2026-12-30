@@ -12,6 +12,7 @@ use super::split::{LogRange, Place, RetentionMode, Split, SplitConfig};
 use super::{HistoryError, Scope, TableRows, UnitId, codec, hot, sqlite};
 use crate::store::ReadStore;
 
+mod failure_cases;
 mod reads;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -526,13 +527,16 @@ fn a_replica_that_moved_at_another_time_has_the_same_rows_and_revision() {
 
 #[test]
 fn a_change_waits_for_a_missing_file_and_reads_name_it() {
-    for mode in [
-        RetentionMode::Off,
-        RetentionMode::Drop,
-        RetentionMode::Archive,
+    // `Off` with a count is the fixed cap.
+    for (mode, max_instances) in [
+        (RetentionMode::Off, 0),
+        (RetentionMode::Off, 1),
+        (RetentionMode::Drop, 0),
+        (RetentionMode::Archive, 0),
     ] {
         let mut rig = Rig::with(SplitConfig {
             retention: mode,
+            max_instances,
             ..SplitConfig::default()
         });
         run(&mut rig, 1..=1);
@@ -1721,8 +1725,11 @@ fn the_digest_does_not_depend_on_where_an_instance_is() {
         ..SplitConfig::default()
     });
     run(&mut start, 1..=4);
+    // A tree, whose deletion is recorded for each instance of it.
+    start.push([created(7, None), created(8, Some(7))]);
+    start.push([completed(8), completed(7)]);
     start.drain();
-    start.push([updated(1, 7), deleted(2), created(9, None)]);
+    start.push([updated(1, 7), deleted(2), deleted(7), created(9, None)]);
     run(&mut start, 5..=6);
     let want = {
         let plain = plain(&start.log);
