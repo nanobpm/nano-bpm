@@ -685,7 +685,8 @@ impl ServerImpl {
                     format!(
                         "this node's first copy of it is not complete ({have} of {of} log \
                          entries) and node {}, which may hold the rest, does not answer; start \
-                         that node, or give the rest up: put an empty node at its address, or \
+                         that node, or give the rest up: put an empty node at its address (with \
+                         NANOBPMN_LEAD_FROM_EMPTY=1 if another replica is down too), or \
                          restart another replica with NANOBPMN_LEAD_FROM_EMPTY=1 (restarting \
                          this node drops its part)",
                         node(from)

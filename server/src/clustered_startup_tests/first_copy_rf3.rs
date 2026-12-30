@@ -281,6 +281,45 @@ async fn an_empty_replacement_lets_the_longest_part_lead() {
     c.end().await;
 }
 
+/// Only one partial follower runs. An empty replacement of the leader leaves
+/// the other replica silent, so it is not enough; with the override it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_replacement_with_the_override_lets_the_only_remaining_part_lead() {
+    let (mut c, _) = leader_lost_during_the_first_copy().await;
+    let status = c.nodes[1].held_lineage_debug();
+    assert!(
+        status.contains("(with NANOBPMN_LEAD_FROM_EMPTY=1 if another replica is down too)"),
+        "{status}"
+    );
+    c.cut(1, None);
+    c.stop(2).await;
+    std::fs::remove_dir_all(c.roots[0].path().join("raft")).expect("an emptied disk");
+    c.start_again(0).await;
+    for _ in 0..10 {
+        c.tick(&[0, 1]).await;
+        assert!(!leads(&c.nodes[0], 0) && !leads(&c.nodes[1], 1));
+    }
+    let status = c.nodes[1].held_lineage_debug();
+    assert!(
+        status.contains("node 2, which may hold the rest"),
+        "{status}"
+    );
+
+    c.nodes[0]
+        .rebuild_depth_probe
+        .lead_from_empty
+        .store(true, SeqCst);
+    c.wait_leads(1, &[0, 1]).await;
+    c.keys.truncate(1);
+    assert!(
+        holds_all(&c.nodes[1], &c.keys).await,
+        "it leads from its part"
+    );
+    c.write(1, 1).await;
+    c.catch_up(1, &[0]).await;
+    c.end().await;
+}
+
 /// Both followers caught up once and are behind again, as they always are
 /// under load. That does not delay the failover.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

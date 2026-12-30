@@ -656,14 +656,17 @@ that says `first copy`. If the leader never returns, the most that is left is th
 that node holds, **in memory: restarting it drops that part**. So do not restart it.
 Either:
 
-- start an empty replacement at the leader's old address. The longest part then leads,
-  without a restart of any waiting node; or
+- start an empty replacement at the leader's old address. Once every other replica
+  answers, the longest part leads, without a restart of any waiting node; or
 - restart **another** replica of the partition with `NANOBPMN_LEAD_FROM_EMPTY=1`. It
   loses its own part, but its setting also lets the node with the longest part lead.
   Remove the setting afterwards.
 
-If no other replica runs, use the replacement: restarting the only waiting node with the
-setting makes it lead from nothing, and its part is lost as well.
+If only one waiting node runs, the replacement alone is not enough: the node also waits
+for the other silent replica. Bring that one back too, or start the empty replacement with
+`NANOBPMN_LEAD_FROM_EMPTY=1`, and remove the setting afterwards. The waiting node then
+leads with its part. Do not restart the waiting node with the setting: it would lead from
+nothing, and its part would be lost as well.
 
 A follower that completed its copy once takes over at once, as before. During a rolling
 upgrade, a node still on an older release can take over with an incomplete copy, so let
