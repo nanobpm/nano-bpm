@@ -1512,7 +1512,8 @@ fn writer_loop(
                 // Forward to the read-model exporter shard for this write's
                 // partition in log (fsync) order. `None` events_arc means this
                 // journal has a private writer and used `local_export` above. The
-                // serialized size (`req.bytes.len()`) is the exporter-queue byte estimate for backpressure accounting.
+                // serialized size (`req.bytes.len()`) is the exporter-queue byte
+                // estimate for backpressure accounting.
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
                 forward_shared_export(
                     &exporter,

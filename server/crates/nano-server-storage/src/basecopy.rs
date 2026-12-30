@@ -1159,8 +1159,9 @@ fn pin(
     }
     // The journal writer appends a write, adds it to `total_events` and only
     // then hands it to the exporter (#5039): after the fsync in `sync`
-    // durability, possibly before it in `async`. R was read first, so on a healthy node it is never past `total`,
-    // however busy the node is: a larger R holds events the journal lost.
+    // durability, possibly before it in `async`. R was read first, so on a
+    // healthy node it is never past `total`, however busy the node is: a
+    // larger R holds events the journal lost.
     let total = shared.total_events.load(Ordering::Acquire);
     if base > total {
         return Err(invalid(format!(
