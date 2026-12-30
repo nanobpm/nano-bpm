@@ -520,7 +520,7 @@ async fn owner_statistics_read_answers_known_and_404s_unknown() {
     let shard = &server.store.shards()[0].1;
     shard.export(&[&created(20), &activated(20, 201)]).unwrap();
     let kind = crate::falcon::ReadKind::ProcessInstanceElementStatistics;
-    let (status, body) = server.read_by_key_local(kind, 20);
+    let (status, body) = server.read_by_key_local(kind, 20, &mut None);
     assert_eq!(status, 200);
     let r: models::ProcessInstanceElementStatisticsQueryResult =
         serde_json::from_value(body.unwrap()).unwrap();
@@ -529,7 +529,7 @@ async fn owner_statistics_read_answers_known_and_404s_unknown() {
         (r.items[0].element_id.as_str(), r.items[0].active),
         ("t", 1)
     );
-    assert_eq!(server.read_by_key_local(kind, 99).0, 404);
+    assert_eq!(server.read_by_key_local(kind, 99, &mut None).0, 404);
 }
 
 /// #3206 review: an owner's statistics answer maps to a result only on 200
@@ -578,7 +578,8 @@ async fn call_hierarchy_owner_answer_keeps_the_parent_and_fails_closed() {
         *parent_process_instance_key = Some(7);
     }
     shard.export(&[&child]).unwrap();
-    let (status, body) = server.read_by_key_local(crate::falcon::ReadKind::ProcessInstance, 30);
+    let (status, body) =
+        server.read_by_key_local(crate::falcon::ReadKind::ProcessInstance, 30, &mut None);
     assert_eq!(status, 200);
     assert_eq!(
         call_hierarchy_node_from_owner(2, status, body).unwrap(),

@@ -52,7 +52,8 @@ async fn served(node: &ServerImpl, key: u64) -> (bool, bool) {
         node.process_instance_from_replica(key, LegacyLeader::Excused)
             .await
             .is_some(),
-        node.owner_active_row_current(key).await,
+        node.owner_row_current(key, ProcessInstanceState::Active)
+            .await,
     )
 }
 
@@ -184,7 +185,7 @@ async fn active_reads_skip_the_fence_only_for_a_leader_without_read_index() {
     // Capability present (node 1 leads): the fence decides.
     let member = n0.raft_registry().get(0).expect("node 0 hosts partition 0");
     assert!(
-        n0.fenced_member_runs_instance(0, &member, old_led, Some(led))
+        n0.fenced_member_confirms_row(0, &member, old_led, ProcessInstanceState::Active, Some(led))
             .await,
         "the old leader still leads"
     );
@@ -192,8 +193,14 @@ async fn active_reads_skip_the_fence_only_for_a_leader_without_read_index() {
     // The exception was granted under node 2, and leadership moved before the
     // engine answered: it no longer holds, whoever leads now.
     assert!(
-        !n0.fenced_member_runs_instance(0, &member, old_led, Some(led))
-            .await,
+        !n0.fenced_member_confirms_row(
+            0,
+            &member,
+            old_led,
+            ProcessInstanceState::Active,
+            Some(led)
+        )
+        .await,
         "an exception granted under a former leader serves nothing"
     );
     let new_led = create(&n1, 0).await;
@@ -232,13 +239,19 @@ async fn active_reads_skip_the_fence_only_for_a_leader_without_read_index() {
     let lineage = n0.local_read_lineage(&member, 0);
     let led = replica_read::LedLineage { leader: 1, lineage };
     assert!(
-        n0.fenced_member_runs_instance(0, &member, new_led, Some(led))
+        n0.fenced_member_confirms_row(0, &member, new_led, ProcessInstanceState::Active, Some(led))
             .await
     );
     member.raft.shutdown().await.expect("stop the member");
     assert!(
-        !n0.fenced_member_runs_instance(0, &member, new_led, Some(led))
-            .await,
+        !n0.fenced_member_confirms_row(
+            0,
+            &member,
+            new_led,
+            ProcessInstanceState::Active,
+            Some(led)
+        )
+        .await,
         "an exception without a live leader serves nothing"
     );
     parity_shutdown(nodes, serve).await;
