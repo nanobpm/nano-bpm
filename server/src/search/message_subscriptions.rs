@@ -1049,34 +1049,42 @@ impl ServerImpl {
 
 /// The reference sort value of `field` for a `searchMessageSubscriptions`
 /// entry.
-fn msg_sub_sort_val(e: &MsgSubEntry, field: &str) -> query::SortVal {
-    let type_str = msg_sub_type_str;
+fn msg_sub_sort_field(field: &str) -> query::SortField<MsgSubEntry> {
     match field {
-        "processDefinitionId" => query::SortVal::Str(e.process_definition_id.clone()),
+        "processDefinitionId" => query::SortField::Text(|e| e.process_definition_id.clone()),
         "processDefinitionKey" => {
-            query::key_sort_val(e.process_definition_key.as_deref().unwrap_or(""))
+            query::SortField::Key(|e| e.process_definition_key.as_deref().unwrap_or(""))
         }
         "processDefinitionVersion" => {
-            query::opt_num_sort_val(e.process_definition_version.map(|v| v as i128))
+            query::SortField::OptNum(|e| e.process_definition_version.map(|v| v as i128))
         }
-        "processInstanceKey" => query::opt_num_sort_val(e.process_instance_key.map(|v| v as i128)),
-        "elementId" => query::SortVal::Str(e.element_id.clone()),
-        "elementInstanceKey" => query::opt_num_sort_val(e.element_instance_key.map(|v| v as i128)),
-        "messageName" => query::SortVal::Str(e.message_name.clone()),
-        "correlationKey" => query::opt_str_sort_val(e.correlation_key.as_deref()),
-        "lastUpdatedDate" => query::SortVal::Num(e.last_updated_ms as i128),
-        "businessId" => query::opt_str_sort_val(e.business_id.as_deref()),
-        "toolName" => query::opt_str_sort_val(e.tool_name.as_deref()),
-        "messageSubscriptionType" => query::SortVal::Str(type_str(e)),
-        "messageSubscriptionState" => query::SortVal::Str(e.state.to_string()),
+        "processInstanceKey" => {
+            query::SortField::OptNum(|e| e.process_instance_key.map(|v| v as i128))
+        }
+        "elementId" => query::SortField::Text(|e| e.element_id.clone()),
+        "elementInstanceKey" => {
+            query::SortField::OptNum(|e| e.element_instance_key.map(|v| v as i128))
+        }
+        "messageName" => query::SortField::Text(|e| e.message_name.clone()),
+        "correlationKey" => query::SortField::OptText(|e| e.correlation_key.as_deref()),
+        "lastUpdatedDate" => query::SortField::Num(|e| e.last_updated_ms as i128),
+        "businessId" => query::SortField::OptText(|e| e.business_id.as_deref()),
+        "toolName" => query::SortField::OptText(|e| e.tool_name.as_deref()),
+        "messageSubscriptionType" => query::SortField::Text(msg_sub_type_str),
+        "messageSubscriptionState" => query::SortField::Text(|e| e.state.to_string()),
         // `processDefinitionName` / `inboundConnectorType` are never
         // projected (null), so all rows tie and the subscription-key
         // tiebreak orders them.
-        "processDefinitionName" | "inboundConnectorType" => query::SortVal::Num(0),
-        "messageSubscriptionKey" => query::SortVal::Num(e.subscription_key as i128),
-        "tenantId" => query::SortVal::Str("<default>".to_string()),
-        _ => query::SortVal::Num(e.subscription_key as i128),
+        "processDefinitionName" | "inboundConnectorType" => query::SortField::Num(|_| 0),
+        "messageSubscriptionKey" => query::SortField::Num(|e| e.subscription_key as i128),
+        "tenantId" => query::SortField::Text(|_| "<default>".to_string()),
+        _ => query::SortField::Num(|e| e.subscription_key as i128),
     }
+}
+
+/// The value of `e` on `field` (see [`msg_sub_sort_field`]).
+fn msg_sub_sort_val(e: &MsgSubEntry, field: &str) -> query::SortVal {
+    msg_sub_sort_field(field).value(e)
 }
 
 /// Sorts `entries` in the reference order (the single order both
@@ -1162,25 +1170,30 @@ fn filter_needs_definition(filter: Option<&models::CorrelatedMessageSubscription
 }
 
 /// The reference sort value of `field` for `e`.
-fn corr_sort_val(e: &CorrEntry, field: &str) -> query::SortVal {
+fn corr_sort_field(field: &str) -> query::SortField<CorrEntry> {
     match field {
-        "correlationKey" => query::SortVal::Str(e.correlation_key.clone()),
-        "correlationTime" => query::SortVal::Num(e.correlation_time_ms as i128),
-        "elementId" => query::SortVal::Str(e.element_id.clone()),
-        "elementInstanceKey" => query::SortVal::Num(e.element_instance_key as i128),
-        "messageName" => query::SortVal::Str(e.message_name.clone()),
-        "partitionId" => query::SortVal::Num(e.partition_id as i128),
-        "processDefinitionId" => query::SortVal::Str(e.process_definition_id.clone()),
+        "correlationKey" => query::SortField::Text(|e| e.correlation_key.clone()),
+        "correlationTime" => query::SortField::Num(|e| e.correlation_time_ms as i128),
+        "elementId" => query::SortField::Text(|e| e.element_id.clone()),
+        "elementInstanceKey" => query::SortField::Num(|e| e.element_instance_key as i128),
+        "messageName" => query::SortField::Text(|e| e.message_name.clone()),
+        "partitionId" => query::SortField::Num(|e| e.partition_id as i128),
+        "processDefinitionId" => query::SortField::Text(|e| e.process_definition_id.clone()),
         "processDefinitionKey" => {
-            query::key_sort_val(e.process_definition_key.as_deref().unwrap_or(""))
+            query::SortField::Key(|e| e.process_definition_key.as_deref().unwrap_or(""))
         }
-        "processInstanceKey" => query::SortVal::Num(e.process_instance_key as i128),
-        "subscriptionKey" => query::SortVal::Num(e.subscription_key as i128),
-        "tenantId" => query::SortVal::Str("<default>".to_string()),
-        "businessId" => query::opt_str_sort_val(e.business_id.as_deref()),
-        "messageKey" => query::SortVal::Num(e.message_key as i128),
-        _ => query::SortVal::Num(e.message_key as i128),
+        "processInstanceKey" => query::SortField::Num(|e| e.process_instance_key as i128),
+        "subscriptionKey" => query::SortField::Num(|e| e.subscription_key as i128),
+        "tenantId" => query::SortField::Text(|_| "<default>".to_string()),
+        "businessId" => query::SortField::OptText(|e| e.business_id.as_deref()),
+        "messageKey" => query::SortField::Num(|e| e.message_key as i128),
+        _ => query::SortField::Num(|e| e.message_key as i128),
     }
+}
+
+/// The value of `e` on `field` (see [`corr_sort_field`]).
+fn corr_sort_val(e: &CorrEntry, field: &str) -> query::SortVal {
+    corr_sort_field(field).value(e)
 }
 
 /// Sorts `entries` in the reference order (the single order both read paths
@@ -1418,7 +1431,7 @@ impl ServerImpl {
         sort_corr_entries(&mut matched, sort);
         let sorted: Vec<((u64, u64), CorrEntry)> =
             matched.into_iter().map(|e| (corr_key(&e), e)).collect();
-        let page = query::paginate_pinned(sorted, page, sort, "", corr_sort_val)
+        let page = query::paginate_pinned(sorted, page, sort, "", corr_sort_field)
             .map_err(CorrPageError::Cursor)?;
         Ok(CorrPage {
             items: page.items,
@@ -1564,7 +1577,7 @@ impl ServerImpl {
             PageWindow::Backward { before, .. } => Some(before),
         }
         .and_then(|key| {
-            let values = query::pinned_position::<(u64, u64)>(page, sort)?;
+            let values = query::pinned_position::<(u64, u64), _>(page, sort, corr_sort_field)?;
             order.pos(query::value_of_sort_val(values.first()?)?, key)
         });
         let Some(predicates) = pushed.predicates("subscriptionKey", true) else {
@@ -1805,7 +1818,7 @@ impl ServerImpl {
             page,
             sort,
             "messageSubscriptionKey",
-            msg_sub_sort_val,
+            msg_sub_sort_field,
         )
         .map_err(CorrPageError::Cursor)?;
         Ok(MsgSubPage {

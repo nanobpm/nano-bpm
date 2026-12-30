@@ -394,7 +394,7 @@ fn sort_dispatcher_sources(main_rs: &str, schema: &str) -> Vec<String> {
                 .min()
                 .unwrap_or(rest.len());
             let mut window = rest[..end].to_string();
-            // Follow, transitively, the named `*_sort_val` accessors the
+            // Follow, transitively, the named `*_sort_val` / `*_sort_field` accessors the
             // window calls or passes as a fn pointer (e.g. `job_sort_val`),
             // and the shared-crate search fn it falls back to
             // (`nanobpmn_search::<module>::<fn>(`), whose own dispatcher then
@@ -425,7 +425,7 @@ fn sort_dispatcher_sources(main_rs: &str, schema: &str) -> Vec<String> {
         .collect()
 }
 
-/// The fns a sort dispatcher window delegates to: every `*_sort_val`
+/// The fns a sort dispatcher window delegates to: every `*_sort_val` / `*_sort_field`
 /// identifier (called or passed as a fn pointer) and every
 /// `nanobpmn_search::<module>::<fn>` it calls.
 fn delegated_fns(window: &str) -> BTreeSet<String> {
@@ -441,10 +441,12 @@ fn delegated_fns(window: &str) -> BTreeSet<String> {
         tail[..end].to_string()
     };
     let mut names = BTreeSet::new();
-    for (i, _) in window.match_indices("_sort_val") {
-        let next = window[i + "_sort_val".len()..].chars().next();
-        if next.is_none_or(|c| !is_ident(c)) {
-            names.insert(format!("{}_sort_val", ident_before(i)));
+    for suffix in ["_sort_val", "_sort_field"] {
+        for (i, _) in window.match_indices(suffix) {
+            let next = window[i + suffix.len()..].chars().next();
+            if next.is_none_or(|c| !is_ident(c)) {
+                names.insert(format!("{}{suffix}", ident_before(i)));
+            }
         }
     }
     for (i, m) in window.match_indices("nanobpmn_search::") {
@@ -457,7 +459,7 @@ fn delegated_fns(window: &str) -> BTreeSet<String> {
             }
         }
     }
-    names.retain(|n| !n.is_empty() && n != "_sort_val");
+    names.retain(|n| !n.is_empty() && n != "_sort_val" && n != "_sort_field");
     names
 }
 
