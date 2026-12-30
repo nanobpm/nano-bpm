@@ -211,7 +211,7 @@ async fn a_synchronous_correlation_keeps_every_target_attributed() {
                 seen.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push((target, who));
-                RoutedApply::Applied(Vec::new())
+                RoutedApply::Applied(Default::default())
             }
         }),
     )
@@ -233,7 +233,7 @@ async fn a_correlation_refused_after_an_empty_match_is_a_rejection() {
     let (_, applied, failed, rejected) =
         apply_publish_targets(vec![3, 0], Some(9), true, |t, _| {
             std::future::ready(if t == 3 {
-                RoutedApply::Applied(Vec::new())
+                RoutedApply::Applied(Default::default())
             } else {
                 RoutedApply::Failed(403, "forbidden".into())
             })
@@ -246,7 +246,7 @@ async fn a_correlation_refused_after_an_empty_match_is_a_rejection() {
     // A publication keeps the #2609 rule: partial, never a rejection.
     let (_, _, failed, rejected) = apply_publish_targets(vec![3, 0], Some(9), false, |t, _| {
         std::future::ready(if t == 3 {
-            RoutedApply::Applied(Vec::new())
+            RoutedApply::Applied(Default::default())
         } else {
             RoutedApply::Failed(403, "forbidden".into())
         })
@@ -266,7 +266,7 @@ async fn a_correlation_refused_after_an_empty_match_is_a_rejection() {
     }];
     let (_, _, failed, rejected) = apply_publish_targets(vec![3, 0], Some(9), true, |t, _| {
         std::future::ready(if t == 3 {
-            RoutedApply::Applied(correlated.clone())
+            RoutedApply::Applied(correlated.clone().into())
         } else {
             RoutedApply::Failed(403, "forbidden".into())
         })
@@ -336,7 +336,7 @@ async fn a_correlation_refused_after_a_dispatched_start_is_partial() {
     assert!(!correlation_delivered(&[]));
     let (_, _, failed, rejected) = apply_publish_targets(vec![0, 3], Some(9), true, |t, _| {
         std::future::ready(if t == 0 {
-            RoutedApply::Applied(vec![dispatched_start()])
+            RoutedApply::Applied(vec![dispatched_start()].into())
         } else {
             RoutedApply::Failed(403, "forbidden".into())
         })

@@ -1620,6 +1620,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                         EntryOutcomes,
                         crate::journal::Commit,
                         EntryDigest,
+                        u64,
                     )> = self
                         .engine
                         .with(move |journal| {
@@ -1831,17 +1832,18 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                             }
                             // Fold exactly the events this entry journals
                             // into the chain and record it in the same frame.
-                            let digest = journal.raft_entry_digest(log_id.index, cutover);
+                            let (digest, event_bytes) =
+                                journal.sized_raft_entry_digest(log_id.index, cutover);
                             let raft_state =
                                 journaled_raft_state(log_id, &membership, Some(digest))
                                     .inspect_err(|_| journal.abort_raft_entry())?;
                             let (_, commit) = journal
                                 .commit_raft_entry(log_id.index, raft_state)
                                 .inspect_err(|_| journal.abort_raft_entry())?;
-                            Ok((outcomes, commit, digest))
+                            Ok((outcomes, commit, digest, event_bytes))
                         })
                         .await;
-                    let (outcomes, commit, digest) = match applied {
+                    let (outcomes, commit, digest, event_bytes) = match applied {
                         Ok(ok) => ok,
                         Err(e) => {
                             tracing::error!(
@@ -1873,7 +1875,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                         match outcome {
                             (_, Ok((events, deployment))) => {
                                 items.push(ReplicatedItem {
-                                    events: events.to_vec(),
+                                    events,
                                     error: None,
                                     error_title: None,
                                     deployment,
@@ -1893,6 +1895,14 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .last_applied = Some(log_id);
+                    // Whoever drops the response (the Raft core on a follower)
+                    // runs on an async worker, so it must not be the one that
+                    // frees an oversized command's events (#4789).
+                    if event_bytes >= event_disposal::OFF_WORKER_BYTES {
+                        event_disposal::free_off_worker(
+                            items.iter().map(|i| Arc::clone(&i.events)).collect(),
+                        );
+                    }
                     responses.push(ReplicatedResponse { items });
                 }
                 EntryPayload::Membership(mem) => {
