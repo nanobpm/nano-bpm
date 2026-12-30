@@ -586,6 +586,8 @@ impl Batcher {
         let command_limit = bounds.command_limit_bytes;
         let gate_raft = raft.clone();
         let gate_transport = transport.clone();
+        let held = Arc::new(tokio::sync::watch::Sender::new(false));
+        let batch_held = held.clone();
         // #3597 review: the policy stamp is derived from the replicated fence
         // state, read from this replica's engine.
         let fence_engine = engine.clone();
@@ -1122,6 +1124,14 @@ impl Batcher {
                     refuse_unbound(subs);
                     continue;
                 }
+                // A hold taken after these submissions were queued still
+                // refuses them (#4312).
+                if *batch_held.borrow() {
+                    for s in subs {
+                        let _ = s.resp.send(Err(ProposeError::Leader));
+                    }
+                    continue;
+                }
                 // #4043: the gates above await peers and the engine, so a
                 // command may have expired since it was dequeued. Nothing
                 // awaits between this claim and the write.
@@ -1187,7 +1197,7 @@ impl Batcher {
             engine,
             gate_raft,
             gate_transport,
-            held: Arc::new(tokio::sync::watch::Sender::new(false)),
+            held,
         }
     }
 

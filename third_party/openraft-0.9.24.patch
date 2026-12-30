@@ -162,7 +162,15 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
  use std::marker::PhantomData;
  use std::sync::atomic::Ordering;
  use std::sync::Arc;
-@@ -153,6 +154,65 @@
+@@ -54,6 +55,7 @@
+ use crate::error::QuorumNotEnough;
+ use crate::error::RPCError;
+ use crate::error::Timeout;
++use crate::error::WriteOutcomeUnknown;
+ use crate::log_id::LogIdOptionExt;
+ use crate::log_id::RaftLogId;
+ use crate::metrics::RaftDataMetrics;
+@@ -153,6 +155,65 @@
      }
  }
  
@@ -228,7 +236,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
  // TODO: remove SM
  /// The core type implementing the Raft protocol.
  pub struct RaftCore<C, N, LS, SM>
-@@ -206,6 +266,16 @@
+@@ -206,6 +267,16 @@
  
      pub(crate) command_state: CommandState,
  
@@ -245,7 +253,38 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
      pub(crate) span: Span,
  
      pub(crate) _p: PhantomData<SM>,
-@@ -723,11 +793,28 @@
+@@ -508,6 +579,30 @@
+         true
+     }
+ 
++    /// nano-bpm (#4797): tell the clients whose entries an accepted snapshot covers that the outcome
++    /// is unknown. These entries are never applied one by one, so nothing else would answer them.
++    ///
++    /// `committed` is the first index not committed before the snapshot was accepted: entries below it
++    /// are already queued to be applied, and are answered by that. It must run before the engine's
++    /// commands do: when the snapshot conflicts with a local entry, `DeleteConflictLog` answers every
++    /// uncommitted write as not applied, although the snapshot may include the ones it covers.
++    fn answer_writes_covered_by_snapshot(&mut self, committed: u64) {
++        let covered_end = self.engine.state.committed().next_index();
++        if covered_end <= committed {
++            // Rejected, or not newer than the local state: nothing is installed.
++            return;
++        }
++
++        let mut covered = self.client_resp_channels.split_off(&committed);
++        let mut above = covered.split_off(&covered_end);
++        self.client_resp_channels.append(&mut above);
++
++        for (log_index, tx) in covered {
++            tracing::warn!(log_index, "a snapshot covers a pending write: its outcome is unknown");
++            tx.send(Err(ClientWriteError::WriteOutcomeUnknown(WriteOutcomeUnknown { log_index })));
++        }
++    }
++
+     /// Send a heartbeat message to every followers/learners.
+     ///
+     /// Currently heartbeat is a blank log
+@@ -723,11 +818,28 @@
  
          let callback = LogFlushed::new(log_io_id, tx);
  
@@ -279,7 +318,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
      }
  
      #[tracing::instrument(level = "debug", skip_all)]
-@@ -748,11 +835,32 @@
+@@ -748,11 +860,32 @@
              end
          );
  
@@ -314,7 +353,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
          tracing::debug!(
              entries = display(DisplaySlice::<_>(entries.as_slice())),
              "about to apply"
-@@ -824,10 +932,11 @@
+@@ -824,10 +957,11 @@
  
          let session_id = ReplicationSessionId::new(leader.vote.clone(), membership_log_id.clone());
  
@@ -327,7 +366,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
              self.engine.state.committed().cloned(),
              progress_entry.matching,
              network,
-@@ -885,6 +994,7 @@
+@@ -885,6 +1019,7 @@
              if let Some(cmd) = res {
                  tracing::debug!("early return: postpone command: {:?}", cmd);
                  self.engine.output.postpone_command(cmd);
@@ -335,7 +374,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
  
                  if tracing::enabled!(Level::DEBUG) {
                      for c in self.engine.output.iter_commands().take(8) {
-@@ -896,6 +1006,11 @@
+@@ -896,6 +1031,11 @@
              }
          }
  
@@ -347,7 +386,17 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
          Ok(())
      }
  
-@@ -1329,6 +1444,20 @@
+@@ -1158,7 +1298,9 @@
+                 self.engine.handle_begin_receiving_snapshot(tx);
+             }
+             RaftMsg::InstallFullSnapshot { vote, snapshot, tx } => {
++                let committed = self.engine.state.committed().next_index();
+                 self.engine.handle_install_full_snapshot(vote, snapshot, tx);
++                self.answer_writes_covered_by_snapshot(committed);
+             }
+             RaftMsg::CheckIsLeaderRequest { tx } => {
+                 self.handle_check_is_leader_request(tx).await;
+@@ -1329,6 +1471,20 @@
                          }
                      }
  
@@ -368,7 +417,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
                      replication::Response::StorageError { error } => {
                          tracing::error!(
                              error = display(&error),
-@@ -1482,6 +1611,19 @@
+@@ -1482,6 +1638,19 @@
                  return;
              }
  
@@ -664,7 +713,28 @@ diff -ruN third_party/openraft-0.9.24/src/engine/handler/replication_handler/mod
 diff -ruN third_party/openraft-0.9.24/src/error.rs third_party/openraft-0.9.24/src/error.rs
 --- third_party/openraft-0.9.24/src/error.rs
 +++ third_party/openraft-0.9.24/src/error.rs
-@@ -708,7 +708,12 @@
+@@ -196,6 +196,20 @@
+     /// When writing a change-membership entry.
+     #[error(transparent)]
+     ChangeMembershipError(#[from] ChangeMembershipError<NID>),
++
++    /// nano-bpm (#4797): an installed snapshot covers the written entry.
++    #[error(transparent)]
++    WriteOutcomeUnknown(#[from] WriteOutcomeUnknown),
++}
++
++/// nano-bpm (#4797): a snapshot was installed over a log entry whose writer was still waiting. The
++/// snapshot carries no per-entry result and does not tell whether it includes this very entry, so the
++/// write may or may not have been applied.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
++#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
++#[error("the write's outcome is unknown: a snapshot was installed over log index {log_index}")]
++pub struct WriteOutcomeUnknown {
++    pub log_index: u64,
+ }
+ 
+ impl<NID, N> TryAsRef<ForwardToLeader<NID, N>> for ClientWriteError<NID, N>
+@@ -708,7 +722,12 @@
              Ok(_) => AppendEntriesResponse::Success,
              Err(e) => match e {
                  RejectAppendEntries::ByVote(v) => AppendEntriesResponse::HigherVote(v),

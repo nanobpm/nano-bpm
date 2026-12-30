@@ -632,6 +632,7 @@ impl Engine {
             element_id: element_id.clone(),
             scope,
             race: None,
+            started_at: 0,
         }];
         let mut followups = Vec::new();
 
@@ -1748,6 +1749,7 @@ impl Engine {
                 element_id: element_id.clone(),
                 scope,
                 race: None,
+                started_at: 0,
             },
             Event::ElementActivated {
                 instance_key,
@@ -1764,6 +1766,7 @@ impl Engine {
                 instance_key,
                 element_instance_key,
                 element_id,
+                ended_at: 0,
             },
         ]
     }
@@ -2198,6 +2201,7 @@ impl Engine {
                 instance_key,
                 element_instance_key,
                 element_id: element_id.clone(),
+                ended_at: 0,
             });
         }
         // Emit the decision-evaluation audit record (after ElementCompleted, before
@@ -2326,6 +2330,7 @@ impl Engine {
             instance_key,
             element_instance_key,
             element_id: element_id.clone(),
+            ended_at: 0,
         }];
         self.route_completion(
             completion_step::Phase::Deferred,
@@ -2478,6 +2483,7 @@ impl Engine {
             instance_key,
             element_instance_key,
             element_id: element_id.clone(),
+            ended_at: 0,
         }];
         // #901: a completing sub-process that holds compensable subscriptions
         // records its own handlerless scope subscription — or its explicit
@@ -2753,6 +2759,7 @@ impl Engine {
                 instance_key,
                 element_instance_key,
                 element_id,
+                ended_at: 0,
             }];
             events.extend(self.discard_instance_token_events(instance_key));
             // Resolve every incident still open on the instance before the
@@ -2798,6 +2805,7 @@ impl Engine {
             instance_key,
             element_instance_key,
             element_id,
+            ended_at: 0,
         }];
         events.extend(
             self.scope_teardown_events(instance_key, scope, None)
@@ -2925,6 +2933,7 @@ impl Engine {
                     instance_key,
                     element_instance_key,
                     element_id: element_id.clone(),
+                    ended_at: 0,
                 });
                 let (taken, step) = self.take_flow(instance_key, &element_id, flow_index, scope);
                 events.extend(taken);
@@ -2977,6 +2986,7 @@ impl Engine {
                     instance_key,
                     element_instance_key,
                     element_id: element_id.clone(),
+                    ended_at: 0,
                 }];
                 events.extend(taken);
                 (events, vec![step])
@@ -3129,6 +3139,7 @@ impl Engine {
             instance_key,
             element_instance_key,
             element_id: element_id.clone(),
+            ended_at: 0,
         });
         let mut followups = Vec::new();
         for flow_index in selected {
@@ -3175,6 +3186,7 @@ impl Engine {
                     instance_key,
                     element_instance_key,
                     element_id: element_id.clone(),
+                    ended_at: 0,
                 });
                 let mut followups = Vec::new();
                 for flow_index in selected {
@@ -3524,6 +3536,7 @@ impl Engine {
                     element_id: element_id.clone(),
                     scope,
                     race: None,
+                    started_at: 0,
                 });
                 // #1437: a join bypasses `activate_with_key`, so the
                 // listener-scope registration there never runs for it — register
@@ -3575,6 +3588,7 @@ impl Engine {
                     instance_key,
                     element_instance_key,
                     element_id: element_id.clone(),
+                    ended_at: 0,
                 });
                 let mut followups = Vec::new();
                 for (taken, step) in self.take_all_flows(instance_key, &element_id, scope) {
@@ -3835,7 +3849,7 @@ impl Engine {
         let mut ended: BTreeSet<Key> = log[from..]
             .iter()
             .filter_map(|e| match e {
-                Event::ProcessInstanceTerminated { instance_key }
+                Event::ProcessInstanceTerminated { instance_key, .. }
                 | Event::ProcessInstanceCompleted { instance_key } => Some(*instance_key),
                 _ => None,
             })
@@ -3934,7 +3948,10 @@ impl Engine {
         teardown_idx: Option<&boundary::TeardownIndex<'_>>,
     ) -> Vec<Event> {
         let mut cancels = self.discard_instance_token_events_with(instance_key, teardown_idx);
-        cancels.push(Event::ProcessInstanceTerminated { instance_key });
+        cancels.push(Event::ProcessInstanceTerminated {
+            instance_key,
+            terminated_at: 0,
+        });
         cancels
     }
 

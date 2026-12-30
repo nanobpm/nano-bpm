@@ -75,7 +75,7 @@ impl ServerImpl {
         let excused = if self.raft_replicated() {
             match Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND)).await {
                 Ok(()) => None,
-                // Rolling upgrade: see `owner_active_row_current`.
+                // Rolling upgrade: see `owner_row_current`.
                 Err(ReadFenceError::LeaderPredatesReadIndex { led, .. })
                     if legacy_leader == LegacyLeader::Excused =>
                 {
@@ -118,7 +118,7 @@ impl ServerImpl {
         if active {
             // The engine re-check also proves the member was not replaced.
             return self
-                .fenced_member_runs_instance(p, part, key, excused)
+                .fenced_member_confirms_row(p, part, key, ProcessInstanceState::Active, excused)
                 .await
                 .then_some(chain);
         }
@@ -382,8 +382,8 @@ impl ServerImpl {
 }
 
 /// Why a leader-confirmed read position could not be obtained. The variants
-/// are told apart only by the ACTIVE by-key check
-/// ([`ServerImpl::owner_active_row_current`]); for every other caller both
+/// are told apart only by the live-row by-key check
+/// ([`ServerImpl::owner_row_current`]); for every other caller both
 /// are a retryable 503 ([`into_http`](Self::into_http)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReadFenceError {
@@ -393,7 +393,7 @@ pub(crate) enum ReadFenceError {
         why: String,
         /// The leader, and the lineage this member was on before it was
         /// asked. Whoever excuses the missing read index must check that
-        /// both still hold ([`ServerImpl::fenced_member_runs_instance`]).
+        /// both still hold ([`ServerImpl::fenced_member_confirms_row`]).
         led: LedLineage,
     },
     /// Anything else: no live leader, an unreachable leader, a timed-out or
@@ -438,55 +438,57 @@ impl ReadFenceError {
 }
 
 /// What the engine of the Raft member this node hosts for a partition says
-/// about one instance, for [`owner_active_row_servable`] (#4502).
+/// about one instance, for [`owner_row_servable`] (#4502).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EngineInstanceView {
-    /// The engine runs the instance (resident or cold, non-terminal).
-    Active,
-    /// The engine holds no running instance under the key: it reached a
-    /// terminal state (evicted, or a terminal shell) or never existed.
-    NotActive,
+    /// The engine holds the instance (resident or cold) in this state, named
+    /// as its read-model row would name it.
+    Held(ProcessInstanceState),
+    /// The engine holds no instance under the key: it ended and was evicted,
+    /// or never existed.
+    Absent,
     /// The lookup could not decide (dead or stalled actor, fenced journal,
     /// unreadable cold row).
     Unknown,
 }
 
-/// #4502: whether the owner may serve a by-key read whose read-model row says
-/// the instance is ACTIVE. The read model is a projection that lags the
-/// engine, and after a restart it replays a backlog: it can hold an instance's
-/// creation while the committed log (which a survivor has already served as
-/// COMPLETED through the replica fallback, #4165) has completed it. Such an
-/// ACTIVE row is served only when the hosted member has caught up with its
-/// leader and applied through a leader-confirmed position taken AFTER the
-/// row was read, its engine, consulted after that, still runs the instance,
-/// and that same member is still the installed, live one after the lookup (a
-/// rebuild in between reuses the engine under an empty log, so its answer
-/// proves nothing about the position the member confirmed); otherwise the owner reports itself unavailable, so the gateway
-/// falls back to a survivor's replica engine (or answers a retryable 503).
-/// A terminal row is always servable: the projection never moves a terminal
-/// instance back to ACTIVE. Pure and total, so the decision is tested
-/// exhaustively apart from the engine plumbing.
-pub(crate) fn owner_active_row_servable(
-    row_active: bool,
+/// Whether the owner may serve a by-key read whose read-model row says the
+/// instance is in state `row` (#4502, #4919). The read model is a projection
+/// that lags the engine, and after a restart it replays a backlog: it can hold
+/// an instance's creation or suspension while the committed log (which a
+/// survivor has already served through the replica fallback, #4165) has
+/// completed or resumed it. A row that has not ended is therefore served only
+/// when the hosted member has caught up with its leader and applied through a
+/// leader-confirmed position taken AFTER the row was read, its engine,
+/// consulted after that, still holds the instance in the row's state, and that
+/// same member is still the installed, live one after the lookup (a rebuild in
+/// between reuses the engine under an empty log, so its answer proves nothing
+/// about the position the member confirmed); otherwise the owner reports
+/// itself unavailable, so the gateway falls back to a survivor's replica
+/// engine (or answers a retryable 503). An ended row is always servable: the
+/// projection never revives an ended instance. Pure and total, so the decision
+/// is tested exhaustively apart from the engine plumbing.
+pub(crate) fn owner_row_servable(
+    row: ProcessInstanceState,
     member_awaiting_leader: bool,
     member_replaced: bool,
     engine: EngineInstanceView,
 ) -> bool {
-    if !row_active {
+    if history_state_ended(row) {
         return true;
     }
     if member_awaiting_leader || member_replaced {
         return false;
     }
-    matches!(engine, EngineInstanceView::Active)
+    engine == EngineInstanceView::Held(row)
 }
 
 impl ServerImpl {
     /// The owner side of a forwarded by-key read (`GetByKey`): the local
     /// read-model answer of [`read_by_key_local`](Self::read_by_key_local),
-    /// except that an instance row reading ACTIVE the Raft member's engine
-    /// does not confirm is answered `503` instead (#4502, see
-    /// [`owner_active_row_servable`]). For a partition this node does not own
+    /// except that the row of an instance that has not ended is answered `503`
+    /// when the Raft member's engine does not confirm its state (#4502, #4919,
+    /// see [`owner_row_servable`]). For a partition this node does not own
     /// it answers an instance read from its replica engine, then from its
     /// promoted history ([`promoted_history_body`](Self::promoted_history_body)):
     /// a peer asks that while the owner is unreachable (#4616). A miss there is `503`, not
@@ -511,46 +513,40 @@ impl ServerImpl {
             .await;
             return found.map_or((503, None), |b| (200, Some(b)));
         }
-        let (status, body) = self.read_by_key_local(kind, key);
-        let instance_read = matches!(
-            kind,
-            ReadKind::ProcessInstance | ReadKind::ProcessInstanceHistory
-        );
-        let row_active = status == 200
-            && body
-                .as_ref()
-                .and_then(|b| b.get("state"))
-                .and_then(|v| v.as_str())
-                == Some(ProcessInstanceState::Active.as_str());
-        if instance_read && row_active && !self.owner_active_row_current(key).await {
+        let mut row = None;
+        let (status, body) = self.read_by_key_local(kind, key, &mut row);
+        if let Some(state) = row
+            && !self.owner_row_current(key, state).await
+        {
             return (503, None);
         }
         (status, body)
     }
 
-    /// Whether this owner's ACTIVE read-model row for `key`, read before the
-    /// call, is still current (#4502). Without Raft there is no replica that
+    /// Whether this owner's read-model row for `key`, read before the call and
+    /// in state `row`, is still current (#4502, #4919). An ended row always is
+    /// ([`owner_row_servable`]). Without Raft there is no replica that
     /// could have served a newer state, so the row stands. With Raft, a
     /// member not registered yet (the boot window) cannot confirm the row,
     /// and a caught-up member must still pass a per-read leader-confirmed
     /// apply barrier ([`partition_raft_fence`](Self::partition_raft_fence)):
     /// the catch-up latch alone tolerates a committed but unapplied
-    /// completion (#4503 review).
+    /// completion (#4503 review) or resumption.
     ///
     /// One exception, for a rolling upgrade: a live leader that does not
     /// advertise `raft-read-index-v1` (a release before v0.25) can never give
-    /// a read index, so requiring one would make every ACTIVE row of its
+    /// a read index, so requiring one would make every live row of its
     /// partition unreadable until it is upgraded. Such a partition keeps the
     /// earlier behaviour: a caught-up member that is not replaced serves the
-    /// row its engine still runs, without the leader fence. The exception
+    /// row its engine agrees with, without the leader fence. The exception
     /// holds only while that leader still leads the same lineage once the
     /// engine has answered: after a leader change the new leader may confirm
     /// a read index, so the row needs one again. The #4502 race
-    /// (a committed completion this member has not applied yet) therefore
+    /// (a committed change this member has not applied yet) therefore
     /// stays possible only while a node older than v0.25 leads the partition,
     /// as in those releases. Every other fence failure still answers 503.
-    pub(crate) async fn owner_active_row_current(&self, key: u64) -> bool {
-        if !self.raft_replicated() {
+    pub(crate) async fn owner_row_current(&self, key: u64, row: ProcessInstanceState) -> bool {
+        if history_state_ended(row) || !self.raft_replicated() {
             return true;
         }
         let p = partition_of(key);
@@ -567,13 +563,13 @@ impl ServerImpl {
             Err(ReadFenceError::LeaderPredatesReadIndex { led, .. }) => Some(led),
             Err(ReadFenceError::Unconfirmed(_)) => return false,
         };
-        self.fenced_member_runs_instance(p, &part, key, unfenced_under)
+        self.fenced_member_confirms_row(p, &part, key, row, unfenced_under)
             .await
     }
 
-    /// The second half of [`owner_active_row_current`](Self::owner_active_row_current):
-    /// `part`, which passed the apply barrier, has an engine that still runs
-    /// `key`. The member is judged AFTER the engine turn (#4503 review): a
+    /// The second half of [`owner_row_current`](Self::owner_row_current):
+    /// `part`, which passed the apply barrier, has an engine that still holds
+    /// `key` in state `row`. The member is judged AFTER the engine turn (#4503 review): a
     /// receiver rebuild retires the member before it reuses its engine under
     /// an empty log, where an older snapshot can make a completed instance
     /// ACTIVE again. So a member that is still installed and live once the
@@ -583,11 +579,12 @@ impl ServerImpl {
     /// leader predates the read index: the excuse must still hold after the
     /// engine turn, so the member must follow the same live leader on the
     /// same lineage.
-    pub(crate) async fn fenced_member_runs_instance(
+    pub(crate) async fn fenced_member_confirms_row(
         &self,
         p: u64,
         part: &Arc<crate::raft::RaftPartition>,
         key: u64,
+        row: ProcessInstanceState,
         unfenced_under: Option<LedLineage>,
     ) -> bool {
         let engine = bounded_engine_turn(part.sm_engine(), move |j| {
@@ -596,15 +593,11 @@ impl ServerImpl {
             }
             let state = j.engine().state();
             match j.instance_any(key) {
-                Ok(Some(inst)) => {
-                    match readstore::process_instance_row_from_instance(state, &inst) {
-                        Some(row) if row.state == ProcessInstanceState::Active => {
-                            EngineInstanceView::Active
-                        }
-                        _ => EngineInstanceView::NotActive,
-                    }
-                }
-                Ok(None) => EngineInstanceView::NotActive,
+                Ok(Some(inst)) => readstore::process_instance_row_from_instance(state, &inst)
+                    .map_or(EngineInstanceView::Absent, |r| {
+                        EngineInstanceView::Held(r.state)
+                    }),
+                Ok(None) => EngineInstanceView::Absent,
                 Err(_) => EngineInstanceView::Unknown,
             }
         })
@@ -622,7 +615,7 @@ impl ServerImpl {
                 return false;
             }
         }
-        owner_active_row_servable(true, part.awaiting_leader_state(), replaced, engine)
+        owner_row_servable(row, part.awaiting_leader_state(), replaced, engine)
     }
 }
 
@@ -634,7 +627,7 @@ impl ServerImpl {
     /// index and the member waits until it has applied through it (#3529).
     /// With `replicated` and no registered group (the Raft boot window) it
     /// fails closed; a genuinely non-Raft deployment passes. Shared by the
-    /// owned-partitions history fence (#2472) and the owner's ACTIVE-row
+    /// owned-partitions history fence (#2472) and the owner's live-row
     /// check (#4502), so both prove freshness one way.
     pub(crate) async fn partition_raft_fence(
         &self,

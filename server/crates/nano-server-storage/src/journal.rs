@@ -7489,10 +7489,10 @@ impl Journal {
         // The latch-only capabilities (#4055 incremental stage cleanup, #4779
         // ad-hoc completion wait, #4761 terminated ad-hoc tools, #4798
         // compensation around an event sub-process, #4839 listener job errors,
-        // #4853 `end` listeners of a cancelled ad-hoc container): a local journal
-        // has no leader to activate them through the log and no peer to agree
-        // with, so it always runs them; a replicated one only once the latch is
-        // applied.
+        // #4853 `end` listeners of a cancelled ad-hoc container, #4906 element
+        // lifecycle instants): a local journal has no leader to activate them
+        // through the log and no peer to agree with, so it always runs them; a
+        // replicated one only once the latch is applied.
         let local = !(self.replicated_apply || self.raft_entry.is_some());
         self.engine.set_scope_teardown_stage_cleanup(local);
         self.engine.set_adhoc_completion_waits(local);
@@ -7501,6 +7501,7 @@ impl Journal {
             .set_event_subprocess_enclosing_compensation(local);
         self.engine.set_listener_job_error_rejection(local);
         self.engine.set_adhoc_cancelled_end_listeners(local);
+        self.engine.set_element_lifecycle_instants(local);
         self.arm_local_start_admission(command);
     }
 
@@ -13313,7 +13314,7 @@ mod tests {
         assert!(
             events.iter().any(|e| matches!(
                 e,
-                Event::ProcessInstanceTerminated { instance_key } if *instance_key == child_key
+                Event::ProcessInstanceTerminated { instance_key, .. } if *instance_key == child_key
             )),
             "cold child is terminated with its call activity"
         );
@@ -13523,7 +13524,7 @@ mod tests {
         assert_eq!(journal.cold_count(), 0);
         assert!(events
             .iter()
-            .any(|e| matches!(e, Event::ProcessInstanceTerminated { instance_key } if *instance_key == key)));
+            .any(|e| matches!(e, Event::ProcessInstanceTerminated { instance_key, .. } if *instance_key == key)));
     }
 
     #[test]

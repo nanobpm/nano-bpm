@@ -241,7 +241,9 @@ pub enum ProposeError {
     /// should re-resolve the leader and retry.
     Leader,
     /// Any other propose failure (storage fault, batcher teardown, arity
-    /// mismatch, …). Not a leadership race; surfaced as an internal error.
+    /// mismatch, a snapshot installed over the pending entry (#4797), …). Not
+    /// a leadership race: the command may have been applied, so it is
+    /// surfaced as an internal error.
     Other(String),
     /// Refused by bounded command admission (#4020): the proposing lane was
     /// saturated, or the command outlived its queue deadline before it was

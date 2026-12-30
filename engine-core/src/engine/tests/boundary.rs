@@ -1089,7 +1089,7 @@ fn interrupting_a_call_activity_via_a_boundary_cancels_its_child() {
     assert!(
         fired.iter().any(|e| matches!(
             e,
-            Event::ProcessInstanceTerminated { instance_key } if *instance_key == child_key
+            Event::ProcessInstanceTerminated { instance_key, .. } if *instance_key == child_key
         )),
         "the boundary interrupt cancels the spawned child instead of orphaning it"
     );
@@ -1175,7 +1175,7 @@ fn boundary_teardown_emits_parent_terminating_before_nested_call_child() {
         .expect("sub emits ElementTerminating");
     let leaf_terminated = fired
         .iter()
-        .position(|e| matches!(e, Event::ProcessInstanceTerminated { instance_key } if *instance_key == leaf_key))
+        .position(|e| matches!(e, Event::ProcessInstanceTerminated { instance_key, .. } if *instance_key == leaf_key))
         .expect("the nested call child is terminated");
     assert!(
         sub_terminating < leaf_terminated,

@@ -1534,7 +1534,8 @@ pub enum ClientFrame {
     /// each waiting instance's partition, so a broadcast must reach EVERY
     /// partition. Local-only: the peer applies on its own led partitions and
     /// does **not** re-forward, so there is no fan-out loop. Answered by a
-    /// `CommandResult` carrying `{signalKey, appliedPartitions}`.
+    /// `CommandResult` carrying `{signalKey, appliedPartitions,
+    /// failedPartitions, ownsFailedPartitions}`; an older peer omits the last.
     ///
     /// Mixed-version: a peer predating this frame cannot decode it; the
     /// broadcast REST endpoint answered 501 before, so the upgrade boundary is

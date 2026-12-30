@@ -590,7 +590,7 @@ fn at_once_cancel_cancels_tasks_running_canceling_chains() {
     expected.sort();
     assert_eq!(canceled_jobs, expected);
     assert!(events.iter().any(
-        |e| matches!(e, Event::ProcessInstanceTerminated { instance_key } if *instance_key == inst)
+        |e| matches!(e, Event::ProcessInstanceTerminated { instance_key, .. } if *instance_key == inst)
     ));
     assert!(engine
         .state()
