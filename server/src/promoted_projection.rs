@@ -168,7 +168,8 @@ impl ServerImpl {
                 // The backfill projected every ended instance it seeded, whose
                 // ends are never exported again: acknowledge them (#4517 review)
                 // so they do not pin the projected mark this member broadcasts. Their
-                // shells stay: this shard is in memory and is rebuilt from the engine.
+                // shells and ended elements stay: this shard is in memory and is
+                // rebuilt from the engine.
                 j.acknowledge_backfill();
                 // A gate that starts paused acknowledges that pause at the
                 // engine's revision, captured in this same turn (#3732
@@ -600,8 +601,8 @@ pub(crate) fn last_raft_entry<'a>(
 }
 
 /// Tells partition `partition`'s engine that its Raft entries up to `entry` are
-/// projected, so it drops the ended element instances it kept for a snapshot
-/// (#4957). Call it after exporting `entry` to `sink`: it is sent once the sink
+/// projected, so it drops the ended element instances it kept for a snapshot,
+/// unless this member's read model is rebuilt from them (#4957). Call it after exporting `entry` to `sink`: it is sent once the sink
 /// confirms everything exported so far, which a remote target does later.
 /// Fire-and-forget, like the eviction of [`retire_terminal_keys`].
 pub(crate) fn acknowledge_projected_entry(

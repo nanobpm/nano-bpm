@@ -480,9 +480,14 @@ struct AckState {
     /// Events acknowledged contiguously but not yet committed (a commit failed).
     uncommitted: usize,
     /// Callbacks to run once every batch below their sequence number is
-    /// committed, in issue order.
+    /// committed, in issue order: at most [`WAITING_CAP`].
     waiting: std::collections::VecDeque<(u64, Box<dyn FnOnce() + Send>)>,
 }
+
+/// Most callbacks waiting behind an unacknowledged batch. Past it the newest
+/// replaces the one before it, which it covers; the older ones stay, so a batch
+/// stream that never drains still runs some.
+const WAITING_CAP: usize = 64;
 
 impl AckState {
     /// Takes the callbacks whose batches are all committed.
@@ -522,11 +527,16 @@ impl AckTracker {
     }
 
     /// Runs `then` once every batch issued so far is acknowledged and
-    /// committed, on the thread that commits the last one.
+    /// committed, on the thread that commits the last one. Behind a stalled
+    /// batch, a later callback may replace `then` (see
+    /// [`ProjectionSink::once_acknowledged`]).
     fn once_committed(&self, then: Box<dyn FnOnce() + Send>) {
         let due = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let next = st.next;
+            if st.waiting.len() >= WAITING_CAP {
+                st.waiting.pop_back();
+            }
             st.waiting.push_back((next, then));
             st.take_due()
         };
@@ -1876,6 +1886,26 @@ mod tests {
         later.ack();
         assert_eq!(*committed.lock().unwrap(), 0);
         assert_eq!(tracker.outstanding(), 2);
+    }
+
+    /// #5018 review: with one batch stuck and later ones delivered, a callback
+    /// per batch does not pile up. The oldest and the newest still run.
+    #[test]
+    fn callbacks_behind_a_stalled_batch_are_bounded() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let tracker = AckTracker::new(|_| Ok(()));
+        let stalled = tracker.issue(1);
+        for n in 0..10_000 {
+            let ran = ran.clone();
+            tracker.issue(1).ack();
+            tracker.once_committed(Box::new(move || ran.lock().unwrap().push(n)));
+        }
+        assert_eq!(tracker.state.lock().unwrap().waiting.len(), WAITING_CAP);
+        assert!(ran.lock().unwrap().is_empty());
+        stalled.ack();
+        let ran = ran.lock().unwrap();
+        assert_eq!((ran.first(), ran.last()), (Some(&0), Some(&9_999)));
+        assert_eq!(ran.len(), WAITING_CAP);
     }
 
     /// #5018 review: what waits for durable delivery runs once every batch

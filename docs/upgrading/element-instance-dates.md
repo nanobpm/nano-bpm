@@ -19,7 +19,9 @@ elements that ended in the gap with their real state and dates, including those
 that also started there. Each replica keeps an ended element in memory and in its
 snapshots until the member that projects the partition has projected it, at most
 the last 262,144 per partition. With a remote read-model exporter, that is when
-the remote target has acknowledged it. A snapshot written before the upgrade
+the remote target has acknowledged it. A promoted observer projects into memory, so
+it keeps them after that too, within the same limit, and still has them after a
+restart. Deleting an instance's history also deletes them. A snapshot written before the upgrade
 does not have them: elements that ended in its gap are reported as before.
 
 **Rolling upgrade**

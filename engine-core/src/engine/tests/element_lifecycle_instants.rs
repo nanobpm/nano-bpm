@@ -248,3 +248,44 @@ fn an_ended_element_names_the_definition_a_legacy_instance_resolves_to() {
         assert_eq!(keys, [if legacy { latest } else { pinned }]);
     }
 }
+
+/// #5018 review: deleting an instance's history before it is projected leaves
+/// none of its ended elements for a snapshot, live or replayed, and keeps those
+/// of other instances. Evicting the instance first changes nothing.
+#[test]
+fn deleted_history_leaves_no_ended_elements() {
+    let instances = |e: &Engine| -> Vec<Key> {
+        let snapshot = e.snapshot();
+        let ended = snapshot.state.ended_elements.iter();
+        ended.map(|r| r.instance_key).collect()
+    };
+    for evict in [false, true] {
+        let mut engine = Engine::new();
+        engine.set_raft_applied(1, String::new());
+        let mut log = vec![Event::RaftEntryApplied {
+            index: 1,
+            raft_state: String::new(),
+            start_dispatch_rr: 0,
+        }];
+        let mut apply = |engine: &mut Engine, command| {
+            let events = engine.apply_command_at(command, START).expect("applies");
+            log.extend(events.iter().cloned());
+            events.iter().find_map(|e| e.instance_key())
+        };
+        apply(&mut engine, Command::DeployProcess(two_tasks()));
+        let deleted = apply(&mut engine, Command::create_instance("p")).expect("created");
+        let other = apply(&mut engine, Command::create_instance("p")).expect("created");
+        apply(&mut engine, Command::cancel_instance(deleted));
+        assert!(instances(&engine).contains(&deleted));
+        if evict {
+            engine.evict_instances(&[deleted]);
+            assert!(instances(&engine).contains(&deleted), "not projected yet");
+        }
+        let delete = Command::DeleteProcessInstanceHistory {
+            instance_key: deleted,
+        };
+        apply(&mut engine, delete);
+        assert_eq!(instances(&engine), [other], "evicted: {evict}");
+        assert_eq!(instances(&Engine::replay(log)), [other], "evicted: {evict}");
+    }
+}

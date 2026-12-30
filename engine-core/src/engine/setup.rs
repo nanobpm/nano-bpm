@@ -1530,10 +1530,17 @@ impl Engine {
         self.state.ended_elements.projected_through(index);
     }
 
-    /// Drops the ended element instances of `entry` and of every entry applied
-    /// before it: the read model holds them. Ignored for an entry of another log.
-    pub fn ended_elements_projected_entry(&mut self, entry: state::RaftEntryId) {
-        self.state.ended_elements.projected_entry(entry);
+    /// The read model holds the ended element instances of `entry` and of every
+    /// entry applied before it: drops them, unless `keep`. Ignored for an entry
+    /// of another log.
+    pub fn ended_elements_projected_entry(&mut self, entry: state::RaftEntryId, keep: bool) {
+        self.state.ended_elements.projected_entry(entry, keep);
+    }
+
+    /// The read model holds every ended element instance, but in memory only:
+    /// keeps them, awaiting nothing.
+    pub fn ended_elements_backfilled(&mut self) {
+        self.state.ended_elements.all_projected();
     }
 
     /// Drops every ended element instance: the read model holds them all.

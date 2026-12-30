@@ -25,6 +25,7 @@ pub(super) fn record_ended(
     let process_definition_key = state.migration_source_key(instance);
     let ended = |(element_instance_key, element_id): (Key, &ElementId)| EndedElement {
         instance_key,
+        parent_instance_key: instance.parent_process_instance_key.unwrap_or(0),
         element_instance_key,
         element_id: element_id.clone(),
         scope: instance

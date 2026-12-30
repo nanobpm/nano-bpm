@@ -209,7 +209,8 @@ pub trait ProjectionSink: Send + Sync {
 
     /// Runs `then` once every event exported so far is durably projected: at
     /// once for a sink whose export projects synchronously, else when its
-    /// target acknowledged them all (#5018 review).
+    /// target acknowledged them all (#5018 review). A callback must cover the
+    /// earlier ones: a sink may drop one it has not run when a later one comes.
     fn once_acknowledged(&self, then: Box<dyn FnOnce() + Send>) {
         then();
     }

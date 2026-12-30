@@ -936,6 +936,9 @@ pub struct Journal {
     /// entry or retirement round after the engine was (re)placed, which seeds
     /// it from the ended instances the engine then holds.
     projection_ledger: Option<ProjectionLedger>,
+    /// This member projects into a read model that is in memory only, rebuilt
+    /// from this engine after a restart: projected ended elements stay (#4957).
+    keep_projected_elements: bool,
     /// #2847: job-lock expiries this journal counted into
     /// `nanobpm_job_lock_expirations_total` — a per-journal tally so tests can
     /// assert exact increments per expiry path, independent of the
@@ -2167,6 +2170,7 @@ impl Journal {
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
+            keep_projected_elements: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2226,6 +2230,7 @@ impl Journal {
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
+            keep_projected_elements: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2739,6 +2744,7 @@ impl Journal {
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
+            keep_projected_elements: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2807,6 +2813,7 @@ impl Journal {
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
+            keep_projected_elements: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2883,6 +2890,7 @@ impl Journal {
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
+            keep_projected_elements: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2953,6 +2961,7 @@ impl Journal {
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
+            keep_projected_elements: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -4948,6 +4957,7 @@ impl Journal {
     /// partition, so it keeps and reaps ended instances like any other replica
     /// (#4517 review).
     pub fn clear_exporter(&mut self) {
+        self.keep_projected_elements = false;
         if let Some(cell) = self.shared_exporter.as_ref() {
             cell.lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5037,11 +5047,15 @@ impl Journal {
     ///
     /// Their shells stay in the engine: a backfilled shard may be in memory
     /// only (a promoted observer), and a later snapshot plus restart rebuilds
-    /// it from this engine, so evicting them here would lose them for good.
+    /// it from this engine, so evicting them here would lose them for good. The
+    /// ended element instances stay for the same reason, and so do those that end
+    /// from now on, until [`clear_exporter`](Self::clear_exporter): up to
+    /// [`ENDED_ELEMENTS_CAP`](nanobpmn_engine_core::ENDED_ELEMENTS_CAP).
     pub fn acknowledge_backfill(&mut self) {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
         self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
-        self.engine.ended_elements_projected();
+        self.keep_projected_elements = true;
+        self.engine.ended_elements_backfilled();
         self.ended.all_projected();
     }
 
@@ -5070,7 +5084,8 @@ impl Journal {
     /// instances those ended are in the read model (#4957). Ignored for an entry
     /// of a log this engine left, whose indices name other entries here.
     pub fn elements_projected(&mut self, entry: nanobpmn_engine_core::RaftEntryId) {
-        self.engine.ended_elements_projected_entry(entry);
+        self.engine
+            .ended_elements_projected_entry(entry, self.keep_projected_elements);
     }
 
     /// The Raft index up to which every instance and element instance ended in
@@ -21588,7 +21603,7 @@ mod tests {
         assert_eq!(kept(&adopted), kept(&replica), "the snapshot has them");
         assert_eq!(adopted.projected_through(), Some(1));
         adopted.acknowledge_backfill();
-        assert_eq!(kept(&adopted), 0);
+        assert_eq!(adopted.projected_through(), Some(3));
 
         owner.elements_projected(entry_id(9));
         assert!(kept(&owner) > 0, "an index of another log");
@@ -21597,6 +21612,52 @@ mod tests {
         assert_eq!(owner.projected_through(), Some(3));
         replica.retire_projected(owner.projected_through(), low_water, 100);
         assert_eq!(kept(&replica), 0);
+    }
+
+    /// #5018 review: a promoted member's read model is in memory. After a
+    /// checkpoint and a restart it is rebuilt from the engine, so the engine
+    /// still has the elements that ended before and after the backfill, though
+    /// none of them holds back the mark this member broadcasts.
+    #[test]
+    fn a_backfilled_member_restarts_with_its_ended_elements() {
+        let rows = |engine: &EngineSnapshot| {
+            let store = ReadStore::open(None).expect("opens");
+            store.seed_from_engine_state(&engine.state).expect("seeds");
+            let mut rows: Vec<_> = store
+                .element_instances()
+                .iter()
+                .map(|r| (r.element_instance_key, r.state, r.end_date_ms))
+                .collect();
+            rows.sort_by_key(|r| r.0);
+            rows
+        };
+        let kept = |j: &Journal| j.engine().state().ended_elements.len();
+        let mut member = Journal::in_memory();
+        apply_raft_entry(&mut member, 1, Command::DeployProcess(demo()));
+        apply_raft_entry(&mut member, 2, Command::create_instance("demo"));
+        let before = kept(&member);
+        assert!(before > 0);
+        member.acknowledge_backfill();
+        assert_eq!(member.projected_through(), Some(2));
+        apply_raft_entry(&mut member, 3, Command::create_instance("demo"));
+        assert_eq!(member.projected_through(), Some(2));
+        let want = rows(&member.engine_snapshot());
+        member.elements_projected(entry_id(3));
+        assert_eq!(member.projected_through(), Some(3));
+
+        let snapshot = member.engine_snapshot();
+        let encoded = serde_json::to_vec(&snapshot).expect("encodes");
+        let mut restarted = Journal::in_memory();
+        restarted
+            .restore_engine_from_snapshot(serde_json::from_slice(&encoded).expect("decodes"))
+            .expect("restores");
+        assert_eq!(kept(&restarted), 2 * before);
+        assert_eq!(rows(&restarted.engine_snapshot()), want);
+
+        // No longer projecting, it drops them at the leader's mark.
+        member.clear_exporter();
+        member.retire_projected(Some(3), 0, 100);
+        assert_eq!(kept(&member), 0);
     }
 
     /// #5018 review: an acknowledgement the exporter sent for a log this

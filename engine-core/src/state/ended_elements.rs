@@ -9,15 +9,18 @@
 //!
 //! Each replica of a Raft partition appends here from the applied events and
 //! drops a record once the projecting member projected the Raft entry that ended
-//! it, the same mark that lets it drop an ended instance's shell. Dropping is
-//! replica-local in timing, so this is no part of the state's identity: equality
+//! it, the same mark that lets it drop an ended instance's shell. A member whose
+//! own read model is in memory keeps projected records too, since a restart
+//! rebuilds that read model from this state. Dropping is replica-local in timing, so this is no part of the state's identity: equality
 //! and the consistency digests ignore it.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::model::ElementId;
-use crate::shared_map::SharedQueue;
+use crate::shared_map::{SharedMap, SharedQueue};
 use crate::state::types::Key;
 
-/// Most records kept while the projecting member does not advance. Past it the
+/// Most records kept, projected or not. Past it the
 /// oldest go, and a replica that catches up from the snapshot falls back to
 /// what it knew without them.
 pub const ENDED_ELEMENTS_CAP: usize = 1 << 18;
@@ -27,6 +30,10 @@ pub const ENDED_ELEMENTS_CAP: usize = 1 << 18;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EndedElement {
     pub instance_key: Key,
+    /// The process instance that called this one, `0` for a root: deleting a
+    /// tree's history finds the records of children that left hot state.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub parent_instance_key: Key,
     pub element_instance_key: Key,
     pub element_id: ElementId,
     /// The enclosing scope's element instance, `0` for the root scope.
@@ -82,14 +89,18 @@ struct Mark {
     appended: u64,
 }
 
-/// The ended element instances awaiting projection, oldest first. Serializes
+/// The ended element instances kept here, oldest first. Serializes
 /// as the plain sequence of its records.
 #[derive(Clone, Debug, Default)]
 pub struct EndedElements {
-    records: SharedQueue<EndedElement>,
-    /// Records dropped from the front so far.
-    dropped: u64,
-    /// The entries applied since the oldest record here, oldest first.
+    /// By position: how many were appended before it.
+    records: SharedMap<u64, EndedElement>,
+    /// Records ever appended.
+    appended: u64,
+    /// Every record below this position is projected. Such a record is only
+    /// here on a member that keeps them.
+    projected: u64,
+    /// The entries applied since the oldest unprojected record, oldest first.
     marks: SharedQueue<Mark>,
     last: Option<RaftEntryId>,
     /// Off until a Raft entry was applied: a partition that is not replicated
@@ -100,7 +111,7 @@ pub struct EndedElements {
 impl EndedElements {
     /// The records, oldest first.
     pub fn iter(&self) -> impl Iterator<Item = &EndedElement> {
-        self.records.iter()
+        self.records.values()
     }
 
     pub fn len(&self) -> usize {
@@ -119,9 +130,11 @@ impl EndedElements {
         if !self.recording {
             return;
         }
-        self.records.push_back(record);
+        self.records.insert(self.appended, record);
+        self.appended = self.appended.saturating_add(1);
         if self.records.len() > ENDED_ELEMENTS_CAP {
-            self.drop_to(self.dropped.saturating_add(1));
+            self.records.pop_first();
+            self.settle();
         }
     }
 
@@ -142,12 +155,12 @@ impl EndedElements {
                 .collect();
         }
         self.last = Some(entry);
-        let appended = self.appended();
+        let appended = self.appended;
         let marked = self
             .marks
             .last()
             .is_some_and(|m| m.entry == entry && m.appended == appended);
-        if self.records.is_empty() || marked {
+        if self.projected == appended || marked {
             return;
         }
         self.marks.push_back(Mark {
@@ -157,46 +170,79 @@ impl EndedElements {
         });
         if self.marks.len() > ENDED_ELEMENTS_CAP {
             if let Some(oldest) = self.marks.pop_front() {
-                self.drop_to(oldest.appended);
+                self.project_to(oldest.appended, false);
             }
         }
     }
 
     /// Drops the records of the entries up to index `projected` of the current
-    /// log.
+    /// log, and any projected before.
     pub(crate) fn projected_through(&mut self, projected: u64) {
-        let mut to = self.dropped;
-        while let Some(mark) = self.marks.iter().next().copied() {
-            if mark.index > projected {
-                break;
-            }
-            to = mark.appended;
-            self.marks.pop_front();
-        }
-        self.drop_to(to);
+        let to = self
+            .marks
+            .iter()
+            .take_while(|mark| mark.index <= projected)
+            .last()
+            .map_or(self.projected, |mark| mark.appended);
+        self.project_to(to, false);
     }
 
-    /// Drops the records of `entry` and of every entry applied before it.
-    /// Ignored for an entry not applied here since the oldest record.
-    pub(crate) fn projected_entry(&mut self, entry: RaftEntryId) {
+    /// The records of `entry` and of every entry applied before it are
+    /// projected: drops them, unless `keep`. Ignored for an entry not applied
+    /// here since the oldest unprojected record.
+    pub(crate) fn projected_entry(&mut self, entry: RaftEntryId, keep: bool) {
         let to = self
             .marks
             .iter()
             .find(|mark| mark.entry == entry)
             .map(|mark| mark.appended);
         if let Some(to) = to {
-            self.drop_to(to);
+            self.project_to(to, keep);
         }
+    }
+
+    /// Every record is projected, and all are kept.
+    pub(crate) fn all_projected(&mut self) {
+        self.project_to(self.appended, true);
+    }
+
+    /// Drops the records of `instances` and of the instances they called:
+    /// their history is deleted.
+    pub(crate) fn delete_instances(&mut self, instances: &BTreeSet<Key>) {
+        if self.records.is_empty() {
+            return;
+        }
+        let mut called: BTreeMap<Key, BTreeSet<Key>> = BTreeMap::new();
+        for record in self.records.values() {
+            if record.parent_instance_key != 0 {
+                called
+                    .entry(record.parent_instance_key)
+                    .or_default()
+                    .insert(record.instance_key);
+            }
+        }
+        let mut deleted = instances.clone();
+        let mut open: Vec<Key> = instances.iter().copied().collect();
+        while let Some(instance) = open.pop() {
+            for child in called.remove(&instance).unwrap_or_default() {
+                if deleted.insert(child) {
+                    open.push(child);
+                }
+            }
+        }
+        self.records
+            .retain(|_, record| !deleted.contains(&record.instance_key));
+        self.settle();
     }
 
     /// Drops every record.
     pub(crate) fn clear(&mut self) {
-        self.dropped = self.appended();
+        self.projected = self.appended;
         self.records.clear();
         self.marks.clear();
     }
 
-    /// The Raft index of the oldest entry with a record left.
+    /// The Raft index of the oldest entry with an unprojected record.
     pub fn first_pending_index(&self) -> Option<u64> {
         self.marks.iter().next().map(|mark| mark.index)
     }
@@ -206,19 +252,34 @@ impl EndedElements {
         self.last
     }
 
-    fn appended(&self) -> u64 {
-        self.dropped.saturating_add(self.records.len() as u64)
+    /// The records below position `to` are projected. Drops every projected
+    /// record, unless `keep`.
+    fn project_to(&mut self, to: u64, keep: bool) {
+        self.projected = self.projected.max(to);
+        while !keep
+            && self
+                .records
+                .first_key_value()
+                .is_some_and(|(position, _)| *position < self.projected)
+        {
+            self.records.pop_first();
+        }
+        self.settle();
     }
 
-    fn drop_to(&mut self, to: u64) {
-        while self.dropped < to && self.records.pop_front().is_some() {
-            self.dropped = self.dropped.saturating_add(1);
-        }
+    /// Moves the projected position to the oldest unprojected record, and drops
+    /// the entries before it: they await nothing.
+    fn settle(&mut self) {
+        self.projected = self
+            .records
+            .range(self.projected..)
+            .next()
+            .map_or(self.appended, |(position, _)| *position);
         while self
             .marks
             .iter()
             .next()
-            .is_some_and(|mark| mark.appended <= self.dropped)
+            .is_some_and(|mark| mark.appended <= self.projected)
         {
             self.marks.pop_front();
         }
@@ -237,15 +298,17 @@ impl Eq for EndedElements {}
 #[cfg(feature = "serde")]
 impl serde::Serialize for EndedElements {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.records.serialize(s)
+        s.collect_seq(self.records.values())
     }
 }
 
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for EndedElements {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let records: Vec<EndedElement> = serde::Deserialize::deserialize(d)?;
         Ok(Self {
-            records: serde::Deserialize::deserialize(d)?,
+            appended: records.len() as u64,
+            records: (0..).zip(records).collect(),
             ..Self::default()
         })
     }
@@ -258,6 +321,7 @@ mod tests {
     fn ended(key: Key) -> EndedElement {
         EndedElement {
             instance_key: 1,
+            parent_instance_key: 0,
             element_instance_key: key,
             element_id: "t".into(),
             scope: 0,
@@ -332,19 +396,73 @@ mod tests {
         q.applied(old(1));
         q.push(ended(1));
         q.applied(old(2));
-        q.projected_entry(old(2));
+        q.projected_entry(old(2), false);
         assert!(q.is_empty());
         q.push(ended(2));
         q.applied(old(50));
         q.push(ended(3));
         q.applied(new(2));
-        q.projected_entry(old(2));
+        q.projected_entry(old(2), false);
         assert_eq!(keys(&q), [2, 3]);
         assert_eq!(q.first_pending_index(), Some(2));
-        q.projected_entry(old(50));
+        q.projected_entry(old(50), false);
         assert_eq!(keys(&q), [3], "the old log's own records still leave");
-        q.projected_entry(new(2));
+        q.projected_entry(new(2), false);
         assert!(q.is_empty());
+    }
+
+    /// #5018 review: a kept record is projected, so it holds no entry back, and
+    /// it leaves once a member that does not keep them learns the mark.
+    #[test]
+    fn a_kept_record_holds_no_entry_back() {
+        let mut q = EndedElements::default();
+        q.applied(entry(1));
+        q.push(ended(1));
+        q.applied(entry(2));
+        q.all_projected();
+        assert_eq!((keys(&q), q.first_pending_index()), (vec![1], None));
+        q.applied(entry(3));
+        assert_eq!(q.first_pending_index(), None, "entry 3 ended nothing");
+        q.push(ended(2));
+        q.applied(entry(4));
+        assert_eq!(q.first_pending_index(), Some(4));
+        q.projected_entry(entry(4), true);
+        assert_eq!((keys(&q), q.first_pending_index()), (vec![1, 2], None));
+        q.push(ended(3));
+        q.applied(entry(5));
+        q.projected_through(4);
+        assert_eq!((keys(&q), q.first_pending_index()), (vec![3], Some(5)));
+    }
+
+    /// #5018 review: the records left keep the entry that ended them, and an
+    /// entry left without any holds nothing back. A called instance goes with
+    /// its caller even once neither is in hot state.
+    #[test]
+    fn a_deleted_tree_leaves_the_other_records_and_their_entries() {
+        let of = |instance_key, parent_instance_key, key| EndedElement {
+            instance_key,
+            parent_instance_key,
+            ..ended(key)
+        };
+        let mut q = EndedElements::default();
+        q.applied(entry(1));
+        q.push(of(12, 11, 1));
+        q.push(of(11, 10, 2));
+        q.applied(entry(2));
+        q.push(of(20, 0, 3));
+        q.push(of(10, 0, 4));
+        q.applied(entry(3));
+        q.push(of(21, 20, 5));
+        q.applied(entry(4));
+        q.delete_instances(&[10].into());
+        assert_eq!((keys(&q), q.first_pending_index()), (vec![3, 5], Some(3)));
+        q.projected_entry(entry(3), false);
+        assert_eq!((keys(&q), q.first_pending_index()), (vec![5], Some(4)));
+        q.delete_instances(&[20].into());
+        assert_eq!((keys(&q), q.first_pending_index()), (vec![], None));
+        q.push(of(30, 0, 6));
+        q.applied(entry(5));
+        assert_eq!(q.first_pending_index(), Some(5));
     }
 
     /// The exporter acknowledges its last entry, which may have ended nothing.
@@ -355,7 +473,7 @@ mod tests {
         q.push(ended(1));
         q.applied(entry(2));
         q.applied(entry(3));
-        q.projected_entry(entry(3));
+        q.projected_entry(entry(3), false);
         assert!(q.is_empty());
         assert_eq!(q.first_pending_index(), None);
     }
