@@ -103,7 +103,8 @@ jobs:
             allow-unreleased: ''
             tag: v0.30.1
           # #4715 (ADR 0076 section 7): a cluster without a stored layout is
-          # upgraded one node at a time and adopts its placement as version 1.
+          # upgraded one node at a time and adopts its placement as version 1,
+          # also when members crash or go back to the old release (#4848).
           # Not a capability: pin the last release without layouts. The test
           # checks that on the binary.
           - feature: cluster-layout-adoption

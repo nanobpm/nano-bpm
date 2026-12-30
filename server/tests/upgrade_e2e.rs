@@ -70,6 +70,12 @@
 //! leader's snapshot from before the hand-off, never leads beside it, and
 //! rejoins once that leader takes a new snapshot or is upgraded.
 //!
+//! `a_cluster_adopts_its_layout_across_a_real_rolling_upgrade` (#4715) covers the
+//! stored cluster layout. Three more scenarios interrupt the adoption (#4848): an
+//! upgraded member is killed while others run the old release, one goes back to
+//! the old release for a while, and every member is killed after each step of the
+//! agreement and the commit that it has written to its disk.
+//!
 //! Ignored by default: it needs the old binary. Run it through
 //! `scripts/upgrade-harness.sh run <outdir>` (workflow
 //! `upgrade-harness.yml`, nightly and on merge batches).
@@ -94,6 +100,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nano_server_raft::layout_group::{
+    DEBUG_LAYOUT_PARKED_LINE, DEBUG_PARK_LAYOUT_ENV, LAYOUT_MILESTONES,
+};
 use nano_server_raft::raft::{
     DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV, FIRST_REGISTRATION_LOG, FIRST_TICK_LOG,
     HOLD_REGISTRATION_ENV,
@@ -539,9 +548,71 @@ fn request_as(
 
 fn wait_for(what: &str, limit: Duration, f: impl FnMut() -> bool, c: &Cluster) {
     if !holds_within(limit, f) {
-        panic!("timed out waiting for {what}\n{}", tail(&c.all_logs()));
+        panic!(
+            "timed out waiting for {what}\n{}\n{}",
+            progress_diagnostics(c),
+            tail(&c.all_logs())
+        );
     }
 }
+
+/// How far every member got, for a timed-out wait (#4575): per partition the
+/// Raft last-log and applied indexes (`/debug/raft`), the engine's instance
+/// states, its pending fan-out keys and the read-model position
+/// (`/debug/instances`). An applied index behind the last-log index is Raft
+/// lagging; a pending fan-out key is staged work still to run; finished engine
+/// instances that the REST answer still shows running are a projection that
+/// lags; an engine instance still active with none of these never received the
+/// command. The files on disk settle that last case: whether each member's Raft
+/// log holds the signal broadcast, and whether its journal holds the broadcast,
+/// the teardown's stage fence and its continuation records. The per-instance
+/// samples are left out: ids can be very long.
+fn progress_diagnostics(c: &Cluster) -> String {
+    let mut out = String::from("member progress (#4575):");
+    for id in 0..NODES {
+        for path in ["/debug/raft", "/debug/instances"] {
+            out.push_str(&format!("\n  node {id} {path}:"));
+            match request_within(DIAGNOSTIC_READ_LIMIT, c.port(id), "GET", path, None) {
+                Some((200, body)) => body
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("inst="))
+                    .for_each(|l| out.push_str(&format!("\n    {l}"))),
+                Some((code, body)) => out.push_str(&format!(" {code} {body}")),
+                None => out.push_str(" no answer"),
+            }
+        }
+        let data = &c.members[id].data;
+        for p in 0..PARTITIONS {
+            // Raw batches, not `raft_items`: that reads the selected
+            // feature's latch field and panics for a feature without one,
+            // which would hide this report.
+            let logged = raft_batches(data, p)
+                .iter()
+                .flat_map(|(_, normal)| normal["items"].as_array().cloned().unwrap_or_default())
+                .filter(|i| i.to_string().contains(SIGNAL_COMMAND))
+                .count();
+            out.push_str(&format!(
+                "\n  node {id} Raft log p{p}: {SIGNAL_COMMAND} x{logged}"
+            ));
+        }
+        let records = [SIGNAL_RECORD, SCOPE_STAGE_FENCE, STAGE_RECORD];
+        let journaled = journal_occurrences(data, &records);
+        out.push_str(&format!(
+            "\n  node {id} journal: {records:?} x{journaled:?}"
+        ));
+    }
+    out
+}
+
+/// The read limit of each diagnostic request: short, so a stalled member
+/// cannot hold back the report of an already-failed wait (6 requests, at most
+/// 12 s, against the 15 s limit of a regular request each).
+const DIAGNOSTIC_READ_LIMIT: Duration = Duration::from_secs(2);
+
+/// The signal broadcast command as a Raft log entry names it.
+const SIGNAL_COMMAND: &str = "\"BroadcastSignal\"";
+/// The journal record of a broadcast a partition applied.
+const SIGNAL_RECORD: &str = "{\"SignalBroadcast\":";
 
 /// Polls `f` until it holds; `false` once `limit` passes.
 fn holds_within(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
@@ -2407,6 +2478,53 @@ fn creates_wait_for_the_ingress_to_know_every_partition_leader() {
     });
     let keys = create_on_every_partition(&c, 0, "demo");
     assert_eq!(keys.len(), PARTITIONS as usize, "{keys:?}");
+}
+
+/// #4575: a timed-out wait reports how far every member got, so the failure
+/// itself tells a lost command, a Raft lag, unfinished staged work and a
+/// lagging projection apart.
+#[test]
+fn a_timed_out_wait_reports_member_progress() {
+    let c = Cluster::new("progress-report");
+    stub_ingress(&c, 0, |line| {
+        if line.starts_with("GET /debug/raft") {
+            "partition=1 node=0 last_log=9 applied=7\n".into()
+        } else {
+            "partition=1 owned=true led=true\n  instances={}\n  pending_fanouts=1 \
+             pending_fanout_keys=[42]\n    inst=5 elems=[]\n  read_model_position=11\n"
+                .into()
+        }
+    });
+    let raft = c.members[2].data.join("raft").join("p1");
+    std::fs::create_dir_all(&raft).unwrap();
+    std::fs::write(
+        raft.join("seg-0.ndjson"),
+        r#"{"log_id":{"index":4},"payload":{"Normal":{"items":[{"command":{"BroadcastSignal":{}}}]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        c.members[2].data.join("journal"),
+        r#"{"SignalBroadcast":{}}{"ScopeTeardownStaged":{}}"#,
+    )
+    .unwrap();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for("never", Duration::from_millis(1), || false, &c);
+    }))
+    .expect_err("the wait never holds");
+    let failure = failure.downcast_ref::<String>().unwrap();
+    for expected in [
+        "timed out waiting for never",
+        "last_log=9 applied=7",
+        "pending_fanout_keys=[42]",
+        "read_model_position=11",
+        "node 1 /debug/raft: no answer",
+        "node 2 Raft log p0: \"BroadcastSignal\" x0",
+        "node 2 Raft log p1: \"BroadcastSignal\" x1",
+        "x[1, 1, 0]",
+    ] {
+        assert!(failure.contains(expected), "no {expected:?} in: {failure}");
+    }
+    assert!(!failure.contains("inst=5"), "sample left out: {failure}");
 }
 
 /// #4559: a partition that never gets a leader fails the wait, naming the
@@ -7925,103 +8043,299 @@ fn layout_file(c: &Cluster, id: usize) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// RF=2 on three voters and one observer: every member runs another set of
-/// partitions, so a moved one shows.
+/// The order in which the members are upgraded. The observer goes first: it does
+/// not hold back a capability latch, so once every voter is new, an old observer
+/// can be refused until it is upgraded (`envelope_gate_agrees_with_admission_on_observers`
+/// in `peer.rs`).
+const ADOPTION_ORDER: [usize; NODES + 1] = [OBSERVER, 0, 1, 2];
+
+/// A cluster on the old release, about to adopt its layout.
+struct Adoption {
+    c: Cluster,
+    /// What each member runs ([`hosted`]), before and after.
+    placement: [Vec<(u64, bool)>; NODES + 1],
+    /// Instances that must stay active.
+    keys: Vec<String>,
+}
+
+impl Adoption {
+    /// Starts the old cluster, or `None` when this run tests something else.
+    ///
+    /// RF=2 on three voters and one observer: every member runs another set of
+    /// partitions, so a moved one shows.
+    fn start(name: &str) -> Option<Self> {
+        if feature() != LAYOUT_ADOPTION_FEATURE {
+            eprintln!(
+                "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+                 NANO_UPGRADE_FEATURE={LAYOUT_ADOPTION_FEATURE})",
+                feature()
+            );
+            return None;
+        }
+        let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+        assert!(
+            !binary_carries_feature(&old, "layout.json"),
+            "harness precondition: the old binary already stores a cluster layout"
+        );
+        let mut c = Cluster::with_observer(name);
+        c.env.push(("NANOBPMN_RF", "2"));
+        for id in 0..c.members.len() {
+            c.start(id, Bin::Old);
+        }
+        let placement = [
+            vec![(0, false), (2, false)],
+            vec![(0, false), (1, false)],
+            vec![(1, false), (2, false)],
+            vec![(0, true), (1, true), (2, true)],
+        ];
+        await_unmoved(&c, &placement, "on the all-old cluster");
+        deploy_resource(&c, OBSERVER, "parked.bpmn", &parked_bpmn("parked"));
+        let keys = create_on_every_partition(&c, OBSERVER, "parked");
+        Some(Self { c, placement, keys })
+    }
+
+    /// Restarts member `id` on `bin`, after a kill. The members work as before and
+    /// accept new work.
+    fn restart(&mut self, id: usize, bin: Bin, phase: &str) {
+        self.c.kill(id);
+        self.c.start(id, bin);
+        wait_ready(&self.c, id);
+        self.check_work(phase);
+    }
+
+    fn check_work(&mut self, phase: &str) {
+        await_unmoved(&self.c, &self.placement, phase);
+        self.keys
+            .extend(create_on_every_partition(&self.c, OBSERVER, "parked"));
+        self.c.assert_no_divergence(phase);
+    }
+
+    /// No member may make a layout while another runs the old release.
+    fn assert_no_layout(&self, upgraded: &[usize], phase: &str) {
+        for &id in upgraded {
+            let file = layout_file(&self.c, id).expect("an upgraded member has a layout file");
+            assert!(
+                file["record"].is_null() && file["layout"].is_null(),
+                "{phase}: node {id} has a layout before every member is upgraded: {file}"
+            );
+        }
+    }
+
+    /// Waits until every member stores the layout, and checks that it is the same
+    /// version 1 everywhere and says what the settings gave. Returns it.
+    fn await_adopted(&self) -> serde_json::Value {
+        let c = &self.c;
+        let members = c.members.len();
+        wait_for(
+            "every member to store the layout",
+            Duration::from_secs(90),
+            || (0..members).all(|id| layout_file(c, id).is_some_and(|f| !f["layout"].is_null())),
+            c,
+        );
+        let layout = layout_file(c, 0).unwrap()["layout"].clone();
+        for id in 1..members {
+            assert_eq!(layout_file(c, id).unwrap()["layout"], layout, "node {id}");
+        }
+        assert_eq!(
+            (&layout["generation"], &layout["version"]),
+            (&1.into(), &1.into())
+        );
+        for (p, voters) in [[0, 1], [1, 2], [2, 0]].into_iter().enumerate() {
+            let stored = &layout["partitions"][p];
+            assert_eq!(stored["voters"], serde_json::json!(voters), "partition {p}");
+            assert_eq!(stored["preferredLeader"], voters[0], "partition {p}");
+            assert_eq!(
+                stored["learners"],
+                serde_json::json!([OBSERVER]),
+                "partition {p}"
+            );
+        }
+        layout
+    }
+
+    /// The end of every scenario: the layout is stored, nothing moved, no instance
+    /// is lost, and all copies of each partition hold the same.
+    fn finish(mut self, phase: &str) {
+        self.await_adopted();
+        self.check_work(phase);
+        for key in &self.keys {
+            wait_for(
+                &format!("instance {key} to be active"),
+                Duration::from_secs(90),
+                || {
+                    (0..self.c.members.len())
+                        .any(|id| instance_state(&self.c, id, key) == Some("ACTIVE".into()))
+                },
+                &self.c,
+            );
+        }
+        wait_for(
+            "all copies of each partition to hold the same states",
+            Duration::from_secs(120),
+            || {
+                let states: Option<Vec<_>> = (0..self.c.members.len())
+                    .map(|id| engine_states(&self.c, id))
+                    .collect();
+                // The observer has a copy of every partition.
+                states.is_some_and(|states| {
+                    self.placement.iter().zip(&states).all(|(hosted, own)| {
+                        hosted.iter().all(|&(p, _)| {
+                            let p = p as usize;
+                            !own[p].is_empty() && own[p] == states[OBSERVER][p]
+                        })
+                    })
+                })
+            },
+            &self.c,
+        );
+        self.c.assert_no_divergence(phase);
+    }
+}
+
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn a_cluster_adopts_its_layout_across_a_real_rolling_upgrade() {
-    if feature() != LAYOUT_ADOPTION_FEATURE {
-        eprintln!(
-            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
-             NANO_UPGRADE_FEATURE={LAYOUT_ADOPTION_FEATURE})",
-            feature()
-        );
+    let Some(mut a) = Adoption::start("layout-adoption") else {
         return;
-    }
-    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
-    assert!(
-        !binary_carries_feature(&old, "layout.json"),
-        "harness precondition: the old binary already stores a cluster layout"
-    );
-    let mut c = Cluster::with_observer("layout-adoption");
-    c.env.push(("NANOBPMN_RF", "2"));
-    let members = c.members.len();
-    for id in 0..members {
-        c.start(id, Bin::Old);
-    }
-    let placement = [
-        vec![(0, false), (2, false)],
-        vec![(0, false), (1, false)],
-        vec![(1, false), (2, false)],
-        vec![(0, true), (1, true), (2, true)],
-    ];
-    await_unmoved(&c, &placement, "on the all-old cluster");
-    deploy_resource(&c, OBSERVER, "parked.bpmn", &parked_bpmn("parked"));
-    let mut keys = create_on_every_partition(&c, OBSERVER, "parked");
-
-    // The observer goes first: it does not hold back a capability latch, so once
-    // every voter is new, an old observer can be refused until it is upgraded
-    // (`envelope_gate_agrees_with_admission_on_observers` in `peer.rs`).
-    let order = [OBSERVER, 0, 1, 2];
-    for (upgraded, id) in order.into_iter().enumerate() {
-        c.kill(id);
-        // No member may make a layout while another runs the old release.
-        for &j in &order[..upgraded] {
-            let file = layout_file(&c, j).expect("an upgraded member has a layout file");
-            assert!(
-                file["record"].is_null() && file["layout"].is_null(),
-                "node {j} has a layout before node {id} was upgraded: {file}"
-            );
-        }
-        c.start(id, Bin::New);
-        wait_ready(&c, id);
-        await_unmoved(&c, &placement, &format!("after upgrading node {id}"));
-        keys.extend(create_on_every_partition(&c, OBSERVER, "parked"));
-        c.assert_no_divergence(&format!("after upgrading node {id}"));
-    }
-
-    wait_for(
-        "every member to store the layout",
-        Duration::from_secs(90),
-        || (0..members).all(|id| layout_file(&c, id).is_some_and(|f| !f["layout"].is_null())),
-        &c,
-    );
-    let layout = layout_file(&c, 0).unwrap()["layout"].clone();
-    assert_eq!(
-        (&layout["generation"], &layout["version"]),
-        (&1.into(), &1.into())
-    );
-    for (p, voters) in [[0, 1], [1, 2], [2, 0]].into_iter().enumerate() {
-        let stored = &layout["partitions"][p];
-        assert_eq!(stored["voters"], serde_json::json!(voters), "partition {p}");
-        assert_eq!(stored["preferredLeader"], voters[0], "partition {p}");
-        assert_eq!(
-            stored["learners"],
-            serde_json::json!([OBSERVER]),
-            "partition {p}"
+    };
+    for (upgraded, id) in ADOPTION_ORDER.into_iter().enumerate() {
+        let phase = format!("after upgrading node {id}");
+        a.assert_no_layout(
+            &ADOPTION_ORDER[..upgraded],
+            &format!("before upgrading node {id}"),
         );
+        a.restart(id, Bin::New, &phase);
     }
+    let layout = a.await_adopted();
 
     // From now on the settings do not place anything (V4).
-    c.env.push(("NANOBPMN_RF", "3"));
-    c.env.push(("NANOBPMN_OBSERVERS", ""));
-    for id in 0..members {
-        c.kill(id);
-        c.start(id, Bin::New);
-        wait_ready(&c, id);
-        await_unmoved(&c, &placement, &format!("after restarting node {id}"));
-        assert_eq!(layout_file(&c, id).unwrap()["layout"], layout, "node {id}");
-    }
-    keys.extend(create_on_every_partition(&c, OBSERVER, "parked"));
-    for key in &keys {
-        wait_for(
-            &format!("instance {key} to be active"),
-            Duration::from_secs(90),
-            || (0..members).any(|id| instance_state(&c, id, key) == Some("ACTIVE".into())),
-            &c,
+    a.c.env.push(("NANOBPMN_RF", "3"));
+    a.c.env.push(("NANOBPMN_OBSERVERS", ""));
+    for id in 0..a.c.members.len() {
+        a.c.kill(id);
+        a.c.start(id, Bin::New);
+        wait_ready(&a.c, id);
+        await_unmoved(
+            &a.c,
+            &a.placement,
+            &format!("after restarting node {id} with other settings"),
+        );
+        assert_eq!(
+            layout_file(&a.c, id).unwrap()["layout"],
+            layout,
+            "node {id}"
         );
     }
-    c.assert_no_divergence("at the end");
+    a.finish("at the end");
+}
+
+/// #4848: every upgraded member is killed and restarted while others still run
+/// the old release.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_layout_is_adopted_after_upgraded_members_crash_beside_old_ones() {
+    interrupted_before_the_layout("layout-crash", Bin::New);
+}
+
+/// #4848: every upgraded member goes back to the old release before there is a
+/// layout, and is upgraded again.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_layout_is_adopted_after_upgraded_members_ran_the_old_release_again() {
+    interrupted_before_the_layout("layout-rollback", Bin::Old);
+}
+
+/// Upgrades the members in turn. Each one but the last is killed after its
+/// upgrade, started on `then`, and left on the new release.
+fn interrupted_before_the_layout(name: &str, then: Bin) {
+    let Some(mut a) = Adoption::start(name) else {
+        return;
+    };
+    let (last, others) = ADOPTION_ORDER.split_last().unwrap();
+    for (before, &id) in others.iter().enumerate() {
+        let upgraded = &others[..=before];
+        a.restart(id, Bin::New, &format!("after upgrading node {id}"));
+        let file = layout_file(&a.c, id).expect("an upgraded member has a layout file");
+
+        let phase = format!("after restarting node {id} on {then:?}");
+        a.restart(id, then, &phase);
+        a.assert_no_layout(upgraded, &phase);
+        if then == Bin::Old {
+            let phase = format!("after upgrading node {id} again");
+            a.restart(id, Bin::New, &phase);
+            a.assert_no_layout(upgraded, &phase);
+        }
+        // Still the same data directory, so the record will name it.
+        assert_eq!(layout_file(&a.c, id), Some(file), "node {id}");
+    }
+    a.assert_no_layout(others, "before the last upgrade");
+    a.restart(*last, Bin::New, "after the last upgrade");
+    a.finish("at the end");
+}
+
+/// #4848: while the first layout is agreed and committed, every member is killed
+/// after each step it has written to its disk and told no other member about.
+/// [`DEBUG_PARK_LAYOUT_ENV`] holds it there, so each kill hits its step.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_layout_is_adopted_although_every_member_crashes_at_every_step() {
+    let Some(mut a) = Adoption::start("layout-steps") else {
+        return;
+    };
+    // Nothing parks before the last member is upgraded: there is no record.
+    a.c.env.push((DEBUG_PARK_LAYOUT_ENV, "1"));
+    let (last, others) = ADOPTION_ORDER.split_last().unwrap();
+    for &id in others {
+        a.restart(id, Bin::New, &format!("after upgrading node {id}"));
+    }
+    a.assert_no_layout(others, "before the last upgrade");
+    a.c.kill(*last);
+    a.c.start(*last, Bin::New);
+
+    let mut crashed = vec![Vec::new(); a.c.members.len()];
+    let deadline = Instant::now() + Duration::from_secs(600);
+    while crashed
+        .iter()
+        .any(|at| LAYOUT_MILESTONES.iter().any(|m| !at.contains(m)))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the members crashed only at {crashed:?}\n{}",
+            tail(&a.c.all_logs())
+        );
+        for (id, at) in crashed.iter_mut().enumerate() {
+            let log = strip_ansi(&a.c.log_of_boot(id, a.c.last_boot(id)));
+            let Some(milestone) = parked_milestone(&log) else {
+                assert!(a.c.running(id), "node {id} exited\n{}", tail(&log));
+                continue;
+            };
+            eprintln!("[upgrade] node {id} is killed at {milestone:?}");
+            a.c.kill(id);
+            // A new leader may replace a "genesis" that was not committed. Then the
+            // member gets there again.
+            if !at.contains(&milestone) {
+                at.push(milestone);
+            }
+            a.c.start(id, Bin::New);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // No crash undid a step, or let a member skip one.
+    for (id, at) in crashed.iter().enumerate() {
+        assert_eq!(at, &LAYOUT_MILESTONES, "node {id}");
+    }
+    for id in 0..a.c.members.len() {
+        wait_ready(&a.c, id);
+    }
+    a.finish("after the crashes");
+}
+
+/// The milestone at which the member that wrote `log` is parked.
+fn parked_milestone(log: &str) -> Option<&'static str> {
+    let (_, rest) = log.split_once(DEBUG_LAYOUT_PARKED_LINE)?;
+    LAYOUT_MILESTONES
+        .into_iter()
+        .find(|m| rest.starts_with(&format!("{m} ")))
 }
 
 // ---------------------------------------------------------------------------
