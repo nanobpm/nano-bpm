@@ -28,6 +28,8 @@
 //!    and to know that all have the same settings: they place partitions by them
 //!    now, and version 1 can describe only one placement. An older release does
 //!    not answer. A member can also block the record ([`LayoutSettings::blocked`]).
+//!    It asks all of them twice, because answers from different moments prove
+//!    nothing about one moment (`LayoutGroup::make_record`).
 //! 2. A member agrees to a record if it computes the same one from its own
 //!    settings and the record names its own directory. It writes the record to
 //!    disk first, and never agrees to another one.
@@ -38,8 +40,10 @@
 //! 4. The leader commits the record as version 1 and adds the learners.
 //!
 //! Two majorities share a member, and a member agrees once, so two groups
-//! cannot form (V1). A member whose directory was emptied is not in the record,
-//! so it starts no Raft node and never votes. Replacing it is a later slice.
+//! cannot form (V1), unless a majority loses its disks. `formation_model.rs`
+//! checks this for every order of agreements, lost disks and delayed messages.
+//! A member whose directory was emptied is not in the record, so it starts no
+//! Raft node and never votes. Replacing it is a later slice.
 //!
 //! # Message size
 //!
@@ -215,6 +219,16 @@ impl Genesis {
     /// The members with their ids.
     fn by_id(&self) -> impl Iterator<Item = (u32, &GenesisMember)> + Clone {
         (0u32..).zip(&self.members)
+    }
+
+    /// Whether `holders` are a majority of the voting members.
+    fn majority_in(&self, holders: &BTreeSet<u32>) -> bool {
+        let voting = self.by_id().filter(|(_, m)| m.role == MemberRole::Voting);
+        let holding = voting
+            .clone()
+            .filter(|(id, _)| holders.contains(id))
+            .count();
+        is_majority(holding, voting.count())
     }
 
     fn directory_of(&self, member: u32) -> Option<&str> {
@@ -395,6 +409,67 @@ impl LayoutSettings {
         } else {
             None
         }
+    }
+
+    /// What this member says about itself when it holds `record`.
+    fn hello(&self, record: Option<Genesis>) -> Hello {
+        let (draft, blocked) = match record {
+            Some(_) => (None, None),
+            None => (self.draft(), (self.blocked)()),
+        };
+        Hello {
+            member: self.topology.node_id,
+            directory_id: self.directory_id.clone(),
+            draft,
+            record,
+            blocked,
+        }
+    }
+
+    /// The record this member makes, if it is the lowest voting member, and every
+    /// member answered and has the same settings. `own` is its own [`Hello`]. None
+    /// of `hellos` holds a record then: the caller agreed to it.
+    fn propose(&self, own: &Hello, hellos: &[Hello]) -> Result<Genesis, Waiting> {
+        let topology = &self.topology;
+        let draft = self.draft().ok_or("these settings describe no layout")?;
+        for h in hellos.iter().chain([own]) {
+            if let Some(reason) = &h.blocked {
+                return Err(Waiting::operator(format!("member {}: {reason}", h.member)));
+            }
+            // It has a record this member could not see yet.
+            let Some(other) = &h.draft else {
+                return Err(format!("member {} has not sent its settings", h.member).into());
+            };
+            if *other != draft {
+                return Err(Waiting::operator(format!(
+                    "member {} has other settings: {}",
+                    h.member,
+                    draft.differences(other).join(", ")
+                )));
+            }
+        }
+        let mut directories = Vec::with_capacity(topology.peers.len());
+        let mut silent = Vec::new();
+        for id in (0u32..).take(topology.peers.len()) {
+            if id == topology.node_id {
+                directories.push(self.directory_id.clone());
+            } else if let Some(h) = hellos.iter().find(|h| h.member == id) {
+                directories.push(h.directory_id.clone());
+            } else {
+                silent.push(id);
+            }
+        }
+        if !silent.is_empty() {
+            return Err(format!("members {silent:?} have not answered").into());
+        }
+        let first = (0u32..)
+            .take(topology.peers.len())
+            .find(|id| !topology.observers.contains(id));
+        if first != Some(topology.node_id) {
+            return Err("the first member has not proposed it".into());
+        }
+        self.first_layout(&directories)
+            .ok_or_else(|| "these settings describe no layout".into())
     }
 }
 
@@ -681,21 +756,7 @@ impl LayoutGroup {
     }
 
     fn hello(&self) -> Hello {
-        let record = self.store.record();
-        let blocked = match record {
-            Some(_) => None,
-            None => (self.settings.blocked)(),
-        };
-        Hello {
-            blocked,
-            member: self.member(),
-            directory_id: self.settings.directory_id.clone(),
-            draft: match record {
-                Some(_) => None,
-                None => self.settings.draft(),
-            },
-            record,
-        }
+        self.settings.hello(self.store.record())
     }
 
     /// Does what is possible now. `Err` says what the group still waits for.
@@ -771,56 +832,19 @@ impl LayoutGroup {
             .map_err(|e| format!("cannot write the cluster layout: {e}").into())
     }
 
-    /// Makes the record, if this is the lowest voting member, and every member
-    /// answered and has the same settings. None of them holds a record then: the
-    /// caller agreed to it.
+    /// Makes the record, if [`LayoutSettings::propose`] gives one, and the same one
+    /// again from new answers.
+    ///
+    /// A member can agree to an old record after it answered. If another member's
+    /// answer then comes from an emptied directory, a record made from the two
+    /// could commit beside the old one. Equal answers before and after one moment
+    /// prove that no member held a record at that moment.
     async fn make_record(&self, hellos: &[Hello]) -> Result<(), Waiting> {
-        let topology = &self.settings.topology;
-        let draft = self
-            .settings
-            .draft()
-            .ok_or("these settings describe no layout")?;
-        let own = self.hello();
-        for h in hellos.iter().chain([&own]) {
-            if let Some(reason) = &h.blocked {
-                return Err(Waiting::operator(format!("member {}: {reason}", h.member)));
-            }
-            // It has a record this member could not see yet.
-            let Some(other) = &h.draft else {
-                return Err(format!("member {} has not sent its settings", h.member).into());
-            };
-            if *other != draft {
-                return Err(Waiting::operator(format!(
-                    "member {} has other settings: {}",
-                    h.member,
-                    draft.differences(other).join(", ")
-                )));
-            }
+        let record = self.settings.propose(&self.hello(), hellos)?;
+        let again = self.exchange_hellos().await?;
+        if self.settings.propose(&self.hello(), &again)? != record {
+            return Err("a member started with another data directory just now".into());
         }
-        let mut directories = Vec::with_capacity(topology.peers.len());
-        let mut silent = Vec::new();
-        for id in (0u32..).take(topology.peers.len()) {
-            if id == self.member() {
-                directories.push(self.settings.directory_id.clone());
-            } else if let Some(h) = hellos.iter().find(|h| h.member == id) {
-                directories.push(h.directory_id.clone());
-            } else {
-                silent.push(id);
-            }
-        }
-        if !silent.is_empty() {
-            return Err(format!("members {silent:?} have not answered").into());
-        }
-        let first = (0u32..)
-            .take(topology.peers.len())
-            .find(|id| !topology.observers.contains(id));
-        if first != Some(self.member()) {
-            return Err("the first member has not proposed it".into());
-        }
-        let record = self
-            .settings
-            .first_layout(&directories)
-            .ok_or("these settings describe no layout")?;
         self.store
             .agree(record)
             .await
@@ -892,13 +916,7 @@ impl LayoutGroup {
 
     /// Whether a majority of the voting members is known to hold `record`.
     fn majority_holds(&self, record: &Genesis) -> bool {
-        let holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
-        let voting = record.by_id().filter(|(_, m)| m.role == MemberRole::Voting);
-        let holding = voting
-            .clone()
-            .filter(|(id, _)| holders.contains(id))
-            .count();
-        is_majority(holding, voting.count())
+        record.majority_in(&self.holders.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// If this member leads: commits version 1, then adds the learners.
