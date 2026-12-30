@@ -6882,6 +6882,7 @@ impl Engine {
                     instance_key,
                     element_instance_key: eik,
                     element_id: element_id.clone(),
+                    ended_at: 0,
                 },
             );
             // #901: a completing sub-process that holds compensable
@@ -8119,6 +8120,22 @@ impl Engine {
         )
     }
 
+    /// The instant element lifecycle records carry (#4906): the command's
+    /// `now`, or `0` (unknown) while this host defers to the partition's
+    /// [`super::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY`] latch and it is unset.
+    fn element_instant(&self) -> u64 {
+        let active = self.element_lifecycle_instants
+            || self
+                .state
+                .activated_capabilities
+                .contains(super::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY);
+        if active {
+            self.now
+        } else {
+            0
+        }
+    }
+
     /// The record [`Self::emit`] journals for `event` — terminal deadlines,
     /// audit references and the delivery key (`delivery_key`, minted by the
     /// caller when [`Self::needs_delivery_key`]) applied. The single
@@ -8126,6 +8143,52 @@ impl Engine {
     /// before it runs (#3589), so the two cannot drift.
     pub(super) fn normalize_emission(&self, event: Event, delivery_key: Key) -> Event {
         match event {
+            // The element-instance dates (#4906). Stamped only here, so no
+            // emission site can forget or disagree on one.
+            Event::ElementActivating {
+                instance_key,
+                element_instance_key,
+                element_id,
+                scope,
+                started_at: _,
+                race,
+            } => Event::ElementActivating {
+                instance_key,
+                element_instance_key,
+                element_id,
+                scope,
+                started_at: self.element_instant(),
+                race,
+            },
+            Event::ElementCompleted {
+                instance_key,
+                element_instance_key,
+                element_id,
+                ended_at: _,
+            } => Event::ElementCompleted {
+                instance_key,
+                element_instance_key,
+                element_id,
+                ended_at: self.element_instant(),
+            },
+            Event::ElementTerminated {
+                instance_key,
+                element_instance_key,
+                element_id,
+                ended_at: _,
+            } => Event::ElementTerminated {
+                instance_key,
+                element_instance_key,
+                element_id,
+                ended_at: self.element_instant(),
+            },
+            Event::ProcessInstanceTerminated {
+                instance_key,
+                terminated_at: _,
+            } => Event::ProcessInstanceTerminated {
+                instance_key,
+                terminated_at: self.element_instant(),
+            },
             Event::JobCompleted {
                 job_key,
                 instance_key,
@@ -8262,7 +8325,7 @@ impl Engine {
             _ => None,
         };
         if let Event::ProcessInstanceCompleted { instance_key }
-        | Event::ProcessInstanceTerminated { instance_key } = &event
+        | Event::ProcessInstanceTerminated { instance_key, .. } = &event
         {
             self.cleanup_agent_instances(log, *instance_key);
         }
@@ -8307,7 +8370,7 @@ impl Engine {
                     self.forgotten_vars.remove(instance_key);
                 }
                 Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } => {
+                | Event::ProcessInstanceTerminated { instance_key, .. } => {
                     self.dirty_vars.remove(instance_key);
                     self.forgotten_vars.insert(*instance_key);
                 }
@@ -8321,7 +8384,7 @@ impl Engine {
         // Before the reducer drops the payload (ADR 0012); an `Arc` bump.
         if self.track_ended_vars {
             if let Event::ProcessInstanceCompleted { instance_key }
-            | Event::ProcessInstanceTerminated { instance_key } = &event
+            | Event::ProcessInstanceTerminated { instance_key, .. } = &event
             {
                 if let Some(instance) = self.state.instances.get(instance_key) {
                     let mut ancestors = Vec::new();

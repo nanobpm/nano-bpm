@@ -152,6 +152,7 @@ fn carry_host_settings(from: &Engine, to: &mut Engine) {
     to.adhoc_completion_waits = from.adhoc_completion_waits;
     to.adhoc_terminated_tool_release = from.adhoc_terminated_tool_release;
     to.adhoc_cancelled_end_listeners = from.adhoc_cancelled_end_listeners;
+    to.element_lifecycle_instants = from.element_lifecycle_instants;
     to.event_subprocess_enclosing_compensation = from.event_subprocess_enclosing_compensation;
     to.listener_job_error_rejection = from.listener_job_error_rejection;
     to.activation_budget = from.activation_budget;
@@ -166,6 +167,7 @@ fn a_restart_keeps_the_host_settings() {
     engine.set_adhoc_completion_waits(false);
     engine.set_adhoc_terminated_tool_release(false);
     engine.set_adhoc_cancelled_end_listeners(false);
+    engine.set_element_lifecycle_instants(false);
     engine.set_event_subprocess_enclosing_compensation(false);
     engine.set_listener_job_error_rejection(false);
     engine.set_activation_budget_for_test(7);
@@ -174,6 +176,7 @@ fn a_restart_keeps_the_host_settings() {
     assert!(!engine.adhoc_completion_waits);
     assert!(!engine.adhoc_terminated_tool_release);
     assert!(!engine.adhoc_cancelled_end_listeners);
+    assert!(!engine.element_lifecycle_instants);
     assert!(!engine.event_subprocess_enclosing_compensation);
     assert!(!engine.listener_job_error_rejection);
     assert_eq!(engine.activation_budget, 7);

@@ -6634,9 +6634,9 @@ fn element_instance_state_from(code: i64) -> ElementInstanceState {
     }
 }
 
-/// Wall-clock milliseconds since the Unix epoch, used to stamp element-instance
-/// start/end dates at projection time (the lifecycle events carry no
-/// engine-authored timestamp — see [`ElementInstanceRow`]).
+/// Wall-clock milliseconds since the Unix epoch: the projection time of an
+/// export batch, used to date what a record without an instant of its own
+/// changed (see [`record_instant`]).
 ///
 /// The clock source is per-platform: the same projection runs on the gateway
 /// server (`native`) and the in-browser test engine (`wasm`), which have
@@ -6679,7 +6679,7 @@ mod test_clock {
 ///
 /// Only with the off-by-default `test-clock` feature, for cross-crate tests
 /// that compare two independently projected stores (engine-wasm's search
-/// parity suite): end dates are stamped at projection time, so two stores
+/// parity suite): some dates fall back to the projection time, so two stores
 /// built a few milliseconds apart would otherwise disagree (#3708).
 #[cfg(all(feature = "test-clock", not(target_arch = "wasm32")))]
 pub fn set_test_projection_clock(at: Option<u64>) {
@@ -6718,6 +6718,12 @@ fn is_terminal_instance(state: ProcessInstanceState) -> bool {
 }
 
 fn terminal_instant(event_at: u64, now_ms: u64) -> u64 {
+    record_instant(event_at, now_ms)
+}
+
+/// The instant a record carries, else (`0`, unknown) the batch observation
+/// time. Also dates an element instance's start and end (#4906).
+fn record_instant(event_at: u64, now_ms: u64) -> u64 {
     if event_at != 0 { event_at } else { now_ms }
 }
 
@@ -7190,9 +7196,10 @@ pub struct IncidentRow {
 /// /`ElementCompleted`) for the element-instance query API. One row per element
 /// instance the engine activates.
 ///
-/// `start_date_ms`/`end_date_ms` are stamped at projection time (the lifecycle
-/// events carry no engine-authored timestamp), so a full read-model rebuild from
-/// the journal re-dates them; engine-authored element timestamps are a follow-up.
+/// `start_date_ms`/`end_date_ms` are the instants the lifecycle events recorded
+/// (#4906), so every projection of the same log agrees. Only a record without
+/// one (written before the field existed, or before the partition activated
+/// `element-lifecycle-instants-v1`) falls back to the projection time.
 pub struct ElementInstanceRow {
     pub element_instance_key: Key,
     pub instance_key: Key,
@@ -15584,10 +15591,10 @@ fn instance_def(tx: &rusqlite::Transaction, instance_key: Key) -> (String, Strin
 /// Inserts (or refreshes) an ACTIVE element-instance row, resolving its owning
 /// process definition and its `type`/`elementName` from `definition_elements`.
 /// `scope` (from `ElementActivated`) is stamped when known; a re-delivery keeps
-/// the row's terminal state (only `scope_key` is refreshed).
+/// the row's terminal state and dates (only `scope_key` is refreshed).
 fn upsert_element_instance(
     tx: &rusqlite::Transaction,
-    now_ms: u64,
+    started_ms: u64,
     instance_key: Key,
     element_instance_key: Key,
     element_id: &str,
@@ -15632,7 +15639,7 @@ fn upsert_element_instance(
             element_name,
             element_type,
             element_instance_state_code(ElementInstanceState::Active),
-            now_ms as i64,
+            started_ms as i64,
             scope.unwrap_or(0) as i64,
             scope.is_some(),
         ],
@@ -16033,6 +16040,15 @@ fn reconcile_retained_instances(
         )?;
         settle_sweep_resolved_incidents(tx, inst.key as i64)?;
         reconcile_instance_fields(tx, state, prov, inst, known)?;
+        // An open element started when the snapshot says it did (#4906), whatever
+        // a projection of records without the instant had stamped.
+        for (eik, started_at) in &inst.element_started_at {
+            tx.cexecute(
+                "UPDATE element_instances SET start_date_ms = ?2 \
+                 WHERE element_instance_key = ?1 AND state = ?3 AND start_date_ms != ?2",
+                params![*eik as i64, *started_at as i64, active_el],
+            )?;
+        }
         // An element the snapshot no longer holds open ended on the leader:
         // a completed instance's elements completed, otherwise they were
         // interrupted (the snapshot cannot tell which, so Terminated).
@@ -16057,7 +16073,7 @@ fn reconcile_retained_instances(
             }
             tx.cexecute(
                 "UPDATE element_instances SET state = ?2, \
-                 end_date_ms = COALESCE(end_date_ms, ?3) \
+                 end_date_ms = COALESCE(end_date_ms, MAX(?3, start_date_ms)) \
                  WHERE element_instance_key = ?1 AND state = ?4",
                 params![
                     eik,
@@ -17200,9 +17216,10 @@ fn project_engine_state_rows(
             if inst.parked_joins.contains(eik) {
                 continue;
             }
+            let started_at = inst.element_started_at.get(eik).copied().unwrap_or(0);
             upsert_element_instance(
                 tx,
-                now_ms,
+                record_instant(started_at, now_ms),
                 inst.key,
                 *eik,
                 element_id.as_str(),
@@ -18674,7 +18691,7 @@ fn terminal_transition_key(
         Event::ProcessInstanceCompleted { instance_key } => {
             (*instance_key, &[ProcessInstanceState::Active])
         }
-        Event::ProcessInstanceTerminated { instance_key } => (
+        Event::ProcessInstanceTerminated { instance_key, .. } => (
             *instance_key,
             &[
                 ProcessInstanceState::Active,
@@ -18984,7 +19001,10 @@ fn project_event(
             )?;
         }
 
-        Event::ProcessInstanceTerminated { instance_key } => {
+        Event::ProcessInstanceTerminated {
+            instance_key,
+            terminated_at,
+        } => {
             // #3707: an engine terminal event makes the row's terminal state
             // authoritative, so a sweep-inferred retirement is no longer
             // restorable by a later (replayed) activation. The sweep inferred
@@ -19044,12 +19064,13 @@ fn project_event(
             // transitions to TERMINATED (the engine emits no per-element terminate
             // event — termination is a process-scope event).
             tx.cexecute(
-                "UPDATE element_instances SET state = ?2, end_date_ms = ?3, has_incident = 0, \
+                "UPDATE element_instances SET state = ?2, \
+                 end_date_ms = MAX(?3, start_date_ms), has_incident = 0, \
                  incident_key = NULL WHERE instance_key = ?1 AND state = ?4",
                 params![
                     *instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Terminated),
-                    now_ms as i64,
+                    record_instant(*terminated_at, now_ms) as i64,
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -19102,6 +19123,7 @@ fn project_event(
             element_instance_key,
             element_id,
             scope,
+            started_at,
             ..
         } => {
             // #3707: a brand-new element activation proves the engine is still
@@ -19137,7 +19159,7 @@ fn project_event(
             // and must not overwrite an already-known scope on replay.
             upsert_element_instance(
                 tx,
-                now_ms,
+                record_instant(*started_at, now_ms),
                 *instance_key,
                 *element_instance_key,
                 element_id,
@@ -19165,17 +19187,18 @@ fn project_event(
 
         Event::ElementCompleted {
             element_instance_key,
+            ended_at,
             ..
         } => {
             // Only a genuine Active->Completed transition stamps an end date; a
             // re-delivery finds the row already terminal and is a no-op.
             tx.cexecute(
-                "UPDATE element_instances SET state = ?2, end_date_ms = ?3 \
+                "UPDATE element_instances SET state = ?2, end_date_ms = MAX(?3, start_date_ms) \
                  WHERE element_instance_key = ?1 AND state = ?4",
                 params![
                     *element_instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Completed),
-                    now_ms as i64,
+                    record_instant(*ended_at, now_ms) as i64,
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -19183,17 +19206,18 @@ fn project_event(
 
         Event::ElementTerminated {
             element_instance_key,
+            ended_at,
             ..
         } => {
             // An element interrupted by a boundary / event sub-process /
             // teardown (#1535) ends TERMINATED, not COMPLETED (Camunda parity).
             tx.cexecute(
-                "UPDATE element_instances SET state = ?2, end_date_ms = ?3 \
+                "UPDATE element_instances SET state = ?2, end_date_ms = MAX(?3, start_date_ms) \
                  WHERE element_instance_key = ?1 AND state = ?4",
                 params![
                     *element_instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Terminated),
-                    now_ms as i64,
+                    record_instant(*ended_at, now_ms) as i64,
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -23188,6 +23212,7 @@ pub(crate) mod writability_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -26413,6 +26438,7 @@ mod definition_xml_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -26489,6 +26515,7 @@ mod definition_xml_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -26763,6 +26790,7 @@ mod definition_xml_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -27693,6 +27721,7 @@ mod definition_xml_tests {
             element_id: "waitPoll".to_string(),
             scope: 10,
             race: None,
+            started_at: 0,
         };
         let state = |store: &ReadStore| store.process_instance(10).map(|r| r.state);
         let store = ReadStore::open(None).unwrap();
@@ -27752,6 +27781,7 @@ mod definition_xml_tests {
             element_id: "waitPoll".to_string(),
             scope: pi,
             race: None,
+            started_at: 0,
         };
         let store = ReadStore::open(None).unwrap();
         store
@@ -27759,7 +27789,10 @@ mod definition_xml_tests {
                 &created_event(10),
                 &Event::ProcessInstanceCompleted { instance_key: 10 },
                 &created_event(11),
-                &Event::ProcessInstanceTerminated { instance_key: 11 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 11,
+                    terminated_at: 0,
+                },
             ])
             .unwrap();
         // Element keys never projected: what a seed or archive recovery leaves.
@@ -27860,6 +27893,7 @@ mod definition_xml_tests {
                 element_id: "t".to_string(),
                 scope: inst,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -27966,7 +28000,10 @@ mod definition_xml_tests {
                 ProcessInstanceState::Completed,
             ),
             (
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
                 ProcessInstanceState::Terminated,
             ),
         ] {
@@ -28008,7 +28045,10 @@ mod definition_xml_tests {
         for settled in [false, true] {
             for terminal in [
                 Event::ProcessInstanceCompleted { instance_key: 10 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
             ] {
                 let store = ReadStore::open(None).unwrap();
                 store.export(&[&created_event(10)]).unwrap();
@@ -28157,6 +28197,7 @@ mod definition_xml_tests {
                 element_id: "late".to_string(),
                 scope: 23,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -28183,7 +28224,10 @@ mod definition_xml_tests {
             Some(ProcessInstanceState::Completed)
         );
         let gauge = store.active_instance_count();
-        let term = Event::ProcessInstanceTerminated { instance_key: 40 };
+        let term = Event::ProcessInstanceTerminated {
+            instance_key: 40,
+            terminated_at: 0,
+        };
         store.export(&[&term]).unwrap();
         assert_eq!(
             store.process_instance(40).map(|r| r.state),
@@ -28213,7 +28257,10 @@ mod definition_xml_tests {
         }
         let gauge = store.active_instance_count();
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 41 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 41,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert_eq!(
             store.process_instance(41).map(|r| r.state),
@@ -28240,6 +28287,7 @@ mod definition_xml_tests {
                 element_id: "late".to_string(),
                 scope: 42,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -28302,6 +28350,7 @@ mod definition_xml_tests {
                 element_id: "waitPoll".to_string(),
                 scope: 30,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -28347,6 +28396,7 @@ mod definition_xml_tests {
                 element_id: "waitPoll".to_string(),
                 scope: 10,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -28421,6 +28471,7 @@ mod definition_xml_tests {
                 element_id: "waitPoll".to_string(),
                 scope: 10,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         let row = store.process_instance(10).unwrap();
@@ -28508,7 +28559,10 @@ mod definition_xml_tests {
         let candidates = store.active_instance_candidates();
         assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            }])
             .unwrap();
         // Even a forced restore cannot reopen a settled closure.
         {
@@ -28576,7 +28630,10 @@ mod definition_xml_tests {
         store
             .export(&[
                 &Event::ProcessInstanceCompleted { instance_key: 1 },
-                &Event::ProcessInstanceTerminated { instance_key: 2 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 2,
+                    terminated_at: 0,
+                },
             ])
             .unwrap();
         let end = |k| store.process_instance(k).unwrap().end_date_ms;
@@ -28771,7 +28828,10 @@ mod definition_xml_tests {
                 None,
                 &[
                     &Event::ProcessInstanceCompleted { instance_key: 1 },
-                    &Event::ProcessInstanceTerminated { instance_key: 2 },
+                    &Event::ProcessInstanceTerminated {
+                        instance_key: 2,
+                        terminated_at: 0,
+                    },
                     &Event::ProcessInstanceCompleted { instance_key: 3 },
                 ],
                 SOURCE,
@@ -28833,12 +28893,18 @@ mod definition_xml_tests {
             .unwrap();
         let gauge = store.active_instance_count();
         let out = store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 5,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert_eq!(out.terminal_keys, vec![5], "reported as terminal");
         assert_eq!(out.inflight_delta, 0);
         let again = store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 5,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert!(again.terminal_keys.is_empty(), "re-delivery not terminal");
         let row = store.process_instance(5).unwrap();
@@ -28869,7 +28935,10 @@ mod definition_xml_tests {
                 &created_event(42),
                 &Event::ProcessInstanceCompleted { instance_key: 42 },
                 &created_event(43),
-                &Event::ProcessInstanceTerminated { instance_key: 43 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 43,
+                    terminated_at: 0,
+                },
             ])
             .unwrap();
         let recorded42 = store.process_instance(42).unwrap().end_date_ms;
@@ -29138,7 +29207,10 @@ mod definition_xml_tests {
             .unwrap();
         assert_eq!(waits(&store), vec![(13, EventWaitType::Signal)]);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 7 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 7,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert!(waits(&store).is_empty());
     }
@@ -34130,6 +34202,7 @@ mod element_instance_tests {
             element_id: "t".to_string(),
             scope,
             race: None,
+            started_at: 0,
         };
         store.export(&[&activating(77)]).unwrap();
         assert_eq!(store.element_instance(TASK_EI).unwrap().scope_key, 77);
@@ -34224,6 +34297,7 @@ mod element_instance_tests {
                     element_id: "t".to_string(),
                     scope: 0,
                     race: None,
+                    started_at: 0,
                 },
                 &Event::ElementActivated {
                     instance_key: INST,
@@ -34282,6 +34356,7 @@ mod element_instance_tests {
                 instance_key: INST,
                 element_instance_key: TASK_EI,
                 element_id: "t".to_string(),
+                ended_at: 0,
             }])
             .unwrap();
         let row = store.element_instance(TASK_EI).unwrap();
@@ -34303,7 +34378,10 @@ mod element_instance_tests {
             .unwrap();
 
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: INST }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: INST,
+                terminated_at: 0,
+            }])
             .unwrap();
         let row = store.element_instance(TASK_EI).unwrap();
         assert_eq!(row.state, ElementInstanceState::Terminated);
@@ -34335,6 +34413,7 @@ mod element_instance_tests {
                     instance_key: INST,
                     element_instance_key: TASK_EI,
                     element_id: "t".to_string(),
+                    ended_at: 0,
                 },
             ])
             .unwrap();
@@ -34567,6 +34646,7 @@ mod element_instance_tests {
                     instance_key: INST,
                     element_instance_key: TASK_EI + 1,
                     element_id: "t".to_string(),
+                    ended_at: 0,
                 },
             ])
             .unwrap();
@@ -34691,7 +34771,10 @@ mod element_instance_tests {
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: INST }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: INST,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert!(store.message_subscriptions().is_empty());
 
@@ -40811,6 +40894,70 @@ mod read_surface_tests {
         );
     }
 
+    /// #4906: an element instance's dates are the recorded instants, however
+    /// late the log is projected; a record without one (written before the
+    /// field existed) takes the projection time, and a clock that stepped back
+    /// never ends an element before it started.
+    #[test]
+    fn element_instance_dates_are_the_event_instants_not_the_wall_clock() {
+        let activating = |k: Key, started_at| Event::ElementActivating {
+            instance_key: 1,
+            element_instance_key: k,
+            element_id: "t".into(),
+            scope: 0,
+            started_at,
+            race: None,
+        };
+        let completed = |k: Key, ended_at| Event::ElementCompleted {
+            instance_key: 1,
+            element_instance_key: k,
+            element_id: "t".into(),
+            ended_at,
+        };
+        let log = [
+            activating(10, 1_000),
+            Event::ElementActivated {
+                instance_key: 1,
+                element_instance_key: 10,
+                element_id: "t".into(),
+                scope: 0,
+            },
+            completed(10, 2_000),
+            activating(11, 1_000),
+            Event::ElementTerminated {
+                instance_key: 1,
+                element_instance_key: 11,
+                element_id: "t".into(),
+                ended_at: 3_000,
+            },
+            activating(12, 5_000),
+            completed(12, 4_000),
+            activating(13, 1_000),
+            activating(14, 0),
+            Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: 6_000,
+            },
+            activating(15, 1_000),
+        ];
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        store
+            .export(&log.iter().collect::<Vec<_>>())
+            .expect("project log");
+        let dates = |k| {
+            let row = store.element_instance(k).expect("row");
+            (row.start_date_ms, row.end_date_ms)
+        };
+        assert_eq!(dates(10), (1_000, Some(2_000)));
+        assert_eq!(dates(11), (1_000, Some(3_000)));
+        assert_eq!(dates(12), (5_000, Some(5_000)));
+        assert_eq!(dates(13), (1_000, Some(6_000)));
+        let (start, end) = dates(14);
+        assert!(start > 1_000_000_000_000, "projection time: {start}");
+        assert_eq!(end, Some(start));
+        assert_eq!(dates(15), (1_000, None));
+    }
+
     /// A terminal task created at `u64::MAX` reseeds with a saturated
     /// completion instant (as a journal replay stores), never a wrapped
     /// negative value the row mapper reads as 0 (#3878).
@@ -44176,7 +44323,10 @@ mod history_deletion_tests {
                 created(20, Some(10)),
                 created(30, None),
                 Event::ProcessInstanceCompleted { instance_key: 20 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
                 Event::ProcessInstanceCompleted { instance_key: 30 },
             ];
             store.export(&events.iter().collect::<Vec<_>>()).unwrap();
@@ -44242,7 +44392,10 @@ mod history_deletion_tests {
             assert!(store.process_instance(40).is_some());
             store
                 .export(&[
-                    &Event::ProcessInstanceTerminated { instance_key: 10 },
+                    &Event::ProcessInstanceTerminated {
+                        instance_key: 10,
+                        terminated_at: 0,
+                    },
                     &Event::ProcessInstanceHistoryDeleted { instance_key: 10 },
                 ])
                 .unwrap();
@@ -44276,7 +44429,10 @@ mod history_deletion_tests {
                 created(10, None),
                 created(20, Some(10)),
                 Event::ProcessInstanceCompleted { instance_key: 20 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
             ];
             store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
             let tail = [
@@ -44737,7 +44893,10 @@ mod history_deletion_tests {
                 created(20, Some(10)),
                 created(30, None),
                 Event::ProcessInstanceCompleted { instance_key: 20 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
                 Event::ProcessInstanceCompleted { instance_key: 30 },
             ];
             store.export(&events.iter().collect::<Vec<_>>()).unwrap();
@@ -44778,7 +44937,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         ];
         {
             let store = ReadStore::open(Some(&path)).unwrap();
@@ -44828,7 +44990,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         ];
         store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
         super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
@@ -44911,7 +45076,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         ];
         store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
         super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
@@ -44945,7 +45113,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
             Event::ProcessInstanceHistoryDeleted { instance_key: 10 },
         ];
         let refs: Vec<&Event> = journal.iter().collect();
@@ -50183,7 +50354,10 @@ mod terminal_capture_tests {
         assert_eq!(archived_state(&store), completed, "precondition: captured");
 
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            }])
             .unwrap();
         // A restart before the recapture drains the queued retraction.
         drop(store);
@@ -50225,7 +50399,10 @@ mod terminal_capture_tests {
         infer_completion(&store, 10);
         finish(&store);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            }])
             .unwrap();
         {
             let conn = store.conn.lock().unwrap();

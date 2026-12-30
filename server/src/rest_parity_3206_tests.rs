@@ -432,6 +432,7 @@ async fn definition_statistics_exclude_ended_instances() {
                 instance_key: 21,
                 element_instance_key: 211,
                 element_id: "t".to_string(),
+                ended_at: 0,
             },
             &Event::ProcessInstanceCompleted { instance_key: 21 },
         ])
@@ -480,6 +481,7 @@ async fn definition_statistics_exclude_migrated_source_rows() {
                 instance_key: 20,
                 element_instance_key: 201,
                 element_id: "t".to_string(),
+                ended_at: 0,
             },
             &Event::ProcessInstanceMigrated {
                 instance_key: 20,

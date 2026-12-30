@@ -35,6 +35,7 @@ fn server() -> ServerImpl {
             instance_key,
             element_instance_key,
             element_id: id.into(),
+            ended_at: 0,
         };
     let server = ServerImpl::default();
     let shard = &server.store.shards()[0].1;
@@ -389,6 +390,7 @@ async fn an_active_search_reads_the_active_rows_and_reports_its_cost() {
                 instance_key: 1,
                 element_instance_key: 100 + k,
                 element_id: "task".into(),
+                ended_at: 0,
             });
         }
     }
@@ -511,6 +513,7 @@ fn instance_with_history(history: u64) -> ServerImpl {
                 instance_key: 7,
                 element_instance_key: 100 + k,
                 element_id: element_id.into(),
+                ended_at: 0,
             });
         }
     }
@@ -597,4 +600,104 @@ async fn instance_pair_searches_do_not_scale_with_the_instance_history() {
         }
     }
     assert!(grows.is_empty(), "{grows:#?}");
+}
+
+/// #4906: `startDate` and `endDate` on search and get, against the Camunda
+/// response contract: the recorded instants as RFC 3339, `endDate` null while
+/// the element runs and set once it completed or was terminated, and
+/// `startDate` sortable both ways.
+#[tokio::test]
+async fn start_and_end_dates_are_the_recorded_instants() {
+    let server = ServerImpl::default();
+    let activating = |key: u64, id: &str, started_at| Event::ElementActivating {
+        instance_key: 1,
+        element_instance_key: key,
+        element_id: id.into(),
+        scope: 0,
+        started_at,
+        race: None,
+    };
+    server.store.shards()[0]
+        .1
+        .export(&[
+            &Event::ProcessInstanceCreated {
+                instance_key: 1,
+                process_id: "p".to_string(),
+                variables: std::collections::BTreeMap::new(),
+                created_at: 1_000,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: 1,
+                version: 1,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+            },
+            // Keys and start dates run in opposite directions.
+            &activating(11, "open", 1_700_000_003_000),
+            &activating(12, "completed", 1_700_000_002_000),
+            &activating(13, "terminated", 1_700_000_001_000),
+            &Event::ElementCompleted {
+                instance_key: 1,
+                element_instance_key: 12,
+                element_id: "completed".into(),
+                ended_at: 1_700_000_004_000,
+            },
+            &Event::ElementTerminated {
+                instance_key: 1,
+                element_instance_key: 13,
+                element_id: "terminated".into(),
+                ended_at: 1_700_000_005_500,
+            },
+        ])
+        .unwrap();
+    let want = serde_json::json!([
+        [
+            "terminated",
+            "2023-11-14T22:13:21Z",
+            "2023-11-14T22:13:25.500Z"
+        ],
+        ["completed", "2023-11-14T22:13:22Z", "2023-11-14T22:13:24Z"],
+        ["open", "2023-11-14T22:13:23Z", null],
+    ]);
+    let summary = |item: &serde_json::Value| {
+        serde_json::json!([item["elementId"], item["startDate"], item["endDate"]])
+    };
+    for order in ["ASC", "DESC"] {
+        let q: Option<models::ElementInstanceSearchQuery> = Some(
+            serde_json::from_value(
+                serde_json::json!({"sort": [{"field": "startDate", "order": order}]}),
+            )
+            .unwrap(),
+        );
+        let body = result_json(&server.search_element_instances_impl(&q).await.unwrap());
+        let violations =
+            crate::response_contract::validate_operation("searchElementInstances", 200, &body);
+        assert!(violations.is_empty(), "{violations:?}");
+        let mut got: Vec<_> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(summary)
+            .collect();
+        if order == "DESC" {
+            got.reverse();
+        }
+        assert_eq!(serde_json::Value::Array(got), want, "{order}");
+    }
+    for (key, want) in [(13, &want[0]), (12, &want[1]), (11, &want[2])] {
+        use apis::element_instance::GetElementInstanceResponse as Resp;
+        let path = models::GetElementInstancePathParams {
+            element_instance_key: key.to_string(),
+        };
+        let Resp::Status200_TheElementInstanceIsSuccessfullyReturned(found) =
+            server.get_element_instance_impl(&path).await.unwrap()
+        else {
+            panic!("element instance {key} is found");
+        };
+        let body = serde_json::to_value(found).unwrap();
+        let violations =
+            crate::response_contract::validate_operation("getElementInstance", 200, &body);
+        assert!(violations.is_empty(), "{violations:?}");
+        assert_eq!(&summary(&body), want);
+    }
 }

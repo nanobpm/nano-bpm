@@ -545,7 +545,10 @@ mod suspension_tests {
         assert_eq!(store.suspended_among(&[1, 2]), vec![1]);
         assert!(store.suspended_among(&[2]).is_empty());
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 1 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: 0,
+            }])
             .unwrap();
         let row = store.process_instance(1).unwrap();
         assert!(

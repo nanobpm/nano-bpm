@@ -1185,7 +1185,10 @@ mod rows_page_tests {
         for event in [
             Event::ProcessInstanceCompleted { instance_key: 2 },
             Event::ProcessInstanceCompleted { instance_key: 4 },
-            Event::ProcessInstanceTerminated { instance_key: 1 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: 0,
+            },
             Event::IncidentRaised {
                 incident_key: 900,
                 instance_key: 5,
@@ -1354,7 +1357,10 @@ mod rows_page_tests {
         store
             .export(&[
                 &Event::ProcessInstanceCompleted { instance_key: 2 },
-                &Event::ProcessInstanceTerminated { instance_key: 3 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 3,
+                    terminated_at: 0,
+                },
                 &Event::ProcessInstanceSuspended {
                     instance_key: 4,
                     at: 1_700_000_000_000,

@@ -8098,7 +8098,10 @@ pub(crate) mod tests {
             incident_key: 99,
             episode: 8,
         };
-        let terminated = Event::ProcessInstanceTerminated { instance_key: 10 };
+        let terminated = Event::ProcessInstanceTerminated {
+            instance_key: 10,
+            terminated_at: 0,
+        };
         let foreign = Event::VariablesLostQuarantined {
             instance_key: 20,
             incident_key: 98,
@@ -8148,7 +8151,10 @@ pub(crate) mod tests {
             resolved_at: 1,
             operation_reference: None,
         };
-        let kept = Event::ProcessInstanceTerminated { instance_key: 10 };
+        let kept = Event::ProcessInstanceTerminated {
+            instance_key: 10,
+            terminated_at: 0,
+        };
         let kept2 = Event::ProcessInstanceCompleted { instance_key: 11 };
         // Untagged cold [0, 3): payload, kept, payload; floor 1 keeps `kept`.
         let plain = line(None, &payload) + &line(None, &kept) + &line(None, &payload);
@@ -8193,7 +8199,10 @@ pub(crate) mod tests {
         let dir = temp_dir("backfill-floor");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let ev = |k: u64| Event::ProcessInstanceTerminated { instance_key: k };
+        let ev = |k: u64| Event::ProcessInstanceTerminated {
+            instance_key: k,
+            terminated_at: 0,
+        };
         let line = |tag: Option<u64>, e: &Event| {
             let json = nanobpmn_engine_core::encode_record_json(e, None).expect("encode");
             match tag {
@@ -10763,6 +10772,109 @@ pub(crate) mod tests {
             .connect("second", "end")
             .build()
             .expect("valid two-task process")
+    }
+
+    /// #4906: element-instance `startDate`/`endDate` are the instants the log
+    /// recorded, not the projecting replica's clock. The leader, a replica that
+    /// replays the journal much later and one reseeded from a snapshot all
+    /// report the same dates, for a completed, an open and a cancelled element.
+    #[test]
+    fn element_instance_dates_are_the_log_instants_on_every_replica() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        const START: u64 = 1_000_000;
+        const FIRST_DONE: u64 = 2_000_000;
+        const CANCELLED: u64 = 3_000_000;
+
+        let project = |events: &[Event]| {
+            let store = ReadStore::open(None).expect("read store");
+            store
+                .export(&events.iter().collect::<Vec<_>>())
+                .expect("export");
+            store
+        };
+        let dates = |store: &ReadStore| {
+            let mut rows: Vec<_> = store
+                .element_instances()
+                .iter()
+                .map(|e| (e.element_id.clone(), e.start_date_ms, e.end_date_ms))
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        let row = |id: &str, start, end| (id.to_string(), start, end);
+
+        let dir = temp_dir("element-dates");
+        let (mut j, _) = crate::journal::Journal::open_segmented(&dir).expect("open");
+        let mut all: Vec<Event> = Vec::new();
+        let run = |j: &mut crate::journal::Journal, c, now, all: &mut Vec<Event>| {
+            let (events, commit) = j.apply_command_at(c, now).expect("apply");
+            commit.blocking_wait();
+            all.extend(events.iter().cloned());
+        };
+        run(&mut j, Command::DeployProcess(two_task_demo()), 1, &mut all);
+        run(&mut j, Command::create_instance("demo"), START, &mut all);
+        let first = j.activate_jobs("first-work", "w", 1, 1_000, START);
+        run(
+            &mut j,
+            Command::complete_job(first[0].key),
+            FIRST_DONE,
+            &mut all,
+        );
+
+        let open = vec![
+            row("first", START, Some(FIRST_DONE)),
+            row("second", FIRST_DONE, None),
+            row("start", START, Some(START)),
+        ];
+        assert_eq!(dates(&project(&all)), open, "live projection");
+
+        // A restart replays the journal; its snapshot reseeds an empty read
+        // model with the open element's real start.
+        drop(j);
+        let (recovered, _) = recover(&dir).expect("recover");
+        let snapshot = serde_json::to_string(&recovered.snapshot()).expect("encode");
+        let snapshot = serde_json::from_str(&snapshot).expect("decode");
+        let engine = nanobpmn_engine_core::Engine::from_snapshot(snapshot);
+        let reseeded = ReadStore::open(None).expect("read store");
+        ProjectionSink::reseed_from_adopted_state(&reseeded, engine.state()).expect("reseed");
+        assert_eq!(dates(&reseeded), [row("second", FIRST_DONE, None)]);
+
+        // Adopting that snapshot over an existing projection keeps every date.
+        let adopted = project(&all);
+        ProjectionSink::reseed_from_adopted_state(&adopted, engine.state()).expect("adopt");
+        assert_eq!(dates(&adopted), open, "adopted snapshot");
+
+        let (mut j, _) = crate::journal::Journal::open_segmented(&dir).expect("reopen");
+        let instance = first[0].instance_key;
+        run(
+            &mut j,
+            Command::cancel_instance(instance),
+            CANCELLED,
+            &mut all,
+        );
+        drop(j);
+        let (_, recovery) = recover(&dir).expect("recover");
+        assert_eq!(recovery.events, all, "the journal holds every record");
+        let ended = vec![
+            row("first", START, Some(FIRST_DONE)),
+            row("second", FIRST_DONE, Some(CANCELLED)),
+            row("start", START, Some(START)),
+        ];
+        assert_eq!(dates(&project(&all)), ended, "live projection");
+        assert_eq!(dates(&project(&recovery.events)), ended, "journal replay");
+        // The reseeded store then follows the log to the same end.
+        let tail = &all[all.len() - 1..];
+        reseeded
+            .export(&tail.iter().collect::<Vec<_>>())
+            .expect("export");
+        assert_eq!(
+            dates(&reseeded),
+            [row("second", FIRST_DONE, Some(CANCELLED))]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #2589 review (data loss): adopting a snapshot must not delete the

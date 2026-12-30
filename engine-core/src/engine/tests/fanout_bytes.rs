@@ -1119,7 +1119,7 @@ fn an_oversized_recipient_teardown_is_split_across_commands() {
         let mut terminated: Vec<Key> = log
             .iter()
             .filter_map(|e| match e {
-                Event::ProcessInstanceTerminated { instance_key } => Some(*instance_key),
+                Event::ProcessInstanceTerminated { instance_key, .. } => Some(*instance_key),
                 _ => None,
             })
             .collect();
@@ -1485,7 +1485,10 @@ fn agent_cleanup_sizing_covers_the_completed_form() {
     let (instance_key, agent) = active_agent_instance(&mut engine);
     assert_eq!(agent.completed_at, 0);
     engine.now = u64::MAX / 2;
-    let terminated = Event::ProcessInstanceTerminated { instance_key };
+    let terminated = Event::ProcessInstanceTerminated {
+        instance_key,
+        terminated_at: 0,
+    };
     let sized = engine.emission_bytes(&terminated);
     let mut log = Vec::new();
     engine.emit(&mut log, terminated);
@@ -1515,8 +1518,10 @@ fn forced_cancel_finalization_is_byte_bounded() {
     let finalization = engine.emission_bytes(&Event::FanoutContinuationCleared {
         partition: engine.partition_id,
         key: instance_key,
-    }) + engine
-        .emission_bytes(&Event::ProcessInstanceTerminated { instance_key });
+    }) + engine.emission_bytes(&Event::ProcessInstanceTerminated {
+        instance_key,
+        terminated_at: 0,
+    });
     // Each part fits a chunk alone; both together do not.
     let budget = discard.max(finalization);
     engine.set_fanout_byte_budget(budget);

@@ -1330,7 +1330,7 @@ impl Engine {
                 }
             }
             Event::ProcessInstanceCompleted { instance_key }
-            | Event::ProcessInstanceTerminated { instance_key } => {
+            | Event::ProcessInstanceTerminated { instance_key, .. } => {
                 if let Some(instance) = self.state.instances.get(instance_key) {
                     for agent in instance.agent_instances.values() {
                         if !agent.status.is_active() {
@@ -2069,7 +2069,13 @@ impl Engine {
                 return self.record_cancel_continuation_as(log, instance_key, true);
             }
             self.clear_fanout(log, instance_key);
-            self.emit(log, Event::ProcessInstanceTerminated { instance_key });
+            self.emit(
+                log,
+                Event::ProcessInstanceTerminated {
+                    instance_key,
+                    terminated_at: 0,
+                },
+            );
             return;
         }
         let mut phase = 0;
@@ -2109,7 +2115,13 @@ impl Engine {
         // Every chain is started: terminate now, or let the last running
         // chain to drain terminate the instance.
         if !self.canceling_chain_running(instance_key) {
-            self.emit(log, Event::ProcessInstanceTerminated { instance_key });
+            self.emit(
+                log,
+                Event::ProcessInstanceTerminated {
+                    instance_key,
+                    terminated_at: 0,
+                },
+            );
         }
     }
 
@@ -2126,9 +2138,12 @@ impl Engine {
             partition: self.partition_id,
             key: instance_key,
         };
-        let mut cost = self.emission_bytes(&clear).saturating_add(
-            self.emission_bytes(&Event::ProcessInstanceTerminated { instance_key }),
-        );
+        let mut cost = self
+            .emission_bytes(&clear)
+            .saturating_add(self.emission_bytes(&Event::ProcessInstanceTerminated {
+                instance_key,
+                terminated_at: 0,
+            }));
         // r4980592912: the lock release may append a `DeferredStartDrain`
         // continuation for the released queue; reserve it here.
         if let Some(holder) = self.state.message_start_lock_holders.get(&instance_key) {
@@ -2720,6 +2735,7 @@ impl Engine {
             .chain(user_tasks)
             .chain(std::iter::once(Event::ProcessInstanceTerminated {
                 instance_key: child,
+                terminated_at: 0,
             }))
     }
 
@@ -2941,7 +2957,13 @@ impl Engine {
         if canceling_starts.is_empty() {
             // No canceling listeners: terminate synchronously, exactly as
             // the pre-task-listener engine did (byte-identical).
-            self.emit(log, Event::ProcessInstanceTerminated { instance_key });
+            self.emit(
+                log,
+                Event::ProcessInstanceTerminated {
+                    instance_key,
+                    terminated_at: 0,
+                },
+            );
         } else {
             self.emit(log, Event::ProcessInstanceTerminating { instance_key });
             self.start_canceling_chains(log, instance_key, canceling_starts);
