@@ -130,6 +130,13 @@ jobs:
           # the owner stopped, a Raft core stalled or an old observer promoted.
           - feature: fenced-instance-read-v1
             allow-unreleased: '1'
+          # #4700: a signal broadcast whose first partition commits after its
+          # client was answered, between an old and an upgraded member. Not a
+          # capability: pin the last release without the background delivery
+          # (#4575). The test checks that on the binary.
+          - feature: signal-broadcast-slow-commit
+            allow-unreleased: ''
+            tag: v0.30.1
           # #4850 (RELEASE.md section 1e2): an event sub-process directly
           # inside an ad-hoc sub-process (#4717, cluster version 27): refused
           # while an old member remains, then deployed, fired and restarted.
