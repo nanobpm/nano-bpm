@@ -319,7 +319,11 @@ https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
   discarded and the node remains an observer. A crash before the marker leaves only the staging
   record; at boot the node discards the staged directories, restores the formed-epoch watermarks
   the promotion raised (https://github.com/nanobpm/nano-bpm/issues/4622) and boots as an observer,
-  so a later promotion may use a lower generation than the crashed one. Without a
+  so a later promotion may use a lower generation than the crashed one. A rollback in a running
+  process that cannot finish this cleanup (an I/O fault) keeps the staging record; the next
+  promotion request finishes the cleanup before it reads any watermark, or is refused (HTTP 500)
+  with nothing changed, so a retry never replaces the original watermarks in the record
+  (https://github.com/nanobpm/nano-bpm/issues/4775). Without a
   data directory the lineage stays volatile, and the report's `durable` is `false`.
 - **The marker overrides the configured observer role.** At boot an observer with a committed
   marker hosts each marked partition on its durable log, as that partition's sole voter, and

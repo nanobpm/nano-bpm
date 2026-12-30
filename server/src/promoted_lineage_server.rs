@@ -580,8 +580,8 @@ impl ServerImpl {
             tracing::error!(
                 "observer promotion: cannot discard the staged lineage: {e}; keeping the raised \
                  formed epochs. If its marker survived, the next boot resumes that lineage; \
-                 otherwise the next boot discards it and restores them, and until then a retry \
-                 needs a generation at or above this one"
+                 otherwise the next promotion attempt or boot finishes the discard and restores \
+                 them first"
             );
         }
         rolled_back
@@ -596,8 +596,8 @@ impl ServerImpl {
     /// lineage it names only at a matching watermark. So the watermarks are
     /// lowered only once the marker's removal is durable (#4231 review), the
     /// persisted ones by [`promoted_lineage::abort_staging_locked`]. On a
-    /// failure the in-memory ones stay raised, and
-    /// [`Self::capture_formed_watermarks`] refuses every promotion below them.
+    /// failure the in-memory ones stay raised, and the next promotion finishes
+    /// the discard first ([`Self::capture_formed_watermarks`], #4775).
     fn discard_staged_promotion(
         &self,
         undo: &promoted_lineage::PromotionRollback,
@@ -612,25 +612,21 @@ impl ServerImpl {
             promoted_lineage::abort_staging_locked(&marker_guard, root)?;
         }
         for (&p, prior) in &undo.priors {
-            let current = formed.get(&p).copied();
-            if !promoted_lineage::restores_formed_watermark(prior.in_memory, prior.staged, current)
-            {
-                continue;
-            }
-            match prior.in_memory {
-                Some(v) => formed.insert(p, v),
-                None => formed.remove(&p),
-            };
+            restore_in_memory_watermark(&mut formed, p, prior.in_memory, prior.staged);
         }
         Ok(())
     }
 
     /// Captures the formed-epoch watermark of partitions `0..n` before a
     /// manual observer promotion raises it (#4231), for
-    /// [`Self::discard_staged_promotion`] and the staging record. An unreadable
+    /// [`Self::discard_staged_promotion`] and the staging record. First
+    /// finishes the discard of an earlier promotion whose rollback failed
+    /// part-way (#4775), so the captured values are the original ones; the
+    /// in-memory watermarks it raised return to the persisted priors. If it
+    /// fails again, the promotion fails before anything changes. An unreadable
     /// watermark fails the promotion before anything changes, and so does a
     /// durable promotion whose epoch (`epochs`, indexed by partition) is below
-    /// a retained watermark, left by a rollback that could not restore it: the
+    /// a retained watermark that no staging record can restore: the
     /// next boot would refuse that lineage
     /// ([`crate::fence::admit_over_formed`]).
     pub(crate) fn capture_formed_watermarks(
@@ -638,10 +634,24 @@ impl ServerImpl {
         epochs: &[u64],
     ) -> Result<promoted_lineage::FormedPriors, ObserverPromotionError> {
         let mut priors = promoted_lineage::FormedPriors::new();
-        let formed = self
+        let marker_guard = promoted_lineage::marker_lock();
+        let mut formed = self
             .promotion_formed_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if let Some(root) = self.observer_promotion_root() {
+            let discarded =
+                promoted_lineage::finish_discard_locked(&marker_guard, &root).map_err(|e| {
+                    ObserverPromotionError::Persist(format!(
+                        "cannot finish discarding an earlier promotion: {e}"
+                    ))
+                })?;
+            for s in discarded {
+                if let Some(staged) = s.staged {
+                    restore_in_memory_watermark(&mut formed, s.partition, s.prior, staged);
+                }
+            }
+        }
         for (p, &epoch) in (0u64..).zip(epochs) {
             let mem = formed.get(&p).copied();
             let disk = match self.formed_epoch_marker(p) {
@@ -686,6 +696,23 @@ impl ServerImpl {
             .unwrap_or_else(|e| e.into_inner())
             .insert(p, generation);
     }
+}
+
+/// Returns the in-memory formed-epoch watermark of `p` to `prior` when
+/// [`promoted_lineage::restores_formed_watermark`] says so.
+fn restore_in_memory_watermark(
+    formed: &mut std::collections::HashMap<u64, u64>,
+    p: u64,
+    prior: Option<u64>,
+    staged: u64,
+) {
+    if !promoted_lineage::restores_formed_watermark(prior, staged, formed.get(&p).copied()) {
+        return;
+    }
+    match prior {
+        Some(v) => formed.insert(p, v),
+        None => formed.remove(&p),
+    };
 }
 
 /// Display text of the #3703 `ObserverPromotionError` variants.
