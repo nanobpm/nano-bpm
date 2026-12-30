@@ -3949,7 +3949,7 @@ fn cancelling_a_parent_reaps_a_child_already_mid_termination() {
     assert!(
         cancel.iter().any(|e| matches!(
             e,
-            Event::ProcessInstanceTerminated { instance_key } if *instance_key == child_key
+            Event::ProcessInstanceTerminated { instance_key, .. } if *instance_key == child_key
         )),
         "the cascade reaps the still-Terminating child"
     );

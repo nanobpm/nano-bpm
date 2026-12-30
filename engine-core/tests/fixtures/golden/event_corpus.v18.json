@@ -720,7 +720,8 @@
       "element_id": "start",
       "element_instance_key": 12,
       "instance_key": 11,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000001
     }
   },
   {
@@ -742,6 +743,7 @@
     "ElementCompleted": {
       "element_id": "start",
       "element_instance_key": 12,
+      "ended_at": 1700000000001,
       "instance_key": 11
     }
   },
@@ -757,7 +759,8 @@
       "element_id": "charge",
       "element_instance_key": 13,
       "instance_key": 11,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000001
     }
   },
   {
@@ -847,6 +850,7 @@
     "ElementCompleted": {
       "element_id": "charge",
       "element_instance_key": 13,
+      "ended_at": 1700000000003,
       "instance_key": 11
     }
   },
@@ -862,7 +866,8 @@
       "element_id": "end",
       "element_instance_key": 15,
       "instance_key": 11,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000003
     }
   },
   {
@@ -884,6 +889,7 @@
     "ElementCompleted": {
       "element_id": "end",
       "element_instance_key": 15,
+      "ended_at": 1700000000003,
       "instance_key": 11
     }
   },
@@ -915,7 +921,8 @@
       "element_id": "start",
       "element_instance_key": 17,
       "instance_key": 16,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000004
     }
   },
   {
@@ -937,6 +944,7 @@
     "ElementCompleted": {
       "element_id": "start",
       "element_instance_key": 17,
+      "ended_at": 1700000000004,
       "instance_key": 16
     }
   },
@@ -952,7 +960,8 @@
       "element_id": "charge",
       "element_instance_key": 18,
       "instance_key": 16,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000004
     }
   },
   {
@@ -1276,7 +1285,8 @@
       "element_id": "s",
       "element_instance_key": 25,
       "instance_key": 24,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000009
     }
   },
   {
@@ -1298,6 +1308,7 @@
     "ElementCompleted": {
       "element_id": "s",
       "element_instance_key": 25,
+      "ended_at": 1700000000009,
       "instance_key": 24
     }
   },
@@ -1313,7 +1324,8 @@
       "element_id": "fork",
       "element_instance_key": 26,
       "instance_key": 24,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000009
     }
   },
   {
@@ -1335,6 +1347,7 @@
     "ElementCompleted": {
       "element_id": "fork",
       "element_instance_key": 26,
+      "ended_at": 1700000000009,
       "instance_key": 24
     }
   },
@@ -1379,7 +1392,8 @@
       "element_id": "join",
       "element_instance_key": 27,
       "instance_key": 24,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000009
     }
   },
   {
@@ -1408,6 +1422,7 @@
     "ElementCompleted": {
       "element_id": "join",
       "element_instance_key": 27,
+      "ended_at": 1700000000009,
       "instance_key": 24
     }
   },
@@ -1423,7 +1438,8 @@
       "element_id": "e",
       "element_instance_key": 28,
       "instance_key": 24,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000009
     }
   },
   {
@@ -1445,6 +1461,7 @@
     "ElementCompleted": {
       "element_id": "e",
       "element_instance_key": 28,
+      "ended_at": 1700000000009,
       "instance_key": 24
     }
   },
@@ -1472,7 +1489,8 @@
       "element_id": "s",
       "element_instance_key": 30,
       "instance_key": 29,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000010
     }
   },
   {
@@ -1494,6 +1512,7 @@
     "ElementCompleted": {
       "element_id": "s",
       "element_instance_key": 30,
+      "ended_at": 1700000000010,
       "instance_key": 29
     }
   },
@@ -1509,7 +1528,8 @@
       "element_id": "fork",
       "element_instance_key": 31,
       "instance_key": 29,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000010
     }
   },
   {
@@ -1531,6 +1551,7 @@
     "ElementCompleted": {
       "element_id": "fork",
       "element_instance_key": 31,
+      "ended_at": 1700000000010,
       "instance_key": 29
     }
   },
@@ -1572,7 +1593,8 @@
       "element_id": "t",
       "element_instance_key": 33,
       "instance_key": 29,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000010
     }
   },
   {
@@ -1779,7 +1801,8 @@
       "element_id": "s",
       "element_instance_key": 38,
       "instance_key": 37,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000011
     }
   },
   {
@@ -1801,6 +1824,7 @@
     "ElementCompleted": {
       "element_id": "s",
       "element_instance_key": 38,
+      "ended_at": 1700000000011,
       "instance_key": 37
     }
   },
@@ -1816,7 +1840,8 @@
       "element_id": "book",
       "element_instance_key": 39,
       "instance_key": 37,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000011
     }
   },
   {
@@ -1838,6 +1863,7 @@
     "ElementCompleted": {
       "element_id": "book",
       "element_instance_key": 39,
+      "ended_at": 1700000000011,
       "instance_key": 37
     }
   },
@@ -1865,7 +1891,8 @@
       "element_id": "throw",
       "element_instance_key": 40,
       "instance_key": 37,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000011
     }
   },
   {
@@ -1903,7 +1930,8 @@
       "element_id": "book-comp",
       "element_instance_key": 41,
       "instance_key": 37,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000011
     }
   },
   {
@@ -1925,6 +1953,7 @@
     "ElementCompleted": {
       "element_id": "book-comp",
       "element_instance_key": 41,
+      "ended_at": 1700000000011,
       "instance_key": 37
     }
   },
@@ -1933,7 +1962,8 @@
       "element_id": "cancel",
       "element_instance_key": 42,
       "instance_key": 37,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000011
     }
   },
   {
@@ -2226,7 +2256,8 @@
       "element_id": "s",
       "element_instance_key": 47,
       "instance_key": 46,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000013
     }
   },
   {
@@ -2248,6 +2279,7 @@
     "ElementCompleted": {
       "element_id": "s",
       "element_instance_key": 47,
+      "ended_at": 1700000000013,
       "instance_key": 46
     }
   },
@@ -2263,7 +2295,8 @@
       "element_id": "sub",
       "element_instance_key": 48,
       "instance_key": 46,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000013
     }
   },
   {
@@ -2286,7 +2319,8 @@
       "element_id": "sub_start",
       "element_instance_key": 49,
       "instance_key": 46,
-      "scope": 48
+      "scope": 48,
+      "started_at": 1700000000013
     }
   },
   {
@@ -2308,6 +2342,7 @@
     "ElementCompleted": {
       "element_id": "sub_start",
       "element_instance_key": 49,
+      "ended_at": 1700000000013,
       "instance_key": 46
     }
   },
@@ -2323,7 +2358,8 @@
       "element_id": "book",
       "element_instance_key": 50,
       "instance_key": 46,
-      "scope": 48
+      "scope": 48,
+      "started_at": 1700000000013
     }
   },
   {
@@ -2345,6 +2381,7 @@
     "ElementCompleted": {
       "element_id": "book",
       "element_instance_key": 50,
+      "ended_at": 1700000000013,
       "instance_key": 46
     }
   },
@@ -2372,7 +2409,8 @@
       "element_id": "sub_end",
       "element_instance_key": 51,
       "instance_key": 46,
-      "scope": 48
+      "scope": 48,
+      "started_at": 1700000000013
     }
   },
   {
@@ -2394,6 +2432,7 @@
     "ElementCompleted": {
       "element_id": "sub_end",
       "element_instance_key": 51,
+      "ended_at": 1700000000013,
       "instance_key": 46
     }
   },
@@ -2408,6 +2447,7 @@
     "ElementCompleted": {
       "element_id": "sub",
       "element_instance_key": 48,
+      "ended_at": 1700000000013,
       "instance_key": 46
     }
   },
@@ -2435,7 +2475,8 @@
       "element_id": "throw",
       "element_instance_key": 52,
       "instance_key": 46,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000013
     }
   },
   {
@@ -2478,7 +2519,8 @@
       "element_id": "book-comp",
       "element_instance_key": 53,
       "instance_key": 46,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000013
     }
   },
   {
@@ -2500,6 +2542,7 @@
     "ElementCompleted": {
       "element_id": "book-comp",
       "element_instance_key": 53,
+      "ended_at": 1700000000013,
       "instance_key": 46
     }
   },
@@ -2508,7 +2551,8 @@
       "element_id": "cancel",
       "element_instance_key": 54,
       "instance_key": 46,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000013
     }
   },
   {
@@ -2789,7 +2833,8 @@
       "element_id": "s",
       "element_instance_key": 59,
       "instance_key": 58,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000015
     }
   },
   {
@@ -2811,6 +2856,7 @@
     "ElementCompleted": {
       "element_id": "s",
       "element_instance_key": 59,
+      "ended_at": 1700000000015,
       "instance_key": 58
     }
   },
@@ -2826,7 +2872,8 @@
       "element_id": "sub",
       "element_instance_key": 60,
       "instance_key": 58,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000015
     }
   },
   {
@@ -2849,7 +2896,8 @@
       "element_id": "sub_start",
       "element_instance_key": 61,
       "instance_key": 58,
-      "scope": 60
+      "scope": 60,
+      "started_at": 1700000000015
     }
   },
   {
@@ -2871,6 +2919,7 @@
     "ElementCompleted": {
       "element_id": "sub_start",
       "element_instance_key": 61,
+      "ended_at": 1700000000015,
       "instance_key": 58
     }
   },
@@ -2886,7 +2935,8 @@
       "element_id": "book",
       "element_instance_key": 62,
       "instance_key": 58,
-      "scope": 60
+      "scope": 60,
+      "started_at": 1700000000015
     }
   },
   {
@@ -2908,6 +2958,7 @@
     "ElementCompleted": {
       "element_id": "book",
       "element_instance_key": 62,
+      "ended_at": 1700000000015,
       "instance_key": 58
     }
   },
@@ -2935,7 +2986,8 @@
       "element_id": "sub_end",
       "element_instance_key": 63,
       "instance_key": 58,
-      "scope": 60
+      "scope": 60,
+      "started_at": 1700000000015
     }
   },
   {
@@ -2957,6 +3009,7 @@
     "ElementCompleted": {
       "element_id": "sub_end",
       "element_instance_key": 63,
+      "ended_at": 1700000000015,
       "instance_key": 58
     }
   },
@@ -2971,6 +3024,7 @@
     "ElementCompleted": {
       "element_id": "sub",
       "element_instance_key": 60,
+      "ended_at": 1700000000015,
       "instance_key": 58
     }
   },
@@ -2998,7 +3052,8 @@
       "element_id": "throw",
       "element_instance_key": 64,
       "instance_key": 58,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000015
     }
   },
   {
@@ -3041,7 +3096,8 @@
       "element_id": "book-comp",
       "element_instance_key": 65,
       "instance_key": 58,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000015
     }
   },
   {
@@ -3063,6 +3119,7 @@
     "ElementCompleted": {
       "element_id": "book-comp",
       "element_instance_key": 65,
+      "ended_at": 1700000000015,
       "instance_key": 58
     }
   },
@@ -3071,7 +3128,8 @@
       "element_id": "cancel",
       "element_instance_key": 66,
       "instance_key": 58,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000015
     }
   },
   {
@@ -3093,6 +3151,7 @@
     "ElementCompleted": {
       "element_id": "cancel",
       "element_instance_key": 66,
+      "ended_at": 1700000000015,
       "instance_key": 58
     }
   },
@@ -3122,6 +3181,7 @@
     "ElementCompleted": {
       "element_id": "throw",
       "element_instance_key": 64,
+      "ended_at": 1700000000015,
       "instance_key": 58
     }
   },
@@ -3137,7 +3197,8 @@
       "element_id": "done",
       "element_instance_key": 67,
       "instance_key": 58,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000015
     }
   },
   {
@@ -3159,6 +3220,7 @@
     "ElementCompleted": {
       "element_id": "done",
       "element_instance_key": 67,
+      "ended_at": 1700000000015,
       "instance_key": 58
     }
   },
@@ -3392,7 +3454,8 @@
       "element_id": "s",
       "element_instance_key": 75,
       "instance_key": 74,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000012
     }
   },
   {
@@ -3414,6 +3477,7 @@
     "ElementCompleted": {
       "element_id": "s",
       "element_instance_key": 75,
+      "ended_at": 1700000000012,
       "instance_key": 74
     }
   },
@@ -3429,7 +3493,8 @@
       "element_id": "brt",
       "element_instance_key": 76,
       "instance_key": 74,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000012
     }
   },
   {
@@ -3451,6 +3516,7 @@
     "ElementCompleted": {
       "element_id": "brt",
       "element_instance_key": 76,
+      "ended_at": 1700000000012,
       "instance_key": 74
     }
   },
@@ -3541,7 +3607,8 @@
       "element_id": "e",
       "element_instance_key": 78,
       "instance_key": 74,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000012
     }
   },
   {
@@ -3563,6 +3630,7 @@
     "ElementCompleted": {
       "element_id": "e",
       "element_instance_key": 78,
+      "ended_at": 1700000000012,
       "instance_key": 74
     }
   },
@@ -3594,7 +3662,8 @@
       "element_id": "s",
       "element_instance_key": 80,
       "instance_key": 79,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000013
     }
   },
   {
@@ -3616,6 +3685,7 @@
     "ElementCompleted": {
       "element_id": "s",
       "element_instance_key": 80,
+      "ended_at": 1700000000013,
       "instance_key": 79
     }
   },
@@ -3631,7 +3701,8 @@
       "element_id": "brt",
       "element_instance_key": 81,
       "instance_key": 79,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000013
     }
   },
   {
@@ -3781,7 +3852,8 @@
       "element_id": "start",
       "element_instance_key": 86,
       "instance_key": 85,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000015
     }
   },
   {
@@ -3803,6 +3875,7 @@
     "ElementCompleted": {
       "element_id": "start",
       "element_instance_key": 86,
+      "ended_at": 1700000000015,
       "instance_key": 85
     }
   },
@@ -3818,7 +3891,8 @@
       "element_id": "charge",
       "element_instance_key": 87,
       "instance_key": 85,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000015
     }
   },
   {
@@ -3892,7 +3966,8 @@
       "element_id": "start",
       "element_instance_key": 91,
       "instance_key": 90,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000018
     }
   },
   {
@@ -3914,6 +3989,7 @@
     "ElementCompleted": {
       "element_id": "start",
       "element_instance_key": 91,
+      "ended_at": 1700000000018,
       "instance_key": 90
     }
   },
@@ -3929,7 +4005,8 @@
       "element_id": "charge",
       "element_instance_key": 92,
       "instance_key": 90,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000018
     }
   },
   {
@@ -4085,7 +4162,8 @@
       "element_id": "start",
       "element_instance_key": 97,
       "instance_key": 96,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000022
     }
   },
   {
@@ -4107,6 +4185,7 @@
     "ElementCompleted": {
       "element_id": "start",
       "element_instance_key": 97,
+      "ended_at": 1700000000022,
       "instance_key": 96
     }
   },
@@ -4122,7 +4201,8 @@
       "element_id": "charge",
       "element_instance_key": 98,
       "instance_key": 96,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000022
     }
   },
   {
@@ -4177,7 +4257,8 @@
       "element_id": "start",
       "element_instance_key": 102,
       "instance_key": 101,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000024
     }
   },
   {
@@ -4199,6 +4280,7 @@
     "ElementCompleted": {
       "element_id": "start",
       "element_instance_key": 102,
+      "ended_at": 1700000000024,
       "instance_key": 101
     }
   },
@@ -4214,7 +4296,8 @@
       "element_id": "charge",
       "element_instance_key": 103,
       "instance_key": 101,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000024
     }
   },
   {
@@ -4256,7 +4339,8 @@
       "element_id": "start",
       "element_instance_key": 106,
       "instance_key": 105,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000025
     }
   },
   {
@@ -4278,6 +4362,7 @@
     "ElementCompleted": {
       "element_id": "start",
       "element_instance_key": 106,
+      "ended_at": 1700000000025,
       "instance_key": 105
     }
   },
@@ -4293,7 +4378,8 @@
       "element_id": "charge",
       "element_instance_key": 107,
       "instance_key": 105,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000025
     }
   },
   {
@@ -4355,7 +4441,8 @@
       "element_id": "start",
       "element_instance_key": 111,
       "instance_key": 110,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000027
     }
   },
   {
@@ -4377,6 +4464,7 @@
     "ElementCompleted": {
       "element_id": "start",
       "element_instance_key": 111,
+      "ended_at": 1700000000027,
       "instance_key": 110
     }
   },
@@ -4392,7 +4480,8 @@
       "element_id": "charge",
       "element_instance_key": 112,
       "instance_key": 110,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000027
     }
   },
   {
@@ -4441,7 +4530,8 @@
       "element_id": "start",
       "element_instance_key": 115,
       "instance_key": 114,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000029
     }
   },
   {
@@ -4463,6 +4553,7 @@
     "ElementCompleted": {
       "element_id": "start",
       "element_instance_key": 115,
+      "ended_at": 1700000000029,
       "instance_key": 114
     }
   },
@@ -4478,7 +4569,8 @@
       "element_id": "charge",
       "element_instance_key": 116,
       "instance_key": 114,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000029
     }
   },
   {
@@ -4553,6 +4645,7 @@
     "ElementCompleted": {
       "element_id": "charge",
       "element_instance_key": 116,
+      "ended_at": 1700000000031,
       "instance_key": 114
     }
   },
@@ -4568,7 +4661,8 @@
       "element_id": "end",
       "element_instance_key": 119,
       "instance_key": 114,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000031
     }
   },
   {
@@ -4590,6 +4684,7 @@
     "ElementCompleted": {
       "element_id": "end",
       "element_instance_key": 119,
+      "ended_at": 1700000000031,
       "instance_key": 114
     }
   },
@@ -4718,7 +4813,8 @@
       "element_id": "s",
       "element_instance_key": 123,
       "instance_key": 122,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000033
     }
   },
   {
@@ -4740,6 +4836,7 @@
     "ElementCompleted": {
       "element_id": "s",
       "element_instance_key": 123,
+      "ended_at": 1700000000033,
       "instance_key": 122
     }
   },
@@ -4755,7 +4852,8 @@
       "element_id": "review",
       "element_instance_key": 124,
       "instance_key": 122,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000033
     }
   },
   {
@@ -4801,6 +4899,7 @@
     "ElementCompleted": {
       "element_id": "review",
       "element_instance_key": 124,
+      "ended_at": 1700000000034,
       "instance_key": 122
     }
   },
@@ -4816,7 +4915,8 @@
       "element_id": "e",
       "element_instance_key": 126,
       "instance_key": 122,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000034
     }
   },
   {
@@ -4838,6 +4938,7 @@
     "ElementCompleted": {
       "element_id": "e",
       "element_instance_key": 126,
+      "ended_at": 1700000000034,
       "instance_key": 122
     }
   },
@@ -5046,7 +5147,8 @@
       "element_id": "s",
       "element_instance_key": 130,
       "instance_key": 129,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000025
     }
   },
   {
@@ -5084,6 +5186,7 @@
     "ElementCompleted": {
       "element_id": "s",
       "element_instance_key": 130,
+      "ended_at": 1700000000025,
       "instance_key": 129
     }
   },
@@ -5100,7 +5203,8 @@
       "element_id": "work",
       "element_instance_key": 132,
       "instance_key": 129,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000025
     }
   },
   {
@@ -5147,7 +5251,8 @@
       "element_id": "esp",
       "element_instance_key": 135,
       "instance_key": 129,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000026
     }
   },
   {
@@ -5428,7 +5533,8 @@
       "element_id": "start",
       "element_instance_key": 140,
       "instance_key": 139,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000029
     }
   },
   {
@@ -5450,6 +5556,7 @@
     "ElementCompleted": {
       "element_id": "start",
       "element_instance_key": 140,
+      "ended_at": 1700000000029,
       "instance_key": 139
     }
   },
@@ -5465,7 +5572,8 @@
       "element_id": "fork",
       "element_instance_key": 141,
       "instance_key": 139,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000029
     }
   },
   {
@@ -5487,6 +5595,7 @@
     "ElementCompleted": {
       "element_id": "fork",
       "element_instance_key": 141,
+      "ended_at": 1700000000029,
       "instance_key": 139
     }
   },
@@ -5509,7 +5618,8 @@
       "element_id": "merge",
       "element_instance_key": 142,
       "instance_key": 139,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000029
     }
   },
   {
@@ -5541,6 +5651,7 @@
     "ElementCompleted": {
       "element_id": "merge",
       "element_instance_key": 142,
+      "ended_at": 1700000000029,
       "instance_key": 139
     }
   },
@@ -5556,7 +5667,8 @@
       "element_id": "merge",
       "element_instance_key": 143,
       "instance_key": 139,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000029
     }
   },
   {
@@ -5588,6 +5700,7 @@
     "ElementCompleted": {
       "element_id": "merge",
       "element_instance_key": 143,
+      "ended_at": 1700000000029,
       "instance_key": 139
     }
   },
@@ -5603,7 +5716,8 @@
       "element_id": "gw",
       "element_instance_key": 144,
       "instance_key": 139,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000029
     }
   },
   {
@@ -5657,7 +5771,8 @@
       "element_id": "gw",
       "element_instance_key": 147,
       "instance_key": 139,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000029
     }
   },
   {
@@ -5881,7 +5996,8 @@
       "element_id": "start",
       "element_instance_key": 153,
       "instance_key": 152,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000031
     }
   },
   {
@@ -5903,6 +6019,7 @@
     "ElementCompleted": {
       "element_id": "start",
       "element_instance_key": 153,
+      "ended_at": 1700000000031,
       "instance_key": 152
     }
   },
@@ -5918,7 +6035,8 @@
       "element_id": "gw",
       "element_instance_key": 154,
       "instance_key": 152,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000031
     }
   },
   {
@@ -6183,7 +6301,8 @@
       "element_id": "ms",
       "element_instance_key": 164,
       "instance_key": 163,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000034
     }
   },
   {
@@ -6205,6 +6324,7 @@
     "ElementCompleted": {
       "element_id": "ms",
       "element_instance_key": 164,
+      "ended_at": 1700000000034,
       "instance_key": 163
     }
   },
@@ -6220,7 +6340,8 @@
       "element_id": "await",
       "element_instance_key": 165,
       "instance_key": 163,
-      "scope": 0
+      "scope": 0,
+      "started_at": 1700000000034
     }
   },
   {

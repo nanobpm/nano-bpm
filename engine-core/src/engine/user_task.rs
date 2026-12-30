@@ -423,7 +423,10 @@ impl Engine {
         });
 
         if finish_termination {
-            events.push(Event::ProcessInstanceTerminated { instance_key });
+            events.push(Event::ProcessInstanceTerminated {
+                instance_key,
+                terminated_at: 0,
+            });
         }
 
         // Creating→assigning handoff (Zeebe parity): when the creating chain
