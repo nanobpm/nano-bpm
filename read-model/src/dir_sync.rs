@@ -1,10 +1,42 @@
-//! The directory barrier: makes files created, renamed or deleted in a
+//! The sync barriers. [`sync_file`] is the one the read model, the journal, the
+//! snapshots and the base copy go through, so that the power-loss tests see
+//! it. The directory barrier makes files created, renamed or deleted in a
 //! directory durable, or fails. The storage crate builds its own barrier on the
 //! parts here, so the platform rules have one implementation (#4059, #4610).
 
 use std::fs::File;
 use std::io::Result;
 use std::path::Path;
+
+/// Syncs `file`, or the directory it is a handle of.
+pub fn sync_file(file: &File) -> Result<()> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(watch) = WATCH.get() {
+        (watch.before)(file)?;
+        file.sync_all()?;
+        (watch.synced)(file);
+        return Ok(());
+    }
+    file.sync_all()
+}
+
+/// Test-only: what [`sync_file`] calls around every sync of this process.
+#[cfg(feature = "test-hooks")]
+pub struct Watch {
+    /// Before the sync; an error stands for a failed one.
+    pub before: fn(&File) -> Result<()>,
+    /// After a successful sync.
+    pub synced: fn(&File),
+}
+
+#[cfg(feature = "test-hooks")]
+static WATCH: std::sync::OnceLock<Watch> = std::sync::OnceLock::new();
+
+/// Test-only: sets the [`Watch`] of this process. The first one stays.
+#[cfg(feature = "test-hooks")]
+pub fn watch(watch: Watch) {
+    let _ = WATCH.set(watch);
+}
 
 /// Syncs `dir`. Refuses a filesystem not known to persist directory entries:
 /// supported are Unix filesystems that honour a directory `fsync`, and NTFS on
@@ -14,7 +46,7 @@ pub fn sync_dir_proven(dir: &Path) -> Result<()> {
     // directory synced.
     let handle = open_dir(dir)?;
     ensure_persists_entries(&handle, dir)?;
-    handle.sync_all()
+    sync_file(&handle)
 }
 
 /// Opens `dir` so that it can be synced.

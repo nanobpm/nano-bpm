@@ -1458,7 +1458,11 @@ thread_local! {
     static CRASH_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Persisted steps passed since [`crash_at`].
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Called at every persisted step, before a crash there.
+    static ON_STEP: std::cell::RefCell<Option<StepHook>> = const { std::cell::RefCell::new(None) };
 }
+
+type StepHook = Box<dyn FnMut(&'static str)>;
 
 /// Arms (or with `None` disarms) the crash at the n-th persisted step.
 pub(super) fn crash_at(n: Option<usize>) {
@@ -1467,6 +1471,11 @@ pub(super) fn crash_at(n: Option<usize>) {
 }
 
 pub(super) fn persisted_step(step: &'static str) -> io::Result<()> {
+    ON_STEP.with(|h| {
+        if let Some(hook) = h.borrow_mut().as_mut() {
+            hook(step);
+        }
+    });
     let n = STEPS.with(|s| {
         let n = s.get();
         s.set(n + 1);
@@ -1584,6 +1593,65 @@ fn a_removal_cut_off_anywhere_leaves_a_removable_copy() {
         node.copy_with(&dir, &sources, &|_| {}).unwrap();
     }
     assert!(steps > 5, "the removal has {steps} steps");
+}
+
+/// A removal holds no handle of its marker at any step: on Windows a deleted
+/// file can keep its name until its last handle closes, and the directory
+/// could then not go. Unix is where a test can list the open handles.
+#[cfg(unix)]
+#[test]
+fn a_removal_keeps_no_handle_of_its_marker() {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Mutex;
+
+    let dir = temp_dir("remove-handle");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(MANIFEST_NAME), b"{}").unwrap();
+    // A second name keeps the inode number from being reused.
+    let marker = dir.join(IN_PROGRESS_NAME);
+    let kept = temp_dir("remove-handle-kept");
+    fs::write(&marker, b"").unwrap();
+    fs::hard_link(&marker, &kept).unwrap();
+    let id = fs::metadata(&kept).map(|m| (m.dev(), m.ino())).unwrap();
+    let is_open = move || {
+        let fds: Vec<i32> = fs::read_dir("/dev/fd")
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().to_str()?.parse().ok())
+            .collect();
+        fds.into_iter().any(|fd| {
+            // SAFETY: `fstat` only writes to `stat`, and is read only if it
+            // succeeded; a descriptor closed meanwhile is an error.
+            let stat = unsafe {
+                let mut stat = std::mem::zeroed::<libc::stat>();
+                (libc::fstat(fd, &mut stat) == 0).then_some(stat)
+            };
+            #[allow(clippy::unnecessary_cast, reason = "the types differ per platform")]
+            stat.is_some_and(|s| (s.st_dev as u64, s.st_ino as u64) == id)
+        })
+    };
+    let held = fs::File::open(&marker).unwrap();
+    assert!(is_open(), "the check sees an open handle");
+    drop(held);
+
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let seen = steps.clone();
+    let hook: StepHook = Box::new(move |step| seen.lock().unwrap().push((step, is_open())));
+    ON_STEP.with(|h| *h.borrow_mut() = Some(hook));
+    let out = remove_base_copy(&dir);
+    ON_STEP.with(|h| *h.borrow_mut() = None);
+    out.unwrap();
+    assert!(!dir.exists());
+    fs::remove_file(&kept).unwrap();
+    assert_eq!(
+        *steps.lock().unwrap(),
+        [
+            ("stale copy marked", false),
+            ("stale entry removed", false),
+            ("stale copy emptied", false),
+            ("stale copy unmarked", false),
+        ],
+        "(step, marker still open)"
+    );
 }
 
 /// A removal never writes or deletes through a link: a linked directory (its
@@ -2267,6 +2335,79 @@ fn the_copy_of_a_split_read_model_fits_together_while_instances_move() {
     assert!(verify_base_copy(&dest).is_err());
     fs::remove_file(&segment).unwrap();
     assert!(verify_base_copy(&dest).is_err());
+}
+
+/// #4899: a power loss while a split read model is copied leaves a copy that
+/// is refused, or a whole one. Without the sync of a history file or of the
+/// names in the copy, one of the disks is neither.
+#[cfg(unix)]
+#[test]
+fn a_power_loss_while_a_split_read_model_is_copied_leaves_no_partial_copy() {
+    use crate::powerloss::{Loss, Recorder};
+    let mut node = Node::loaded_with("split-loss", 0, |path| open_split(path, 0));
+    let instances = |store: &ReadStore| {
+        let mut list = store.split_view(Scope::All).unwrap().instances().unwrap();
+        list.sort_by_key(|(key, _)| *key);
+        list
+    };
+    let keys: Vec<u64> = instances(&node.store).into_iter().map(|(k, _)| k).collect();
+    for key in &keys[..5] {
+        node.apply(Command::cancel_instance(*key));
+    }
+    node.export_up_to(node.events.len());
+    while node.store.move_completed().unwrap().moved > 0 {}
+    let want = instances(&node.store);
+
+    let restored = temp_dir("split-loss-restored");
+    let check = |ignored: Option<fn(&str) -> bool>| -> Result<(), String> {
+        let dest = temp_dir("split-loss-dest");
+        fs::create_dir_all(&dest).unwrap();
+        let recorder = Recorder::start_with_stores(&dest);
+        if let Some(ignored) = ignored {
+            recorder.ignore_syncs(ignored);
+        }
+        let position = node.copy(&dest).unwrap().base_position;
+        let images = recorder.take_images();
+        drop(recorder);
+        let last = images.iter().rposition(|i| i.loss == Loss::Everything);
+        let (mut refused, mut whole) = (0, 0);
+        for (n, image) in images.iter().enumerate() {
+            image.restore(&restored);
+            let at = format!(
+                "image {n}, {:?} lost, left {:?}",
+                image.loss,
+                image.files.keys()
+            );
+            if image.files.is_empty() {
+                continue;
+            }
+            // What the server asks before it opens a store.
+            match startup_check(&restored, None) {
+                Err(e) if Some(n) == last => return Err(format!("finished, but {e}: {at}")),
+                Err(_) => {
+                    assert!(verify_base_copy(&restored).is_err(), "{at}");
+                    refused += 1;
+                }
+                Ok(()) => {
+                    if !image.files.contains_key(MANIFEST_NAME) {
+                        return Err(format!("a partial copy is started: {at}"));
+                    }
+                    let copied = open_split(&restored.join(READ_MODEL_NAME), position);
+                    if instances(&copied) != want {
+                        return Err(format!("the copy differs: {at}"));
+                    }
+                    whole += 1;
+                }
+            }
+        }
+        assert!(refused > 0 && whole > 0, "{refused} refused, {whole} whole");
+        Ok(())
+    };
+    check(None).unwrap();
+    let without_a_file = check(Some(|p| p.contains(".history.")));
+    println!("{}", without_a_file.expect_err("a history file"));
+    let without_the_names = check(Some(str::is_empty));
+    println!("{}", without_the_names.expect_err("the names in the copy"));
 }
 
 /// A node with a split read model whose `keys` completed: 20 of 40, 12 moved.

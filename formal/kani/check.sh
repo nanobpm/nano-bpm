@@ -106,6 +106,8 @@ ALL_HARNESSES=(
   adhoc_runs_end_listeners_total_and_exact
   adhoc_cancel_keeps_end_listener_total_and_exact
   adhoc_refusal_records_cancel_total_and_exact
+  adhoc_completes_now_total_and_exact
+  adhoc_cancels_container_job_total_and_exact
   unhandled_error_retry_total_and_exact
   script_result_route_follows_scope_captures
   seeded_result_scope_follows_scope_captures
