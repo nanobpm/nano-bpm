@@ -11,9 +11,10 @@
 //! A killed process loses nothing it wrote. What a power loss would leave is
 //! tested in [`power_loss`].
 //!
-//! The `cross_release_*` tests (#4568) run the source on an older build. They
-//! are ignored unless `scripts/upgrade-harness.sh go-live-run` provides it
-//! (`upgrade-harness.yml`, nightly and on merge batches).
+//! The `cross_release_*` tests (#4568) run the source on an older build: the
+//! published binary of a release (#5033), or a source build while no release
+//! qualifies. They are ignored unless `scripts/upgrade-harness.sh go-live-run`
+//! provides it (`upgrade-harness.yml`, nightly and on merge batches).
 
 #![cfg(unix)]
 #![allow(
@@ -37,7 +38,7 @@ mod standby_write_pause;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1244,6 +1245,8 @@ fn a_job_must_be_in_the_state_its_client_left_it_in() {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_rollback_command_does_not_outlive_its_test() {
+    use std::os::unix::process::ExitStatusExt;
+
     let mut pair = Pair::new("orphan");
     // A source binary that hangs. A shell writes it: this process may fork
     // another test's child while it holds the file open, and the exec would

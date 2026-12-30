@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, dirname } from "node:path";
@@ -783,4 +784,124 @@ test("CI caches the old binary by commit, not by a tag that can move (#4568)", (
     for (const [, part] of key.matchAll(/steps\.old\.outputs\.(\w+)/g)) assert.match(part, /^((adoption|adhoc)_)?commit$/);
   }
   assert.equal(yml.match(/echo "commit=\$commit" >> "\$GITHUB_OUTPUT"/g)?.length, keys.length, "each job sets it");
+});
+
+// A published release v0.2.1 with go-live, stand-ins for curl (serves `files`
+// by URL), rustc, make and cargo, and one more commit as HEAD.
+function publishedFixture() {
+  const f = harnessFixture();
+  const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" }).trim();
+  const write = (file, text, options) => {
+    mkdirSync(dirname(resolve(f.dir, file)), { recursive: true });
+    writeFileSync(resolve(f.dir, file), text, options);
+  };
+  const asset = "nanobpm-gateway-rest-server-testos-x64";
+  write(".github/c8ctl-build-matrix.json", JSON.stringify([{ target: "x86_64-testos", asset }]));
+  write("server/src/standby/history_check.rs", "added");
+  git("add", "-A");
+  git("commit", "-qm", "go-live");
+  git("tag", "v0.2.1");
+  git("push", "-q", "origin", "v0.2.1");
+  write("server/marker", "HEAD");
+  git("add", "-A");
+  git("commit", "-qm", "head");
+  const tool = (name, body) => write(`tools/${name}`, `#!/usr/bin/env bash\nset -eu\n${body}\n`, { mode: 0o755 });
+  tool("curl", `while [ $# -gt 1 ]; do if [ "$1" = -o ]; then to="$2"; fi; shift; done
+echo "$1" >> "$FIXTURE/requests"
+if [ -f "$FIXTURE/files/\${1##*/}" ]; then cp "$FIXTURE/files/\${1##*/}" "$to"; else echo partial > "$to"; exit 22; fi`);
+  tool("rustc", 'echo "host: ${FAKE_HOST:-x86_64-testos}"');
+  tool("make", "exit 0");
+  tool("cargo", `case "$1" in
+  metadata) echo "{\\"target_directory\\":\\"$CARGO_TARGET_DIR\\"}" ;;
+  build) mkdir -p "$CARGO_TARGET_DIR/debug"; echo "source build" > "$CARGO_TARGET_DIR/debug/nanobpm-gateway-rest-server"
+    chmod +x "$CARGO_TARGET_DIR/debug/nanobpm-gateway-rest-server"; echo built >> "$FIXTURE/builds" ;;
+  test) case "$*" in
+    *--list*) echo "cross_release_one: test" ;;
+    *) [ -x "$NANO_UPGRADE_OLD_BIN" ]; echo "ran with: $(cat "$NANO_UPGRADE_OLD_BIN")" ;;
+  esac ;;
+esac`);
+  const binary = "published binary";
+  const sum = createHash("sha256").update(binary).digest("hex");
+  const publish = ({ content = binary, sums = `${sum}  ${asset}\n${"0".repeat(64)}  other-${asset}\n` } = {}) => {
+    rmSync(resolve(f.dir, "files"), { recursive: true, force: true });
+    mkdirSync(resolve(f.dir, "files"));
+    if (content !== null) write(`files/${asset}`, content);
+    if (sums !== null) write("files/SHA256SUMS", sums);
+  };
+  publish();
+  const out = resolve(f.dir, "out");
+  const goLive = (refs = [], env = {}) => spawnSync("bash", [resolve(f.dir, "scripts/upgrade-harness.sh"), "go-live-run", out, ...refs], {
+    env: { ...process.env, PATH: `${resolve(f.dir, "tools")}:${process.env.PATH}`, FIXTURE: f.dir, NANO_UPGRADE_NEW_VERSION: "0.2.5", ...env },
+    encoding: "utf8",
+  });
+  const lines = (name) => existsSync(resolve(f.dir, name)) ? readFileSync(resolve(f.dir, name), "utf8").trim().split("\n") : [];
+  return { ...f, git, out, asset, sum, publish, goLive, lines };
+}
+
+test("go-live-run runs a release's published binary, checked against SHA256SUMS (#5033)", () => {
+  const f = publishedFixture();
+  try {
+    const url = `https://github.com/jwulf/c8ctl-plugin-nano/releases/download/nanobpmn-v0.2.1`;
+    for (const refs of [[], ["v0.2.1"], ["refs/tags/v0.2.1"]]) {
+      const r = f.goLive(refs);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /ran with: published binary/);
+      assert.match(r.stderr, /all run with the published binary of v0\.2\.1 as the older source:\n {2}cross_release_one\n/);
+    }
+    assert.deepEqual(f.lines("builds"), [], "nothing is built from source");
+    // Downloaded once; the checksums are read on every run.
+    assert.deepEqual(f.lines("requests"), [
+      `${url}/SHA256SUMS`, `${url}/${f.asset}`, `${url}/SHA256SUMS`, `${url}/SHA256SUMS`,
+    ]);
+    // A kept binary that was changed is downloaded again, not run.
+    writeFileSync(resolve(f.out, "published/v0.2.1", f.asset), "changed");
+    const again = f.goLive();
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stdout, /ran with: published binary/);
+  } finally { f.cleanup(); }
+});
+
+test("go-live-run fails on a missing or different published binary, and never builds the release instead (#5033)", () => {
+  const f = publishedFixture();
+  try {
+    const line = `${f.sum}  ${f.asset}\n`;
+    const cases = [
+      ["no checksums", { sums: null }, /could not download \S+\/SHA256SUMS; not building from source/],
+      ["no asset", { content: null }, new RegExp(`could not download \\S+/${f.asset}; not building from source`)],
+      ["another binary", { content: "tampered" }, /has SHA-256 \w{64}, but its SHA256SUMS says/],
+      ["not listed", { sums: `${f.sum}  other-${f.asset}\n` }, /does not list \S+ exactly once/],
+      ["listed twice", { sums: line + line }, /does not list \S+ exactly once/],
+      ["no such platform", {}, /publishes no server binary for riscv-testos/, { FAKE_HOST: "riscv-testos" }],
+    ];
+    for (const [what, release, message, env] of cases) {
+      f.publish(release);
+      const r = f.goLive([], env);
+      assert.notEqual(r.status, 0, what);
+      assert.match(r.stderr, message, what);
+      assert.doesNotMatch(r.stdout, /ran with/, what);
+      assert.deepEqual(f.lines("builds"), [], what);
+      assert.ok(!existsSync(resolve(f.out, "published/v0.2.1", f.asset)), `${what}: nothing unchecked is kept`);
+    }
+  } finally { f.cleanup(); }
+});
+
+test("go-live-run builds a commit from source and says so (#5033)", () => {
+  const f = publishedFixture();
+  try {
+    const commit = f.git("rev-parse", "HEAD~1");
+    const r = f.goLive([commit]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /ran with: source build/);
+    assert.ok(r.stderr.includes(`all run with a source build of ${commit} as the older source:\n  cross_release_one\n`), r.stderr);
+    assert.deepEqual(f.lines("requests"), []);
+  } finally { f.cleanup(); }
+});
+
+test("the harness downloads from where the publish workflow uploads (#5033)", () => {
+  const sh = readFileSync(resolve(root, "scripts/upgrade-harness.sh"), "utf8");
+  const yml = readFileSync(resolve(root, ".github/workflows/publish-c8ctl-binaries.yml"), "utf8");
+  assert.equal(/^PUBLISHED_REPO=(.+)$/m.exec(sh)[1], /^ {2}PLUGIN_REPO: (\S+)$/m.exec(yml)[1]);
+  const prefix = /^PUBLISHED_PREFIX=(.+)$/m.exec(sh)[1];
+  assert.ok(yml.includes(`verify-published-release.sh "$PLUGIN_REPO" "${prefix}$GITHUB_REF_NAME"`));
+  assert.ok(existsSync(resolve(root, /^BUILD_MATRIX=(.+)$/m.exec(sh)[1])));
 });
