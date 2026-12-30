@@ -492,7 +492,7 @@ async fn statistics_metadata_is_cluster_wide() {
         );
         let body: models::IncidentProcessInstanceStatisticsByDefinitionQuery =
             serde_json::from_value(serde_json::json!({
-                "filter": {"errorHashCode": java_string_hash(&incident_message)}
+                "filter": {"errorHashCode": crate::rest::java_string_hash(&incident_message)}
             }))
             .expect("valid query");
         let apis::incident::GetProcessInstanceStatisticsByDefinitionResponse::Status200_TheProcessInstanceIncidentStatisticsGroupedByProcessDefinitionAreSuccessfullyReturned(r) = gateway

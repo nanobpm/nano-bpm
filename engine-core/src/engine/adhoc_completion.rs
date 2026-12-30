@@ -1,8 +1,9 @@
 //! The ad-hoc container completion decisions as pure kernels: what a drained
 //! container does next, whether a natural completion must wait (#4779),
 //! when a container that hosts an event sub-process may complete (#4717), how
-//! cancelling the remaining instances treats `end` listeners (#4853), and when
-//! a refused completion records that cancellation (#4768).
+//! cancelling the remaining instances treats `end` listeners (#4853), when a
+//! refused completion records that cancellation (#4768), and what a completion
+//! that waits records and which of the container's own jobs it cancels (#4826).
 //!
 //! This module is the *decision* half; the *gathering* half (reading the
 //! container's record, children, jobs, incidents and the wait's activation)
@@ -50,6 +51,55 @@ pub(crate) fn waits_for_tools(
     blocked_by_incident: bool,
 ) -> bool {
     paths_open || (wait_active && tools_active) || (tracked && blocked_by_incident)
+}
+
+/// Whether a container completes only once nothing it started is outstanding,
+/// and leaves no job of its own behind: while the completion wait is active
+/// (`wait_active`), or because it takes part in compensation (`compensation`).
+pub(crate) fn tracks_completion(wait_active: bool, compensation: bool) -> bool {
+    wait_active || compensation
+}
+
+/// Whether a requested completion goes ahead now. One that cancels the
+/// remaining instances (`cancelling`) always does. A natural one waits for an
+/// active incident on the container (`blocked_by_incident`), tracked or not,
+/// and for outstanding work (`tools_outstanding`, see [`waits_for_tools`]).
+pub(crate) fn completes_now(
+    cancelling: bool,
+    blocked_by_incident: bool,
+    tools_outstanding: bool,
+) -> bool {
+    cancelling || (!blocked_by_incident && !tools_outstanding)
+}
+
+/// Whether a natural completion that has to wait records that it is due: once
+/// (`marked`: already recorded), and only while the completion wait is active
+/// (`wait_active`), as the previous release cannot decode the record.
+pub(crate) fn records_deferral(wait_active: bool, marked: bool) -> bool {
+    wait_active && !marked
+}
+
+/// Whether a job on the container itself is cancelled when the container
+/// completes or gets another job. `live`: the job is not terminal; `failed`: it
+/// is parked on an incident.
+///
+/// Every live job is, if the container tracks its completion (`tracked`, see
+/// [`tracks_completion`]) or if a cancel-remaining teardown (`cancelling`) may
+/// start `end` listeners (`after_cancel`, #4853), which must not run beside
+/// the agent job or an earlier listener's. Otherwise, as in the previous
+/// release, only such a teardown cancels one, and only a failed job.
+pub(crate) fn cancels_container_job(
+    tracked: bool,
+    cancelling: bool,
+    after_cancel: bool,
+    live: bool,
+    failed: bool,
+) -> bool {
+    if tracked || (cancelling && after_cancel) {
+        live
+    } else {
+        cancelling && failed
+    }
 }
 
 /// What may still drive a container that hosts an event sub-process.
