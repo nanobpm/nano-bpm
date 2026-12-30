@@ -367,7 +367,7 @@ pub(super) fn durably<T>(
     body: impl FnOnce(&Connection) -> Result<T, HistoryError>,
 ) -> Result<T, HistoryError> {
     let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
-    conn.pragma_update(None, "synchronous", super::sqlite::DURABLE)?;
+    conn.pragma_update(None, "synchronous", super::sqlite::durable())?;
     let result = (|| {
         let tx = conn.transaction()?;
         let out = body(&tx)?;

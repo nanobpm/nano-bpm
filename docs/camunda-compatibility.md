@@ -102,6 +102,14 @@ Other event definitions — `cancelEventDefinition` and any definition on an eve
 type that does not model it (for example a compensation or escalation **catch**
 event) — are rejected at deploy.
 
+### Extension elements
+
+As in Camunda, a child of `extensionElements` is read only in the Zeebe namespace
+(`http://camunda.org/schema/zeebe/1.0`), under any prefix. An element of another
+namespace is ignored with everything inside it, even when its local name matches a
+Zeebe tag (#4831). **Deviation:** a prefix that is not bound to any namespace is
+read as Zeebe.
+
 ### Job priority
 
 `zeebe:jobPriorityDefinition` on a job-based element or on the process is
@@ -184,6 +192,12 @@ accepts it: the container waits for the new tool, then runs its `end` listeners
 again before it completes (#4779). In a replicated group this holds once
 every member advertises `adhoc-completion-wait-v1`. Pinned by
 `engine/tests/adhoc_completion_wait.rs`.
+
+A nested ad-hoc sub-process whose result the outer one refuses (its
+`outputCollection` is not a list) stays open with an incident. Resolving it
+completes the nested one as a container, also when it had cancelled its remaining
+instances (https://github.com/nanobpm/nano-bpm/issues/4768). In a replicated group
+this needs the same capability. Pinned by `engine/tests/adhoc_nested_redrive.rs`.
 
 The `end` execution listeners of a nested ad-hoc sub-process are **executed**
 (https://github.com/nanobpm/nano-bpm/issues/4862). As in Camunda they run before
@@ -432,7 +446,7 @@ served set below is the `OVERRIDES` map; the handlers are the checked-in
 | **Conditionals** | `evaluateConditionals` | Fires conditional start events. |
 | **Agent instances** | `createAgentInstance`, `getAgentInstance`, `updateAgentInstance`, `searchAgentInstances`, `searchAgentInstanceHistory` | See §3. |
 | **Identity** (#2702) | Users, groups, roles, tenants, mapping rules, authorizations: create / get / update / delete / search; every membership assign / unassign (users, clients, groups, roles, mapping rules to groups, roles and tenants) and its search; `getAuthentication` (`GET /v2/authentication/me`) and `searchOwnAuthorizations` | `server/src/identity_api.rs` over `nano-search/src/identity/` (request → `Command::Identity`, state → response, searches with filter, sort and paging), shared with the in-browser engine's `handle()` gateway. Every operation of the identity tags is delegated by derivation (`IDENTITY_MODULES` in `scripts/gen-stub-server.py`) and contract-validated. See §5 *Identity REST deviations*. |
-| **Cluster** | `getTopology` | `get_topology_impl` (`OVERRIDES` module `cluster`). |
+| **Cluster** | `getTopology` | `get_topology_impl` (`OVERRIDES` module `cluster`) over `server/src/live_topology.rs` (#4888). Reports what the gateway you ask knows, like Camunda's: a broker it does not hear from is left out of `brokers` (`clusterSize` still counts it), a partition without a known leader has no `leader` entry, and a replica whose health is not known is `unhealthy` (`dead` is never reported). A stopped broker is left out after about 5 seconds. `state` is always `active`: it is the state in the cluster configuration, which does not change at runtime. During a rolling upgrade, a broker of a release that does not report its replicas is `unhealthy`. |
 | **Cluster variables** | create / update / get / delete / search (global and tenant-scoped), incl. the `SECRET_REFERENCE` kind | `main.rs` `*_cluster_variable_impl` (#1296). A `SECRET_REFERENCE` value is stored and returned as its `camunda.secrets.<name>` reference text — create/get/search never resolve it, and nothing resolved is ever written to the journal, a snapshot, events or instance variables. **Job activation (#1640):** trusted references are resolved into the activated-job payload only (`server/src/secrets.rs`, one choke point for REST, stream, Raft and peer activation). Trusted = a job element's `zeebe:input` mapping whose FEEL source is structurally a `camunda.secrets.<name>` literal path or a direct read of a `SECRET_REFERENCE` cluster variable (the same fail-closed attribution as `referencedSecrets`). Trust is captured **when the input mappings run** and journaled on `JobCreated` as `secret_provenance` (target path + secret names, never plaintext); activation never re-derives it from the live cluster variables. Resolution happens only at that exact target path. References from process/request variables, a process or parent-scope variable shadowing a `SECRET_REFERENCE` root, JSON-kind cluster variables (including a JSON-kind tenant variable shadowing a trusted global), static (non-`=`) mapping literals, the bare cluster-variable overlay, a sibling path holding equal text, or a target overwritten by a later untrusted mapping stay reference text. Jobs created on a deferred path (start execution listeners, incident re-drive, multi-instance / ad-hoc children) and jobs journaled before #1640 carry no provenance and resolve nothing (fail closed). Secret store: env-pointer (ADR 0027 §5) — secret `<name>` is env var `NANOBPMN_SECRET_<name>` (prefix overridable via `NANOBPMN_SECRET_ENV_PREFIX`), store id `default`. **Operator opt-in (#2303):** resolution is OFF by default while the API is unauthenticated — set `NANOBPMN_SECRET_RESOLUTION_ENABLED=true` to enable it; when off, activated jobs carry the unresolved reference text (no incident) and startup logs why. When enabled, a missing secret raises an incident on the element (job failed with no retries) with Zeebe's message: *Failed to resolve secret '<name>' from default. Ensure the secret exists and the store is available, then resolve the incident to retry.* |
 | **Expression** | `evaluateExpression` (`POST /v2/expression/evaluation`) | `main.rs` `evaluate_expression_impl` (#908, #1296). As in Camunda, only an expression with a leading `=` is FEEL; any other value is a static literal returned as its own text, never parsed (#3208). Stateless FEEL evaluation against the request-body variables layered over the cluster variables. **`referencedSecrets` semantics are deliberately conservative (fail-closed, PR #1636 round-8):** a secret is reported only when the expression's result is *structurally* a trusted reference — (1) a bare `camunda.secrets.<name>` literal path as the whole result, (2) a direct read (name, member path, or numeric index) of a `SECRET_REFERENCE`-kind cluster variable whose selected value carries the reference, or (3) a list/context literal composed of those. Anything else — a conditional, a call, an operator, a filter, a concatenation — reports nothing, even when its result happens to be a trusted reference's text. This chooses false negatives over false positives: an unreported reference stays unresolved (visible and safe), while an untrusted request-body value reported as trusted would let caller-side secret resolution be steered by attacker-controlled input (an exfiltration vector). A reference string arriving via a request-body or JSON-kind variable is never trusted, even when its text matches a trusted reference. |
 

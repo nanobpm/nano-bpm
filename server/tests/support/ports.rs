@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// Below the ephemeral range of Linux (32768) and macOS (49152): no `bind` to
 /// port 0 and no outgoing connection is ever given one of these ports.
@@ -15,6 +16,10 @@ pub const LEASED: std::ops::Range<u16> = 20_000..30_000;
 
 /// The lock files of this process's leases, held until it exits.
 static LEASES: Mutex<Vec<File>> = Mutex::new(Vec::new());
+
+/// How long [`lease`] waits for the refusal of a port nothing listens on.
+/// Windows repeats a refused connect for about two seconds before it reports it.
+const REFUSAL: Duration = Duration::from_millis(if cfg!(windows) { 5_000 } else { 200 });
 
 /// Takes `port` for this process if nothing uses it, or returns `None`. The
 /// lease ends when the file is dropped. Every allocator here goes through this,
@@ -32,7 +37,7 @@ pub fn lease(port: u16) -> Option<File> {
     // unbounded connect would wait for the OS TCP timeout while the caller
     // holds `LEASES`. Only a prompt refusal proves nothing listens.
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    match TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)) {
+    match TcpStream::connect_timeout(&addr, REFUSAL) {
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
         _ => return None,
     }

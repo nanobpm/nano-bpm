@@ -673,9 +673,12 @@ fn replace(dir: &Path, name: &str, raw: &[u8]) -> io::Result<()> {
     {
         let mut f = File::create(&tmp)?;
         f.write_all(raw)?;
-        f.sync_all()?;
+        crate::durable_fs::sync_file(&f)?;
     }
-    fs::rename(&tmp, dir.join(name))
+    let path = dir.join(name);
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::marker_files::faults::check(&path, crate::marker_files::faults::Op::Rename)?;
+    fs::rename(&tmp, path)
 }
 
 /// [`write_atomic`]; `renamed` runs when the new file is visible but its name

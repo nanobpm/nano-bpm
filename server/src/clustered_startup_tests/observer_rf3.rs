@@ -11,6 +11,8 @@
 //!   and `leader-durable`) never moves ownership or leadership to the
 //!   observer, re-adds it as a learner and lets it catch up once healed.
 
+use nano_server_raft::raft_logstore::assert_no_open_files;
+
 use super::*;
 
 const OBSERVER: u32 = 3;
@@ -44,21 +46,127 @@ async fn start_observer_cluster() -> [ServerImpl; 4] {
 /// Starts three voters (RF=3, `quorum`) plus the `observers` (node ids
 /// `3..`), in process.
 async fn start_cluster_with_observers(observers: &[u32]) -> Vec<ServerImpl> {
-    start_served_cluster_with_observers(observers).await.0
+    start_served_cluster_with_observers(observers).await.nodes
+}
+
+/// Counts the open sockets a [`TrackedListener`] accepted. Each socket holds
+/// its own count, so it stays counted until the last task owning any part of it
+/// (the HTTP connection, the Falcon reader or its detached writer) lets go;
+/// `falcon::Registry` forgets a connection before its writer has ended.
+#[derive(Clone, Default)]
+struct AcceptedSockets(Arc<std::sync::atomic::AtomicUsize>);
+
+impl AcceptedSockets {
+    fn open(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct TrackedListener {
+    listener: tokio::net::TcpListener,
+    accepted: AcceptedSockets,
+}
+
+impl axum::serve::Listener for TrackedListener {
+    type Io = TrackedSocket;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
+        self.accepted
+            .0
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let open = OpenSocket(self.accepted.clone());
+        (
+            TrackedSocket {
+                stream,
+                _open: open,
+            },
+            addr,
+        )
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+/// One counted socket of [`AcceptedSockets`].
+struct OpenSocket(AcceptedSockets);
+
+impl Drop for OpenSocket {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// An accepted socket. `stream` is declared, so closed, before the count drops.
+struct TrackedSocket {
+    stream: tokio::net::TcpStream,
+    _open: OpenSocket,
+}
+
+impl tokio::io::AsyncRead for TrackedSocket {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TrackedSocket {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Serves `app` on `listener`, returning the serve task and the count of the
+/// sockets it accepted.
+fn serve_tracked(
+    app: axum::Router,
+    listener: tokio::net::TcpListener,
+) -> (tokio::task::JoinHandle<()>, AcceptedSockets) {
+    let accepted = AcceptedSockets::default();
+    let listener = TrackedListener {
+        listener,
+        accepted: accepted.clone(),
+    };
+    let serving = tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    (serving, accepted)
 }
 
 /// Serves `server`'s peer-facing app (Falcon `/cluster` included) on
-/// `listener`, returning the serve task.
+/// `listener`, returning the serve task and the count of the sockets it
+/// accepted.
 fn serve_peer_facing(
     server: &ServerImpl,
     listener: tokio::net::TcpListener,
-) -> tokio::task::JoinHandle<()> {
+) -> (tokio::task::JoinHandle<()>, AcceptedSockets) {
     let registry = falcon::Registry::new();
     falcon::spawn_dispatcher(server.clone(), registry.clone());
-    let app = peer_facing_app(server.clone(), registry);
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.ok();
-    })
+    serve_tracked(peer_facing_app(server.clone(), registry), listener)
 }
 
 /// A second handle to `listener`'s socket. While it lives the port stays
@@ -70,16 +178,21 @@ fn same_socket(listener: &std::net::TcpListener) -> tokio::net::TcpListener {
     tokio::net::TcpListener::from_std(clone).expect("register listener")
 }
 
-/// [`start_cluster_with_observers`], also returning a second handle to each
-/// node's listening socket ([`same_socket`]) and its serve task, so a test can
-/// stop a node's process and serve a restarted one on the same address.
-async fn start_served_cluster_with_observers(
-    observers: &[u32],
-) -> (
-    Vec<ServerImpl>,
-    Vec<std::net::TcpListener>,
-    Vec<tokio::task::JoinHandle<()>>,
-) {
+/// A served cluster, indexed by node id: what a test needs to stop one node's
+/// process and serve a restarted one on the same address.
+struct ServedCluster {
+    nodes: Vec<ServerImpl>,
+    /// A second handle to each node's listening socket ([`same_socket`]).
+    listeners: Vec<std::net::TcpListener>,
+    /// Each node's serve task.
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    /// The sockets each node has accepted. They run on detached tasks, so they
+    /// outlive an aborted serve task.
+    accepted: Vec<AcceptedSockets>,
+}
+
+/// [`start_cluster_with_observers`], keeping what serves each node.
+async fn start_served_cluster_with_observers(observers: &[u32]) -> ServedCluster {
     let count = 3 + observers.len() as u32;
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
@@ -109,13 +222,19 @@ async fn start_served_cluster_with_observers(
         build_server_in_memory(journals, topology)
     };
     let nodes: Vec<ServerImpl> = (0..count).map(build_node).collect();
-    let mut handles = Vec::new();
-    for (server, listener) in nodes.iter().zip(&listeners) {
-        handles.push(serve_peer_facing(server, same_socket(listener)));
-    }
+    let (handles, accepted) = nodes
+        .iter()
+        .zip(&listeners)
+        .map(|(server, listener)| serve_peer_facing(server, same_socket(listener)))
+        .unzip();
     futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
 
-    (nodes, listeners, handles)
+    ServedCluster {
+        nodes,
+        listeners,
+        handles,
+        accepted,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -326,6 +445,15 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
         .filter(|p| leader_view(gateway, *p) == Some(0))
         .collect();
     assert!(!led_by_gateway.is_empty(), "node 0 leads a partition");
+    for peer in 1..=OBSERVER {
+        // A real node answers the ping that stands in for a report of a release
+        // without one.
+        let link = gateway.peers.raft_link(peer).await.expect("link");
+        link.ping(std::time::Duration::from_secs(5))
+            .await
+            .expect("pong");
+        gateway.refresh_peer_status(peer).await;
+    }
     let t = match gateway.get_topology_impl().await.expect("topology") {
         Resp::Status200_ObtainsTheCurrentTopologyOfTheClusterTheGatewayIsPartOf(t) => t,
         other => panic!("expected 200 topology, got {other:?}"),
@@ -2433,6 +2561,107 @@ async fn shutdown_partitions(nodes: &[&ServerImpl]) {
     }
 }
 
+/// Stops node `i`'s process on a cluster whose nodes are all cut off from each
+/// other, and checks that nothing of it survives to act on its successor: it
+/// serves nothing, no peer socket is open, and nothing holds `root` (#4677).
+async fn stop_isolated_process(cluster: &mut ServedCluster, i: usize, root: &std::path::Path) {
+    cluster.handles[i].abort();
+    let _ = (&mut cluster.handles[i]).await;
+
+    // Every link was cut, but a dial then under way may have cached its link
+    // since: cut again until no node has an accepted socket left. A socket
+    // is dialled by one node and accepted by another, so that covers both ends.
+    let mut open = Vec::new();
+    for _ in 0..500 {
+        for (from, node) in cluster.nodes.iter().enumerate() {
+            for to in (0..cluster.nodes.len()).filter(|to| *to != from) {
+                node.peers.fail_node(to as u32).await;
+            }
+        }
+        open = cluster.accepted.iter().map(AcceptedSockets::open).collect();
+        if open.iter().all(|n| *n == 0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        open.iter().all(|n| *n == 0),
+        "peer sockets outlive the stopped process (open per node): {open:?}"
+    );
+
+    let node = &cluster.nodes[i];
+    {
+        // Under the rebuild locks, so no rebuild is writing to `root` now, and
+        // a later one finds neither a member nor a data root to reopen.
+        let mut rebuilds = Vec::new();
+        for p in 0..3u64 {
+            rebuilds.push(node.partition_rebuild_lock(p).lock_owned().await);
+        }
+        crash_members(node).await;
+        for p in 0..3u64 {
+            node.raft_registry().remove_for_test(p);
+        }
+        *node
+            .rebuild_depth_probe
+            .promotion_data_root
+            .lock()
+            .expect("probe lock") = None;
+    }
+    assert!(
+        node.raft_registry().is_empty(),
+        "the old node hosts nothing"
+    );
+    assert_eq!(node.observer_promotion_root(), None);
+    assert_no_open_files(&root.canonicalize().expect("promotion root"));
+}
+
+/// #4677: a socket counts as open from its accept until its last owner is gone,
+/// not only while `falcon::Registry` lists its connection: before the upgrade,
+/// and while a detached writer outlives the connection's handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_socket_is_open_until_its_last_task_lets_go() {
+    use futures_util::StreamExt;
+
+    let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
+
+    // Accepted, but never upgraded: no Falcon connection is registered.
+    let listener = bind().await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (serving, accepted) = serve_peer_facing(&ServerImpl::default(), listener);
+    let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    assert!(eventually(|| accepted.open() == 1).await, "accepted");
+    drop(client);
+    assert!(eventually(|| accepted.open() == 0).await, "closed");
+    serving.abort();
+
+    // Upgraded, and its handler gone, but a detached task holds the write half.
+    let (hand_over, mut halves) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| async move {
+            ws.on_upgrade(move |socket| async move {
+                let (write_half, _read_half) = socket.split();
+                hand_over.send(write_half).expect("the test is listening");
+            })
+        }),
+    );
+    let listener = bind().await.expect("bind");
+    let url = format!("ws://{}/", listener.local_addr().expect("addr"));
+    let (serving, accepted) = serve_tracked(app, listener);
+    let (client, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("upgrade");
+    let write_half = halves.recv().await.expect("the write half");
+    drop(client);
+    serving.abort();
+    let _ = serving.await;
+    // The handler and the HTTP connection task have ended by then.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(accepted.open(), 1, "the writer still owns the socket");
+    drop(write_half);
+    assert!(eventually(|| accepted.open() == 0).await, "closed");
+}
+
 /// #4443: a REAL restart of the promoted observer A, not a toggled flag. The
 /// restarted process serves the cluster channel before its bootstrap has
 /// recovered the durable promoted lineage: B's promotion must refuse as
@@ -2441,11 +2670,10 @@ async fn shutdown_partitions(nodes: &[&ServerImpl]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recovers() {
     use nano_server_runtime::observer_promotion::PromotionRefusal;
-    let (nodes, listeners, mut handles) = start_served_cluster_with_observers(&[3, 4]).await;
-    let (a, b) = (&nodes[3], &nodes[4]);
+    let mut cluster = start_served_cluster_with_observers(&[3, 4]).await;
     let root = tempfile::tempdir().expect("tempdir");
-    set_promotion_root(a, root.path());
-    observer_a_promotes_while_b_is_cut_off(&nodes).await;
+    set_promotion_root(&cluster.nodes[3], root.path());
+    observer_a_promotes_while_b_is_cut_off(&cluster.nodes).await;
     assert!(
         crate::promoted_lineage::read_marker(root.path())
             .expect("readable marker")
@@ -2453,11 +2681,16 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
         "A's promotion is durable"
     );
 
-    // Stop A's process: its Raft cores and its serve task. `listeners` keeps
-    // A's port bound until the restarted process serves it.
-    shutdown_partitions(&[a]).await;
-    handles[3].abort();
-    let _ = (&mut handles[3]).await;
+    // Stop A's process. `listeners` keeps A's port bound until the restarted
+    // process serves it.
+    stop_isolated_process(&mut cluster, 3, root.path()).await;
+    let ServedCluster {
+        nodes,
+        listeners,
+        mut handles,
+        ..
+    } = cluster;
+    let (a, b) = (&nodes[3], &nodes[4]);
     // Restart it over the same data root and address, serving the cluster
     // channel before its bootstrap runs (as a booting process does).
     // Built in Raft mode, as production observers are: its lineage state then
@@ -2471,7 +2704,7 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
     for i in [0u32, 1, 2, 4] {
         restarted.peers.fail_node(i).await;
     }
-    handles[3] = serve_peer_facing(&restarted, same_socket(&listeners[3]));
+    (handles[3], _) = serve_peer_facing(&restarted, same_socket(&listeners[3]));
 
     forget_a_promotion_on_b(b).await;
     b.peers.heal_node(3).await;
@@ -2573,7 +2806,9 @@ async fn assert_answers_lineages_like_an_unknown_frame(port: u16) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_without_promotion_lineages_makes_discovery_inconclusive() {
     use nano_server_runtime::observer_promotion::PromotionRefusal;
-    let (nodes, listeners, _handles) = start_served_cluster_with_observers(&[3, 4]).await;
+    let ServedCluster {
+        nodes, listeners, ..
+    } = start_served_cluster_with_observers(&[3, 4]).await;
     let (a, b) = (&nodes[3], &nodes[4]);
     observer_a_promotes_while_b_is_cut_off(&nodes).await;
     a.rebuild_depth_probe
@@ -3049,7 +3284,7 @@ async fn restart_with_snapshot_only_requirement(
             .await
             .expect("the learner joins the promoted group");
     }
-    shutdown_members(observer).await;
+    crash_members(observer).await;
 
     let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
     set_promotion_root(&restarted, root);
@@ -3327,13 +3562,21 @@ async fn fail_generation_5_at_p2(observer: &ServerImpl, root: &std::path::Path) 
 
 /// Stops every Raft member of `node` before a successor reopens its data root.
 /// A plain `raft.shutdown()` leaves the log flusher running, which could still
-/// write the old `state.json` over the successor's; `crash` joins it.
+/// write the old `state.json` over the successor's; `crash` joins it. Checks
+/// that each member let go of its directory (#4677).
 async fn crash_members(node: &ServerImpl) {
     for p in 0..3u64 {
         if let Some(part) = node.raft_registry().get(p) {
             part.crash()
                 .await
                 .unwrap_or_else(|e| panic!("p{p} stops: {e}"));
+            assert!(
+                !part.has_durable_log() || part.log_is_closed(),
+                "p{p}'s log can still be written"
+            );
+            if let Some(dir) = node.raft_member_dir(p).and_then(|d| d.canonicalize().ok()) {
+                assert_no_open_files(&dir);
+            }
         }
     }
 }
@@ -3449,14 +3692,14 @@ async fn a_failed_higher_promotion_never_leaves_a_watermark_above_the_lower_mark
     assert_restart_resumes(observer, root.path(), &marker, 2).await;
 }
 
-/// #4231 review: when the rollback cannot restore the watermark (an I/O
-/// fault), a later LOWER generation is refused before anything changes, also
-/// once only the file still holds the raised watermark (a restart): it would
-/// commit a marker the next boot refuses, losing its acknowledged writes. A
-/// generation at the retained watermark succeeds and survives a restart. Red
-/// before the fix: generation 3 committed.
+/// #4775: when the rollback cannot restore a watermark (an I/O fault), every
+/// retry is refused before anything changes while the fault lasts. Once it
+/// clears, a retry first finishes that restore, so a second failed promotion
+/// still knows the original watermark and a LOWER generation succeeds and
+/// survives a restart. Red before the fix: the second attempt recorded the
+/// raised watermark as the prior and generation 3 was refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lower_promotion_is_refused_while_a_failed_restore_retains_the_watermark() {
+async fn a_promotion_retried_after_a_failed_restore_keeps_the_original_watermarks() {
     let (nodes, root) = observer_ready_to_promote().await;
     let observer = &nodes[OBSERVER as usize];
     let stride = crate::fence::RECOVERY_EPOCH_STRIDE;
@@ -3468,12 +3711,121 @@ async fn a_lower_promotion_is_refused_while_a_failed_restore_retains_the_waterma
     let blocker = crate::promoted_lineage::atomic_staging_path(&watermark);
     std::fs::create_dir(&blocker).expect("block the restore");
     fail_generation_5_at_p2(observer, root.path()).await;
+    let raised = (Some(5 * stride), Some(5 * stride));
+    assert_eq!(formed_watermark(observer, 0), raised, "the restore failed");
+    for generation in [3, 5, 6] {
+        let result = observer.promote_observer(generation).await;
+        assert!(
+            matches!(result, Err(crate::ObserverPromotionError::Persist(_))),
+            "generation {generation} while the restore still fails: {result:?}"
+        );
+        assert_eq!(formed_watermark(observer, 0), raised);
+        assert!((0..3).all(|p| !observer.i_lead_raft(p)));
+    }
     std::fs::remove_dir(&blocker).expect("the fault clears");
+
+    fail_generation_5_at_p2(observer, root.path()).await;
     assert_eq!(
-        crate::restart_safe_formed_epoch(None, Some(&watermark)).expect("readable"),
-        Some(5 * stride),
-        "the restore failed"
+        formed_watermark(observer, 0),
+        (Some(stride), Some(stride)),
+        "the second rollback restores the original watermark"
     );
+    for p in 1..3u64 {
+        assert_eq!(formed_watermark(observer, p), (None, None), "p{p}");
+    }
+
+    observer
+        .promote_observer(3)
+        .await
+        .expect("a lower generation after both rollbacks");
+    let marker = crate::promoted_lineage::read_marker(root.path())
+        .expect("readable marker")
+        .expect("committed marker");
+    assert_eq!(marker.generation, 3);
+    for p in 0..3u64 {
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        create_obs_instance(&part, p).await;
+    }
+    assert_restart_resumes(observer, root.path(), &marker, 2).await;
+}
+
+/// #4775 review: once the original watermarks are durable on disk, a failure to
+/// drop the staging record (its removal, or only the directory sync after it)
+/// never keeps the raised ones in memory: with the record gone, nothing could
+/// lower them before a restart. Red before the fix: the first rollback left
+/// memory at generation 5 with no record, and generation 3 was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_staging_record_cleanup_never_keeps_the_raised_watermarks() {
+    use crate::promoted_lineage::faults;
+    let (nodes, root) = observer_ready_to_promote().await;
+    let observer = &nodes[OBSERVER as usize];
+    let stride = crate::fence::RECOVERY_EPOCH_STRIDE;
+    let watermark = observer.formed_epoch_marker(0).expect("marker path");
+    std::fs::create_dir_all(watermark.parent().expect("parent")).expect("raft dir");
+    std::fs::write(&watermark, format!("{stride}\n")).expect("earlier watermark");
+    let record = crate::promoted_lineage::staging_path(root.path());
+    let assert_original = |after: &str| {
+        let all: Vec<_> = (0..3).map(|p| formed_watermark(observer, p)).collect();
+        let original = [(None, Some(stride)), (None, None), (None, None)];
+        assert_eq!(all, original, "{after}");
+    };
+
+    faults::arm(&record, faults::Op::SyncAfterRemove);
+    fail_generation_5_at_p2(observer, root.path()).await;
+    faults::clear(&record);
+    assert!(!record.exists(), "only the sync failed");
+    assert_original("the rollback's last sync failed");
+
+    faults::arm(&record, faults::Op::Remove);
+    fail_generation_5_at_p2(observer, root.path()).await;
+    assert!(record.exists(), "the removal failed");
+    assert_original("the record could not be removed");
+    // A retry meets the same fault, then only a failing sync: both are refused.
+    for op in [faults::Op::Remove, faults::Op::SyncAfterRemove] {
+        faults::clear(&record);
+        faults::arm(&record, op);
+        let result = observer.promote_observer(3).await;
+        assert!(
+            matches!(result, Err(crate::ObserverPromotionError::Persist(_))),
+            "{op:?}: {result:?}"
+        );
+        assert_original("a refused retry");
+    }
+    faults::clear(&record);
+
+    observer
+        .promote_observer(3)
+        .await
+        .expect("a lower generation without a restart");
+    let marker = crate::promoted_lineage::read_marker(root.path())
+        .expect("readable marker")
+        .expect("committed marker");
+    assert_eq!(marker.generation, 3);
+    for p in 0..3u64 {
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        create_obs_instance(&part, p).await;
+    }
+    assert_restart_resumes(observer, root.path(), &marker, 2).await;
+}
+
+/// #4231 review: a generation below a formed-epoch watermark that no staging
+/// record can restore (one of an earlier build names no priors) is refused
+/// before anything changes, whether memory or only the file (a restart) holds
+/// it: it would commit a marker the next boot refuses, losing its acknowledged
+/// writes. A generation at the watermark succeeds and survives a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_below_a_retained_watermark_is_refused() {
+    let (nodes, root) = observer_ready_to_promote().await;
+    let observer = &nodes[OBSERVER as usize];
+    let stride = crate::fence::RECOVERY_EPOCH_STRIDE;
+    let watermark = observer.formed_epoch_marker(0).expect("marker path");
+    std::fs::create_dir_all(watermark.parent().expect("parent")).expect("raft dir");
+    std::fs::write(&watermark, format!("{}\n", 5 * stride)).expect("retained watermark");
+    observer
+        .promotion_formed_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, 5 * stride);
 
     let refused = Some(crate::ObserverPromotionError::Generation(
         crate::fence::RecoveryGenerationError::BelowFormed {
@@ -5868,6 +6220,77 @@ async fn a_rollback_never_destroys_a_receiver_installed_while_it_waited() {
         "the newer lineage's receiver survives the rollback"
     );
     assert!(observer.promotion_epoch_is(0, 2 * ours, 1));
+}
+
+/// #4888: the topology names a leader only once it serves. While a manual
+/// promotion builds a later partition, the earlier ones already lead their
+/// fresh logs but refuse every write and can still be rolled back; the same
+/// holds for any other member whose proposals are held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_topology_reports_a_promoted_leader_only_once_it_serves() {
+    async fn reported(node: &ServerImpl, p: u64) -> (String, String) {
+        use apis::cluster::GetTopologyResponse as Resp;
+        let Ok(Resp::Status200_ObtainsTheCurrentTopologyOfTheClusterTheGatewayIsPartOf(t)) =
+            node.get_topology_impl().await
+        else {
+            panic!("expected 200 topology");
+        };
+        t.brokers
+            .iter()
+            .find(|b| b.node_id == OBSERVER as i32)
+            .and_then(|b| b.partitions.iter().find(|x| x.partition_id == p as i32 + 1))
+            .map(|x| (x.role.clone(), x.health.clone()))
+            .expect("the observer lists every partition")
+    }
+    let view = |role: &str, health: &str| (role.to_string(), health.to_string());
+
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    kill_every_voter(&nodes).await;
+
+    let held = observer.partition_rebuild_lock(2).lock_owned().await;
+    let promoting = {
+        let observer = observer.clone();
+        tokio::spawn(async move { observer.promote_observer(1).await })
+    };
+    assert!(
+        eventually(|| observer.observer_lineage_staged(2)).await,
+        "partitions 0 and 1 are staged, partition 2 is building"
+    );
+    for p in 0..2u64 {
+        assert!(observer.i_lead_raft(p), "p{p} leads its fresh log");
+        assert_eq!(
+            reported(observer, p).await,
+            view("follower", "unhealthy"),
+            "p{p} is staged, not published"
+        );
+    }
+    drop(held);
+    promoting
+        .await
+        .expect("the promotion task does not panic")
+        .expect("promoted");
+    for p in 0..3u64 {
+        assert_eq!(
+            reported(observer, p).await,
+            view("leader", "healthy"),
+            "p{p} is published"
+        );
+    }
+
+    let part = observer.raft_registry().get(0).expect("promoted p0");
+    part.hold_proposals();
+    assert_eq!(
+        reported(observer, 0).await,
+        view("follower", "unhealthy"),
+        "a leader that refuses every write"
+    );
+    part.release_proposals();
+    assert_eq!(reported(observer, 0).await, view("leader", "healthy"));
 }
 
 /// What happens to partition 0, already staged, while partition 2 builds.
