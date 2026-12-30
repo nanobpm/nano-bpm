@@ -25,6 +25,7 @@ macro_rules! page_or_400 {
     };
 }
 
+mod applied_events;
 mod archive_target;
 mod backlog_shed;
 mod base_copy_trigger;
@@ -237,6 +238,7 @@ use nanobpmn_search::user_task::user_task_result;
 use nanobpmn_search::variable::{truncate_value, variable_result};
 use nanobpmn_search::{convert::epoch, incident::incident_result, query};
 
+use crate::applied_events::AppliedEvents;
 use crate::archive_target::{ArchiveTarget, archive_target_from_env, resolve_archive_target};
 use crate::backpressure::{
     AdaptiveController, BacklogGovernor, Backpressure, BackpressureSetting, GlobalGuard,
@@ -46580,31 +46582,6 @@ impl<R> AdmittedExt<R> for Admitted<R> {
 #[cfg(test)]
 mod direct_admission_tests;
 
-/// The events of several applies in order, each still shared with its apply:
-/// gathering them copies and frees nothing on the async worker (#4789).
-#[derive(Debug, Default)]
-pub(crate) struct AppliedEvents(Vec<Arc<Vec<Event>>>);
-
-impl AppliedEvents {
-    fn iter(&self) -> impl Iterator<Item = &Event> {
-        self.0.iter().flat_map(|events| events.iter())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.iter().next().is_none()
-    }
-
-    /// The first value `of` finds in an apply's events.
-    fn find<T>(&self, of: fn(&[Event]) -> Option<T>) -> Option<T> {
-        self.0.iter().find_map(|events| of(events))
-    }
-
-    /// Whether `holds` for the events of any apply.
-    fn any(&self, holds: fn(&[Event]) -> bool) -> bool {
-        self.0.iter().any(|events| holds(events))
-    }
-}
-
 /// The outcome of [`apply_keyed_targets`] (#2609).
 #[derive(Debug, Default)]
 pub(crate) struct KeyedApply {
@@ -46668,7 +46645,7 @@ where
                     key = key_of(&events);
                 }
                 out.applied.push(target);
-                out.events.0.push(events)
+                out.events.push(events)
             }
             RoutedApply::NotHere => {}
             // A 403 (#3454, #4084) is the engine's authorization refusal,

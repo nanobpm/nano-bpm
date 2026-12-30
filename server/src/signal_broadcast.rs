@@ -335,7 +335,7 @@ impl SignalFanout {
             RoutedApply::Applied(events) => {
                 self.indeterminate.remove(&p);
                 self.absorb_local(KeyedApply {
-                    events: AppliedEvents(vec![events]),
+                    events: AppliedEvents::from(events),
                     applied: vec![p],
                     ..Default::default()
                 });
