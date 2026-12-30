@@ -582,3 +582,101 @@ fn a_replicated_host_releases_terminated_tools_only_once_activated() {
         assert_eq!(released, activated, "{events:?}");
     }
 }
+
+/// #4801: `host` activates `tools`; its tool `sub` leads to `C` by an inner flow.
+fn sub_leading_to_c(tools: &str) -> Run {
+    let collecting = format!(
+        r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='={tools}' outputCollection="results" outputElement="=1" /></bpmn:extensionElements>"#
+    );
+    let after = r#"<bpmn:sequenceFlow id="toC" sourceRef="sub" targetRef="C" />"#;
+    let inner = two_tasks() + SUB + after;
+    Run::start(model("p", &collecting, &inner, ""))
+}
+
+/// Makes `run` a replicated host whose partition has not activated the
+/// capability.
+fn unactivated(run: &mut Run) {
+    run.engine.set_adhoc_terminated_tool_release(false);
+}
+
+/// Replicates the entry that activates the capability; it applies from the
+/// next one.
+fn activate_capability(run: &mut Run) {
+    run.engine.set_capability_activation_envelope(vec![
+        crate::ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY.into(),
+    ]);
+    run.apply(Command::set_variables(run.inst, BTreeMap::new()));
+}
+
+fn collected(run: &Run) -> usize {
+    match run
+        .engine
+        .instance(run.inst)
+        .unwrap()
+        .variables
+        .get("results")
+    {
+        Some(Value::List(items)) => items.len(),
+        other => panic!("the container publishes its results: {other:?}"),
+    }
+}
+
+/// #4801: a tool a modification activates, directly or through an element
+/// inside it, takes its container's inner flow and feeds its output collection
+/// like one the container activated itself, on a local host and on a replicated
+/// one once activated.
+#[test]
+fn a_tool_a_modification_activated_takes_its_inner_flow_and_is_collected() {
+    let finish = |run: &mut Run, target: &str| {
+        run.complete("work");
+        assert_eq!(run.open("C").len(), 1, "{target}: the inner flow is taken");
+        run.complete("B");
+        assert!(run.open("next").is_empty(), "{target}: C still runs");
+        run.complete("C");
+        assert_container_completed(run);
+        collected(run)
+    };
+    let mut by_container = sub_leading_to_c(r#"["B","sub"]"#);
+    let expected = finish(&mut by_container, "container");
+    assert_eq!(expected, 2, "one item per execution path: sub to C, and B");
+    for replicated in [false, true] {
+        for target in ["sub", "work"] {
+            let mut run = sub_leading_to_c(r#"["B"]"#);
+            if replicated {
+                unactivated(&mut run);
+                activate_capability(&mut run);
+            }
+            modify(&mut run, &[target], &[], &[]);
+            assert_only_live_members(&run);
+            assert_eq!(finish(&mut run, target), expected, "{target}");
+        }
+    }
+}
+
+/// #4801: an entry retained from before the activation is decided as the
+/// previous release decided it, and so is the rest of that tool's run when the
+/// capability is activated under it. The container still completes.
+#[test]
+fn a_tool_activated_before_the_capability_stays_unregistered() {
+    for activated_midway in [false, true] {
+        for target in ["sub", "work"] {
+            let mut run = sub_leading_to_c(r#"["B"]"#);
+            unactivated(&mut run);
+            let events = modify(&mut run, &[target], &[], &[]);
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, Event::AdHocToolActivated { .. })),
+                "{target}: {events:?}"
+            );
+            if activated_midway {
+                activate_capability(&mut run);
+            }
+            run.complete("work");
+            assert!(run.open("C").is_empty(), "{target}: as before");
+            run.complete("B");
+            assert_container_completed(&run);
+            assert_eq!(collected(&run), 1, "{target}: only B");
+        }
+    }
+}
