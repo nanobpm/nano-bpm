@@ -272,6 +272,88 @@ impl Drop for ReclaimWorker {
     }
 }
 
+/// The reclaim decision and its state, without the clock: [`ReclaimWorker`]'s
+/// thread calls [`tick`](Self::tick) once per poll interval. "Idle" is a count of
+/// ticks without store activity, so a test can drive the ticks itself and does not
+/// depend on how the OS schedules its threads (#4786).
+struct Reclaimer {
+    conn: Arc<Mutex<Connection>>,
+    activity: Arc<AtomicU64>,
+    /// Freelist bytes below which a pass is not worth its copy-back.
+    threshold_bytes: u64,
+    /// Consecutive ticks without activity that make the store idle.
+    idle_ticks: u32,
+    pace: reclaim_pace::PaceConfig,
+    /// The activity count seen by the previous tick.
+    last_seen: u64,
+    /// Consecutive ticks without activity so far.
+    quiet: u32,
+    /// Consecutive unproductive passes, for [`reclaim_pace::after_pass`].
+    unproductive: u32,
+}
+
+impl Reclaimer {
+    fn new(
+        conn: Arc<Mutex<Connection>>,
+        activity: Arc<AtomicU64>,
+        threshold_bytes: u64,
+        idle_ticks: u32,
+        pace: reclaim_pace::PaceConfig,
+    ) -> Self {
+        let last_seen = activity.load(Ordering::Relaxed);
+        Self {
+            conn,
+            activity,
+            threshold_bytes,
+            idle_ticks,
+            pace,
+            last_seen,
+            quiet: 0,
+            unproductive: 0,
+        }
+    }
+
+    /// Runs one bounded reclaim pass if the store is idle and the freelist is
+    /// worth it. Returns how long to rest before the next tick, or `None` when no
+    /// pass ran.
+    fn tick(&mut self) -> Option<Duration> {
+        let now = self.activity.load(Ordering::Relaxed);
+        if now != self.last_seen {
+            self.last_seen = now;
+            self.quiet = 0;
+            return None;
+        }
+        self.quiet = self.quiet.saturating_add(1);
+        if self.quiet < self.idle_ticks {
+            return None;
+        }
+        // Quiescent: drain one bounded pass. Skip cheaply if there is
+        // nothing worth a copy-back. Any activity during/after the
+        // pass resets the idle counter above on the next tick.
+        // Recover a poisoned lock (another thread panicked
+        // mid-mutation; the connection is still usable because every
+        // op is atomic under the lock) rather than exiting the
+        // worker — matching `delete_keys` and the forget worker. A
+        // silent exit here would stop freelist reclaim while
+        // foreground writes continue (#1366).
+        let started = Instant::now();
+        let freed = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if freelist_bytes(&conn) < self.threshold_bytes {
+                return None;
+            }
+            reclaim_freelist_step(&conn, RECLAIM_CHUNK_PAGES).unwrap_or(0)
+        };
+        // Pace the drain (#4048): rest long enough to bound the duty
+        // cycle, and back off when a pass freed nothing or cost too
+        // much per MiB, so a huge freelist never pins a core.
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let decision = reclaim_pace::after_pass(self.pace, elapsed_ms, freed, self.unproductive);
+        self.unproductive = decision.unproductive;
+        Some(decision.rest())
+    }
+}
+
 /// Observable record of a fatal forget/delete failure (#1366). Set exactly once
 /// (the first error wins — later faults are almost always the same condition) by
 /// the background forget worker or by the synchronous [`VarSpillStore::forget`]
@@ -1064,7 +1146,8 @@ impl VarSpillStore {
         })
     }
 
-    /// Starts the idle-gated background freelist drainer. It polls activity; once the
+    /// Starts the idle-gated background freelist drainer: a thread that runs
+    /// [`Reclaimer::tick`] on a poll interval. It polls activity; once the
     /// store has been quiet for `idle_ms` and the freelist exceeds `threshold_bytes`,
     /// it reclaims in [`RECLAIM_CHUNK_PAGES`]-sized passes, re-checking for resumed
     /// activity between passes so live load preempts the drain.
@@ -1087,52 +1170,16 @@ impl VarSpillStore {
         let idle_ticks = (idle_ms as f64 / poll.as_millis() as f64).ceil().max(1.0) as u32;
 
         let handle = {
-            let activity = Arc::clone(&activity);
+            let mut reclaimer = Reclaimer::new(conn, activity, threshold_bytes, idle_ticks, pace);
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
                 .name("varspill-reclaim".into())
                 .spawn(move || {
-                    let mut last_seen = activity.load(Ordering::Relaxed);
-                    let mut quiet = 0u32;
-                    let mut unproductive = 0u32;
                     while !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(poll);
-                        let now = activity.load(Ordering::Relaxed);
-                        if now != last_seen {
-                            last_seen = now;
-                            quiet = 0;
+                        let Some(rest) = reclaimer.tick() else {
                             continue;
-                        }
-                        quiet = quiet.saturating_add(1);
-                        if quiet < idle_ticks {
-                            continue;
-                        }
-                        // Quiescent: drain one bounded pass. Skip cheaply if there is
-                        // nothing worth a copy-back. Any activity during/after the
-                        // pass resets the idle counter above on the next tick.
-                        // Recover a poisoned lock (another thread panicked
-                        // mid-mutation; the connection is still usable because every
-                        // op is atomic under the lock) rather than exiting the
-                        // worker — matching `delete_keys` and the forget worker. A
-                        // silent exit here would stop freelist reclaim while
-                        // foreground writes continue (#1366).
-                        let started = Instant::now();
-                        let freed = {
-                            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-                            if freelist_bytes(&conn) < threshold_bytes {
-                                continue;
-                            }
-                            reclaim_freelist_step(&conn, RECLAIM_CHUNK_PAGES).unwrap_or(0)
                         };
-                        // Pace the drain (#4048): rest long enough to bound the duty
-                        // cycle, and back off when a pass freed nothing or cost too
-                        // much per MiB, so a huge freelist never pins a core.
-                        let elapsed_ms =
-                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        let decision =
-                            reclaim_pace::after_pass(pace, elapsed_ms, freed, unproductive);
-                        unproductive = decision.unproductive;
-                        let rest = decision.rest();
                         let rest_start = Instant::now();
                         while !stop.load(Ordering::Relaxed) && rest_start.elapsed() < rest {
                             std::thread::sleep(poll.min(rest.saturating_sub(rest_start.elapsed())));
@@ -3520,8 +3567,10 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        // 1-byte gate, 300 ms idle window.
-        let store = VarSpillStore::open_with_params(Some(&path), 1, 300).unwrap();
+        // Gate 0: no background reclaim thread. The test ticks the reclaimer itself
+        // (#4786): against the thread's wall clock, a reader the OS paused past the
+        // idle window left the store really idle, and reclaim rightly ran.
+        let store = VarSpillStore::open_with_params(Some(&path), 0, 300).unwrap();
         let big = "x".repeat(8 * 1024);
         let keys: Vec<Key> = (0..4000).collect();
         for &k in &keys {
@@ -3531,32 +3580,53 @@ mod tests {
         store.put(live, &vars("live")).unwrap();
         let (file_peak, _) = store.db_page_stats();
         store.forget(&keys).unwrap();
+        // The forget worker records activity too: let it finish what the writes
+        // queued, so that only the reads below count.
+        assert!(store.flush_forgets(), "forget worker alive");
 
-        // Read continuously for well over the idle window, on every read path.
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_millis(1500) {
+        // 1-byte gate: any freelist qualifies. Idle after two quiet ticks.
+        let mut reclaimer = Reclaimer::new(
+            Arc::clone(&store.conn),
+            Arc::clone(&store.activity),
+            1,
+            2,
+            reclaim_pace::DEFAULT_PACE,
+        );
+
+        // One read per tick holds reclaim off, on each read path alone: a path that
+        // records no activity reaches the idle window within its own loop.
+        for tick in 0..10 {
             assert!(store.try_get(live).unwrap().is_some());
-            let _ = store.try_get_cold(live).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert_eq!(reclaimer.tick(), None, "tick {tick}: try_get ignored");
         }
+        for tick in 0..10 {
+            let _ = store.try_get_cold(live).unwrap();
+            assert_eq!(reclaimer.tick(), None, "tick {tick}: try_get_cold ignored");
+        }
+        // A read after a quiet tick starts the idle window again.
+        assert_eq!(reclaimer.tick(), None, "one quiet tick is not idle");
+        assert!(store.try_get(live).unwrap().is_some());
+        assert_eq!(reclaimer.tick(), None, "the read was ignored");
+        assert_eq!(
+            reclaimer.tick(),
+            None,
+            "the read did not restart the window"
+        );
         let file_during = store.db_page_stats().0;
         assert!(
             file_during >= file_peak,
             "reclaim must not run while foreground reads are active (peak={file_peak}, during={file_during})"
         );
 
-        // Once reads stop too, the reclaimer drains as before.
-        let mut file_after = file_during;
-        for _ in 0..100 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            file_after = store.db_page_stats().0;
-            if file_after < file_peak / 2 {
-                break;
-            }
-        }
+        // Once reads stop too, the second quiet tick reclaims.
+        assert!(
+            reclaimer.tick().is_some(),
+            "reclaim should run once the store is idle"
+        );
+        let file_after = store.db_page_stats().0;
         assert!(
             file_after < file_peak / 2,
-            "reclaim should run once the store is genuinely idle (peak={file_peak}, after={file_after})"
+            "the pass should shrink the file (peak={file_peak}, after={file_after})"
         );
         drop(store);
         let _ = std::fs::remove_file(&path);
