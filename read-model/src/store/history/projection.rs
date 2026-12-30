@@ -52,8 +52,9 @@ pub(in crate::store) struct SplitBatch<'a> {
 /// Where an instance is that is not hot.
 enum Held {
     Yes(HeldUnit),
-    /// Only as a copy that its own or an ancestor's deletion hides.
-    Deleted,
+    /// Only as a copy that its own or an ancestor's deletion hides. Has the
+    /// ancestors.
+    Deleted(Vec<Key>),
     No,
     Unreadable(HistoryError),
 }
@@ -206,15 +207,16 @@ impl<'a> SplitBatch<'a> {
         // Before anything may skip it: a deletion of its ancestor must still
         // reach the descendants replayed after it.
         note_lineage(conn, event)?;
-        if hot::tombstoned(conn, key, &hot::ancestors(conn, key)?)? {
-            hot::tombstone_descendant(conn, key, now_ms)?;
+        let ancestors = hot::ancestors(conn, key)?;
+        if hot::tombstoned(conn, key, &ancestors)? {
+            hot::tombstone_found_later(conn, key, &ancestors, now_ms)?;
             return Ok(Route::Skip);
         }
         match self.find(conn, UnitId::Instance(key), key)? {
             Held::Yes(h) if position <= h.revision => Ok(Route::Skip),
-            Held::Deleted => {
+            Held::Deleted(ancestors) => {
                 // The copy that shows it will be removed.
-                hot::tombstone_descendant(conn, key, now_ms)?;
+                hot::tombstone_found_later(conn, key, &ancestors, now_ms)?;
                 Ok(Route::Skip)
             }
             Held::Yes(h) => {
@@ -373,7 +375,7 @@ impl<'a> SplitBatch<'a> {
             let gone = hot::tombstoned(conn, instance as Key, &[])?
                 || hot::expired(conn, id)?
                 || match self.find(conn, id, instance as Key)? {
-                    Held::Yes(_) | Held::Deleted => true,
+                    Held::Yes(_) | Held::Deleted(_) => true,
                     Held::No => false,
                     // Committing it could show it twice; the export retries.
                     Held::Unreadable(e) => return Err(e),
@@ -470,7 +472,7 @@ fn pick(
     view: &dyn HistoryView,
     id: UnitId,
 ) -> Result<Held, HistoryError> {
-    let mut deleted = false;
+    let mut deleted = None;
     for h in view.find(id)? {
         if !is_owned(own, &h) {
             continue;
@@ -478,9 +480,9 @@ fn pick(
         if !hot::tombstoned(conn, h.instance_key, &h.ancestors)? {
             return Ok(Held::Yes(h));
         }
-        deleted = true;
+        deleted = Some(h.ancestors);
     }
-    Ok(if deleted { Held::Deleted } else { Held::No })
+    Ok(deleted.map_or(Held::No, Held::Deleted))
 }
 
 fn queue(

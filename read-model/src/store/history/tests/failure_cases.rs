@@ -607,3 +607,143 @@ fn deleting_a_tree_hides_the_archived_copy_of_every_descendant() {
         assert_eq!(hidden(rig.store()), want, "moved {moved}, hot store lost");
     }
 }
+
+/// Every deletion `store` names, with its time.
+fn deletions(store: &ReadStore) -> Vec<(Key, i64)> {
+    let conn = store.conn.lock().unwrap();
+    conn.prepare("SELECT key, deleted_at_ms FROM deleted_process_instances ORDER BY key")
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, i64>(0)? as Key, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn push_at(rig: &mut Rig, event: Event, now_ms: u64) {
+    rig.store().export_at_time(None, &[&event], now_ms).unwrap();
+    rig.log.push(event);
+}
+
+/// Closes the pair and moves the files that hold `keys` aside.
+fn hide_files_of(rig: &mut Rig, keys: &[Key]) -> Vec<(PathBuf, PathBuf)> {
+    rig.store = None;
+    let mut hidden = Vec::new();
+    for file in rig.files("segment") {
+        let holds = |k: &Key| {
+            let conn = rusqlite::Connection::open(&file).unwrap();
+            conn.prepare("SELECT 1 FROM process_instances WHERE key = ?1")
+                .unwrap()
+                .exists([*k as i64])
+                .unwrap()
+        };
+        if keys.iter().any(holds) {
+            let aside = file.with_extension("aside");
+            std::fs::rename(&file, &aside).unwrap();
+            hidden.push((file, aside));
+        }
+    }
+    assert_eq!(hidden.len(), keys.len());
+    hidden
+}
+
+fn restore_files(rig: &mut Rig, hidden: Vec<(PathBuf, PathBuf)>) {
+    rig.store = None;
+    for (file, aside) in hidden {
+        std::fs::rename(aside, file).unwrap();
+    }
+    rig.open().unwrap();
+}
+
+/// A moved tree of 1, 2 and 3, each in a file of its own.
+fn moved_tree() -> Rig {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        ..SplitConfig::default()
+    });
+    rig.push([created(1, None), created(2, Some(1)), created(3, Some(2))]);
+    rig.push([completed(3), completed(2), completed(1)]);
+    rig.drain();
+    rig.store = None;
+    rig
+}
+
+/// A descendant whose file was missing gets the time of the deletion that
+/// reached it, not of the pass or the event that found out. So a replica that
+/// had all its files has the same digest.
+#[test]
+fn a_deletion_that_waited_for_a_file_has_the_time_and_digest_of_one_that_did_not() {
+    let start = moved_tree();
+    for missing in [&[2][..], &[3], &[2, 3], &[1, 2, 3]] {
+        // What follows the deletion of 1 before the files are back.
+        for late in [None, Some(updated(3, 9)), Some(deleted(2))] {
+            let context = format!("without the files of {missing:?}, then {late:?}");
+            let mut intact = start.fork();
+            let mut delayed = start.fork_closed();
+            let hidden = hide_files_of(&mut delayed, missing);
+            delayed.open().unwrap();
+            for rig in [&mut intact, &mut delayed] {
+                push_at(rig, deleted(1), 2_000);
+                if let Some(event) = late.clone() {
+                    push_at(rig, event, 3_000);
+                }
+            }
+            intact.drain();
+            // A pass that cannot read them does not settle on a time either.
+            let _ = delayed.store().move_completed();
+            restore_files(&mut delayed, hidden);
+            delayed.drain();
+            let want = [(1, 2_000), (2, 2_000), (3, 2_000)];
+            assert_eq!(deletions(intact.store()), want, "{context}");
+            assert_eq!(deletions(delayed.store()), want, "{context}");
+            assert_eq!(digest_of(&delayed), digest_of(&intact), "{context}");
+        }
+    }
+}
+
+/// The same when a rebuild brings the creation of the descendant before any
+/// pass has seen its file again.
+#[test]
+fn a_replayed_descendant_has_the_time_of_the_deletion_that_reached_it() {
+    let mut rig = moved_tree();
+    let hidden = hide_files_of(&mut rig, &[2, 3]);
+    rig.open().unwrap();
+    push_at(&mut rig, deleted(1), 2_000);
+    restore_files(&mut rig, hidden);
+    assert_eq!(deletions(rig.store()), [(1, 2_000)]);
+    rig.rebuild().unwrap();
+    let want = [(1, 2_000), (2, 2_000), (3, 2_000)];
+    assert_eq!(deletions(rig.store()), want);
+}
+
+/// The descendants still to be named take their time from the entry of the
+/// deletion, so that entry is not reclaimed before them.
+#[test]
+fn a_deletion_that_waits_for_a_file_is_not_reclaimed() {
+    let bind = |rig: &Rig| {
+        let store = rig.store();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(1)
+                .unwrap()
+        );
+    };
+    let mut rig = moved_tree();
+    let hidden = hide_files_of(&mut rig, &[3]);
+    rig.open().unwrap();
+    bind(&rig);
+    push_at(&mut rig, deleted(1), 2_000);
+    let reclaim = |rig: &Rig| {
+        rig.store()
+            .prune_instance_history_tombstones(0, |_| false)
+            .unwrap()
+    };
+    let _ = rig.store().move_completed();
+    assert_eq!(reclaim(&rig), 0);
+    restore_files(&mut rig, hidden);
+    bind(&rig);
+    rig.drain();
+    let want = [(1, 2_000), (2, 2_000), (3, 2_000)];
+    assert_eq!(deletions(rig.store()), want);
+    assert_eq!(reclaim(&rig), 3);
+}

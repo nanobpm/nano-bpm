@@ -12931,6 +12931,14 @@ impl ReadStore {
         if !self.instance_history_tombstones_reclaimable()? {
             return Ok(0);
         }
+        // A descendant in a history file that cannot be read is still to be
+        // named, with the time of the entry of its ancestor.
+        if self.split.is_some() {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if history::hot::removals_pending(&conn)? {
+                return Ok(0);
+            }
+        }
         let cutoff = now_ms().saturating_sub(min_age_ms);
         // Snapshot the tombstones, then decide retention with the shard's
         // connection released: `retained` may be arbitrarily costly and must

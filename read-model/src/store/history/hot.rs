@@ -623,7 +623,7 @@ pub(super) fn revoke_lost_expiries(conn: &Connection, end: u64) -> rusqlite::Res
 }
 
 /// Whether a segment may still hold copies that are void.
-pub(super) fn removals_pending(conn: &Connection) -> rusqlite::Result<bool> {
+pub(in crate::store) fn removals_pending(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM split_purges) OR EXISTS ( \
            SELECT 1 FROM split_tombstones WHERE revoked = 0 AND version > \
@@ -659,6 +659,34 @@ pub(super) fn tombstone_descendant(
         params![key as i64, now_ms as i64],
     )?;
     tombstone(conn, key)
+}
+
+/// [`tombstone_descendant`] when the deletion of one of `ancestors` came
+/// before. It has the time of that deletion, the first if there were several,
+/// so replicas agree whenever each of them finds the descendant. `now_ms` is
+/// only for a deletion without an entry, as one of another partition.
+pub(super) fn tombstone_found_later(
+    conn: &Connection,
+    key: Key,
+    ancestors: &[Key],
+    now_ms: u64,
+) -> rusqlite::Result<bool> {
+    let mut stmt =
+        conn.prepare_cached("SELECT deleted_at_ms FROM deleted_process_instances WHERE key = ?1")?;
+    let mut first: Option<i64> = None;
+    for a in ancestors {
+        let at: Option<i64> = stmt.query_row([*a as i64], |r| r.get(0)).optional()?;
+        first = first.into_iter().chain(at).min();
+    }
+    if let Some(at) = first {
+        // Its own deletion may have come in between.
+        conn.prepare_cached(
+            "UPDATE deleted_process_instances SET deleted_at_ms = ?2 \
+             WHERE key = ?1 AND deleted_at_ms > ?2",
+        )?
+        .execute([key as i64, at])?;
+    }
+    tombstone_descendant(conn, key, first.map_or(now_ms, |at| at.max(0) as u64))
 }
 
 /// The log creates `key` at a position it never had before in this lineage.

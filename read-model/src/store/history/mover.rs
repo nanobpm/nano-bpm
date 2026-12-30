@@ -1,7 +1,7 @@
 //! Moves completed units from the hot store to the history, and removes from
 //! the history what was deleted, recalled or retracted.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use nanobpmn_engine_core::Key;
 use rusqlite::{Connection, params};
@@ -331,7 +331,7 @@ impl ReadStore {
                 own.purges = due;
                 own
             };
-            let mut descendants = BTreeSet::new();
+            let mut descendants: BTreeMap<(Key, UnitId), Vec<Key>> = BTreeMap::new();
             if !own.tombstones.is_empty() {
                 for s in &own.segments {
                     let view = match split.store.view(&own, Scope::Segment(s.id)) {
@@ -343,12 +343,11 @@ impl ReadStore {
                     for k in own.tombstones.keys() {
                         // A void copy says nothing: the log lost that
                         // instance, or the hot store has it.
-                        let copies = view.descendants(*k)?.into_iter();
-                        descendants.extend(
-                            copies
-                                .filter(|h| is_owned(&own, h))
-                                .map(|h| (h.instance_key, h.id)),
-                        );
+                        for h in view.descendants(*k)? {
+                            if is_owned(&own, &h) {
+                                descendants.insert((h.instance_key, h.id), h.ancestors);
+                            }
+                        }
                     }
                 }
             }
@@ -356,7 +355,7 @@ impl ReadStore {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let recorded = hot::durably(&mut conn, |tx| {
                 let mut recorded = false;
-                for (k, id) in descendants {
+                for ((k, id), ancestors) in descendants {
                     // A hot one with this ancestor is gone by now: this is
                     // another instance, from after the log lost the old one.
                     let hot = tx
@@ -365,7 +364,7 @@ impl ReadStore {
                     recorded |= !hot
                         && match id {
                             UnitId::Instance(_) => {
-                                hot::tombstone_descendant(tx, k, crate::store::now_ms())?
+                                hot::tombstone_found_later(tx, k, &ancestors, now_ms())?
                             }
                             UnitId::Correlation(..) => hot::tombstone(tx, k)?,
                         };
