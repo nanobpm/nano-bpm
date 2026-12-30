@@ -49,20 +49,124 @@ async fn start_cluster_with_observers(observers: &[u32]) -> Vec<ServerImpl> {
     start_served_cluster_with_observers(observers).await.nodes
 }
 
+/// Counts the open sockets a [`TrackedListener`] accepted. Each socket holds
+/// its own count, so it stays counted until the last task owning any part of it
+/// (the HTTP connection, the Falcon reader or its detached writer) lets go;
+/// `falcon::Registry` forgets a connection before its writer has ended.
+#[derive(Clone, Default)]
+struct AcceptedSockets(Arc<std::sync::atomic::AtomicUsize>);
+
+impl AcceptedSockets {
+    fn open(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct TrackedListener {
+    listener: tokio::net::TcpListener,
+    accepted: AcceptedSockets,
+}
+
+impl axum::serve::Listener for TrackedListener {
+    type Io = TrackedSocket;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
+        self.accepted
+            .0
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let open = OpenSocket(self.accepted.clone());
+        (
+            TrackedSocket {
+                stream,
+                _open: open,
+            },
+            addr,
+        )
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+/// One counted socket of [`AcceptedSockets`].
+struct OpenSocket(AcceptedSockets);
+
+impl Drop for OpenSocket {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// An accepted socket. `stream` is declared, so closed, before the count drops.
+struct TrackedSocket {
+    stream: tokio::net::TcpStream,
+    _open: OpenSocket,
+}
+
+impl tokio::io::AsyncRead for TrackedSocket {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TrackedSocket {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Serves `app` on `listener`, returning the serve task and the count of the
+/// sockets it accepted.
+fn serve_tracked(
+    app: axum::Router,
+    listener: tokio::net::TcpListener,
+) -> (tokio::task::JoinHandle<()>, AcceptedSockets) {
+    let accepted = AcceptedSockets::default();
+    let listener = TrackedListener {
+        listener,
+        accepted: accepted.clone(),
+    };
+    let serving = tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    (serving, accepted)
+}
+
 /// Serves `server`'s peer-facing app (Falcon `/cluster` included) on
-/// `listener`, returning the serve task and the registry of the connections it
+/// `listener`, returning the serve task and the count of the sockets it
 /// accepted.
 fn serve_peer_facing(
     server: &ServerImpl,
     listener: tokio::net::TcpListener,
-) -> (tokio::task::JoinHandle<()>, Arc<falcon::Registry>) {
+) -> (tokio::task::JoinHandle<()>, AcceptedSockets) {
     let registry = falcon::Registry::new();
     falcon::spawn_dispatcher(server.clone(), registry.clone());
-    let app = peer_facing_app(server.clone(), registry.clone());
-    let serving = tokio::spawn(async move {
-        axum::serve(listener, app).await.ok();
-    });
-    (serving, registry)
+    serve_tracked(peer_facing_app(server.clone(), registry), listener)
 }
 
 /// A second handle to `listener`'s socket. While it lives the port stays
@@ -82,9 +186,9 @@ struct ServedCluster {
     listeners: Vec<std::net::TcpListener>,
     /// Each node's serve task.
     handles: Vec<tokio::task::JoinHandle<()>>,
-    /// The connections each node has accepted. They run on detached tasks, so
-    /// they outlive an aborted serve task.
-    accepted: Vec<Arc<falcon::Registry>>,
+    /// The sockets each node has accepted. They run on detached tasks, so they
+    /// outlive an aborted serve task.
+    accepted: Vec<AcceptedSockets>,
 }
 
 /// [`start_cluster_with_observers`], keeping what serves each node.
@@ -2465,11 +2569,7 @@ async fn stop_isolated_process(cluster: &mut ServedCluster, i: usize, root: &std
                 node.peers.fail_node(to as u32).await;
             }
         }
-        open = cluster
-            .accepted
-            .iter()
-            .map(|r| r.connection_count())
-            .collect();
+        open = cluster.accepted.iter().map(AcceptedSockets::open).collect();
         if open.iter().all(|n| *n == 0) {
             break;
         }
@@ -2504,6 +2604,53 @@ async fn stop_isolated_process(cluster: &mut ServedCluster, i: usize, root: &std
     );
     assert_eq!(node.observer_promotion_root(), None);
     assert_no_open_files(&root.canonicalize().expect("promotion root"));
+}
+
+/// #4677: a socket counts as open from its accept until its last owner is gone,
+/// not only while `falcon::Registry` lists its connection: before the upgrade,
+/// and while a detached writer outlives the connection's handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_socket_is_open_until_its_last_task_lets_go() {
+    use futures_util::StreamExt;
+
+    let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
+
+    // Accepted, but never upgraded: no Falcon connection is registered.
+    let listener = bind().await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (serving, accepted) = serve_peer_facing(&ServerImpl::default(), listener);
+    let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    assert!(eventually(|| accepted.open() == 1).await, "accepted");
+    drop(client);
+    assert!(eventually(|| accepted.open() == 0).await, "closed");
+    serving.abort();
+
+    // Upgraded, and its handler gone, but a detached task holds the write half.
+    let (hand_over, mut halves) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| async move {
+            ws.on_upgrade(move |socket| async move {
+                let (write_half, _read_half) = socket.split();
+                hand_over.send(write_half).expect("the test is listening");
+            })
+        }),
+    );
+    let listener = bind().await.expect("bind");
+    let url = format!("ws://{}/", listener.local_addr().expect("addr"));
+    let (serving, accepted) = serve_tracked(app, listener);
+    let (client, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("upgrade");
+    let write_half = halves.recv().await.expect("the write half");
+    drop(client);
+    serving.abort();
+    let _ = serving.await;
+    // The handler and the HTTP connection task have ended by then.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(accepted.open(), 1, "the writer still owns the socket");
+    drop(write_half);
+    assert!(eventually(|| accepted.open() == 0).await, "closed");
 }
 
 /// #4443: a REAL restart of the promoted observer A, not a toggled flag. The
