@@ -1206,7 +1206,9 @@ impl ServerImpl {
                 "cannot discard the superseded voting log of partition {p} ({e}); it is \
                  discarded at the next boot"
             );
+            return;
         }
+        nano_server_storage::handover::crash_point("adoption-log-discarded");
     }
 
     /// Retires this node's adoption of `p` durably because it is about to
