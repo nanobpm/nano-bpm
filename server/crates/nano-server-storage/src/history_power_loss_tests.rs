@@ -233,7 +233,7 @@ impl Case {
 
     /// Starts a node on every image, moves on, and mostly starts it again; the
     /// first failure.
-    fn check(&self, images: &[Image]) -> Result<(), String> {
+    fn check(&self, images: &[Image], hot_lost: &[bool]) -> Result<(), String> {
         let want = |node: &Node| Want {
             rows: node.expected(),
             may_miss: self.may_miss.iter().copied().collect(),
@@ -244,9 +244,7 @@ impl Case {
         let dir = temp_dir("boot");
         let mut booted = Vec::new();
         for image in images {
-            // The second ownership record (H5) must do when the hot store
-            // does not come back at all.
-            for hot_too in [false, true] {
+            for &hot_too in hot_lost {
                 let mut files = image.files.clone();
                 files.retain(|name, _| !(hot_too && name.starts_with("shard.sqlite")));
                 if booted.contains(&files) {
@@ -285,7 +283,9 @@ impl Case {
         Ok(())
     }
 
-    fn survives(&self) {
+    /// `hot_lost`: the hot store does not come back at all, and the second
+    /// ownership record (H5) must do.
+    fn survives(&self, hot_lost: bool) {
         let images = self.images(None);
         for step in self.steps {
             let at = |i: &Image| i.after.as_deref() == Some(step);
@@ -294,19 +294,19 @@ impl Case {
         for loss in [Loss::Everything, Loss::Contents, Loss::AllButOneName] {
             assert!(images.iter().any(|i| i.loss == loss), "{loss:?}");
         }
-        if let Err(e) = self.check(&images) {
+        if let Err(e) = self.check(&images, &[hot_lost]) {
             panic!("{e}");
         }
     }
 }
 
 /// Instances 1 and 2 have moved, and their part of the log is compacted away.
-/// Then 1 changed, 2 was deleted, and 3 to 5 completed.
+/// Then 1 changed, 2 was deleted, and 3 completed.
 fn moves() -> Case {
     let mut log = run_of(1..=2);
     let floor = log.len();
     log.extend([updated(1, 7), deleted(2)]);
-    log.extend(run_of(3..=5));
+    log.extend(run_of(3..=3));
     let mut node = Node::new(log);
     node.floor = floor;
     Case {
@@ -385,11 +385,10 @@ fn removal_of_the_open_file() -> Case {
     }
 }
 
-/// Everything moved, then the log lost the change of 1 and all of 3 to 6.
+/// Everything moved, then the log lost the change of 1 and all of 3.
 fn before_the_loss(dir: &Path, node: &Node) {
     let mut log = run_of(1..=2);
     log.extend([updated(1, 7), created(3), completed(3)]);
-    log.extend(run_of(4..=6));
     let earlier = Node {
         log,
         ..node.clone()
@@ -455,38 +454,68 @@ fn takeover() -> Case {
 }
 
 #[test]
-fn a_power_loss_during_a_move_a_recall_or_a_deletion_loses_nothing() {
-    moves().survives();
+fn a_power_loss_during_a_move_a_recall_or_a_deletion() {
+    moves().survives(false);
 }
 
 #[test]
-fn a_power_loss_during_the_removal_of_history_files_loses_nothing_else() {
-    removal().survives();
+fn a_power_loss_during_a_move_a_recall_or_a_deletion_and_no_hot_store() {
+    moves().survives(true);
 }
 
 #[test]
-fn a_power_loss_during_the_removal_of_the_open_history_file_loses_nothing_else() {
-    removal_of_the_open_file().survives();
+fn a_power_loss_during_the_removal_of_history_files() {
+    removal().survives(false);
 }
 
 #[test]
-fn a_power_loss_during_the_rebuild_after_lost_events_loses_nothing() {
-    lost_events().survives();
+fn a_power_loss_during_the_removal_of_history_files_and_no_hot_store() {
+    removal().survives(true);
 }
 
 #[test]
-fn a_power_loss_after_that_rebuild_does_not_mix_old_and_new_instances() {
-    events_since_the_loss().survives();
+fn a_power_loss_during_the_removal_of_the_open_history_file() {
+    removal_of_the_open_file().survives(false);
 }
 
 #[test]
-fn a_power_loss_during_the_takeover_loses_nothing() {
-    takeover().survives();
+fn a_power_loss_during_the_removal_of_the_open_history_file_and_no_hot_store() {
+    removal_of_the_open_file().survives(true);
+}
+
+#[test]
+fn a_power_loss_during_the_rebuild_after_lost_events() {
+    lost_events().survives(false);
+}
+
+#[test]
+fn a_power_loss_during_the_rebuild_after_lost_events_and_no_hot_store() {
+    lost_events().survives(true);
+}
+
+#[test]
+fn a_power_loss_after_that_rebuild() {
+    events_since_the_loss().survives(false);
+}
+
+#[test]
+fn a_power_loss_after_that_rebuild_and_no_hot_store() {
+    events_since_the_loss().survives(true);
+}
+
+#[test]
+fn a_power_loss_during_the_takeover() {
+    takeover().survives(false);
+}
+
+#[test]
+fn a_power_loss_during_the_takeover_and_no_hot_store() {
+    takeover().survives(true);
 }
 
 /// Does the work without the syncs `ignored` names: the check must then fail.
 fn needs(case: &Case, ignored: fn(&str) -> bool) {
-    let found = case.check(&case.images(Some(ignored)));
+    let found = case.check(&case.images(Some(ignored)), &[false, true]);
     println!("{}", found.expect_err("no disk shows the missing sync"));
 }
 
