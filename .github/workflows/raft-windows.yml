@@ -6,7 +6,9 @@
 # `cargo xwin clippy` (ci.yml) only type-checks the Windows code: it cannot show
 # that NTFS accepts FlushFileBuffers on a directory handle, that FILE_ID_INFO
 # identity works, or that an installed snapshot is read back after a restart.
-# The first job runs exactly those tests on a real NTFS volume.
+# The first job runs exactly those tests on a real NTFS volume. It also runs the
+# tests of the layout group's store (#4840), whose votes need the same proven
+# directory sync.
 #
 # The history jobs run every test of the read model's history files (#4593,
 # #4873), and the real server on them: it is killed, restarted, and loses its
@@ -32,6 +34,7 @@ on:
       - 'server/tests/history_split_e2e.rs'
       - 'server/tests/server_guard/**'
       - 'server/tests/support/ports.rs'
+      - 'server/crates/nano-server-storage/src/basecopy_transfer.rs'
       - 'server/crates/nano-server-storage/src/durable_fs.rs'
       - 'server/crates/nano-server-storage/src/marker_files.rs'
       - 'server/crates/nano-server-storage/src/seglog.rs'
@@ -117,6 +120,22 @@ jobs:
           run nano-server-storage "${storage[@]}"
           run nano-server-raft "${raft[@]/#/raft::tests::}" "${promotion[@]}"
 
+      - name: Run the layout store tests on NTFS
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          # The whole module, so that a new test needs no entry here.
+          scripts/with-codegen-stubs.sh cargo test --manifest-path server/Cargo.toml \
+            -p nano-server-raft --lib -- layout_group::store::tests:: 2>&1 |
+            tee "$RUNNER_TEMP/layout-store.log"
+          grep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed" "$RUNNER_TEMP/layout-store.log" ||
+            { echo "::error::no layout store test ran"; exit 1; }
+
   history-windows-codegen:
     # As in publish-c8ctl-binaries.yml: the Windows runner has no reliable
     # toolchain for the codegen.
@@ -192,9 +211,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          all=$(grep -c '^#\[test\]' server/tests/history_split_e2e.rs)
-          # The server guard's own unit test is compiled into the harness too.
-          all=$((all + $(grep -c '^#\[test\]' server/tests/server_guard/mod.rs)))
+          # The server guard's own unit tests are compiled into the harness too.
+          # Those marked `#[cfg(unix)]` do not exist on Windows.
+          all=$(awk '/^#\[test\]/ && prev !~ /^#\[cfg\(unix\)\]/ { n++ } { prev = $0 } END { print n + 0 }' \
+            server/tests/history_split_e2e.rs server/tests/server_guard/mod.rs)
           cargo test --manifest-path server/Cargo.toml -p nanobpm-gateway-rest-server \
             --test history_split_e2e 2>&1 | tee "$RUNNER_TEMP/e2e.log"
           grep -qF "test result: ok. $all passed; 0 failed; 0 ignored" "$RUNNER_TEMP/e2e.log" ||

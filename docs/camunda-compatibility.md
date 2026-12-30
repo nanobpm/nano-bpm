@@ -102,6 +102,14 @@ Other event definitions — `cancelEventDefinition` and any definition on an eve
 type that does not model it (for example a compensation or escalation **catch**
 event) — are rejected at deploy.
 
+### Extension elements
+
+As in Camunda, a child of `extensionElements` is read only in the Zeebe namespace
+(`http://camunda.org/schema/zeebe/1.0`), under any prefix. An element of another
+namespace is ignored with everything inside it, even when its local name matches a
+Zeebe tag (#4831). **Deviation:** a prefix that is not bound to any namespace is
+read as Zeebe.
+
 ### Job priority
 
 `zeebe:jobPriorityDefinition` on a job-based element or on the process is
@@ -184,6 +192,12 @@ accepts it: the container waits for the new tool, then runs its `end` listeners
 again before it completes (#4779). In a replicated group this holds once
 every member advertises `adhoc-completion-wait-v1`. Pinned by
 `engine/tests/adhoc_completion_wait.rs`.
+
+A nested ad-hoc sub-process whose result the outer one refuses (its
+`outputCollection` is not a list) stays open with an incident. Resolving it
+completes the nested one as a container, also when it had cancelled its remaining
+instances (https://github.com/nanobpm/nano-bpm/issues/4768). In a replicated group
+this needs the same capability. Pinned by `engine/tests/adhoc_nested_redrive.rs`.
 
 The `end` execution listeners of a nested ad-hoc sub-process are **executed**
 (https://github.com/nanobpm/nano-bpm/issues/4862). As in Camunda they run before

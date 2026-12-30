@@ -177,13 +177,13 @@ pub(crate) fn parse_with_captures(
     // `extensionElements` (or from another namespace) would be treated as a link.
     let mut in_linked_resources = false;
     // Depth of the currently-open `<extensionElements>` subtree(s). Every child
-    // of `extensionElements` is foreign-namespace vendor metadata (Zeebe's
-    // `zeebe:*`, Nano's semantic `nano:*`, or any other), *not* a BPMN flow
-    // element or event definition — the children Nano reads are consumed by the
-    // explicit extension arms above; everything else is noise Zeebe likewise
-    // ignores rather than failing the deploy. So while this is `> 0` the
-    // flow-element catch-all must **not** record a tag as unmodelled, or a
-    // `<nano:cost>` / stray `<zeebe:header>` would be mis-reported as an
+    // of `extensionElements` is extension metadata, *not* a BPMN flow element or
+    // event definition. Only the Zeebe namespace (or an unbound prefix) is read,
+    // by the explicit extension arms below; the subtree of any other namespace
+    // (`nano:*`, `camunda:*`, a vendor's own) is ignored before dispatch
+    // (#4831). So while this is `> 0` the flow-element catch-all must **not**
+    // record a tag as unmodelled, or an unread `<zeebe:userTask>` / stray
+    // `<zeebe:header>` would be mis-reported as an
     // unsupported element. A self-closing `<extensionElements/>` has no children
     // and emits no end tag, so it never increments this.
     let mut extension_depth: u32 = 0;
@@ -231,8 +231,16 @@ pub(crate) fn parse_with_captures(
                     && local_name(name).ends_with("EventDefinition")
                     && (extension_depth > 0
                         || !is_bpmn_element(name, &xmlns_bindings(attrs), &ns_stack));
+                // Inside `<extensionElements>` only the Zeebe namespace is
+                // read, as in Camunda (#4831). An element of any other
+                // namespace is vendor metadata whatever its local name, so its
+                // whole subtree is ignored here, before the dispatch below
+                // matches on local names.
+                let foreign_extension = extension_depth > 0
+                    && !is_zeebe_element(name, &xmlns_bindings(attrs), &ns_stack);
                 if ignored_depth > 0
                     || foreign_def
+                    || foreign_extension
                     || (!expr_open && matches!(local_name(name), "documentation" | "BPMNDiagram"))
                     // A non-executable process is skipped whole, before any of
                     // its children are dispatched or validated (Zeebe parity,
@@ -330,6 +338,23 @@ pub(crate) fn parse_with_captures(
                                 id.to_string(),
                                 attr(attrs, "escalationCode").unwrap_or("").to_string(),
                             );
+                        }
+                    }
+                    // A `<bpmn:extensionElements>` container. Its
+                    // children are extension metadata (see
+                    // `extension_depth`): the ones Nano reads are matched
+                    // by the explicit arms below; the rest must not reach
+                    // the flow-element catch-all as unmodelled elements.
+                    // A self-closing container has no children, so only a
+                    // real open element enters the subtree. Matched outside a
+                    // `<process>` too: a definitions-level `<message>` carries
+                    // its `zeebe:subscription` in one (#4831).
+                    "extensionElements" => {
+                        ext_owner = flow_node_stack.last().copied().flatten();
+                        ext_boundary_direct = cur_boundary.is_some()
+                            && boundary_depth.map(|d| d + 1) == Some(flow_node_stack.len());
+                        if !self_closing {
+                            extension_depth += 1;
                         }
                     }
                     // zeebe:subscription correlationKey, nested in the current
@@ -1464,21 +1489,6 @@ pub(crate) fn parse_with_captures(
                             "completionCondition" => {
                                 completion_condition_text = Some(String::new());
                             }
-                            // A `<bpmn:extensionElements>` container. Its
-                            // children are foreign vendor metadata (see
-                            // `extension_depth`): the ones Nano reads are matched
-                            // by the explicit arms above; the rest must not reach
-                            // the flow-element catch-all as unmodelled elements.
-                            // A self-closing container has no children, so only a
-                            // real open element enters the subtree.
-                            "extensionElements" => {
-                                ext_owner = flow_node_stack.last().copied().flatten();
-                                ext_boundary_direct = cur_boundary.is_some()
-                                    && boundary_depth.map(|d| d + 1) == Some(flow_node_stack.len());
-                                if !self_closing {
-                                    extension_depth += 1;
-                                }
-                            }
                             // zeebe:ioMapping and its nested zeebe:input/output.
                             // input/output are only read inside an ioMapping that
                             // belongs to an open activity (the innermost on the
@@ -1881,9 +1891,9 @@ pub(crate) fn parse_with_captures(
                             // list; the `is_ignorable_tag` ignore-list keeps out
                             // non-flow noise (DI, documentation, structural BPMN,
                             // and the event definitions Nano does model), while the
-                            // `extension_depth` guard keeps out foreign
-                            // extension-element children (`zeebe:*`, `nano:*`, …)
-                            // that Nano reads elsewhere or ignores — a BPMN flow
+                            // `extension_depth` guard keeps out Zeebe
+                            // extension-element children that Nano reads
+                            // elsewhere or ignores — a BPMN flow
                             // element / event definition never appears inside
                             // `<extensionElements>`.
                             other => {
@@ -2408,34 +2418,43 @@ fn xmlns_bindings(attrs: &[(String, String)]) -> Vec<(String, String)> {
 /// The BPMN 2.0 model namespace URI.
 const BPMN_MODEL_NS: &str = "http://www.omg.org/spec/BPMN/20100524/MODEL";
 
-/// Whether the element `name` (`prefix:local` or `local`) is in the BPMN model
-/// namespace, resolving its prefix against the element's own bindings and then
-/// the in-scope ancestor bindings (one map lookup, #2794). An unbound prefix is treated as BPMN,
-/// keeping the parser lenient for namespace-less fragments; a prefix bound to
-/// any other URI is foreign.
+/// Whether the element `name` is in the BPMN model namespace (see
+/// [`is_in_namespace`]).
 fn is_bpmn_element(
     name: &str,
     own: &[(String, String)],
     scopes: &super::ns_scope::NsScopes,
 ) -> bool {
-    let prefix = match name.split_once(':') {
-        Some((p, _)) => p,
-        None => "",
-    };
+    is_in_namespace(name, own, scopes, BPMN_MODEL_NS)
+}
+
+/// Whether the element `name` is in the Zeebe extension namespace (see
+/// [`is_in_namespace`]).
+fn is_zeebe_element(
+    name: &str,
+    own: &[(String, String)],
+    scopes: &super::ns_scope::NsScopes,
+) -> bool {
+    is_in_namespace(name, own, scopes, super::ZEEBE_NS)
+}
+
+/// Whether the element `name` (`prefix:local` or `local`) is in the namespace
+/// `expected`, resolving its prefix against the element's own bindings and then
+/// the in-scope ancestor bindings (one map lookup, #2794). An unbound prefix
+/// matches any `expected`, keeping the parser lenient for namespace-less
+/// fragments; a prefix bound to any other URI is foreign.
+fn is_in_namespace(
+    name: &str,
+    own: &[(String, String)],
+    scopes: &super::ns_scope::NsScopes,
+    expected: &str,
+) -> bool {
+    let prefix = name.split_once(':').map_or("", |(p, _)| p);
     // Borrow the bound URI: resolution only compares it, so no element ever
     // copies a (possibly long) namespace URI.
-    fn lookup<'a>(bindings: &'a [(String, String)], prefix: &str) -> Option<&'a str> {
-        bindings
-            .iter()
-            .find(|(p, _)| p == prefix)
-            .map(|(_, uri)| uri.as_str())
-    }
-    let uri: Option<&str> = match lookup(own, prefix) {
-        Some(u) => Some(u),
-        None => scopes.resolve(prefix),
-    };
-    match uri {
-        Some(uri) => uri == BPMN_MODEL_NS,
-        None => true,
-    }
+    own.iter()
+        .find(|(p, _)| p == prefix)
+        .map(|(_, uri)| uri.as_str())
+        .or_else(|| scopes.resolve(prefix))
+        .is_none_or(|uri| uri == expected)
 }

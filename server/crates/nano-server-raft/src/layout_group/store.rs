@@ -29,6 +29,23 @@ use crate::raft::NodeId;
 
 /// The layout file in a member's data directory.
 pub const LAYOUT_FILE: &str = "layout.json";
+
+/// Debug hook (#4848): when set to `1`/`true`, this process parks in the first
+/// write that brings the layout file to one of the [`LAYOUT_MILESTONES`]. The change is
+/// on disk then, and nothing else knows it: no answer is sent and the state in
+/// memory is the old one. The process logs [`DEBUG_LAYOUT_PARKED_LINE`] with the
+/// milestone, and writes the file no more until it is killed. Off (unset) by
+/// default; never set it in production.
+pub const DEBUG_PARK_LAYOUT_ENV: &str = "NANOBPMN_DEBUG_PARK_LAYOUT_WRITE";
+
+/// The start of the log line of a parked write. The milestone follows.
+pub const DEBUG_LAYOUT_PARKED_LINE: &str = "debug: cluster layout write parked at milestone ";
+
+/// The steps of the first layout that a member writes to its disk, in the order in
+/// which it reaches them: the record it agreed to, the first membership, its first
+/// vote, version 1 in the log, and version 1 committed.
+pub const LAYOUT_MILESTONES: [&str; 5] = ["record", "membership", "vote", "genesis", "layout"];
+
 /// The only file format this release reads and writes.
 const FORMAT: u32 = 1;
 
@@ -72,6 +89,29 @@ impl Doc {
     fn is_started(&self) -> bool {
         !self.log.is_empty() || self.purged.is_some() || self.applied.is_some()
     }
+
+    /// Which of the [`LAYOUT_MILESTONES`] the file has reached.
+    fn milestones(&self) -> [bool; LAYOUT_MILESTONES.len()] {
+        [
+            self.record.is_some(),
+            self.is_started(),
+            self.vote.is_some(),
+            self.log.iter().any(is_genesis),
+            self.layout.is_some(),
+        ]
+    }
+}
+
+/// The milestone at which the write of `after` over `before` parks, if the hook
+/// is enabled by `value` ([`DEBUG_PARK_LAYOUT_ENV`]).
+fn debug_park_milestone(value: Option<&str>, before: &Doc, after: &Doc) -> Option<&'static str> {
+    if !matches!(value.map(str::trim), Some("1" | "true")) {
+        return None;
+    }
+    LAYOUT_MILESTONES
+        .into_iter()
+        .zip(before.milestones().into_iter().zip(after.milestones()))
+        .find_map(|(name, (had, has))| (has && !had).then_some(name))
 }
 
 struct Shared {
@@ -204,13 +244,24 @@ impl LayoutStore {
                     "an earlier write of the cluster layout failed; restart this node",
                 ));
             }
-            let mut next = Doc::clone(&store.doc());
+            let before = store.doc();
+            let mut next = Doc::clone(&before);
             if !change(&mut next) {
                 return Ok(());
             }
             if let Err(e) = write_doc(&shared.dir, &next) {
                 *failed = true;
                 return Err(e);
+            }
+            let hook = std::env::var(DEBUG_PARK_LAYOUT_ENV).ok();
+            if let Some(milestone) = debug_park_milestone(hook.as_deref(), &before, &next) {
+                tracing::warn!(
+                    "{DEBUG_LAYOUT_PARKED_LINE}{milestone} ({DEBUG_PARK_LAYOUT_ENV} is set)"
+                );
+                // Keeps the writer lock, so the file stays as it is.
+                loop {
+                    std::thread::park();
+                }
             }
             *shared.doc.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
             Ok(())
@@ -509,6 +560,43 @@ mod tests {
         }
     }
 
+    /// #4848: the debug park is opt-in, and each milestone parks one write.
+    #[test]
+    fn the_debug_park_is_opt_in_and_stops_at_each_milestone_once() {
+        let entry = |index, payload| Entry {
+            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), index),
+            payload,
+        };
+        let record = super::super::tests::record(3);
+        let mut doc = Doc::new("dir-1");
+        for (reached, name) in LAYOUT_MILESTONES.into_iter().enumerate() {
+            let before = doc.clone();
+            match name {
+                "record" => doc.record = Some(record.clone()),
+                "membership" => doc.log.push(entry(0, EntryPayload::Blank)),
+                "vote" => doc.vote = Some(Vote::new(1, 0)),
+                "genesis" => {
+                    let genesis = LayoutEntry::Genesis(record.clone());
+                    doc.log.push(entry(1, EntryPayload::Normal(genesis)));
+                }
+                _ => doc.layout = record.layout(),
+            }
+            let expected = std::array::from_fn(|i| i <= reached);
+            assert_eq!(doc.milestones(), expected, "{name}");
+            for off in [None, Some(""), Some("0"), Some("yes")] {
+                assert_eq!(debug_park_milestone(off, &before, &doc), None, "{off:?}");
+            }
+            for on in ["1", " true "] {
+                assert_eq!(debug_park_milestone(Some(on), &before, &doc), Some(name));
+                assert_eq!(debug_park_milestone(Some(on), &doc, &doc), None, "{name}");
+            }
+        }
+        // A later vote is no milestone.
+        let before = doc.clone();
+        doc.vote = Some(Vote::new(2, 1));
+        assert_eq!(debug_park_milestone(Some("1"), &before, &doc), None);
+    }
+
     /// openraft's own conformance suite for a log store and state machine.
     #[test]
     fn the_store_passes_the_openraft_suite() {
@@ -571,5 +659,99 @@ mod tests {
         let _unproven = nano_server_storage::durable_fs::sync_fault::unproven(dir.path());
         store.save_vote(&Vote::new(1, 0)).await.unwrap_err();
         assert_eq!(store.read_vote().await.unwrap(), None);
+    }
+
+    /// The write path stopped at each point of one replacement. A stop before the
+    /// rename leaves the old state, one after it the new state. The change is
+    /// never acknowledged, and the reopened store works on from what it found.
+    #[tokio::test]
+    async fn a_change_stopped_before_its_directory_sync_is_whole_or_absent() {
+        use nano_server_storage::durable_fs::sync_fault;
+        use nano_server_storage::marker_files::faults;
+
+        for renamed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(LAYOUT_FILE);
+            let staged = dir.path().join(format!("{LAYOUT_FILE}.tmp"));
+            LayoutStore::create(dir.path(), "dir-1").unwrap();
+            let mut store = LayoutStore::open(dir.path()).unwrap().unwrap();
+            store.save_vote(&Vote::new(1, 0)).await.unwrap();
+            let before = std::fs::read(&path).unwrap();
+
+            let record = super::super::tests::record(3);
+            let unsynced = renamed.then(|| sync_fault::arm(dir.path()));
+            if !renamed {
+                faults::arm(&path, faults::Op::Rename);
+            }
+            store.agree(record.clone()).await.unwrap_err();
+            faults::clear(&path);
+            drop(unsynced);
+            assert_eq!(store.record(), None, "acknowledged, renamed: {renamed}");
+            assert_eq!(staged.exists(), !renamed);
+            assert_eq!(std::fs::read(&path).unwrap() == before, !renamed);
+            if !renamed {
+                // The process can also stop while it writes the temporary file.
+                std::fs::write(&staged, "{").unwrap();
+            }
+
+            LayoutStore::create(dir.path(), "dir-1").unwrap();
+            let mut again = LayoutStore::open(dir.path()).unwrap().unwrap();
+            assert_eq!(again.record(), renamed.then_some(record));
+            assert_eq!(again.read_vote().await.unwrap(), Some(Vote::new(1, 0)));
+            again.save_vote(&Vote::new(2, 1)).await.unwrap();
+            let mut last = LayoutStore::open(dir.path()).unwrap().unwrap();
+            assert_eq!(last.read_vote().await.unwrap(), Some(Vote::new(2, 1)));
+            assert_eq!(last.record(), again.record());
+            assert!(!staged.exists());
+        }
+    }
+
+    /// A power loss at any moment of a change leaves the state before it or the
+    /// state after it, and after the acknowledgement only the state after it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_power_loss_leaves_the_state_before_or_after_a_change() {
+        use nano_server_storage::powerloss::{Image, Recorder};
+
+        type State = Option<(Option<Genesis>, Option<Vote<NodeId>>)>;
+        async fn state(image: &Image) -> State {
+            let dir = tempfile::tempdir().unwrap();
+            image.restore(dir.path());
+            let mut store = LayoutStore::open(dir.path()).unwrap()?;
+            Some((store.record(), store.read_vote().await.unwrap()))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::start(dir.path());
+        let record = super::super::tests::record(3);
+        let states: [State; 4] = [
+            None,
+            Some((None, None)),
+            Some((Some(record.clone()), None)),
+            Some((Some(record.clone()), Some(Vote::new(1, 0)))),
+        ];
+        for (change, around) in states.windows(2).enumerate() {
+            if change == 0 {
+                LayoutStore::create(dir.path(), "dir-1").unwrap();
+            } else {
+                let mut store = LayoutStore::open(dir.path()).unwrap().unwrap();
+                if change == 1 {
+                    store.agree(record.clone()).await.unwrap();
+                } else {
+                    store.save_vote(&Vote::new(1, 0)).await.unwrap();
+                }
+            }
+            let mut seen = [false; 2];
+            for image in recorder.take_images() {
+                let found = state(&image).await;
+                let at = around.iter().position(|s| *s == found);
+                seen[at.unwrap_or_else(|| panic!("change {change}: {found:?}"))] = true;
+            }
+            assert_eq!(seen, [true; 2], "change {change}");
+            // It is acknowledged now.
+            for image in recorder.take_images() {
+                assert_eq!(state(&image).await, around[1], "change {change}");
+            }
+        }
     }
 }
