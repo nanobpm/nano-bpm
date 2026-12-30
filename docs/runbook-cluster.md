@@ -600,8 +600,9 @@ one of those versions, upgrade, or avoid all four of these:
 
 **Upgrading from 0.30.1 or older with `NANOBPMN_RECLAIM_HANDOFF=1`.** An upgraded
 node can stay without a copy of one partition while that partition's leader still
-runs the old release. Pause writes for about 10 seconds, or upgrade that leader next.
-See the [upgrade note](upgrading/leader-durable-hand-off-rejoin.md).
+runs the old release. Pause writes for about 10 seconds. Do not stop that leader
+before you have read the [upgrade note](upgrading/leader-durable-hand-off-rejoin.md):
+if another node's copy is behind, confirmed work is lost.
 
 **A partition that no node leads.** A node that holds nothing of a partition
 refuses to lead it while a node that may hold the data does not answer. This applies

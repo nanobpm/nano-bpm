@@ -8055,16 +8055,32 @@ fn leads_handed_off(c: &Cluster, id: usize) -> bool {
 }
 
 /// Waits until all members agree on every partition's leader and applied index.
+///
+/// In `leader-durable` mode a member that lags can take a partition over when
+/// its leader stops, and confirmed work is lost (#4878). So every scenario here
+/// calls this between its last write and the next kill.
 fn await_caught_up(c: &Cluster, phase: &str) {
+    await_caught_up_except(c, None, phase);
+}
+
+/// [`await_caught_up`], leaving out what member `refusing` holds of
+/// [`HANDED_OFF`]: it has no copy while it refuses the leader's snapshot.
+fn await_caught_up_except(c: &Cluster, refusing: Option<usize>, phase: &str) {
     wait_for(
         &format!("every member to catch up {phase}"),
         Duration::from_secs(120),
         || {
-            let views: Vec<_> = (0..NODES).map(|id| raft_status(c, id)).collect();
-            views[0].as_ref().is_some_and(|v| {
-                v.iter()
-                    .all(|&(leader, applied)| leader >= 0 && applied >= 0)
-            }) && views.iter().all(|v| *v == views[0])
+            let views: Option<Vec<_>> = (0..NODES).map(|id| raft_status(c, id)).collect();
+            views.is_some_and(|views| {
+                (0..PARTITIONS as usize).all(|p| {
+                    let mut rows = (0..NODES)
+                        .filter(|&id| p != HANDED_OFF || Some(id) != refusing)
+                        .map(|id| views[id][p]);
+                    rows.next().is_some_and(|first| {
+                        first.0 >= 0 && first.1 >= 0 && rows.all(|row| row == first)
+                    })
+                })
+            })
         },
         c,
     );
@@ -8164,6 +8180,7 @@ fn refused_rejoin(name: &str) -> Option<RefusedRejoin> {
         "the owner must lead through a hand-off, not by promoting itself\n{}",
         tail(&logged)
     );
+    await_caught_up(&c, "after the hand-off");
     let snapshot = handed_off_row(&c, HANDED_OFF, "snapshot").expect("the leader's snapshot");
 
     c.kill(former);
@@ -8190,6 +8207,7 @@ fn refused_rejoin(name: &str) -> Option<RefusedRejoin> {
         std::thread::sleep(Duration::from_millis(200));
     }
     keys.extend(create_on_every_partition(&c, other, "demo"));
+    await_caught_up_except(&c, Some(former), "during the refusal");
     assert!(leads_handed_off(&c, HANDED_OFF));
     assert_eq!(
         handed_off_row(&c, HANDED_OFF, "snapshot"),
@@ -8232,6 +8250,7 @@ fn a_former_leader_waits_for_a_new_snapshot_of_a_leader_without_the_refresh() {
         keys.extend(create_on_every_partition(&c, other, "demo"));
     }
     await_caught_up(&c, "after the leader's new snapshot");
+    assert_same_engine_states(&c, "after the leader's new snapshot");
     assert!(leads_handed_off(&c, HANDED_OFF));
     assert_all_active(&c, &keys);
     c.assert_no_divergence("at the end");
@@ -8256,6 +8275,8 @@ fn a_former_leader_rejoins_once_the_leader_without_the_refresh_is_upgraded() {
         wait_ready(&c, id);
         await_caught_up(&c, &format!("after upgrading node {id}"));
         keys.extend(create_on_every_partition(&c, id, "demo"));
+        await_caught_up(&c, &format!("after the creates through node {id}"));
+        assert_same_engine_states(&c, &format!("after upgrading node {id}"));
         assert_all_active(&c, &keys);
     }
     c.assert_no_divergence("at the end");

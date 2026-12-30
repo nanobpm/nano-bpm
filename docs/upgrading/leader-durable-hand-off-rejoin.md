@@ -23,7 +23,8 @@ old leader takes its next snapshot:
 - under steady writes, only after `NANOBPMN_RAFT_SNAPSHOT_LOGS` log entries (5,000
   by default, more while a node recovers) or 128 MiB of log.
 
-It also ends when the leader is upgraded.
+It also ends when the leader is upgraded, but stopping that leader is safe only as
+described below.
 
 **How to recognise it**
 
@@ -34,13 +35,28 @@ old leader's log repeats `failed to send snapshot` with
 
 **What to do**
 
-1. Pause writes for about 10 seconds, then run `caught-up.sh` again. Go on with the
-   upgrade once it passes.
-2. If you cannot pause writes, upgrade the leader of that partition next, although
-   `caught-up.sh` does not pass. Check first that the third node shows the same
-   `applied` as the leader for that partition, or is close behind. The partition can
-   be without a leader until the upgraded node is back, so do this quickly. Then run
-   `caught-up.sh` until it passes before you touch another node.
+1. Pause writes for about 10 seconds, then run `caught-up.sh` again. If it passes,
+   the wait is over.
+2. If it still fails for that partition only, for example because
+   `NANOBPMN_RAFT_COMPACT_TICK_MS=0` turns the compaction tick off, upgrade the
+   leader of that partition next:
+   1. **Keep writes paused.**
+   2. In `/debug/raft`, check **every** partition that leader leads: each other node
+      must show the same `applied` as the leader. The only exception is the waiting
+      node's `applied=-1` for the partition it waits for. Do not stop the leader
+      before this holds.
+   3. Upgrade the leader. The partition can be without a leader until it is back.
+   4. Resume writes once `caught-up.sh` passes.
+
+If you cannot pause writes, do not stop that leader. Leave the cluster as it is until
+the leader takes its next snapshot; the partition keeps working.
+
+**Why writes must be paused.** When a `leader-durable` leader stops, a node that is
+behind can take the partition over, and the confirmed work it had not received is
+lost, also after the old leader returns
+([#4878](https://github.com/nanobpm/nano-bpm/issues/4878)). While writes continue, an
+equal `applied` is already out of date when you read it. `caught-up.sh` alone is not
+enough for this step: it accepts a node that is up to 50 log entries behind.
 
 Do not set `NANOBPMN_LEAD_FROM_EMPTY=1` on the waiting node, even if its log
 suggests it while the leader is down. That gives up the leader's data.
@@ -49,5 +65,6 @@ suggests it while the leader is down. That gives up the leader's data.
 
 Three-node clusters with real 0.30.1 and new binaries: the waiting node never led
 beside the leader, writes went on, and every confirmed instance was there after the
-leader's next snapshot and after the leader's upgrade. The upgrade harness repeats
+leader's next snapshot and after the leader's upgrade. Before each restart, writes
+were paused and the other copies had caught up. The upgrade harness repeats
 both cases (`leader-durable-hand-off-rejoin` in `server/tests/upgrade_e2e.rs`).
