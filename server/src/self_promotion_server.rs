@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::deepthi::DeepthiHandle;
 use crate::lineage_gate::{History, LineageVerdict, PeerLineage, decide};
-use crate::raft::RaftPartition;
+use crate::raft::{HeldPartition, RaftPartition};
 use crate::self_promotion::{self, LocalKind, LocalLineage};
 use crate::{P0Hosting, RebuildEngineMode, ReplicationMode, ServerImpl};
 
@@ -230,6 +230,16 @@ impl ServerImpl {
     /// Lets the gate decide, as if every peer had answered at boot.
     pub(crate) fn settle_lineage_peers(&self) {
         self.lineage.peers_settled.store(true, Ordering::SeqCst);
+    }
+
+    /// Hosts the copy of `p` on record as the gate does once it decided that
+    /// this node leads, without its checks: whatever a peer announces after
+    /// them reaches the publication of the core.
+    pub(crate) async fn host_local_copy_for_test(&self, p: u64) -> anyhow::Result<bool> {
+        let _guard = self.partition_rebuild_lock(p).lock_owned().await;
+        let local = locked(&self.lineage.disk).get(&p).copied();
+        let local = local.ok_or_else(|| anyhow::anyhow!("no copy on record"))?;
+        self.host_local_lineage(p, local).await
     }
 
     /// The epoch and length of the copy of `p` the gate knows of.
@@ -873,6 +883,13 @@ impl ServerImpl {
         }
         let guard = self.partition_rebuild_lock(p).lock_owned().await;
         match self.received_history(p).await {
+            // #4312: the receiver of a recorded adoption is blank until its
+            // leader's first replication. It already is what `p` follows, so
+            // hosting a copy in its place would leave the adopted lineage.
+            Ok(None) if self.adopted_receiver_live(p) => {
+                self.unhold_lineage(p);
+                return None;
+            }
             Ok(None) => {}
             Ok(Some(_)) => {
                 self.unhold_lineage(p);
@@ -909,6 +926,13 @@ impl ServerImpl {
                 return None;
             }
         };
+        // #4312: a peer's promotion this node could not record abandons the
+        // copy on disk, whatever the peers report: neither lead from it nor
+        // follow its leader. The re-announcement hosts the receiver.
+        if self.boot_leaves_unhosted(p, reserved.map(|e| (e.epoch, e.leader))) {
+            self.hold_lineage(p, "a peer's promotion is not recorded yet".to_string());
+            return None;
+        }
         let (verdict, peer, reason) = self.lineage_verdict(p, local.history, view, false);
         if let Some(entry) = reserved {
             // The incumbent still leading the lineage it was transferring
@@ -1121,8 +1145,10 @@ impl ServerImpl {
     }
 
     /// Hosts this node's own copy of `p`. Returns whether it can lead it: a
-    /// copy whose vote is another node's cannot. Called with the partition's
-    /// rebuild lock held.
+    /// copy whose vote is another node's cannot. Fails when a peer's promotion
+    /// suspended the core meanwhile (#4312): the copy is of an abandoned
+    /// lineage, so this node neither leads it nor takes the partition over.
+    /// Called with the partition's rebuild lock held.
     async fn host_local_lineage(&self, p: u64, local: LocalLineage) -> anyhow::Result<bool> {
         let me = u64::from(self.engine.topology().node_id);
         let engine = self
@@ -1150,20 +1176,33 @@ impl ServerImpl {
                 let transport = self.raft_transport_for_start().await;
                 RaftPartition::bootstrap_handoff_target_member(me, p, engine, transport, dir)
                     .await?
+                    .into()
             }
             _ => self
                 .host_owned_from_disk(p, engine)
                 .await
                 .ok_or_else(|| anyhow::anyhow!("its raft log awaits a repair"))??,
         };
-        let part = Arc::new(part);
-        self.install_member(part.clone());
+        let part = self
+            .publish_booted_core(p, part)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let not_suspended = || {
+            anyhow::ensure!(
+                !part.is_suspended(),
+                "a peer's promotion is not recorded yet"
+            );
+            Ok(())
+        };
+        not_suspended()?;
         // A resumed group keeps its membership; a first boot forms one.
         part.initialize(self.sole_voter(me)).await?;
         if local.kind == LocalKind::Stamped {
             locked(&self.lineage.stamped).insert(p, local.history.epoch);
         }
         if !crate::promoted_lineage_server::is_live_sole_voter(&part, me) {
+            // An announcement may have suspended it since.
+            not_suspended()?;
             return Ok(false);
         }
         tracing::info!(
@@ -1184,13 +1223,14 @@ impl ServerImpl {
     }
 
     /// Resumes an owned partition's on-disk log, with the #2241/#2284 legacy
-    /// cutover. `None` when a pending repair keeps it fenced (which already
-    /// barred the GC sweep).
+    /// cutover, whose member is still held: publish it with
+    /// [`ServerImpl::publish_booted_core`]. `None` when a pending repair keeps
+    /// it fenced (which already barred the GC sweep).
     pub(crate) async fn host_owned_from_disk(
         &self,
         p: u64,
         engine: DeepthiHandle,
-    ) -> Option<anyhow::Result<RaftPartition>> {
+    ) -> Option<anyhow::Result<HeldPartition>> {
         let me = u64::from(self.engine.topology().node_id);
         let transport = self.raft_transport_for_start().await;
         let dir = if self.lineage_gated() {
@@ -1199,9 +1239,11 @@ impl ServerImpl {
             crate::raft_log_dir_for(p)
         };
         match crate::repair_partition0_or_bar_gc(dir, true, &self.gc_recovery_incomplete) {
-            P0Hosting::Host(dir) => {
-                Some(RaftPartition::bootstrap_member(me, p, engine, transport, dir).await)
-            }
+            P0Hosting::Host(dir) => Some(
+                RaftPartition::bootstrap_member(me, p, engine, transport, dir)
+                    .await
+                    .map(HeldPartition::from),
+            ),
             P0Hosting::OwnerLegacy(dir) => Some(
                 crate::host_legacy_partition_owner(
                     me,
@@ -1403,9 +1445,12 @@ impl ServerImpl {
         }
     }
 
-    /// The one way a running node registers a member. While a promotion of its
-    /// partition is not durable, the member is held before anyone can propose
-    /// to it, whatever it replaces: a restart would discard what it accepts.
+    /// The one way a running node registers a member. A member whose
+    /// replication may be held reaches it only through
+    /// [`ServerImpl::publish_booted_core`], which settles that. While a
+    /// promotion of its partition is not durable, the member is held before
+    /// anyone can propose to it, whatever it replaces: a restart would discard
+    /// what it accepts.
     /// Decided and installed under the promotions lock, so an attempt that
     /// starts or ends meanwhile sees either the old member or this one.
     pub(crate) fn install_member(&self, part: Arc<RaftPartition>) {
