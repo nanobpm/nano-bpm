@@ -28493,14 +28493,15 @@ impl ServerImpl {
             );
             return None;
         }
-        // Fallible probe (`try_with`): the actor can die between the is_alive
+        // Fallible probe (`try_liveness_probe`, whose places in the queue no
+        // other caller can use up, #4819): the actor can die between the is_alive
         // check above and the queued probe running — its AliveGuard then drops
         // the probe's reply sender, and an infallible `with` would PANIC here,
         // unwinding the liveness supervisor and halting recovery for EVERY
         // partition (#1473 review). `None` is just an unhealthy engine.
         let fenced = match tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
-            handle.try_with(|journal| journal.is_fenced()),
+            handle.try_liveness_probe(|journal| journal.is_fenced()),
         )
         .await
         {
