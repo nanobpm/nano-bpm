@@ -1735,8 +1735,11 @@ fn the_digest_does_not_depend_on_where_an_instance_is() {
         ..SplitConfig::default()
     });
     run(&mut start, 1..=4);
+    // A tree, whose deletion is recorded for each instance of it.
+    start.push([created(7, None), created(8, Some(7))]);
+    start.push([completed(8), completed(7)]);
     start.drain();
-    start.push([updated(1, 7), deleted(2), created(9, None)]);
+    start.push([updated(1, 7), deleted(2), deleted(7), created(9, None)]);
     run(&mut start, 5..=6);
     let want = {
         let plain = plain(&start.log);

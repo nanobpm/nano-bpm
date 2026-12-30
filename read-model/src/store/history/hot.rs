@@ -647,6 +647,20 @@ pub(super) fn tombstone(conn: &Connection, key: Key) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
+/// [`tombstone`] for an instance of this partition that an ancestor's deletion
+/// reached. Reads of the archive go by the table that this also fills.
+pub(super) fn tombstone_descendant(
+    conn: &Connection,
+    key: Key,
+    now_ms: u64,
+) -> rusqlite::Result<bool> {
+    conn.execute(
+        "INSERT OR IGNORE INTO deleted_process_instances (key, deleted_at_ms) VALUES (?1, ?2)",
+        params![key as i64, now_ms as i64],
+    )?;
+    tombstone(conn, key)
+}
+
 /// The log creates `key` at a position it never had before in this lineage.
 /// Whatever the history says about that key is of an instance the log lost, so
 /// none of it counts from here on: no copy, whichever way it got there and
@@ -680,7 +694,7 @@ pub(super) fn supersede(conn: &Connection, key: Key) -> rusqlite::Result<()> {
 /// and the remote correlations of all of them. Records the deletion of each
 /// instance it reaches, because their lineage goes with the rows. Returns the
 /// instances it reached.
-pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<Vec<Key>> {
+pub(super) fn delete_tree(conn: &Connection, key: Key, now_ms: u64) -> rusqlite::Result<Vec<Key>> {
     let mut doomed: Vec<Key> = vec![key];
     doomed.extend(
         conn.prepare_cached("SELECT key FROM split_ancestors WHERE ancestor = ?1")?
@@ -723,8 +737,10 @@ pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<Vec<K
         // entry of the deletion, which outlives them.
         if k != key {
             super::codec::delete_rows(conn, UnitId::Instance(k))?;
+            tombstone_descendant(conn, k, now_ms)?;
+        } else {
+            tombstone(conn, k)?;
         }
-        tombstone(conn, k)?;
         forget(conn, k)?;
     }
     Ok(doomed)

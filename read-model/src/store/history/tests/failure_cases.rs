@@ -78,11 +78,12 @@ fn a_wipe_does_not_reuse_the_numbers_of_removed_batches() {
         );
         // Once more, with every file gone and nothing left to count from.
         let newest = *now.values().max().unwrap();
-        rig.store().set_split_limits(super::super::split::RetentionLimits {
-            mode: RetentionMode::Drop,
-            max_bytes: 0,
-            max_instances: 0,
-        });
+        rig.store()
+            .set_split_limits(super::super::split::RetentionLimits {
+                mode: RetentionMode::Drop,
+                max_bytes: 0,
+                max_instances: 0,
+            });
         rig.store().enforce_retention(None).unwrap();
         assert!(batches(rig.store()).is_empty());
         assert_eq!(rig.query("SELECT COUNT(*) FROM split_segments"), 0);
@@ -563,4 +564,46 @@ fn a_fixed_cap_counts_an_instance_with_several_correlations_once() {
     assert_eq!(correlate(a, 502), (0, 3));
     // Without the two oldest there are still two instances.
     assert_eq!(correlate(c, 503), (2, 2));
+}
+
+/// The archive keeps what was sent to it, and its reads hide what this table
+/// names. A deletion has to name the descendants there too, wherever they are.
+#[test]
+fn deleting_a_tree_hides_the_archived_copy_of_every_descendant() {
+    let tree = [
+        created(1, None),
+        created(2, Some(1)),
+        created(3, Some(2)),
+        completed(3),
+        completed(2),
+        completed(1),
+        created(4, None),
+        completed(4),
+    ];
+    let hidden = |store: &ReadStore| -> Vec<Key> {
+        let deleted = |k: &Key| store.try_is_instance_history_deleted(*k).unwrap();
+        (1..=4).filter(deleted).collect()
+    };
+    let plain = ReadStore::open(None).unwrap();
+    let events: Vec<Event> = tree.iter().cloned().chain([deleted(1)]).collect();
+    plain
+        .export_at_time(None, &events.iter().collect::<Vec<_>>(), 1_000)
+        .unwrap();
+    let want = hidden(&plain);
+    assert_eq!(want, [1, 2, 3], "without the split");
+    for moved in [false, true] {
+        let mut rig = Rig::new();
+        rig.push(tree.clone());
+        if moved {
+            rig.drain();
+        }
+        rig.push([deleted(1)]);
+        assert_eq!(hidden(rig.store()), want, "moved {moved}");
+        rig.drain();
+        rig.crash();
+        assert_eq!(hidden(rig.store()), want, "moved {moved}, restarted");
+        rig.lose_hot();
+        rig.open().unwrap();
+        assert_eq!(hidden(rig.store()), want, "moved {moved}, hot store lost");
+    }
 }

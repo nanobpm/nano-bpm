@@ -10623,7 +10623,7 @@ impl ReadStore {
             let terminal = terminal_transition_key(&tx, event)?;
             let d = project(&tx, event, position, now)?;
             if let Some(batch) = split.as_mut() {
-                batch.projected(&tx, event, position)?;
+                batch.projected(&tx, event, position, now)?;
             }
             inflight_delta += d;
             if let Some(k) = terminal {

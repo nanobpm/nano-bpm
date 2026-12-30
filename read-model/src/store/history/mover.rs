@@ -344,8 +344,11 @@ impl ReadStore {
                         // A void copy says nothing: the log lost that
                         // instance, or the hot store has it.
                         let copies = view.descendants(*k)?.into_iter();
-                        descendants
-                            .extend(copies.filter(|h| is_owned(&own, h)).map(|h| h.instance_key));
+                        descendants.extend(
+                            copies
+                                .filter(|h| is_owned(&own, h))
+                                .map(|h| (h.instance_key, h.id)),
+                        );
                     }
                 }
             }
@@ -353,13 +356,19 @@ impl ReadStore {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let recorded = hot::durably(&mut conn, |tx| {
                 let mut recorded = false;
-                for k in descendants {
+                for (k, id) in descendants {
                     // A hot one with this ancestor is gone by now: this is
                     // another instance, from after the log lost the old one.
                     let hot = tx
                         .prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?
                         .exists([k as i64])?;
-                    recorded |= !hot && hot::tombstone(tx, k)?;
+                    recorded |= !hot
+                        && match id {
+                            UnitId::Instance(_) => {
+                                hot::tombstone_descendant(tx, k, crate::store::now_ms())?
+                            }
+                            UnitId::Correlation(..) => hot::tombstone(tx, k)?,
+                        };
                 }
                 Ok(recorded)
             })?;
