@@ -125,6 +125,11 @@ jobs:
             allow-unreleased: '1'
           - feature: job-priority-v1
             allow-unreleased: '1'
+          # #4834: by-key instance reads through an upgraded gateway beside
+          # members of a release without fenced survivor reads (#4706), with
+          # the owner stopped, a Raft core stalled or an old observer promoted.
+          - feature: fenced-instance-read-v1
+            allow-unreleased: '1'
           # #4850 (RELEASE.md section 1e2): an event sub-process directly
           # inside an ad-hoc sub-process (#4717, cluster version 27): refused
           # while an old member remains, then deployed, fired and restarted.
