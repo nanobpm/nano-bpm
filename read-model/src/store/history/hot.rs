@@ -662,31 +662,37 @@ pub(super) fn tombstone_descendant(
 }
 
 /// [`tombstone_descendant`] when the deletion of one of `ancestors` came
-/// before. It has the time of that deletion, the first if there were several,
-/// so replicas agree whenever each of them finds the descendant. `now_ms` is
-/// only for a deletion without an entry, as one of another partition.
+/// before. It has the time of the first deletion that reached it, its own
+/// included, so replicas agree whenever each of them finds the descendant. The
+/// versions have the order of the deletions; the times need not, because the
+/// clock may go back. `now_ms` is only for a deletion without an entry, as one
+/// of another partition.
 pub(super) fn tombstone_found_later(
     conn: &Connection,
     key: Key,
     ancestors: &[Key],
     now_ms: u64,
 ) -> rusqlite::Result<bool> {
-    let mut stmt =
-        conn.prepare_cached("SELECT deleted_at_ms FROM deleted_process_instances WHERE key = ?1")?;
-    let mut first: Option<i64> = None;
-    for a in ancestors {
-        let at: Option<i64> = stmt.query_row([*a as i64], |r| r.get(0)).optional()?;
-        first = first.into_iter().chain(at).min();
+    let mut stmt = conn.prepare_cached(
+        "SELECT t.version, d.deleted_at_ms FROM split_tombstones t \
+         JOIN deleted_process_instances d USING (key) WHERE t.key = ?1 AND t.revoked = 0",
+    )?;
+    let mut first: Option<(i64, i64)> = None;
+    for k in std::iter::once(&key).chain(ancestors) {
+        let deletion = stmt
+            .query_row([*k as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        first = first.into_iter().chain(deletion).min();
     }
-    if let Some(at) = first {
+    if let Some((_, at)) = first {
         // Its own deletion may have come in between.
         conn.prepare_cached(
             "UPDATE deleted_process_instances SET deleted_at_ms = ?2 \
-             WHERE key = ?1 AND deleted_at_ms > ?2",
+             WHERE key = ?1 AND deleted_at_ms <> ?2",
         )?
         .execute([key as i64, at])?;
     }
-    tombstone_descendant(conn, key, first.map_or(now_ms, |at| at.max(0) as u64))
+    tombstone_descendant(conn, key, first.map_or(now_ms, |(_, at)| at.max(0) as u64))
 }
 
 /// The log creates `key` at a position it never had before in this lineage.

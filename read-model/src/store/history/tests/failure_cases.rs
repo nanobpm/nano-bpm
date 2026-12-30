@@ -716,22 +716,24 @@ fn a_replayed_descendant_has_the_time_of_the_deletion_that_reached_it() {
     assert_eq!(deletions(rig.store()), want);
 }
 
+/// Without an archive nothing is reclaimed.
+fn bind_archive(rig: &Rig) {
+    let store = rig.store();
+    assert!(
+        store
+            .bind_instance_history_deletion_coverage_archive(1)
+            .unwrap()
+    );
+}
+
 /// The descendants still to be named take their time from the entry of the
 /// deletion, so that entry is not reclaimed before them.
 #[test]
 fn a_deletion_that_waits_for_a_file_is_not_reclaimed() {
-    let bind = |rig: &Rig| {
-        let store = rig.store();
-        assert!(
-            store
-                .bind_instance_history_deletion_coverage_archive(1)
-                .unwrap()
-        );
-    };
     let mut rig = moved_tree();
     let hidden = hide_files_of(&mut rig, &[3]);
     rig.open().unwrap();
-    bind(&rig);
+    bind_archive(&rig);
     push_at(&mut rig, deleted(1), 2_000);
     let reclaim = |rig: &Rig| {
         rig.store()
@@ -741,9 +743,72 @@ fn a_deletion_that_waits_for_a_file_is_not_reclaimed() {
     let _ = rig.store().move_completed();
     assert_eq!(reclaim(&rig), 0);
     restore_files(&mut rig, hidden);
-    bind(&rig);
+    bind_archive(&rig);
     rig.drain();
     let want = [(1, 2_000), (2, 2_000), (3, 2_000)];
     assert_eq!(deletions(rig.store()), want);
     assert_eq!(reclaim(&rig), 3);
+}
+
+/// The clock may go back between two deletions. The first one that reached an
+/// instance still gives it its time, wherever the mover was by then.
+#[test]
+fn the_first_deletion_gives_the_time_also_when_the_clock_went_back() {
+    let start = moved_tree();
+    for (first, second, want) in [
+        (2, 1, [(1, 2_000), (2, 3_000), (3, 3_000)]),
+        (3, 1, [(1, 2_000), (2, 2_000), (3, 3_000)]),
+        (1, 2, [(1, 3_000), (2, 3_000), (3, 3_000)]),
+    ] {
+        for missing in [&[][..], &[2], &[3], &[2, 3], &[1, 2, 3]] {
+            for moved_between in [false, true] {
+                let context = format!(
+                    "{first} before {second}, without the files of {missing:?}, \
+                     mover between: {moved_between}"
+                );
+                let mut rig = start.fork_closed();
+                let hidden = hide_files_of(&mut rig, missing);
+                rig.open().unwrap();
+                push_at(&mut rig, deleted(first), 3_000);
+                if moved_between {
+                    // Fails when a file is missing.
+                    let _ = rig.store().move_completed();
+                }
+                push_at(&mut rig, deleted(second), 2_000);
+                restore_files(&mut rig, hidden);
+                rig.drain();
+                assert_eq!(deletions(rig.store()), want, "{context}");
+            }
+        }
+    }
+}
+
+/// A deletion that comes in while the entries are being reclaimed, already as
+/// old as those, and that waits for a file.
+#[test]
+fn a_deletion_during_the_reclaim_that_waits_for_a_file_is_not_reclaimed() {
+    let mut rig = moved_tree();
+    let hidden = hide_files_of(&mut rig, &[3]);
+    rig.open().unwrap();
+    bind_archive(&rig);
+    let store = Arc::downgrade(rig.store());
+    let mut done = false;
+    rig.on_step(move |name| {
+        if name == "tombstones may be reclaimed, not read" && !std::mem::replace(&mut done, true) {
+            let store = store.upgrade().unwrap();
+            store.export_at_time(None, &[&deleted(1)], 2_000).unwrap();
+        }
+    });
+    let reclaimed = rig
+        .store()
+        .prune_instance_history_tombstones(0, |_| false)
+        .unwrap();
+    rig.no_hook();
+    rig.log.push(deleted(1));
+    assert_eq!(deletions(rig.store()), [(1, 2_000), (2, 2_000)]);
+    assert_eq!(reclaimed, 0);
+    restore_files(&mut rig, hidden);
+    rig.drain();
+    let want = [(1, 2_000), (2, 2_000), (3, 2_000)];
+    assert_eq!(deletions(rig.store()), want);
 }
