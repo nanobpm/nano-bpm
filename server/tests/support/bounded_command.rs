@@ -75,13 +75,8 @@ impl Captured {
 
 /// `command`'s output once it exited and closed its pipes. After `budget` the
 /// error names it, what it still did and what it printed. In every case its
-/// whole process group is killed before this returns.
-pub fn output_within(command: &mut Command, budget: Duration) -> Result<Output, String> {
-    output_watched(command, budget, |_| {})
-}
-
-/// [`output_within`] that also passes each line of stdout to `on_line` soon
-/// after the command printed it.
+/// whole process group is killed before this returns. Each line of stdout is
+/// passed to `on_line` soon after the command printed it.
 pub fn output_watched(
     command: &mut Command,
     budget: Duration,
@@ -175,7 +170,7 @@ mod tests {
     #[test]
     fn a_command_that_hangs_is_reported_with_its_output() {
         let script = "echo step-one; echo warned >&2; exec sleep 600";
-        let why = output_within(&mut sh(script), Duration::from_secs(2)).unwrap_err();
+        let why = output_watched(&mut sh(script), Duration::from_secs(2), |_| {}).unwrap_err();
         for part in ["exec sleep 600", "still ran", "step-one\n", "warned\n"] {
             assert!(why.contains(part), "no {part:?} in: {why}");
         }
@@ -216,7 +211,7 @@ mod tests {
     fn output_held_open_after_the_exit_is_reported() {
         let mut command = sh("sleep 600 & echo pid=$!; echo gone");
         let started = Instant::now();
-        let why = output_within(&mut command, Duration::from_secs(2)).unwrap_err();
+        let why = output_watched(&mut command, Duration::from_secs(2), |_| {}).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(15));
         assert!(why.contains("holds its output open"), "{why}");
         assert!(why.contains("gone\n"), "{why}");
