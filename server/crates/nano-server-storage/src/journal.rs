@@ -14881,8 +14881,18 @@ mod tests {
         // upwards without bound.
         use nanobpmn_engine_core::Value;
 
-        const CAP: usize = 40_000;
+        // #4754: a debug build spends nearly all of this test applying creates,
+        // so its cost is ENTRIES * BATCH; 40 entries ran into nextest's 180 s
+        // limit. The smallest cap whose cap/8 window is not below the
+        // SPILL_CHECK_INTERVAL floor needs the fewest entries.
+        const CAP: usize = 2048;
         const BATCH: usize = super::SPILL_SHED_CHUNK + 1024;
+        const ENTRIES: usize = 8;
+        const _: () = assert!(CAP / 8 >= super::SPILL_CHECK_INTERVAL as usize);
+        // Enough entries to catch the defect: a fixed-size chunk leaves at least
+        // BATCH - SPILL_SHED_CHUNK more candidates resident per entry, which
+        // must add up to more than the bound asserted below.
+        const _: () = assert!(ENTRIES * (BATCH - super::SPILL_SHED_CHUNK) > CAP + BATCH);
         let mut journal = Journal::in_memory();
         let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
         journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
@@ -14892,7 +14902,7 @@ mod tests {
         let mut vars = std::collections::BTreeMap::new();
         vars.insert("data".to_string(), Value::Str("payload".to_string()));
         let mut peak = 0usize;
-        for index in 1..=40u64 {
+        for index in 1..=ENTRIES as u64 {
             journal.begin_raft_entry();
             for _ in 0..BATCH {
                 let _ = journal
@@ -14905,6 +14915,14 @@ mod tests {
         assert!(
             peak <= CAP + BATCH,
             "{peak} resident spill candidates over a {CAP} cap plus one {BATCH}-create entry"
+        );
+        // Only a resumed chunk checks without a precise scan, and only a resumed
+        // chunk can ratchet: without one the bound above is vacuous.
+        let checks = journal.spill_shed_check_count();
+        let scans = journal.spill_scan_count();
+        assert!(
+            checks > scans,
+            "{checks} shed checks vs {scans} precise scans: no chunk was resumed"
         );
     }
 
