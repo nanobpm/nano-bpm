@@ -4939,6 +4939,127 @@ async fn a_durable_boot_starts_no_core_while_an_adoption_is_pending() {
     shutdown_cluster(std::slice::from_ref(&node), Vec::new()).await;
 }
 
+/// The served observer cluster with only voter 1 booting, held at its settle
+/// barrier: its cores are hosted and no group is formed. Healing node 0
+/// (`peers.heal_node`) ends the barrier. Returns voter 1's owned partition and
+/// its core, too.
+async fn voter_at_the_settle_barrier(
+    mode: ReplicationMode,
+) -> (
+    Vec<ServerImpl>,
+    Vec<tokio::task::JoinHandle<()>>,
+    tokio::task::JoinHandle<()>,
+    u64,
+    Arc<crate::raft::RaftPartition>,
+) {
+    let (nodes, _peers, handles) = serve_observer_cluster(mode).await;
+    let node = nodes[1].clone();
+    let p = node.engine.topology().local_partitions()[0];
+    node.peers.fail_node(0).await;
+    let booting = node.clone();
+    let boot = tokio::spawn(async move { booting.raft_bootstrap().await });
+    assert!(
+        eventually(|| (0..3).all(|q| node.raft_registry().get(q).is_some())).await,
+        "every member is hosted before the barrier"
+    );
+    let owned = node.raft_registry().get(p).expect("hosted");
+    assert_eq!(voters_of(&node, p), Vec::<u64>::new(), "not formed yet");
+    (nodes, handles, boot, p, owned)
+}
+
+/// Waits until `waiters` tasks queue on `p`'s rebuild lock, which the caller
+/// holds. Each of them, the caller's guard, the map and this probe own one
+/// reference to the lock.
+async fn queued_on_rebuild_lock(node: &ServerImpl, p: u64, waiters: usize) -> bool {
+    eventually(|| Arc::strong_count(&node.partition_rebuild_lock(p)) == waiters + 3).await
+}
+
+/// #4279: the owner acknowledges an observer's promotion while its boot waits
+/// at the settle barrier, after boot read the adoption record. Boot must not
+/// then form the original group on the receiver that adoption installed: in
+/// leader-durable mode it would lead alongside the promoted observer.
+///
+/// `racing`: the adoption is still queued on the rebuild lock when the barrier
+/// ends, so only a check made under that lock sees it. Red before the fix:
+/// boot formed the group without the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_adoption_during_the_settle_barrier_never_forms_the_original_group() {
+    let promoted = u64::from(OBSERVER);
+    for (mode, racing) in [
+        (ReplicationMode::LeaderDurable, false),
+        (ReplicationMode::LeaderDurable, true),
+        (ReplicationMode::Quorum, false),
+        (ReplicationMode::Quorum, true),
+    ] {
+        let case = format!("{mode:?}, racing {racing}");
+        let (nodes, handles, boot, p, old) = voter_at_the_settle_barrier(mode).await;
+        let node = &nodes[1];
+        if racing {
+            let guard = node.partition_rebuild_lock(p).lock_owned().await;
+            let adopting = node.clone();
+            let adoption =
+                tokio::spawn(async move { adopting.handle_promotion(p, 99, promoted).await });
+            assert!(queued_on_rebuild_lock(node, p, 1).await, "{case}");
+            node.peers.heal_node(0).await;
+            let waits = queued_on_rebuild_lock(node, p, 2).await;
+            assert_eq!(
+                voters_of(node, p),
+                Vec::<u64>::new(),
+                "the group was formed outside the rebuild lock ({case})"
+            );
+            assert!(waits, "forming waits for the rebuild lock ({case})");
+            drop(guard);
+            assert!(adoption.await.expect("adopts"), "acknowledged ({case})");
+        } else {
+            assert!(node.handle_promotion(p, 99, promoted).await, "{case}");
+            node.peers.heal_node(0).await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(90), boot)
+            .await
+            .expect("boots")
+            .expect("boot does not panic");
+
+        let receiver = node.raft_registry().get(p).expect("receiver");
+        assert!(!Arc::ptr_eq(&receiver, &old), "{case}");
+        assert!(!receiver.is_shutdown(), "{case}");
+        assert!(
+            !receiver.raft.is_initialized().await.expect("running"),
+            "the adopted receiver was initialised with the original voters ({case})"
+        );
+        assert_eq!(leader_view(node, p), None, "{case}");
+        shutdown_cluster(&nodes, handles).await;
+    }
+}
+
+/// #4279: a core that stopped before its group was formed is replaced by
+/// shutdown recovery. Boot must neither retry the dead core for ever nor form
+/// the group on the replacement, which recovery may have built as an empty
+/// receiver of a peer's group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn boot_does_not_form_a_group_on_a_replaced_core() {
+    let (nodes, handles, boot, p, old) =
+        voter_at_the_settle_barrier(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    old.raft.shutdown().await.expect("stops");
+    let guard = node.partition_rebuild_lock(p).lock_owned().await;
+    node.peers.heal_node(0).await;
+    assert!(queued_on_rebuild_lock(node, p, 1).await, "boot is forming");
+    // The lock is fair: boot selects the stopped core before recovery runs.
+    let recovering = node.clone();
+    let recovery = tokio::spawn(async move { recovering.recover_shutdown_partition(p).await });
+    assert!(queued_on_rebuild_lock(node, p, 2).await, "recovery queues");
+    drop(guard);
+    assert!(recovery.await.expect("recovers"), "the core is replaced");
+    tokio::time::timeout(std::time::Duration::from_secs(60), boot)
+        .await
+        .expect("boot does not wait for a core that is gone")
+        .expect("boot does not panic");
+    let replacement = node.raft_registry().get(p).expect("replacement");
+    assert!(!Arc::ptr_eq(&replacement, &old));
+    assert!(!replacement.raft.is_initialized().await.expect("running"));
+    shutdown_cluster(&nodes, handles).await;
+}
+
 /// Voter 1 of the observer cluster before its Raft bootstrap: it hosts no core.
 fn unbooted_voter() -> ServerImpl {
     let topology = cluster::Topology::genesis(cluster::ClusterSettings {
