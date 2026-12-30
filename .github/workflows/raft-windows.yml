@@ -103,6 +103,11 @@ jobs:
             seglog::tests::recovery_falls_back_to_the_preserved_multi_checkpoint_unless_the_floor_forbids_it
             seglog::tests::repeated_dir_sync_failures_do_not_accumulate_checkpoints
             seglog::tests::an_overwrite_then_an_advance_keep_at_most_two_checkpoints
+            seglog::tests::recover_reports_the_os_cause_for_an_unreadable_snapshot
+            seglog::tests::load_multi_snapshot_reports_the_os_cause_for_an_unreadable_file
+            seglog::tests::a_failed_checkpoint_read_is_reported_and_changes_nothing
+            seglog::tests::a_failed_boundary_read_is_reported
+            seglog::tests::a_hole_in_the_shared_journal_is_never_skipped
             snapstream::tests::an_unidentifiable_staging_file_is_removed_before_it_has_a_body
             marker_files::tests::a_member_directory_needs_a_proven_directory_sync
             marker_files::tests::the_directory_barrier_is_never_skipped

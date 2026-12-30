@@ -804,7 +804,7 @@ fn stopped_child_is_not_reported_exited() {
     let mut cmd = Command::new("sleep");
     cmd.arg("30");
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut guard = server_guard::ServerGuard::new(cmd.spawn().unwrap());
+    let guard = server_guard::ServerGuard::new(cmd.spawn().unwrap());
     let pid = libc::pid_t::try_from(guard.id()).unwrap();
     // SAFETY: the guard has not reaped the child, so `pid` is still ours.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);

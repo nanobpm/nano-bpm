@@ -832,6 +832,7 @@ impl Engine {
                 instance_key,
                 element_instance_key,
                 element_id: element_id.clone(),
+                ended_at: 0,
             },
         ]);
         events.extend(self.cancel_boundary_timers_on(element_instance_key));

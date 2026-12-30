@@ -70,7 +70,10 @@ async fn seeded() -> ServerImpl {
         });
         match k % 5 {
             0 => events.push(Event::ProcessInstanceCompleted { instance_key: k }),
-            1 => events.push(Event::ProcessInstanceTerminated { instance_key: k }),
+            1 => events.push(Event::ProcessInstanceTerminated {
+                instance_key: k,
+                terminated_at: 0,
+            }),
             2 => events.push(Event::ProcessInstanceSuspended {
                 instance_key: k,
                 at: 1_700_000_900_000,
@@ -877,7 +880,10 @@ async fn definition_and_state_searches_do_not_scale_with_other_states() {
             let state = if k > others { state } else { other };
             match state {
                 "COMPLETED" => events.push(Event::ProcessInstanceCompleted { instance_key: k }),
-                "TERMINATED" => events.push(Event::ProcessInstanceTerminated { instance_key: k }),
+                "TERMINATED" => events.push(Event::ProcessInstanceTerminated {
+                    instance_key: k,
+                    terminated_at: 0,
+                }),
                 "SUSPENDED" => events.push(Event::ProcessInstanceSuspended {
                     instance_key: k,
                     at: 1,

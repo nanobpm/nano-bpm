@@ -1021,7 +1021,13 @@ impl Engine {
             .map(|i| i.active.is_empty())
             .unwrap_or(true);
         if drained && !any_activation && terminated_any {
-            self.emit(log, Event::ProcessInstanceTerminated { instance_key });
+            self.emit(
+                log,
+                Event::ProcessInstanceTerminated {
+                    instance_key,
+                    terminated_at: 0,
+                },
+            );
         }
     }
 
@@ -1051,6 +1057,7 @@ impl Engine {
                 element_id: element_id.clone(),
                 scope: parent,
                 race: None,
+                started_at: 0,
             },
             Event::ElementActivated {
                 instance_key,
@@ -1201,6 +1208,7 @@ impl Engine {
                 element_id: element_id.clone(),
                 scope,
                 race: None,
+                started_at: 0,
             },
         );
         // A multi-instance body becomes ACTIVATED in its fan-out

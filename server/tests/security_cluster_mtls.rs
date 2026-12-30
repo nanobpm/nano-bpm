@@ -295,7 +295,7 @@ fn dropping_the_guard_leaves_no_server_process_running() {
 #[test]
 fn cluster_mtls_enabled_without_files_refuses_startup() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut gw, _) = boot(dir.path(), Some("[cluster.mtls]\nenabled = true\n".into()));
+    let (gw, _) = boot(dir.path(), Some("[cluster.mtls]\nenabled = true\n".into()));
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = gw.exited() {

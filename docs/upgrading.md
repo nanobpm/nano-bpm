@@ -29,6 +29,7 @@ file. Add a new page there and link it here, newest first.
 
 - [Observer: finish a crashed promotion before going back to the older release (#4775)](upgrading/observer-promotion-crash-rollback.md)
 - [`leader-durable`: a former leader can wait for the leader's upgrade (#4880)](upgrading/leader-durable-hand-off-rejoin.md)
+- [Element instance `startDate` and `endDate` come from the log (#4906)](upgrading/element-instance-dates.md)
 - [Ad-hoc sub-processes run their `end` listeners when they cancel remaining instances (#4853)](upgrading/adhoc-cancelled-end-listeners.md)
 - [Listener jobs can no longer throw a BPMN error (#4839)](upgrading/listener-job-errors.md)
 - [Cluster version 27: event sub-processes directly inside an ad-hoc sub-process (#4717)](upgrading/cluster-version-27.md)
