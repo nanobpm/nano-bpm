@@ -432,7 +432,7 @@ published_binary() {
 # Downloads URL to FILE, which is left absent on a failure.
 fetch_published() {
   rm -f "$2"
-  if ! curl -fsSL --connect-timeout 30 --retry 3 -o "$2.part" "$1"; then
+  if ! curl -fsSL --connect-timeout 30 --retry 5 --retry-all-errors --retry-delay 5 -o "$2.part" "$1"; then
     rm -f "$2.part"
     echo "::error::could not download $1; not building from source instead. A release that was just tagged may still be publishing its binaries (publish-c8ctl-binaries.yml)" >&2
     exit 1
