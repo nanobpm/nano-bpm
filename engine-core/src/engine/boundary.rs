@@ -2961,6 +2961,7 @@ pub(crate) fn termination_events(
             instance_key,
             element_instance_key,
             element_id,
+            ended_at: 0,
         },
     ]
 }

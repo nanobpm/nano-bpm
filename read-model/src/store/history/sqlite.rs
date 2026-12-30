@@ -106,7 +106,8 @@ pub(super) fn durable() -> &'static str {
 
 /// The unit tests stop the process's work, not the machine, so they need no
 /// disk sync, and the exhaustive ones would take an hour with it. Those inside
-/// [`with_production_sync`] get what production uses.
+/// [`with_production_sync`] get what production uses. Power loss is tested with
+/// the production setting, by `history_power_loss_tests` in `nano-server-storage`.
 #[cfg(test)]
 pub(super) fn durable() -> &'static str {
     if SYNC_AS_IN_PRODUCTION.get() {
@@ -138,10 +139,7 @@ pub(super) fn with_production_sync<T>(body: impl FnOnce() -> T) -> T {
 /// Makes the content of the file at `path` durable. The handle may write:
 /// Windows refuses to flush through one that only reads.
 pub(super) fn sync_file(path: &Path) -> std::io::Result<()> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)?
-        .sync_all()
+    crate::dir_sync::sync_file(&std::fs::OpenOptions::new().write(true).open(path)?)
 }
 
 /// Makes a file created, renamed or deleted at `path` durable. Fails where the

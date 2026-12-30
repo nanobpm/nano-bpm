@@ -96,7 +96,7 @@ fn identity(event: &Event) -> (bool, Key) {
     match event {
         Event::ProcessInstanceCreated { instance_key, .. } => (false, *instance_key),
         Event::ProcessInstanceCompleted { instance_key }
-        | Event::ProcessInstanceTerminated { instance_key } => (true, *instance_key),
+        | Event::ProcessInstanceTerminated { instance_key, .. } => (true, *instance_key),
         other => panic!("unexpected event {other:?}"),
     }
 }
@@ -125,7 +125,10 @@ fn journal(len: usize, rng: &mut Rng) -> Vec<Event> {
             if rng.below(2) == 0 {
                 out.push(Event::ProcessInstanceCompleted { instance_key: k });
             } else {
-                out.push(Event::ProcessInstanceTerminated { instance_key: k });
+                out.push(Event::ProcessInstanceTerminated {
+                    instance_key: k,
+                    terminated_at: 0,
+                });
             }
         }
     }

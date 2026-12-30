@@ -4995,10 +4995,22 @@ impl ServerImpl {
                 .await
                 .map_err(|e| (500u16, format!("raft dispatch failed: {e}"))),
         )?;
-        part.observe_leader_commit(leader_commit, &resp);
         if is_snapshot {
             let _required = self.required_cluster_features().await;
         }
+        // #4312: admitted before the member was suspended, answered after: the
+        // abandoned lineage's leader must not count this acknowledgement. This
+        // is the LAST await-free step before the answer: any await after it
+        // (e.g. the snapshot feature sync above, which can block on another
+        // partition's engine probe) would reopen the window. Guarded by
+        // `the_suspension_gate_is_the_last_step_before_a_raft_answer`.
+        if part.is_suspended() {
+            return Err((
+                500u16,
+                format!("partition {partition}: this member's lineage is abandoned (#4312)"),
+            ));
+        }
+        part.observe_leader_commit(leader_commit, &resp);
         serde_json::to_value(resp).map_err(|e| (500u16, format!("encode raft response: {e}")))
     }
 }
@@ -11643,71 +11655,6 @@ impl ServerImpl {
         }
     }
 
-    pub(crate) async fn resolve_incident_impl(
-        &self,
-        path_params: &models::ResolveIncidentPathParams,
-        body: &Option<models::IncidentResolutionRequest>,
-    ) -> Result<apis::incident::ResolveIncidentResponse, ()> {
-        use apis::incident::ResolveIncidentResponse as Resp;
-
-        let incident_key: u64 = match path_params.incident_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheIncidentWithTheIncidentKeyIsNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "Incident key '{}' is not a valid key.",
-                            path_params.incident_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        let operation_reference = body.as_ref().and_then(|b| b.operation_reference);
-
-        Ok(
-            match self
-                .resolve_incident_core(incident_key, operation_reference)
-                .await
-            {
-                ResolveIncidentOutcome::Resolved => Resp::Status204_TheIncidentIsMarkedAsResolved,
-                ResolveIncidentOutcome::NotFound(detail) => {
-                    Resp::Status404_TheIncidentWithTheIncidentKeyIsNotFound(rejection(
-                        ProblemKind::NotFound,
-                        detail,
-                    ))
-                }
-                ResolveIncidentOutcome::NotResolvable(detail) => {
-                    Resp::Status409_TheIncidentCannotBeResolvedDueToAnInvalidState(rejection(
-                        ProblemKind::InvalidState,
-                        detail,
-                    ))
-                }
-                ResolveIncidentOutcome::Unavailable(detail) => {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                        ProblemKind::Unavailable,
-                        detail,
-                    ))
-                }
-                ResolveIncidentOutcome::Forbidden(detail) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                        ProblemKind::Forbidden,
-                        detail,
-                    ))
-                }
-                ResolveIncidentOutcome::Internal(detail) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Internal error",
-                        500,
-                        detail,
-                    ))
-                }
-            },
-        )
-    }
-
     /// `PUT /v2/element-instances/{elementInstanceKey}/variables` — merge
     /// variables into a scope so an operator can correct the data behind an
     /// incident before resolving it. The path key addresses the target scope:
@@ -11839,22 +11786,17 @@ impl ServerImpl {
         }
         match result {
             Some(instance) if !visible.admits(&instance.process_id) => Ok(forbidden()),
-            // #4502: an ACTIVE row the hosted Raft member does not confirm may
-            // lag a completion a survivor already served: unavailable, not stale.
-            Some(instance)
-                if instance.state == ProcessInstanceState::Active
-                    && !self.owner_active_row_current(key).await =>
-            {
-                Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                        ProblemKind::Unavailable,
-                        format!(
-                            "process instance {key}: this node's read model is catching up \
+            // #4502, #4919: a live row the hosted Raft member does not confirm
+            // may lag a change a survivor already served: unavailable, not stale.
+            Some(instance) if !self.owner_row_current(key, instance.state).await => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                    ProblemKind::Unavailable,
+                    format!(
+                        "process instance {key}: this node's read model is catching up \
                              with its partition; retry"
-                        ),
-                    )),
-                )
-            }
+                    ),
+                )),
+            ),
             Some(instance) => Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
                 process_instance_result(
                     &instance,
@@ -13632,6 +13574,7 @@ impl ServerImpl {
             indeterminate: Default::default(),
             rejected: None,
             late: Vec::new(),
+            peer_owned: Default::default(),
         };
         fanout.absorb_local(local);
         if self.peers.has_peers() {
@@ -15568,22 +15511,30 @@ impl ServerImpl {
     /// Peer-side of query forwarding: answers a GET-by-key read for a key this
     /// node owns from its local read model. Returns `(200, entity-json)` or
     /// `(404, None)` (or `(500, None)` on a serialization error). The gateway
-    /// reconstructs the typed REST response from the status + body.
+    /// reconstructs the typed REST response from the status + body. `state`
+    /// receives the state of the instance row an instance read answered from:
+    /// the body names it as REST does, where a cancelling instance is already
+    /// TERMINATED.
     pub(crate) fn read_by_key_local(
         &self,
         kind: crate::falcon::ReadKind,
         key: u64,
+        state: &mut Option<ProcessInstanceState>,
     ) -> (u16, Option<serde_json::Value>) {
         use crate::falcon::ReadKind;
         let body = match kind {
             ReadKind::ProcessInstance => self.store.process_instance(key).map(|x| {
+                *state = Some(x.state);
                 serde_json::to_value(process_instance_result(
                     &x,
                     &readstore::RootResolver::new(|k| self.store.process_instance(k)),
                 ))
             }),
             ReadKind::ProcessInstanceHistory => match self.store.try_process_instance_any(key) {
-                Ok(row) => row.map(|x| Ok(history_state_body(x.state))),
+                Ok(row) => row.map(|x| {
+                    *state = Some(x.state);
+                    Ok(history_state_body(x.state))
+                }),
                 Err(_) => return (500, None),
             },
             ReadKind::Incident => self
@@ -17207,7 +17158,10 @@ impl ServerImpl {
         })
         .await
         .unwrap_or_else(|e| {
-            tracing::error!("signal broadcast task ended: {e}");
+            tracing::error!(
+                signal_name = %body.signal_name,
+                "signal broadcast task ended, so any partition may lack the signal: {e}"
+            );
             SignalBroadcastOutcome {
                 signal_key: None,
                 indeterminate: true,
@@ -17224,10 +17178,6 @@ impl ServerImpl {
                         .to_string(),
                 )));
             }
-            // A partition may have committed under a key it never returned: a
-            // retry could fire an already-delivered boundary again, so report
-            // the unknown outcome without advising one (mirrors the create
-            // path, #1582).
             // A definite refusal applied nothing anywhere (#2609).
             // The engine's authorization refusal (#4084): no typed 403
             // variant, so the FORBIDDEN problem rides the 500 variant and the
@@ -17246,15 +17196,16 @@ impl ServerImpl {
                     detail,
                 )));
             }
+            // A partition may have committed under a key it never returned: a
+            // retry could fire an already-delivered boundary again, so report
+            // the unknown outcome without advising one (mirrors the create
+            // path, #1582).
             SignalBroadcastReply::Unknown => {
                 return Ok(
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                         "Signal outcome unknown",
                         500,
-                        "the signal broadcast's outcome is unknown: a partition may have \
-                         applied it. Do not retry: once that partition's outcome is known, \
-                         the engine delivers the signal to the partitions still missing it"
-                            .to_string(),
+                        signal_broadcast::OUTCOME_UNKNOWN_DETAIL.to_string(),
                     )),
                 );
             }
@@ -17436,72 +17387,6 @@ impl ServerImpl {
                 format!("Audit log with key '{raw}' not found"),
             )),
         })
-    }
-
-    pub(crate) async fn get_incident_impl(
-        &self,
-        path_params: &models::GetIncidentPathParams,
-    ) -> Result<apis::incident::GetIncidentResponse, ()> {
-        use apis::incident::GetIncidentResponse as Resp;
-
-        let key: u64 = match path_params.incident_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheIncidentWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "Incident key '{}' is not a valid key.",
-                            path_params.incident_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        // #2704: a get of an incident the caller cannot read is `403`.
-        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
-        let forbidden = || Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden());
-        let result = self.store.incident(key);
-        if result.is_none()
-            && let Some(node) = self.read_route(key)
-        {
-            let (status, body) = self
-                .forward_get(node, crate::falcon::ReadKind::Incident, key)
-                .await;
-            return Ok(match (status, body) {
-                (200, Some(b)) => match decode_peer_body::<models::IncidentResult>(b) {
-                    Ok(r) if !visible.admits(&r.process_definition_id) => forbidden(),
-                    Ok(r) => Resp::Status200_TheIncidentIsSuccessfullyReturned(r),
-                    Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        problem("Peer error", 500, e.to_string()),
-                    ),
-                },
-                (404, _) => Resp::Status404_TheIncidentWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!("No incident with key {key}."),
-                )),
-                (s, _) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        500,
-                        format!("peer node {node} returned status {s}"),
-                    ))
-                }
-            });
-        }
-        match result {
-            Some(incident) if !visible.admits(&incident.process_definition_id) => Ok(forbidden()),
-            Some(incident) => Ok(Resp::Status200_TheIncidentIsSuccessfullyReturned(
-                incident_result(&incident),
-            )),
-            None => Ok(Resp::Status404_TheIncidentWithTheGivenKeyWasNotFound(
-                rejection(
-                    ProblemKind::NotFound,
-                    format!("No incident with key {key}."),
-                ),
-            )),
-        }
     }
 
     /// `listSecrets` (#3206): every secret name the configured store holds,
@@ -25245,7 +25130,8 @@ impl ServerImpl {
                 if let Some(epoch) = promoted.as_ref().and_then(|m| m.epoch_of(p)) {
                     server
                         .resume_promoted_partition(p, epoch, engine, transport.clone())
-                        .await;
+                        .await
+                        .unwrap_or_else(|e| refuse_to_start(&e));
                     continue;
                 }
                 if let Some(entry) = adopted.get(&p) {
@@ -25321,12 +25207,15 @@ impl ServerImpl {
                 if server.raft_registry().get(p).is_some() {
                     continue;
                 }
+                if server.boot_leaves_unhosted(p, None) {
+                    continue;
+                }
                 let hosted = if owner_legacy {
                     // #2241: replication held until the legacy log is compacted.
                     let Some(dir) = log_dir else {
                         continue;
                     };
-                    host_legacy_partition_owner(
+                    promoted_lineage_server::host_legacy_partition_owner(
                         topology.node_id as u64,
                         p,
                         engine,
@@ -25344,6 +25233,7 @@ impl ServerImpl {
                         log_dir,
                     )
                     .await
+                    .map(crate::raft::HeldPartition::from)
                 };
                 match hosted {
                     Ok(part) => {
@@ -25359,7 +25249,9 @@ impl ServerImpl {
                         {
                             refuse_to_start(&e);
                         }
-                        server.install_member(Arc::new(part));
+                        if !server.publish_booted_or_bar_gc(p, part).await {
+                            continue;
+                        }
                         tracing::info!(
                             "raft: node {} hosting a member for partition {p}",
                             topology.node_id
@@ -25437,6 +25329,9 @@ impl ServerImpl {
                     if server.raft_registry().get(p).is_some() || server.lineage_held(p) {
                         continue;
                     }
+                    if server.boot_leaves_unhosted(p, None) {
+                        continue;
+                    }
                     let Some(engine) = server.engine.local_for_partition(p).cloned() else {
                         continue;
                     };
@@ -25453,6 +25348,7 @@ impl ServerImpl {
                             transport.clone(),
                         )
                         .await
+                        .map(crate::raft::HeldPartition::from)
                     } else {
                         // #2241/#2284: resuming the owner's on-disk lineage takes
                         // the same legacy cutover as the non-deferred loop.
@@ -25463,7 +25359,9 @@ impl ServerImpl {
                     };
                     match hosted {
                         Ok(part) => {
-                            server.install_member(Arc::new(part));
+                            if !server.publish_booted_or_bar_gc(p, part).await {
+                                continue;
+                            }
                             tracing::info!(
                                 "raft: node {} hosting owned partition {p} ({})",
                                 topology.node_id,
@@ -25504,7 +25402,7 @@ impl ServerImpl {
             // forms the group as the SOLE voter and adds the other replicas as
             // learners (below), so a write acks on the leader alone and ships to the
             // learners asynchronously — `acks=1` for the workflow log.
-            for p in topology.replica_partitions() {
+            'form: for p in topology.replica_partitions() {
                 if topology.leader_of(p) != topology.node_id {
                     continue;
                 }
@@ -25515,7 +25413,13 @@ impl ServerImpl {
                 // leadership hand-off (recovery tick) instead of forming a competing
                 // group. Leave the member an uninitialized receiver.
                 // #3704: likewise an adopted lineage never forms the old group.
-                if adopted.contains_key(&p) || led.as_ref().is_some_and(|led| !led.contains(&p)) {
+                // #4312: nor does one adopted, or pending, since boot began.
+                let superseded =
+                    || server.peer_adoption_pending(p) || server.receiver_adopted_for(p).is_some();
+                if adopted.contains_key(&p)
+                    || superseded()
+                    || led.as_ref().is_some_and(|led| !led.contains(&p))
+                {
                     continue;
                 }
                 if handoff_incumbents.contains(&p) {
@@ -25553,6 +25457,11 @@ impl ServerImpl {
                             break;
                         }
                         Err(e) => {
+                            // #4312: an adoption stopped this core; its
+                            // group is never formed.
+                            if superseded() {
+                                continue 'form;
+                            }
                             tracing::warn!("raft: initialize partition {p} failed: {e}; retrying");
                         }
                     }
@@ -29083,6 +28992,18 @@ impl ServerImpl {
         } else {
             raft_log_dir_for(p)
         };
+        // #4312: a resumed log is the OLD lineage, so no core starts on it
+        // while a peer's adoption is pending. The partition stays down, its
+        // files untouched, until a re-announcement records the adoption and
+        // installs the receiver.
+        if log_dir.is_some() && self.peer_adoption_pending(p) {
+            tracing::warn!(
+                partition = p,
+                "raft partition core is stopped and a peer's promotion is pending; not \
+                 resuming the abandoned lineage (#4312)"
+            );
+            return false;
+        }
         // A quorum VOTER with no durable log (an in-memory deployment) has nothing
         // to resume: rebuilding it would hand the group an EMPTY voter — no log,
         // no persisted vote — that can vote twice in a term or help elect a stale
@@ -35201,186 +35122,6 @@ impl ServerImpl {
         Ok(
             Resp::Status200_TheProcessDefinitionInstanceVersionStatisticResult(
                 models::ProcessDefinitionInstanceVersionStatisticsQueryResult::new(page, items),
-            ),
-        )
-    }
-
-    /// Every active incident of an active process instance on EVERY owner
-    /// (#3282): the facts both incident statistics endpoints (#3206)
-    /// aggregate. Fails closed, never a partial total.
-    async fn active_incident_errors(
-        &self,
-    ) -> Result<Vec<instance_collection::IncidentErrorFact>, (u16, String)> {
-        self.statistics_instance_facts(instance_collection::InstanceFactQuery::ActiveIncidentErrors)
-            .await
-    }
-
-    /// `POST /v2/incidents/statistics/process-instances-by-error` (#3206): the
-    /// active process instances with an active incident, grouped by error
-    /// message. `errorHashCode` is the message's Java `String.hashCode`, the
-    /// value Camunda reports.
-    async fn get_process_instance_statistics_by_error_impl(
-        &self,
-        body: &Option<models::IncidentProcessInstanceStatisticsByErrorQuery>,
-    ) -> Result<apis::incident::GetProcessInstanceStatisticsByErrorResponse, ()> {
-        use apis::incident::GetProcessInstanceStatisticsByErrorResponse as Resp;
-        let errors = match self.active_incident_errors().await {
-            Ok(facts) => facts
-                .into_iter()
-                .map(|f| (f.message, f.instance.key))
-                .collect(),
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
-        let mut items: Vec<models::IncidentProcessInstanceStatisticsByErrorResult> =
-            group_incident_errors_by_hash(errors)
-                .into_iter()
-                .map(|(hash, message, count)| {
-                    models::IncidentProcessInstanceStatisticsByErrorResult {
-                        error_hash_code: hash,
-                        error_message: message,
-                        active_instances_with_error_count: count as i64,
-                    }
-                })
-                .collect();
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::IncidentProcessInstanceStatisticsByErrorQuerySortRequest| {
-                (r.field.clone(), r.order)
-            },
-        );
-        query::sort_items(
-            &mut items,
-            &sort,
-            |r, field| match field {
-                "activeInstancesWithErrorCount" => {
-                    query::SortVal::Num(r.active_instances_with_error_count.into())
-                }
-                "errorHashCode" => query::SortVal::Num(r.error_hash_code.into()),
-                "errorMessage" => query::SortVal::Str(r.error_message.clone()),
-                _ => query::SortVal::Str(r.error_message.clone()),
-            },
-            |r| r.error_message.clone(),
-        );
-        let (page, items) = offset_page(items, body.as_ref().and_then(|q| q.page.as_ref()));
-        Ok(
-            Resp::Status200_TheStatisticsAboutProcessInstancesWithIncident(
-                models::IncidentProcessInstanceStatisticsByErrorQueryResult::new(page, items),
-            ),
-        )
-    }
-
-    /// `POST /v2/incidents/statistics/process-instances-by-definition`
-    /// (#3206): the active process instances with an active incident whose
-    /// error hash code is `filter.errorHashCode`, grouped by process definition.
-    async fn get_process_instance_statistics_by_definition_impl(
-        &self,
-        body: &models::IncidentProcessInstanceStatisticsByDefinitionQuery,
-    ) -> Result<apis::incident::GetProcessInstanceStatisticsByDefinitionResponse, ()> {
-        use apis::incident::GetProcessInstanceStatisticsByDefinitionResponse as Resp;
-        let wanted = body.filter.error_hash_code;
-        let mut groups: std::collections::BTreeMap<
-            String,
-            (String, i32, std::collections::BTreeSet<u64>),
-        > = std::collections::BTreeMap::new();
-        let errors = match self.active_incident_errors().await {
-            Ok(facts) => facts,
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
-        for instance_collection::IncidentErrorFact {
-            message,
-            instance: inst,
-            ..
-        } in errors
-        {
-            if java_string_hash(&message) != wanted {
-                continue;
-            }
-            groups
-                .entry(inst.process_definition_key.clone())
-                .or_insert_with(|| {
-                    (
-                        inst.process_definition_id.clone(),
-                        inst.version,
-                        Default::default(),
-                    )
-                })
-                .2
-                .insert(inst.key);
-        }
-        let ids: Vec<String> = groups
-            .values()
-            .map(|(id, _, _)| id.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let catalogue = match self.definition_catalogue(&ids).await {
-            Ok(catalogue) => catalogue,
-            Err(detail) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
-        let mut items: Vec<models::IncidentProcessInstanceStatisticsByDefinitionResult> = groups
-            .into_iter()
-            .map(|(key, (id, version, instances))| {
-                let name = key
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|k| catalogue.name_of(k))
-                    .unwrap_or_else(|| id.clone());
-                models::IncidentProcessInstanceStatisticsByDefinitionResult {
-                    process_definition_id: id,
-                    process_definition_key: models::ProcessDefinitionKey(key),
-                    process_definition_name: name,
-                    process_definition_version: version,
-                    tenant_id: nanobpmn_engine_core::DEFAULT_TENANT.to_string(),
-                    active_instances_with_error_count: instances.len() as i64,
-                }
-            })
-            .collect();
-        let sort = query::sort_keys(
-            body.sort.as_ref(),
-            |r: &models::IncidentProcessInstanceStatisticsByDefinitionQuerySortRequest| {
-                (r.field.clone(), r.order)
-            },
-        );
-        query::sort_items(
-            &mut items,
-            &sort,
-            |r, field| match field {
-                "activeInstancesWithErrorCount" => {
-                    query::SortVal::Num(r.active_instances_with_error_count.into())
-                }
-                "processDefinitionId" => query::SortVal::Str(r.process_definition_id.clone()),
-                "processDefinitionName" => query::SortVal::Str(r.process_definition_name.clone()),
-                "processDefinitionVersion" => {
-                    query::SortVal::Num(r.process_definition_version.into())
-                }
-                "tenantId" => query::SortVal::Str(r.tenant_id.clone()),
-                "processDefinitionKey" => query::key_sort_val(&r.process_definition_key.0),
-                _ => query::key_sort_val(&r.process_definition_key.0),
-            },
-            |r| r.process_definition_key.0.clone(),
-        );
-        let (page, items) = offset_page(items, body.page.as_ref());
-        Ok(
-            Resp::Status200_TheProcessInstanceIncidentStatisticsGroupedByProcessDefinitionAreSuccessfullyReturned(
-                models::IncidentProcessInstanceStatisticsByDefinitionQueryResult::new(page, items),
             ),
         )
     }
@@ -45823,97 +45564,6 @@ enum P0Hosting {
     Fenced,
 }
 
-/// Hosts this node's member of `partition` — which it statically owns — from
-/// its unmarked legacy directory (#2241; every partition since #2284, whose
-/// legacy logs predate deployments reaching them through their own log) with outbound replication HELD, compacts its log to a
-/// freshly built snapshot, and only then releases replication. The legacy log
-/// lacks pre-#2229 deployments, so a resyncing replica must reach the owner's
-/// state through that snapshot, never by replaying the log — and a restored
-/// leader would start replaying it to peers the moment its core runs. Fails
-/// closed: if compaction fails the member is retired and NOT returned, so
-/// partition 0 is not hosted on this node this boot (the next boot retries)
-/// rather than replicating a log that rebuilds replicas without deployments.
-async fn host_legacy_partition_owner(
-    node_id: u64,
-    partition: u64,
-    engine: DeepthiHandle,
-    transport: Arc<dyn crate::raft_net::RaftTransport>,
-    dir: PathBuf,
-    deploy_source: Option<(u64, DeepthiHandle)>,
-) -> anyhow::Result<crate::raft::RaftPartition> {
-    let seed_target = engine.clone();
-    let part = crate::raft::RaftPartition::bootstrap_member_held(
-        node_id,
-        partition,
-        engine,
-        transport,
-        Some(dir.clone()),
-    )
-    .await?;
-    // A legacy SIBLING's definitions reached it out of the log (#2284 round
-    // 6): durably they live only in the node's deployment-copy journal —
-    // partition 0's on its owner, else the node's FIRST owned partition's
-    // (round 8, see [`legacy_deploy_source_partition`]) — and this boot no
-    // longer installs them out of the log. Restore them from that locally
-    // recovered state BEFORE the cutover snapshot, so the snapshot (what
-    // every replica resyncs from) never holds retained instances without the
-    // definitions they resolve. Version-guarded: never regresses newer state.
-    if let Some((source_partition, source)) = deploy_source
-        && source_partition != partition
-    {
-        let events = source
-            .with(|journal| deployment_replication_events(journal))
-            .await;
-        if !events.is_empty()
-            && let Err(e) = seed_target
-                .with(move |journal| journal.install_deployment_if_newer(&events))
-                .await
-        {
-            tracing::error!(error = %e, "deployment install refused: partition fenced (#2447)");
-        }
-    }
-    // Stamp the marker BEFORE replication is released (fail closed): once the
-    // member votes or acks, an unmarked dir would be moved aside on a later
-    // non-owner boot, discarding acknowledged entries and its vote.
-    let compacted = match part.compact_to_applied(30_000).await {
-        Ok(index) => {
-            legacy_owner_snapshot_check(index, crate::raft::durable_snapshot_index(&dir), &dir)
-                .and_then(|index| {
-                    write_deploy_raft_log_marker(&dir)
-                        .map(|()| index)
-                        .map_err(|e| {
-                            anyhow::anyhow!("stamping the deploy-through-Raft-log marker: {e}")
-                        })
-                })
-        }
-        Err(e) => Err(anyhow::anyhow!(e)),
-    };
-    match compacted {
-        Ok(index) => {
-            tracing::info!(
-                "raft: compacted partition {partition}'s legacy log through index {index} so \
-                 replicas resync from the owner's snapshot (#2241, #2284)"
-            );
-            if let Err(e) = part.release_outbound().await {
-                tracing::warn!("raft: releasing partition {partition} replication: {e} (#2241)");
-            }
-            Ok(part)
-        }
-        Err(e) => {
-            if let Err(re) = part.retire().await {
-                tracing::error!(
-                    "raft: retiring partition {partition} after a failed compaction: {re}"
-                );
-            }
-            anyhow::bail!(
-                "could not compact partition {partition}'s legacy log ({e}); not hosting it \
-                 this boot so no replica replays it without its pre-upgrade deployments, \
-                 retried on the next boot (#2241, #2284)"
-            )
-        }
-    }
-}
-
 /// Verifies a legacy owner's compaction left a durable snapshot covering
 /// `compacted_index` (#2241 review). Without it the owner's log is the only
 /// copy of its state, and a resyncing replica would replay a legacy log that
@@ -47351,31 +47001,6 @@ fn offset_page<T>(
     (response, items)
 }
 
-/// Group `(errorMessage, processInstanceKey)` pairs by the message's
-/// [`java_string_hash`] — the `errorHashCode` the contract groups on
-/// (`spec/incidents.yaml`), so colliding messages (`"Aa"` / `"BB"`) form one
-/// row whose count agrees with the by-definition drill-down. Instance keys are
-/// deduplicated per hash; the representative message is the lexicographically
-/// smallest, so the row is deterministic. Returns `(hash, message, count)`.
-fn group_incident_errors_by_hash(errors: Vec<(String, u64)>) -> Vec<(i32, String, usize)> {
-    let mut groups: std::collections::BTreeMap<i32, (String, std::collections::BTreeSet<u64>)> =
-        std::collections::BTreeMap::new();
-    for (message, key) in errors {
-        let hash = java_string_hash(&message);
-        let entry = groups
-            .entry(hash)
-            .or_insert_with(|| (message.clone(), std::collections::BTreeSet::new()));
-        if message < entry.0 {
-            entry.0 = message;
-        }
-        entry.1.insert(key);
-    }
-    groups
-        .into_iter()
-        .map(|(hash, (message, keys))| (hash, message, keys.len()))
-        .collect()
-}
-
 /// Split `keys` into slices no longer than the read model's keyed-pushdown
 /// limit, so every batched read keeps its exact `IN` predicate (#3286).
 fn pushdown_key_chunks(keys: &[u64]) -> std::slice::Chunks<'_, u64> {
@@ -47410,8 +47035,6 @@ fn join_active_incident_errors<T>(
 #[cfg(test)]
 mod incident_error_hash_grouping_tests;
 
-/// Java's `String.hashCode` over UTF-16 code units — the `errorHashCode`
-/// Camunda reports for an incident error message (#3206).
 /// The 500 a statistics endpoint answers when the all-owners collection
 /// (#3282) fails closed.
 fn statistics_unavailable(detail: String) -> models::ProblemDetail {
@@ -47422,11 +47045,6 @@ fn statistics_unavailable(detail: String) -> models::ProblemDetail {
 /// (#3282) fails closed, before any batch exists.
 fn batch_selection_unavailable(detail: String) -> models::ProblemDetail {
     problem("Batch selection unavailable", 500, detail)
-}
-
-fn java_string_hash(s: &str) -> i32 {
-    s.encode_utf16()
-        .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c)))
 }
 
 /// Maps a single-instance suspend/resume outcome onto a batch item outcome

@@ -7,19 +7,30 @@ use nanobpmn_engine_core::ProcessInstanceState as S;
 
 use super::*;
 
+/// Every state in every situation (#4919): an ended row is always served, any
+/// other one only on a caught-up, still installed member whose engine holds
+/// the instance in that same state.
 #[test]
-fn owner_active_row_servable_is_exhaustively_correct() {
-    use EngineInstanceView::{Active, NotActive, Unknown};
-    for row_active in [false, true] {
-        for awaiting in [false, true] {
-            for replaced in [false, true] {
-                for engine in [Active, NotActive, Unknown] {
-                    let want = !row_active || (!awaiting && !replaced && engine == Active);
+fn owner_row_servable_is_exhaustively_correct() {
+    use EngineInstanceView::{Absent, Held, Unknown};
+    let states = [
+        S::Active,
+        S::Suspended,
+        S::Terminating,
+        S::Completed,
+        S::Terminated,
+    ];
+    let engines = states.map(Held).into_iter().chain([Absent, Unknown]);
+    for engine in engines {
+        for row in states {
+            for awaiting in [false, true] {
+                for replaced in [false, true] {
+                    let ended = matches!(row, S::Completed | S::Terminated);
+                    let want = ended || (!awaiting && !replaced && engine == Held(row));
                     assert_eq!(
-                        owner_active_row_servable(row_active, awaiting, replaced, engine),
+                        owner_row_servable(row, awaiting, replaced, engine),
                         want,
-                        "row_active={row_active} awaiting={awaiting} replaced={replaced} \
-                         engine={engine:?}"
+                        "row={row:?} awaiting={awaiting} replaced={replaced} engine={engine:?}"
                     );
                 }
             }
@@ -292,7 +303,7 @@ async fn member_rebuilt_after_the_read_barrier_serves_no_active_row() {
         .expect("the barrier passes");
     assert!(
         server
-            .fenced_member_runs_instance(0, &fenced, running, None)
+            .fenced_member_confirms_row(0, &fenced, running, S::Active, None)
             .await,
         "an undisturbed member confirms the row"
     );
@@ -307,7 +318,7 @@ async fn member_rebuilt_after_the_read_barrier_serves_no_active_row() {
     assert!(!fenced.awaiting_leader_state());
     assert!(
         !server
-            .fenced_member_runs_instance(0, &fenced, running, None)
+            .fenced_member_confirms_row(0, &fenced, running, S::Active, None)
             .await,
         "a replaced member confirms nothing"
     );
@@ -318,7 +329,7 @@ async fn member_rebuilt_after_the_read_barrier_serves_no_active_row() {
     drop(fenced.retire().await.expect("the member retires"));
     assert!(
         !server
-            .fenced_member_runs_instance(0, &fenced, running, None)
+            .fenced_member_confirms_row(0, &fenced, running, S::Active, None)
             .await,
         "a retired member confirms nothing"
     );
@@ -398,5 +409,143 @@ async fn successor_installed_after_the_fence_serves_no_replica_row() {
                 .is_none(),
             "a successor's row is never served on the predecessor's fence"
         );
+    }
+}
+
+/// #4919: an owner whose read model lags the resumption of suspended
+/// instances. `S` is suspended in the engine too; `R` was resumed,
+/// and `C` resumed and cancelled, after the suspension its row still shows.
+async fn owner_behind_suspended_rows() -> (ServerImpl, u64, [u64; 2]) {
+    let (server, suspended, _done) = owner_mid_backlog().await;
+    let create = async || {
+        server
+            .create_for_stream(
+                Some("waiting".into()),
+                None,
+                std::collections::BTreeMap::new(),
+            )
+            .await
+            .expect("create the instance")
+            .0
+    };
+    let (resumed, cancelled) = (create().await, create().await);
+    for key in [suspended, resumed, cancelled] {
+        assert!(matches!(
+            server.suspend_instance_core(key, None).await,
+            TransitionInstanceOutcome::Ok
+        ));
+    }
+    // Only an ACTIVE instance can be cancelled, so `C` is resumed first.
+    for key in [resumed, cancelled] {
+        assert!(matches!(
+            server.resume_instance_core(key, None).await,
+            TransitionInstanceOutcome::Ok
+        ));
+    }
+    assert!(matches!(
+        server.cancel_instance_core(cancelled, None).await,
+        CancelInstanceOutcome::Canceled
+    ));
+    let row = |k| server.store.process_instance(k).map(|r| r.state);
+    eventually("every command projects", || {
+        row(suspended) == Some(S::Suspended)
+            && row(resumed) == Some(S::Active)
+            && row(cancelled) == Some(S::Terminated)
+    })
+    .await;
+    let shard = &server.store.shards()[0].1;
+    shard.reset().expect("reset the shard");
+    for key in [suspended, resumed, cancelled] {
+        shard
+            .export(&[
+                &created(key, "waiting"),
+                &Event::ProcessInstanceSuspended {
+                    instance_key: key,
+                    at: 1_700_000_000_001,
+                },
+            ])
+            .expect("project the suspension");
+        assert_eq!(row(key), Some(S::Suspended));
+    }
+    (server, suspended, [resumed, cancelled])
+}
+
+/// #4919: a SUSPENDED row is confirmed like an ACTIVE one. A row behind a
+/// resumption or a cancellation is unavailable; a current one is served.
+#[tokio::test]
+async fn caught_up_owner_never_serves_a_suspended_row_its_engine_left() {
+    use apis::process_instance::GetProcessInstanceResponse as Resp;
+
+    use crate::falcon::ReadKind;
+
+    let (server, suspended, stale) = owner_behind_suspended_rows().await;
+    let engine = server.engine_handle_for(0).expect("partition 0 engine");
+    let part = crate::raft::RaftPartition::bootstrap_single(0, 0, "n0".into(), engine)
+        .await
+        .expect("single-voter group");
+    server.raft_registry().insert(Arc::new(part));
+    let part = server.raft_registry().get(0).expect("registered");
+    eventually("the member catches up", || !part.awaiting_leader_state()).await;
+
+    let kinds = [ReadKind::ProcessInstance, ReadKind::ProcessInstanceHistory];
+    for kind in kinds {
+        for key in stale {
+            assert_eq!(
+                server.read_by_key_owner(kind, key).await,
+                (503, None),
+                "{kind:?}: a row behind its engine is never served"
+            );
+        }
+        let (status, body) = server.read_by_key_owner(kind, suspended).await;
+        assert_eq!(
+            (status, state_of(&body)),
+            (200, Some("SUSPENDED")),
+            "{kind:?}"
+        );
+    }
+    for key in stale {
+        match get(&server, key).await {
+            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) => {
+                assert_eq!(p.status, 503, "{p:?}");
+            }
+            other => panic!("a row behind its engine is never served: {other:?}"),
+        }
+    }
+    match get(&server, suspended).await {
+        Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(r) => {
+            assert_eq!(r.state, models::ProcessInstanceStateEnum::Suspended);
+        }
+        other => panic!("the suspended instance is served: {other:?}"),
+    }
+
+    // `TERMINATING` reads as TERMINATED over REST, but it has not ended either:
+    // a row seeded from a snapshot in that state is behind the engine that has
+    // since finished the cancellation.
+    let cancelled = stale[0];
+    let engine = server.engine_handle_for(0).expect("partition 0 engine");
+    let mut snapshot = engine.with(|j| j.engine().state().clone()).await;
+    let instance = snapshot.instances.get_mut(&cancelled).expect("resident");
+    instance.state = S::Terminating;
+    assert!(matches!(
+        server.cancel_instance_core(cancelled, None).await,
+        CancelInstanceOutcome::Canceled
+    ));
+    let row = || server.store.process_instance(cancelled).map(|r| r.state);
+    eventually("the cancellation projects", || row() == Some(S::Terminated)).await;
+    let shard = &server.store.shards()[0].1;
+    shard.reset().expect("reset the shard");
+    shard.seed_from_engine_state(&snapshot).expect("seed");
+    assert_eq!(row(), Some(S::Terminating));
+    for kind in kinds {
+        let answer = server.read_by_key_owner(kind, cancelled).await;
+        assert_eq!(answer, (503, None), "{kind:?}: TERMINATING");
+    }
+
+    // Without a leader-confirmed position no SUSPENDED row is served either.
+    server
+        .owned_partitions_raft_fence_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for kind in kinds {
+        assert_eq!(server.read_by_key_owner(kind, suspended).await, (503, None));
     }
 }

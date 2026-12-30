@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bounded_command::{COMMAND_BUDGET, run_within};
+use bounded_command::{COMMAND_BUDGET, run_watched, run_within};
 use nano_server_net::cluster_tls::{AutoTls, upgrade_plaintext_url};
 use nano_server_net::secret::CLUSTER_SECRET_HEADER;
 use nano_server_storage::handover::{self, Record};
@@ -85,25 +85,42 @@ impl Pair {
         }
     }
 
-    /// A pair whose source is written to throughout the go-live. A busy source
-    /// can outrun the standby on a slow machine, so [`Pair::go_live_under_load`]
-    /// lets no lag delay the drain. The paused source then waits for the whole
-    /// backlog, and may not give up after its default 30 s.
+    /// A pair whose source is written to throughout the go-live. No lag delays
+    /// the drain of [`Pair::go_live_under_load`], so the paused source may not
+    /// give up on a slow machine after its default 30 s.
     fn under_load(tag: &str) -> Self {
         let mut pair = Self::new(tag);
         pair.env = vec![(DRAIN_TIMEOUT.into(), "600000".into())];
         pair
     }
 
-    /// The go-live of a pair [`Pair::under_load`].
-    fn go_live_under_load(&self) -> Command {
+    /// Runs the go-live of a pair [`Pair::under_load`] while clients write at
+    /// `pace`. Writers that do not wait for the standby outrun it on a slow
+    /// machine: each round then takes longer than the one before, and the
+    /// go-live may never end (#4755). With 8 busy loops on 2 CPUs a whole test
+    /// with a paced go-live took up to 83 s, so [`COMMAND_BUDGET`] is enough;
+    /// after it the command is killed and the test fails with its output.
+    fn go_live_under_load(&self, pace: &Pace, env: &[(&str, &str)]) -> (i32, String, String) {
+        pace.limit();
+        let done = run_watched(self.unpaced_go_live(env), COMMAND_BUDGET, |line| {
+            if line.starts_with(ROUND) {
+                pace.round();
+            }
+        });
+        pace.lift();
+        done
+    }
+
+    /// The command of [`Pair::go_live_under_load`]. Only a rehearsal, which
+    /// measures an unpaced load, runs it directly.
+    fn unpaced_go_live(&self, env: &[(&str, &str)]) -> Command {
         assert!(
             self.shared_env().any(|(k, _)| k == DRAIN_TIMEOUT),
             "an unbounded lag needs a source that waits for it: use Pair::under_load"
         );
         let mut args = vec!["--new-leader", LEADER, "--ready-ms", "50"];
         args.extend(["--max-lag-events", "100000000"]);
-        self.command("go-live", &args, &[])
+        self.command("go-live", &args, env)
     }
 
     fn source_dir(&self) -> PathBuf {
@@ -405,7 +422,7 @@ impl Node {
         while ends && self.child.is_some() && !self.has_exited() && started.elapsed() < wait {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let state = match self.child.as_mut().map(ServerGuard::exited) {
+        let state = match self.child.as_ref().map(ServerGuard::exited) {
             None => "killed by the test".to_string(),
             Some(None) => "still running".to_string(),
             Some(Some(status)) => format!("ended with {status}"),
@@ -458,6 +475,64 @@ fn until_within(budget: Duration, what: &str, mut done: impl FnMut() -> bool) {
         assert!(started.elapsed() < budget, "{what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// What a following standby prints once per round.
+const ROUND: &str = "STANDBY_LAG ";
+
+/// Ties the writers of a test to the standby's progress: during a go-live they
+/// make at most [`Pace::PER_ROUND`] writes per round of the standby, so its
+/// backlog stays bounded however slow the machine is (#4755).
+struct Pace(AtomicU64);
+
+impl Pace {
+    const PER_ROUND: u64 = 20;
+    const UNLIMITED: u64 = u64::MAX;
+
+    /// Without a limit, until [`Pace::limit`].
+    fn new() -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(Self::UNLIMITED)))
+    }
+
+    fn limit(&self) {
+        self.0.store(Self::PER_ROUND, Ordering::Relaxed);
+    }
+
+    /// The standby finished a round. Unused writes do not add up.
+    fn round(&self) {
+        self.limit();
+    }
+
+    fn lift(&self) {
+        self.0.store(Self::UNLIMITED, Ordering::Relaxed);
+    }
+
+    /// Whether the caller may write once now; otherwise it asks again later.
+    fn admits(&self) -> bool {
+        let take = |left: u64| match left {
+            Self::UNLIMITED => Some(left),
+            left => left.checked_sub(1),
+        };
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, take)
+            .is_ok()
+    }
+}
+
+/// A standby that makes no progress stops the writers.
+#[test]
+fn writers_wait_for_a_standby_that_falls_behind() {
+    let pace = Pace::new();
+    let admitted = || (0..1000).filter(|_| pace.admits()).count() as u64;
+    assert_eq!(admitted(), 1000, "no go-live yet");
+    pace.limit();
+    assert_eq!(admitted(), Pace::PER_ROUND);
+    assert_eq!(admitted(), 0, "no round since");
+    pace.round();
+    pace.round();
+    assert_eq!(admitted(), Pace::PER_ROUND, "rounds do not add up");
+    pace.lift();
+    assert_eq!(admitted(), 1000, "the go-live is over");
 }
 
 /// A background thread that never outlives its test: it is told to stop and
@@ -802,7 +877,7 @@ fn is_fenced(port: u16) {
 
 /// The server does not start on `dir`, and says why.
 fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
-    let mut child = Node::spawn(dir, env);
+    let child = Node::spawn(dir, env);
     until("the server refuses to start", || child.exited().is_some());
     assert_eq!(child.exited().unwrap().code(), Some(2));
 }
@@ -957,14 +1032,18 @@ fn a_go_live_under_load_moves_everything_once() {
     let locked = activate(source.port, 10, 600_000);
     assert_eq!(locked.len(), 10);
 
+    let pace = Pace::new();
+    pace.limit();
     let writers: Vec<_> = (0..3)
         .map(|_| {
-            let port = source.port;
+            let (port, pace) = (source.port, Arc::clone(&pace));
             Background::start(move |stop| {
                 let mut keys = BTreeSet::new();
                 while !stop.load(Ordering::Relaxed) {
                     // No answer or a 503 is the pause, or the fence.
-                    if let Some(key) = create(port) {
+                    if pace.admits()
+                        && let Some(key) = create(port)
+                    {
                         assert!(keys.insert(key));
                     }
                     std::thread::sleep(Duration::from_millis(5));
@@ -973,7 +1052,7 @@ fn a_go_live_under_load_moves_everything_once() {
             })
         })
         .collect();
-    let (code, out, err) = run(pair.go_live_under_load());
+    let (code, out, err) = pair.go_live_under_load(&pace, &[]);
     for w in writers {
         acked.extend(w.finish());
     }
@@ -992,7 +1071,8 @@ fn a_go_live_under_load_moves_everything_once() {
 
     let leader = Node::boot(&pair.standby_dir(), &[WHOLE_JOURNAL]);
     holds_all(leader.port, &acked);
-    let others = activate(leader.port, 5000, 600_000);
+    // One more than there should be, so that a surplus job shows.
+    let others = activate(leader.port, acked.len() + 1, 600_000);
     assert!(
         others.is_disjoint(&locked),
         "a locked job was handed out again"
@@ -1173,7 +1253,7 @@ fn two_nodes_never_share_an_archive() {
     std::fs::create_dir_all(&one).unwrap();
     std::fs::create_dir_all(&two).unwrap();
     let first = Node::boot(&one, &env);
-    let mut second = Node::spawn(&two, &env);
+    let second = Node::spawn(&two, &env);
     until("the second node refuses to start", || {
         second.exited().is_some()
     });
@@ -1353,7 +1433,7 @@ fn a_fence_that_cannot_be_synced_is_not_proven() {
     let acked = create_n(source.port, 5);
     pair.attach();
     let args = ["--new-leader", LEADER, "--ready-ms", "50"];
-    let mut go_live = ServerGuard::new(
+    let go_live = ServerGuard::new(
         pair.command("go-live", &args, &[])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1362,7 +1442,7 @@ fn a_fence_that_cannot_be_synced_is_not_proven() {
     );
     source.died();
     let internal = format!("127.0.0.1:{}", pair.internal);
-    let mut restarted = Node::spawn(
+    let restarted = Node::spawn(
         &pair.source_dir(),
         &[
             ("NANOBPMN_STANDBY_SOURCE", "1"),
@@ -2344,7 +2424,7 @@ fn stores(pair: &Pair) -> (String, String) {
 /// every acknowledged change.
 #[test]
 fn a_go_live_under_load_moves_every_document() {
-    let pair = Pair::new("documents-load");
+    let pair = Pair::under_load("documents-load");
     let (ours, theirs) = stores(&pair);
     let mut source = pair.source(&local(&ours));
     create_n(source.port, 2);
@@ -2354,20 +2434,36 @@ fn a_go_live_under_load_moves_every_document() {
     pair.attach();
     remove(source.port, &mut known, "gone");
     let stop = Arc::new(AtomicBool::new(false));
+    let pace = Pace::new();
+    pace.limit();
     let writers: Vec<_> = (0..3)
         .map(|w| {
-            let (port, stop) = (source.port, Arc::clone(&stop));
+            let (port, stop, pace) = (source.port, Arc::clone(&stop), Arc::clone(&pace));
+            // Written before the pace applies, so that every admitted turn of
+            // this writer replaces it, however late its first turn comes.
+            let reused = format!("reused-{w}");
+            let mut known = Known::new();
+            put(port, &mut known, &reused, "before the go-live");
             std::thread::spawn(move || {
-                let mut known = Known::new();
                 for n in 0.. {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    if !pace.admits() {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
                     // One id is reused, the others are new.
-                    for id in [format!("reused-{w}"), format!("new-{w}-{n}")] {
-                        if n > 0 && id.starts_with("reused") {
+                    for id in [reused.clone(), format!("new-{w}-{n}")] {
+                        if id == reused {
                             match delete_document(port, &id) {
                                 Some(204) => known.insert(id.clone(), None),
+                                // Only after an unanswered or refused change.
+                                Some(404) => {
+                                    let kept = matches!(known.get(&id), Some(Some(_)));
+                                    assert!(!kept, "{id} is not there to be replaced");
+                                    None
+                                }
                                 Some(_) => continue,
                                 // No answer: either may be true.
                                 None => known.remove(&id),
@@ -2386,15 +2482,7 @@ fn a_go_live_under_load_moves_every_document() {
             })
         })
         .collect();
-    let args = [
-        "--new-leader",
-        LEADER,
-        "--ready-ms",
-        "300",
-        "--max-lag-events",
-        "100000000",
-    ];
-    let (code, _, err) = run(pair.command("go-live", &args, &local(&theirs)));
+    let (code, _, err) = pair.go_live_under_load(&pace, &local(&theirs));
     stop.store(true, Ordering::Relaxed);
     for w in writers {
         known.extend(w.join().unwrap());
@@ -2732,6 +2820,8 @@ struct Load {
     target: Arc<std::sync::atomic::AtomicU16>,
     /// How many creates the node on each port acknowledged so far.
     created: Arc<Mutex<BTreeMap<u16, u64>>>,
+    /// Of the writer. The workers only finish what it created.
+    pace: Arc<Pace>,
     writer: Option<Background<Acked>>,
     workers: Vec<Background<Acked>>,
 }
@@ -2742,15 +2832,20 @@ impl Load {
     fn start(port: u16) -> Self {
         let target = Arc::new(std::sync::atomic::AtomicU16::new(port));
         let created = Arc::new(Mutex::new(BTreeMap::new()));
+        let pace = Pace::new();
         let began = Instant::now();
         let writer = {
             let (target, created) = (Arc::clone(&target), Arc::clone(&created));
+            let pace = Arc::clone(&pace);
             Background::start(move |stop| {
                 let mut acked = Acked::default();
                 while !stop.load(Ordering::Relaxed) {
                     let port = target.load(Ordering::Relaxed);
                     let body = r#"{"processDefinitionId":"moves"}"#;
-                    if let Some((200, raw)) = request(port, "POST", "/v2/process-instances", body) {
+                    if pace.admits()
+                        && let Some((200, raw)) =
+                            request(port, "POST", "/v2/process-instances", body)
+                    {
                         let key = json(&raw)["processInstanceKey"]
                             .as_str()
                             .unwrap()
@@ -2821,6 +2916,7 @@ impl Load {
         Self {
             target,
             created,
+            pace,
             writer: Some(writer),
             workers: vec![users, jobs],
         }
@@ -3027,7 +3123,7 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
 
     pair.attach();
     // The load keeps running through the catch-up and the go-live.
-    let (code, out, err) = run(pair.go_live_under_load());
+    let (code, out, err) = pair.go_live_under_load(&load.pace, &[]);
     assert_eq!(code, 0, "go-live: {err}");
     assert!(out.contains("STANDBY_LEADING"), "{out}");
     source.restarted();
@@ -3276,7 +3372,7 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
     latency.sort();
 
     // Catch-up until the drain, then the paused handover.
-    let mut go = pair.go_live_under_load();
+    let mut go = pair.unpaced_go_live(&[]);
     go.stdout(Stdio::piped());
     let began = Instant::now();
     let mut child = go.spawn().unwrap();

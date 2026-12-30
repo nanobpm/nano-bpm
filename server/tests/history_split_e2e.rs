@@ -243,7 +243,7 @@ fn completed_instances_move_once_and_survive_a_kill_and_the_loss_of_the_read_mod
     drop(server);
 
     // Without the switch the server does not start on these files.
-    let mut off = Server::spawn(&scratch.0, port, &[]);
+    let off = Server::spawn(&scratch.0, port, &[]);
     let mut status = None;
     wait("the server refuses", || {
         status = off.guard.exited();

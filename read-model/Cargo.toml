@@ -85,6 +85,9 @@ wasm = ["dep:sqlite-wasm-rs", "rusqlite/ffi-sqlite-wasm-rs"]
 # Test-only: exposes `set_test_projection_clock`, a per-thread override of the
 # projection clock, so cross-crate parity tests compare stores deterministically.
 test-clock = []
+# Test-only: lets the power-loss tests of the storage crate see every sync
+# (`dir_sync::watch`) and every step of the history split, and pin the clock.
+test-hooks = ["test-clock"]
 
 [dev-dependencies]
 serde_json = "1.0.157"
