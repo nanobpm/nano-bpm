@@ -17,6 +17,7 @@ mod adhoc_drain_scaling;
 mod adhoc_event_subprocess;
 mod adhoc_modify;
 mod adhoc_nested_end_listeners;
+mod adhoc_nested_redrive;
 mod adhoc_nested_subprocess;
 mod agent_scan_guard;
 mod boundary;

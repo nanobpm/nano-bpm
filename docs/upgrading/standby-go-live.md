@@ -451,6 +451,19 @@ Start the old node again if it stopped, then run the same `go-live` command agai
 If the message says that the two nodes differ, remove the new data directory, attach and go live again. If
 they differ again, restart the old node before the next attach, so that it takes a new base copy.
 
+An old node that accepts the connection but then stays silent ends `attach`, `follow` and `go-live` with exit
+code 1. During the fence it ends `go-live` with exit code 5 instead, because the old node may be fenced. How
+long each command waits depends on the request:
+
+| Request | Limit | What a healthy node may wait for |
+|---|---|---|
+| Attach handshake, document, history comparison | 30 s of silence | Nothing long. |
+| Events (`follow`, `go-live`) | 5 min of silence | A long query or history deletion on the old node. |
+| File of the base copy (`attach`) | 1 h of silence | A base copy that the old node writes for another `attach`. |
+| Base copy (`attach`) | None | The old node sends nothing until the copy is written. If it is stuck there, stop the command. |
+| Write pause (`go-live`) | `NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS` (30 s by default) plus 5 s | The last writes. |
+| Fence (`go-live`) | About 1 min, with retries | The old node's restart. Exit code 5. |
+
 | Exit code | Meaning | What to do |
 |---|---|---|
 | 0 | This node leads. | Start the server if you did not use `--serve`. |
