@@ -3066,6 +3066,21 @@ impl ReadModel {
         }
         Ok(v)
     }
+
+    /// Each owned partition's current projected position, indexed by global
+    /// partition id (#4575), for diagnostics: uncapped by any exporting-pause
+    /// hold, never waiting for a shard's lock (`None` while it is busy or the
+    /// partition has no shard here).
+    pub fn projected_positions_nonblocking(&self, num_partitions: usize) -> Vec<Option<u64>> {
+        let topo = self.topo();
+        let mut v = vec![None; num_partitions];
+        for (&pid, &idx) in &topo.slot_by_partition {
+            if let (Some(slot), Some(shard)) = (v.get_mut(pid as usize), topo.shards.get(idx)) {
+                *slot = shard.try_exported_position().map(|n| n as u64);
+            }
+        }
+        v
+    }
 }
 
 /// Orphan-retire candidates captured by [`ReadModel::active_instance_candidates`],
