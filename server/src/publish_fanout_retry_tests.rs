@@ -162,6 +162,7 @@ async fn keyed_targets_thread_the_first_minted_signal_key() {
         applied,
         failed,
         rejected,
+        ..
     } = apply_keyed_targets(
         vec![0, 1, 2, 3],
         None,
