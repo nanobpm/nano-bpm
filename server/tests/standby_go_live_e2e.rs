@@ -3170,7 +3170,8 @@ fn cross_release_standby_waits_for_the_older_sources_fence() {
 }
 
 /// The way back from an upgrade: this build gives the lead up, the older
-/// source reads its proof, starts again and leads with every write.
+/// source reads its proof, starts again and leads with every write, also after
+/// its next restart.
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN (scripts/upgrade-harness.sh go-live-run)"]
 fn cross_release_rollback_returns_the_lead_to_the_older_source() {
@@ -3213,6 +3214,11 @@ fn cross_release_rollback_returns_the_lead_to_the_older_source() {
     let source = pair.source(&[]);
     holds_all(source.port, &acked);
     add_new(&mut acked, create_n(source.port, 1));
+    holds_all(source.port, &acked);
+    // The older build recovers its own new write, before this build ever opens
+    // the directory. No job was activated yet, so a lock hides none here.
+    drop(source);
+    let source = pair.source(&[]);
     holds_all(source.port, &acked);
     hands_out_one_job_each(source, &pair.source_dir(), &acked);
 
