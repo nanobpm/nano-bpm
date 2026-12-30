@@ -403,6 +403,49 @@ fn metrics_after_exporting(
     crate::metrics::gather()
 }
 
+/// A [`StepSink`] that also reports the base and size of each export.
+struct SizeSink {
+    steps: StepSink,
+    sizes: mpsc::Sender<(Option<u64>, usize)>,
+}
+
+impl ProjectionSink for SizeSink {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        self.sizes.send((base, events.len())).unwrap();
+        self.steps.export_at(base, events)
+    }
+    fn capture_when_idle(&self) -> bool {
+        self.steps.capture_when_idle()
+    }
+}
+
+/// #4974: one export is one hold of the write lock, so a backlog is projected
+/// in batches of limited size, in order and without a gap.
+#[tokio::test]
+async fn the_exporter_projects_a_backlog_in_bounded_batches() {
+    let per_command = tail().len();
+    let commands = 3 * 4_000 / per_command;
+    let (steps, seen) = mpsc::channel();
+    let (sizes, exports) = mpsc::channel();
+    let batches = (1..=commands).map(|n| {
+        let mut batch = ExportBatch::events(Arc::new(tail()), 1);
+        batch.position = Some((n * per_command) as u64);
+        batch
+    });
+    let sink = SizeSink {
+        steps: StepSink { steps },
+        sizes,
+    };
+    metrics_after_exporting(4974, Arc::new(sink), &seen, batches.collect());
+    let mut next = 0;
+    for (base, events) in exports.try_iter() {
+        assert_eq!(base, Some(next as u64));
+        assert!(events < 4_000 + per_command, "{events} events in one export");
+        next += events;
+    }
+    assert_eq!(next, commands * per_command);
+}
+
 /// The value of the metric line `name` (with its labels), if there is one.
 fn metric(metrics: &str, name: &str) -> Option<f64> {
     metrics

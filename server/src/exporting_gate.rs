@@ -177,6 +177,9 @@ pub(crate) struct ExportingGate {
     /// Re-reads the journal for journal-backed runs (#3624); `None` keeps
     /// every held batch in memory.
     reader: Option<ChunkReader>,
+    /// What is left of the last chunk read for the run at the front of
+    /// `ready`: a chunk can be larger than one export may be (#4974).
+    chunk: VecDeque<Event>,
     /// Whether the current pause may still drop batches in favour of the
     /// journal: cleared by a snapshot adoption marker held in the pause.
     journal_backed: bool,
@@ -242,6 +245,7 @@ impl ExportingGate {
             held_boot: Vec::new(),
             held: VecDeque::new(),
             reader: None,
+            chunk: VecDeque::new(),
             journal_backed: true,
             held_bytes: 0,
             next_held_log: HELD_LOG_FLOOR,
@@ -523,7 +527,8 @@ impl ExportingGate {
     }
 
     /// The next released item, if one is ready. A journal-backed run is
-    /// re-read one chunk at a time; it is popped once fully delivered.
+    /// re-read one chunk at a time and handed out in batches within the export
+    /// limit; it is popped once fully delivered.
     pub(crate) fn pop(&mut self) -> Option<GateItem> {
         let run = match self.ready.front_mut()? {
             Ready::Journal(run) => run,
@@ -535,10 +540,14 @@ impl ExportingGate {
                 return Some(item);
             }
         };
-        let events = match self.reader.as_ref() {
-            Some(reader) if run.from < run.to => read_chunk(reader.as_ref(), run.from, run.to),
-            _ => Vec::new(),
-        };
+        if let Some(reader) = self.reader.as_ref()
+            && self.chunk.is_empty()
+            && run.from < run.to
+        {
+            self.chunk = read_chunk(reader.as_ref(), run.from, run.to).into();
+        }
+        let len = crate::export_limit::full_batch_len(&self.chunk);
+        let events: Vec<Event> = self.chunk.drain(..len).collect();
         run.from = if events.is_empty() {
             // Nothing left to read: release the queue charge only.
             run.to
@@ -1503,6 +1512,42 @@ mod tests {
         }
         assert_eq!(sizes, vec![2, 2, 2]);
         assert_eq!(charges, vec![0, 0, 60]);
+    }
+
+    /// #4974: a journal chunk can be a whole segment. It is read once and
+    /// handed out in batches of limited size, in order, and its queue charge
+    /// goes with the last one.
+    #[test]
+    fn a_long_journal_chunk_is_exported_in_bounded_batches() {
+        let limit = crate::export_limit::MAX_EVENTS as u64;
+        let n = 2 * limit + 5;
+        let sink = Recorder::default();
+        let (reads, reader) = journal(n, usize::MAX);
+        let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        gate.intake(positioned(1, n, 60), &sink);
+        gate.intake(phase(ExportingPhase::Exporting), &sink);
+        let mut batches = Vec::new();
+        let mut next = 1;
+        while let Some(GateItem::Batch(b)) = gate.pop() {
+            if phase_change(&b.events).is_some() {
+                continue;
+            }
+            for e in b.events.iter() {
+                assert_eq!(*e, marker(next));
+                next += 1;
+            }
+            batches.push((b.events.len() as u64, b.position, b.bytes));
+        }
+        assert_eq!(
+            batches,
+            [
+                (limit, Some(limit), 0),
+                (limit, Some(2 * limit), 0),
+                (5, Some(n), 60),
+            ]
+        );
+        assert_eq!(*reads.lock().unwrap(), 1);
     }
 
     /// A journal of `n` events `e1..=en` (position `i` holds `e{i+1}`) and a

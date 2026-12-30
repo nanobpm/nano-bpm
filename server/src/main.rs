@@ -36,6 +36,7 @@ mod console_api;
 mod deploy_resources;
 mod ended_instances;
 mod engine_enforcement;
+mod export_limit;
 mod exporting_gate;
 mod forwarded_evaluation_dedupe;
 mod identity_api;
@@ -6441,12 +6442,19 @@ fn spawn_exporter(
                     p_idle += before_recv.elapsed();
                 }
                 let before_batch = std::time::Instant::now();
+                // #4974: limited, so that the write lock is not held longer
+                // the further behind the projection is.
+                let mut fill = export_limit::Fill::default();
+                fill.add(&first);
                 let mut batch = vec![first];
-                while let Some(next) = gate.try_recv_batch(&rx, store.as_ref()) {
+                while !fill.is_full()
+                    && let Some(next) = gate.try_recv_batch(&rx, store.as_ref())
+                {
                     if next.adopted_state.is_some() {
                         carried = Some(next);
                         break;
                     }
+                    fill.add(&next);
                     batch.push(next);
                 }
                 // #4571: how long each command's events waited to be taken.
