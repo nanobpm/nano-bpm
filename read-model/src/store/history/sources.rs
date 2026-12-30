@@ -10,7 +10,7 @@
 //! A request is found by the handle of its connection, on its own thread, so
 //! the virtual tables ([`super::shadow`]) and the query layer use the same one.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -21,7 +21,8 @@ use rusqlite::{Connection, params};
 pub(crate) use super::ranges::Ranges;
 use super::shadow::Statements;
 use super::{HistoryError, HistoryStore, Purge, Segment, UnitId, codec, hot, sqlite};
-use crate::query::{Predicate, ReadModelError, ResourceDecl};
+use crate::query::step_budget::{self, settle, with_step_budget};
+use crate::query::{Allowance, Predicate, QueryStats, ReadModelError, ResourceDecl};
 use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
 
 /// Segments the requests of one thread keep open together: a search over many
@@ -31,12 +32,10 @@ const OPEN_PER_THREAD: usize = 16;
 /// Segment connections kept for the next request, over all segments.
 const IDLE: usize = 32;
 
-/// Per segment and table, a `last_seq`, a removal version and the rows then.
-type RowCounts = BTreeMap<(u64, &'static str), (u64, u64, u64)>;
-
-/// Reads one store of a request, in which the resource is named as given.
-type Visit<'a> =
-    dyn FnMut(&Connection, &ResourceDecl) -> Result<ControlFlow<()>, ReadModelError> + 'a;
+/// Reads one store of a request, in which the resource is named as given, on
+/// what is left of the allowance.
+type Visit<'a> = dyn FnMut(&Connection, &ResourceDecl, &mut Allowance) -> Result<ControlFlow<()>, ReadModelError>
+    + 'a;
 
 /// What the requests of one split store share.
 pub(crate) struct Sources {
@@ -45,7 +44,6 @@ pub(crate) struct Sources {
     readers: Mutex<Readers>,
     /// Per segment, the ranges as of a `last_seq`.
     ranges: Mutex<BTreeMap<u64, (u64, Arc<Ranges>)>>,
-    rows: Mutex<RowCounts>,
 }
 
 /// The running requests and the removal version each one's snapshot has.
@@ -66,7 +64,6 @@ impl Sources {
             idle: Mutex::default(),
             readers: Mutex::default(),
             ranges: Mutex::default(),
-            rows: Mutex::default(),
         }
     }
 
@@ -80,7 +77,6 @@ impl Sources {
     pub(super) fn retire(&self, id: u64) {
         lock(&self.idle).retain(|(i, _)| *i != id);
         lock(&self.ranges).remove(&id);
-        lock(&self.rows).retain(|(i, _), _| *i != id);
     }
 
     fn ranges(&self, hot: &Connection, s: &Segment) -> rusqlite::Result<Arc<Ranges>> {
@@ -153,6 +149,9 @@ pub(crate) struct Request {
     snapshot: Option<Snapshot>,
     /// Least recently used first.
     open: RefCell<Vec<(u64, Rc<Source>)>>,
+    /// The steps of opening segments outside every allowance, for a lookup
+    /// between two reads that have one. The next [`Request::visit`] pays them.
+    owed: Cell<u64>,
 }
 
 thread_local! {
@@ -198,6 +197,7 @@ pub(crate) fn attach(conn: &Connection, shared: &Arc<Sources>) -> rusqlite::Resu
         token,
         snapshot: None,
         open: RefCell::default(),
+        owed: Cell::default(),
     };
     request.snapshot = Snapshot::load(conn, shared)?;
     let version = request.snapshot.as_ref().map_or(u64::MAX, |s| s.version);
@@ -264,64 +264,35 @@ impl Request {
 
     /// Calls `each` with the hot store and then, newest first, with every
     /// segment that may hold a match, and with `resource` as it is named there.
-    /// `skip` is asked right before a segment is opened.
+    /// `skip` is asked right before a segment is opened. Opening one is paid
+    /// from `left`: what a snapshot must hide or put back is read then.
     pub(crate) fn visit(
         &self,
         hot: &Connection,
         resource: &ResourceDecl,
         predicates: &[Predicate],
+        left: &mut Allowance,
         skip: &dyn Fn(&Ranges) -> bool,
         each: &mut Visit<'_>,
     ) -> Result<(), ReadModelError> {
         let snapshot = self.snapshot().map_err(rusqlite::Error::from)?;
-        if each(hot, &on_hot(resource))?.is_break() {
+        left.charge(&QueryStats {
+            vm_steps: self.owed.take(),
+            ..QueryStats::default()
+        });
+        if each(hot, &on_hot(resource), left)?.is_break() {
             return Ok(());
         }
         for (s, ranges) in snapshot.segments.iter().rev() {
             if ranges.excludes(resource, predicates) || skip(ranges) {
                 continue;
             }
-            let source = self.source(s).map_err(rusqlite::Error::from)?;
-            if each(&source.conn, resource)?.is_break() {
+            let source = left.pay(|_| Ok(self.source(s).map_err(rusqlite::Error::from)?))?;
+            if each(&source.conn, resource, left)?.is_break() {
                 break;
             }
         }
         Ok(())
-    }
-
-    /// The rows of `resource` that match `predicates`, which `count` counts in
-    /// one store. The whole table of a segment is counted once and remembered:
-    /// a total is asked for with every page.
-    pub(crate) fn count(
-        &self,
-        hot: &Connection,
-        resource: &ResourceDecl,
-        predicates: &[Predicate],
-        count: &dyn Fn(&Connection, &ResourceDecl) -> Result<u64, ReadModelError>,
-    ) -> Result<u64, ReadModelError> {
-        let snapshot = self.snapshot().map_err(rusqlite::Error::from)?;
-        let mut n = count(hot, &on_hot(resource))?;
-        for (s, ranges) in &snapshot.segments {
-            if ranges.excludes(resource, predicates) {
-                continue;
-            }
-            let source = self.source(s).map_err(rusqlite::Error::from)?;
-            let whole = predicates.is_empty() && !source.overlaid;
-            let removed = sqlite::removed_version(&source.conn)?;
-            let known = lock(&self.shared.rows)
-                .get(&(s.id, resource.table))
-                .filter(|(seq, version, _)| whole && (*seq, *version) == (s.last_seq, removed))
-                .map(|(_, _, rows)| *rows);
-            let rows = match known {
-                Some(rows) => rows,
-                None => count(&source.conn, resource)?,
-            };
-            if whole {
-                lock(&self.shared.rows).insert((s.id, resource.table), (s.last_seq, removed, rows));
-            }
-            n = n.saturating_add(rows);
-        }
-        Ok(n)
     }
 
     /// The segments that may hold a row of `table` whose columns have the
@@ -361,7 +332,13 @@ impl Request {
             }
         }
         self.make_room()?;
-        let source = Rc::new(self.open_source(s)?);
+        let source = Rc::new(if step_budget::is_armed() {
+            self.open_source(s)?
+        } else {
+            let (source, cost) = with_step_budget(u64::MAX, || self.open_source(s));
+            self.owed.set(self.owed.get().saturating_add(cost.steps));
+            source?
+        });
         self.open.borrow_mut().push((s.id, Rc::clone(&source)));
         Ok(source)
     }
@@ -436,7 +413,7 @@ impl Request {
             Some(source) => source,
             None => {
                 let mut conn = self.shared.store.open_source(s.id)?;
-                crate::query::step_budget::install(&mut conn)?;
+                step_budget::install(&mut conn)?;
                 crate::backend::size_statement_cache(&conn);
                 conn.pragma_update(None, "query_only", true)?;
                 Source {
@@ -494,6 +471,7 @@ fn overlay(conn: &Connection, snapshot: &Snapshot, s: &Segment) -> Result<bool, 
         if current.exists(params![kind, key, sub, seq])? {
             hidden.insert(*id);
         }
+        settle(&current)?;
     }
     // Units without a copy in the tables: the batch that replaced it was
     // refused and is gone again, but this snapshot still sees the replaced one.
@@ -528,18 +506,19 @@ fn overlay(conn: &Connection, snapshot: &Snapshot, s: &Segment) -> Result<bool, 
                 break;
             }
         }
+        drop(rows);
+        settle(&stmt)?;
     }
     conn.pragma_update(None, "query_only", false)?;
     conn.execute_batch(
         "CREATE TEMP TABLE split_hidden (kind INTEGER, key INTEGER, sub INTEGER, \
          PRIMARY KEY (kind, key, sub)) WITHOUT ROWID;",
     )?;
+    let mut hide = conn.prepare("INSERT INTO temp.split_hidden VALUES (?1, ?2, ?3)")?;
     for id in &hidden {
         let (kind, key, sub) = id.parts();
-        conn.execute(
-            "INSERT INTO temp.split_hidden VALUES (?1, ?2, ?3)",
-            params![kind, key, sub],
-        )?;
+        hide.execute(params![kind, key, sub])?;
+        settle(&hide)?;
     }
     for (t, column) in PROCESS_INSTANCE_HISTORY_TABLES {
         // The two kinds of `UnitId::parts`.

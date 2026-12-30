@@ -452,6 +452,8 @@ pub enum HistoryError {
     Blocked(String),
     /// There is no disk space for it (L4).
     NoRoom,
+    /// The step budget of the read is spent.
+    Interrupted,
     /// The database failed.
     Database(String),
 }
@@ -475,6 +477,7 @@ impl fmt::Display for HistoryError {
             ),
             Self::Blocked(why) => write!(f, "{why}"),
             Self::NoRoom => write!(f, "not enough disk space to move history"),
+            Self::Interrupted => write!(f, "the read of the history was cut short"),
             Self::Database(e) => write!(f, "history database error: {e}"),
         }
     }
@@ -484,13 +487,19 @@ impl std::error::Error for HistoryError {}
 
 impl From<rusqlite::Error> for HistoryError {
     fn from(e: rusqlite::Error) -> Self {
-        Self::Database(e.to_string())
+        match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::OperationInterrupted) => Self::Interrupted,
+            _ => Self::Database(e.to_string()),
+        }
     }
 }
 
 impl From<HistoryError> for rusqlite::Error {
     /// For the projection's `rusqlite::Result` signatures.
     fn from(e: HistoryError) -> Self {
-        rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+        match e {
+            HistoryError::Interrupted => crate::query::step_budget::interrupt(),
+            e => rusqlite::Error::ToSqlConversionFailure(Box::new(e)),
+        }
     }
 }

@@ -23,6 +23,7 @@ use super::{
     Narrow, Ownership, Purge, PurgeReason, Scope, Segment, TableRows, Unit, UnitId, UnsentAnswer,
     codec,
 };
+use crate::query::step_budget::settle;
 use crate::store::{PROCESS_INSTANCE_HISTORY_TABLES, create_fresh_schema, reconcile_to_schema};
 
 /// Free bytes on the volume that holds the files; `None` when unknown.
@@ -420,16 +421,19 @@ pub(super) fn units_where(
     filter: &str,
     args: &[i64],
 ) -> rusqlite::Result<Vec<(UnitId, i64)>> {
-    conn.prepare_cached(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT kind, key, sub, seq FROM split_units WHERE {filter}"
-    ))?
-    .query_map(rusqlite::params_from_iter(args), |r| {
-        Ok((
-            UnitId::from_parts(r.get(0)?, r.get(1)?, r.get(2)?),
-            r.get(3)?,
-        ))
-    })?
-    .collect()
+    ))?;
+    let found = stmt
+        .query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                UnitId::from_parts(r.get(0)?, r.get(1)?, r.get(2)?),
+                r.get(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    settle(&stmt)?;
+    Ok(found)
 }
 
 fn create_segment_schema(conn: &Connection) -> Result<(), HistoryError> {

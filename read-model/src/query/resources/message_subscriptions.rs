@@ -1466,14 +1466,21 @@ fn over_stores<T>(
         each(read(conn, resource.table, &mut QueryStats::default())?);
         return Ok(());
     };
-    request.visit(conn, resource, predicates, skip, &mut |c, named| {
-        let rows = split.pay(|cost| read(c, named.table, cost))?;
-        Ok(if each(rows) {
-            std::ops::ControlFlow::Continue(())
-        } else {
-            std::ops::ControlFlow::Break(())
-        })
-    })
+    request.visit(
+        conn,
+        resource,
+        predicates,
+        split,
+        skip,
+        &mut |c, named, split| {
+            let rows = split.pay(|cost| read(c, named.table, cost))?;
+            Ok(if each(rows) {
+                std::ops::ControlFlow::Continue(())
+            } else {
+                std::ops::ControlFlow::Break(())
+            })
+        },
+    )
 }
 
 /// [`subscriptions_in_order`] over `table`, one store's.

@@ -343,14 +343,15 @@ fn select_page_in_batches<T>(
     let mut scanned = 0usize;
     let has_residual = !compile(resource, spec, None, 0)?.residual.is_empty();
     let placed = sources::placed(conn, resource);
-    let Allowance {
-        budget: whole,
-        rows: budget,
-        steps: mut steps_left,
-    } = match placed {
+    let mut allowed = match placed {
         Some(_) => Allowance::of(opts),
         None => Allowance::for_rows(opts.budget.0),
     };
+    let Allowance {
+        budget: whole,
+        rows: budget,
+        steps: at_first,
+    } = allowed;
     let overrun = || ReadModelError::RowBudgetExceeded { budget: whole };
     let order = resolved_order(resource, spec);
     let backwards = spec.direction == PageDirection::Before;
@@ -394,7 +395,7 @@ fn select_page_in_batches<T>(
                     &q,
                     width,
                     false,
-                    &mut steps_left,
+                    &mut allowed.steps,
                     &mut stats,
                 )?;
                 // The SQL filter examined more rows than the budget pays for
@@ -413,6 +414,7 @@ fn select_page_in_batches<T>(
                     conn,
                     resource,
                     &spec.predicates,
+                    &mut allowed,
                     &|ranges| {
                         let Some((column, descending)) = leading else {
                             return false;
@@ -430,13 +432,13 @@ fn select_page_in_batches<T>(
                                 cursor.as_ref().and_then(|c| c.sort_values.first()),
                             )
                     },
-                    &mut |c, named| {
+                    &mut |c, named, allowed| {
                         // What each store returns is charged, also what the
                         // merge drops. One row more shows an overrun.
                         let left = budget.saturating_sub(scanned).saturating_add(1);
                         let q = compile(named, spec, cursor.as_ref(), fetch_n.min(left))?;
                         let (rows, exhausted) =
-                            run_chunk(c, named, &q, width, true, &mut steps_left, &mut stats)?;
+                            run_chunk(c, named, &q, width, true, &mut allowed.steps, &mut stats)?;
                         let rows = match rows {
                             Err(e) if !(exhausted && is_interrupt(&e)) => return Err(e),
                             Ok(rows) if !exhausted => rows,
@@ -456,6 +458,8 @@ fn select_page_in_batches<T>(
                         Ok(ControlFlow::Continue(()))
                     },
                 )?;
+                // Also what opening the segments took.
+                stats.vm_steps = stats.vm_steps.max(at_first.saturating_sub(allowed.steps));
                 merged.into_inner()
             }
         };
@@ -566,26 +570,31 @@ pub fn count_matching(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<u64, ReadModelError> {
-    if let Some(request) = sources::placed(conn, resource) {
-        return request.count(conn, resource, predicates, &|c, named| {
-            count_in(c, named, predicates)
-        });
+    if sources::placed(conn, resource).is_some() {
+        return capped_count(conn, resource, predicates, u64::MAX, u64::MAX).map(|(n, ..)| n);
     }
-    count_in(conn, resource, predicates)
-}
-
-/// [`count_matching`] in one store.
-fn count_in(
-    conn: &Connection,
-    resource: &ResourceDecl,
-    predicates: &[Predicate],
-) -> Result<u64, ReadModelError> {
     let (filter, params) = exact_where(resource, predicates)?;
     let sql = format!("SELECT COUNT(*) FROM {}{filter}", resource.table);
     let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
         r.get(0)
     })?;
     Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// [`count_matching`], where a count over several files is paid from `split`,
+/// which the counts of one request share: `(count, capped)`, where `capped`
+/// means they ran out of it and `count` is a lower bound.
+pub fn count_matching_within(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    split: &mut Allowance,
+) -> Result<(u64, bool), ReadModelError> {
+    if sources::placed(conn, resource).is_none() {
+        return Ok((count_matching(conn, resource, predicates)?, false));
+    }
+    count_matching_capped_within(conn, resource, predicates, u64::MAX, split)
+        .map(|(n, capped, _)| (n, capped))
 }
 
 /// `COUNT(*)` of `resource`'s rows matching every one of `predicates`, read
@@ -667,27 +676,43 @@ fn capped_count(
     let Some(request) = sources::placed(conn, resource) else {
         return capped_count_in(conn, resource, predicates, cap, steps);
     };
-    let (mut n, mut capped, mut spent) = (0_u64, false, 0_u64);
+    let (mut n, mut capped) = (0_u64, false);
     let mut stats = QueryStats::default();
-    request.visit(conn, resource, predicates, &|_| false, &mut |c, named| {
-        let (more, over, used, cost) = capped_count_in(
-            c,
-            named,
-            predicates,
-            cap.saturating_sub(n),
-            steps.saturating_sub(spent),
-        )?;
-        n = n.saturating_add(more);
-        // Also what a statement too short for the progress handler did.
-        spent = spent.saturating_add(used.max(cost.vm_steps));
-        stats.add(&cost);
-        capped = over || spent > steps;
-        Ok(if capped {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        })
-    })?;
+    let mut left = Allowance {
+        budget: usize::MAX,
+        rows: usize::MAX,
+        steps,
+    };
+    let visited = request.visit(
+        conn,
+        resource,
+        predicates,
+        &mut left,
+        &|_| false,
+        &mut |c, named, left| {
+            let (more, over, used, cost) =
+                capped_count_in(c, named, predicates, cap.saturating_sub(n), left.steps)?;
+            n = n.saturating_add(more);
+            // Also what a statement too short for the progress handler did.
+            let used = used.max(cost.vm_steps);
+            stats.add(&cost);
+            capped = over || used > left.steps;
+            left.steps = left.steps.saturating_sub(used);
+            Ok(if capped {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        },
+    );
+    match visited {
+        // Nothing is left to open the next segment with.
+        Err(ReadModelError::RowBudgetExceeded { .. }) => capped = true,
+        r => r?,
+    }
+    let spent = steps.saturating_sub(left.steps);
+    // Also what opening the segments took.
+    stats.vm_steps = stats.vm_steps.max(spent);
     Ok((n, capped, spent, stats))
 }
 
@@ -733,12 +758,14 @@ fn capped_count_in(
 /// it (a cursor naming a vanished or filtered-out row cannot be placed). The
 /// values are the [`order_criteria`] columns in order (`sort`, then any
 /// identity), or the key itself when there are none, exactly the [`Cursor::sort_values`] a page row would carry.
+/// A lookup in several files is paid from `split`.
 pub fn cursor_sort_values(
     conn: &Connection,
     resource: &ResourceDecl,
     predicates: &[Predicate],
     key: i64,
     sort: &[Sort],
+    split: &mut Allowance,
 ) -> Result<Option<Vec<Value>>, ReadModelError> {
     let Some(request) = sources::placed(conn, resource) else {
         return cursor_sort_values_in(conn, resource, predicates, key, sort);
@@ -748,8 +775,9 @@ pub fn cursor_sort_values(
         conn,
         resource,
         predicates,
+        split,
         &|ranges| ranges.lacks(resource.table, resource.key_column, key),
-        &mut |c, named| {
+        &mut |c, named, _| {
             found = cursor_sort_values_in(c, named, predicates, key, sort)?;
             Ok(if found.is_some() {
                 ControlFlow::Break(())

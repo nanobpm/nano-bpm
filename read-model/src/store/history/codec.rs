@@ -4,6 +4,7 @@
 use rusqlite::{Connection, params_from_iter, types::ValueRef};
 
 use super::{Cell, HistoryError, TableRows, UnitId};
+use crate::query::step_budget::settle;
 use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
 
 /// The table a remote correlation's only row is in.
@@ -126,6 +127,7 @@ pub(super) fn write_rows_to(conn: &Connection, into: &str, t: &TableRows) -> rus
     ))?;
     for row in &t.rows {
         stmt.execute(params_from_iter(row.iter().map(value)))?;
+        settle(&stmt)?;
     }
     Ok(())
 }

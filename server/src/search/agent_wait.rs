@@ -1220,9 +1220,27 @@ pub(crate) fn agent_layer_page(
     ),
     AgentLayerError,
 > {
+    use nanobpmn_read_model::query::Allowance;
+    let counting = Allowance::for_files(plan.limit.saturating_add(2));
+    agent_layer_page_counting(snapshot, plan, counting)
+}
+
+/// [`agent_layer_page`], whose total over split stores (ADR 0075, Q4) is paid
+/// from `counting`, over all shards. When that runs out it is a lower bound.
+fn agent_layer_page_counting(
+    snapshot: &readstore::AgentSearchSnapshot<'_, '_>,
+    plan: &AgentLayerPlan,
+    mut counting: nanobpmn_read_model::query::Allowance,
+) -> Result<
+    (
+        nanobpmn_search::agent::AgentInstanceSearchPage,
+        nanobpmn_read_model::query::QueryStats,
+    ),
+    AgentLayerError,
+> {
     use nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES;
     use nanobpmn_read_model::query::{
-        Allowance, Cursor, PageDirection, QuerySpec, ReadOptions, RowBudget, count_matching,
+        Allowance, Cursor, PageDirection, QuerySpec, ReadOptions, RowBudget, count_matching_within,
         cursor_sort_values, merge_key_pages, select_page, validate,
     };
     let store_err = |_| AgentLayerError::Store;
@@ -1252,9 +1270,15 @@ pub(crate) fn agent_layer_page(
                 if sort_values.is_some() {
                     break;
                 }
-                sort_values =
-                    cursor_sort_values(conn, &AGENT_INSTANCES, &predicates, key as i64, &sort)
-                        .map_err(store_err)?;
+                sort_values = cursor_sort_values(
+                    conn,
+                    &AGENT_INSTANCES,
+                    &predicates,
+                    key as i64,
+                    &sort,
+                    &mut split,
+                )
+                .map_err(store_err)?;
             }
             let sort_values = sort_values.ok_or(AgentLayerError::InvalidCursor(
                 nanobpmn_search::query::InvalidCursor { field },
@@ -1323,13 +1347,20 @@ pub(crate) fn agent_layer_page(
                 .is_none_or(|f| nanobpmn_search::agent::match_agent_instance_filter(row, f))
         })
         .collect();
-    let mut total: u64 = 0;
+    let (mut total, mut capped) = (0_u64, false);
     for conn in &conns {
-        total = total.saturating_add(
-            count_matching(conn, &AGENT_INSTANCES, &predicates).map_err(store_err)?,
-        );
+        let (n, over) = count_matching_within(conn, &AGENT_INSTANCES, &predicates, &mut counting)
+            .map_err(store_err)?;
+        total = total.saturating_add(n);
+        capped = over;
+        if capped {
+            // The page itself is a lower bound too.
+            let seen = rows.len().saturating_add(usize::from(keys.has_more));
+            total = total.max(u64::try_from(seen).unwrap_or(u64::MAX));
+            break;
+        }
     }
-    let response = nanobpmn_search::query::pinned_page_response(
+    let mut response = nanobpmn_search::query::pinned_page_response(
         i64::try_from(total).unwrap_or(i64::MAX),
         &plan.sort_keys,
         "agentInstanceKey",
@@ -1337,6 +1368,7 @@ pub(crate) fn agent_layer_page(
         |r| r.agent_instance_key,
         nanobpmn_search::agent::agent_instance_sort_val,
     );
+    response.has_more_total_items = capped;
     stats.rows_returned = rows.len() as u64;
     stats.rows_scanned = stats.rows_scanned.saturating_add(association_reads);
     Ok((
@@ -1775,6 +1807,131 @@ mod agent_layer_tests {
                 }
             }
         }
+    }
+
+    /// ADR 0075, Q4: the total over split shards has one allowance of its own,
+    /// and is a lower bound when that runs out. One store counts on.
+    #[test]
+    fn the_total_of_split_shards_is_a_bound_when_its_allowance_runs_out() {
+        use nano_server_storage::split_history::{LogRange, SplitConfig};
+        use nanobpmn_engine_core::{Event, compose_key};
+        use nanobpmn_read_model::query::Allowance;
+        const PER_SHARD: u64 = 4;
+        let dir =
+            std::env::temp_dir().join(format!("nano-4594-agent-total-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let shards = (1..=2_u64).map(|pid| {
+            let store = readstore::ReadStore::open_split(
+                &dir.join(format!("{pid}.db")),
+                SplitConfig {
+                    partition: pid,
+                    batch_units: 1,
+                    segment_instances: 1,
+                    ..SplitConfig::default()
+                },
+                LogRange { floor: 0, end: 0 },
+                0,
+                Box::new(|| Some(u64::MAX)),
+            )
+            .expect("split store");
+            if store.split_rebuilding().expect("state") {
+                store.finish_split_rebuild().expect("rebuild");
+            }
+            let events: Vec<Event> = (1..=PER_SHARD)
+                .flat_map(|k| split_agent(compose_key(pid, k), compose_key(pid, 100 + k)))
+                .collect();
+            store
+                .export(&events.iter().collect::<Vec<_>>())
+                .expect("export");
+            while store.move_completed().expect("move").moved > 0 {}
+            (pid, Arc::new(store))
+        });
+        let split = ReadModel::from_shards(shards.collect());
+        let filter = json!({"status": "COMPLETED"});
+        let q = query(&filter, &json!(null), json!({"limit": 1}));
+        let plan = agent_layer_plan(Some(&q)).expect("layer-eligible query");
+        let total = |store: &ReadModel, rows| {
+            let read = store.with_agent_search_snapshot(|snap| {
+                let counting = Allowance::for_rows(rows);
+                Ok(super::agent_layer_page_counting(snap, &plan, counting))
+            });
+            let Ok(Ok((page, _))) = read else {
+                panic!("layer page failed with {rows} rows");
+            };
+            assert_eq!(page.rows.len(), 1);
+            let r = page.response;
+            (r.total_items, r.has_more_total_items)
+        };
+        assert_eq!(total(&split, 100), (8, false));
+        // The first shard leaves two rows to the second.
+        assert_eq!(total(&split, 6), (6, true));
+        // Never below what the page shows.
+        assert_eq!(total(&split, 0), (2, true));
+
+        let one = model();
+        let exact = total(&one, 100);
+        assert!(exact.0 > 1 && !exact.1);
+        assert_eq!(total(&one, 0), exact);
+        drop(split);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A completed instance with a completed agent.
+    fn split_agent(instance: u64, agent: u64) -> [nanobpmn_engine_core::Event; 3] {
+        use nanobpmn_engine_core::{
+            AgentDefinition, AgentInstance, AgentInstanceLimits, AgentInstanceMetrics,
+            AgentInstanceStatus, AgentType, Event,
+        };
+        [
+            Event::ProcessInstanceCreated {
+                instance_key: instance,
+                process_id: "p".to_string(),
+                variables: Default::default(),
+                created_at: 5,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: 42,
+                version: 1,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+            },
+            Event::AgentInstanceCreated {
+                instance_key: instance,
+                agent_instance: AgentInstance {
+                    agent_instance_key: agent,
+                    agent_definition_key: 7,
+                    element_instance_key: agent + 1_000,
+                    element_instance_keys: vec![agent + 1_000],
+                    element_id: "a".into(),
+                    process_instance_key: instance,
+                    root_process_instance_key: instance,
+                    bpmn_process_id: "p".to_string(),
+                    process_definition_key: 42,
+                    process_definition_version: 1,
+                    process_definition_version_tag: None,
+                    tenant_id: "<default>".to_string(),
+                    agent_type: AgentType::AiAgentTask,
+                    status: AgentInstanceStatus::Completed,
+                    definition: AgentDefinition {
+                        model: None,
+                        provider: None,
+                        system_prompt: None,
+                    },
+                    limits: AgentInstanceLimits::default(),
+                    metrics: AgentInstanceMetrics::default(),
+                    tools: Vec::new(),
+                    job_key: 0,
+                    job_lease: String::new(),
+                    created_at: 1,
+                    last_updated_at: 1,
+                    completed_at: 2,
+                },
+            },
+            Event::ProcessInstanceCompleted {
+                instance_key: instance,
+            },
+        ]
     }
 
     /// A cursor naming a row that does not exist, or one the filter

@@ -734,6 +734,7 @@ fn a_walk_goes_on_when_the_row_of_its_cursor_moves_or_expires() {
                     &[],
                     2,
                     &by("startDate", true),
+                    &mut crate::query::Allowance::for_files(2),
                 )
             })
             .unwrap()
@@ -922,6 +923,98 @@ fn the_row_allowance_is_shared_by_the_counts_of_two_stores() {
     assert_eq!(count(&a), (8, false));
     let (n, more) = count(&b);
     assert!(n <= 3 && more, "{n} {more}");
+}
+
+/// Q4: what opening a segment reads is paid from the allowance of the request:
+/// the copies a newer one replaced, kept for an older reader, are examined by
+/// every reader and put back for that one.
+#[test]
+fn opening_a_segment_with_replaced_copies_is_charged() {
+    const N: u64 = 300;
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=N);
+    rig.drain();
+    let store = rig.store();
+    let one = [Predicate::new(
+        "processInstanceKey",
+        Op::Eq,
+        vec![Sql::Int(7)],
+    )];
+    let left_of = |steps: u64| {
+        let mut left = Allowance::for_rows(1_000);
+        left.charge(&QueryStats {
+            vm_steps: crate::query::step_budget::steps_for_rows(1_000) - steps,
+            ..QueryStats::default()
+        });
+        left
+    };
+    let read = |c: &Connection, steps| {
+        let left = &mut left_of(steps);
+        count_matching_capped_within(c, &PROCESS_INSTANCES, &one, 10, left).unwrap()
+    };
+    let fresh = |steps| store.with_read_conn(|c| Ok(read(c, steps))).unwrap();
+    let (n, more, before) = fresh(60_000);
+    assert_eq!((n, more), (1, false), "nothing is replaced yet");
+    // Enough for this, not for a step per replaced copy.
+    let few = before.vm_steps + N;
+    assert!(!fresh(few).1);
+
+    let conn = store.read_conn();
+    // Fixes the snapshot; no segment is open yet.
+    conn.query_row("SELECT COUNT(*) FROM main.process_instances", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .unwrap();
+    let changes: Vec<Event> = (1..=N).map(|k| updated(k, 10)).collect();
+    store
+        .export_at_time(None, &changes.iter().collect::<Vec<_>>(), 1_000)
+        .unwrap();
+    while store.move_completed().unwrap().moved > 0 {}
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            assert!(fresh(few).1, "examined for free");
+            let (n, more, stats) = fresh(60_000);
+            assert_eq!((n, more), (1, false));
+            assert!(stats.vm_steps > few, "{stats:?} {before:?}");
+        });
+    });
+    assert!(read(&conn, few).1, "put back for free");
+    // A page that cannot pay for it fails, and so does the cursor's lookup.
+    let sort = by("startDate", true);
+    let found = crate::query::cursor_sort_values(
+        &conn,
+        &PROCESS_INSTANCES,
+        &one,
+        7,
+        &sort,
+        &mut left_of(few),
+    );
+    assert!(
+        matches!(found, Err(ReadModelError::RowBudgetExceeded { .. })),
+        "{found:?}"
+    );
+    let (n, more, _) = read(&conn, 60_000);
+    assert_eq!((n, more), (1, false));
+}
+
+/// Q4: a segment that SQL over the history tables opens is paid for as well,
+/// also when no allowance is running then.
+#[test]
+fn a_segment_opened_between_two_reads_is_owed() {
+    let rig = jobs_in_segments(1);
+    let conn = rig.store().read_conn();
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+    let cost = |c: &Connection| {
+        let left = &mut Allowance::for_rows(10);
+        let read = count_matching_capped_within(c, &JOBS, &[], 10, left);
+        read.unwrap().2.vm_steps
+    };
+    let first = cost(&conn);
+    assert!(first > cost(&conn), "the open was free");
 }
 
 /// The segments held open are counted over all shards one search reads.

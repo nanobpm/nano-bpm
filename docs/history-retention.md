@@ -150,7 +150,9 @@ https://github.com/nanobpm/nano-bpm/issues/4678.
 - A search opens only the history files whose key and date ranges can hold a
   match, and only while it reads them. A filter on neither keys nor dates opens
   them all, one after another. The row budget of a search is shared by the read
-  model and all its files, and by the partitions of a node.
+  model and all its files, and by the partitions of a node. Opening a file is
+  paid from it too. A total has a budget of its own: when that runs out, the
+  total is a lower bound and `hasMoreTotalItems` is true.
 - While the read model is built again, a search that needs it fails instead of
   returning a part of the history.
 - A missing or unreadable history file is an error, never an expiry. The node

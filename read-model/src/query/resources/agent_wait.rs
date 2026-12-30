@@ -635,8 +635,9 @@ pub fn agents_for_element_keys(
             conn,
             &AGENT_INSTANCES,
             predicates,
+            split,
             &|_| false,
-            &mut |c, named| {
+            &mut |c, named, split| {
                 if std::mem::take(&mut hot) {
                     return Ok(ControlFlow::Continue(()));
                 }
