@@ -7,7 +7,8 @@
 //!
 //! * [`HeldMutex`] is a `Mutex` that names its holder (the source location
 //!   that locked it). A hold longer than [`LONG_HOLD`] logs a WARN when it
-//!   ends, and a blocked caller learns whom it waited for.
+//!   ends, and a blocked caller learns whom it waited for. It is first come,
+//!   first served (#4974).
 //! * [`WaitRecorder`] adds up, for one request, the time spent in such waits.
 //!   It is current on a thread between [`WaitRecorder::enter`] and the drop of
 //!   its guard; [`propagate`] carries it onto a blocking worker.
@@ -16,13 +17,15 @@
 //! is timed there.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::sync::{
     Arc, LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
+use std::thread::Thread;
 use std::time::Duration;
 
 use crate::query::QueryStats;
@@ -217,11 +220,45 @@ pub(crate) fn released(what: &str, holder: &Location<'_>, since: Timer) {
     }
 }
 
-/// A `Mutex` that knows who holds it; see the module docs. The API is the part
-/// of `Mutex` the store uses.
+/// A caller waiting for its turn.
+struct Waiter {
+    thread: Thread,
+    /// Set once the turn is this caller's.
+    granted: AtomicBool,
+}
+
+/// Whose turn it is: the callers of a [`HeldMutex`], first come, first served.
+#[derive(Default)]
+struct Turns {
+    taken: bool,
+    waiters: VecDeque<Arc<Waiter>>,
+}
+
+/// The right to lock [`HeldMutex::inner`]. Dropping it passes the turn straight
+/// to the longest waiter: it never becomes free in between, so nobody can get
+/// ahead, least of all the thread that just released it (#4974).
+struct Turn<'a>(&'a Mutex<Turns>);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(next) = turns.waiters.pop_front() else {
+            turns.taken = false;
+            return;
+        };
+        drop(turns);
+        next.granted.store(true, Ordering::Release);
+        next.thread.unpark();
+    }
+}
+
+/// A `Mutex` that knows who holds it and serves its callers in order; see the
+/// module docs. The API is the part of `Mutex` the store uses.
 pub struct HeldMutex<T> {
     what: &'static str,
     holder: Mutex<Option<&'static Location<'static>>>,
+    turns: Mutex<Turns>,
+    /// Locked only by the caller whose turn it is, so never contended.
     inner: Mutex<T>,
     /// Callers of [`Self::lock`] waiting right now, which
     /// [`Self::lock_yielding`] lets go first.
@@ -236,6 +273,7 @@ impl<T> HeldMutex<T> {
         Self {
             what,
             holder: Mutex::new(None),
+            turns: Mutex::default(),
             inner: Mutex::new(value),
             waiting: AtomicUsize::new(0),
             #[cfg(test)]
@@ -247,18 +285,51 @@ impl<T> HeldMutex<T> {
         *self.holder.lock().unwrap_or_else(|e| e.into_inner()) = at;
     }
 
-    fn guard<'a>(
+    /// Locks `inner` for the caller at `at`, whose `turn` it is.
+    fn enter<'a>(
         &'a self,
-        inner: MutexGuard<'a, T>,
+        turn: Turn<'a>,
         at: &'static Location<'static>,
-    ) -> HeldGuard<'a, T> {
+    ) -> LockResult<HeldGuard<'a, T>> {
+        let locked = self.inner.lock();
         self.set_holder(Some(at));
-        HeldGuard {
+        let guard = |inner| HeldGuard {
             owner: self,
             at,
             since: Timer::start(),
             inner,
+            _turn: turn,
+        };
+        match locked {
+            Ok(g) => Ok(guard(g)),
+            Err(p) => Err(PoisonError::new(guard(p.into_inner()))),
         }
+    }
+
+    /// The turn, if nobody has it.
+    fn try_turn(&self) -> Option<Turn<'_>> {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        (!std::mem::replace(&mut turns.taken, true)).then(|| Turn(&self.turns))
+    }
+
+    /// Waits for the turn behind everybody who already waits.
+    fn wait_turn(&self) -> Turn<'_> {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if !std::mem::replace(&mut turns.taken, true) {
+            return Turn(&self.turns);
+        }
+        let me = Arc::new(Waiter {
+            thread: std::thread::current(),
+            granted: AtomicBool::new(false),
+        });
+        turns.waiters.push_back(Arc::clone(&me));
+        #[cfg(test)]
+        self.blocked.fetch_add(1, Ordering::SeqCst);
+        drop(turns);
+        while !me.granted.load(Ordering::Acquire) {
+            std::thread::park();
+        }
+        Turn(&self.turns)
     }
 
     /// `Mutex::lock`, recording the wait and the holder.
@@ -269,9 +340,9 @@ impl<T> HeldMutex<T> {
 
     /// [`Self::lock`] for background maintenance that takes the lock many
     /// times in a row (#4571): callers already waiting in [`Self::lock`] go
-    /// first. `Mutex` is not fair, so a loop that releases and re-takes it
-    /// usually wins against a caller it has just woken, and the short holds of
-    /// a long pass add up to one long wait. Yields for at most [`YIELD_MAX`].
+    /// first, and so do those that come while it yields. In [`Self::lock`]'s
+    /// order alone, each of them could wait for one more hold of the pass.
+    /// Yields for at most [`YIELD_MAX`].
     #[cfg(feature = "native")]
     #[track_caller]
     pub fn lock_yielding(&self) -> LockResult<HeldGuard<'_, T>> {
@@ -290,21 +361,15 @@ impl<T> HeldMutex<T> {
         at: &'static Location<'static>,
         priority: bool,
     ) -> LockResult<HeldGuard<'_, T>> {
-        match self.inner.try_lock() {
-            Ok(g) => return Ok(self.guard(g, at)),
-            Err(TryLockError::Poisoned(p)) => {
-                return Err(PoisonError::new(self.guard(p.into_inner(), at)));
-            }
-            Err(TryLockError::WouldBlock) => {}
+        if let Some(turn) = self.try_turn() {
+            return self.enter(turn, at);
         }
         let holder = *self.holder.lock().unwrap_or_else(|e| e.into_inner());
         let started = Timer::start();
         if priority {
             self.waiting.fetch_add(1, Ordering::SeqCst);
         }
-        #[cfg(test)]
-        self.blocked.fetch_add(1, Ordering::SeqCst);
-        let locked = self.inner.lock();
+        let turn = self.wait_turn();
         if priority {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
         }
@@ -315,10 +380,7 @@ impl<T> HeldMutex<T> {
                 started.elapsed(),
             );
         }
-        match locked {
-            Ok(g) => Ok(self.guard(g, at)),
-            Err(p) => Err(PoisonError::new(self.guard(p.into_inner(), at))),
-        }
+        self.enter(turn, at)
     }
 
     /// How many callers have found the lock busy so far.
@@ -331,13 +393,8 @@ impl<T> HeldMutex<T> {
     #[track_caller]
     pub fn try_lock(&self) -> TryLockResult<HeldGuard<'_, T>> {
         let at = Location::caller();
-        match self.inner.try_lock() {
-            Ok(g) => Ok(self.guard(g, at)),
-            Err(TryLockError::Poisoned(p)) => Err(TryLockError::Poisoned(PoisonError::new(
-                self.guard(p.into_inner(), at),
-            ))),
-            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
-        }
+        let turn = self.try_turn().ok_or(TryLockError::WouldBlock)?;
+        Ok(self.enter(turn, at)?)
     }
 }
 
@@ -346,7 +403,9 @@ pub struct HeldGuard<'a, T> {
     owner: &'a HeldMutex<T>,
     at: &'static Location<'static>,
     since: Timer,
+    // Dropped in this order: the turn is passed on once `inner` is free.
     inner: MutexGuard<'a, T>,
+    _turn: Turn<'a>,
 }
 
 impl<T> Deref for HeldGuard<'_, T> {
@@ -438,5 +497,68 @@ mod tests {
         std::thread::spawn(job).join().unwrap();
         assert!(r.waited() >= Duration::from_secs(60));
         assert_eq!(r.longest_wait().as_deref(), Some("x"));
+    }
+
+    /// #4974: a thread that releases the lock and takes it again at once must
+    /// not get ahead of one that already waits, in either direction: neither
+    /// the projection nor the history mover may starve the other.
+    #[test]
+    fn a_waiter_gets_the_lock_before_the_releasing_thread_takes_it_again() {
+        let lock = HeldMutex::new("test lock", Vec::new());
+        std::thread::scope(|s| {
+            for round in 0..200 {
+                let mut held = lock.lock().unwrap();
+                held.clear();
+                let before = lock.blocked();
+                let waiter = s.spawn(|| lock.lock().unwrap().push("waiter"));
+                while lock.blocked() == before {
+                    std::thread::yield_now();
+                }
+                drop(held);
+                lock.lock().unwrap().push("releaser");
+                waiter.join().unwrap();
+                assert_eq!(*lock.lock().unwrap(), ["waiter", "releaser"], "{round}");
+            }
+        });
+    }
+
+    /// #4974: waiters are served in the order they came.
+    #[test]
+    fn waiters_are_served_in_order() {
+        let lock = HeldMutex::new("test lock", Vec::new());
+        let held = lock.lock().unwrap();
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let lock = &lock;
+                s.spawn(move || lock.lock().unwrap().push(i));
+                while lock.blocked() == i {
+                    std::thread::yield_now();
+                }
+            }
+            drop(held);
+        });
+        assert_eq!(*lock.lock().unwrap(), [0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    /// The hand-off keeps what callers rely on: a `try_lock` never waits, a
+    /// panic poisons the lock, and a waiter still gets it then.
+    #[test]
+    fn try_lock_and_poisoning_work_across_a_hand_off() {
+        let lock = HeldMutex::new("test lock", 0);
+        let held = lock.lock().unwrap();
+        assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| lock.lock().is_err());
+            while lock.blocked() == 0 {
+                std::thread::yield_now();
+            }
+            let panicking = std::panic::AssertUnwindSafe(move || {
+                let _held = held;
+                panic!("while holding the lock");
+            });
+            assert!(std::panic::catch_unwind(panicking).is_err());
+            assert!(waiter.join().unwrap(), "the waiter sees the poison");
+        });
+        assert!(matches!(lock.try_lock(), Err(TryLockError::Poisoned(_))));
     }
 }

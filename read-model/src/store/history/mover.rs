@@ -2,6 +2,8 @@
 //! the history what was deleted, recalled or retracted.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use nanobpmn_engine_core::Key;
 use rusqlite::{Connection, params};
@@ -12,6 +14,18 @@ use super::{
     codec, hot,
 };
 use crate::store::{ReadStore, evictable_terminal_predicate, now_ms};
+
+/// How long the mover leaves the projection alone, as a multiple of what the
+/// projection waited: three means it waits a quarter of the time at most.
+const REST_PER_WAIT: u32 = 3;
+
+/// The longest rest, so that the mover is never stopped and notices a shutdown.
+const MAX_REST: Duration = Duration::from_secs(5);
+
+/// How long to rest after the projection waited `waited`.
+fn rest_for(waited: Duration) -> Duration {
+    waited.saturating_mul(REST_PER_WAIT).min(MAX_REST)
+}
 
 /// What one pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -92,6 +106,26 @@ fn seal(tx: &Connection, sizes: &[(u64, u64)]) -> Result<(), HistoryError> {
 }
 
 impl ReadStore {
+    /// [`Self::move_completed`] beside a running projection (#4974). The locks
+    /// serve both in turn, which alone would let the mover take up to half of
+    /// the projection's time. So it first rests in proportion to what the
+    /// projection has waited since the last call, and not at all when the
+    /// projection did not wait.
+    pub fn move_completed_sharing(&self) -> Result<MoveSummary, HistoryError> {
+        let rest = self.mover_rest()?;
+        if !rest.is_zero() {
+            std::thread::sleep(rest);
+        }
+        self.move_completed()
+    }
+
+    /// The rest the mover owes the projection; it is owed once.
+    pub(super) fn mover_rest(&self) -> Result<Duration, HistoryError> {
+        let (split, _) = self.split_on()?;
+        let waited = split.projection_waited_us.swap(0, Ordering::Relaxed);
+        Ok(rest_for(Duration::from_micros(waited)))
+    }
+
     /// Hands one batch to the history, then carries out pending removals.
     /// Call it until it moves nothing. Safe to stop or crash at any point.
     pub fn move_completed(&self) -> Result<MoveSummary, HistoryError> {

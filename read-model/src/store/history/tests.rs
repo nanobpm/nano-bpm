@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use nanobpmn_engine_core::{Event, Key, MessageSubscriptionKind, Value, compose_key};
 
@@ -321,6 +322,47 @@ fn completed_instances_move_and_running_ones_stay() {
     rig.check("after a move");
     rig.crash();
     rig.check("after a restart");
+}
+
+/// #4974: the mover rests three times as long as the projection waited for a
+/// lock, once, and not at all when the projection did not wait.
+#[test]
+fn the_mover_rests_in_proportion_to_what_the_projection_waited() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=2);
+    let store = rig.store().clone();
+    let _ = store.mover_rest().unwrap();
+    assert_eq!(store.mover_rest().unwrap(), Duration::ZERO);
+
+    let hold = Duration::from_millis(20);
+    let (more, base) = ([created(3, None), completed(3)], rig.log.len() as u64);
+    std::thread::scope(|s| {
+        let held = store.write_lock.lock().unwrap();
+        let before = store.write_lock.blocked();
+        let projection = s.spawn(|| {
+            let refs: Vec<&Event> = more.iter().collect();
+            store.export_at_time(Some(base), &refs, 1_000).unwrap();
+        });
+        while store.write_lock.blocked() == before {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(hold);
+        drop(held);
+        projection.join().unwrap();
+    });
+    let waited = store.last_export_stages().lock_wait;
+    assert!(waited >= hold);
+    let rest = store.mover_rest().unwrap();
+    // The counter keeps whole microseconds.
+    let lost = waited * 3 - rest;
+    assert!(lost < Duration::from_micros(4), "{waited:?} {rest:?}");
+    assert_eq!(store.mover_rest().unwrap(), Duration::ZERO, "owed once");
+
+    // However long the wait was, the mover goes on.
+    let split = store.split.as_ref().unwrap();
+    split.projection_waited(Duration::from_secs(3600));
+    assert_eq!(store.mover_rest().unwrap(), Duration::from_secs(5));
+    assert!(store.move_completed_sharing().unwrap().moved > 0);
 }
 
 /// Stops the mover at each of its steps, then does `after`.
