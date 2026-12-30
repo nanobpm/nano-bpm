@@ -6,14 +6,22 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nano_server_storage::history_archive::BoundedArchive;
+use nano_server_storage::history_archive::{
+    BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive, ExporterArchive, GenerationSource,
+    OwnerCheck,
+};
 use nano_server_storage::metrics;
 use nano_server_storage::readstore::{ReadModel, ReadStore};
+use nano_server_storage::split_history::LogRange;
 use nanobpmn_read_model::history::HistoryError;
 use nanobpmn_read_model::history::exchange::PeerUpdate;
 use nanobpmn_read_model::history::split::{RetentionLimits, RetentionMode};
 
-use crate::{ServerImpl, falcon, unix_now_ms};
+use crate::{
+    ArchiveTarget, ReadExporterCfg, ServerImpl, archive_epoch_path,
+    exporter_deletion_coverage_sink, falcon, history_archive_max_body, history_archive_timeout,
+    unix_now_ms,
+};
 
 /// How often each task looks for work.
 const WAKE: Duration = Duration::from_millis(200);
@@ -27,6 +35,104 @@ const EXCHANGE_LIMIT: usize = 500;
 /// The size of an exchange as JSON. Half of the smallest frame a peer may be
 /// configured to accept, which leaves room for the frame around it.
 const EXCHANGE_BYTES: usize = nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES / 2;
+
+/// Which of partition `p`'s events the shared journal still has.
+pub(crate) fn log_range(recovery: &crate::seglog::MultiSegRecovery, p: u64) -> LogRange {
+    let floor = recovery.pp_base.get(p as usize).copied().unwrap_or(0);
+    let kept = recovery.tagged.iter().filter(|(tag, _)| *tag == p).count();
+    LogRange {
+        floor,
+        end: floor + kept as u64,
+    }
+}
+
+/// What `shards` take on disk, as [`crate::HistoryDiskInputs`] counts it: the
+/// bytes retention can reuse, and those it never reclaims (#2274).
+///
+/// With separate history files (#4593) one budget covers the hot store and the
+/// files, so both are credited. The free pages of the hot store are not: only
+/// the hot store can fill them, not the history. The incomplete records are the
+/// old terminal archive; retention removes them only when it `drops`.
+pub(crate) fn history_footprint<'a>(
+    shards: impl Iterator<Item = &'a ReadStore>,
+    drops: bool,
+) -> (u64, u64) {
+    let (mut reusable, mut kept) = (0u64, 0u64);
+    for shard in shards {
+        let (file, live) = shard.db_page_stats();
+        kept = kept.saturating_add(shard.terminal_archive_bytes());
+        if !shard.is_split() {
+            reusable = reusable.saturating_add(file);
+            continue;
+        }
+        reusable = reusable
+            .saturating_add(live)
+            .saturating_add(shard.split_history_bytes());
+        let incomplete = shard.incomplete_records().map_or_else(
+            |e| {
+                tracing::warn!("the incomplete records are missing from the budget: {e}");
+                0
+            },
+            |(_, bytes)| bytes,
+        );
+        let side = if drops { &mut reusable } else { &mut kept };
+        *side = side.saturating_add(incomplete);
+    }
+    (reusable, kept)
+}
+
+/// Opens the archive of one shard's history. `None`, logged, when it is not
+/// available: then nothing may be deleted.
+pub(crate) fn open_history_archive(
+    store: &Arc<ReadStore>,
+    partition: u64,
+    target: &ArchiveTarget,
+    owner_check: OwnerCheck,
+) -> Option<BoundedArchive> {
+    let opened = match target {
+        ArchiveTarget::Dir(dir) => DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
+            .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
+        ArchiveTarget::S3(cfg) => nano_server_storage::history_archive_s3::S3Archive::new(
+            cfg.clone(),
+            partition,
+            history_archive_timeout(),
+        )
+        .and_then(|a| BoundedArchive::s3(a, history_archive_timeout(), unix_now_ms)),
+        ArchiveTarget::Exporter(endpoint) => archive_epoch_path(store.path())
+            .and_then(|p| GenerationSource::open(&p))
+            .and_then(|generations| {
+                ExporterArchive::new(
+                    endpoint.clone(),
+                    ReadExporterCfg::transport_secret(
+                        endpoint,
+                        "history archive",
+                        "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
+                    ),
+                    partition,
+                    history_archive_timeout(),
+                    generations,
+                )
+            })
+            .map(|a| {
+                a.with_max_body(history_archive_max_body())
+                    .with_owner_check(owner_check)
+                    .with_boundary_sink(exporter_deletion_coverage_sink(store, partition))
+            })
+            .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
+    };
+    match opened {
+        Ok(a) => Some(a),
+        Err(e) => {
+            tracing::error!(
+                partition,
+                target = %target,
+                "history archive unavailable ({e}); retention disabled for this shard — \
+                 nothing will be deleted"
+            );
+            None
+        }
+    }
+}
 
 /// The limits of one shard's history for the resolved retention policy.
 pub(crate) fn limits(retention: crate::ShardRetention, archive: bool) -> RetentionLimits {
@@ -276,7 +382,7 @@ pub(crate) fn spawn_exchange(server: ServerImpl) {
 
 #[cfg(test)]
 mod tests {
-    use nano_server_storage::split_history::{LogRange, SplitConfig};
+    use nano_server_storage::split_history::SplitConfig;
     use nanobpmn_engine_core::Event;
 
     use super::*;
@@ -333,7 +439,7 @@ mod tests {
         while move_backlog(&store, Duration::ZERO).unwrap() {}
         let history = store.split_history_bytes();
         assert!(history > 0);
-        let (reusable, kept) = crate::history_footprint([&store].into_iter(), true);
+        let (reusable, kept) = history_footprint([&store].into_iter(), true);
         assert_eq!((reusable, kept), (store.db_page_stats().1 + history, 0));
 
         // Free space is at the reserve: what is there is all there may be.
@@ -352,14 +458,8 @@ mod tests {
         let (_, records) = store.incomplete_records().unwrap();
         assert!(records > 0);
         let shards = || [&store].into_iter();
-        assert_eq!(
-            crate::history_footprint(shards(), true),
-            (reusable + records, 0)
-        );
-        assert_eq!(
-            crate::history_footprint(shards(), false),
-            (reusable, records)
-        );
+        assert_eq!(history_footprint(shards(), true), (reusable + records, 0));
+        assert_eq!(history_footprint(shards(), false), (reusable, records));
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -5163,16 +5163,6 @@ fn rebuild_read_model_legacy(
 
 use nano_server_storage::readstore::shard_db_path;
 
-/// Which of partition `p`'s events the shared journal still has.
-fn split_log_range(recovery: &seglog::MultiSegRecovery, p: u64) -> split_history::LogRange {
-    let floor = recovery.pp_base.get(p as usize).copied().unwrap_or(0);
-    let kept = recovery.tagged.iter().filter(|(tag, _)| *tag == p).count();
-    split_history::LogRange {
-        floor,
-        end: floor + kept as u64,
-    }
-}
-
 /// Opens one read-store shard per owned partition (file-backed when `db_path` is
 /// set, else in-memory) and wraps them in a [`ReadModel`]. Returns the model plus
 /// the shard handles paired with their partition ids (for boot catch-up).
@@ -5519,7 +5509,7 @@ fn build_server(
     // The mode decides what retention can reclaim, and does not depend on the
     // budget, which is set below.
     let retention = retention_from_env(0);
-    let (read_model_bytes, terminal_archive_bytes) = history_footprint(
+    let (read_model_bytes, terminal_archive_bytes) = split_history_tasks::history_footprint(
         pending.iter().map(|(_, shard, _, _)| shard.as_ref()),
         matches!(retention, RetentionCfg::Drop { .. }),
     );
@@ -5722,9 +5712,9 @@ fn build_server(
             let me = server.engine.topology().node_id as u64;
             let owner_check: nano_server_storage::history_archive::OwnerCheck =
                 Box::new(move || !raft_enabled() || raft_leads(&raft, me, pid));
-            let archive = archive_target
-                .as_ref()
-                .and_then(|target| open_history_archive(&shard, pid, target, owner_check));
+            let archive = archive_target.as_ref().and_then(|target| {
+                split_history_tasks::open_history_archive(&shard, pid, target, owner_check)
+            });
             if let Err(e) = split_history_tasks::spawn_worker(shard.clone(), pid, archive) {
                 refuse_to_start(&format!("cannot start the history thread: {e}"));
             }
@@ -6914,62 +6904,6 @@ fn raft_leads(registry: &crate::raft::RaftRegistry, me: u64, p: u64) -> bool {
         .unwrap_or(false)
 }
 
-/// Opens the archive of one shard's history. `None`, logged, when it is not
-/// available: then nothing may be deleted.
-fn open_history_archive(
-    store: &Arc<ReadStore>,
-    partition: u64,
-    target: &ArchiveTarget,
-    owner_check: nano_server_storage::history_archive::OwnerCheck,
-) -> Option<nano_server_storage::history_archive::BoundedArchive> {
-    use nano_server_storage::history_archive::{
-        BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive, ExporterArchive, GenerationSource,
-    };
-    let opened = match target {
-        ArchiveTarget::Dir(dir) => DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
-            .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
-        ArchiveTarget::S3(cfg) => nano_server_storage::history_archive_s3::S3Archive::new(
-            cfg.clone(),
-            partition,
-            history_archive_timeout(),
-        )
-        .and_then(|a| BoundedArchive::s3(a, history_archive_timeout(), unix_now_ms)),
-        ArchiveTarget::Exporter(endpoint) => archive_epoch_path(store.path())
-            .and_then(|p| GenerationSource::open(&p))
-            .and_then(|generations| {
-                ExporterArchive::new(
-                    endpoint.clone(),
-                    ReadExporterCfg::transport_secret(
-                        endpoint,
-                        "history archive",
-                        "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
-                    ),
-                    partition,
-                    history_archive_timeout(),
-                    generations,
-                )
-            })
-            .map(|a| {
-                a.with_max_body(history_archive_max_body())
-                    .with_owner_check(owner_check)
-                    .with_boundary_sink(exporter_deletion_coverage_sink(store, partition))
-            })
-            .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
-    };
-    match opened {
-        Ok(a) => Some(a),
-        Err(e) => {
-            tracing::error!(
-                partition,
-                target = %target,
-                "history archive unavailable ({e}); retention disabled for this shard — \
-                 nothing will be deleted"
-            );
-            None
-        }
-    }
-}
-
 /// Spawns the decoupled adaptive-retention pruner for one shard. Disk-pressure
 /// pruning is expensive relative to a single insert (it must find and delete the
 /// oldest terminal instances), and the exporter thread is already saturated
@@ -7006,10 +6940,13 @@ fn spawn_adaptive_pruner(
         None => None,
         // Fail closed: no archive, no pruning. Disk-pressure degradation
         // bounds growth instead.
-        Some(target) => match open_history_archive(&store, partition, target, owner_check) {
-            Some(a) => Some(a),
-            None => return,
-        },
+        Some(target) => {
+            match split_history_tasks::open_history_archive(&store, partition, target, owner_check)
+            {
+                Some(a) => Some(a),
+                None => return,
+            }
+        }
     };
     // #3046: a shard whose deletion coverage started in this build awaits
     // its append-order boundary. This pruner holds the directory archive's
@@ -9169,43 +9106,11 @@ struct HistoryDiskInputs {
     /// Free bytes an unprivileged writer can use, if measurable.
     free: Option<u64>,
     /// On-disk size of the read model already (reusable by eviction), with its
-    /// history files: see [`history_footprint`].
+    /// history files: see [`split_history_tasks::history_footprint`].
     read_model_bytes: u64,
     /// On-disk size of the co-located terminal-audit archives (#831/#2274):
     /// history that eviction never reclaims.
     terminal_archive_bytes: u64,
-}
-
-/// What `shards` take on disk, as [`HistoryDiskInputs`] counts it: the bytes
-/// retention can reuse, and those it never reclaims (#2274).
-///
-/// With separate history files (#4593) one budget covers the hot store and the
-/// files, so both are credited. The free pages of the hot store are not: only
-/// the hot store can fill them, not the history. The incomplete records are the
-/// old terminal archive; retention removes them only when it `drops`.
-fn history_footprint<'a>(shards: impl Iterator<Item = &'a ReadStore>, drops: bool) -> (u64, u64) {
-    let (mut reusable, mut kept) = (0u64, 0u64);
-    for shard in shards {
-        let (file, live) = shard.db_page_stats();
-        kept = kept.saturating_add(shard.terminal_archive_bytes());
-        if !shard.is_split() {
-            reusable = reusable.saturating_add(file);
-            continue;
-        }
-        reusable = reusable
-            .saturating_add(live)
-            .saturating_add(shard.split_history_bytes());
-        let incomplete = shard.incomplete_records().map_or_else(
-            |e| {
-                tracing::warn!("the incomplete records are missing from the budget: {e}");
-                0
-            },
-            |(_, bytes)| bytes,
-        );
-        let side = if drops { &mut reusable } else { &mut kept };
-        *side = side.saturating_add(incomplete);
-    }
-    (reusable, kept)
 }
 
 /// Measures [`HistoryDiskInputs`] for the read-model data dir.
@@ -43014,7 +42919,7 @@ async fn main() {
                     multi_seg = Some((Arc::clone(&recovery.shared), partitions as u64));
                     let (read_model, _) =
                         open_sharded_read_model(db_path.as_deref(), &owned, false, |p| {
-                            Some(split_log_range(&recovery, p))
+                            Some(split_history_tasks::log_range(&recovery, p))
                         });
                     catch_up_read_model(&read_model, &recovery);
                     let recovered = !recovery.fresh;
@@ -43122,7 +43027,7 @@ async fn main() {
                     multi_seg = Some((Arc::clone(&recovery.shared), partitions as u64));
                     let (read_model, _) =
                         open_sharded_read_model(db_path.as_deref(), &owned, false, |p| {
-                            Some(split_log_range(&recovery, p))
+                            Some(split_history_tasks::log_range(&recovery, p))
                         });
                     catch_up_read_model(&read_model, &recovery);
                     let recovered = !recovery.fresh;

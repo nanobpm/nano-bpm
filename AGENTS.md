@@ -226,7 +226,7 @@ crate that is failing it — these are the traps the fleet hit:
   run the pinned-nightly `make fmt` — it reflows the longer chains.
 
 - **Windows-only code is clippy-gated too (#1372).** `cfg(windows)` /
-  `not(unix)` / `target_env = "msvc"` code in `server` is linted
+  `not(unix)` / `target_env = "msvc"` code in `server` and `read-model` is linted
   by the `*-windows*` entries of `scripts/clippy-matrix.json`, which cross-check
   `x86_64-pc-windows-msvc` from the Linux runner via `cargo xwin clippy`
   (check only, no link) inside the existing `server` required
