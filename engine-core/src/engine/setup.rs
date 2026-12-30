@@ -86,6 +86,8 @@ impl Engine {
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
             track_dirty_vars: false,
+            track_ended_vars: false,
+            ended_vars: Vec::new(),
             retire_cursor: 0,
             dirty_vars: BTreeSet::new(),
             forgotten_vars: BTreeSet::new(),
@@ -130,6 +132,9 @@ impl Engine {
             scope_teardown_stage_cleanup: true,
             adhoc_completion_waits: true,
             adhoc_terminated_tool_release: true,
+            event_subprocess_enclosing_compensation: true,
+            listener_job_error_rejection: true,
+            adhoc_cancelled_end_listeners: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
@@ -139,6 +144,7 @@ impl Engine {
             capability_activation_envelope: Vec::new(),
             legacy_config_distribution: false,
             usage_assigned_at: true,
+            camunda_job_priority: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             subscription_process_id_envelope: false,
@@ -439,6 +445,34 @@ impl Engine {
         self.adhoc_terminated_tool_release = enabled;
     }
 
+    /// Sets whether a compensation throw without an `activityRef` in an event
+    /// sub-process also compensates the enclosing scope (#4798) without the
+    /// partition having activated
+    /// [`super::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY`]. On by
+    /// default; a replicated host turns it off, so every replica switches on
+    /// the activation latch.
+    pub fn set_event_subprocess_enclosing_compensation(&mut self, enabled: bool) {
+        self.event_subprocess_enclosing_compensation = enabled;
+    }
+
+    /// Sets whether a BPMN error thrown from a listener job is rejected
+    /// (#4839) without the partition having activated
+    /// [`super::LISTENER_JOB_ERROR_REJECTION_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so every replica switches on the
+    /// activation latch.
+    pub fn set_listener_job_error_rejection(&mut self, enabled: bool) {
+        self.listener_job_error_rejection = enabled;
+    }
+
+    /// Sets whether an ad-hoc container that cancels its remaining instances
+    /// runs its `end` listeners (#4853) without the partition having activated
+    /// [`super::ADHOC_CANCELLED_END_LISTENERS_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so every replica switches on the
+    /// activation latch.
+    pub fn set_adhoc_cancelled_end_listeners(&mut self, enabled: bool) {
+        self.adhoc_cancelled_end_listeners = enabled;
+    }
+
     /// Sets whether a byte-bounded broadcast may stage an oversized signal
     /// recipient's output across commands (#3611, #4052). On by default; a
     /// replicated host sets it per command from the entry's mark, decided
@@ -695,6 +729,14 @@ impl Engine {
     /// `true`.
     pub fn set_usage_assigned_at(&mut self, enabled: bool) {
         self.usage_assigned_at = enabled;
+    }
+
+    /// Allows Camunda job-priority resolution (#4663) without the partition's
+    /// `job-priority-v1` activation latch. The Raft apply loop passes `false`,
+    /// so replicas on different releases mint the same jobs until every member
+    /// supports it; the latch then turns it on for good.
+    pub fn set_camunda_job_priority(&mut self, enabled: bool) {
+        self.camunda_job_priority = enabled;
     }
 
     /// The `assigned_at` a `UserTaskAssigned` emitted now carries (#3278):
@@ -1377,6 +1419,8 @@ impl Engine {
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
             track_dirty_vars: false,
+            track_ended_vars: false,
+            ended_vars: Vec::new(),
             retire_cursor: 0,
             dirty_vars: BTreeSet::new(),
             forgotten_vars: BTreeSet::new(),
@@ -1421,6 +1465,9 @@ impl Engine {
             scope_teardown_stage_cleanup: true,
             adhoc_completion_waits: true,
             adhoc_terminated_tool_release: true,
+            event_subprocess_enclosing_compensation: true,
+            listener_job_error_rejection: true,
+            adhoc_cancelled_end_listeners: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
@@ -1430,6 +1477,7 @@ impl Engine {
             capability_activation_envelope: Vec::new(),
             legacy_config_distribution: false,
             usage_assigned_at: true,
+            camunda_job_priority: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             subscription_process_id_envelope: false,

@@ -273,6 +273,53 @@ fn next_install_transfer_id() -> u64 {
 /// Outstanding forwarded requests awaiting a `CommandResult`, keyed by `corr`.
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<PeerResult>>>>;
 
+/// Encodes a request frame exactly as it goes on the wire: with the markers
+/// of the task sending it. The ONE encoder every request uses
+/// ([`PeerLink::request_on`]) and every outbound size check measures
+/// ([`encode_within`]), so a size preflight can never compare a
+/// frame other than the one that is sent against the receiver's cap (#4575).
+fn encode_outbound(frame: &ClientFrame) -> String {
+    // #2700: a forwarded command carries its ORIGINAL caller, never this
+    // node's identity. Every forward funnels through here, so the caller
+    // of the task forwarding it rides on every request frame.
+    let caller = crate::caller::current();
+    // #4092: a trusted operator action keeps its strict-mode exemption
+    // on the owner it is forwarded to.
+    let operator = crate::caller::is_operator_origin();
+    // #4043: the task-local client mark does not cross the connection, so
+    // internal work says so on the frame and the owner never sheds it.
+    let internal = !nano_server_storage::caller_scope::is_client_command();
+    // #4575: only an explicit continuation of an already-accepted request is
+    // exempt from strict enforcement on the owner. Unscoped work is sent
+    // without this mark, so a client path that lost its scope is held there
+    // like any client command.
+    let continuation = nano_server_storage::caller_scope::is_continuation();
+    #[allow(
+        clippy::expect_used,
+        reason = "ClientFrame and CallerClaims are derived-Serialize wire types with no fallible fields; serialization cannot fail"
+    )]
+    nano_falcon_protocol::encode_forwarded_work(
+        frame,
+        caller.as_ref(),
+        operator,
+        internal,
+        continuation,
+    )
+    .expect("ClientFrame serializes")
+}
+
+/// [`encode_outbound`] for a receiver that takes at most `cap` bytes: the
+/// exact text to send, or its length when it does not fit. The ONE size check
+/// for outbound frames, so whatever marks a frame carries are measured (#4575).
+fn encode_within(frame: &ClientFrame, cap: usize) -> Result<String, usize> {
+    let txt = encode_outbound(frame);
+    if txt.len() <= cap {
+        Ok(txt)
+    } else {
+        Err(txt.len())
+    }
+}
+
 /// Removes one outstanding correlation from its [`Pending`] table on drop, making
 /// [`PeerLink::request_on`] cancellation-safe (#1582). Removing an entry the
 /// reader already resolved is a harmless no-op (correlation ids are unique).
@@ -743,7 +790,21 @@ impl PeerLink {
                         }
                     }
                     Ok(Message::Close(_)) | Err(_) => break,
-                    // Ping/Pong/frame: tungstenite answers pings itself.
+                    // The answer to `ping`, which carries its `corr`.
+                    Ok(Message::Pong(payload)) => {
+                        if let Ok(corr) = <[u8; 8]>::try_from(payload.as_ref())
+                            && let Some(tx) = reader_pending
+                                .lock()
+                                .await
+                                .remove(&u64::from_be_bytes(corr))
+                        {
+                            let _ = tx.send(PeerResult {
+                                status: 200,
+                                body: None,
+                            });
+                        }
+                    }
+                    // Ping/frame: tungstenite answers pings itself.
                     Ok(_) => {}
                 }
             }
@@ -840,34 +901,43 @@ impl PeerLink {
     where
         F: FnOnce(u64) -> ClientFrame,
     {
+        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+        let txt = encode_outbound(&build(corr));
+        self.send_encoded_on(out, pending, lane_up, timeout, corr, txt)
+            .await
+    }
+
+    /// Sends an already [`encode_outbound`]-encoded request frame `txt`
+    /// (whose correlation is `corr`) on the given lane and awaits its reply.
+    /// The second half of [`request_on`](Self::request_on), shared with
+    /// callers that must measure the exact outbound frame before sending it
+    /// (`install_deployment_sized`), so the measured and the sent bytes are
+    /// the same string.
+    async fn send_encoded_on(
+        &self,
+        out: &mpsc::Sender<Message>,
+        pending: &Pending,
+        lane_up: &AtomicBool,
+        timeout: Duration,
+        corr: u64,
+        txt: String,
+    ) -> Result<PeerResult, PeerError> {
         // Admission is gated on THIS lane's health only (#1582).
         if !lane_up.load(Ordering::Relaxed) {
             return Err(PeerError::NotSent);
         }
-        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
-        let frame = build(corr);
-        // #2700: a forwarded command carries its ORIGINAL caller, never this
-        // node's identity. Every forward funnels through here, so the caller
-        // of the task forwarding it rides on every request frame.
-        let caller = crate::caller::current();
-        // #4092: a trusted operator action keeps its strict-mode exemption
-        // on the owner it is forwarded to.
-        let operator = crate::caller::is_operator_origin();
-        // #4043: the task-local client mark does not cross the connection, so
-        // internal work says so on the frame and the owner never sheds it.
-        let internal = !nano_server_storage::caller_scope::is_client_command();
-        #[allow(
-            clippy::expect_used,
-            reason = "ClientFrame and CallerClaims are derived-Serialize wire types with no fallible fields; serialization cannot fail"
-        )]
-        let txt = nano_falcon_protocol::encode_forwarded_frame(
-            &frame,
-            caller.as_ref(),
-            operator,
-            internal,
-        )
-        .expect("ClientFrame serializes");
+        Self::await_reply(out, pending, corr, Message::Text(txt.into()), timeout).await
+    }
 
+    /// Queues `message` and awaits what the reader resolves `corr` with, all
+    /// within `timeout`.
+    async fn await_reply(
+        out: &mpsc::Sender<Message>,
+        pending: &Pending,
+        corr: u64,
+        message: Message,
+        timeout: Duration,
+    ) -> Result<PeerResult, PeerError> {
         let (tx, rx) = oneshot::channel();
         pending.lock().await.insert(corr, tx);
         // Cancellation safety (#1582): from here on, however this future ends —
@@ -885,12 +955,11 @@ impl PeerLink {
         // an attempt never exceeds `timeout` in total. The guard above cleans
         // up the entry either way.
         let deadline = tokio::time::Instant::now() + timeout;
-        let sent =
-            match tokio::time::timeout_at(deadline, out.send(Message::Text(txt.into()))).await {
-                Ok(sent) => sent,
-                // Admission timed out: the frame never entered the queue.
-                Err(_) => return Err(PeerError::NotSent),
-            };
+        let sent = match tokio::time::timeout_at(deadline, out.send(message)).await {
+            Ok(sent) => sent,
+            // Admission timed out: the frame never entered the queue.
+            Err(_) => return Err(PeerError::NotSent),
+        };
         if sent.is_err() {
             // The writer is gone: the frame was never queued.
             return Err(PeerError::NotSent);
@@ -1469,28 +1538,34 @@ impl PeerLink {
         cap: usize,
         step_limit: Option<Duration>,
     ) -> Result<PeerResult, PeerError> {
-        use nano_falcon_protocol::install_transfer::{SLICE_ENVELOPE_BYTES, slice_json};
+        use nano_falcon_protocol::install_transfer::slice_json;
+        let step = step_limit.unwrap_or_else(request_timeout);
+        // #4575: the decision measures the frame AS SENT (caller, operator and
+        // internal-work markers included), and that same string is sent.
+        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
         let whole = ClientFrame::InstallDeployment {
-            corr: u64::MAX,
+            corr,
             events,
             operation_reference,
         };
-        let frame_len = serde_json::to_vec(&whole)
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX);
+        let frame_len = match encode_within(&whole, cap) {
+            Ok(txt) => {
+                return self
+                    .send_encoded_on(
+                        &self.out_app,
+                        &self.pending_app,
+                        &self.app_connected,
+                        step,
+                        corr,
+                        txt,
+                    )
+                    .await;
+            }
+            Err(frame_len) => frame_len,
+        };
         let ClientFrame::InstallDeployment { events, .. } = whole else {
             return Err(PeerError::NotSent);
         };
-        let step = step_limit.unwrap_or_else(request_timeout);
-        if frame_len <= cap {
-            return self
-                .request_within(step, |corr| ClientFrame::InstallDeployment {
-                    corr,
-                    events,
-                    operation_reference,
-                })
-                .await;
-        }
         let too_large = |why: &str| PeerResult {
             status: 413,
             body: Some(Value::from(format!(
@@ -1506,7 +1581,18 @@ impl PeerLink {
         let Ok(json) = serde_json::to_string(&events) else {
             return Ok(too_large("does not serialize"));
         };
-        let Some(slices) = slice_json(&json, cap.saturating_sub(SLICE_ENVELOPE_BYTES)) else {
+        // A slice's envelope is measured the same way: the widest slice frame
+        // with no payload, markers included, so `envelope + payload <= cap`.
+        let envelope = encode_outbound(&ClientFrame::InstallDeploymentSlice {
+            corr: u64::MAX,
+            transfer: u64::MAX,
+            seq: u64::MAX,
+            bytes: String::new(),
+            last: false,
+            operation_reference,
+        })
+        .len();
+        let Some(slices) = slice_json(&json, cap.saturating_sub(envelope)) else {
             return Ok(too_large("the cap leaves no room for a slice"));
         };
         let transfer = next_install_transfer_id();
@@ -1516,15 +1602,27 @@ impl PeerLink {
             body: None,
         };
         for (seq, bytes) in slices.into_iter().enumerate() {
+            let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+            let slice = ClientFrame::InstallDeploymentSlice {
+                corr,
+                transfer,
+                seq: seq as u64,
+                bytes: bytes.to_string(),
+                last: seq == last_seq,
+                operation_reference,
+            };
+            let Ok(txt) = encode_within(&slice, cap) else {
+                return Ok(too_large("a slice frame exceeds the cap"));
+            };
             reply = self
-                .request_within(step, |corr| ClientFrame::InstallDeploymentSlice {
+                .send_encoded_on(
+                    &self.out_app,
+                    &self.pending_app,
+                    &self.app_connected,
+                    step,
                     corr,
-                    transfer,
-                    seq: seq as u64,
-                    bytes: bytes.to_string(),
-                    last: seq == last_seq,
-                    operation_reference,
-                })
+                    txt,
+                )
                 .await?;
             if !(200..300).contains(&reply.status) {
                 return Ok(reply);
@@ -1926,6 +2024,68 @@ impl PeerLink {
         .await
     }
 
+    /// Asks this peer how much of each partition it holds (#4684), within
+    /// `budget`. With `seal`, it first stops taking replication for that
+    /// partition. On the Raft lane, which never queues behind app requests.
+    pub async fn replica_lineage(
+        &self,
+        budget: Duration,
+        seal: Option<nano_falcon_protocol::LineageSeal>,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_on(
+            &self.out_raft,
+            &self.pending_raft,
+            &self.raft_connected,
+            budget,
+            |corr| ClientFrame::ReplicaLineage { corr, seal },
+        )
+        .await
+    }
+
+    /// Whether this peer still answers on the Raft lane, within `budget`. The
+    /// connected flags do not tell: they stay set when a host is lost without
+    /// closing its sockets. A WebSocket ping, so every release answers it.
+    pub async fn ping(&self, budget: Duration) -> Result<(), PeerError> {
+        if !self.is_raft_connected() {
+            return Err(PeerError::NotSent);
+        }
+        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+        let ping = Message::Ping(corr.to_be_bytes().to_vec().into());
+        Self::await_reply(&self.out_raft, &self.pending_raft, corr, ping, budget)
+            .await
+            .map(|_| ())
+    }
+
+    /// Asks this peer for the role and health of its own replicas (#4888). On
+    /// the Raft lane, like [`replica_lineage`](Self::replica_lineage).
+    pub async fn replica_status(&self, budget: Duration) -> Result<PeerResult, PeerError> {
+        self.request_on(
+            &self.out_raft,
+            &self.pending_raft,
+            &self.raft_connected,
+            budget,
+            |corr| ClientFrame::ReplicaStatus { corr },
+        )
+        .await
+    }
+
+    /// Sends a layout-group request (ADR 0076) on the Raft lane, like
+    /// [`raft_read_index`](Self::raft_read_index).
+    pub async fn layout_group(
+        &self,
+        rpc: Value,
+        timeout: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_on(
+            &self.out_raft,
+            &self.pending_raft,
+            &self.raft_connected,
+            timeout,
+            |corr| ClientFrame::LayoutGroup { corr, rpc },
+        )
+        .await
+    }
+
     /// Forwards a job-retries update to the peer that owns the job's partition.
     pub async fn update_job_retries(
         &self,
@@ -1969,11 +2129,16 @@ impl PeerLink {
         .await
     }
 
+    /// Forwards a job update to the peer that owns the job's partition. A
+    /// `priority` needs a link that supports
+    /// [`FEATURE_JOB_PRIORITY`](nano_falcon_protocol::cluster_join::FEATURE_JOB_PRIORITY)
+    /// (the caller checks: an older peer would drop it).
     pub async fn update_job(
         &self,
         job_key: String,
         retries: Option<i32>,
         timeout: Option<i64>,
+        priority: Option<i32>,
         operation_reference: Option<i64>,
         lease_token: Option<String>,
     ) -> Result<PeerResult, PeerError> {
@@ -1982,6 +2147,7 @@ impl PeerLink {
             job_key,
             retries,
             timeout,
+            priority,
             operation_reference,
             lease_token,
             job_lease_token: None,
@@ -2090,6 +2256,25 @@ impl PeerLink {
     pub async fn exporting_replica_phase(&self, partition: u64) -> Result<PeerResult, PeerError> {
         self.request_within(exporting_phase_timeout(None), |corr| {
             ClientFrame::ExportingReplicaPhase { corr, partition }
+        })
+        .await
+    }
+
+    /// Sends partition `partition`, which the peer owns, what partition `from`
+    /// has for its history (ADR 0075). A 204 means it is durable there.
+    pub async fn history_exchange(
+        &self,
+        partition: u64,
+        from: u64,
+        update: Value,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(fast_forward_timeout(), |corr| {
+            ClientFrame::HistoryExchange {
+                corr,
+                partition,
+                from,
+                update,
+            }
         })
         .await
     }
@@ -3261,6 +3446,200 @@ mod tests {
         }
     }
 
+    /// A link whose app lane is answered by a fake peer that records every
+    /// frame it receives and replies 200 to each.
+    fn recording_link() -> (PeerLink, Arc<std::sync::Mutex<Vec<String>>>) {
+        let (out_app, mut out_app_rx) = mpsc::channel::<Message>(64);
+        let (out_raft, _out_raft_rx) = mpsc::channel::<Message>(16);
+        let pending_app: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let link = PeerLink {
+            out_app,
+            pending_app: pending_app.clone(),
+            out_raft,
+            pending_raft: Arc::new(Mutex::new(HashMap::new())),
+            // Wide correlations, so every frame in a test has the same width.
+            next_corr: Arc::new(AtomicU64::new(1_000_000)),
+            app_connected: Arc::new(AtomicBool::new(true)),
+            raft_connected: Arc::new(AtomicBool::new(true)),
+            app_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            remote_features: Arc::new(vec![
+                nano_falcon_protocol::cluster_join::FEATURE_INSTALL_DEPLOYMENT_TRANSFER.to_string(),
+            ]),
+        };
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            while let Some(Message::Text(txt)) = out_app_rx.recv().await {
+                let corr = serde_json::from_str::<Value>(&txt)
+                    .ok()
+                    .and_then(|v| v.get("corr").and_then(Value::as_u64))
+                    .unwrap();
+                record.lock().unwrap().push(txt.to_string());
+                if let Some(tx) = pending_app.lock().await.remove(&corr) {
+                    let _ = tx.send(PeerResult {
+                        status: 200,
+                        body: None,
+                    });
+                }
+            }
+        });
+        (link, seen)
+    }
+
+    fn install_events() -> Vec<nanobpmn_engine_core::Event> {
+        (0..40)
+            .map(|k| nanobpmn_engine_core::Event::ProcessInstanceCompleted { instance_key: k })
+            .collect()
+    }
+
+    /// The whole install frame exactly as the next request would send it.
+    fn next_whole_frame(link: &PeerLink) -> String {
+        encode_outbound(&ClientFrame::InstallDeployment {
+            corr: link.next_corr.load(Ordering::Relaxed),
+            events: install_events(),
+            operation_reference: Some(7),
+        })
+    }
+
+    /// #4575 (R9319): the install size preflight measures the frame as sent,
+    /// internal-work marker included. At exactly that length it goes whole;
+    /// one byte under it, although the BARE frame still fits, it is sliced,
+    /// every slice frame (markers included) fits the cap, and the sliced
+    /// install completes.
+    #[tokio::test]
+    async fn install_size_preflight_measures_the_frame_as_sent() {
+        // A continuation's frames carry the marker.
+        nano_server_storage::caller_scope::continuation(assert_install_size_preflight()).await;
+    }
+
+    async fn assert_install_size_preflight() {
+        let (link, seen) = recording_link();
+        let exact = next_whole_frame(&link);
+        assert!(nano_falcon_protocol::decode_frame_internal_work(&exact));
+        let reply = link
+            .install_deployment_sized(install_events(), Some(7), exact.len(), None)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        {
+            let frames = seen.lock().unwrap();
+            assert_eq!(frames.len(), 1, "sent whole at exactly the cap");
+            assert_eq!(frames[0], exact, "the measured frame is the sent frame");
+        }
+        seen.lock().unwrap().clear();
+
+        let sent = next_whole_frame(&link);
+        let cap = sent.len() - 1;
+        let bare = serde_json::to_string(&ClientFrame::InstallDeployment {
+            corr: link.next_corr.load(Ordering::Relaxed),
+            events: install_events(),
+            operation_reference: Some(7),
+        })
+        .unwrap();
+        assert!(
+            bare.len() <= cap,
+            "precondition: only the marker breaks the cap"
+        );
+        let reply = link
+            .install_deployment_sized(install_events(), Some(7), cap, None)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200, "the sliced install completes");
+        let frames = seen.lock().unwrap().clone();
+        assert!(
+            frames.len() > 1,
+            "one byte over once the marker is added: sliced"
+        );
+        let mut joined = String::new();
+        for (i, f) in frames.iter().enumerate() {
+            assert!(
+                f.len() <= cap,
+                "slice {i} of {} bytes exceeds cap {cap}",
+                f.len()
+            );
+            assert!(nano_falcon_protocol::decode_frame_internal_work(f));
+            let v: Value = serde_json::from_str(f).unwrap();
+            assert_eq!(v["seq"].as_u64(), Some(i as u64));
+            assert_eq!(v["last"].as_bool(), Some(i + 1 == frames.len()));
+            joined.push_str(v["bytes"].as_str().unwrap());
+        }
+        assert_eq!(joined, serde_json::to_string(&install_events()).unwrap());
+    }
+
+    /// #4575 (R9319, R9356): the size check measures a frame with BOTH marks:
+    /// it fits at exactly the cap and not one byte over, although the frame
+    /// with either mark alone would. (An install frame is never a client's
+    /// command, so `internalOrigin` is not added to it and only `internalWork`
+    /// widens it; `install_size_preflight_measures_the_frame_as_sent`.)
+    #[tokio::test]
+    async fn the_size_check_measures_both_marks() {
+        use nano_falcon_protocol::{INTERNAL_MEMBER, INTERNAL_WORK_MEMBER};
+        nano_server_storage::caller_scope::continuation(async {
+            let frame = ClientFrame::BroadcastSignal {
+                corr: 1,
+                signal_name: "go".into(),
+                variables: None,
+                only_partitions: vec![1],
+                operation_reference: None,
+                signal_key: Some("7".into()),
+            };
+            let sent = encode_outbound(&frame);
+            let bare = serde_json::to_string(&frame).unwrap();
+            let marks = format!(r#","{INTERNAL_MEMBER}":true,"{INTERNAL_WORK_MEMBER}":true"#);
+            assert_eq!(sent.len(), bare.len() + marks.len(), "{sent}");
+            let len = sent.len();
+            assert_eq!(encode_within(&frame, len), Ok(sent), "exactly the cap");
+            assert_eq!(encode_within(&frame, len - 1), Err(len), "one byte over");
+        })
+        .await;
+    }
+
+    /// #4575 (R9335, R9356): the two marks have separate jobs. `internalWork`
+    /// (strict-enforcement exemption) is opt-in: only an explicit continuation
+    /// carries it, never unscoped work, a client's or an operator's command, a
+    /// bare spawn that lost the client's scope, or cleared internal work.
+    /// `internalOrigin` (never shed) is on everything but a client's command.
+    #[tokio::test]
+    async fn only_an_explicit_continuation_is_sent_with_internal_work() {
+        use nano_server_storage::caller_scope::{continuation, ingress, internal};
+        /// `(internalOrigin, internalWork)` of one forwarded broadcast.
+        async fn marks() -> (bool, bool) {
+            let (link, seen) = recording_link();
+            let measured = encode_outbound(&ClientFrame::BroadcastSignal {
+                corr: link.next_corr.load(Ordering::Relaxed),
+                signal_name: "go".into(),
+                variables: None,
+                only_partitions: vec![1],
+                operation_reference: None,
+                signal_key: Some("7".into()),
+            });
+            link.broadcast_signal("go".into(), None, vec![1], None, Some(7))
+                .await
+                .unwrap();
+            let frames = seen.lock().unwrap();
+            assert_eq!(*frames, [measured], "a size check measures what is sent");
+            (
+                nano_falcon_protocol::decode_frame_origin(&frames[0])
+                    .unwrap()
+                    .internal,
+                nano_falcon_protocol::decode_frame_internal_work(&frames[0]),
+            )
+        }
+        assert_eq!(marks().await, (true, false), "unscoped");
+        assert_eq!(ingress(None, marks()).await, (false, false), "client");
+        assert_eq!(
+            crate::caller::operator_origin(ingress(None, marks())).await,
+            (false, false),
+            "operator request"
+        );
+        let bare = ingress(None, async { tokio::spawn(marks()).await.unwrap() }).await;
+        assert_eq!(bare, (true, false), "bare spawn from a client path");
+        let cleared = ingress(None, internal(marks())).await;
+        assert_eq!(cleared, (true, false), "internal work");
+        let accepted = ingress(None, continuation(marks())).await;
+        assert_eq!(accepted, (true, true), "continuation");
+    }
+
     /// #1582: dropping an in-flight `request_on` future (a caller-side timeout,
     /// a cancelled task, a `select!` loser) must remove its pending-correlation
     /// entry immediately. Otherwise the entry lingers until the inner timeout —
@@ -4018,16 +4397,18 @@ mod tests {
     #[tokio::test]
     async fn unreachable_observer_does_not_block_capability_admission() {
         const F: &str = "some-feature";
-        let topology = |observers: Vec<u32>| crate::cluster::Topology {
-            node_id: 0,
-            peers: vec![
-                "http://self-unused".to_string(),
-                "http://127.0.0.1:1".to_string(),
-                "http://127.0.0.1:1".to_string(),
-            ],
-            num_partitions: 4,
-            replication_factor: 2,
-            observers,
+        let topology = |observers: Vec<u32>| {
+            crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
+                node_id: 0,
+                peers: vec![
+                    "http://self-unused".to_string(),
+                    "http://127.0.0.1:1".to_string(),
+                    "http://127.0.0.1:1".to_string(),
+                ],
+                num_partitions: 4,
+                replication_factor: 2,
+                observers,
+            })
         };
         // Voter 1 supports F; observer 2 is unreachable (dead port).
         let peers = PeerSet::new(topology(vec![2]));
@@ -4061,16 +4442,18 @@ mod tests {
     #[tokio::test]
     async fn envelope_gate_agrees_with_admission_on_observers() {
         const F: &str = "some-feature";
-        let topology = |observers: Vec<u32>| crate::cluster::Topology {
-            node_id: 0,
-            peers: vec![
-                "http://self-unused".to_string(),
-                "http://127.0.0.1:1".to_string(),
-                "http://127.0.0.1:1".to_string(),
-            ],
-            num_partitions: 4,
-            replication_factor: 2,
-            observers,
+        let topology = |observers: Vec<u32>| {
+            crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
+                node_id: 0,
+                peers: vec![
+                    "http://self-unused".to_string(),
+                    "http://127.0.0.1:1".to_string(),
+                    "http://127.0.0.1:1".to_string(),
+                ],
+                num_partitions: 4,
+                replication_factor: 2,
+                observers,
+            })
         };
         // Observer 2: unlinked, or linked without F — never gates.
         for linked in [false, true] {
@@ -4125,17 +4508,19 @@ mod tests {
     /// Two-node topology whose peer node 1 points at a dead port, for exercising
     /// the reachability circuit-breaker without a live peer.
     fn peers_with_dead_peer() -> PeerSet {
-        PeerSet::new(crate::cluster::Topology {
-            node_id: 0,
-            // Port 1 is unused → connect refuses fast (ECONNREFUSED).
-            peers: vec![
-                "http://self-unused".to_string(),
-                "http://127.0.0.1:1".to_string(),
-            ],
-            num_partitions: 4,
-            replication_factor: 1,
-            observers: Vec::new(),
-        })
+        PeerSet::new(crate::cluster::Topology::genesis(
+            crate::cluster::ClusterSettings {
+                node_id: 0,
+                // Port 1 is unused → connect refuses fast (ECONNREFUSED).
+                peers: vec![
+                    "http://self-unused".to_string(),
+                    "http://127.0.0.1:1".to_string(),
+                ],
+                num_partitions: 4,
+                replication_factor: 1,
+                observers: Vec::new(),
+            },
+        ))
     }
 
     /// The first dial to a dead peer really dials (and fails); an immediate second

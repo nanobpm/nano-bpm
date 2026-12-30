@@ -8,6 +8,7 @@
   },
   {
     "AdHocCompletionDeferred": {
+      "cancelled": true,
       "container_key": 127,
       "instance_key": 126
     }
@@ -313,6 +314,12 @@
     }
   },
   {
+    "AdHocInterrupted": {
+      "container_key": 24,
+      "instance_key": 23
+    }
+  },
+  {
     "CallerAttributed": {
       "caller": {
         "authorized_tenants": [
@@ -571,6 +578,14 @@
       "instance_key": 41,
       "signal_key": 40,
       "subscription_key": 46
+    }
+  },
+  {
+    "JobPriorityUpdated": {
+      "instance_key": 41,
+      "job_key": 47,
+      "operation_reference": 9,
+      "priority": -7
     }
   },
   {

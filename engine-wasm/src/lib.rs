@@ -655,7 +655,8 @@ impl TestEngine {
             .log
             .iter()
             .map(|e| {
-                let v = serde_json::to_value(&e.event).unwrap_or(serde_json::Value::Null);
+                let v = nanobpmn_engine_core::event_api_json(&e.event)
+                    .unwrap_or(serde_json::Value::Null);
                 // Event serializes as an externally-tagged object `{ "Type": {..} }`;
                 // flatten it to `{ "type": "Type", seq, now, ...fields }`.
                 let (ty, body) = match v {
@@ -3025,6 +3026,35 @@ mod tests {
             .find(|s| s["elementId"] == "review")
             .expect("review stat");
         assert_eq!(review_stat["completed"], 1);
+    }
+
+    /// #4663: the downgrade fence on a stored listener job is not in the public
+    /// trace, which still replays.
+    #[test]
+    fn the_trace_shows_a_listener_job_without_its_storage_fence() {
+        let source = include_str!("../../engine-core/tests/fixtures/external-agent-job-type.bpmn");
+        let xml = source.replace(
+            "<zeebe:taskDefinition type=\"senior:rebase\"/>",
+            "<zeebe:taskDefinition type=\"senior:rebase\"/><zeebe:executionListeners><zeebe:executionListener eventType=\"start\" type=\"before\"/></zeebe:executionListeners>",
+        );
+        let mut engine = TestEngine::new();
+        engine.deploy(&xml).unwrap();
+        engine
+            .create_instance("external-agent-routing", "{}", None, None, None)
+            .unwrap();
+        let trace = engine.events().unwrap();
+        let events = parse(&trace);
+        let job = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["type"] == "ExecutionListenerJobCreated")
+            .expect("a listener job");
+        assert_eq!(job["event_type"], "Start");
+        assert_eq!(job["priority"], 0);
+        let mut replayed = TestEngine::new();
+        replayed.replay_events(&trace).unwrap();
+        assert_eq!(parse(&replayed.events().unwrap()), events);
     }
 
     #[test]

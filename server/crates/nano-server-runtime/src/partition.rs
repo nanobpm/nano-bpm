@@ -359,16 +359,14 @@ impl Partitions {
     /// (see [`exporter_all_saturated`](Self::exporter_all_saturated)) rejects in
     /// that case, so the writer is never blocked.
     ///
-    /// Panics if this node hosts no local partition (startup rejects that
-    /// topology); use [`try_for_create`](Self::try_for_create) where a
-    /// recoverable error is wanted instead.
+    /// Panics if this node owns no partition (an observer, or a voter that is
+    /// the preferred leader of none); use
+    /// [`try_for_create`](Self::try_for_create) where a recoverable error is
+    /// wanted instead.
     pub fn for_create(&self) -> &DeepthiHandle {
-        // Startup rejects a zero-local-partition topology before traffic flows,
-        // so by the time this hot path runs the invariant holds; the recoverable
-        // surface is `try_for_create`.
         #[allow(
             clippy::expect_used,
-            reason = "startup rejects a node hosting no local partition; try_for_create is the recoverable API"
+            reason = "for callers that own a partition; try_for_create is the recoverable API"
         )]
         self.try_for_create()
             .expect("for_create requires at least one local partition")
@@ -437,15 +435,18 @@ impl Partitions {
 
     /// Whether every local shard's exporter queue is at or above budget — the
     /// create-admission shed condition. `false` when backpressure is disabled
-    /// (unbounded) or any shard still has headroom. Cheap relaxed loads; no
-    /// engine round-trip.
+    /// (unbounded), any shard still has headroom, or this node owns no shard.
+    /// Cheap relaxed loads; no engine round-trip.
     pub fn exporter_all_saturated(&self) -> bool {
         match self.exporter_bp.get() {
             None => false,
-            Some(bp) => bp
-                .gauges
-                .iter()
-                .all(|g| g.load(Ordering::Relaxed) >= bp.budget),
+            Some(bp) => {
+                !bp.gauges.is_empty()
+                    && bp
+                        .gauges
+                        .iter()
+                        .all(|g| g.load(Ordering::Relaxed) >= bp.budget)
+            }
         }
     }
 
@@ -483,9 +484,6 @@ impl Partitions {
     /// pre-cluster behaviour with zero forwarding overhead.
     pub fn next_create_placement(&self) -> Option<u32> {
         let n = self.router.partition_count();
-        if n <= 1 {
-            return None;
-        }
         let p = self.next_place.fetch_add(1, Ordering::Relaxed) % n;
         match self.router.resolve(PartitionId(p as u64)) {
             Location::Local(_) => None,
@@ -495,7 +493,8 @@ impl Partitions {
 
     /// The next global partition id for cluster-wide create placement, advancing
     /// the shared round-robin cursor. Returns `None` for a single-partition
-    /// cluster (placement is always local). Unlike [`next_create_placement`],
+    /// cluster (there is nothing to choose; the Raft write path finds the
+    /// leader). Unlike [`next_create_placement`],
     /// which resolves the chosen partition to its *static owner*, this returns the
     /// raw partition id so a leader-aware caller (the Raft stream create path in
     /// `stream_leader_placement`) can route to the partition's current Raft
@@ -564,9 +563,6 @@ impl Partitions {
     /// locally). Never reorders the base rotation for the un-rerouted first pick.
     pub fn next_create_placement_avoiding(&self, tried: &[u32]) -> Option<u32> {
         let n = self.router.partition_count();
-        if n <= 1 {
-            return None;
-        }
         for _ in 0..n {
             let p = self.next_place.fetch_add(1, Ordering::Relaxed) % n;
             match self.router.resolve(PartitionId(p as u64)) {
@@ -770,13 +766,13 @@ mod tests {
         // #1305 review: a node hosting no partition must yield a recoverable
         // `None`, not the modulo-by-zero panic of round-robin selection.
         // Node 1 of 2 with a single partition owns nothing locally.
-        let topology = Topology {
+        let topology = Topology::genesis(crate::cluster::ClusterSettings {
             node_id: 1,
             peers: vec!["http://n0".into(), "http://n1".into()],
             num_partitions: 1,
             replication_factor: 1,
             observers: Vec::new(),
-        };
+        });
         assert!(topology.local_partitions().is_empty());
         let parts = Partitions::with_topology(topology, Vec::new());
         assert!(parts.try_for_create().is_none());
@@ -832,13 +828,13 @@ mod tests {
         // #3593 review: an observer owns no partition, so the out-of-range
         // fallback must go through partition 0's ownership slot rather than
         // index the empty local list.
-        let topology = Topology {
+        let topology = Topology::genesis(crate::cluster::ClusterSettings {
             node_id: 3,
             peers: vec!["a".into(), "b".into(), "c".into(), "d".into()],
             num_partitions: 3,
             replication_factor: 3,
             observers: vec![3],
-        };
+        });
         assert!(topology.local_partitions().is_empty());
         let parts = Partitions::with_topology(topology, Vec::new());
         for p in [0u64, 9, u64::MAX] {
@@ -927,6 +923,26 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_owns_no_partition_places_creates_on_the_owner() {
+        // Node 1 of three, one partition: node 0 owns it (#4716).
+        let topology = Topology::genesis(crate::cluster::ClusterSettings {
+            node_id: 1,
+            peers: vec!["http://n0".into(), "http://n1".into(), "http://n2".into()],
+            num_partitions: 1,
+            replication_factor: 3,
+            observers: Vec::new(),
+        });
+        let parts = Partitions::with_topology(topology, Vec::new());
+        assert_eq!(parts.next_create_placement(), Some(0));
+        assert_eq!(parts.next_create_placement_avoiding(&[]), Some(0));
+        assert_eq!(parts.next_create_placement_avoiding(&[0]), None);
+        assert!(parts.try_for_create().is_none());
+        // It has no export queue, so none of them is full.
+        parts.set_exporter_backpressure(Vec::new(), 1);
+        assert!(!parts.exporter_all_saturated());
+    }
+
+    #[test]
     fn exporter_all_saturated_is_false_when_unwired() {
         // No backpressure wired -> unbounded -> never sheds.
         let parts = spawn_partitions(4);
@@ -938,13 +954,13 @@ mod tests {
         // Node 0 of a 2-node, 4-partition cluster owns partitions 0 and 2; it
         // holds engine handles only for those. Partitions 1 and 3 must resolve
         // Remote(node 1); 0 and 2 must resolve Local.
-        let topology = Topology {
+        let topology = Topology::genesis(crate::cluster::ClusterSettings {
             node_id: 0,
             peers: vec!["http://n0".into(), "http://n1".into()],
             num_partitions: 4,
             replication_factor: 1,
             observers: Vec::new(),
-        };
+        });
         let owned = topology.local_partitions();
         assert_eq!(owned, vec![0, 2]);
         let handles: Vec<DeepthiHandle> = owned

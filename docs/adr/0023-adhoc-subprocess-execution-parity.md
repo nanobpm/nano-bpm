@@ -173,6 +173,30 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
   `adhoc-compensation-v1` model capability. An older binary refuses storage that
   holds such a definition: its log entries carry cluster version 24 and its stored
   form an `impl_type` that binary does not know (#4730).
+- **Event sub-processes inside ad-hoc** (#4717): one directly in the container is
+  kept in the executable graph with its body, outside the tool catalog, and armed
+  on the container's scope. A running one is a child of the container that is not
+  in its `active` set. The natural completion of such a container always goes
+  through the drain sweep, never through a queued step: the sweep runs once every
+  armed trigger was evaluated, so an eligible one fires before the container
+  disarms it. An interrupting one empties the `active` set, cancels the container's
+  job and sets a durable marker (`AdHocInterrupted`): the container takes no more
+  tools until it closes. Gated by the `adhoc-event-subprocess-v1` model
+  capability. An older binary refuses storage that holds such a definition: its
+  log entries carry cluster version 27 and its stored form an `impl_type` that
+  binary does not know, as it does not know the marker.
+- **`end` listeners of a nested container** (#4862): it is pruned from the graph,
+  so its catalog entry holds them (`AdHocSubProcessDef::end_listeners`). They run
+  after its own completion work and before the parent's tool completion. Its output
+  mappings belong to that work: they apply once, before the listeners, and the
+  parent's tool completion reads them back instead of applying them again. That
+  they applied is recorded on the container (`AdHocState::outputs_applied`), not
+  derived from the definition, so a migration may change the listeners meanwhile. A tool
+  activated after the parent refused the result resolves that incident: it is new
+  work, so the listeners run again when it is done. Gated by
+  the `adhoc-nested-end-listeners-v1` model capability. An older binary refuses
+  storage that holds such a definition: its log entries carry cluster version 28
+  and its stored form an `impl_type` that binary does not know.
 
 ## Phased plan
 

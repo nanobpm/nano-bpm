@@ -1298,6 +1298,13 @@ impl Engine {
                         scope,
                         &element_id,
                     )?;
+                    // The container scope opens: arm its event sub-processes.
+                    events.extend(self.arm_event_subprocesses(
+                        instance_key,
+                        element_instance_key,
+                        Some(&element_id),
+                        &element_vars,
+                    )?);
                     return Ok((events, followups));
                 }
                 // Zeebe `BpmnJobBehavior.evaluateJobExpressions`: a failed
@@ -1368,6 +1375,16 @@ impl Engine {
                     scope,
                     &element_id,
                 )?;
+                // An ad-hoc container is a scope: arm its event sub-processes
+                // (#4717).
+                if adhoc_def.is_some() {
+                    events.extend(self.arm_event_subprocesses(
+                        instance_key,
+                        element_instance_key,
+                        Some(&element_id),
+                        &element_vars,
+                    )?);
+                }
             }
             // A user task creates a user task record and parks the token; a
             // CompleteUserTask releases it. The assignment/scheduling/priority
@@ -1619,6 +1636,11 @@ impl Engine {
                     Some(true) => self.scope_of(instance_key, scope),
                     _ => scope,
                 };
+                // Without an `activityRef` it compensates both scopes (#4798).
+                let enclosing = match activity_ref {
+                    None => self.compensation_enclosing_scope(instance_key, scope),
+                    Some(_) => None,
+                };
                 let (more, steps) = self.trigger_compensation(
                     instance_key,
                     element_instance_key,
@@ -1627,6 +1649,7 @@ impl Engine {
                     super::compensation_escalation::CompensationScopes {
                         wait: scope,
                         plan: fanout_scope,
+                        enclosing,
                         run: fanout_scope,
                     },
                 );
@@ -1835,6 +1858,15 @@ impl Engine {
                     .map(|a| a.active.contains(&element_instance_key))
                     .unwrap_or(false)
             {
+                // A nested container whose result the parent refused after its
+                // `end` listeners ran: hand it over again, without them (#4862).
+                if self.adhoc_end_listeners_finished(instance_key, element_instance_key) {
+                    return self.finalize_adhoc_container(
+                        instance_key,
+                        element_instance_key,
+                        false,
+                    );
+                }
                 // A nested container re-driven from a deferred completion
                 // completes as a container: it waits for a tool activated
                 // meanwhile (#4779), and its paths are sealed (#633). While

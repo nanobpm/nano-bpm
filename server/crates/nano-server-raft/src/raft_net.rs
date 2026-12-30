@@ -585,6 +585,15 @@ pub async fn dispatch(
              group, so the sender leads another lineage (#4105)"
         );
     }
+    if let RaftRpcRequest::InstallSnapshot(r) = &req {
+        let carried: Vec<NodeId> = r.meta.last_membership.membership().voter_ids().collect();
+        if crate::lineage_guard::refuses_snapshot(me, &carried, sender) {
+            anyhow::bail!(
+                "snapshot from node {sender:?} refused: it names node {me} as the only voter, \
+                 so it predates the lineage the sender leads (#4854)"
+            );
+        }
+    }
     Ok(match req {
         RaftRpcRequest::AppendEntries(r) => {
             RaftRpcResponse::AppendEntries(raft.append_entries(r).await?)
@@ -1031,10 +1040,10 @@ pub fn required_features_for_with(
         FEATURE_EXPORTING_CONTROL, FEATURE_EXPORTING_REVISION, FEATURE_EXPORTING_SOFT_PAUSE,
         FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS, FEATURE_FANOUT_BYTE_BOUNDS,
         FEATURE_FANOUT_TEARDOWN_CONTINUATIONS, FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY,
-        FEATURE_IDENTITY_REVISION, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
-        FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_MESSAGE_CORRELATION_AUTHZ,
-        FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_RECEIVE_TASK,
-        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
+        FEATURE_IDENTITY_REVISION, FEATURE_JOB_PRIORITY, FEATURE_MESSAGE_BUFFERING,
+        FEATURE_MESSAGE_CORRELATION_ACK, FEATURE_MESSAGE_CORRELATION_ACK_V2,
+        FEATURE_MESSAGE_CORRELATION_AUTHZ, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
+        FEATURE_RECEIVE_TASK, FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY, FEATURE_RESOURCE_DELETION_DRAIN,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         FEATURE_SCOPE_TEARDOWN_STAGES, FEATURE_SIGNAL_OUTPUT_STAGING,
@@ -1405,6 +1414,10 @@ pub fn required_features_for_with(
                     terminate_suspended: true,
                     ..
                 } => FEATURE_CANCEL_SUSPENDED_INSTANCE,
+                // #4663: a legacy peer ignores the priority and diverges.
+                Command::UpdateJob {
+                    priority: Some(_), ..
+                } => FEATURE_JOB_PRIORITY,
                 // #2614: a legacy peer ignores failure variables and diverges.
                 Command::FailJob { ref variables, .. } if !variables.is_empty() => {
                     FEATURE_FAIL_JOB_VARIABLES

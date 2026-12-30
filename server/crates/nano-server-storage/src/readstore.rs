@@ -354,6 +354,18 @@ impl ProjectionSink for ReadStore {
                 "deferred read-model deletion reconcile failed; the next boot retries it"
             );
         }
+        if let Err(e) = retry_with_backoff(
+            DEFERRED_RECONCILE_ATTEMPTS,
+            DEFERRED_RECONCILE_BASE_DELAY,
+            std::thread::sleep,
+            || self.end_deferred_split_replay(),
+        ) {
+            tracing::error!(
+                error = %e,
+                "the rebuild of the read model could not be ended; its history stays \
+                 unreadable and the journal is kept until the next boot rebuilds it"
+            );
+        }
     }
 }
 
@@ -481,9 +493,9 @@ pub struct ReadModel {
     /// (#3430 review): `(offset into the tail, phase, revision)`, in offset order. See
     /// [`crate::seglog::restore_pending_reseeds_before_tail`].
     boot_phases: std::sync::Mutex<BTreeMap<u64, BootPhases>>,
-    /// ADR 0072 (#3620): the definition projection of a shard-less OBSERVER,
-    /// rebuilt from its replica engines' deployments
-    /// ([`Self::replace_definition_mirror`]). Definition reads fall back to it
+    /// The definition projection of a shard-less node, an observer (ADR 0072,
+    /// #3620) or a voter that owns no partition (ADR 0076, #4716), rebuilt from
+    /// its replica engines' deployments ([`Self::replace_definition_mirror`]). Definition reads fall back to it
     /// when this model owns no shard; `None` on every owning node.
     definition_mirror: std::sync::RwLock<Option<Arc<ReadStore>>>,
 }
@@ -570,7 +582,8 @@ pub type RowFetchFn<'a, T> = dyn Fn(&rusqlite::Connection, &[i64]) -> Result<Vec
 
 impl ReadModel {
     /// Builds a read model from `(global_partition_id, shard)` pairs. Empty
-    /// only on an observer node (ADR 0072), which owns no partition: every
+    /// only on a node that owns no partition, which is an observer (ADR 0072)
+    /// or a voter that prefers none (ADR 0076): every
     /// lookup then routes to no shard (`None` / empty), and reads are served by
     /// the partitions' owners.
     pub fn from_shards(shards: Vec<(u64, Arc<ReadStore>)>) -> Self {
@@ -3052,6 +3065,21 @@ impl ReadModel {
             }
         }
         Ok(v)
+    }
+
+    /// Each owned partition's current projected position, indexed by global
+    /// partition id (#4575), for diagnostics: uncapped by any exporting-pause
+    /// hold, never waiting for a shard's lock (`None` while it is busy or the
+    /// partition has no shard here).
+    pub fn projected_positions_nonblocking(&self, num_partitions: usize) -> Vec<Option<u64>> {
+        let topo = self.topo();
+        let mut v = vec![None; num_partitions];
+        for (&pid, &idx) in &topo.slot_by_partition {
+            if let (Some(slot), Some(shard)) = (v.get_mut(pid as usize), topo.shards.get(idx)) {
+                *slot = shard.try_exported_position().map(|n| n as u64);
+            }
+        }
+        v
     }
 }
 

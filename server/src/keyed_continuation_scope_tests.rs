@@ -68,3 +68,64 @@ async fn later_targets_continue_unattributed_after_the_first_accepts() {
         vec![(3, alice.clone()), (1, alice), (0, None), (2, None)],
     );
 }
+
+/// #4575: a continuation forwarded to a remote leader stays one there. The
+/// peer marks the frame `internalWork`, and only the authenticated cluster
+/// channel honours the mark; a client claiming it on `/falcon` gets nothing,
+/// and a peer's `internalOrigin` alone is not it (R9356).
+#[test]
+fn only_the_cluster_channel_honours_the_internal_work_mark() {
+    use nano_falcon_protocol::{Channel, ClientFrame, encode_forwarded_work};
+    let frame = ClientFrame::Heartbeat;
+    let marked = encode_forwarded_work(&frame, None, false, true, true).expect("encodes");
+    let plain = encode_forwarded_work(&frame, None, false, true, false).expect("encodes");
+    assert!(crate::falcon::frame_is_internal_work(
+        Channel::Cluster,
+        &marked,
+        &frame
+    ));
+    assert!(!crate::falcon::frame_is_internal_work(
+        Channel::Client,
+        &marked,
+        &frame
+    ));
+    assert!(!crate::falcon::frame_is_internal_work(
+        Channel::Cluster,
+        &plain,
+        &frame
+    ));
+}
+
+/// A Raft frame never carries the internal-work mark, so the receiver never
+/// probes its text: even a Raft frame whose text says `"internalWork":true`
+/// on `/cluster` is not internal work, and the probe is not called.
+#[test]
+fn a_raft_frame_is_never_internal_work_and_is_never_probed() {
+    use nano_falcon_protocol::{Channel, ClientFrame};
+    let frame = ClientFrame::Raft {
+        corr: 1,
+        partition: 0,
+        rpc: String::new(),
+        zip: false,
+    };
+    let text = r#"{"type":"raft","corr":1,"partition":0,"rpc":"","internalWork":true}"#;
+    assert!(!crate::falcon::frame_is_internal_work(
+        Channel::Cluster,
+        text,
+        &frame
+    ));
+    let mut probed = false;
+    assert!(!crate::falcon::frame_is_internal_work_with(
+        Channel::Cluster,
+        text,
+        &frame,
+        |_| {
+            probed = true;
+            true
+        }
+    ));
+    assert!(
+        !probed,
+        "a Raft frame must not be re-parsed for internalWork"
+    );
+}

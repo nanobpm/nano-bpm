@@ -109,6 +109,9 @@ ACTIVATING -> ACTIVATED -> COMPLETING -> COMPLETED --(take outgoing flow)--> ACT
   every other element expression (retries, priority, user-task assignment and
   dates, timers, message names / correlation keys, multi-instance and ad-hoc
   collections and conditions) — there is no silent fallback.
+  A job's priority comes from the element's `zeebe:jobPriorityDefinition`, then
+  the process's, then 0. Jobs of a type are activated highest priority first, then
+  oldest first, and `UpdateJob` can change the priority of an existing job.
 - A **user task** (`<bpmn:userTask>` with a `<zeebe:userTask/>`, i.e. a native
   Zeebe user task) rests in `ACTIVATED` after the engine creates the task, and
   advances only when a `CompleteUserTask` command arrives. Unlike jobs there is
@@ -250,7 +253,8 @@ ACTIVATING -> ACTIVATED -> COMPLETING -> COMPLETED --(take outgoing flow)--> ACT
   in one batch so they run concurrently, each handler activity a normal job;
   the throw rests until every handler completes (`CompensationHandlerCompleted`)
   before routing its own token onward. With nothing to compensate the throw is a
-  pass-through. A throw whose `compensateEventDefinition` carries an
+  pass-through. A throw directly in an **event sub-process** compensates the event
+  sub-process and the scope around it together (#4798). A throw whose `compensateEventDefinition` carries an
   **`activityRef`** is a **targeted** throw
   (`ElementKind::CompensationActivityThrowEvent`, #2709, Zeebe parity): it
   compensates only the referenced activity — every completed instance of it
@@ -262,7 +266,9 @@ ACTIVATING -> ACTIVATED -> COMPLETING -> COMPLETED --(take outgoing flow)--> ACT
   with Zeebe's validation messages. Inside an **ad-hoc sub-process** (#633) each
   activated tool's execution path is a compensation scope of its own, nested in
   the container's: a throw in the container compensates its own path only, a throw
-  in the enclosing scope every tool of the completed container.
+  in the enclosing scope every tool of the completed container. An event
+  sub-process directly inside one is armed while the container is active and keeps
+  it open while it runs (#4717).
 - **Terminate end events** (`<endEvent>` with a `<terminateEventDefinition>`)
   don't merely consume their own token: reaching one **kills every other active
   token in its enclosing scope** — parallel-split sibling branches, pending
@@ -519,7 +525,7 @@ ACTIVATING -> ACTIVATED -> COMPLETING -> COMPLETED --(take outgoing flow)--> ACT
 > an inert throw event that is never activated), a **tool of an ad-hoc
 > sub-process** (a leaf tool is pruned and a retained embedded tool is
 > activated/completed with direct lifecycle events, both bypassing the listener
-> gate), and a sequence-flow ("take") listener. A listener on the `<process>`
+> gate; an event sub-process in the container is no tool, so its listeners run), and a sequence-flow ("take") listener. A listener on the `<process>`
 > itself is likewise rejected (the process element has no activation/completion
 > lifecycle and is never ridden by a token, so neither phase could fire).
 > Sequence-flow ("take") listeners

@@ -211,6 +211,14 @@ pub enum ParseError {
         attribute: String,
         reason: String,
     },
+    /// A `zeebe:jobPriorityDefinition` holds neither a 32-bit integer literal
+    /// nor a FEEL expression, or an element declares more than one (#4663,
+    /// Camunda `ZeebeJobPriorityDefinitionValidator`).
+    InvalidJobPriorityDefinition {
+        process_id: String,
+        element_id: String,
+        reason: String,
+    },
     /// A `zeebe:agentDefinition` extension marker was malformed or misplaced: its
     /// `agentType` was missing/unknown, or it violated the placement rules from
     /// Camunda's `AgentDefinitionValidator` — `agentType="aiAgentTask"` is only
@@ -350,6 +358,11 @@ externalReference: one of the two is required"
                 f,
                 "process {process_id}: task '{task_id}' zeebe:taskDefinition attribute '{attribute}' is invalid: {reason}"
             ),
+            ParseError::InvalidJobPriorityDefinition {
+                process_id,
+                element_id,
+                reason,
+            } => write!(f, "process {process_id}: element '{element_id}': {reason}"),
             ParseError::InvalidAgentDefinition {
                 process_id,
                 element_id,

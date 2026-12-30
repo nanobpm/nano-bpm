@@ -619,10 +619,10 @@ pub struct Job {
     /// and updated by `FailJob`. A failure that drops it to zero raises an
     /// incident and parks the job ([`JobState::Failed`]).
     pub retries: i32,
-    /// Activation priority (0..=100; default [`DEFAULT_JOB_PRIORITY`]), resolved
-    /// from the service task's `zeebe:priorityDefinition` at job creation. Higher
-    /// priority is activated first; equal priorities fall back to oldest-first
-    /// (key order). Immutable for the job's lifetime.
+    /// Activation priority (any `i32`, higher first), resolved
+    /// from the element's or the process's `zeebe:jobPriorityDefinition` at job
+    /// creation. Higher priority is activated first; equal priorities fall back
+    /// to oldest-first (key order). `UpdateJob` can change it.
     #[cfg_attr(feature = "serde", serde(default = "default_job_priority"))]
     pub priority: i32,
     /// The logical instant the job was created (the `now` carried on the creating
@@ -768,12 +768,14 @@ impl Job {
     }
 }
 
-/// Default job-activation priority when no `zeebe:priorityDefinition` is declared.
+/// The job-activation priority of a record that carries none: the default when
+/// it was written. It stays 50 so an old journal replays unchanged (#4663); a
+/// new job that declares no priority gets the engine's current default, 0 as in
+/// Camunda.
 pub const DEFAULT_JOB_PRIORITY: i32 = 50;
 
 /// serde default for [`Job::priority`] / [`crate::Event::JobCreated`] on records
 /// serialized before the field existed.
-#[cfg(feature = "serde")]
 pub fn default_job_priority() -> i32 {
     DEFAULT_JOB_PRIORITY
 }
@@ -800,7 +802,7 @@ pub fn default_true() -> bool {
 /// [`restore_instance_snapshot`]), never persisted, so widening the stored key
 /// is replay-safe.
 #[inline]
-pub(crate) fn activation_order(priority: i32, key: Key) -> (i64, Key) {
+pub fn activation_order(priority: i32, key: Key) -> (i64, Key) {
     (-i64::from(priority), key)
 }
 
@@ -1350,6 +1352,19 @@ pub struct MigratedIdentity<'a> {
 }
 
 impl ProcessInstance {
+    /// The ad-hoc container that lists `element_instance_key` as an active tool,
+    /// and the tool's inner instance: `(container, inner instance)`. Two lookups
+    /// up the scope chain, so its cost does not grow with the other containers.
+    pub(crate) fn adhoc_tool_container_of(&self, element_instance_key: Key) -> Option<(Key, Key)> {
+        let inner_key = *self.scopes.get(&element_instance_key)?;
+        let container_key = *self.scopes.get(&inner_key)?;
+        self.adhoc_instances
+            .get(&container_key)?
+            .active
+            .contains(&element_instance_key)
+            .then_some((container_key, inner_key))
+    }
+
     /// Records a migration from the instance's CURRENT identity to
     /// `(target_process_id, target_definition_key)` that re-homed the `rows`
     /// `(key, mapped element id)` and left the `kept` rows `(key, element id)`
@@ -1502,6 +1517,9 @@ pub struct CompensationSubscriptions {
     /// Scope -> element instances that recorded a subscription in it -> how
     /// many each recorded. Never holds an empty map or a zero.
     by_scope: BTreeMap<Key, BTreeMap<Key, usize>>,
+    /// Ad-hoc container -> how many of its execution paths recorded their scope
+    /// subscription in it (#4798). Never holds a zero.
+    adhoc_paths: BTreeMap<Key, usize>,
 }
 
 impl CompensationSubscriptions {
@@ -1513,12 +1531,16 @@ impl CompensationSubscriptions {
             .or_default()
             .entry(subscription.element_instance_key)
             .or_default() += 1;
+        if subscription.is_adhoc_path() {
+            *self.adhoc_paths.entry(subscription.scope).or_default() += 1;
+        }
         self.items.push(subscription);
     }
 
     /// Keeps only the subscriptions `keep` accepts, preserving order.
     pub fn retain(&mut self, mut keep: impl FnMut(&CompensationSubscription) -> bool) {
         let by_scope = &mut self.by_scope;
+        let adhoc_paths = &mut self.adhoc_paths;
         self.items.retain(|c| {
             let kept = keep(c);
             if !kept {
@@ -1533,6 +1555,14 @@ impl CompensationSubscriptions {
                         by_scope.remove(&c.scope);
                     }
                 }
+                if c.is_adhoc_path() {
+                    if let Some(n) = adhoc_paths.get_mut(&c.scope) {
+                        *n -= 1;
+                        if *n == 0 {
+                            adhoc_paths.remove(&c.scope);
+                        }
+                    }
+                }
             }
             kept
         });
@@ -1542,11 +1572,26 @@ impl CompensationSubscriptions {
     pub fn clear(&mut self) {
         self.items.clear();
         self.by_scope.clear();
+        self.adhoc_paths.clear();
     }
 
     /// Whether any subscription was recorded in `scope` (no scan).
     pub fn has_scope(&self, scope: Key) -> bool {
         self.by_scope.contains_key(&scope)
+    }
+
+    /// Whether an execution path of the ad-hoc container recorded its scope
+    /// subscription in it (no scan). Unlike [`Self::has_scope`], not true for
+    /// what an event sub-process of the container recorded there.
+    pub fn has_adhoc_path(&self, container: Key) -> bool {
+        self.adhoc_paths.contains_key(&container)
+    }
+
+    /// Whether the element instance has a subscription recorded in `scope`.
+    pub fn has_element_instance(&self, scope: Key, element_instance_key: Key) -> bool {
+        self.by_scope
+            .get(&scope)
+            .is_some_and(|r| r.contains_key(&element_instance_key))
     }
 
     /// Extends `scopes` with every scope nested in them that already completed:
@@ -1638,6 +1683,40 @@ mod compensation_subscriptions_tests {
                 .or_default() += 1;
         }
         assert_eq!(subs.by_scope, expected);
+        let mut paths: BTreeMap<Key, usize> = BTreeMap::new();
+        for c in subs.iter().filter(|c| c.is_adhoc_path()) {
+            *paths.entry(c.scope).or_default() += 1;
+        }
+        assert_eq!(subs.adhoc_paths, paths);
+    }
+
+    /// Only an ad-hoc path's scope subscription counts as a recorded path, not
+    /// that of another completed scope in the same container.
+    #[test]
+    fn adhoc_path_index_ignores_other_scope_subscriptions() {
+        let scope_sub = |key, element_id: &str| CompensationSubscription {
+            element_id: element_id.to_string(),
+            handler: String::new(),
+            scope_subscription: true,
+            ..sub(key, 1)
+        };
+        let path = crate::adhoc_inner_instance_id("host");
+        let mut subs: CompensationSubscriptions = vec![scope_sub(10, "esp")].into();
+        assert_index_consistent(&subs);
+        assert!(subs.has_scope(1) && !subs.has_adhoc_path(1));
+        subs.push(scope_sub(11, &path));
+        subs.push(scope_sub(12, &path));
+        for (gone, left) in [(11, true), (12, false)] {
+            assert!(subs.has_adhoc_path(1));
+            subs.retain(|c| c.element_instance_key != gone);
+            assert_index_consistent(&subs);
+            assert_eq!(subs.has_adhoc_path(1), left);
+        }
+        assert!(subs.has_scope(1));
+        subs.push(scope_sub(13, &path));
+        subs.clear();
+        assert_index_consistent(&subs);
+        assert!(!subs.has_adhoc_path(1));
     }
 
     #[test]
@@ -1742,6 +1821,17 @@ pub struct CompensationSubscription {
     /// unchanged through migration.
     #[cfg_attr(feature = "serde", serde(default))]
     pub multi_instance_body: Option<bool>,
+}
+
+impl CompensationSubscription {
+    /// Whether this is the scope subscription of an ad-hoc container's
+    /// execution path (#633), recorded in the container.
+    pub fn is_adhoc_path(&self) -> bool {
+        self.scope_subscription
+            && self
+                .element_id
+                .ends_with(crate::ADHOC_INNER_INSTANCE_ID_POSTFIX)
+    }
 }
 
 /// A compensation throw event's outstanding wait: the handler activities it
@@ -1910,6 +2000,29 @@ pub struct AdHocState {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub completing: bool,
+    /// An interrupting event sub-process fired in the container (#4717): it
+    /// accepts no more tools until it closes, also after that handler ended.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub interrupted: bool,
+    /// The container's completion cancelled its remaining instances and waits
+    /// for its `end` listeners (#4853); `AdHocCompleted` then reports it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub cancelled: bool,
+    /// A nested container applied its output mappings and opened its `end`
+    /// listeners (#4862), and no tool was activated since: its hand-over to the
+    /// parent must not apply them again. Recorded here because a migration may
+    /// change the listeners the definition declares meanwhile.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub outputs_applied: bool,
 }
 
 /// Why an incident was raised. Maps to a recovery story and to the REST

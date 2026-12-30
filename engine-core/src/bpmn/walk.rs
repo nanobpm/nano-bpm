@@ -177,13 +177,13 @@ pub(crate) fn parse_with_captures(
     // `extensionElements` (or from another namespace) would be treated as a link.
     let mut in_linked_resources = false;
     // Depth of the currently-open `<extensionElements>` subtree(s). Every child
-    // of `extensionElements` is foreign-namespace vendor metadata (Zeebe's
-    // `zeebe:*`, Nano's semantic `nano:*`, or any other), *not* a BPMN flow
-    // element or event definition — the children Nano reads are consumed by the
-    // explicit extension arms above; everything else is noise Zeebe likewise
-    // ignores rather than failing the deploy. So while this is `> 0` the
-    // flow-element catch-all must **not** record a tag as unmodelled, or a
-    // `<nano:cost>` / stray `<zeebe:header>` would be mis-reported as an
+    // of `extensionElements` is extension metadata, *not* a BPMN flow element or
+    // event definition. Only the Zeebe namespace (or an unbound prefix) is read,
+    // by the explicit extension arms below; the subtree of any other namespace
+    // (`nano:*`, `camunda:*`, a vendor's own) is ignored before dispatch
+    // (#4831). So while this is `> 0` the flow-element catch-all must **not**
+    // record a tag as unmodelled, or an unread `<zeebe:userTask>` / stray
+    // `<zeebe:header>` would be mis-reported as an
     // unsupported element. A self-closing `<extensionElements/>` has no children
     // and emits no end tag, so it never increments this.
     let mut extension_depth: u32 = 0;
@@ -231,8 +231,16 @@ pub(crate) fn parse_with_captures(
                     && local_name(name).ends_with("EventDefinition")
                     && (extension_depth > 0
                         || !is_bpmn_element(name, &xmlns_bindings(attrs), &ns_stack));
+                // Inside `<extensionElements>` only the Zeebe namespace is
+                // read, as in Camunda (#4831). An element of any other
+                // namespace is vendor metadata whatever its local name, so its
+                // whole subtree is ignored here, before the dispatch below
+                // matches on local names.
+                let foreign_extension = extension_depth > 0
+                    && !is_zeebe_element(name, &xmlns_bindings(attrs), &ns_stack);
                 if ignored_depth > 0
                     || foreign_def
+                    || foreign_extension
                     || (!expr_open && matches!(local_name(name), "documentation" | "BPMNDiagram"))
                     // A non-executable process is skipped whole, before any of
                     // its children are dispatched or validated (Zeebe parity,
@@ -330,6 +338,23 @@ pub(crate) fn parse_with_captures(
                                 id.to_string(),
                                 attr(attrs, "escalationCode").unwrap_or("").to_string(),
                             );
+                        }
+                    }
+                    // A `<bpmn:extensionElements>` container. Its
+                    // children are extension metadata (see
+                    // `extension_depth`): the ones Nano reads are matched
+                    // by the explicit arms below; the rest must not reach
+                    // the flow-element catch-all as unmodelled elements.
+                    // A self-closing container has no children, so only a
+                    // real open element enters the subtree. Matched outside a
+                    // `<process>` too: a definitions-level `<message>` carries
+                    // its `zeebe:subscription` in one (#4831).
+                    "extensionElements" => {
+                        ext_owner = flow_node_stack.last().copied().flatten();
+                        ext_boundary_direct = cur_boundary.is_some()
+                            && boundary_depth.map(|d| d + 1) == Some(flow_node_stack.len());
+                        if !self_closing {
+                            extension_depth += 1;
                         }
                     }
                     // zeebe:subscription correlationKey, nested in the current
@@ -471,7 +496,7 @@ pub(crate) fn parse_with_captures(
                                 }
                             }
                             "serviceTask" => {
-                                let idx = acc.add_node(attrs, NodeKind::Service);
+                                let idx = acc.add_job_task(attrs);
                                 if !self_closing {
                                     cur_service_task = idx;
                                     if let Some(i) = idx {
@@ -489,7 +514,7 @@ pub(crate) fn parse_with_captures(
                             // an unmodelled element (the misleading
                             // "unknown target element" deploy error, #1168).
                             "sendTask" => {
-                                let idx = acc.add_node(attrs, NodeKind::Service);
+                                let idx = acc.add_job_task(attrs);
                                 if !self_closing {
                                     cur_service_task = idx;
                                     if let Some(i) = idx {
@@ -509,7 +534,7 @@ pub(crate) fn parse_with_captures(
                             // be signed for Sebastian Menski, creator of Camunda's
                             // engine-dmn (see docs: engineer-signature naming).
                             "businessRuleTask" | "scriptTask" => {
-                                let idx = acc.add_node(attrs, NodeKind::Service);
+                                let idx = acc.add_job_task(attrs);
                                 if !self_closing {
                                     cur_service_task = idx;
                                     if let Some(i) = idx {
@@ -1134,8 +1159,34 @@ pub(crate) fn parse_with_captures(
                                     acc.nodes[idx].user_task.priority =
                                         attr(attrs, "priority").map(str::to_string);
                                 } else if let Some(idx) = cur_service_task {
+                                    // Legacy spelling: Camunda uses
+                                    // zeebe:jobPriorityDefinition here (#4663).
                                     acc.nodes[idx].job_priority =
                                         attr(attrs, "priority").map(str::to_string);
+                                    let id = acc.nodes[idx].id.clone();
+                                    acc.legacy_job_priorities.push(id);
+                                }
+                            }
+                            "jobPriorityDefinition" if extension_depth > 0 => {
+                                // zeebe:jobPriorityDefinition on a job-based
+                                // element (its own priority) or on the process (the default),
+                                // #4663. Bound to the element that directly owns
+                                // this extensionElements.
+                                if let [.., (owner_tag, owner_id), _] = attr_owner_stack.as_slice()
+                                {
+                                    let applies = super::build::can_take_job_priority(owner_tag);
+                                    acc.job_priorities
+                                        .push(crate::validate::JobPriorityCapture {
+                                            owner_tag: std::sync::Arc::clone(owner_tag),
+                                            owner_id: std::sync::Arc::clone(owner_id),
+                                            node: ext_owner.filter(|_| applies),
+                                            // Absent and empty both mean the model
+                                            // default, a literal "0".
+                                            priority: attr(attrs, "priority")
+                                                .filter(|p| !p.is_empty())
+                                                .unwrap_or("0")
+                                                .to_string(),
+                                        });
                                 }
                             }
                             "formDefinition" => {
@@ -1437,21 +1488,6 @@ pub(crate) fn parse_with_captures(
                             // direct child of an ad-hoc container (ADR 0023 seam 4).
                             "completionCondition" => {
                                 completion_condition_text = Some(String::new());
-                            }
-                            // A `<bpmn:extensionElements>` container. Its
-                            // children are foreign vendor metadata (see
-                            // `extension_depth`): the ones Nano reads are matched
-                            // by the explicit arms above; the rest must not reach
-                            // the flow-element catch-all as unmodelled elements.
-                            // A self-closing container has no children, so only a
-                            // real open element enters the subtree.
-                            "extensionElements" => {
-                                ext_owner = flow_node_stack.last().copied().flatten();
-                                ext_boundary_direct = cur_boundary.is_some()
-                                    && boundary_depth.map(|d| d + 1) == Some(flow_node_stack.len());
-                                if !self_closing {
-                                    extension_depth += 1;
-                                }
                             }
                             // zeebe:ioMapping and its nested zeebe:input/output.
                             // input/output are only read inside an ioMapping that
@@ -1855,9 +1891,9 @@ pub(crate) fn parse_with_captures(
                             // list; the `is_ignorable_tag` ignore-list keeps out
                             // non-flow noise (DI, documentation, structural BPMN,
                             // and the event definitions Nano does model), while the
-                            // `extension_depth` guard keeps out foreign
-                            // extension-element children (`zeebe:*`, `nano:*`, …)
-                            // that Nano reads elsewhere or ignores — a BPMN flow
+                            // `extension_depth` guard keeps out Zeebe
+                            // extension-element children that Nano reads
+                            // elsewhere or ignores — a BPMN flow
                             // element / event definition never appears inside
                             // `<extensionElements>`.
                             other => {
@@ -1988,7 +2024,8 @@ pub(crate) fn parse_with_captures(
                 "process" => {
                     // Non-executable processes never reach here: their whole
                     // subtree is ignored at the start tag (#2771).
-                    if let Some(acc) = current.take() {
+                    if let Some(mut acc) = current.take() {
+                        acc.resolve_job_priorities();
                         processes.push(acc);
                     }
                     cur_service_task = None;
@@ -2381,34 +2418,43 @@ fn xmlns_bindings(attrs: &[(String, String)]) -> Vec<(String, String)> {
 /// The BPMN 2.0 model namespace URI.
 const BPMN_MODEL_NS: &str = "http://www.omg.org/spec/BPMN/20100524/MODEL";
 
-/// Whether the element `name` (`prefix:local` or `local`) is in the BPMN model
-/// namespace, resolving its prefix against the element's own bindings and then
-/// the in-scope ancestor bindings (one map lookup, #2794). An unbound prefix is treated as BPMN,
-/// keeping the parser lenient for namespace-less fragments; a prefix bound to
-/// any other URI is foreign.
+/// Whether the element `name` is in the BPMN model namespace (see
+/// [`is_in_namespace`]).
 fn is_bpmn_element(
     name: &str,
     own: &[(String, String)],
     scopes: &super::ns_scope::NsScopes,
 ) -> bool {
-    let prefix = match name.split_once(':') {
-        Some((p, _)) => p,
-        None => "",
-    };
+    is_in_namespace(name, own, scopes, BPMN_MODEL_NS)
+}
+
+/// Whether the element `name` is in the Zeebe extension namespace (see
+/// [`is_in_namespace`]).
+fn is_zeebe_element(
+    name: &str,
+    own: &[(String, String)],
+    scopes: &super::ns_scope::NsScopes,
+) -> bool {
+    is_in_namespace(name, own, scopes, super::ZEEBE_NS)
+}
+
+/// Whether the element `name` (`prefix:local` or `local`) is in the namespace
+/// `expected`, resolving its prefix against the element's own bindings and then
+/// the in-scope ancestor bindings (one map lookup, #2794). An unbound prefix
+/// matches any `expected`, keeping the parser lenient for namespace-less
+/// fragments; a prefix bound to any other URI is foreign.
+fn is_in_namespace(
+    name: &str,
+    own: &[(String, String)],
+    scopes: &super::ns_scope::NsScopes,
+    expected: &str,
+) -> bool {
+    let prefix = name.split_once(':').map_or("", |(p, _)| p);
     // Borrow the bound URI: resolution only compares it, so no element ever
     // copies a (possibly long) namespace URI.
-    fn lookup<'a>(bindings: &'a [(String, String)], prefix: &str) -> Option<&'a str> {
-        bindings
-            .iter()
-            .find(|(p, _)| p == prefix)
-            .map(|(_, uri)| uri.as_str())
-    }
-    let uri: Option<&str> = match lookup(own, prefix) {
-        Some(u) => Some(u),
-        None => scopes.resolve(prefix),
-    };
-    match uri {
-        Some(uri) => uri == BPMN_MODEL_NS,
-        None => true,
-    }
+    own.iter()
+        .find(|(p, _)| p == prefix)
+        .map(|(_, uri)| uri.as_str())
+        .or_else(|| scopes.resolve(prefix))
+        .is_none_or(|uri| uri == expected)
 }

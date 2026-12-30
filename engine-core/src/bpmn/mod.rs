@@ -5,9 +5,12 @@
 //! (e.g. exported by the Camunda Modeler) instead of only being built
 //! programmatically with [`crate::ProcessBuilder`].
 //!
-//! It is deliberately tiny and dependency-free: a hand-rolled, namespace-prefix
-//! agnostic XML scanner plus a single pass that recognises the supported flow
-//! nodes. It is **not** a conformant BPMN/XML implementation — it understands
+//! It is deliberately tiny and dependency-free: a hand-rolled XML scanner plus a
+//! single pass that recognises the supported flow nodes by local name, whatever
+//! their prefix. Inside `extensionElements` only elements of the Zeebe namespace
+//! ([`ZEEBE_NS`], under any prefix) are read: the subtree of an element in
+//! another namespace is vendor metadata and is ignored, even when its local name
+//! matches a Zeebe tag (#4831). An unbound prefix is read leniently. It is **not** a conformant BPMN/XML implementation — it understands
 //! exactly the constructs the engine can execute and ignores the rest
 //! (diagram interchange, documentation, lanes, …).
 //!
@@ -105,6 +108,11 @@
 //!   evaluated against the instance variables at job-creation time via
 //!   [`crate::feel`]; an expression that cannot be evaluated falls back to the
 //!   literal text (no incident is raised).
+//! * The job priority of a service, send, script or business-rule task, or of a
+//!   job-worker message throw/end event, comes from a nested
+//!   `zeebe:jobPriorityDefinition priority="…"` (a 32-bit integer or a FEEL
+//!   expression), else from the one on the process, else it is 0. The deprecated
+//!   `zeebe:priorityDefinition` still works on such a task and logs a warning.
 //! * A user task's assignment/scheduling/priority attributes come from nested
 //!   `zeebe:assignmentDefinition` (`assignee`, `candidateGroups`,
 //!   `candidateUsers`), `zeebe:taskSchedule` (`dueDate`, `followUpDate`) and
@@ -164,6 +172,10 @@ use crate::model::{ProcessBuilder, ProcessDefinition};
 /// `bpmn::ParseError` path keeps resolving (#1203).
 pub use crate::validate::error::ParseError;
 use crate::xml::{attr, local_name, tokenize, Token};
+
+/// The Zeebe extension namespace URI. Extension elements are read only in this
+/// namespace, whatever prefix it is bound to.
+pub const ZEEBE_NS: &str = "http://camunda.org/schema/zeebe/1.0";
 
 mod build;
 mod expr_depth;
@@ -298,7 +310,26 @@ fn is_ignorable_tag(tag: &str) -> bool {
 /// assert_eq!(defs[0].start_event, "s");
 /// ```
 pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
+    parse_bpmn_with_warnings(xml, &mut Vec::new())
+}
+
+/// [`parse_bpmn`], also appending to `warnings` a message for each construct
+/// that is accepted but deprecated, for the host to log at deployment.
+pub fn parse_bpmn_with_warnings(
+    xml: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ProcessDefinition>, ParseError> {
     let parsed = parse_with_captures(xml)?;
+    for (capture, def) in &parsed {
+        for element_id in &capture.legacy_job_priorities {
+            warnings.push(format!(
+                "process {}: element '{element_id}' sets its job priority with \
+                 zeebe:priorityDefinition, which Camunda reads on user tasks only; \
+                 use zeebe:jobPriorityDefinition",
+                def.id
+            ));
+        }
+    }
     // Judge only what the walker captured into the model: a field it ignores
     // is never evaluated, so it is never rejected (#2377).
     for (_, def) in &parsed {

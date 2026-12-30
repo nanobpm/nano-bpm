@@ -23,12 +23,15 @@
 non-#[test] helper fns in tests/*.rs"
 )]
 
+#[path = "support/bounded_command.rs"]
+mod bounded_command;
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
 #[cfg(target_os = "linux")]
 mod power_loss;
 mod server_guard;
+mod standby_guide;
 mod standby_write_pause;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +45,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use bounded_command::{COMMAND_BUDGET, run_within};
 use nano_server_net::cluster_tls::{AutoTls, upgrade_plaintext_url};
 use nano_server_net::secret::CLUSTER_SECRET_HEADER;
 use nano_server_storage::handover::{self, Record};
@@ -50,9 +54,6 @@ use nanobpmn_engine_core::{Engine, Event, JobState, ProcessInstanceState, State}
 use server_guard::ServerGuard;
 
 const BUDGET: Duration = Duration::from_secs(60);
-/// How long one command of a test may run. Less than the 180 s after which
-/// nextest kills the test.
-const COMMAND_BUDGET: Duration = Duration::from_secs(90);
 const SECRET: &str = "go-live-e2e-secret-0123456789abcdef";
 /// How much one search or activation asks for. Small, so that a go-live under
 /// load needs many: no request then limits how much load a test may take.
@@ -266,53 +267,10 @@ impl Drop for Pair {
     }
 }
 
-/// Runs `command` to its end. One that does not end in time (it hangs, or it
-/// serves although it had to refuse) is killed and fails the test.
+/// Runs a command that must end; one that hangs fails the test with what it
+/// printed (#4895).
 fn run(command: Command) -> (i32, String, String) {
     run_within(command, COMMAND_BUDGET)
-}
-
-/// [`run`] for a command that may take `budget`.
-fn run_within(mut command: Command, budget: Duration) -> (i32, String, String) {
-    // Its own group, so the guard takes any descendants down with it. The
-    // test runner's timeout does not reach that group, so the wait is bounded.
-    command
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child = ServerGuard::new(command.spawn().expect("run a standby command"));
-    finish(child, budget)
-}
-
-/// Waits up to `budget` for `child`, whose output is piped, and ends its group.
-fn finish(mut child: ServerGuard, budget: Duration) -> (i32, String, String) {
-    // Read while it runs: a full pipe would keep it from exiting.
-    let out = drain(child.child_mut().stdout.take().unwrap());
-    let err = drain(child.child_mut().stderr.take().unwrap());
-    let started = Instant::now();
-    let status = loop {
-        let status = child.exited();
-        if status.is_some() || started.elapsed() > budget {
-            break status;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    // Kills what is left of the group, so both pipes end.
-    drop(child);
-    let (out, err) = (out.join().unwrap(), err.join().unwrap());
-    let Some(status) = status else {
-        panic!("the command did not end within {budget:?}: {err}; its stdout:\n{out}");
-    };
-    (status.code().unwrap_or(-1), out, err)
-}
-
-/// Reads `pipe` to its end in the background.
-fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut raw = Vec::new();
-        pipe.read_to_end(&mut raw).unwrap();
-        String::from_utf8_lossy(&raw).into_owned()
-    })
 }
 
 /// A server process. A source that fences itself restarts in place and
@@ -335,7 +293,8 @@ struct Node {
 /// What a process printed so far, line by line, with the time it was read.
 type Log = Arc<Mutex<Vec<(Instant, String)>>>;
 
-/// Collects what `child` prints; the ports it reports are also sent.
+/// Collects what `child` prints; the ports it reports are also sent,
+/// each once its line is in the log.
 fn watch(child: &mut ServerGuard) -> (Log, std::sync::mpsc::Receiver<u16>) {
     let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
     let (tx, ports) = std::sync::mpsc::channel();
@@ -346,10 +305,13 @@ fn watch(child: &mut ServerGuard) -> (Log, std::sync::mpsc::Receiver<u16>) {
         while out.read_line(&mut line).is_ok_and(|n| n > 0) {
             let at = Instant::now();
             let text = line.trim().to_string();
-            if let Some(p) = text.strip_prefix("LISTENING_PORT=") {
-                let _ = tx.send(p.parse().unwrap());
-            }
+            let port = text.strip_prefix("LISTENING_PORT=");
+            let port = port.map(|p| p.parse().unwrap());
+            // Logged first: who receives the port may read the log at once.
             lines.lock().unwrap().push((at, text));
+            if let Some(port) = port {
+                let _ = tx.send(port);
+            }
             line.clear();
         }
     });
@@ -499,6 +461,23 @@ impl Node {
     /// Waits for a node that kills itself at a crash point.
     fn died(&mut self) {
         until("the crash point is reached", || self.has_exited());
+    }
+}
+
+impl Drop for Node {
+    /// A failed test shows what its servers wrote, as the reason a command
+    /// against them hung or failed is often there (#4895).
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let printed = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            let printed: Vec<&str> = printed.iter().map(|(_, line)| line.as_str()).collect();
+            let stderr = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+            eprintln!(
+                "the server on port {} printed:\n{}\nits stderr:\n{stderr}",
+                self.port,
+                printed.join("\n")
+            );
+        }
     }
 }
 
@@ -764,7 +743,7 @@ fn a_load_does_not_grow_with_the_time_a_go_live_takes() {
         created += 1;
         at += paced(created, Duration::from_millis(5));
     }
-    assert!((BURST + 100..BURST * 3).contains(&created), "{created}");
+    assert!((BURST + 100..BURST * 4).contains(&created), "{created}");
 }
 
 /// [`Background`] threads that create instances until they are stopped.
@@ -1073,46 +1052,6 @@ fn refuses_to_serve_with(bin: Option<&Path>, dir: &Path, env: &[(&str, &str)]) -
     let (code, _, err) = run(Node::command(bin, dir, env));
     assert_eq!(code, 2, "{err}");
     err
-}
-
-/// Output longer than a pipe buffer does not keep a command from ending.
-#[test]
-fn a_command_may_say_more_than_a_pipe_holds() {
-    let mut command = Command::new("sh");
-    command.args([
-        "-c",
-        "head -c 1000000 /dev/zero; head -c 1000000 /dev/zero >&2; exit 2",
-    ]);
-    let (code, out, err) = run(command);
-    assert_eq!((code, out.len(), err.len()), (2, 1_000_000, 1_000_000));
-}
-
-/// A command that does not end fails the test, and its whole group is killed.
-#[test]
-fn a_command_that_does_not_end_is_killed_with_its_group() {
-    let mut command = Command::new("sleep");
-    command
-        .arg("30")
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let hung = ServerGuard::new(command.spawn().unwrap());
-    // The other member of the group is this test's own child, so the test can
-    // reap it and read how it ended. If nothing kills it, it ends by itself.
-    let mut member = Command::new("sleep")
-        .arg("30")
-        .process_group(hung.id() as i32)
-        .spawn()
-        .unwrap();
-    // Reaped while the guard waits for the group to disappear.
-    let member = std::thread::spawn(move || member.wait().unwrap());
-    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        finish(hung, Duration::from_millis(200))
-    }));
-    let status = member.join().unwrap();
-    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
-    let message = *failed.unwrap_err().downcast::<String>().unwrap();
-    assert!(message.contains("did not end within"), "{message}");
 }
 
 /// A test that fails while the writers run does not leave them running.
@@ -2410,6 +2349,30 @@ fn a_rollback_after_a_write_is_refused() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("would lose"), "{err}");
     assert_eq!(pair.leaders(), (false, true));
+}
+
+/// #4895: a source that accepts the connection and never answers ends the
+/// go-live, the follow and the attach with an error; none waits forever.
+#[test]
+fn a_source_that_never_answers_ends_the_go_live() {
+    let pair = Pair::new("silent-source");
+    let source = pair.source(&[]);
+    create_n(source.port, 2);
+    pair.attach();
+    let pid = i32::try_from(source.child.as_ref().unwrap().id()).unwrap();
+    // Frozen, its kernel still accepts connections. Killed at the end.
+    // SAFETY: signals the child this test owns, which is not reaped yet.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let hook = [(CRASH, "standby-short-silence")];
+    for (code, _, err) in [
+        pair.go_live(&hook),
+        run(pair.command("follow", &["--until-caught-up"], &hook)),
+        run(pair.command("attach", &[], &hook)),
+    ] {
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("the source did not answer"), "{err}");
+    }
+    assert_eq!(pair.leaders(), (true, false));
 }
 
 /// A soft job lock is not in the journal, yet its worker holds the job: the

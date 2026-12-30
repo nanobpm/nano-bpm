@@ -164,6 +164,7 @@ pub use engine::exporting_record::{
 pub use engine::install_stage::{
     InstallFragment, InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES,
 };
+pub use engine::EndedInstance;
 pub use engine::InstallReceipt;
 pub use engine::{adhoc_inner_instance_id, PendingDistribution, ADHOC_INNER_INSTANCE_ID_POSTFIX};
 pub use engine::{
@@ -172,12 +173,13 @@ pub use engine::{
     EngineError, BUSINESS_ID_MAX_CHARS,
 };
 pub use engine::{
-    limit_error_message, BudgetScope, ADHOC_COMPLETION_WAIT_CAPABILITY,
-    ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY, ENTRY_OUTPUT_AMPLIFICATION,
-    LEGACY_FANOUT_BYTE_BUDGET, MAX_ACTIVATIONS_PER_COMMAND, MAX_ERROR_MESSAGE_LEN,
-    MAX_FANOUT_EMITTED_BYTES_PER_COMMAND, MAX_FANOUT_PER_COMMAND, MAX_JOB_TYPE_LENGTH,
-    MAX_MULTI_INSTANCE_CARDINALITY, SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY,
-    UNBOUNDED_FANOUT_BYTE_BUDGET,
+    limit_error_message, BudgetScope, ADHOC_CANCELLED_END_LISTENERS_CAPABILITY,
+    ADHOC_COMPLETION_WAIT_CAPABILITY, ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY,
+    ENTRY_OUTPUT_AMPLIFICATION, EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY,
+    LEGACY_FANOUT_BYTE_BUDGET, LISTENER_JOB_ERROR_REJECTION_CAPABILITY,
+    MAX_ACTIVATIONS_PER_COMMAND, MAX_ERROR_MESSAGE_LEN, MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
+    MAX_FANOUT_PER_COMMAND, MAX_JOB_TYPE_LENGTH, MAX_MULTI_INSTANCE_CARDINALITY,
+    SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY, UNBOUNDED_FANOUT_BYTE_BUDGET,
 };
 pub use engine::{BreakCondition, DebugSession, Replay};
 pub use engine::{ColdTopology, NoColdTopology};
@@ -187,7 +189,9 @@ pub use event::Event;
 pub use event::EventDecodeError;
 pub use event::Record;
 #[cfg(feature = "serde")]
-pub use event::{decode_record_json, encode_record_json, may_be_loss_lifecycle_json};
+pub use event::{
+    decode_record_json, encode_record_json, event_api_json, may_be_loss_lifecycle_json,
+};
 pub use event::{
     DistributionTarget, MessageStartCorrelation, MigratedChildInstance,
     MigratedCompensationSubscription, MigratedElementInstance, MigratedSubscription,
@@ -209,7 +213,7 @@ pub use problem::{EngineProblem, ProblemKind};
 pub use read_query::ReadQuery;
 pub use state::staged_output;
 pub use state::{
-    compose_key, local_of, partition_of, restore_instance_snapshot, stable_hash,
+    activation_order, compose_key, local_of, partition_of, restore_instance_snapshot, stable_hash,
     subscription_partition, AwaitingAck, BufferedMessage, CarriedRow, ConditionalSubscription,
     DeployedProcess, DeployedResource, FanoutContinuation, Incident, IncidentKind, IncidentState,
     InstanceMigrationRecord, InstanceSnapshot, IoMappingRedrive, Job, JobKind, JobSettlement,

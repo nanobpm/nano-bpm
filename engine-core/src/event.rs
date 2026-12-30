@@ -5,6 +5,9 @@
 //! carries enough data to rebuild state, the event stream is a replayable log —
 //! persist it however you like and replay to recover.
 
+#[cfg(feature = "serde")]
+mod listener_job_wire;
+
 use std::collections::BTreeMap;
 
 use crate::model::{ElementId, IncomingFlow, ProcessDefinition, Value};
@@ -1128,7 +1131,7 @@ pub enum Event {
     /// is completed. `created_at` is the logical instant it was created (carried
     /// on the event so replay reconstructs the same timestamp). `priority` is the
     /// *resolved* job-activation priority (FEEL evaluated against the instance
-    /// variables, or a literal; default 50) — higher priority is activated first.
+    /// variables, or a literal; 0 when undeclared, 50 before #4663) — higher priority is activated first.
     JobCreated {
         job_key: Key,
         instance_key: Key,
@@ -1166,6 +1169,7 @@ pub enum Event {
     /// the element's enclosing scope (carried so completing the job can drive the
     /// next listener or resume the lifecycle transition). The token rests until
     /// the job completes.
+    #[cfg_attr(feature = "serde", serde(with = "listener_job_wire::execution"))]
     ExecutionListenerJobCreated {
         job_key: Key,
         instance_key: Key,
@@ -1175,13 +1179,12 @@ pub enum Event {
         event_type: crate::model::ListenerEventType,
         listener_index: usize,
         scope: Key,
-        #[cfg_attr(feature = "serde", serde(default))]
         created_at: u64,
-        #[cfg_attr(
-            feature = "serde",
-            serde(default = "crate::state::types::default_job_retries")
-        )]
         retries: i32,
+        /// Activation priority (#4663). A record written before the field
+        /// existed has the default of its time; one with another value is
+        /// fenced from a release that would drop it (`listener_job_wire`).
+        priority: i32,
     },
     /// A job was activated by a worker and locked until `deadline` (a logical
     /// instant supplied by the caller). Another worker cannot activate it until
@@ -1438,6 +1441,19 @@ pub enum Event {
         operation_reference: Option<i64>,
     },
 
+    /// A job's activation priority was updated (Camunda `PRIORITY_UPDATED`,
+    /// #4663). Does not change job state; a waiting job moves to its new place
+    /// in the activation order.
+    JobPriorityUpdated {
+        job_key: Key,
+        instance_key: Key,
+        priority: i32,
+        /// Caller audit correlation id, derived at `Engine::emit` (see
+        /// [`Event::JobRetriesUpdated`]).
+        #[cfg_attr(feature = "serde", serde(default))]
+        operation_reference: Option<i64>,
+    },
+
     /// A job's activation lock was extended: its `deadline` was reset to a later
     /// logical instant while it stayed `Activated` (e.g. a worker holding a
     /// long-running job open). Does not change job state; the holder keeps the
@@ -1539,6 +1555,7 @@ pub enum Event {
     /// transition. Only emitted for user tasks that declare task listeners, so
     /// listener-free user tasks are byte-identical to the pre-task-listener
     /// engine.
+    #[cfg_attr(feature = "serde", serde(with = "listener_job_wire::task"))]
     TaskListenerJobCreated {
         job_key: Key,
         instance_key: Key,
@@ -1548,13 +1565,12 @@ pub enum Event {
         job_type: String,
         event_type: crate::model::TaskListenerEventType,
         listener_index: usize,
-        #[cfg_attr(feature = "serde", serde(default))]
         created_at: u64,
-        #[cfg_attr(
-            feature = "serde",
-            serde(default = "crate::state::types::default_job_retries")
-        )]
         retries: i32,
+        /// Activation priority (#4663). A record written before the field
+        /// existed has the default of its time; one with another value is
+        /// fenced from a release that would drop it (`listener_job_wire`).
+        priority: i32,
     },
     /// A user task began deferring a lifecycle transition behind its task
     /// listeners (ADR 0037 §6). Records the in-flight transition on the task
@@ -2853,14 +2869,35 @@ pub enum Event {
         instance_key: Key,
         container_key: Key,
     },
+    /// An interrupting event sub-process fired in the container (#4717): from
+    /// now until it closes the container accepts no more tools, also once the
+    /// event sub-process has ended and only `end` listeners or an incident keep
+    /// the container open (Zeebe: an interrupted flow scope activates no
+    /// children). Durable so replay rejects the same activations.
+    AdHocInterrupted {
+        instance_key: Key,
+        container_key: Key,
+    },
     /// The container's completion was due, but a tool activated meanwhile keeps
-    /// it open (#4779). Durable so the tool's end completes the container
-    /// instead of asking its agent for another turn. A replicated partition
-    /// emits it only once it activated `adhoc-completion-wait-v1`: a previous
-    /// release cannot decode it.
+    /// it open (#4779), or it hosts an event sub-process, whose triggers are
+    /// evaluated before it completes (#4717). Durable so the tool's end
+    /// completes the container instead of asking its agent for another turn. A
+    /// previous release cannot decode it: a replicated partition emits it only
+    /// once it activated `adhoc-completion-wait-v1`, or for a container hosting
+    /// an event sub-process, which that release refuses anyway.
+    ///
+    /// `cancelled`: the completion cancelled the remaining instances and now
+    /// waits for the container's `end` listeners (#4853). Durable so the
+    /// eventual [`Event::AdHocCompleted`] still reports it. Set only once
+    /// `adhoc-cancelled-end-listeners-v1` is active.
     AdHocCompletionDeferred {
         instance_key: Key,
         container_key: Key,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        cancelled: bool,
     },
     /// An ad-hoc container completed (the agent signalled completion, or no tools
     /// remained and none were requested, or a cancel was requested). Its runtime
@@ -3590,6 +3627,7 @@ impl Event {
             | Event::JobSettlementRecorded { instance_key, .. }
             | Event::JobRetriesUpdated { instance_key, .. }
             | Event::JobTimeoutUpdated { instance_key, .. }
+            | Event::JobPriorityUpdated { instance_key, .. }
             | Event::UserTaskCreated { instance_key, .. }
             | Event::UserTaskAssigned { instance_key, .. }
             | Event::UserTaskUpdated { instance_key, .. }
@@ -3632,6 +3670,7 @@ impl Event {
             | Event::AdHocToolCompleted { instance_key, .. }
             | Event::AdHocIterated { instance_key, .. }
             | Event::AdHocCompletionConditionFulfilled { instance_key, .. }
+            | Event::AdHocInterrupted { instance_key, .. }
             | Event::AdHocCompletionDeferred { instance_key, .. }
             | Event::AdHocCompleted { instance_key, .. }
             | Event::MessageSubscriptionClosing { instance_key, .. }
@@ -4240,7 +4279,8 @@ impl Event {
             | Event::JobCompleted { job_key, .. }
             | Event::JobCanceled { job_key, .. }
             | Event::JobRetriesUpdated { job_key, .. }
-            | Event::JobTimeoutUpdated { job_key, .. } => m = m.max(*job_key),
+            | Event::JobTimeoutUpdated { job_key, .. }
+            | Event::JobPriorityUpdated { job_key, .. } => m = m.max(*job_key),
             Event::IncidentRaised {
                 incident_key,
                 element_instance_key,
@@ -4390,6 +4430,7 @@ impl Event {
             Event::AdHocActivated { container_key, .. }
             | Event::AdHocIterated { container_key, .. }
             | Event::AdHocCompletionConditionFulfilled { container_key, .. }
+            | Event::AdHocInterrupted { container_key, .. }
             | Event::AdHocCompletionDeferred { container_key, .. }
             | Event::AdHocCompleted { container_key, .. } => m = m.max(*container_key),
             Event::AdHocToolActivated {
@@ -4662,6 +4703,37 @@ pub fn may_be_loss_lifecycle_json(line: &str) -> bool {
             decode_event_json(&format!("{{\"{tag}\":null}}")),
             Err(EventDecodeError::UnknownVariant { .. })
         )
+}
+
+/// The JSON of `event` for an API consumer: the persisted form, but with a
+/// listener job's `event_type` and `priority` written plainly, not in the
+/// downgrade fence of the stored record (#4663). [`decode_event_json`] reads
+/// both.
+#[cfg(feature = "serde")]
+pub fn event_api_json(event: &Event) -> serde_json::Result<serde_json::Value> {
+    let mut json = serde_json::to_value(event)?;
+    let (event_type, priority) = match event {
+        Event::ExecutionListenerJobCreated {
+            event_type,
+            priority,
+            ..
+        } => (serde_json::to_value(event_type)?, *priority),
+        Event::TaskListenerJobCreated {
+            event_type,
+            priority,
+            ..
+        } => (serde_json::to_value(event_type)?, *priority),
+        _ => return Ok(json),
+    };
+    let fields = json.as_object_mut().and_then(|tagged| {
+        let (_, body) = tagged.iter_mut().next()?;
+        body.as_object_mut()
+    });
+    if let Some(fields) = fields {
+        fields.insert("event_type".into(), event_type);
+        fields.insert("priority".into(), priority.into());
+    }
+    Ok(json)
 }
 
 /// Decode a single persisted journal line into an [`Event`] under the current

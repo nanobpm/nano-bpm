@@ -202,7 +202,7 @@ fn a_modification_cannot_create_a_tool_in_an_active_container() {
 /// modified by a retained Raft entry. Those accept the modification, so this
 /// build must too: rejecting it would make the replicas diverge.
 /// A replicated host registers the tool only once the partition activated
-/// `ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY` (#4761, see `adhoc_modify`).
+/// `ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY` (#4761, #4801, see `adhoc_modify`).
 #[test]
 fn a_modification_of_a_released_container_shape_is_decided_as_before() {
     let inner = task("B", "") + &sub_process("sub", "A", &task("A", ""));
@@ -350,7 +350,7 @@ fn gated(compensating: bool) -> ProcessDefinition {
 
 /// Each container's stored `impl_type`, by container id.
 #[cfg(feature = "serde")]
-fn stored_impl_types(record: &serde_json::Value) -> BTreeMap<String, serde_json::Value> {
+pub(super) fn stored_impl_types(record: &serde_json::Value) -> BTreeMap<String, serde_json::Value> {
     record["ProcessDeployed"]["process"]["adhoc"]
         .as_array()
         .unwrap()
@@ -426,7 +426,7 @@ fn the_fence_round_trips_and_reads_the_unreleased_form() {
     }
 }
 
-/// The defect class of #4730 and #4814: each model capability has a variant in
+/// The defect class of #4730, #4814 and #4717: each model capability has a variant in
 /// the stored form that a release without the capability cannot decode. The
 /// journal and snapshots have no other protection.
 #[cfg(feature = "serde")]
@@ -452,7 +452,16 @@ fn every_model_capability_is_fenced_in_the_stored_form() {
                     "Compensating",
                 )
             }
+            ADHOC_EVENT_SUBPROCESS_CAPABILITY => (
+                super::adhoc_event_subprocess::hosting(""),
+                "EventSubProcessHost",
+            ),
+            JOB_PRIORITY_CAPABILITY => (super::job_priority::prioritized_tool(), "PrioritizedTool"),
             NESTED_ADHOC_SUBPROCESS_CAPABILITY => (nested("p"), "NestedSubProcessTool"),
+            NESTED_ADHOC_END_LISTENERS_CAPABILITY => (
+                super::adhoc_nested_end_listeners::nested(),
+                "NestedEndListeners",
+            ),
             other => panic!("`{other}` needs a fence in the stored form (#4814)"),
         };
         assert_eq!(def.required_model_capabilities(), [*cap]);

@@ -162,6 +162,7 @@ impl EngineError {
 
             E::JobNotActive { .. }
             | E::JobNotActivated { .. }
+            | E::JobKindCannotThrowError { .. }
             | E::JobLeaseMismatch { .. }
             | E::AgentInstanceActiveWriter { .. }
             | E::AgentInstanceConflict { .. }

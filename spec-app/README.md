@@ -17,6 +17,7 @@ wire shape.
 | `gen/nano-app.d.ts` | **Generated** TypeScript types (`AppManifest`, …). Committed; do not edit by hand. |
 | `src/symbol-index.ts` | The **project symbol index** (ADR 0029): parses the project's BPMN/DMN/form files into the ids/shapes the manifest references. |
 | `src/validate.ts` | The **fail-closed validator** (ADR 0027 §4): schema shape + cross-reference rules, with JSON-pointer diagnostics. |
+| `src/api-binding.ts` | The **`api` binding reader** (ADR 0058/0059): `readApiBinding` applies the conventional defaults (`api: { enabled: true }` → `openapi.yaml`). Read the binding through it, never `manifest.api.spec` directly. |
 | `src/index.ts` | Package entry — re-exports the types, the index, and the validator. |
 | `src/tokens.ts` | The canonical **`--nano-*` colour palette** (issue #1005) — the machine-readable map + CSS renderer behind the `./tokens` and `./tokens.css` subpath exports. |
 | `tokens.css` | **Generated** palette CSS (`:root` custom properties) — the `./tokens.css` subpath export the console imports. Committed; regenerate with `npm run build`. |

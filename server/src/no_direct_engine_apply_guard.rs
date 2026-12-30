@@ -264,6 +264,7 @@ fn no_direct_engine_apply_in_durable_mutation_handlers() {
         for (_, src) in crate::search::FAMILY_SOURCES
             .iter()
             .chain(crate::rest::AREA_SOURCES)
+            .chain(&[("signal_broadcast.rs", include_str!("signal_broadcast.rs"))])
         {
             offenders.extend(offending_sites(src, is_direct_apply_call, ALLOWED));
         }

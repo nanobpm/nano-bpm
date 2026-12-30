@@ -375,10 +375,12 @@ pub(crate) async fn take(
     // With several partitions the copy itself waits for every shard to reach
     // the end of the journal, which is past both.
     let partitioned = source.shared.partitions() > 0;
+    // Only polled: a wait for the connection of a busy store has no bound.
     while !partitioned
-        && shards
-            .iter()
-            .any(|(_, s)| (s.exported_position() as u64) < covered)
+        && shards.iter().any(|(_, s)| {
+            s.try_exported_position()
+                .is_none_or(|at| (at as u64) < covered)
+        })
     {
         if started.elapsed() > EXPORT_WAIT {
             return Err((
@@ -501,8 +503,8 @@ pub(crate) fn configured_layout() -> basecopy::StoreLayout {
         partitions,
         // An invalid topology is refused by the start itself; it is no reason
         // to adopt a copy first.
-        single_node: crate::cluster::Topology::try_from_env(partitions as u64)
-            .is_ok_and(|t| t.is_single_node()),
+        single_node: crate::layout_group::resolve_from_env()
+            .is_ok_and(|r| r.topology.is_single_node()),
     }
 }
 
