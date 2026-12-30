@@ -22,6 +22,8 @@
 non-#[test] helper fns in tests/*.rs"
 )]
 
+#[path = "support/bounded_command.rs"]
+mod bounded_command;
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
@@ -36,6 +38,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bounded_command::{COMMAND_BUDGET, run_within};
 use nano_server_storage::{basecopy, basecopy_transfer, seglog};
 use nanobpmn_engine_core::Engine;
 use standby_attach::{LAST_POINT, RECOVERY_POINTS, ZERO_TRANSFER};
@@ -250,13 +253,8 @@ fn standby_command(
     command
 }
 
-fn run(mut command: Command) -> (i32, String, String) {
-    let out = command.output().expect("run standby attach");
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+fn run(command: Command) -> (i32, String, String) {
+    run_within(command, COMMAND_BUDGET)
 }
 
 fn base_position(stdout: &str) -> u64 {

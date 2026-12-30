@@ -78,6 +78,9 @@ restart.
 
 ## If something fails
 
+A source that accepts the connection but sends nothing for 30 s ends `attach`, `follow` and `go-live`
+with exit code 1. Only the base copy has no such limit, as the source sends nothing while it writes it.
+
 Start the source again if it stopped, then run the same `go-live` command again. It continues from
 `handover.json` in its data directory.
 

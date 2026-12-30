@@ -39,6 +39,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -1281,31 +1282,72 @@ pub(crate) async fn run_cli(args: &[String]) -> Option<i32> {
     }
 }
 
+/// How long a source may send nothing while the standby reads from it
+/// ([`Remote::read`]). Each such answer is small and ready within seconds, so
+/// a source silent for longer is stuck or gone without closing the connection.
+const SILENCE: Duration = Duration::from_secs(30);
+
+/// [`SILENCE`], or a short one under the test hook.
+fn silence() -> Duration {
+    if nano_server_storage::handover::hooked("standby-short-silence") {
+        return Duration::from_secs(2);
+    }
+    SILENCE
+}
+
+/// Why no whole answer came from the source.
+fn no_answer(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        format!("the source did not answer in time: {e}")
+    } else {
+        e.to_string()
+    }
+}
+
 #[derive(Clone)]
 struct Remote {
     client: reqwest::Client,
+    /// Gives up on a source that is silent for [`SILENCE`].
+    reader: reqwest::Client,
     base: String,
 }
 
 impl Remote {
     fn new(base: String) -> Result<Self, String> {
-        let mut builder = nano_tls::reqwest_client_builder();
         let mut base = base;
         let tls = nano_server_net::cluster_tls::ClusterTls::effective();
-        if let Some(cfg) = tls.client_config().map_err(|e| e.to_string())? {
-            builder = builder.use_preconfigured_tls((*cfg).clone());
-            if let Some(up) = nano_server_net::cluster_tls::upgrade_plaintext_url(&base) {
-                base = up;
-            }
+        let tls = tls.client_config().map_err(|e| e.to_string())?;
+        let builder = || match &tls {
+            Some(cfg) => nano_tls::reqwest_client_builder().use_preconfigured_tls((**cfg).clone()),
+            None => nano_tls::reqwest_client_builder(),
+        };
+        if tls.is_some()
+            && let Some(up) = nano_server_net::cluster_tls::upgrade_plaintext_url(&base)
+        {
+            base = up;
         }
         Ok(Self {
-            client: builder.build().map_err(|e| e.to_string())?,
+            client: builder().build().map_err(|e| e.to_string())?,
+            reader: builder()
+                .read_timeout(silence())
+                .build()
+                .map_err(|e| e.to_string())?,
             base,
         })
     }
 
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let mut req = self.client.request(method, format!("{}{path}", self.base));
+    /// A `GET`, which fails when the source stays silent (#4895).
+    fn read(&self, path: &str) -> reqwest::RequestBuilder {
+        self.authorized(self.reader.get(format!("{}{path}", self.base)))
+    }
+
+    /// A `POST`. It has no time limit of its own: a source is silent while it
+    /// writes a base copy or drains, for as long as that takes.
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        self.authorized(self.client.post(format!("{}{path}", self.base)))
+    }
+
+    fn authorized(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         // The installed secret set (config file or env), as peer probes send it.
         if let Some((header, value)) = nano_server_net::secret::outbound_peer_credential() {
             req = req.header(header, value);
@@ -1318,9 +1360,9 @@ impl Remote {
         &self,
         req: reqwest::RequestBuilder,
     ) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
-        let resp = req.send().await.map_err(|e| (None, e.to_string()))?;
+        let resp = req.send().await.map_err(|e| (None, no_answer(&e)))?;
         let status = resp.status();
-        let body = resp.bytes().await.map_err(|e| (None, e.to_string()))?;
+        let body = resp.bytes().await.map_err(|e| (None, no_answer(&e)))?;
         if !status.is_success() {
             let code = StatusCode::from_u16(status.as_u16()).ok();
             return Err((
@@ -1343,7 +1385,7 @@ impl Remote {
         let resp = req
             .send()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, no_answer(&e)))?;
         let id = resp
             .headers()
             .get(JOURNAL_ID_HEADER)
@@ -1353,7 +1395,7 @@ impl Remote {
         let body = resp
             .bytes()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, no_answer(&e)))?;
         if !status.is_success() {
             return Err(io::Error::other(format!(
                 "the source answered {status}: {}",
@@ -1370,12 +1412,12 @@ impl Remote {
         let resp = req
             .send()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, no_answer(&e)))?;
         let status = resp.status();
         let body = resp
             .bytes()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, no_answer(&e)))?;
         if !status.is_success() {
             return Err(io::Error::other(format!(
                 "the source answered {status}: {}",
@@ -1393,7 +1435,8 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
     let raw = remote
         .send(
             remote
-                .request(reqwest::Method::POST, ATTACH_PATH)
+                .post(ATTACH_PATH)
+                .timeout(silence())
                 .header("content-type", "application/json")
                 .body(body),
         )
@@ -1408,7 +1451,7 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
         source.release, source.snapshot_format
     );
     let (manifest_raw, journal_id) = remote
-        .send_with_journal(remote.request(reqwest::Method::POST, BASE_COPY_PATH))
+        .send_with_journal(remote.post(BASE_COPY_PATH))
         .await
         .map_err(|e| e.to_string())?;
     let _: Manifest = serde_json::from_slice(&manifest_raw)
@@ -1628,7 +1671,7 @@ fn follow_blocking(
         // base copy's `R`..`B`), so those events are projected too.
         let after = (store.exported_position() as u64).min(own);
         let req = remote
-            .request(reqwest::Method::GET, TAIL_PATH)
+            .read(TAIL_PATH)
             .query(&[("after", after), ("max", TAIL_MAX)])
             .query(&[("journal", journal.as_str())])
             .query(&docs_seq.map(|seq| [("docs_after", seq)]));
@@ -1754,7 +1797,7 @@ fn apply_documents(
         let size = change.put.as_ref().map_or(0, |p| p.bytes);
         while (content.len() as u64) < size {
             let req = remote
-                .request(reqwest::Method::GET, DOCUMENT_PATH)
+                .read(DOCUMENT_PATH)
                 .query(&[("seq", change.seq), ("offset", content.len() as u64)])
                 .query(&[("journal", journal)]);
             let chunk = match handle.block_on(remote.send_status(req)) {
@@ -1815,7 +1858,7 @@ impl HttpSource {
     fn chunk(&self, path: &str, offset: u64) -> io::Result<bytes::Bytes> {
         let req = self
             .remote
-            .request(reqwest::Method::GET, FILE_PATH)
+            .read(FILE_PATH)
             .query(&[("path", path)])
             .query(&[("offset", offset), ("len", CHUNK_MAX)]);
         self.handle.block_on(self.remote.send(req))
@@ -1824,11 +1867,10 @@ impl HttpSource {
 
 impl CopySource for HttpSource {
     fn manifest(&mut self) -> io::Result<Manifest> {
-        let (raw, id) =
-            self.handle
-                .block_on(self.remote.send_with_journal(
-                    self.remote.request(reqwest::Method::POST, BASE_COPY_PATH),
-                ))?;
+        let (raw, id) = self.handle.block_on(
+            self.remote
+                .send_with_journal(self.remote.post(BASE_COPY_PATH)),
+        )?;
         if id != self.journal_id {
             return Err(io::Error::other(
                 "the source's journal changed during the attach; attach again",
