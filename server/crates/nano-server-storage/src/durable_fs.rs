@@ -5,19 +5,11 @@
 
 use std::path::Path;
 
+/// The barrier of the journal, the Raft log and snapshots, the lineage
+/// directories and the base copy: the read model's own, so that the power-loss
+/// tests see them all (`powerloss`).
+pub use nanobpmn_read_model::dir_sync::sync_file;
 use nanobpmn_read_model::dir_sync::{ensure_persists_entries, open_dir};
-
-/// Syncs `file`, or the directory it is a handle of. Every durability barrier
-/// of the journal, the Raft log and snapshots, and the lineage directories goes
-/// through here, so that the power-loss tests see it (`powerloss`).
-pub fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
-    #[cfg(all(any(test, feature = "test-hooks"), unix))]
-    crate::powerloss::check_sync(file)?;
-    file.sync_all()?;
-    #[cfg(all(any(test, feature = "test-hooks"), unix))]
-    crate::powerloss::synced(file);
-    Ok(())
-}
 
 /// Fsyncs `dir` so a rename/unlink in it is durable. Failures propagate.
 ///
