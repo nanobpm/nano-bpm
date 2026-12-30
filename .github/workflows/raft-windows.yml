@@ -129,6 +129,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/rest-codegen
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
       - name: Generate the console API and check the server's inputs
         run: |
           set -euo pipefail
