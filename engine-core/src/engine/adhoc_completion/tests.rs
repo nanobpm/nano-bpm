@@ -1,7 +1,9 @@
 //! Equivalence of the extracted kernels with the pre-extraction inline
 //! derivations of `Engine::adhoc_path_drained` / `adhoc_completion_due` and
 //! `Engine::adhoc_waits_for_tools`, and of those for a container hosting an event
-//! sub-process (#4717), over every input.
+//! sub-process (#4717), over every input. Likewise for the inline conditions of
+//! `Engine::adhoc_tracks_completion`, `adhoc_completion_deferred`,
+//! `cancel_container_jobs` and `complete_adhoc_container_now` (#4826).
 use super::*;
 
 /// The `N` lowest bits of `bits` as booleans.
@@ -152,4 +154,55 @@ fn a_refusal_records_the_cancellation_as_pre_extraction_exhaustively() {
         records += u32::from(got);
     }
     assert_eq!(records, 1);
+}
+
+#[test]
+fn tracking_a_completion_matches_the_pre_extraction_rule_exhaustively() {
+    for bits in 0..1 << 2 {
+        let [wait, compensation] = flags(bits);
+        // The pre-extraction rule, verbatim over the same facts.
+        let pre = wait || compensation;
+        assert_eq!(tracks_completion(wait, compensation), pre, "{bits:02b}");
+    }
+}
+
+#[test]
+fn completing_now_matches_the_pre_extraction_guard_exhaustively() {
+    let mut completes = 0;
+    for bits in 0..1 << 3 {
+        let [cancel, blocked, outstanding] = flags(bits);
+        // The pre-extraction guard that parked the completion, verbatim.
+        let parks = !cancel && (blocked || outstanding);
+        let got = completes_now(cancel, blocked, outstanding);
+        assert_eq!(got, !parks, "{bits:03b}");
+        completes += u32::from(got);
+    }
+    assert_eq!(completes, 5);
+}
+
+#[test]
+fn recording_a_deferral_matches_the_pre_extraction_condition_exhaustively() {
+    for bits in 0..1 << 2 {
+        let [completing, wait] = flags(bits);
+        // The pre-extraction condition, verbatim over the same facts.
+        let unmarked = !completing;
+        let pre = unmarked && wait;
+        assert_eq!(records_deferral(wait, completing), pre, "{bits:02b}");
+    }
+}
+
+#[test]
+fn cancelling_a_container_job_matches_the_pre_extraction_filter_exhaustively() {
+    let mut cancels = 0;
+    for bits in 0..1 << 5 {
+        let [tracks, cancel, after_cancel, live, failed] = flags(bits);
+        // The pre-extraction filter, verbatim over the same facts.
+        let tracked = tracks || (cancel && after_cancel);
+        let pre = if tracked { live } else { cancel && failed };
+        let got = cancels_container_job(tracks, cancel, after_cancel, live, failed);
+        assert_eq!(got, pre, "{bits:05b}");
+        cancels += u32::from(got);
+    }
+    // Half of the 20 tracked inputs, and 2 of the 4 untracked cancelling ones.
+    assert_eq!(cancels, 10 + 2);
 }

@@ -7,8 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::adhoc_completion::{
-    cancel_keeps_end_listener, closes_after_listeners, drained_step, event_host_drained,
-    refusal_records_cancel, runs_end_listeners, waits_for_tools, DrainedStep, HostFacts,
+    cancel_keeps_end_listener, cancels_container_job, closes_after_listeners, completes_now,
+    drained_step, event_host_drained, records_deferral, refusal_records_cancel, runs_end_listeners,
+    tracks_completion, waits_for_tools, DrainedStep, HostFacts,
 };
 use super::resolve::{JobProps, ResolvedUserTask};
 use super::{boundary, expression, Engine, EngineError, IoMappingFailure, Step};
@@ -3722,28 +3723,27 @@ impl Engine {
     /// place that mints a container job or completes the container calls this
     /// first (#633). A job whose completion led here is already terminal.
     ///
-    /// While [`Self::adhoc_tracks_completion`] is off, only a `Failed` job is
-    /// cancelled, and only by a cancel-remaining teardown (`cancel`), unless
-    /// that teardown may start `end` listeners (#4853), which must not run
-    /// beside the container's agent job or an earlier listener's. In all
-    /// cases this must precede [`Self::resolve_incidents_on`], which would
-    /// resurrect the failed job.
+    /// [`cancels_container_job`] decides which; `cancel` says a cancel-remaining
+    /// teardown asks. In all cases this must precede
+    /// [`Self::resolve_incidents_on`], which would resurrect a failed job.
     fn cancel_container_jobs(
         &self,
         instance_key: Key,
         container_key: Key,
         cancel: bool,
     ) -> Vec<Event> {
-        let tracked = self.adhoc_tracks_completion(instance_key, container_key)
-            || (cancel && self.adhoc_cancelled_end_listeners_active(instance_key, container_key));
+        let tracked = self.adhoc_tracks_completion(instance_key, container_key);
+        let after_cancel = self.adhoc_cancelled_end_listeners_active(instance_key, container_key);
         self.state
             .jobs_on(container_key)
             .filter(|j| {
-                if tracked {
-                    j.state.is_live()
-                } else {
-                    cancel && j.state == state::JobState::Failed
-                }
+                cancels_container_job(
+                    tracked,
+                    cancel,
+                    after_cancel,
+                    j.state.is_live(),
+                    j.state == state::JobState::Failed,
+                )
             })
             .map(|j| Event::JobCanceled {
                 job_key: j.key,
@@ -3762,14 +3762,17 @@ impl Engine {
     /// [`ADHOC_COMPLETION_WAIT_CAPABILITY`] says so, or if it hosts an event
     /// sub-process (#4717).
     pub(super) fn adhoc_tracks_completion(&self, instance_key: Key, container_key: Key) -> bool {
-        self.adhoc_completion_wait_active(instance_key, container_key)
-            || self
-                .state
-                .instances
-                .get(&instance_key)
-                .and_then(|i| i.adhoc_instances.get(&container_key))
-                .and_then(|a| self.adhoc_def_ref(instance_key, &a.element_id))
-                .is_some_and(|d| d.compensation)
+        let compensation = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .and_then(|a| self.adhoc_def_ref(instance_key, &a.element_id))
+            .is_some_and(|d| d.compensation);
+        tracks_completion(
+            self.adhoc_completion_wait_active(instance_key, container_key),
+            compensation,
+        )
     }
 
     /// Whether the container runs the completion wait (#4779): by this host's or
@@ -3817,13 +3820,18 @@ impl Engine {
     /// survives until the last tool drains. Nothing when already recorded, or
     /// while the wait is not active (a previous release cannot decode it).
     fn adhoc_completion_deferred(&self, instance_key: Key, container_key: Key) -> Vec<Event> {
-        let unmarked = self
+        let Some(adhoc) = self
             .state
             .instances
             .get(&instance_key)
             .and_then(|i| i.adhoc_instances.get(&container_key))
-            .is_some_and(|a| !a.completing);
-        if unmarked && self.adhoc_completion_wait_active(instance_key, container_key) {
+        else {
+            return Vec::new();
+        };
+        if records_deferral(
+            self.adhoc_completion_wait_active(instance_key, container_key),
+            adhoc.completing,
+        ) {
             vec![Event::AdHocCompletionDeferred {
                 instance_key,
                 container_key,
@@ -3926,10 +3934,11 @@ impl Engine {
         // (agent `cancelRemainingInstances`, MI cancel-remaining, terminate)
         // still proceeds — it is the sanctioned way out of a parked container.
         // Nor around a running tool or execution path (#633, #4779).
-        if !cancel
-            && (self.adhoc_container_blocked_by_incident(instance_key, container_key)
-                || self.adhoc_waits_for_tools(instance_key, container_key))
-        {
+        // Neither is looked up for a cancelling one, which never waits.
+        let blocked_by_incident =
+            !cancel && self.adhoc_container_blocked_by_incident(instance_key, container_key);
+        let tools_outstanding = !cancel && self.adhoc_waits_for_tools(instance_key, container_key);
+        if !completes_now(cancel, blocked_by_incident, tools_outstanding) {
             return (
                 self.adhoc_completion_deferred(instance_key, container_key),
                 Vec::new(),
