@@ -136,6 +136,8 @@ impl ServerImpl {
                 tracing::info!(
                     signal_name = %fanout.signal_name,
                     peer_owned = ?fanout.peer_owned,
+                    // The upgrade harness looks for this text in the binary
+                    // (`BACKGROUND_DELIVERY_MARK`): change both together.
                     "signal broadcast completed here after its client was answered"
                 );
             }

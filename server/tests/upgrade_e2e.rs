@@ -8927,7 +8927,8 @@ fn a_former_leader_rejoins_once_the_leader_without_the_refresh_is_upgraded() {
 const SLOW_BROADCAST_FEATURE: &str = "signal-broadcast-slow-commit";
 /// Logged by a member that finished a broadcast in the background; only a
 /// build with that delivery contains it (`continue_signal_broadcast`).
-const BACKGROUND_DELIVERY_MARK: &str = "signal broadcast completed after its client was answered";
+const BACKGROUND_DELIVERY_MARK: &str =
+    "signal broadcast completed here after its client was answered";
 const SLOW_BROADCAST_PROCESS: &str = "upg_slow_broadcast";
 const SLOW_BROADCAST_SIGNAL: &str = "upg-slow-broadcast";
 /// The owner, and so the leader, of partition 0: the first one a broadcast
