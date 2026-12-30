@@ -421,12 +421,12 @@ fn a_digest_does_not_block_the_writer() {
     let plan = DigestPlan::full(&schema_info(&reader).unwrap());
     // Hold the digest's read snapshot open while a writer commits.
     reader.execute_batch("BEGIN DEFERRED").unwrap();
-    let before = digest_in_txn(&reader, &plan).unwrap();
+    let before = digest_in_snapshot(&reader, &plan).unwrap();
     let writer = Connection::open(&src).unwrap();
     writer
         .execute("UPDATE jobs SET retries = 0 WHERE key = 1000001", [])
         .unwrap();
-    let during = digest_in_txn(&reader, &plan).unwrap();
+    let during = digest_in_snapshot(&reader, &plan).unwrap();
     reader.execute_batch("COMMIT").unwrap();
     assert_eq!(before, during, "the digest reads one consistent snapshot");
     let after = digest(&reader, &plan).unwrap();
