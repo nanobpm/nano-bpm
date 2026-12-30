@@ -63,7 +63,9 @@ async fn boot(tag: &str) -> DeposedLeader {
     leader
 }
 
-/// The other voter still runs, and is returned.
+/// The other voter still runs, and is returned. Neither member starts an
+/// election: the tests play the new leader by hand, and a member that raised its
+/// term during a delay between two requests would reject the second.
 async fn boot_with_voter(tag: &str) -> (DeposedLeader, Arc<RaftPartition>) {
     let cluster = LocalCluster::default();
     let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
@@ -80,9 +82,11 @@ async fn boot_with_voter(tag: &str) -> (DeposedLeader, Arc<RaftPartition>) {
     let members = (0..2)
         .map(|id| (id, BasicNode::new(format!("local-{id}"))))
         .collect::<BTreeMap<_, _>>();
+    parts[1].raft.runtime_config().elect(false);
     parts[0].initialize(members).await.expect("form group");
     let leads = || parts[0].raft.metrics().borrow().current_leader == Some(0);
     assert!(wait_until(5_000, leads).await, "member 0 leads");
+    parts[0].raft.runtime_config().elect(false);
     parts[0]
         .propose(deploy_command(), 1_000)
         .await
