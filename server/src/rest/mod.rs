@@ -6,11 +6,15 @@
 
 mod incidents;
 mod jobs;
+mod messaging;
+
 #[cfg(test)]
 pub(crate) use incidents::java_string_hash;
 pub(crate) use jobs::JobChanges;
 #[cfg(test)]
 pub(crate) use jobs::{BEFORE_LOCK_END, ReleasePark};
+#[cfg(test)]
+pub(crate) use messaging::conditional_start_instances;
 
 #[cfg(test)]
 mod tests;
@@ -22,4 +26,5 @@ mod tests;
 pub(crate) const AREA_SOURCES: &[(&str, &str)] = &[
     ("incidents.rs", include_str!("incidents.rs")),
     ("jobs.rs", include_str!("jobs.rs")),
+    ("messaging.rs", include_str!("messaging.rs")),
 ];
