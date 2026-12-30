@@ -498,6 +498,12 @@ fn honoured_sort_field_values_have_an_explicit_dispatcher_arm() {
     let main_rs = sources
         .iter()
         .map(|p| std::fs::read_to_string(p).expect("read sort dispatcher source"))
+        // REST handlers moved out of `main.rs` (#3380) stay under the guard.
+        .chain(
+            crate::rest::AREA_SOURCES
+                .iter()
+                .map(|(_, src)| (*src).to_owned()),
+        )
         .collect::<Vec<_>>()
         .join("\n");
     let mut unhandled = Vec::new();
