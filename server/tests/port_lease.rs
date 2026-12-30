@@ -156,9 +156,9 @@ fn the_exit_reason_is_the_last_panic_without_its_backtrace() {
                failed to bind 127.0.0.1:1: Address already in use\n\
                stack backtrace:\n   0: std::panicking\n";
     assert_eq!(
-        raft_cluster::last_panic(log).unwrap(),
+        raft_cluster::member_report::last_panic(log).unwrap(),
         "thread 'main' (2) panicked at src/main.rs:3:4:\n\
          failed to bind 127.0.0.1:1: Address already in use"
     );
-    assert_eq!(raft_cluster::last_panic("INFO boot\n"), None);
+    assert_eq!(raft_cluster::member_report::last_panic("INFO boot\n"), None);
 }
