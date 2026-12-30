@@ -1586,6 +1586,98 @@ mod tests {
         gate_tx
     }
 
+    /// #4781: races the deadline timers of many queued commands, on both lanes,
+    /// against an actor whose stall ends among those deadlines. Whichever wins
+    /// a command, its answer is the truth: `Overloaded` never ran, `Ran` carries
+    /// the command's own result, and the queue drains to zero.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_deadlines_against_the_actor_never_misreports_a_command() {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+        const COMMANDS: usize = 400;
+        const SPREAD: Duration = Duration::from_millis(40);
+        // The deadlines are explicit; the policy itself never refuses here.
+        let policy = crate::command_admission::CommandAdmission {
+            max_wait_ms: 60_000,
+            max_depth: 0,
+        };
+        for seed in 0..25_u64 {
+            let random = |n: usize, below: u64| {
+                BuildHasherDefault::<DefaultHasher>::default().hash_one((seed, n)) % below
+            };
+            let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            let release = stall(&h);
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
+            let first_deadline = Instant::now() + Duration::from_millis(30);
+            for n in 0..COMMANDS {
+                // Every tenth command outlives the race, so some always run.
+                let deadline = if n % 10 == 0 {
+                    first_deadline + Duration::from_secs(120)
+                } else {
+                    first_deadline + Duration::from_micros(random(n, SPREAD.as_micros() as u64))
+                };
+                let priority = if random(n + COMMANDS, 2) == 0 {
+                    Priority::High
+                } else {
+                    Priority::Low
+                };
+                let (h, log, answer) = (h.clone(), Arc::clone(&log), answer.clone());
+                tokio::spawn(nano_server_storage::caller_scope::ingress(
+                    None,
+                    async move {
+                        let command = move |_: &mut Journal| {
+                            // Makes the drain last about as long as the spread.
+                            // The slow ones are caught running by deadlines.
+                            let slow = n % 16 == 1;
+                            thread::sleep(Duration::from_micros(if slow { 3_000 } else { 20 }));
+                            let mut log = log.lock().unwrap();
+                            log.push(n);
+                            log.len() - 1
+                        };
+                        let admitted = h
+                            .try_with_admitted_by(priority, policy, Some(deadline), command)
+                            .await;
+                        let _ = answer.send((n, admitted));
+                    },
+                ));
+            }
+            drop(answer);
+
+            // The release follows the deadlines, not a clock, so that a slow
+            // machine still releases the stall among them.
+            let expire_first = 1 + random(2 * COMMANDS, COMMANDS as u64 / 2) as usize;
+            let mut release = Some(release);
+            let (mut ran, mut shed) = (Vec::new(), Vec::new());
+            while ran.len() + shed.len() < COMMANDS {
+                let (n, admitted) = tokio::time::timeout(Duration::from_secs(60), answers.recv())
+                    .await
+                    .expect("every command is answered")
+                    .expect("every waiter answers");
+                match admitted {
+                    Admitted::Ran(position) => ran.push((position, n)),
+                    Admitted::Overloaded => shed.push(n),
+                    Admitted::Dead | Admitted::DiedRunning => panic!("seed {seed}: actor died"),
+                }
+                if shed.len() == expire_first && release.is_some() {
+                    assert!(ran.is_empty(), "seed {seed}: ran during the stall");
+                    drop(release.take());
+                }
+            }
+
+            // Behind every entry of both lanes, so nothing can still run.
+            h.with_low(|_| ()).await;
+            assert_eq!(h.stats().hi_depth.load(Ordering::Relaxed), 0);
+            assert_eq!(h.stats().lo_depth.load(Ordering::Relaxed), 0);
+            // Each command that ran is where its own answer says, and the log
+            // holds nothing else: no shed command, and none that ran twice.
+            ran.sort_unstable();
+            let logged: Vec<_> = log.lock().unwrap().iter().copied().enumerate().collect();
+            assert_eq!(ran, logged, "seed {seed}: shed commands {shed:?}");
+            assert!(ran.len() >= COMMANDS / 10, "seed {seed}");
+        }
+    }
+
     /// #4819: callers of the plain fallible requests that gave up on a stalled
     /// actor never grow its queue past the cap, on either lane, and nothing
     /// they asked for runs once the actor goes on. Red before the fix: every
