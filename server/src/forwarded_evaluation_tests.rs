@@ -1,4 +1,5 @@
 use super::*;
+use crate::rest::conditional_start_instances;
 
 #[test]
 fn a_forwarded_evaluation_keeps_client_rejections_including_forbidden() {
