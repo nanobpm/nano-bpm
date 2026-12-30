@@ -76,10 +76,16 @@ fn a_wipe_does_not_reuse_the_numbers_of_removed_batches() {
             now[&UnitId::Instance(3)] > newest,
             "expire {expire}: {now:?} reuses a number up to {newest}"
         );
-        // Once more, with the newest batch gone and nothing moved after it.
+        // Once more, with every file gone and nothing left to count from.
         let newest = *now.values().max().unwrap();
-        rig.push([deleted(3)]);
-        rig.drain();
+        rig.store().set_split_limits(super::super::split::RetentionLimits {
+            mode: RetentionMode::Drop,
+            max_bytes: 0,
+            max_instances: 0,
+        });
+        rig.store().enforce_retention(None).unwrap();
+        assert!(batches(rig.store()).is_empty());
+        assert_eq!(rig.query("SELECT COUNT(*) FROM split_segments"), 0);
         rig.rebuild().unwrap();
         run(&mut rig, 4..=4);
         rig.drain();
