@@ -543,8 +543,12 @@ async fn rf3_peer_continuation_retries_internally_once_accepted() {
                 None,
                 None,
                 Some(7),
-                accepted,
-                vec![(0, LateApply(rx))],
+                KeyedApply {
+                    applied: if accepted { vec![1] } else { vec![] },
+                    failed: vec![0],
+                    late: vec![(0, LateApply(rx))],
+                    ..Default::default()
+                },
             );
         })
         .await;
@@ -557,6 +561,37 @@ async fn rf3_peer_continuation_retries_internally_once_accepted() {
         // Only partition 0 is this node's to finish.
         await_deliveries(&nodes, &probes, &[delivered, 0, 0]).await;
     }
+
+    shutdown(nodes, handles).await;
+}
+
+/// #4797: a node left with an unknown partition whose outcome never comes
+/// (as after a lost peer reply) does not continue the broadcast, so it logs
+/// the signal and every partition that may lack it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_signal_broadcast_logs_what_it_gives_up_on() {
+    use crate::late_apply_tests::errors_logged;
+    let (n0, n1, n2, handles, probes) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+
+    let logged = errors_logged(|| {
+        n0.continue_peer_signal_broadcast(
+            SIGNAL.into(),
+            None,
+            None,
+            None,
+            KeyedApply {
+                failed: vec![0],
+                ..Default::default()
+            },
+        );
+    });
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let signal = format!("signal_name={SIGNAL};");
+    for part in [signal.as_str(), "unknown=[0];", "undelivered=[1, 2];"] {
+        assert!(logged[0].contains(part), "{part} in {logged:?}");
+    }
+    await_deliveries(&nodes, &probes, &[0, 0, 0]).await;
 
     shutdown(nodes, handles).await;
 }
