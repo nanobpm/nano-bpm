@@ -3,13 +3,13 @@
   "private": true,
   "description": "Static Astro site and canonical artifact publisher for nanobpm.io",
   "dependencies": {
-    "@astrojs/react": "7.1.10",
+    "@astrojs/react": "7.1.11",
     "@nanobpm/bojtos-kit": "0.16.0",
     "@nanobpm/bojtos-react": "0.16.0",
-    "@nanobpm/engine-wasm": "0.26.1",
-    "astro": "7.5.2",
+    "@nanobpm/engine-wasm": "0.30.1",
+    "astro": "7.5.3",
     "bpmn-js": "18.33.1",
-    "markdown-it": "^15.1.1",
+    "markdown-it": "^15.2.2",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
