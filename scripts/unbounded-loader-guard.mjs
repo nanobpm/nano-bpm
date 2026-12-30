@@ -47,6 +47,8 @@ export const LOADERS = [
   "try_decision_instances",
   "try_decision_instances_with_archive",
   "archived_correlated_message_subscriptions",
+  "instances",
+  "correlations",
 ];
 
 /**

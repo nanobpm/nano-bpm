@@ -43,6 +43,7 @@ impl Engine {
                 element_id: element_id.clone(),
                 scope,
                 race: None,
+                started_at: 0,
             },
             // No `ElementActivated` yet: Zeebe's `MultiInstanceBodyProcessor`
             // evaluates the body's input mappings, input collection and boundary
@@ -457,6 +458,7 @@ impl Engine {
                     element_id: element_id.clone(),
                     scope: body_key,
                     race: None,
+                    started_at: 0,
                 },
                 Event::MultiInstanceChildActivated {
                     instance_key,
@@ -547,6 +549,7 @@ impl Engine {
                             element_id: element_id.clone(),
                             scope: body_key,
                             race: None,
+                            started_at: 0,
                         },
                         Event::MultiInstanceChildActivated {
                             instance_key,
@@ -577,6 +580,7 @@ impl Engine {
                 element_id: element_id.clone(),
                 scope: body_key,
                 race: None,
+                started_at: 0,
             },
             Event::MultiInstanceChildActivated {
                 instance_key,
@@ -744,6 +748,13 @@ impl Engine {
                             cancel: false,
                         });
                     }
+                    // Each child container is its own scope (#4717).
+                    events.extend(self.arm_event_subprocesses(
+                        instance_key,
+                        child_key,
+                        Some(&element_id),
+                        child_vars,
+                    )?);
                     return Ok((events, followups));
                 }
                 // Zeebe `BpmnJobBehavior.evaluateJobExpressions` per child: a
@@ -801,6 +812,13 @@ impl Engine {
                         scope_key: child_key,
                         variables: catalog_var,
                     });
+                    // Each child container is its own scope (#4717).
+                    events.extend(self.arm_event_subprocesses(
+                        instance_key,
+                        child_key,
+                        Some(&element_id),
+                        child_vars,
+                    )?);
                 }
             }
             // A multi-instance child that is an embedded SUB-PROCESS opens its own
@@ -1044,6 +1062,7 @@ impl Engine {
                 instance_key,
                 element_instance_key: child_eik,
                 element_id: element_id.clone(),
+                ended_at: 0,
             },
         ];
         // #901: a completing multi-instance sub-process CHILD is a flow scope
@@ -1731,6 +1750,7 @@ impl Engine {
             instance_key,
             element_instance_key: body_key,
             element_id: element_id.clone(),
+            ended_at: 0,
         });
         events.push(Event::MultiInstanceCompleted {
             instance_key,
@@ -1799,6 +1819,7 @@ impl Engine {
                 instance_key,
                 element_instance_key: body_key,
                 element_id: element_id.clone(),
+                ended_at: 0,
             },
             Event::MultiInstanceCompleted {
                 instance_key,

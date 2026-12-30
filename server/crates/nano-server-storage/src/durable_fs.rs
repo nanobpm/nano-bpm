@@ -5,6 +5,20 @@
 
 use std::path::Path;
 
+use nanobpmn_read_model::dir_sync::{ensure_persists_entries, open_dir};
+
+/// Syncs `file`, or the directory it is a handle of. Every durability barrier
+/// of the journal, the Raft log and snapshots, and the lineage directories goes
+/// through here, so that the power-loss tests see it (`powerloss`).
+pub fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(all(any(test, feature = "test-hooks"), unix))]
+    crate::powerloss::check_sync(file)?;
+    file.sync_all()?;
+    #[cfg(all(any(test, feature = "test-hooks"), unix))]
+    crate::powerloss::synced(file);
+    Ok(())
+}
+
 /// Fsyncs `dir` so a rename/unlink in it is durable. Failures propagate.
 ///
 /// Unix: `fsync` on a directory handle. Windows: `FlushFileBuffers` on a
@@ -14,18 +28,62 @@ use std::path::Path;
 /// (MS-FSA Appendix A); a caller that must not rely on anything less uses
 /// [`sync_dir_proven`].
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    check_and_sync_dir(dir, |_| Ok(()), crate::seglog::sync_file)
+    check_and_sync_dir(dir, |_| Ok(()), sync_file)
 }
 
 /// [`sync_dir`], refusing a Windows filesystem not known to persist directory
 /// entries (ReFS, FAT, exFAT, network shares, ...). Supported: Unix
 /// filesystems honouring directory `fsync`, and NTFS on Windows.
 pub fn sync_dir_proven(dir: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    let check = |handle: &std::fs::File| ensure_directory_persisting_fs(handle, dir);
-    #[cfg(not(windows))]
-    let check = |_: &std::fs::File| Ok(());
-    check_and_sync_dir(dir, check, crate::seglog::sync_file)
+    #[cfg(any(test, feature = "test-hooks"))]
+    sync_fault::check_proven(dir)?;
+    check_and_sync_dir(
+        dir,
+        |handle| ensure_persists_entries(handle, dir),
+        sync_file,
+    )
+}
+
+/// Creates `dir` with every missing directory above it, durably, using `sync`
+/// as the directory barrier. Always syncs all the parents: an attempt that was
+/// killed, or whose sync failed, leaves its directories behind for the next one
+/// to find.
+///
+/// A parent is synced before anything is created in it. One that this process
+/// can never sync (say, it may not read it) therefore holds nothing it created,
+/// and is left as it is when the next directory down exists.
+pub fn create_dirs_with(
+    dir: &Path,
+    sync: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported};
+    let mut children: Vec<&Path> = dir.ancestors().collect();
+    children.pop();
+    for child in children.into_iter().rev() {
+        let parent = match child.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let synced = sync(parent).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("syncing {}: {e}", parent.display()))
+        });
+        if !child.is_dir() {
+            synced?;
+            match std::fs::create_dir(child) {
+                Err(_) if child.is_dir() => {}
+                created => created?,
+            }
+            sync(parent)?;
+        } else if let Err(e) = synced
+            && !matches!(
+                e.kind(),
+                PermissionDenied | InvalidInput | Unsupported | ReadOnlyFilesystem
+            )
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Opens `dir` once and runs `check`, then `sync`, on that one handle: a path
@@ -37,76 +95,9 @@ fn check_and_sync_dir(
 ) -> std::io::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
     sync_fault::check(dir)?;
-    let handle = open_dir_for_sync(dir)?;
+    let handle = open_dir(dir)?;
     check(&handle)?;
     sync(&handle)
-}
-
-#[cfg(unix)]
-fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(dir)
-}
-
-#[cfg(windows)]
-fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
-}
-
-/// The filesystem name (e.g. `NTFS`) of the volume `handle` is open on.
-#[cfg(windows)]
-fn filesystem_name(handle: &std::fs::File) -> std::io::Result<String> {
-    use std::os::windows::io::AsRawHandle;
-
-    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
-    let mut fs_name = [0u16; 64];
-    let len = u32::try_from(fs_name.len()).map_err(std::io::Error::other)?;
-    // SAFETY: the handle is open for the call; `fs_name` is a valid buffer of
-    // `len` UTF-16 units and every other out-pointer is null (not requested).
-    let ok = unsafe {
-        GetVolumeInformationByHandleW(
-            handle.as_raw_handle(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            fs_name.as_mut_ptr(),
-            len,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let end = fs_name
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(fs_name.len());
-    Ok(String::from_utf16_lossy(fs_name.get(..end).unwrap_or(&[])))
-}
-
-/// Refuses a directory on a filesystem not known to persist directory
-/// entries on `FlushFileBuffers` (only NTFS is).
-#[cfg(windows)]
-fn ensure_directory_persisting_fs(handle: &std::fs::File, dir: &Path) -> std::io::Result<()> {
-    let fs = filesystem_name(handle).map_err(|e| {
-        std::io::Error::other(format!(
-            "directory sync of {dir:?} unproven: cannot read its filesystem ({e})"
-        ))
-    })?;
-    if !fs.eq_ignore_ascii_case("NTFS") {
-        return Err(std::io::Error::other(format!(
-            "directory sync of {dir:?} unproven: filesystem {fs:?} is not known to persist \
-             directory entries (only NTFS is supported on Windows)"
-        )));
-    }
-    Ok(())
 }
 
 /// The on-disk identity of an open file, read from the HANDLE (never from a
@@ -233,6 +224,41 @@ pub mod sync_fault {
     /// the number that then fail.
     static ARMED: Mutex<Vec<(PathBuf, usize, usize)>> = Mutex::new(Vec::new());
 
+    /// Directories that stand for one on an unproven filesystem.
+    static UNPROVEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Makes `dir` look like a directory on a filesystem that is not known to
+    /// persist entries: only [`super::sync_dir_proven`] fails, until the guard
+    /// drops.
+    pub fn unproven(dir: &Path) -> UnprovenGuard {
+        UNPROVEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.to_path_buf());
+        UnprovenGuard(dir.to_path_buf())
+    }
+
+    pub(super) fn check_proven(dir: &Path) -> std::io::Result<()> {
+        let unproven = UNPROVEN.lock().unwrap_or_else(|e| e.into_inner());
+        if unproven.iter().any(|d| d == dir) {
+            return Err(std::io::Error::other(format!(
+                "injected unproven filesystem for {dir:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub struct UnprovenGuard(PathBuf);
+
+    impl Drop for UnprovenGuard {
+        fn drop(&mut self) {
+            UNPROVEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|d| d != &self.0);
+        }
+    }
+
     /// Fails every [`super::sync_dir`] of `dir` until the guard drops.
     pub fn arm(dir: &Path) -> Guard {
         arm_after(dir, 0)
@@ -245,7 +271,18 @@ pub mod sync_fault {
 
     /// Fails only the next [`super::sync_dir`] of `dir`.
     pub fn arm_once(dir: &Path) -> Guard {
-        arm_range(dir, 0, 1)
+        arm_nth(dir, 0)
+    }
+
+    /// Fails only the [`super::sync_dir`] of `dir` that follows `passes`
+    /// successful ones.
+    pub fn arm_nth(dir: &Path, passes: usize) -> Guard {
+        arm_range(dir, passes, 1)
+    }
+
+    /// Fails nothing, but counts the syncs of `dir` ([`Guard::counted`]).
+    pub fn count(dir: &Path) -> Guard {
+        arm_range(dir, usize::MAX, 0)
     }
 
     fn arm_range(dir: &Path, passes: usize, failures: usize) -> Guard {
@@ -275,6 +312,17 @@ pub mod sync_fault {
     }
 
     pub struct Guard(PathBuf);
+
+    impl Guard {
+        /// The syncs of a [`count`]ed directory so far.
+        pub fn counted(&self) -> usize {
+            let armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+            armed
+                .iter()
+                .find(|(d, ..)| d == &self.0)
+                .map_or(0, |(_, passes, _)| usize::MAX - passes)
+        }
+    }
 
     impl Drop for Guard {
         fn drop(&mut self) {

@@ -626,7 +626,7 @@ fn copy_checkpoint(from: &Path, to: &Path) -> std::io::Result<()> {
         .create_new(true)
         .open(to)?;
     std::io::copy(&mut source, &mut target)?;
-    target.sync_all()
+    crate::durable_fs::sync_file(&target)
 }
 
 /// The directory whose entry a rename of `path` lands in. `Path::parent()`
@@ -898,23 +898,23 @@ where
 /// Opens a journal snapshot to read its frames.
 fn open_frames(path: &Path) -> std::io::Result<impl Read> {
     let file = File::open(path)?;
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     let file = read_fault::wrap(path, file)?;
     Ok(file)
 }
 
 /// Test-only fault injection for [`open_frames`] (#4610): this thread's reads
-/// of an armed file fail with an OS error halfway through. Unix only, as the
-/// tests that arm it are.
-#[cfg(all(test, unix))]
+/// of an armed file fail with an OS error halfway through.
+#[cfg(test)]
 pub(crate) mod read_fault {
     use std::cell::RefCell;
     use std::fs::File;
     use std::io::{Error, Read, Result};
     use std::path::{Path, PathBuf};
 
-    /// The raw OS error of an injected failure (`EIO`).
-    pub(crate) const OS_ERROR: i32 = 5;
+    /// The raw OS error of an injected failure: `EIO`, or
+    /// `ERROR_IO_DEVICE`.
+    pub(crate) const OS_ERROR: i32 = if cfg!(windows) { 1117 } else { 5 };
 
     thread_local! {
         static ARMED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };

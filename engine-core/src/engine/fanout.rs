@@ -84,12 +84,57 @@ thread_local! {
     /// cleanup chunk stops sizing at the first one that does not fit.
     pub(crate) static STAGE_CLEARS_SIZED: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// Announcement stages of the queried teardown examined by this thread
+    /// (#4058): pins that a running teardown with a member left to terminate
+    /// does not reread its stages.
+    pub(crate) static STAGES_EXAMINED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 const _: () = assert!(
     MAX_FANOUT_EMITTED_BYTES_PER_COMMAND > 0
         && MAX_FANOUT_EMITTED_BYTES_PER_COMMAND < super::install_stage::MAX_ATOMIC_FRAME_BYTES
 );
+
+/// The number of members between `key` and the top of its scope (#4058),
+/// given each member's enclosing member (`parent_of`, `None` at the top).
+/// Every member on the walked chain is recorded in `depths`, so ranking N
+/// nested containers costs O(N) steps, not one ancestor chain each. `members`
+/// bounds the walk: a malformed (cyclic) chain yields `members + 1`.
+fn memoized_depth(
+    key: Key,
+    members: usize,
+    depths: &mut BTreeMap<Key, usize>,
+    parent_of: impl Fn(Key) -> Option<Key>,
+) -> usize {
+    if let Some(known) = depths.get(&key) {
+        return *known;
+    }
+    let cyclic = members.saturating_add(1);
+    let mut chain = vec![key];
+    let mut current = key;
+    // The depth of the innermost chain entry not yet assigned.
+    let mut depth = loop {
+        let Some(parent) = parent_of(current) else {
+            break 0;
+        };
+        if let Some(known) = depths.get(&parent) {
+            break known.saturating_add(1).min(cyclic);
+        }
+        if chain.len() > members {
+            break cyclic;
+        }
+        chain.push(parent);
+        current = parent;
+    };
+    let mut result = depth;
+    while let Some(entry) = chain.pop() {
+        depths.insert(entry, depth);
+        result = depth;
+        depth = depth.saturating_add(1).min(cyclic);
+    }
+    result
+}
 
 /// The records one cancel chunk cancels, in emission order.
 const CANCEL_PHASES: usize = 7;
@@ -752,7 +797,9 @@ impl Engine {
                 // in its chunk; one that exceeds a whole chunk has those
                 // descendants torn down through their own chunked-cancel
                 // continuations first.
-                let roots = self.signal_recipient_call_roots(subscription_key);
+                // Collected only once a waiting retry is ruled out below: it
+                // enumerates the scope again (#4058).
+                let mut roots: Vec<Key> = Vec::new();
                 // #3559: plus the same-instance subtree the trigger tears
                 // down (the members not parked on a live called instance).
                 let scope = self.signal_recipient_scope(subscription_key);
@@ -776,6 +823,7 @@ impl Engine {
                 let plan = if chunking {
                     fanout_budget::RecipientTeardown::Defer
                 } else {
+                    roots = self.signal_recipient_call_roots(subscription_key);
                     let mut teardown = self.call_teardown_bytes_capped(
                         &roots,
                         self.fanout_byte_budget.saturating_add(1),
@@ -1282,7 +1330,7 @@ impl Engine {
                 }
             }
             Event::ProcessInstanceCompleted { instance_key }
-            | Event::ProcessInstanceTerminated { instance_key } => {
+            | Event::ProcessInstanceTerminated { instance_key, .. } => {
                 if let Some(instance) = self.state.instances.get(instance_key) {
                     for agent in instance.agent_instances.values() {
                         if !agent.status.is_active() {
@@ -1340,7 +1388,10 @@ impl Engine {
     /// root), and `members` are the element instances inside it, sorted.
     /// `None` for a non-interrupting recipient, a closed subscription, or a
     /// scope with nothing inside it.
-    fn signal_recipient_scope(&self, subscription_key: Key) -> Option<(Key, Key, Vec<Key>, bool)> {
+    pub(super) fn signal_recipient_scope(
+        &self,
+        subscription_key: Key,
+    ) -> Option<(Key, Key, Vec<Key>, bool)> {
         let s = self
             .state
             .signal_subscriptions
@@ -1371,7 +1422,7 @@ impl Engine {
     /// the innermost ones (no other member nested inside them) that do not
     /// park a live called instance (that one is torn down by its own
     /// chunked cancel first), newest first.
-    fn chunkable_scope_members(&self, instance_key: Key, members: &[Key]) -> Vec<Key> {
+    pub(super) fn chunkable_scope_members(&self, instance_key: Key, members: &[Key]) -> Vec<Key> {
         let parents: BTreeSet<Key> = members
             .iter()
             .map(|m| self.scope_of(instance_key, *m))
@@ -1424,10 +1475,25 @@ impl Engine {
     /// records: a live called instance's teardown, nested in its call
     /// activity's, is already charged by `call_teardown_bytes_capped`
     /// (#3612 review).
-    fn scope_members_teardown_bytes(&self, instance_key: Key, members: &[Key]) -> u64 {
+    pub(super) fn scope_members_teardown_bytes(&self, instance_key: Key, members: &[Key]) -> u64 {
         let mut events = self.element_teardown_events(instance_key, members, None);
         events.retain(|e| e.instance_key().is_none_or(|k| k == instance_key));
-        journal_bytes(&events)
+        self.scope_teardown_bytes(&events)
+    }
+
+    /// The journal bytes a scope teardown's planners charge for `events`:
+    /// what [`Self::emit`] writes for them ([`Self::emission_bytes`], the
+    /// lifecycle instants included) once those instants are recorded (#4906).
+    /// Until the partition activated them, the raw records' bytes, as the
+    /// previous release sizes them: the estimate decides where a chunk ends,
+    /// so replicas on both releases must agree on it.
+    fn scope_teardown_bytes(&self, events: &[Event]) -> u64 {
+        if !self.records_element_instants() {
+            return journal_bytes(events);
+        }
+        events.iter().fold(0u64, |total, event| {
+            total.saturating_add(self.emission_bytes(event))
+        })
     }
 
     /// Halts `scope_eik` of `instance_key` for an interrupting signal
@@ -1650,19 +1716,29 @@ impl Engine {
             }
             return;
         };
+        // Suspended or cancelling. With no spent stage to clear, a waiting
+        // retry has nothing to do, so it does not list the leaves (#4058).
+        let halted = self.instance_is_halted(instance_key);
+        if halted && !self.has_spent_stages(subscription_key) {
+            return;
+        }
         // #4055: bookkeeping only, so a halted instance does not hold it
-        // back (its trigger waits for it).
-        if self.has_spent_stages(subscription_key)
-            && self
-                .chunkable_scope_members(instance_key, &members)
-                .is_empty()
+        // back (its trigger waits for it). Unless halted, the stages are
+        // read last: spent ones pile up while members remain, and a chunk
+        // that still has one to terminate must not reread them all (#4058).
+        // Without incremental cleanup there are none to clear, so the
+        // leaves wait until a member is about to be terminated.
+        let listed = self
+            .incremental_stage_cleanup()
+            .then(|| self.chunkable_scope_members(instance_key, &members));
+        if listed.as_ref().is_some_and(Vec::is_empty)
+            && (halted || self.has_spent_stages(subscription_key))
         {
             self.clear_teardown_stages(log, subscription_key, true);
             return;
         }
-        if self.instance_is_halted(instance_key) {
-            // Suspended or cancelling: the instance makes no progress, and
-            // a cancel tears the scope down itself.
+        if halted {
+            // The instance makes no progress, and a cancel tears the scope down itself.
             return;
         }
         // Parent before child (#3698): containers the starting command had
@@ -1684,12 +1760,11 @@ impl Engine {
             self.stage_scope_announcements(log, stage, template, &outstanding, 0, true);
             return;
         }
-        let leaves = self.chunkable_scope_members(instance_key, &members);
+        let leaves = listed.unwrap_or_else(|| self.chunkable_scope_members(instance_key, &members));
         let teardowns = self.scope_teardown_prefix(instance_key, &leaves, clears_compensation);
-        // Charge what `emit` actually journals (#3559 review): it stamps
-        // terminal deadlines and settles a canceled job's agent history, so
-        // the pre-emit estimate only decides whether the next member is
-        // tried; the bytes spent are measured off the log.
+        // Charge what `emit` actually journals (#3559 review): the pre-emit
+        // estimate (`scope_teardown_bytes`) only decides whether the next
+        // member is tried; the bytes spent are measured off the log.
         let mut spent = 0u64;
         let mut taken = 0usize;
         for (estimate, events) in teardowns {
@@ -1718,7 +1793,7 @@ impl Engine {
     /// boundary), each member also drops the compensation state scoped to
     /// it: once it is gone, the trigger's scope-wide cleanup can no longer
     /// see it.
-    fn scope_teardown_prefix(
+    pub(super) fn scope_teardown_prefix(
         &self,
         instance_key: Key,
         members: &[Key],
@@ -1737,9 +1812,11 @@ impl Engine {
                 Some(&index),
             );
             if clears_compensation {
-                self.push_scoped_compensation_cleared(&mut events, instance_key, *member);
+                // An innermost member (`chunkable_scope_members`) has nothing
+                // nested inside it.
+                self.push_scoped_compensation_cleared(&mut events, instance_key, *member, &[]);
             }
-            let bytes = journal_bytes(&events);
+            let bytes = self.scope_teardown_bytes(&events);
             let fits = fanout_budget::scope_teardown_member_fits(
                 spent,
                 bytes,
@@ -1783,22 +1860,19 @@ impl Engine {
             .map(|m| self.scope_of(instance_key, *m))
             .filter(|p| member_set.contains(p))
             .collect();
-        // Depth inside the scope: the members between `m` and `scope_eik`,
-        // bounded by the member count so a malformed chain cannot loop.
-        let depth = |m: Key| {
-            let mut depth = 0usize;
-            let mut current = self.scope_of(instance_key, m);
-            while member_set.contains(&current) && depth <= members.len() {
-                depth = depth.saturating_add(1);
-                current = self.scope_of(instance_key, current);
-            }
-            depth
-        };
+        // Depth inside the scope: the members between `m` and `scope_eik`.
+        // Shared ancestors are walked once (#4058).
+        let mut depths: BTreeMap<Key, usize> = BTreeMap::new();
         let mut containers: Vec<(usize, Key)> = members
             .iter()
             .copied()
             .filter(|m| parents.contains(m) && pending(*m))
-            .map(|m| (depth(m), m))
+            .map(|m| {
+                let depth = memoized_depth(m, members.len(), &mut depths, |k| {
+                    Some(self.scope_of(instance_key, k)).filter(|p| member_set.contains(p))
+                });
+                (depth, m)
+            })
             .collect();
         containers.sort_unstable();
         let mut out = Vec::with_capacity(containers.len().saturating_add(1));
@@ -2009,7 +2083,13 @@ impl Engine {
                 return self.record_cancel_continuation_as(log, instance_key, true);
             }
             self.clear_fanout(log, instance_key);
-            self.emit(log, Event::ProcessInstanceTerminated { instance_key });
+            self.emit(
+                log,
+                Event::ProcessInstanceTerminated {
+                    instance_key,
+                    terminated_at: 0,
+                },
+            );
             return;
         }
         let mut phase = 0;
@@ -2049,7 +2129,13 @@ impl Engine {
         // Every chain is started: terminate now, or let the last running
         // chain to drain terminate the instance.
         if !self.canceling_chain_running(instance_key) {
-            self.emit(log, Event::ProcessInstanceTerminated { instance_key });
+            self.emit(
+                log,
+                Event::ProcessInstanceTerminated {
+                    instance_key,
+                    terminated_at: 0,
+                },
+            );
         }
     }
 
@@ -2066,9 +2152,12 @@ impl Engine {
             partition: self.partition_id,
             key: instance_key,
         };
-        let mut cost = self.emission_bytes(&clear).saturating_add(
-            self.emission_bytes(&Event::ProcessInstanceTerminated { instance_key }),
-        );
+        let mut cost = self
+            .emission_bytes(&clear)
+            .saturating_add(self.emission_bytes(&Event::ProcessInstanceTerminated {
+                instance_key,
+                terminated_at: 0,
+            }));
         // r4980592912: the lock release may append a `DeferredStartDrain`
         // continuation for the released queue; reserve it here.
         if let Some(holder) = self.state.message_start_lock_holders.get(&instance_key) {
@@ -2352,6 +2441,8 @@ impl Engine {
                     announced,
                     ..
                 } if *sub == subscription_key && **key != subscription_key => {
+                    #[cfg(test)]
+                    STAGES_EXAMINED.with(|c| c.set(c.get().saturating_add(1)));
                     !spent_only
                         || self.state.instances.get(instance_key).is_none_or(|i| {
                             !announced
@@ -2658,6 +2749,7 @@ impl Engine {
             .chain(user_tasks)
             .chain(std::iter::once(Event::ProcessInstanceTerminated {
                 instance_key: child,
+                terminated_at: 0,
             }))
     }
 
@@ -2879,7 +2971,13 @@ impl Engine {
         if canceling_starts.is_empty() {
             // No canceling listeners: terminate synchronously, exactly as
             // the pre-task-listener engine did (byte-identical).
-            self.emit(log, Event::ProcessInstanceTerminated { instance_key });
+            self.emit(
+                log,
+                Event::ProcessInstanceTerminated {
+                    instance_key,
+                    terminated_at: 0,
+                },
+            );
         } else {
             self.emit(log, Event::ProcessInstanceTerminating { instance_key });
             self.start_canceling_chains(log, instance_key, canceling_starts);
@@ -3019,5 +3117,69 @@ mod teardown_fence_tests {
         let mut log = Vec::new();
         engine.record_cancel_continuation(&mut log, 7);
         assert_eq!(fences(&log), 0);
+    }
+}
+
+#[cfg(test)]
+mod memoized_depth_tests {
+    use std::collections::BTreeMap;
+
+    use super::{memoized_depth, Key};
+
+    /// The per-member walk the memoized one replaced (#4058).
+    fn naive(key: Key, members: usize, parent_of: impl Fn(Key) -> Option<Key>) -> usize {
+        let mut depth = 0usize;
+        let mut current = parent_of(key);
+        while let Some(parent) = current {
+            if depth > members {
+                break;
+            }
+            depth += 1;
+            current = parent_of(parent);
+        }
+        depth
+    }
+
+    /// Every parent mapping over 5 members, cyclic ones included, ranked in
+    /// both visiting orders.
+    #[test]
+    fn matches_the_naive_walk_on_every_small_mapping() {
+        const N: u64 = 5;
+        for code in 0..(N + 1).pow(5) {
+            // Digit k of `code`: 0 is "no enclosing member", else that key.
+            let parent_of = |k: Key| {
+                let digit = (1..k).fold(code, |c, _| c / (N + 1)) % (N + 1);
+                (digit != 0).then_some(digit)
+            };
+            let up: Vec<Key> = (1..=N).collect();
+            let down: Vec<Key> = (1..=N).rev().collect();
+            for order in [up, down] {
+                let mut depths = BTreeMap::new();
+                for k in order {
+                    assert_eq!(
+                        memoized_depth(k, 5, &mut depths, parent_of),
+                        naive(k, 5, parent_of),
+                        "mapping {code}, member {k}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ranking every member of a chain of N nested containers looks each
+    /// enclosing member up at most twice, not once per ancestor (#4058).
+    #[test]
+    fn a_deep_chain_is_walked_once() {
+        const N: u64 = 1_000;
+        let lookups = std::cell::Cell::new(0usize);
+        let mut depths = BTreeMap::new();
+        for k in 1..=N {
+            let depth = memoized_depth(k, N as usize, &mut depths, |k| {
+                lookups.set(lookups.get() + 1);
+                (k < N).then_some(k + 1)
+            });
+            assert_eq!(depth as u64, N - k);
+        }
+        assert!(lookups.get() <= 2 * N as usize, "{} lookups", lookups.get());
     }
 }

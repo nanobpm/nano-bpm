@@ -40,6 +40,9 @@ mod cold_jobs_latency_tests;
 #[cfg(test)]
 mod cold_jobs_tests;
 mod export_window;
+pub mod history;
+#[cfg(test)]
+mod job_priority_tests;
 mod open_waits;
 #[cfg(test)]
 mod projection_work_tests;
@@ -59,7 +62,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 58;
+const SCHEMA_VERSION: i64 = 60;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -151,6 +154,14 @@ const DECISION_INSTANCE_KEY_SCHEMA_VERSION: i64 = 53;
 /// The schema version that adds the projected `process_definitions.is_latest`
 /// column (#4236); its migration backfills every existing row.
 const PROCESS_DEFINITION_IS_LATEST_SCHEMA_VERSION: i64 = 54;
+/// The schema version that added `jobs.priority` (#4663). A store migrated
+/// across it holds jobs whose priority was never projected (`NULL`); those
+/// the engine can still update are filled from its state at boot
+/// ([`JOB_PRIORITY_BACKFILL_KEY`]), and the others stay `NULL`.
+const JOB_PRIORITY_SCHEMA_VERSION: i64 = 60;
+/// `meta` key flagging that the `priority` of migrated jobs awaits an engine-state
+/// backfill (see [`ReadStore::backfill_pending_event_waits`]).
+const JOB_PRIORITY_BACKFILL_KEY: &str = "job_priority_backfill_pending";
 /// v39 added `sequence_flows_taken` (#3206). A store migrated across it
 /// starts with no taken-flow history while its warm cursor keeps the
 /// already-projected `SequenceFlowTaken` events below it, so the migration
@@ -292,7 +303,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 5866051499271678441;
+const SCHEMA_FINGERPRINT: i64 = -5127032306104806817;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -427,7 +438,10 @@ macro_rules! jobs_columns {
     -- retries > 0.
     error_message          TEXT,
     error_code             TEXT,
-    has_failed_with_retries_left INTEGER NOT NULL DEFAULT 0"
+    has_failed_with_retries_left INTEGER NOT NULL DEFAULT 0,
+    -- Activation priority (#4663). NULL for a job that ended before the
+    -- column existed: no priority was stored for it.
+    priority               INTEGER"
     };
 }
 
@@ -490,8 +504,6 @@ CREATE TABLE process_instances (
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
--- Backs the processDefinitionKey search pushdown (#1890).
-CREATE INDEX idx_process_instances_definition ON process_instances(process_definition_key);
 -- Backs the state search pushdown (#3103): an ACTIVE-only search reads the
 -- live rows instead of scanning every historical instance.
 CREATE INDEX idx_process_instances_state ON process_instances(state);
@@ -767,7 +779,8 @@ CREATE TABLE element_instances (
     has_incident           INTEGER NOT NULL DEFAULT 0,
     tenant_id              TEXT NOT NULL DEFAULT '<default>'
 );
-CREATE INDEX idx_element_instances_instance ON element_instances(instance_key);
+-- One instance's elements, alone or in one `state` in page order (#4182).
+CREATE INDEX idx_element_instances_instance ON element_instances(instance_key, state, (element_instance_key < 0), element_instance_key);
 CREATE TABLE message_subscriptions (
     business_id            TEXT,
     subscription_key       INTEGER PRIMARY KEY,
@@ -784,7 +797,8 @@ CREATE TABLE message_subscriptions (
     -- overlapping or out-of-order replay never regresses the element.
     last_event_position    INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX idx_message_subscriptions_instance ON message_subscriptions(instance_key);
+-- One instance's subscriptions, alone or to one message in page order (#4182).
+CREATE INDEX idx_message_subscriptions_instance ON message_subscriptions(instance_key, message_name, (subscription_key < 0), subscription_key);
 CREATE TABLE message_start_subscriptions (
     message_name           TEXT PRIMARY KEY,
     process_definition_key INTEGER NOT NULL,
@@ -1059,9 +1073,9 @@ CREATE TABLE agent_history (
 );
 CREATE INDEX idx_agent_history_instance ON agent_history(agent_instance_key);
 -- Instance-keyed indexes backing history deletion (#1948): without them each
--- deleted instance full-scans these tables. Pinned by
+-- deleted instance full-scans these tables (`jobs` / `jobs_cold` use the query
+-- layer's `qx_jobs_instance` twins, #4182). Pinned by
 -- `history_deletion_covers_every_instance_scoped_table`.
-CREATE INDEX idx_jobs_instance ON jobs(instance_key);
 CREATE INDEX idx_incidents_instance ON incidents(instance_key);
 CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
 -- Open-row partial indexes backing the wait-states search (#3634): a JOB /
@@ -1070,8 +1084,6 @@ CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
 -- `job_state_code(Created | Activated)` / `user_task_state_code(Created)`
 -- codes; `open_wait_rows_read_the_partial_indexes` pins that the queries use
 -- these indexes (a renumbered code would turn them back into table scans).
-CREATE INDEX idx_jobs_open ON jobs(instance_key) WHERE state IN (0, 1);
-CREATE INDEX idx_jobs_cold_instance ON jobs_cold(instance_key);
 -- The archival candidates (#3979): COMPLETED / CANCELED (codes 4, 5) by end
 -- time, so `COLD_JOB_CANDIDATES_SQL` seeks the cutoff instead of scanning
 -- every retained terminal job. The expression must match that query's.
@@ -1494,6 +1506,11 @@ fn list_user_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 fn drop_all_user_tables(conn: &Connection) -> rusqlite::Result<()> {
     let mut drop_sql = String::new();
     for name in list_user_tables(conn)? {
+        // The split's ownership record outlives the read model: no log can
+        // rebuild it (ADR 0075).
+        if name.starts_with("split_") {
+            continue;
+        }
         drop_sql.push_str(&format!(
             "DROP TABLE IF EXISTS \"{}\";",
             name.replace('"', "\"\"")
@@ -1808,7 +1825,7 @@ fn read_correlation_gc_floors(
 /// batch, for [`archive_pending_correlations`] (#2147). Being TEMP, its
 /// writes join the projection transaction and roll back with it.
 const CORRELATION_PENDING_DDL: &str = "CREATE TEMP TABLE IF NOT EXISTS _correlation_pending( \
-     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, \
+     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, position INTEGER NOT NULL, \
      PRIMARY KEY (message_key, subscription_key))";
 
 /// Writes the correlation history rows projected since the last call through
@@ -2510,6 +2527,11 @@ fn without_column(cols: &str, name: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+/// `meta` key naming a store format an older build must not write to.
+const REQUIRED_FORMAT_KEY: &str = "required_format";
+/// The format of a hot store whose completed instances are in the history.
+const SPLIT_FORMAT: i64 = 2;
 
 /// The next `decision_instance_key` of the live `decision_instances` table
 /// (#3871): one past the largest key held. An SQL expression, so projection
@@ -3574,6 +3596,7 @@ fn rebuild_schema_queueing_retractions(
         if keep == RebuildKeep::ReseedState {
             stash_opening_business_ids(conn)?;
         }
+        history::hot::before_wipe(conn)?;
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         if keep == RebuildKeep::ReseedState {
@@ -3661,7 +3684,8 @@ fn rebuild_schema_queueing_retractions(
                 params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{k}"), k],
             )?;
         }
-        enqueue_archive_decision_retractions(conn, &pending_evaluations)
+        enqueue_archive_decision_retractions(conn, &pending_evaluations)?;
+        history::hot::after_wipe(conn)
     })();
     commit_or_rollback(conn, body)
 }
@@ -3691,7 +3715,7 @@ fn live_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>
 /// (bound as `?1`), or nothing for an unscoped read.
 /// `SELECT` of the open (`Created`/`Activated`) jobs, optionally of one
 /// instance (`?1`). The state predicate is spelled exactly as the
-/// `idx_jobs_open` partial index's `WHERE`, so SQLite can use the index.
+/// `qx_jobs_open_*` partial index's `WHERE`, so SQLite can use the index.
 fn open_jobs_sql(scoped: bool) -> String {
     let (c, a) = (
         job_state_code(JobState::Created),
@@ -6345,7 +6369,7 @@ fn drain_terminal_captures_with(
 
 // --- enum <-> integer code mappings (kept beside the engine enums) ---
 
-const fn instance_state_code(s: ProcessInstanceState) -> i64 {
+pub(crate) const fn instance_state_code(s: ProcessInstanceState) -> i64 {
     match s {
         ProcessInstanceState::Active => 0,
         ProcessInstanceState::Completed => 1,
@@ -6557,6 +6581,24 @@ fn endtimeless_terminal_job_predicate(column: &str) -> String {
     let [failed, errored] = ENDTIMELESS_TERMINAL_JOB_STATE_CODES;
     format!("{column} IN ({failed}, {errored})")
 }
+
+/// The job states in which the engine refuses a priority update. An `Errored`
+/// job is not one of them: its priority can still change while its instance
+/// runs, so the engine's value for it is current, never historical (#4663).
+const PRIORITY_FINAL_JOB_STATES: [JobState; 2] = [JobState::Completed, JobState::Canceled];
+
+/// The SQL that every write to an EXISTING `jobs` row uses for its `priority`:
+/// `value`, unless the row has no priority and `state` (the row's state after
+/// the write) is one of [`PRIORITY_FINAL_JOB_STATES`]. Such a job ended before
+/// the column existed (#4663) and stays unknown (`NULL`), whether a snapshot or
+/// a replayed event reaches it.
+fn known_job_priority_sql(state: &str, value: &str) -> String {
+    let [completed, canceled] = PRIORITY_FINAL_JOB_STATES.map(job_state_code);
+    format!(
+        "CASE WHEN jobs.priority IS NULL AND {state} IN ({completed}, {canceled}) \
+         THEN NULL ELSE {value} END"
+    )
+}
 fn job_state_from(code: i64) -> JobState {
     match code {
         1 => JobState::Activated,
@@ -6592,9 +6634,9 @@ fn element_instance_state_from(code: i64) -> ElementInstanceState {
     }
 }
 
-/// Wall-clock milliseconds since the Unix epoch, used to stamp element-instance
-/// start/end dates at projection time (the lifecycle events carry no
-/// engine-authored timestamp — see [`ElementInstanceRow`]).
+/// Wall-clock milliseconds since the Unix epoch: the projection time of an
+/// export batch, used to date what a record without an instant of its own
+/// changed (see [`record_instant`]).
 ///
 /// The clock source is per-platform: the same projection runs on the gateway
 /// server (`native`) and the in-browser test engine (`wasm`), which have
@@ -6637,7 +6679,7 @@ mod test_clock {
 ///
 /// Only with the off-by-default `test-clock` feature, for cross-crate tests
 /// that compare two independently projected stores (engine-wasm's search
-/// parity suite): end dates are stamped at projection time, so two stores
+/// parity suite): some dates fall back to the projection time, so two stores
 /// built a few milliseconds apart would otherwise disagree (#3708).
 #[cfg(all(feature = "test-clock", not(target_arch = "wasm32")))]
 pub fn set_test_projection_clock(at: Option<u64>) {
@@ -6676,7 +6718,20 @@ fn is_terminal_instance(state: ProcessInstanceState) -> bool {
 }
 
 fn terminal_instant(event_at: u64, now_ms: u64) -> u64 {
+    record_instant(event_at, now_ms)
+}
+
+/// The instant a record carries, else (`0`, unknown) the batch observation
+/// time.
+fn record_instant(event_at: u64, now_ms: u64) -> u64 {
     if event_at != 0 { event_at } else { now_ms }
+}
+
+/// [`record_instant`] as an `element_instances` date column stores it (#4906):
+/// the only way an element's start or end is written. Saturated, so an instant
+/// past `i64::MAX` never wraps to a negative value that SQL orders first.
+fn element_date(event_at: u64, now_ms: u64) -> i64 {
+    i64::try_from(record_instant(event_at, now_ms)).unwrap_or(i64::MAX)
 }
 
 /// The single backward-clock policy for a job's `creationTime` (#1494), shared
@@ -6809,7 +6864,7 @@ fn incident_kind_from(code: i64) -> IncidentKind {
 
 // --- denormalized read rows (carry everything a result projection needs) ---
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ProcessInstanceRow {
     pub key: Key,
     pub process_id: String,
@@ -7098,6 +7153,9 @@ pub struct JobRow {
     /// Whether the last fail / thrown error left the job with retries > 0
     /// (Zeebe exporter `jobFailedWithRetriesLeft`).
     pub has_failed_with_retries_left: bool,
+    /// The activation priority (#4663). `None` for a job that ended before
+    /// the read model stored it.
+    pub priority: Option<i32>,
 }
 
 pub struct UserTaskRow {
@@ -7145,9 +7203,10 @@ pub struct IncidentRow {
 /// /`ElementCompleted`) for the element-instance query API. One row per element
 /// instance the engine activates.
 ///
-/// `start_date_ms`/`end_date_ms` are stamped at projection time (the lifecycle
-/// events carry no engine-authored timestamp), so a full read-model rebuild from
-/// the journal re-dates them; engine-authored element timestamps are a follow-up.
+/// `start_date_ms`/`end_date_ms` are the instants the lifecycle events recorded
+/// (#4906), so every projection of the same log agrees. Only a record without
+/// one (written before the field existed, or before the partition activated
+/// `element-lifecycle-instants-v1`) falls back to the projection time.
 pub struct ElementInstanceRow {
     pub element_instance_key: Key,
     pub instance_key: Key,
@@ -7326,6 +7385,7 @@ pub struct VariableRow {
 /// A projected decision-instance record (one per evaluated decision in a
 /// `businessRuleTask`'s decision evaluation), materialized from
 /// [`Event::DecisionEvaluated`] for the DecisionInstance query API.
+#[derive(Debug)]
 pub struct DecisionInstanceRow {
     /// `<decisionEvaluationKey>-<index>`, the decision instance's unique id.
     pub eval_instance_key: String,
@@ -7467,9 +7527,7 @@ fn read_wal_truncate_bytes() -> u64 {
 /// This is the single canonical implementation of read-model space accounting.
 /// The `server` crate re-exports it as `crate::sqlite_space::page_stats` so its
 /// disk-relative retention / var-spill sizing reuse the exact same derivation
-/// (no drift surface). Native-only: it underpins the server-only pruning and
-/// disk-sizing methods below, none of which exist on the wasm (in-memory) build.
-#[cfg(feature = "native")]
+/// (no drift surface).
 pub fn page_stats(conn: &Connection) -> (u64, u64) {
     let page_count: i64 = conn
         .query_row("PRAGMA page_count", [], |r| r.get(0))
@@ -7601,7 +7659,6 @@ impl From<rusqlite::Error> for PruneError {
 
 /// Converts one SQLite cell into JSON for an archived record: integers and
 /// reals as numbers, text as a string, a blob as a lowercase hex string.
-#[cfg(feature = "native")]
 fn sql_cell_json(v: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
     use rusqlite::types::ValueRef;
     match v {
@@ -7662,14 +7719,51 @@ fn archive_line_for_instance(conn: &Connection, key: i64) -> rusqlite::Result<St
             }
         }
     }
-    Ok(serde_json::json!({
+    Ok(archive_record(key as Key, tables))
+}
+
+/// The archive line of one instance.
+fn archive_record(key: Key, tables: serde_json::Map<String, serde_json::Value>) -> String {
+    serde_json::json!({
         "format": ARCHIVE_RECORD_FORMAT,
         // SQLite stores keys as i64; a high-partition key (bit 63 set) reads
-        // back negative. Restore the public u64 identity.
-        "instanceKey": key as Key,
+        // back negative. The record carries the public u64 identity.
+        "instanceKey": key,
         "tables": tables,
     })
-    .to_string())
+    .to_string()
+}
+
+/// [`archive_line_for_instance`] for rows already read.
+fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
+    use history::Cell;
+    use rusqlite::types::ValueRef;
+    let mut tables = serde_json::Map::new();
+    for t in rows {
+        let name = if t.table == "jobs_cold" {
+            "jobs"
+        } else {
+            &t.table
+        };
+        let entry = tables
+            .entry(name)
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        for row in &t.rows {
+            let cells = row.iter().map(|c| {
+                sql_cell_json(match c {
+                    Cell::Null => ValueRef::Null,
+                    Cell::Int(v) => ValueRef::Integer(*v),
+                    Cell::Real(v) => ValueRef::Real(*v),
+                    Cell::Text(v) => ValueRef::Text(v.as_bytes()),
+                    Cell::Blob(v) => ValueRef::Blob(v),
+                })
+            });
+            if let Some(list) = entry.as_array_mut() {
+                list.push(t.columns.iter().cloned().zip(cells).collect());
+            }
+        }
+    }
+    archive_record(key, tables)
 }
 
 /// Streams the full records of `keys` to `hook` in sub-batches of at most
@@ -8495,6 +8589,8 @@ fn lock_counter_conn(
 pub struct CopyBarrier<'a> {
     _write: HeldGuard<'a, ()>,
     _gate: std::sync::RwLockWriteGuard<'a, ()>,
+    /// Released last, as it is taken first.
+    _mover: Option<std::sync::MutexGuard<'a, ()>>,
 }
 
 /// The guard of a try-lock, `None` when the lock is held. A poisoned lock is
@@ -8628,6 +8724,8 @@ pub struct ReadStore {
     /// path, so the field is inert there.
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     path: Option<PathBuf>,
+    /// The history side (ADR 0075), when the split is on.
+    split: Option<history::split::Split>,
     /// Path of the co-located **durable terminal-audit archive** (issue #831), or
     /// `None` for `:memory:` stores and for the archive store itself (which never
     /// nests an archive). Completed/terminal instances are copied here as they
@@ -8785,7 +8883,41 @@ impl ReadStore {
     /// with an additive migration (or cannot be read); a subsequent rebuild from
     /// the journal then repopulates it.
     pub fn open(path: Option<&Path>) -> rusqlite::Result<Self> {
-        Self::open_inner(path, true)
+        if let Some(p) = path
+            && p.exists()
+        {
+            // Opened without the split, a split store would show half of the
+            // instances and hand off nothing (ADR 0075, L5).
+            let conn = backend::open_connection(path)?;
+            if history::hot::is_split(&conn)? {
+                return Err(history::HistoryError::Blocked(format!(
+                    "{} was split into a hot and a history store; switch the split on again, \
+                     or rebuild the read model (see docs/history-retention.md)",
+                    p.display()
+                ))
+                .into());
+            }
+        }
+        // The hot store may be gone or replaced while its history is still
+        // there: a store without the split would silently ignore that.
+        if let Some(p) = path
+            && let Some(left) = history::sqlite::SqliteHistory::left_beside(p)?
+        {
+            return Err(history::HistoryError::Blocked(format!(
+                "{} holds history of the read model {}; switch the split on again, or remove \
+                 the history files to give that history up (see docs/history-retention.md)",
+                left.display(),
+                p.display()
+            ))
+            .into());
+        }
+        Self::open_inner(path, true, None)
+    }
+
+    /// Opens the hot store of a split: without the terminal archive, whose
+    /// place the history takes.
+    fn open_for_split(path: &Path, split: history::split::Split) -> rusqlite::Result<Self> {
+        Self::open_inner(Some(path), false, Some(split))
     }
 
     /// Co-located durable terminal-audit archive path for a read-model file:
@@ -8806,7 +8938,11 @@ impl ReadStore {
     /// co-located durable terminal-audit archive is opened once (creating/migrating
     /// its schema — it shares [`SCHEMA`], so it benefits from the same additive
     /// migrations and is never destructively wiped) and its path is retained.
-    fn open_inner(path: Option<&Path>, with_archive: bool) -> rusqlite::Result<Self> {
+    fn open_inner(
+        path: Option<&Path>,
+        with_archive: bool,
+        split: Option<history::split::Split>,
+    ) -> rusqlite::Result<Self> {
         let conn = backend::open_connection(path)?;
         if path.is_some() {
             backend::size_projection_cache(&conn)?;
@@ -8819,7 +8955,7 @@ impl ReadStore {
                 let ap = Self::terminal_archive_path(p);
                 // Open once to create/migrate the archive schema and prove it is
                 // writable, then drop the connection — capture/replay re-attach it.
-                Self::open_inner(Some(&ap), false)?;
+                Self::open_inner(Some(&ap), false, None)?;
                 Some(ap)
             }
             _ => None,
@@ -8834,6 +8970,7 @@ impl ReadStore {
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             total_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
+            split,
             archive_path,
             search_conn: HeldMutex::new("agent search connection", None),
             capture_conn: CaptureSlot(HeldMutex::new("terminal capture connection", None)),
@@ -9072,7 +9209,9 @@ impl ReadStore {
 
     fn ensure_schema(&self) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Self::ensure_schema_on(&conn, self.archive_path.as_deref())
+        Self::ensure_schema_guarded(&conn, self.archive_path.as_deref(), &|conn| {
+            Ok(self.check_schema_wipe(conn)?)
+        })
     }
 
     /// Brings the database at `conn` up to [`SCHEMA`] **non-destructively**
@@ -9090,7 +9229,13 @@ impl ReadStore {
     ///
     /// `archive` is the store's terminal archive, if it has one: the
     /// destructive fallback archives the queued captures into it first.
-    fn ensure_schema_on(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
+    ///
+    /// `may_wipe` can refuse that fallback, before anything is dropped.
+    fn ensure_schema_guarded(
+        conn: &Connection,
+        archive: Option<&Path>,
+        may_wipe: &dyn Fn(&Connection) -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<()> {
         let user_tables = list_user_tables(conn)?;
         if user_tables.is_empty() {
             create_fresh_schema(conn)?;
@@ -9175,6 +9320,7 @@ impl ReadStore {
                  version; rebuilding from scratch (live instances are recovered by the \
                  engine-snapshot reprojection, issue #732/#831)"
             );
+            may_wipe(conn)?;
             // #4534 review: completed instances may still be queued for the
             // archive, and the compacted journal cannot replay them. Old
             // tables that cannot supply them must not keep the store from
@@ -9256,6 +9402,12 @@ impl ReadStore {
                 params![MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY],
             )?;
             rekey_legacy_start_correlations(conn)?;
+        }
+        if stored_version.is_none_or(|v| v < JOB_PRIORITY_SCHEMA_VERSION) {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+                params![JOB_PRIORITY_BACKFILL_KEY],
+            )?;
         }
         if stored_version.is_none_or(|v| v < JOB_REPLAY_FLOOR_SCHEMA_VERSION) {
             conn.execute(
@@ -9424,6 +9576,24 @@ impl ReadStore {
         Ok(())
     }
 
+    /// Brings the schema of the file at `path` up to date before anything opens
+    /// it as a store. `may_wipe` can refuse the destructive fallback.
+    fn migrate_schema(
+        path: &Path,
+        archive: Option<&Path>,
+        may_wipe: &dyn Fn(&Connection) -> Result<(), history::HistoryError>,
+    ) -> Result<(), history::HistoryError> {
+        let conn = backend::open_connection(Some(path))?;
+        Ok(Self::ensure_schema_guarded(&conn, archive, &|conn| {
+            Ok(may_wipe(conn)?)
+        })?)
+    }
+
+    #[cfg(test)]
+    fn ensure_schema_on(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
+        Self::ensure_schema_guarded(conn, archive, &|_| Ok(()))
+    }
+
     /// How many journal events have already been durably projected. A boot
     /// catch-up replays only events at or after this offset.
     pub fn exported_position(&self) -> usize {
@@ -9451,13 +9621,55 @@ impl ReadStore {
     /// survive a power loss. The store commits without a sync
     /// (`synchronous=NORMAL`), because a rewound projection is rebuilt from the
     /// journal. Before the journal is compacted, use this position: the events
-    /// before it are gone afterwards (#4537).
+    /// before it are gone afterwards (#4537). When the history is in separate
+    /// files it is lower: capped by what those need after the loss of this
+    /// store (ADR 0075, H5).
     #[cfg(feature = "native")]
     pub fn sync_exported_position(&self) -> std::io::Result<usize> {
         // The position first: the sync covers every commit before it.
         let position = self.exported_position();
+        Ok(self.sync_releasable(position as u64)? as usize)
+    }
+
+    /// How far the journal may be compacted for this store's sake:
+    /// [`Self::sync_exported_position`], capped by the exporting-pause hold
+    /// (#3276). A power loss can take back neither the position nor the resume
+    /// that lifted a hold (#4694).
+    #[cfg(feature = "native")]
+    pub fn sync_compaction_watermark(&self) -> std::io::Result<u64> {
+        // Both from one moment: a pause after it holds at this position or a
+        // later one, and a resume before it is covered by the sync.
+        let (position, record) = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                Self::exported_position_on(&conn),
+                Self::read_exporting_record(&conn).map_err(std::io::Error::other)?,
+            )
+        };
+        let position = self.sync_releasable(position as u64)?;
+        Ok(nanobpmn_engine_core::exporting_compaction_watermark(
+            position,
+            record.hold,
+        ))
+    }
+
+    /// Syncs the store, which has projected up to `position`, and returns how
+    /// much of the journal it can do without. An error if the history files'
+    /// share of that cannot be read.
+    #[cfg(feature = "native")]
+    fn sync_releasable(&self, position: u64) -> std::io::Result<u64> {
+        let bound = self.split_log_bound().map_err(|e| {
+            std::io::Error::other(format!("the history files' log bound cannot be read: {e}"))
+        })?;
+        self.sync_commits()?;
+        Ok(bound.map_or(position, |bound| position.min(bound)))
+    }
+
+    /// Makes every commit so far survive a power loss.
+    #[cfg(feature = "native")]
+    fn sync_commits(&self) -> std::io::Result<()> {
         let Some(wal) = &self.wal_file else {
-            return Ok(position);
+            return Ok(());
         };
         // A commit is in the WAL until a checkpoint, which syncs both files,
         // has copied it. Only the WAL is opened here: closing a descriptor of
@@ -9477,7 +9689,7 @@ impl ReadStore {
             };
             std::fs::File::open(dir)?.sync_all()?;
         }
-        Ok(position)
+        Ok(())
     }
 
     /// The recorded export batches ending after journal position `after`, in
@@ -9870,6 +10082,7 @@ impl ReadStore {
         &self,
         replayed: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<()> {
+        self.drain_before_wipe()?;
         let retract = match &self.archive_path {
             Some(_) => created_instances(replayed),
             None => Vec::new(),
@@ -9941,6 +10154,7 @@ impl ReadStore {
     /// no journal replay re-derives them. Never use it before a replay from the
     /// journal start — see [`ReadStore::reset`].
     pub fn reset_for_reseed(&self) -> rusqlite::Result<()> {
+        self.drain_before_wipe()?;
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // #2147: archive every correlation history row first, so write-through
@@ -10225,6 +10439,7 @@ impl ReadStore {
                 archived,
                 enqueue,
                 now_ms,
+                self.split.as_ref(),
                 &mut commit,
             ),
         };
@@ -10303,6 +10518,7 @@ impl ReadStore {
     /// tree from the live store at its own log position (walking the archive
     /// too when `archived`) and, when `enqueue`, queues it in the
     /// archive-retraction outbox — inside the same transaction (#1948).
+    #[allow(clippy::too_many_arguments)]
     fn export_in(
         conn: &mut Connection,
         base_hint: Option<u64>,
@@ -10310,9 +10526,13 @@ impl ReadStore {
         archived: bool,
         enqueue: bool,
         now: u64,
+        split: Option<&history::split::Split>,
         commit_time: &mut std::time::Duration,
     ) -> rusqlite::Result<(Vec<Key>, i64)> {
         let tx = conn.transaction()?;
+        let mut split = split
+            .map(|s| history::projection::SplitBatch::begin(&tx, s))
+            .transpose()?;
         let mut terminal_keys = Vec::new();
         let mut inflight_delta: i64 = 0;
         // #1347: each event's durable identity is its absolute, 1-based journal
@@ -10352,6 +10572,15 @@ impl ReadStore {
         };
         for (i, &event) in events.iter().enumerate() {
             let position = base.max(0) as u64 + i as u64 + 1;
+            if let Some(batch) = split.as_mut()
+                && batch.route(&tx, event, position, now)? == history::projection::Route::Skip
+            {
+                // The history has it. The audit trail is this store's own, and
+                // the engine may still hold the instance.
+                audit::project_audit(&tx, event, position, now)?;
+                terminal_keys.extend(event.terminal_instance_key());
+                continue;
+            }
             if (archived || enqueue)
                 && let Event::ProcessInstanceHistoryDeleted { instance_key } = event
             {
@@ -10407,6 +10636,9 @@ impl ReadStore {
             // gauge (#3708).
             let terminal = terminal_transition_key(&tx, event)?;
             let d = project(&tx, event, position, now)?;
+            if let Some(batch) = split.as_mut() {
+                batch.projected(&tx, event, position, now)?;
+            }
             inflight_delta += d;
             if let Some(k) = terminal {
                 terminal_keys.push(k);
@@ -10420,6 +10652,9 @@ impl ReadStore {
             "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position'",
             params![events.len() as i64],
         )?;
+        if let Some(batch) = split {
+            batch.finish(&tx, base.max(0) as u64 + events.len() as u64)?;
+        }
         // #4331: the batch's projection time at the cursor it ends at, for a
         // standby tail. An overlap that moved no cursor keeps the first time.
         if !events.is_empty() {
@@ -11028,7 +11263,8 @@ impl ReadStore {
         Ok(true)
     }
 
-    /// Backfills `event_waits` (and, independently, `message_start_subscriptions`)
+    /// Backfills `event_waits` (and, independently, `message_start_subscriptions`
+    /// and the `priority` of jobs that can still be updated)
     /// from the boot engine `state` if this store was migrated from a schema
     /// predating it (see [`Self::ensure_schema_on`]), then clears the pending
     /// flag(s). Call it BEFORE replaying the journal tail
@@ -11083,8 +11319,25 @@ impl ReadStore {
                 params![MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY],
             )?;
         }
+        let priority_pending = tx.execute(
+            "DELETE FROM meta WHERE k = ?1",
+            params![JOB_PRIORITY_BACKFILL_KEY],
+        )? > 0;
+        if priority_pending {
+            // A running instance keeps its ended jobs too; those stay unknown.
+            for job in state
+                .jobs
+                .values()
+                .filter(|j| !PRIORITY_FINAL_JOB_STATES.contains(&j.state))
+            {
+                tx.cexecute(
+                    "UPDATE jobs SET priority = ?2 WHERE key = ?1 AND priority IS NULL",
+                    params![job.key as i64, job.priority],
+                )?;
+            }
+        }
         tx.commit()?;
-        Ok(pending || start_pending)
+        Ok(pending || start_pending || priority_pending)
     }
 
     /// Restores the process definitions an adopted snapshot retains (#2589
@@ -11140,6 +11393,25 @@ impl ReadStore {
         audit::backfill_all_fail_entries(&tx)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Projects only the definitions of [`ReadStore::seed_from_engine_state`].
+    /// For a rebuild that replays a tail before it seeds the rest: events copy
+    /// names from definitions deployed below the journal floor. Those the state
+    /// deleted come too; the seed of the rest removes them again.
+    pub fn seed_definitions_from_engine_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        project_engine_definitions(&tx, state)?;
+        // The tail may still migrate an instance to one it deletes later.
+        for deployed in state.deleted_resource_archive.processes.values() {
+            project_process_definition(&tx, state, deployed)?;
+        }
+        tx.commit()
     }
 
     /// Reconciles this LIVE shard with an engine [`State`] adopted from a
@@ -11218,6 +11490,13 @@ impl ReadStore {
         if FAIL_RECONCILE_AFTER_COUNT.with(|f| f.get()) {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        // What the history or a deletion already owns does not come back. A
+        // rebuild settles once, when it ends.
+        if let Some(split) = &self.split
+            && history::hot::control(&tx, "rebuilding")? == 0
+        {
+            history::recovery::settle_seeded(&tx, split)?;
+        }
         let after = count_active(&tx)?;
         tx.commit()?;
         // #2836: republish the scrape snapshot after the Active rows moved.
@@ -11248,24 +11527,34 @@ impl ReadStore {
     /// state. Hold it only to pin that state (open read transactions, record
     /// file lengths), never for the copy itself.
     pub fn copy_barrier(&self) -> CopyBarrier<'_> {
-        // Lock order: the prune gate, then the write lock (a prune chunk takes
-        // them in the same order).
+        // Lock order: the split's mover, the prune gate, then the write lock (a
+        // move and a prune chunk take them in the same order).
+        let mover = self
+            .split
+            .as_ref()
+            .map(|s| s.mover.lock().unwrap_or_else(|e| e.into_inner()));
         let gate = self.prune_gate.write().unwrap_or_else(|e| e.into_inner());
         let write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         CopyBarrier {
             _write: write,
             _gate: gate,
+            _mover: mover,
         }
     }
 
     /// [`Self::copy_barrier`] without waiting: `None` while one of the writers
     /// it stops is running.
     pub fn try_copy_barrier(&self) -> Option<CopyBarrier<'_>> {
+        let mover = match self.split.as_ref() {
+            Some(s) => Some(try_guard(s.mover.try_lock())?),
+            None => None,
+        };
         let gate = try_guard(self.prune_gate.try_write())?;
         let write = try_guard(self.write_lock.try_lock())?;
         Some(CopyBarrier {
             _write: write,
             _gate: gate,
+            _mover: mover,
         })
     }
 
@@ -12035,6 +12324,10 @@ impl ReadStore {
         if let Some(parent) = live {
             return Ok(parent.map(|p| p as Key));
         }
+        if self.is_split() {
+            let row = self.split_process_instance(key)?;
+            return Ok(row.and_then(|r| r.parent_process_instance_key));
+        }
         let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
             return Ok(None);
         };
@@ -12057,6 +12350,9 @@ impl ReadStore {
     ) -> rusqlite::Result<Option<ProcessInstanceRow>> {
         if let Some(row) = self.try_process_instance(key)? {
             return Ok(Some(row));
+        }
+        if self.is_split() {
+            return Ok(self.split_process_instance(key)?);
         }
         let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
             return Ok(None);
@@ -12088,6 +12384,9 @@ impl ReadStore {
         &self,
         pushdown: &RowPushdown,
     ) -> rusqlite::Result<Vec<ProcessInstanceRow>> {
+        if self.is_split() {
+            return Ok(self.split_process_instances(pushdown)?);
+        }
         let mut rows = self.process_instances_matching(pushdown);
         if pushdown.is_empty_result() {
             return Ok(rows);
@@ -12646,6 +12945,9 @@ impl ReadStore {
         if !self.instance_history_tombstones_reclaimable()? {
             return Ok(0);
         }
+        if let Some(split) = &self.split {
+            split.step("tombstones may be reclaimed, not read")?;
+        }
         let cutoff = now_ms().saturating_sub(min_age_ms);
         // Snapshot the tombstones, then decide retention with the shard's
         // connection released: `retained` may be arbitrarily costly and must
@@ -12674,6 +12976,12 @@ impl ReadStore {
             }
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
+            // A descendant in a history file that cannot be read is still to be
+            // named, with the time of the entry of its ancestor. Checked here,
+            // so that no deletion comes between the check and the reclaim.
+            if self.split.is_some() && history::hot::removals_pending(&tx)? {
+                break;
+            }
             for key in chunk {
                 dropped += tx.execute(
                     "DELETE FROM deleted_process_instances WHERE key = ?1 AND deleted_at_ms <= ?2",
@@ -12757,7 +13065,7 @@ impl ReadStore {
     }
 
     /// The OPEN (`Created`/`Activated`) jobs — every one, or one process
-    /// instance's — read through the `idx_jobs_open` partial index, so the
+    /// instance's — read through a `qx_jobs_open_*` partial index, so the
     /// wait-states search never loads the retained terminal history (#3634).
     pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
         // Unscoped, it reads every open row: a scan connection, so it never
@@ -13272,6 +13580,13 @@ impl ReadStore {
         // share a root-definition-keyed evaluation key, and each owning
         // instance must be deleted. Archived rows queued for retraction are
         // excluded per (instance, key), not per key alone.
+        if self.is_split() {
+            let mut rows = Vec::new();
+            let of = ("decision_evaluation_key", decision_evaluation_key);
+            self.split_decision_instances(Some(of), &mut |r| rows.push(r))?;
+            rows.sort_by_key(|r| r.idx);
+            return Ok(rows);
+        }
         let mut live =
             self.try_decision_instances_by_evaluation_key_live(decision_evaluation_key)?;
         let Some(archive) = self.archive_path.as_deref() else {
@@ -13341,6 +13656,9 @@ impl ReadStore {
         &self,
         visit: &mut dyn FnMut(DecisionInstanceRow),
     ) -> rusqlite::Result<()> {
+        if self.is_split() {
+            return Ok(self.split_decision_instances(None, visit)?);
+        }
         let mut live_pairs: std::collections::HashSet<(Key, Key)> =
             std::collections::HashSet::new();
         {
@@ -13399,6 +13717,14 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
+        if self.is_split() {
+            let mut keys = std::collections::BTreeSet::new();
+            let of = ("decision_requirements_key", decision_requirements_key);
+            self.split_decision_instances(Some(of), &mut |r| {
+                keys.insert(r.decision_evaluation_key);
+            })?;
+            return Ok(keys.into_iter().collect());
+        }
         let mut keys: std::collections::BTreeSet<Key> = self
             .try_decision_evaluation_keys_by_requirements_live(decision_requirements_key)?
             .into_iter()
@@ -13850,7 +14176,7 @@ impl ReadStore {
 
     /// The process-instance rows admitted by the indexed predicates of
     /// `pushdown` (#1890): `keys` → primary key, `definition_keys` →
-    /// `idx_process_instances_definition`. A superset-safe candidate set — the
+    /// an index leading with it. A superset-safe candidate set — the
     /// caller still applies the full filter. Unconstrained = every row.
     pub fn process_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ProcessInstanceRow> {
         self.rows_matching(PushdownTable::ProcessInstances, pushdown, map_instance)
@@ -13877,7 +14203,7 @@ impl ReadStore {
     }
 
     /// The job rows admitted by `pushdown` (#1890): `keys` → primary key,
-    /// `instance_keys` → `idx_jobs_instance`. Superset-safe.
+    /// `instance_keys` → `qx_jobs_instance`. Superset-safe.
     pub fn jobs_matching(&self, pushdown: &RowPushdown) -> Vec<JobRow> {
         self.rows_matching(PushdownTable::Jobs, pushdown, map_job)
     }
@@ -14071,10 +14397,14 @@ pub struct RowPushdown {
     /// the table indexes it.
     pub definition_keys: Option<Vec<String>>,
     /// Process-instance states (#3103). Only pushed for
-    /// [`PushdownTable::ProcessInstances`] (its `state` column); `Suspended`
-    /// maps to its stored `Active` base code, so the candidate set is a
+    /// [`PushdownTable::ProcessInstances`] (its `state` column). `Active`
+    /// and `Suspended` share a stored code: alone, either also pushes the
+    /// suspension flag (#4182); among several states the candidate set is a
     /// superset the matcher still narrows.
     pub states: Option<Vec<ProcessInstanceState>>,
+    /// Element ids within `instance_keys` (#4182). Only pushed for
+    /// [`PushdownTable::ElementInstances`].
+    pub element_ids: Option<Vec<String>>,
     /// Element-instance states (#4485). Only pushed for
     /// [`PushdownTable::ElementInstances`].
     pub element_states: Option<Vec<ElementInstanceState>>,
@@ -14101,6 +14431,7 @@ impl RowPushdown {
             || self.instance_keys.as_ref().is_some_and(Vec::is_empty)
             || self.definition_keys.as_ref().is_some_and(Vec::is_empty)
             || self.states.as_ref().is_some_and(Vec::is_empty)
+            || self.element_ids.as_ref().is_some_and(Vec::is_empty)
             || self.element_states.as_ref().is_some_and(Vec::is_empty)
     }
 
@@ -14128,8 +14459,28 @@ impl RowPushdown {
                 codes
             });
             push_key_predicate(&mut clauses, &mut args, "state", &codes);
+            // The literal term that makes the partial indexes usable (#4182).
+            let codes: Vec<crate::query::Value> = codes
+                .into_iter()
+                .flatten()
+                .map(|c| crate::query::Value::Int(c as i64))
+                .collect();
+            for guard in crate::query::resources::process::PROCESS_INSTANCES.guards {
+                if guard.field == "state" && guard.implied_by(&codes) {
+                    clauses.push(guard.sql("state"));
+                }
+            }
+            // `ACTIVE` and `SUSPENDED` share a stored code; the flag is the
+            // third column of the live index.
+            use nanobpmn_engine_core::ProcessInstanceState as S;
+            match self.states.as_deref() {
+                Some([S::Active]) => clauses.push("(suspended_date_ms IS NOT NULL) = 0".into()),
+                Some([S::Suspended]) => clauses.push("(suspended_date_ms IS NOT NULL) = 1".into()),
+                _ => {}
+            }
         }
         if table == PushdownTable::ElementInstances {
+            push_text_predicate(&mut clauses, &mut args, "element_id", &self.element_ids);
             let codes: Option<Vec<Key>> = self.element_states.as_ref().map(|states| {
                 states
                     .iter()
@@ -14138,7 +14489,14 @@ impl RowPushdown {
             });
             push_key_predicate(&mut clauses, &mut args, "state", &codes);
         }
-        finish_pushdown_sql(&mut sql, &clauses, key_col);
+        // Every admitted row is read, so take the most selective index and
+        // sort: a plain `ORDER BY key` makes the planner prefer the state
+        // index, whose entries are in key order, over definition and state.
+        let order_by = match (&self.definition_keys, &self.states) {
+            (Some(_), Some(_)) => format!("+{key_col}"),
+            _ => key_col.to_string(),
+        };
+        finish_pushdown_sql(&mut sql, &clauses, &order_by);
         (sql, args)
     }
 }
@@ -14170,7 +14528,8 @@ pub(crate) const JOB_COLS: &str = "key, instance_key, element_instance_key, elem
      retries, worker, deadline_ms, process_definition_id, process_definition_key, \
      job_kind, listener_event_type, created_at_ms, read_set, CAST(lease_token AS TEXT), \
      business_id, error_message, error_code, has_failed_with_retries_left, \
-     last_update_ms, end_ms, last_event_identity_ms, last_event_position";
+     last_update_ms, end_ms, last_event_identity_ms, last_event_position, \
+     priority";
 /// Column list for `incidents` selects, in the order `map_incident` reads.
 const INCIDENT_COLS: &str = "key, instance_key, element_instance_key, element_id, kind, state, \
      reason, job_key, created_at_ms, process_definition_id, process_definition_key";
@@ -14302,6 +14661,7 @@ pub(crate) fn map_job(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
         end_ms: r.get::<_, Option<i64>>(21)?.map(|v| v.max(0) as u64),
         last_event_identity_ms: r.get::<_, i64>(22)?.max(0) as u64,
         last_event_position: r.get::<_, i64>(23)?.max(0) as u64,
+        priority: r.get(24)?,
     })
 }
 
@@ -15247,10 +15607,10 @@ fn instance_def(tx: &rusqlite::Transaction, instance_key: Key) -> (String, Strin
 /// Inserts (or refreshes) an ACTIVE element-instance row, resolving its owning
 /// process definition and its `type`/`elementName` from `definition_elements`.
 /// `scope` (from `ElementActivated`) is stamped when known; a re-delivery keeps
-/// the row's terminal state (only `scope_key` is refreshed).
+/// the row's terminal state and dates (only `scope_key` is refreshed).
 fn upsert_element_instance(
     tx: &rusqlite::Transaction,
-    now_ms: u64,
+    started_ms: i64,
     instance_key: Key,
     element_instance_key: Key,
     element_id: &str,
@@ -15295,7 +15655,7 @@ fn upsert_element_instance(
             element_name,
             element_type,
             element_instance_state_code(ElementInstanceState::Active),
-            now_ms as i64,
+            started_ms,
             scope.unwrap_or(0) as i64,
             scope.is_some(),
         ],
@@ -15696,6 +16056,15 @@ fn reconcile_retained_instances(
         )?;
         settle_sweep_resolved_incidents(tx, inst.key as i64)?;
         reconcile_instance_fields(tx, state, prov, inst, known)?;
+        // An open element started when the snapshot says it did (#4906), whatever
+        // a projection of records without the instant had stamped.
+        for (eik, started_at) in &inst.element_started_at {
+            tx.cexecute(
+                "UPDATE element_instances SET start_date_ms = ?2 \
+                 WHERE element_instance_key = ?1 AND state = ?3 AND start_date_ms != ?2",
+                params![*eik as i64, element_date(*started_at, now_ms), active_el],
+            )?;
+        }
         // An element the snapshot no longer holds open ended on the leader:
         // a completed instance's elements completed, otherwise they were
         // interrupted (the snapshot cannot tell which, so Terminated).
@@ -15720,12 +16089,12 @@ fn reconcile_retained_instances(
             }
             tx.cexecute(
                 "UPDATE element_instances SET state = ?2, \
-                 end_date_ms = COALESCE(end_date_ms, ?3) \
+                 end_date_ms = COALESCE(end_date_ms, MAX(?3, start_date_ms)) \
                  WHERE element_instance_key = ?1 AND state = ?4",
                 params![
                     eik,
                     element_instance_state_code(closed),
-                    now_ms as i64,
+                    element_date(0, now_ms),
                     active_el
                 ],
             )?;
@@ -16634,59 +17003,18 @@ fn project_engine_state(
     // [`stash_opening_business_ids`]); empty outside a reseed.
     tx.execute_batch(OPENING_BUSINESS_ID_STASH)?;
     project_engine_state_rows(tx, state, now_ms)?;
+    if history::hot::is_split(tx)? {
+        history::hot::adopt_rows(tx)?;
+    }
     tx.execute_batch("DROP TABLE main.reseed_business_ids")
 }
 
-fn project_engine_state_rows(
+/// Projects every definition the engine `state` holds: processes, decision
+/// requirements, decisions, forms and resources. Idempotent.
+fn project_engine_definitions(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
-    now_ms: u64,
 ) -> rusqlite::Result<()> {
-    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
-    //    reseed cannot resurrect a version the engine already deleted.
-    insert_deletion_tombstones(tx, state.deleted_resources.keys().copied())?;
-    // 0a) Tokens parked at a join (#4207).
-    reconcile_join_waiting_flows(tx, state)?;
-    // 0b) A marker-published unit still staging (#2423): its records project
-    //     on the commit marker the journal tail may still carry. The snapshot's
-    //     buffer is the whole unit, so it REPLACES any rows this store already
-    //     staged from earlier batches: keeping them would collide with the
-    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
-    //     earlier batches twice. Cleared even when not marked, so stale rows
-    //     never survive a reseed.
-    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
-    if state.staged_deployment_install_marked {
-        stage_install_records(
-            tx,
-            state.staged_deployment_install_unit,
-            state.staged_deployment_install_seq,
-            &state.staged_deployment_install,
-        )?;
-    }
-    // 0c) Staged signal recipient outputs (#3611), likewise replaced by the
-    //     snapshot's buffers: they project on a commit the tail may carry.
-    tx.cexecute("DELETE FROM staged_signal_output", [])?;
-    tx.cexecute("DELETE FROM staged_signal_generation", [])?;
-    // The snapshot fence (#3611 review): the adopted state reflects every
-    // event at or below the cursor, so a replay of any staged-output event
-    // there (of any generation, any subscription) is stale. A boot reseed
-    // plants its cursor afterwards and raises the fence with it
-    // ([`stamp_staged_signal_fence_to_cursor`]).
-    stamp_staged_signal_fence_to_cursor(tx)?;
-    for (subscription, staged) in &state.staged_signal_outputs {
-        stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
-        // The snapshot replay floor: the buffer above already holds chunks
-        // [0, chunks), so an overlapping replay of any of them is rejected.
-        tx.cexecute(
-            "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
-             VALUES (?1, ?2, 0, ?3)",
-            params![
-                *subscription as i64,
-                staged.signal_key as i64,
-                i64::try_from(staged.chunks).unwrap_or(i64::MAX)
-            ],
-        )?;
-    }
     // 1) Process definitions + their element metadata.
     project_process_definitions(tx, state)?;
 
@@ -16780,6 +17108,61 @@ fn project_engine_state_rows(
             ],
         )?;
     }
+    Ok(())
+}
+
+fn project_engine_state_rows(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
+    //    reseed cannot resurrect a version the engine already deleted.
+    insert_deletion_tombstones(tx, state.deleted_resources.keys().copied())?;
+    // 0a) Tokens parked at a join (#4207).
+    reconcile_join_waiting_flows(tx, state)?;
+    // 0b) A marker-published unit still staging (#2423): its records project
+    //     on the commit marker the journal tail may still carry. The snapshot's
+    //     buffer is the whole unit, so it REPLACES any rows this store already
+    //     staged from earlier batches: keeping them would collide with the
+    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
+    //     earlier batches twice. Cleared even when not marked, so stale rows
+    //     never survive a reseed.
+    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
+    if state.staged_deployment_install_marked {
+        stage_install_records(
+            tx,
+            state.staged_deployment_install_unit,
+            state.staged_deployment_install_seq,
+            &state.staged_deployment_install,
+        )?;
+    }
+    // 0c) Staged signal recipient outputs (#3611), likewise replaced by the
+    //     snapshot's buffers: they project on a commit the tail may carry.
+    tx.cexecute("DELETE FROM staged_signal_output", [])?;
+    tx.cexecute("DELETE FROM staged_signal_generation", [])?;
+    // The snapshot fence (#3611 review): the adopted state reflects every
+    // event at or below the cursor, so a replay of any staged-output event
+    // there (of any generation, any subscription) is stale. A boot reseed
+    // plants its cursor afterwards and raises the fence with it
+    // ([`stamp_staged_signal_fence_to_cursor`]).
+    stamp_staged_signal_fence_to_cursor(tx)?;
+    for (subscription, staged) in &state.staged_signal_outputs {
+        stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
+        // The snapshot replay floor: the buffer above already holds chunks
+        // [0, chunks), so an overlapping replay of any of them is rejected.
+        tx.cexecute(
+            "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
+             VALUES (?1, ?2, 0, ?3)",
+            params![
+                *subscription as i64,
+                staged.signal_key as i64,
+                i64::try_from(staged.chunks).unwrap_or(i64::MAX)
+            ],
+        )?;
+    }
+    // 1) - 4b) What is deployed.
+    project_engine_definitions(tx, state)?;
 
     // 5) Process instances (+ their variables). Resolve the deployed identity the
     //    same way the create projection does: the version the instance is
@@ -16849,9 +17232,10 @@ fn project_engine_state_rows(
             if inst.parked_joins.contains(eik) {
                 continue;
             }
+            let started_at = inst.element_started_at.get(eik).copied().unwrap_or(0);
             upsert_element_instance(
                 tx,
-                now_ms,
+                element_date(started_at, now_ms),
                 inst.key,
                 *eik,
                 element_id.as_str(),
@@ -16861,6 +17245,7 @@ fn project_engine_state_rows(
     }
 
     // 7) Jobs (carry their current state/worker/deadline/kind directly).
+    let known_priority = known_job_priority_sql("excluded.state", "excluded.priority");
     for job in state.jobs.values() {
         // A cold job (#3979) is final: re-seeding it would duplicate it in
         // the hot table.
@@ -16939,14 +17324,15 @@ fn project_engine_state_rows(
         let deadline = job.deadline.or(terminal_end.and_then(|t| t.deadline));
         let replay_floor = job.created_at.max(job.activated_at.unwrap_or(0));
         tx.cexecute(
-            "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
+            &format!("INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
              state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
              job_kind, listener_event_type, lease_token, error_message, error_code, \
              has_failed_with_retries_left, created_at_ms, last_update_ms, business_id, \
-             last_event_identity_ms, end_ms) \
+             last_event_identity_ms, end_ms, priority) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, (SELECT business_id FROM process_instances WHERE key = ?2), ?20, ?21) \
+             ?18, ?19, (SELECT business_id FROM process_instances WHERE key = ?2), ?20, ?21, ?23) \
              ON CONFLICT(key) DO UPDATE SET state = excluded.state, retries = excluded.retries, \
+             priority = {known_priority}, \
              worker = CASE WHEN excluded.state = ?22 \
                  THEN COALESCE(excluded.worker, jobs.worker) ELSE excluded.worker END, \
              deadline_ms = excluded.deadline_ms, \
@@ -16961,7 +17347,7 @@ fn project_engine_state_rows(
                  ELSE jobs.created_at_ms END, \
              last_update_ms = CASE WHEN jobs.end_ms IS NULL AND excluded.end_ms IS NOT NULL \
                  THEN excluded.last_update_ms ELSE jobs.last_update_ms END, \
-             last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), excluded.last_event_identity_ms)",
+             last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), excluded.last_event_identity_ms)"),
             params![
                 job.key as i64,
                 job.instance_key as i64,
@@ -17011,6 +17397,7 @@ fn project_engine_state_rows(
                 // while any other state takes the snapshot's (possibly NULL)
                 // owner so a canceled/released job sheds stale ownership.
                 job_state_code(JobState::Completed),
+                job.priority,
             ],
         )?;
     }
@@ -17486,7 +17873,8 @@ fn job_lifecycle_event_key(event: &Event) -> Option<Key> {
         | Event::JobCompleted { job_key, .. }
         | Event::JobCanceled { job_key, .. }
         | Event::JobRetriesUpdated { job_key, .. }
-        | Event::JobTimeoutUpdated { job_key, .. } => Some(*job_key),
+        | Event::JobTimeoutUpdated { job_key, .. }
+        | Event::JobPriorityUpdated { job_key, .. } => Some(*job_key),
         _ => None,
     }
 }
@@ -17708,6 +18096,8 @@ type PacedCapture = (i64, i64, String, String, String, Option<String>, bool);
 
 /// One instance-scoped `correlated_message_subscriptions` history row.
 struct CorrelationHistory<'a> {
+    /// The journal position of the event that made the correlation.
+    position: u64,
     subscription_key: Key,
     message_key: Key,
     host_key: Key,
@@ -17799,9 +18189,13 @@ fn insert_correlation_history(
     // #2147: queue the row for the post-commit write-through to the archive.
     tx.cexecute(CORRELATION_PENDING_DDL, [])?;
     tx.cexecute(
-        "INSERT OR IGNORE INTO temp._correlation_pending (message_key, subscription_key) \
-         VALUES (?1, ?2)",
-        params![h.message_key as i64, h.subscription_key as i64],
+        "INSERT OR IGNORE INTO temp._correlation_pending (message_key, subscription_key, position) \
+         VALUES (?1, ?2, ?3)",
+        params![
+            h.message_key as i64,
+            h.subscription_key as i64,
+            h.position as i64
+        ],
     )?;
     Ok(())
 }
@@ -17809,9 +18203,11 @@ fn insert_correlation_history(
 /// Records a message correlation's history row and settles its open wait
 /// row (kept for a non-interrupting boundary, which can correlate again).
 /// `host_key` is the wait's [`wait_host_key`].
+#[allow(clippy::too_many_arguments)]
 fn project_message_correlation(
     tx: &rusqlite::Transaction,
     now_ms: u64,
+    position: u64,
     subscription_key: Key,
     message_key: Key,
     host_key: Key,
@@ -17844,6 +18240,7 @@ fn project_message_correlation(
                 tx,
                 now_ms,
                 CorrelationHistory {
+                    position,
                     subscription_key,
                     message_key,
                     host_key,
@@ -18310,7 +18707,7 @@ fn terminal_transition_key(
         Event::ProcessInstanceCompleted { instance_key } => {
             (*instance_key, &[ProcessInstanceState::Active])
         }
-        Event::ProcessInstanceTerminated { instance_key } => (
+        Event::ProcessInstanceTerminated { instance_key, .. } => (
             *instance_key,
             &[
                 ProcessInstanceState::Active,
@@ -18620,7 +19017,10 @@ fn project_event(
             )?;
         }
 
-        Event::ProcessInstanceTerminated { instance_key } => {
+        Event::ProcessInstanceTerminated {
+            instance_key,
+            terminated_at,
+        } => {
             // #3707: an engine terminal event makes the row's terminal state
             // authoritative, so a sweep-inferred retirement is no longer
             // restorable by a later (replayed) activation. The sweep inferred
@@ -18680,12 +19080,13 @@ fn project_event(
             // transitions to TERMINATED (the engine emits no per-element terminate
             // event — termination is a process-scope event).
             tx.cexecute(
-                "UPDATE element_instances SET state = ?2, end_date_ms = ?3, has_incident = 0, \
+                "UPDATE element_instances SET state = ?2, \
+                 end_date_ms = MAX(?3, start_date_ms), has_incident = 0, \
                  incident_key = NULL WHERE instance_key = ?1 AND state = ?4",
                 params![
                     *instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Terminated),
-                    now_ms as i64,
+                    element_date(*terminated_at, now_ms),
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -18738,6 +19139,7 @@ fn project_event(
             element_instance_key,
             element_id,
             scope,
+            started_at,
             ..
         } => {
             // #3707: a brand-new element activation proves the engine is still
@@ -18773,7 +19175,7 @@ fn project_event(
             // and must not overwrite an already-known scope on replay.
             upsert_element_instance(
                 tx,
-                now_ms,
+                element_date(*started_at, now_ms),
                 *instance_key,
                 *element_instance_key,
                 element_id,
@@ -18791,7 +19193,7 @@ fn project_event(
             // (older journals); upsert so the row exists, and stamp the scope.
             upsert_element_instance(
                 tx,
-                now_ms,
+                element_date(0, now_ms),
                 *instance_key,
                 *element_instance_key,
                 element_id,
@@ -18801,17 +19203,18 @@ fn project_event(
 
         Event::ElementCompleted {
             element_instance_key,
+            ended_at,
             ..
         } => {
             // Only a genuine Active->Completed transition stamps an end date; a
             // re-delivery finds the row already terminal and is a no-op.
             tx.cexecute(
-                "UPDATE element_instances SET state = ?2, end_date_ms = ?3 \
+                "UPDATE element_instances SET state = ?2, end_date_ms = MAX(?3, start_date_ms) \
                  WHERE element_instance_key = ?1 AND state = ?4",
                 params![
                     *element_instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Completed),
-                    now_ms as i64,
+                    element_date(*ended_at, now_ms),
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -18819,17 +19222,18 @@ fn project_event(
 
         Event::ElementTerminated {
             element_instance_key,
+            ended_at,
             ..
         } => {
             // An element interrupted by a boundary / event sub-process /
             // teardown (#1535) ends TERMINATED, not COMPLETED (Camunda parity).
             tx.cexecute(
-                "UPDATE element_instances SET state = ?2, end_date_ms = ?3 \
+                "UPDATE element_instances SET state = ?2, end_date_ms = MAX(?3, start_date_ms) \
                  WHERE element_instance_key = ?1 AND state = ?4",
                 params![
                     *element_instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Terminated),
-                    now_ms as i64,
+                    element_date(*ended_at, now_ms),
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -19023,6 +19427,7 @@ fn project_event(
             project_message_correlation(
                 tx,
                 now_ms,
+                position,
                 *subscription_key,
                 *message_key,
                 wait_host_key(*instance_key, *element_instance_key),
@@ -19042,6 +19447,7 @@ fn project_event(
             project_message_correlation(
                 tx,
                 now_ms,
+                position,
                 *subscription_key,
                 *message_key,
                 wait_host_key(*instance_key, *element_instance_key),
@@ -19145,6 +19551,7 @@ fn project_event(
                         tx,
                         now_ms,
                         CorrelationHistory {
+                            position,
                             subscription_key: *subscription_key,
                             message_key: *message_key,
                             host_key: *host_key as Key,
@@ -19252,6 +19659,7 @@ fn project_event(
             job_type,
             retries,
             created_at,
+            priority,
             ..
         } => {
             let (def_id, def_key) = instance_def(tx, *instance_key);
@@ -19316,12 +19724,13 @@ fn project_event(
                 &format!(
                     "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
                  state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
-                 created_at_ms, last_update_ms, business_id, last_event_identity_ms) \
+                 created_at_ms, last_update_ms, business_id, last_event_identity_ms, priority) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, \
-                 (SELECT business_id FROM process_instances WHERE key = ?2), ?12) \
+                 (SELECT business_id FROM process_instances WHERE key = ?2), ?12, ?13) \
                  ON CONFLICT(key) DO UPDATE SET \
                  state = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.state ELSE jobs.state END, \
                  retries = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.retries ELSE jobs.retries END, \
+                 priority = {known_priority}, \
                  worker = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.worker END, \
                  deadline_ms = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.deadline_ms END, \
                  created_at_ms = CASE WHEN ?12 <> 0 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.created_at_ms ELSE jobs.created_at_ms END, \
@@ -19332,6 +19741,13 @@ fn project_event(
                      ELSE jobs.last_update_ms END, \
                  last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), ?12)",
                     freeze_jobs = endtimeless_terminal_job_predicate("jobs.state"),
+                    known_priority = known_job_priority_sql(
+                        "jobs.state",
+                        "CASE WHEN jobs.state = ?6 \
+                         AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) \
+                         THEN excluded.priority \
+                         ELSE COALESCE(jobs.priority, excluded.priority) END",
+                    ),
                 ),
                 params![
                     *job_key as i64,
@@ -19346,6 +19762,7 @@ fn project_event(
                     creation_ms as i64,
                     last_update as i64,
                     *created_at as i64,
+                    *priority,
                 ],
             )?;
         }
@@ -19359,6 +19776,7 @@ fn project_event(
             event_type,
             retries,
             created_at,
+            priority,
             ..
         } => {
             let (def_id, def_key) = instance_def(tx, *instance_key);
@@ -19384,12 +19802,13 @@ fn project_event(
                 &format!(
                     "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
                  state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
-                 job_kind, listener_event_type, created_at_ms, last_update_ms, business_id, last_event_identity_ms) \
+                 job_kind, listener_event_type, created_at_ms, last_update_ms, business_id, last_event_identity_ms, priority) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, ?12, ?13, \
-                 (SELECT business_id FROM process_instances WHERE key = ?2), ?14) \
+                 (SELECT business_id FROM process_instances WHERE key = ?2), ?14, ?15) \
                  ON CONFLICT(key) DO UPDATE SET \
                  state = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.state ELSE jobs.state END, \
                  retries = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.retries ELSE jobs.retries END, \
+                 priority = {known_priority}, \
                  worker = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.worker END, \
                  deadline_ms = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.deadline_ms END, \
                  created_at_ms = CASE WHEN ?14 <> 0 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.created_at_ms ELSE jobs.created_at_ms END, \
@@ -19400,6 +19819,13 @@ fn project_event(
                      ELSE jobs.last_update_ms END, \
                  last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), ?14)",
                     freeze_jobs = endtimeless_terminal_job_predicate("jobs.state"),
+                    known_priority = known_job_priority_sql(
+                        "jobs.state",
+                        "CASE WHEN jobs.state = ?6 \
+                         AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) \
+                         THEN excluded.priority \
+                         ELSE COALESCE(jobs.priority, excluded.priority) END",
+                    ),
                 ),
                 params![
                     *job_key as i64,
@@ -19416,6 +19842,7 @@ fn project_event(
                     creation_ms as i64,
                     last_update as i64,
                     *created_at as i64,
+                    *priority,
                 ],
             )?;
         }
@@ -19429,6 +19856,7 @@ fn project_event(
             event_type,
             retries,
             created_at,
+            priority,
             ..
         } => {
             let (def_id, def_key) = instance_def(tx, *instance_key);
@@ -19454,12 +19882,13 @@ fn project_event(
                 &format!(
                     "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
                  state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
-                 job_kind, listener_event_type, created_at_ms, last_update_ms, business_id, last_event_identity_ms) \
+                 job_kind, listener_event_type, created_at_ms, last_update_ms, business_id, last_event_identity_ms, priority) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, ?12, ?13, \
-                 (SELECT business_id FROM process_instances WHERE key = ?2), ?14) \
+                 (SELECT business_id FROM process_instances WHERE key = ?2), ?14, ?15) \
                  ON CONFLICT(key) DO UPDATE SET \
                  state = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.state ELSE jobs.state END, \
                  retries = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.retries ELSE jobs.retries END, \
+                 priority = {known_priority}, \
                  worker = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.worker END, \
                  deadline_ms = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.deadline_ms END, \
                  created_at_ms = CASE WHEN ?14 <> 0 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.created_at_ms ELSE jobs.created_at_ms END, \
@@ -19470,6 +19899,13 @@ fn project_event(
                      ELSE jobs.last_update_ms END, \
                  last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), ?14)",
                     freeze_jobs = endtimeless_terminal_job_predicate("jobs.state"),
+                    known_priority = known_job_priority_sql(
+                        "jobs.state",
+                        "CASE WHEN jobs.state = ?6 \
+                         AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) \
+                         THEN excluded.priority \
+                         ELSE COALESCE(jobs.priority, excluded.priority) END",
+                    ),
                 ),
                 params![
                     *job_key as i64,
@@ -19486,6 +19922,7 @@ fn project_event(
                     creation_ms as i64,
                     last_update as i64,
                     *created_at as i64,
+                    *priority,
                 ],
             )?;
         }
@@ -19884,6 +20321,23 @@ fn project_event(
                     job_state_code(JobState::Failed),
                     job_state_code(JobState::Errored),
                 ],
+            )?;
+        }
+
+        Event::JobPriorityUpdated {
+            job_key, priority, ..
+        } => {
+            // PRIORITY_UPDATED is a projected job event (#4663). Like a retries
+            // update it is allowed on a parked job, so only `end_ms` freezes
+            // `lastUpdateTime`.
+            tx.cexecute(
+                &format!(
+                    "UPDATE jobs SET priority = {known_priority}, \
+                     last_update_ms = CASE WHEN end_ms IS NOT NULL THEN end_ms ELSE ?3 END \
+                     WHERE key = ?1",
+                    known_priority = known_job_priority_sql("jobs.state", "?2"),
+                ),
+                params![*job_key as i64, *priority, now_ms as i64],
             )?;
         }
 
@@ -20804,6 +21258,8 @@ fn project_event(
         Event::AdHocActivated { .. }
         | Event::AdHocCompleted { .. }
         | Event::AdHocCompletionConditionFulfilled { .. }
+        | Event::AdHocInterrupted { .. }
+        | Event::AdHocCompletionDeferred { .. }
         | Event::AdHocIterated { .. }
         | Event::AdHocToolActivated { .. }
         | Event::AdHocToolCompleted { .. }
@@ -22304,7 +22760,7 @@ pub(crate) mod writability_tests {
             conn.execute("UPDATE meta SET v = 500 WHERE k = 'exported_position'", [])
                 .unwrap();
             conn.execute_batch(
-                "DROP INDEX idx_process_instances_definition;
+                "DROP INDEX idx_process_instances_parent;
                  DELETE FROM meta WHERE k = 'schema_version';",
             )
             .unwrap();
@@ -22772,6 +23228,7 @@ pub(crate) mod writability_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -25997,6 +26454,7 @@ mod definition_xml_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -26073,6 +26531,7 @@ mod definition_xml_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -26347,6 +26806,7 @@ mod definition_xml_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -27277,6 +27737,7 @@ mod definition_xml_tests {
             element_id: "waitPoll".to_string(),
             scope: 10,
             race: None,
+            started_at: 0,
         };
         let state = |store: &ReadStore| store.process_instance(10).map(|r| r.state);
         let store = ReadStore::open(None).unwrap();
@@ -27336,6 +27797,7 @@ mod definition_xml_tests {
             element_id: "waitPoll".to_string(),
             scope: pi,
             race: None,
+            started_at: 0,
         };
         let store = ReadStore::open(None).unwrap();
         store
@@ -27343,7 +27805,10 @@ mod definition_xml_tests {
                 &created_event(10),
                 &Event::ProcessInstanceCompleted { instance_key: 10 },
                 &created_event(11),
-                &Event::ProcessInstanceTerminated { instance_key: 11 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 11,
+                    terminated_at: 0,
+                },
             ])
             .unwrap();
         // Element keys never projected: what a seed or archive recovery leaves.
@@ -27444,6 +27909,7 @@ mod definition_xml_tests {
                 element_id: "t".to_string(),
                 scope: inst,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -27550,7 +28016,10 @@ mod definition_xml_tests {
                 ProcessInstanceState::Completed,
             ),
             (
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
                 ProcessInstanceState::Terminated,
             ),
         ] {
@@ -27592,7 +28061,10 @@ mod definition_xml_tests {
         for settled in [false, true] {
             for terminal in [
                 Event::ProcessInstanceCompleted { instance_key: 10 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
             ] {
                 let store = ReadStore::open(None).unwrap();
                 store.export(&[&created_event(10)]).unwrap();
@@ -27741,6 +28213,7 @@ mod definition_xml_tests {
                 element_id: "late".to_string(),
                 scope: 23,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -27767,7 +28240,10 @@ mod definition_xml_tests {
             Some(ProcessInstanceState::Completed)
         );
         let gauge = store.active_instance_count();
-        let term = Event::ProcessInstanceTerminated { instance_key: 40 };
+        let term = Event::ProcessInstanceTerminated {
+            instance_key: 40,
+            terminated_at: 0,
+        };
         store.export(&[&term]).unwrap();
         assert_eq!(
             store.process_instance(40).map(|r| r.state),
@@ -27797,7 +28273,10 @@ mod definition_xml_tests {
         }
         let gauge = store.active_instance_count();
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 41 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 41,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert_eq!(
             store.process_instance(41).map(|r| r.state),
@@ -27824,6 +28303,7 @@ mod definition_xml_tests {
                 element_id: "late".to_string(),
                 scope: 42,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -27886,6 +28366,7 @@ mod definition_xml_tests {
                 element_id: "waitPoll".to_string(),
                 scope: 30,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -27931,6 +28412,7 @@ mod definition_xml_tests {
                 element_id: "waitPoll".to_string(),
                 scope: 10,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -28005,6 +28487,7 @@ mod definition_xml_tests {
                 element_id: "waitPoll".to_string(),
                 scope: 10,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         let row = store.process_instance(10).unwrap();
@@ -28092,7 +28575,10 @@ mod definition_xml_tests {
         let candidates = store.active_instance_candidates();
         assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            }])
             .unwrap();
         // Even a forced restore cannot reopen a settled closure.
         {
@@ -28160,7 +28646,10 @@ mod definition_xml_tests {
         store
             .export(&[
                 &Event::ProcessInstanceCompleted { instance_key: 1 },
-                &Event::ProcessInstanceTerminated { instance_key: 2 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 2,
+                    terminated_at: 0,
+                },
             ])
             .unwrap();
         let end = |k| store.process_instance(k).unwrap().end_date_ms;
@@ -28355,7 +28844,10 @@ mod definition_xml_tests {
                 None,
                 &[
                     &Event::ProcessInstanceCompleted { instance_key: 1 },
-                    &Event::ProcessInstanceTerminated { instance_key: 2 },
+                    &Event::ProcessInstanceTerminated {
+                        instance_key: 2,
+                        terminated_at: 0,
+                    },
                     &Event::ProcessInstanceCompleted { instance_key: 3 },
                 ],
                 SOURCE,
@@ -28417,12 +28909,18 @@ mod definition_xml_tests {
             .unwrap();
         let gauge = store.active_instance_count();
         let out = store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 5,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert_eq!(out.terminal_keys, vec![5], "reported as terminal");
         assert_eq!(out.inflight_delta, 0);
         let again = store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 5,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert!(again.terminal_keys.is_empty(), "re-delivery not terminal");
         let row = store.process_instance(5).unwrap();
@@ -28453,7 +28951,10 @@ mod definition_xml_tests {
                 &created_event(42),
                 &Event::ProcessInstanceCompleted { instance_key: 42 },
                 &created_event(43),
-                &Event::ProcessInstanceTerminated { instance_key: 43 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 43,
+                    terminated_at: 0,
+                },
             ])
             .unwrap();
         let recorded42 = store.process_instance(42).unwrap().end_date_ms;
@@ -28722,7 +29223,10 @@ mod definition_xml_tests {
             .unwrap();
         assert_eq!(waits(&store), vec![(13, EventWaitType::Signal)]);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 7 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 7,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert!(waits(&store).is_empty());
     }
@@ -33714,6 +34218,7 @@ mod element_instance_tests {
             element_id: "t".to_string(),
             scope,
             race: None,
+            started_at: 0,
         };
         store.export(&[&activating(77)]).unwrap();
         assert_eq!(store.element_instance(TASK_EI).unwrap().scope_key, 77);
@@ -33808,6 +34313,7 @@ mod element_instance_tests {
                     element_id: "t".to_string(),
                     scope: 0,
                     race: None,
+                    started_at: 0,
                 },
                 &Event::ElementActivated {
                     instance_key: INST,
@@ -33866,6 +34372,7 @@ mod element_instance_tests {
                 instance_key: INST,
                 element_instance_key: TASK_EI,
                 element_id: "t".to_string(),
+                ended_at: 0,
             }])
             .unwrap();
         let row = store.element_instance(TASK_EI).unwrap();
@@ -33887,7 +34394,10 @@ mod element_instance_tests {
             .unwrap();
 
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: INST }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: INST,
+                terminated_at: 0,
+            }])
             .unwrap();
         let row = store.element_instance(TASK_EI).unwrap();
         assert_eq!(row.state, ElementInstanceState::Terminated);
@@ -33919,6 +34429,7 @@ mod element_instance_tests {
                     instance_key: INST,
                     element_instance_key: TASK_EI,
                     element_id: "t".to_string(),
+                    ended_at: 0,
                 },
             ])
             .unwrap();
@@ -34151,6 +34662,7 @@ mod element_instance_tests {
                     instance_key: INST,
                     element_instance_key: TASK_EI + 1,
                     element_id: "t".to_string(),
+                    ended_at: 0,
                 },
             ])
             .unwrap();
@@ -34275,7 +34787,10 @@ mod element_instance_tests {
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: INST }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: INST,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert!(store.message_subscriptions().is_empty());
 
@@ -39107,6 +39622,7 @@ mod element_instance_tests {
         use nanobpmn_engine_core::TaskListenerEventType;
         let store = ReadStore::open(None).unwrap();
         let created = || Event::TaskListenerJobCreated {
+            priority: 0,
             job_key: 8151,
             instance_key: INST,
             element_instance_key: TASK_EI,
@@ -40392,6 +40908,181 @@ mod read_surface_tests {
             reseeded.user_task(101).unwrap().completion_date_ms,
             Some(7_000)
         );
+    }
+
+    /// #4906: an element instance's dates are the recorded instants, however
+    /// late the log is projected; a record without one (written before the
+    /// field existed) takes the projection time, and a clock that stepped back
+    /// never ends an element before it started.
+    #[test]
+    fn element_instance_dates_are_the_event_instants_not_the_wall_clock() {
+        let activating = |k: Key, started_at| Event::ElementActivating {
+            instance_key: 1,
+            element_instance_key: k,
+            element_id: "t".into(),
+            scope: 0,
+            started_at,
+            race: None,
+        };
+        let completed = |k: Key, ended_at| Event::ElementCompleted {
+            instance_key: 1,
+            element_instance_key: k,
+            element_id: "t".into(),
+            ended_at,
+        };
+        let log = [
+            activating(10, 1_000),
+            Event::ElementActivated {
+                instance_key: 1,
+                element_instance_key: 10,
+                element_id: "t".into(),
+                scope: 0,
+            },
+            completed(10, 2_000),
+            activating(11, 1_000),
+            Event::ElementTerminated {
+                instance_key: 1,
+                element_instance_key: 11,
+                element_id: "t".into(),
+                ended_at: 3_000,
+            },
+            activating(12, 5_000),
+            completed(12, 4_000),
+            activating(13, 1_000),
+            activating(14, 0),
+            Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: 6_000,
+            },
+            activating(15, 1_000),
+        ];
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        store
+            .export(&log.iter().collect::<Vec<_>>())
+            .expect("project log");
+        let dates = |k| {
+            let row = store.element_instance(k).expect("row");
+            (row.start_date_ms, row.end_date_ms)
+        };
+        assert_eq!(dates(10), (1_000, Some(2_000)));
+        assert_eq!(dates(11), (1_000, Some(3_000)));
+        assert_eq!(dates(12), (5_000, Some(5_000)));
+        assert_eq!(dates(13), (1_000, Some(6_000)));
+        let (start, end) = dates(14);
+        assert!(start > 1_000_000_000_000, "projection time: {start}");
+        assert_eq!(end, Some(start));
+        assert_eq!(dates(15), (1_000, None));
+    }
+
+    /// #4906 (PR #4958 review): an instant past `i64::MAX` is stored as
+    /// `i64::MAX`, never as a wrapped negative value that sorts first and lets
+    /// an element end before it started. Every terminal record is covered.
+    #[test]
+    fn oversized_element_instants_saturate() {
+        const OVER: u64 = 1 << 63;
+        const MAX: u64 = i64::MAX as u64;
+        let activating = |k: Key, started_at| Event::ElementActivating {
+            instance_key: 1,
+            element_instance_key: k,
+            element_id: "t".into(),
+            scope: 0,
+            started_at,
+            race: None,
+        };
+        let log = [
+            activating(10, OVER),
+            Event::ElementCompleted {
+                instance_key: 1,
+                element_instance_key: 10,
+                element_id: "t".into(),
+                ended_at: MAX,
+            },
+            activating(11, 1_000),
+            Event::ElementCompleted {
+                instance_key: 1,
+                element_instance_key: 11,
+                element_id: "t".into(),
+                ended_at: OVER,
+            },
+            activating(12, 1_000),
+            Event::ElementTerminated {
+                instance_key: 1,
+                element_instance_key: 12,
+                element_id: "t".into(),
+                ended_at: u64::MAX,
+            },
+            activating(13, 1_000),
+            Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: OVER,
+            },
+        ];
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        store
+            .export(&log.iter().collect::<Vec<_>>())
+            .expect("project log");
+        let dates = |k| {
+            let row = store.element_instance(k).expect("row");
+            (row.start_date_ms, row.end_date_ms)
+        };
+        assert_eq!(dates(10), (MAX, Some(MAX)));
+        for k in [11, 12, 13] {
+            assert_eq!(dates(k), (1_000, Some(MAX)), "{k}");
+        }
+    }
+
+    /// As [`oversized_element_instants_saturate`], for a snapshot: both a fresh
+    /// seed and a live reconcile that corrects a row already projected.
+    #[test]
+    fn oversized_element_starts_saturate_when_seeded_from_a_snapshot() {
+        let mut engine = nanobpmn_engine_core::Engine::new();
+        let def = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("start")
+            .service_task("t", "t")
+            .end_event("end")
+            .connect("start", "t")
+            .connect("t", "end")
+            .build()
+            .expect("valid process");
+        let mut log = engine
+            .apply_command_at(nanobpmn_engine_core::Command::DeployProcess(def), 1)
+            .expect("deploy");
+        log.extend(
+            engine
+                .apply_command_at(
+                    nanobpmn_engine_core::Command::create_instance("p"),
+                    u64::MAX,
+                )
+                .expect("create"),
+        );
+        // The element as a log without the instant would have projected it.
+        for event in &mut log {
+            if let Event::ElementActivating { started_at, .. } = event {
+                *started_at = 0;
+            }
+        }
+        let task = engine
+            .state()
+            .instances
+            .values()
+            .flat_map(|i| i.active.keys().copied())
+            .next()
+            .expect("the open task");
+        for projected in [false, true] {
+            let store = ReadStore::open(None).expect("in-memory read store opens");
+            if projected {
+                store
+                    .export(&log.iter().collect::<Vec<_>>())
+                    .expect("project log");
+                store
+                    .reconcile_from_engine_state(engine.state())
+                    .expect("reconcile");
+            } else {
+                store.seed_from_engine_state(engine.state()).expect("seed");
+            }
+            let row = store.element_instance(task).expect("row");
+            assert_eq!(row.start_date_ms, i64::MAX as u64, "projected={projected}");
+        }
     }
 
     /// A terminal task created at `u64::MAX` reseeds with a saturated
@@ -42725,6 +43416,56 @@ mod row_pushdown_tests {
         }
     }
 
+    /// #4182: one version's instances in one state read that state's partial
+    /// index, and one instance's elements their `elementId` or `state` index.
+    #[test]
+    fn two_field_searches_seek_both_fields() {
+        use nanobpmn_engine_core::ProcessInstanceState as S;
+        let store = fixture();
+        for (states, index) in [
+            (vec![S::Active], "qx_process_instances_definition_key_live"),
+            (
+                vec![S::Suspended],
+                "qx_process_instances_definition_key_live",
+            ),
+            (
+                vec![S::Completed],
+                "qx_process_instances_definition_key_completed",
+            ),
+            (
+                vec![S::Terminated, S::Terminating],
+                "qx_process_instances_definition_key_terminated",
+            ),
+        ] {
+            let p = RowPushdown {
+                definition_keys: Some(vec!["103".to_string()]),
+                states: Some(states.clone()),
+                ..Default::default()
+            };
+            let plan = plan(&store, PushdownTable::ProcessInstances, &p);
+            assert!(plan.contains(index), "{states:?}: {plan}");
+        }
+        let instance = RowPushdown {
+            instance_keys: Some(vec![7]),
+            ..Default::default()
+        };
+        let by_id = RowPushdown {
+            element_ids: Some(vec!["e".to_string()]),
+            ..instance.clone()
+        };
+        let by_state = RowPushdown {
+            element_states: Some(vec![super::ElementInstanceState::Active]),
+            ..instance
+        };
+        for (p, seek) in [
+            (by_id, "(instance_key=? AND element_id=?"),
+            (by_state, "(instance_key=? AND state=?"),
+        ] {
+            let plan = plan(&store, PushdownTable::ElementInstances, &p);
+            assert!(plan.contains(seek), "{plan}");
+        }
+    }
+
     #[test]
     fn pushdown_returns_exactly_the_admitted_rows() {
         let store = fixture();
@@ -42965,7 +43706,7 @@ mod history_deletion_tests {
 
     use nanobpmn_engine_core::{Command, Engine, Event, ProcessBuilder, Value};
 
-    use super::{PROCESS_INSTANCE_HISTORY_TABLES, ReadStore, SCHEMA};
+    use super::{PROCESS_INSTANCE_HISTORY_TABLES, ReadStore};
 
     fn rows(store: &ReadStore, table: &str, column: &str, key: u64) -> i64 {
         let conn = store.conn.lock().unwrap();
@@ -43459,8 +44200,9 @@ mod history_deletion_tests {
     /// [`PROCESS_INSTANCE_HISTORY_TABLES`] fails here instead of leaking rows.
     #[test]
     fn history_deletion_covers_every_instance_scoped_table() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
+        // An opened store: `jobs` seeks a query-layer index (#4182).
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
             .unwrap();
@@ -43708,7 +44450,10 @@ mod history_deletion_tests {
                 created(20, Some(10)),
                 created(30, None),
                 Event::ProcessInstanceCompleted { instance_key: 20 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
                 Event::ProcessInstanceCompleted { instance_key: 30 },
             ];
             store.export(&events.iter().collect::<Vec<_>>()).unwrap();
@@ -43774,7 +44519,10 @@ mod history_deletion_tests {
             assert!(store.process_instance(40).is_some());
             store
                 .export(&[
-                    &Event::ProcessInstanceTerminated { instance_key: 10 },
+                    &Event::ProcessInstanceTerminated {
+                        instance_key: 10,
+                        terminated_at: 0,
+                    },
                     &Event::ProcessInstanceHistoryDeleted { instance_key: 10 },
                 ])
                 .unwrap();
@@ -43808,7 +44556,10 @@ mod history_deletion_tests {
                 created(10, None),
                 created(20, Some(10)),
                 Event::ProcessInstanceCompleted { instance_key: 20 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
             ];
             store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
             let tail = [
@@ -44269,7 +45020,10 @@ mod history_deletion_tests {
                 created(20, Some(10)),
                 created(30, None),
                 Event::ProcessInstanceCompleted { instance_key: 20 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
                 Event::ProcessInstanceCompleted { instance_key: 30 },
             ];
             store.export(&events.iter().collect::<Vec<_>>()).unwrap();
@@ -44310,7 +45064,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         ];
         {
             let store = ReadStore::open(Some(&path)).unwrap();
@@ -44360,7 +45117,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         ];
         store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
         super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
@@ -44443,7 +45203,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         ];
         store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
         super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
@@ -44477,7 +45240,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
             Event::ProcessInstanceHistoryDeleted { instance_key: 10 },
         ];
         let refs: Vec<&Event> = journal.iter().collect();
@@ -45845,8 +46611,17 @@ mod instance_state_pushdown_tests {
         let store = store();
         assert_eq!(keys(&store, Some(vec![S::Completed])), vec![2, 5]);
         assert_eq!(keys(&store, Some(vec![S::Active])), vec![1, 3, 4, 6]);
-        // Suspended shares the Active base code: a superset the matcher narrows.
-        assert_eq!(keys(&store, Some(vec![S::Suspended])), vec![1, 3, 4, 6]);
+        // Suspended shares the Active base code; alone, the flag tells them
+        // apart (#4182), together the matcher does.
+        assert_eq!(keys(&store, Some(vec![S::Suspended])), Vec::<Key>::new());
+        store
+            .export(&[&Event::ProcessInstanceSuspended {
+                instance_key: 3,
+                at: 1,
+            }])
+            .unwrap();
+        assert_eq!(keys(&store, Some(vec![S::Suspended])), vec![3]);
+        assert_eq!(keys(&store, Some(vec![S::Active])), vec![1, 4, 6]);
         assert_eq!(
             keys(&store, Some(vec![S::Completed, S::Active])),
             vec![1, 2, 3, 4, 5, 6]
@@ -46548,7 +47323,8 @@ mod agent_instance_search_tests {
     /// (a second, empty database that would return no rows).
     #[test]
     fn agent_search_on_a_memory_path_reads_the_same_database() {
-        let store = ReadStore::open_inner(Some(std::path::Path::new(":memory:")), false).unwrap();
+        let store =
+            ReadStore::open_inner(Some(std::path::Path::new(":memory:")), false, None).unwrap();
         let event = Event::AgentInstanceCreated {
             instance_key: 1_001,
             agent_instance: agent(1, 16),
@@ -46958,12 +47734,9 @@ mod open_wait_rows_tests {
         let store = fixture();
         for scoped in [false, true] {
             let jobs = plan(&store, &open_jobs_sql(scoped), scoped);
-            // Any open-rows partial index serves it (`idx_jobs_open`, or a
-            // query-layer `qx_jobs_open_*` one, all `WHERE state IN (0, 1)`).
-            assert!(
-                jobs.contains("idx_jobs_open") || jobs.contains("qx_jobs_open_"),
-                "jobs plan: {jobs}"
-            );
+            // Any open-rows partial index serves it (the query
+            // layer's `qx_jobs_open_*`, all `WHERE state IN (0, 1)`).
+            assert!(jobs.contains("qx_jobs_open_"), "jobs plan: {jobs}");
             // A scan of the (open-rows-only) partial index is fine; a bare
             // table scan is the #3634 defect.
             assert!(
@@ -47300,6 +48073,7 @@ mod exporting_state_tests {
             wal.push("-wal");
             std::fs::remove_file(wal).unwrap();
             assert!(s.sync_exported_position().is_err(), "uri: {uri}");
+            assert!(s.sync_compaction_watermark().is_err(), "uri: {uri}");
         }
         let wal_file = |path: &str, resolved| super::wal_file_for(Some(path.as_ref()), resolved);
         assert_eq!(wal_file("file::memory:", Some("")).unwrap(), None);
@@ -47333,11 +48107,15 @@ mod exporting_state_tests {
                 5,
                 "the hold caps compaction below the advanced cursor"
             );
+            #[cfg(feature = "native")]
+            assert_eq!(s.sync_compaction_watermark().unwrap(), 5);
             s.record_exporting_state(ExportingPhase::Exporting, None, 0)
                 .unwrap();
         }
         let s = ReadStore::open(Some(&db.0)).unwrap();
         assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+        #[cfg(feature = "native")]
+        assert_eq!(s.sync_compaction_watermark().unwrap(), 8);
     }
 
     /// Upgrading a store written before #3971 (no `exporting_revision` row):
@@ -49703,7 +50481,10 @@ mod terminal_capture_tests {
         assert_eq!(archived_state(&store), completed, "precondition: captured");
 
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            }])
             .unwrap();
         // A restart before the recapture drains the queued retraction.
         drop(store);
@@ -49745,7 +50526,10 @@ mod terminal_capture_tests {
         infer_completion(&store, 10);
         finish(&store);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            }])
             .unwrap();
         {
             let conn = store.conn.lock().unwrap();

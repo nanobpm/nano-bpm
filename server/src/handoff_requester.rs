@@ -108,7 +108,9 @@ impl ServerImpl {
             let guard = self.partition_rebuild_lock(partition).lock_owned().await;
             let cur = self.raft.get(partition);
             if handoff_receiver_needs_rebuild(
-                cur.is_some(),
+                // #4312: a suspended core never runs again, so it is no
+                // receiver: replace it rather than move the vote onto it.
+                cur.as_ref().is_some_and(|c| !c.is_suspended()),
                 self.i_lead_raft(partition),
                 member_dir.is_some(),
                 cur.as_ref().is_some_and(|c| {
@@ -182,6 +184,12 @@ impl ServerImpl {
                 );
                 return;
             }
+            // The vote never moves to a log stamped below its own epoch.
+            if let Some(core) = self.raft.get(partition)
+                && !self.stamp_transferred_epoch(partition, &core)
+            {
+                return;
+            }
             let offer = (incumbent, offer.offered);
             if !self.complete_handoff_preparation(partition, offer) {
                 return;
@@ -237,6 +245,25 @@ impl ServerImpl {
         // log, BEFORE it acknowledges; a restart then boots it as a receiver
         // and never re-forms the old quorum. A failure leaves the adoption
         // pending, so the member stays fenced and a re-announcement retries.
+        // #4312: the old core is stopped FIRST, so while the record is
+        // unwritten it can neither campaign, replicate, acknowledge nor
+        // commit beside the promoted lineage, not even work it had already
+        // queued. Only its replacement resumes the partition.
+        if expected.is_some()
+            && let Some(old) = self.raft.get(p)
+            && let Err(e) = old.suspend().await
+        {
+            tracing::error!(
+                partition = p,
+                "not adopting the promoted lineage yet: {e}; a re-announcement retries (#4312)"
+            );
+            return false;
+        }
+        // #4684: read this node's own copy first. The record makes boot discard
+        // the directory, so a newer copy must be marked before it is written.
+        if expected.is_some() && self.raft.get(p).is_none() && !self.lineage_readable(p).await {
+            return false;
+        }
         if let Some((epoch, _)) = expected
             && !self.persist_adopted_lineage(p, epoch, leader_node)
         {
@@ -292,6 +319,15 @@ impl ServerImpl {
             );
             return false;
         };
+        // #4684: this node's own newer copy is never lost to the receiver.
+        let followed = expected
+            .map(|(epoch, _)| epoch)
+            .or(handoff.map(|o| o.offered));
+        if let Some(epoch) = followed
+            && !self.keep_newer_copy(p, epoch).await
+        {
+            return false;
+        }
         let transport = self.raft_transport_for_start().await;
         // A fresh receiver: empty log, vote and committed state, so the new leader
         // never meets a divergent committed prefix (issue #1454).
@@ -351,11 +387,7 @@ impl ServerImpl {
 /// durable receiver can be built on it: the removal is fsynced on the parent
 /// before the new log is created, so a crash never resumes a mix of both.
 pub(crate) fn discard_member_dir(dir: &Path) -> std::io::Result<()> {
-    crate::promoted_lineage::remove_dir_if_present(dir)?;
-    match dir.parent() {
-        Some(parent) => crate::promoted_lineage::sync_dir_if_present(parent),
-        None => Ok(()),
-    }
+    crate::self_promotion::discard(dir)
 }
 
 /// Whether the requester of an accepted hand-off must rebuild its receiver

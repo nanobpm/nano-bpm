@@ -3,6 +3,7 @@
 //! activated tool's `#innerInstance`: a completed tool's handler can be
 //! compensated by a throw on its own execution path, or, once the container
 //! completed, by a throw in the enclosing scope.
+use super::adhoc_completion_wait::migrate_host;
 use super::*;
 
 /// `s -> host (ad-hoc) -> next -> undo (compensation throw) -> e`. `adhoc` is
@@ -65,7 +66,7 @@ pub(super) fn activating(tools: &str) -> String {
 /// An engine that journals everything, to check replay against.
 pub(super) struct Run {
     pub(super) engine: Engine,
-    log: Vec<Event>,
+    pub(super) log: Vec<Event>,
     pub(super) inst: Key,
 }
 
@@ -94,7 +95,24 @@ impl Run {
             self.engine.instance(self.inst),
             "live and replayed state agree"
         );
+        #[cfg(feature = "serde")]
+        self.restart_from_snapshot();
         events
+    }
+
+    /// Continues on an engine restored from a serialised snapshot (#4871), so
+    /// every test also covers a restart after each command.
+    #[cfg(feature = "serde")]
+    fn restart_from_snapshot(&mut self) {
+        let json = serde_json::to_string(&self.engine.snapshot()).unwrap();
+        let mut restored = Engine::from_snapshot(serde_json::from_str(&json).unwrap());
+        assert_eq!(
+            restored.state(),
+            self.engine.state(),
+            "live and restored state agree"
+        );
+        carry_host_settings(&self.engine, &mut restored);
+        self.engine = restored;
     }
 
     /// Completes the one open job of `job_type`.
@@ -125,6 +143,44 @@ impl Run {
     pub(super) fn done(&self) -> bool {
         self.engine.is_completed(self.inst)
     }
+}
+
+/// Copies what the host chooses and a snapshot leaves out: a restarted host
+/// sets it again. A setting a [`Run`] test changes belongs here, otherwise the
+/// first command silently resets it to its default.
+#[cfg(feature = "serde")]
+fn carry_host_settings(from: &Engine, to: &mut Engine) {
+    to.adhoc_completion_waits = from.adhoc_completion_waits;
+    to.adhoc_terminated_tool_release = from.adhoc_terminated_tool_release;
+    to.adhoc_cancelled_end_listeners = from.adhoc_cancelled_end_listeners;
+    to.element_lifecycle_instants = from.element_lifecycle_instants;
+    to.event_subprocess_enclosing_compensation = from.event_subprocess_enclosing_compensation;
+    to.listener_job_error_rejection = from.listener_job_error_rejection;
+    to.activation_budget = from.activation_budget;
+}
+
+/// The restart after each command keeps the host's settings (#4871).
+#[cfg(feature = "serde")]
+#[test]
+fn a_restart_keeps_the_host_settings() {
+    let mut run = Run::start(model("p", &activating(r#"["A"]"#), &task("A", ""), ""));
+    let engine = &mut run.engine;
+    engine.set_adhoc_completion_waits(false);
+    engine.set_adhoc_terminated_tool_release(false);
+    engine.set_adhoc_cancelled_end_listeners(false);
+    engine.set_element_lifecycle_instants(false);
+    engine.set_event_subprocess_enclosing_compensation(false);
+    engine.set_listener_job_error_rejection(false);
+    engine.set_activation_budget_for_test(7);
+    run.complete("A");
+    let engine = &run.engine;
+    assert!(!engine.adhoc_completion_waits);
+    assert!(!engine.adhoc_terminated_tool_release);
+    assert!(!engine.adhoc_cancelled_end_listeners);
+    assert!(!engine.element_lifecycle_instants);
+    assert!(!engine.event_subprocess_enclosing_compensation);
+    assert!(!engine.listener_job_error_rejection);
+    assert_eq!(engine.activation_budget, 7);
 }
 
 /// The issue's case: tools completed inside the container are compensated by a
@@ -207,10 +263,11 @@ fn cancel_remaining(run: &mut Run, ad_hoc_instance_key: Key) {
     });
 }
 
-/// Cancelling a container that waits on an `end` listener takes the listener's
-/// job with it, whichever way the cancellation is triggered.
+/// Cancelling a container that waits on an `end` listener leaves exactly one
+/// listener job, whichever way the cancellation is triggered (#4853): the open
+/// one if nothing else is left to cancel, a new one after another tool ran.
 #[test]
-fn cancelling_a_completing_container_cancels_its_end_listener() {
+fn cancelling_a_completing_container_keeps_one_end_listener() {
     for by_condition in [false, true] {
         let host = format!(
             r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["A"]' />{END_LISTENER}</bpmn:extensionElements><bpmn:completionCondition>=stop = true</bpmn:completionCondition>"#
@@ -225,6 +282,7 @@ fn cancelling_a_completing_container_cancels_its_end_listener() {
         run.complete("A");
         let key = adhoc_key(&run, "host");
         assert_eq!(container_jobs(&run, key), ["audit"]);
+        let before = run.open("audit");
         if by_condition {
             activate_tool(&mut run, "host", "B");
             run.apply(Command::SetVariables {
@@ -236,7 +294,9 @@ fn cancelling_a_completing_container_cancels_its_end_listener() {
         } else {
             cancel_remaining(&mut run, key);
         }
-        assert!(container_jobs(&run, key).is_empty(), "{by_condition}");
+        assert_eq!(container_jobs(&run, key), ["audit"], "{by_condition}");
+        assert_eq!(run.open("audit") != before, by_condition);
+        run.complete("audit");
         run.complete("next");
         if by_condition {
             run.complete("undo-B");
@@ -852,7 +912,7 @@ fn a_throw_tool_reads_what_its_handlers_wrote_to_the_seeded_path() {
     }
 }
 
-fn adhoc_key(run: &Run, container: &str) -> Key {
+pub(super) fn adhoc_key(run: &Run, container: &str) -> Key {
     run.engine
         .instance(run.inst)
         .unwrap()
@@ -863,7 +923,7 @@ fn adhoc_key(run: &Run, container: &str) -> Key {
         .unwrap()
 }
 
-fn activate_tool(run: &mut Run, container: &str, tool: &str) {
+pub(super) fn activate_tool(run: &mut Run, container: &str, tool: &str) {
     let ad_hoc_instance_key = adhoc_key(run, container);
     run.apply(Command::ActivateAdHocActivities {
         ad_hoc_instance_key,
@@ -971,6 +1031,77 @@ fn a_container_never_completes_around_a_running_path() {
         .unwrap();
     run.apply(Command::ResolveIncident { incident_key });
     finish_late_b(run, "parked output mapping");
+}
+
+/// The agent ended its loop, but its container's completion is parked on an
+/// incident that is resolved while a late tool runs (#4785). The completion
+/// stays due, also across a replay or restart: the late tool's end completes
+/// the container, and the agent gets no further turn.
+#[test]
+fn a_late_tool_does_not_restart_an_agent_whose_parked_completion_was_retried() {
+    let agent = |extra: &str| {
+        format!(
+            r#"<bpmn:extensionElements><zeebe:taskDefinition type="agent" />{extra}</bpmn:extensionElements>"#
+        )
+    };
+    let collecting = |name: &str| {
+        agent(&format!(
+            r#"<zeebe:adHoc outputCollection="{name}" outputElement="=1" />"#
+        ))
+    };
+    let failing_output = agent(
+        r#"<zeebe:ioMapping><zeebe:output source="=assert(ok, ok != null)" target="x" /></zeebe:ioMapping>"#,
+    );
+    let inner = compensable_task("A") + &compensable_task("B");
+    for missing_collection in [false, true] {
+        // As in a local journal, or in a replicated partition after activation.
+        for replicated in [false, true] {
+            let case = format!("missing_collection={missing_collection}, replicated={replicated}");
+            let host = if missing_collection {
+                collecting("results")
+            } else {
+                failing_output.clone()
+            };
+            let mut run = Run::start(model("p", &host, &inner, ""));
+            if replicated {
+                run.engine.set_adhoc_completion_waits(false);
+                run.engine.set_capability_activation_envelope(vec![
+                    crate::ADHOC_COMPLETION_WAIT_CAPABILITY.into(),
+                ]);
+            }
+            let key = adhoc_key(&run, "host");
+            activate_tool(&mut run, "host", "A");
+            run.complete("A");
+            if missing_collection {
+                // The collected list stays under its old name.
+                migrate_host(&mut run, &collecting("renamed"), &inner, &["A-comp"]);
+            }
+            run.complete("agent");
+            let incidents = run.engine.instance(run.inst).unwrap().incidents.clone();
+            assert_eq!(incidents.len(), 1, "{case}: the completion is parked");
+            activate_tool(&mut run, "host", "B");
+            let (scope_key, name, value) = if missing_collection {
+                (key, "renamed", Value::List(Vec::new()))
+            } else {
+                (run.inst, "ok", Value::Int(1))
+            };
+            run.apply(Command::SetVariables {
+                scope_key,
+                variables: vars(&[(name, value)]),
+                local: true,
+            });
+            run.apply(Command::ResolveIncident {
+                incident_key: incidents[0],
+            });
+            assert!(run.open("next").is_empty(), "{case}: B still runs");
+            run.complete("B");
+            assert!(container_jobs(&run, key).is_empty(), "{case}: no agent job");
+            run.complete("next");
+            run.complete("undo-B");
+            run.complete("undo-A");
+            assert!(run.done(), "{case}");
+        }
+    }
 }
 
 #[test]
@@ -1095,6 +1226,12 @@ fn deployed_record(compensating: bool) -> serde_json::Value {
     };
     let def = model("p", &activating(r#"["a"]"#), &inner, "");
     assert_eq!(def.adhoc[0].compensation, compensating);
+    record_of(def)
+}
+
+/// The `ProcessDeployed` record of `def`.
+#[cfg(feature = "serde")]
+pub(super) fn record_of(def: ProcessDefinition) -> serde_json::Value {
     let events = Engine::new()
         .apply_command(Command::DeployProcess(def))
         .unwrap();

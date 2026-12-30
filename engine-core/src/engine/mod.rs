@@ -20,6 +20,7 @@ use crate::state::{self, Key, ProcessInstanceState, State};
 
 mod ack_outcome;
 mod adhoc;
+mod adhoc_completion;
 mod adhoc_tool_boundary;
 mod agent_behavior;
 mod agent_instance;
@@ -56,6 +57,7 @@ pub(crate) mod join_bookkeeping;
 pub(crate) mod join_guard;
 mod lifecycle;
 mod limits;
+pub(crate) mod listener_error;
 pub(crate) mod listener_order;
 mod listeners;
 mod memory;
@@ -86,7 +88,18 @@ mod timers_catch;
 #[cfg(any(test, kani))]
 mod token_flow;
 mod user_task;
-pub use adhoc::{adhoc_inner_instance_id, ADHOC_INNER_INSTANCE_ID_POSTFIX};
+/// The capability (#4906) under which element lifecycle records carry the
+/// instant they happened, the element instance's `startDate`/`endDate`. The
+/// previous release writes the records without it, so replicas would journal
+/// different events. A replicated partition activates it only through the
+/// generic one-way latch (#4237). A host no other binary replicates runs it
+/// without the latch ([`Engine::set_element_lifecycle_instants`]).
+pub const ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY: &str = "element-lifecycle-instants-v1";
+
+pub use adhoc::{
+    adhoc_inner_instance_id, ADHOC_CANCELLED_END_LISTENERS_CAPABILITY,
+    ADHOC_COMPLETION_WAIT_CAPABILITY, ADHOC_INNER_INSTANCE_ID_POSTFIX,
+};
 use api::job_activatable;
 pub use api::{ActivatedJob, ColdTopology, NoColdTopology};
 use call_activity::MAX_CALL_ACTIVITY_DEPTH;
@@ -99,6 +112,7 @@ use command::{
     MESSAGE_DEADLINE_MARKER, MESSAGE_KEY_MARKER, MESSAGE_REMAINING_TTL_MARKER,
     MESSAGE_RETRY_MISMATCH_FIELD, MESSAGE_RETRY_MISMATCH_MARKER,
 };
+pub use compensation_escalation::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY;
 use debug::Paused;
 pub use debug::{BreakCondition, DebugSession};
 use event_subprocess::sorted_referenced_vars;
@@ -114,6 +128,7 @@ pub use limits::{
     check_business_id, limit_error_message, BUSINESS_ID_MAX_CHARS, MAX_ERROR_MESSAGE_LEN,
     MAX_JOB_TYPE_LENGTH, MAX_MULTI_INSTANCE_CARDINALITY,
 };
+pub use listeners::LISTENER_JOB_ERROR_REJECTION_CAPABILITY;
 #[cfg(feature = "serde")]
 pub use memory::EngineSnapshot;
 pub use memory::{
@@ -162,6 +177,20 @@ impl StepDriver for RunToCompletion {
     fn after_step(&mut self, _events: &[Event]) -> Drive {
         Drive::Continue
     }
+}
+
+/// An instance end as the engine saw it (#4716): the outcome and the root
+/// variables the terminal instance drops from hot state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndedInstance {
+    pub instance_key: Key,
+    /// The instances that called it, nearest first, as far as they were
+    /// resident: deleting the history of any of them deletes this one's too.
+    pub ancestors: Vec<Key>,
+    /// `true` when it completed, `false` when it was terminated.
+    pub completed: bool,
+    /// `None` when the payload was spilled off heap at the end.
+    pub variables: Option<std::sync::Arc<BTreeMap<String, Value>>>,
 }
 
 /// An embeddable BPMN engine instance.
@@ -287,6 +316,14 @@ pub struct Engine {
     /// unchanged); set by the host from `NANOBPMN_LEAN_SNAPSHOT`. Not part of the
     /// snapshot — it is pure host-side bookkeeping and never affects determinism.
     track_dirty_vars: bool,
+    /// When `true`, every instance end records the root variables it is about
+    /// to drop in [`Engine::ended_vars`] (#4716), so a host that keeps no read
+    /// model of this partition can still answer an awaited completion. Pure
+    /// host-side bookkeeping: never in a snapshot, never affects determinism.
+    track_ended_vars: bool,
+    /// Instances ended since the last
+    /// [`take_ended_vars`](Engine::take_ended_vars).
+    ended_vars: Vec<EndedInstance>,
     /// Resumable scan position for [`Engine::retire_below`] (#1908): the next
     /// key to examine, so each call examines a bounded window of the resident
     /// backlog and successive calls sweep all of it. Host-side bookkeeping
@@ -542,12 +579,43 @@ pub struct Engine {
     /// replicated host turns it off, so its replicas switch only on the
     /// generic latch. Host-set, never persisted.
     scope_teardown_stage_cleanup: bool,
+    /// Whether every ad-hoc container waits for its running tools before it
+    /// completes (#4779) although the partition did not activate
+    /// [`ADHOC_COMPLETION_WAIT_CAPABILITY`]. On by default; a replicated host
+    /// turns it off, so its replicas switch only on the generic latch.
+    /// Host-set, never persisted.
+    adhoc_completion_waits: bool,
     /// Whether a modification releases the ad-hoc tools it terminates (#4761)
     /// although the partition did not activate
     /// [`ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY`]. On by default; a
     /// replicated host turns it off, so its replicas switch only on the
     /// generic latch. Host-set, never persisted.
     adhoc_terminated_tool_release: bool,
+    /// Whether a compensation throw without an `activityRef` in an event
+    /// sub-process also compensates the enclosing scope (#4798) although the
+    /// partition did not activate
+    /// [`EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    event_subprocess_enclosing_compensation: bool,
+    /// Whether a BPMN error thrown from a listener job is rejected (#4839)
+    /// although the partition did not activate
+    /// [`LISTENER_JOB_ERROR_REJECTION_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    listener_job_error_rejection: bool,
+    /// Whether an ad-hoc container that cancels its remaining instances runs
+    /// its `end` listeners (#4853) although the partition did not activate
+    /// [`ADHOC_CANCELLED_END_LISTENERS_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    adhoc_cancelled_end_listeners: bool,
+    /// Whether element lifecycle records carry their instant (#4906) although
+    /// the partition did not activate
+    /// [`ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY`]. On by default; a replicated
+    /// host turns it off, so its replicas switch only on the generic latch.
+    /// Host-set, never persisted.
+    element_lifecycle_instants: bool,
     /// Whether a byte-bounded broadcast may stage an oversized signal
     /// recipient's output across commands (#3611) instead of delivering it
     /// whole in one command (the previous release's emission). On by
@@ -617,6 +685,10 @@ pub struct Engine {
     /// identically on every replica. `true` unless a Raft entry says
     /// otherwise; host-set per command, never persisted.
     usage_assigned_at: bool,
+    /// Whether jobs resolve their priority as Camunda does before the
+    /// partition's activation latch is recorded (#4663). `true` unless the
+    /// Raft apply loop says otherwise; never persisted.
+    camunda_job_priority: bool,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.
@@ -776,8 +848,20 @@ enum Step {
         event_type: crate::model::ListenerEventType,
         scope: Key,
     },
+    /// Create the job of execution listener `index` again, after the incident
+    /// of a BPMN error thrown from it was resolved (#4839). See
+    /// [`Engine::mint_execution_listener_job`].
+    MintExecutionListenerJob {
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: String,
+        event_type: crate::model::ListenerEventType,
+        index: usize,
+        scope: Key,
+    },
     /// Re-mint the listener job of a user task's task-listener chain whose
-    /// `type` / `retries` expression raised an incident (#1398).
+    /// `type` / `retries` expression raised an incident (#1398), or which
+    /// threw a BPMN error (#4839).
     MintTaskListenerJob {
         instance_key: Key,
         element_instance_key: Key,
@@ -1182,6 +1266,14 @@ pub enum EngineError {
     /// `CompleteJob`/`FailJob` referenced a job that has never been activated. A
     /// job must be activated at least once before it can be completed or failed.
     JobNotActivated { job_key: Key },
+    /// `ThrowJobError` addressed a listener job, which cannot throw a BPMN
+    /// error (#4839; 409, INVALID_STATE). `job_kind` is Camunda's name of it.
+    JobKindCannotThrowError {
+        job_key: Key,
+        job_kind: &'static str,
+        job_type: String,
+        instance_key: Key,
+    },
     /// `CompleteJob` tried to assign a business id to a child (call-activity)
     /// process instance; only root instances accept one (409, INVALID_STATE).
     BusinessIdOnChildInstance { instance_key: Key },
@@ -1813,6 +1905,15 @@ impl std::fmt::Display for EngineError {
                     "job {job_key} must be activated before it can be completed or failed"
                 )
             }
+            EngineError::JobKindCannotThrowError {
+                job_key,
+                job_kind,
+                job_type,
+                instance_key,
+            } => write!(
+                f,
+                "Cannot throw BPMN error from {job_kind} job with key '{job_key}', type '{job_type}' and processInstanceKey '{instance_key}'"
+            ),
             EngineError::BusinessIdOnChildInstance { instance_key } => write!(
                 f,
                 "cannot assign a business id to process instance {instance_key}: it is a child process instance; a business id can only be assigned to root process instances"
@@ -2274,6 +2375,7 @@ impl EngineError {
             | EngineError::AgentHistoryInvalid { .. }
             | EngineError::StagedInstallTooLarge { .. }
             | EngineError::JobNotActivated { .. }
+            | EngineError::JobKindCannotThrowError { .. }
             | EngineError::BusinessIdOnChildInstance { .. }
             | EngineError::BusinessIdInvalid { .. }
             | EngineError::ValueTooDeep { .. }

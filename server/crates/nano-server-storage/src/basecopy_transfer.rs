@@ -36,7 +36,7 @@ use crate::basecopy::{
     ManifestFile, RECOVERING_NAME, persisted, read_own_file, recover_base_copy,
     require_single_partition, startup_check, verify_base_copy,
 };
-use crate::durable_fs::sync_dir;
+use crate::durable_fs::{sync_dir, sync_dir_proven};
 use crate::seglog::SegRecovery;
 
 /// The pull's own record of the manifest it is pulling (removed on success).
@@ -653,11 +653,32 @@ pub fn finish_recovery(dest: &Path) -> io::Result<()> {
 }
 
 /// Replaces the file `name` in `dir` atomically and durably, through
-/// `<name>.tmp`. After an error the new content may be visible or not. The
-/// directory sync that makes the rename durable is Unix only: elsewhere a
-/// directory cannot be opened as a file.
+/// `<name>.tmp`. After an error the new content may be visible or not. On a
+/// Windows filesystem other than NTFS the rename may not be durable (see
+/// [`sync_dir`]): use [`write_atomic_proven`] where that is not enough.
 pub fn write_atomic(dir: &Path, name: &str, raw: &[u8]) -> io::Result<()> {
     write_atomic_with(dir, name, raw, || Ok(()))
+}
+
+/// [`write_atomic`], failing on a filesystem not known to make the rename
+/// durable. For state that a Raft acknowledgement promises, such as a vote.
+pub fn write_atomic_proven(dir: &Path, name: &str, raw: &[u8]) -> io::Result<()> {
+    replace(dir, name, raw)?;
+    sync_dir_proven(dir)
+}
+
+/// Writes `<name>.tmp` and renames it to `name`. The rename is not durable yet.
+fn replace(dir: &Path, name: &str, raw: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(raw)?;
+        crate::durable_fs::sync_file(&f)?;
+    }
+    let path = dir.join(name);
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::marker_files::faults::check(&path, crate::marker_files::faults::Op::Rename)?;
+    fs::rename(&tmp, path)
 }
 
 /// [`write_atomic`]; `renamed` runs when the new file is visible but its name
@@ -668,13 +689,7 @@ pub(crate) fn write_atomic_with(
     raw: &[u8],
     renamed: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let tmp = dir.join(format!("{name}.tmp"));
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(raw)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, dir.join(name))?;
+    replace(dir, name, raw)?;
     renamed()?;
     sync_dir(dir)
 }

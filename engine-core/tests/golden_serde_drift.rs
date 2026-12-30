@@ -1305,6 +1305,14 @@ fn build_event_witnesses() -> Vec<Event> {
             instance_key: 122,
             canceled_at: 1_700_000_000_042,
         },
+        // The #4779 deferred completion of an ad-hoc container a running tool
+        // keeps open, or (#4853) one that cancelled its remaining instances
+        // and runs its `end` listeners. The executed corpus never defers one.
+        Event::AdHocCompletionDeferred {
+            instance_key: 126,
+            container_key: 127,
+            cancelled: true,
+        },
         // The #1555 event sub-process held payload (a correlated payload
         // parked until the container's start event activates).
         Event::EventSubProcessPayloadHeld {
@@ -1558,6 +1566,11 @@ fn build_event_witnesses() -> Vec<Event> {
             instance_key: 23,
             generation: 2,
         },
+        // #4717 interrupted ad-hoc container (additive variant).
+        Event::AdHocInterrupted {
+            instance_key: 23,
+            container_key: 24,
+        },
         // #1949 activation latch record (additive variant).
         // The #2700 caller attribution: a command's lead record. One
         // witness with every claim set, so each member's wire name is pinned.
@@ -1729,6 +1742,13 @@ fn build_event_witnesses() -> Vec<Event> {
         },
         // #3558: the forced-teardown replay fence, written only by a chunked
         // forced teardown the executed corpus never exceeds the cap for.
+        // #4663: the executed corpus never updates a job's priority.
+        Event::JobPriorityUpdated {
+            job_key: 47,
+            instance_key: 41,
+            priority: -7,
+            operation_reference: Some(9),
+        },
         Event::FanoutTeardownForced {
             partition: 0,
             key: 41,
@@ -1764,6 +1784,7 @@ fn build_event_witnesses() -> Vec<Event> {
             element_id: "m1".to_string(),
             scope: 0,
             race: Some(2),
+            started_at: 0,
         },
         Event::EventGatewaySubscriptionsOpened {
             instance_key: 1,

@@ -744,7 +744,7 @@ pub enum ElementKind {
     },
     /// A service task. On activation it creates a job of `job_type` and the token
     /// rests until the job is completed. `priority` is the *raw* (un-evaluated)
-    /// job-priority expression declared via `zeebe:priorityDefinition` (a literal
+    /// job-priority expression declared via `zeebe:jobPriorityDefinition` (a literal
     /// or a FEEL expression); it is resolved against the instance variables when
     /// the job is created and controls activation order (higher first). `None`
     /// means no declaration, which resolves to the default priority.
@@ -1674,7 +1674,17 @@ pub enum AdHocImplementationType {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AdHocToolKind {
     /// A job-based task; `job_type` is its resolved `zeebe:taskDefinition` type.
-    ServiceTask { job_type: String },
+    /// `priority` is its job-priority expression, if any (#4663): the element
+    /// is pruned, so the catalog must carry it. An older peer would drop it, so
+    /// it requires [`crate::model_capability::JOB_PRIORITY_CAPABILITY`].
+    ServiceTask {
+        job_type: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        priority: Option<String>,
+    },
     /// A native user task (human-in-the-loop tool). Carries the tool's
     /// `zeebe:assignmentDefinition`/`taskSchedule`/`priorityDefinition`
     /// expressions so activating it can create a real user task even though the
@@ -1796,11 +1806,8 @@ pub struct AdHocTool {
 /// `zeebe:adHoc` wiring, so the Camunda agentic contract (ADR 0023:
 /// activate-element execution) is honoured without re-parsing.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(
-    feature = "serde",
-    serde(from = "adhoc_wire::Def", into = "adhoc_wire::Def")
-)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "adhoc_wire::Def"))]
 pub struct AdHocSubProcessDef {
     /// Id of the `adHocSubProcess` element these tools belong to.
     pub container_id: ElementId,
@@ -1836,10 +1843,35 @@ pub struct AdHocSubProcessDef {
     /// persisted before the field existed keeps its behaviour. Persisted
     /// inside `impl_type`, where a release that would ignore it refuses the
     /// definition instead (#4730, `adhoc_wire`).
+    ///
+    /// The container is serialized only as part of its [`ProcessDefinition`]:
+    /// whether it needs the other fences depends on the element graph (#4814).
     pub compensation: bool,
+    /// The `end` execution listeners of a *nested* container (#4862), in
+    /// declaration order. Such a container is pruned from the element graph, so
+    /// its listeners live here. Empty for a container in the graph, whose
+    /// listeners are on its [`Element`].
+    pub end_listeners: Vec<ExecutionListener>,
 }
 
-/// The persisted form of [`AdHocSubProcessDef`] (#4730).
+impl AdHocSubProcessDef {
+    /// Whether a tool declares a job priority (#4663), a field an older binary
+    /// silently drops: the single derivation behind the `job-priority-v1`
+    /// model capability and the fence in the stored form.
+    pub(crate) fn has_prioritized_tool(&self) -> bool {
+        self.tools.iter().any(|t| {
+            matches!(
+                t.kind,
+                AdHocToolKind::ServiceTask {
+                    priority: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+}
+
+/// The persisted form of [`AdHocSubProcessDef`] (#4730, #4814, #4663, #4717).
 ///
 /// A release that predates in-container compensation ignores an unknown
 /// field, so a plain `compensation: true` would let a downgraded binary reload
@@ -1848,20 +1880,44 @@ pub struct AdHocSubProcessDef {
 /// decodes and none extends: such a binary refuses the record with an
 /// unknown-variant error. The fence is part of the definition, so it holds in
 /// every store that carries one (journal, Raft log, snapshot, staged install)
-/// and no writer can forget it. A container without compensation keeps the
-/// previous form byte for byte.
+/// and no writer can forget it.
+///
+/// A nested container with an embedded sub-process tool (#4729) is fenced the
+/// same way: such a binary decodes the shape but takes the tool's flow scope
+/// to be the outer container. That shape has no flag. Its fence is derived
+/// while writing from the predicate behind the `adhoc-nested-subprocess-v1`
+/// capability, and only unwrapped while reading. A tool that declares a job
+/// priority (#4663), which such a binary would drop, and an event sub-process
+/// directly inside the container (#4717), which it would never arm, fence the
+/// container in the same derived way. So do the `end` listeners of a nested
+/// container (#4862), which such a binary would never run. A container that
+/// needs no fence keeps the previous form byte for byte.
 #[cfg(feature = "serde")]
 mod adhoc_wire {
+    use std::collections::BTreeSet;
+
     use super::{
         AdHocImplementationType, AdHocInnerFlow, AdHocSubProcessDef, AdHocTool, ElementId,
+        ExecutionListener, ProcessDefinition,
     };
 
     #[derive(serde::Serialize, serde::Deserialize)]
     pub enum ImplType {
         JobWorker,
         BpmnTask,
-        /// The container takes part in compensation.
-        Compensating(AdHocImplementationType),
+        /// The container takes part in compensation (#4730).
+        Compensating(Box<ImplType>),
+        /// The container is nested and has an embedded sub-process tool
+        /// (#4814). Inside `Compensating` when both apply.
+        NestedSubProcessTool(Box<ImplType>),
+        /// A tool declares a job priority (#4663). Inside the two above.
+        PrioritizedTool(Box<ImplType>),
+        /// The container is nested and has `end` listeners (#4862). Inside the
+        /// three above.
+        NestedEndListeners(Box<ImplType>),
+        /// An event sub-process sits directly in the container (#4717).
+        /// Innermost when another fence applies too.
+        EventSubProcessHost(Box<ImplType>),
     }
 
     impl Default for ImplType {
@@ -1875,6 +1931,20 @@ mod adhoc_wire {
             match impl_type {
                 AdHocImplementationType::JobWorker => Self::JobWorker,
                 AdHocImplementationType::BpmnTask => Self::BpmnTask,
+            }
+        }
+
+        /// The implementation type inside the fences, and whether one of them
+        /// is `Compensating`.
+        fn unfence(self) -> (AdHocImplementationType, bool) {
+            match self {
+                Self::JobWorker => (AdHocImplementationType::JobWorker, false),
+                Self::BpmnTask => (AdHocImplementationType::BpmnTask, false),
+                Self::Compensating(inner) => (inner.unfence().0, true),
+                Self::NestedSubProcessTool(inner)
+                | Self::PrioritizedTool(inner)
+                | Self::NestedEndListeners(inner)
+                | Self::EventSubProcessHost(inner) => inner.unfence(),
             }
         }
     }
@@ -1902,10 +1972,37 @@ mod adhoc_wire {
         /// read, so such a definition keeps compensating, but never written.
         #[serde(default, skip_serializing)]
         pub compensation: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub end_listeners: Vec<ExecutionListener>,
     }
 
-    impl From<AdHocSubProcessDef> for Def {
-        fn from(def: AdHocSubProcessDef) -> Self {
+    /// The persisted form of `process`'s containers.
+    pub fn containers(process: &ProcessDefinition) -> Vec<Def> {
+        if process.adhoc.is_empty() {
+            return Vec::new();
+        }
+        // Collected once: every write of the definition passes here.
+        let hosts: BTreeSet<&str> = process.event_subprocess_hosts().collect();
+        process
+            .adhoc
+            .iter()
+            .map(|c| {
+                Def::new(
+                    c.clone(),
+                    process.has_nested_subprocess_tool(c),
+                    hosts.contains(c.container_id.as_str()),
+                )
+            })
+            .collect()
+    }
+
+    impl Def {
+        fn new(
+            def: AdHocSubProcessDef,
+            nested_subprocess_tool: bool,
+            hosts_event_subprocess: bool,
+        ) -> Self {
+            let prioritized_tool = def.has_prioritized_tool();
             let AdHocSubProcessDef {
                 container_id,
                 impl_type,
@@ -1917,12 +2014,24 @@ mod adhoc_wire {
                 tools,
                 inner_flows,
                 compensation,
+                end_listeners,
             } = def;
-            let impl_type = if compensation {
-                ImplType::Compensating(impl_type)
-            } else {
-                ImplType::plain(impl_type)
-            };
+            let mut impl_type = ImplType::plain(impl_type);
+            if hosts_event_subprocess {
+                impl_type = ImplType::EventSubProcessHost(Box::new(impl_type));
+            }
+            if !end_listeners.is_empty() {
+                impl_type = ImplType::NestedEndListeners(Box::new(impl_type));
+            }
+            if prioritized_tool {
+                impl_type = ImplType::PrioritizedTool(Box::new(impl_type));
+            }
+            if nested_subprocess_tool {
+                impl_type = ImplType::NestedSubProcessTool(Box::new(impl_type));
+            }
+            if compensation {
+                impl_type = ImplType::Compensating(Box::new(impl_type));
+            }
             Self {
                 container_id,
                 impl_type,
@@ -1934,6 +2043,7 @@ mod adhoc_wire {
                 tools,
                 inner_flows,
                 compensation,
+                end_listeners,
             }
         }
     }
@@ -1951,12 +2061,10 @@ mod adhoc_wire {
                 tools,
                 inner_flows,
                 compensation,
+                end_listeners,
             } = def;
-            let (impl_type, compensation) = match impl_type {
-                ImplType::JobWorker => (AdHocImplementationType::JobWorker, compensation),
-                ImplType::BpmnTask => (AdHocImplementationType::BpmnTask, compensation),
-                ImplType::Compensating(inner) => (inner, true),
-            };
+            let (impl_type, fenced) = impl_type.unfence();
+            let compensation = compensation || fenced;
             Self {
                 container_id,
                 impl_type,
@@ -1968,6 +2076,7 @@ mod adhoc_wire {
                 tools,
                 inner_flows,
                 compensation,
+                end_listeners,
             }
         }
     }
@@ -2114,7 +2223,7 @@ impl TaskListenerJobResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub struct ProcessDefinition {
     pub id: String,
     /// The process's BPMN `name` attribute (the modeller's human-readable
@@ -2150,6 +2259,34 @@ pub struct ProcessDefinition {
     /// absent for definitions written before start forms were parsed.
     #[cfg_attr(feature = "serde", serde(default))]
     pub start_form_id: Option<String>,
+}
+
+/// As derived, except that the ad-hoc containers are written in their fenced
+/// form, which depends on `elements` ([`adhoc_wire`], #4814).
+#[cfg(feature = "serde")]
+impl serde::Serialize for ProcessDefinition {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // Exhaustive: a new field does not compile until it is written here.
+        let Self {
+            id,
+            name,
+            elements,
+            start_event,
+            xml,
+            adhoc: _,
+            start_form_id,
+        } = self;
+        let mut out = serializer.serialize_struct("ProcessDefinition", 7)?;
+        out.serialize_field("id", id)?;
+        out.serialize_field("name", name)?;
+        out.serialize_field("elements", elements)?;
+        out.serialize_field("start_event", start_event)?;
+        out.serialize_field("xml", xml)?;
+        out.serialize_field("adhoc", &adhoc_wire::containers(self))?;
+        out.serialize_field("start_form_id", start_form_id)?;
+        out.end()
+    }
 }
 
 /// The zeebe:property key carrying a process's MCP tool name (Camunda 8.10 MCP
@@ -2215,6 +2352,19 @@ impl ProcessDefinition {
                 .iter()
                 .any(|tool| matches!(tool.kind, AdHocToolKind::ScriptTask { .. }))
         })
+    }
+
+    /// Whether `container`, one of [`Self::adhoc`], is nested in another ad-hoc
+    /// container and has an embedded sub-process tool (#4729): the single
+    /// derivation behind the `adhoc-nested-subprocess-v1` capability and the
+    /// fence in the stored form (#4814).
+    pub(crate) fn has_nested_subprocess_tool(&self, container: &AdHocSubProcessDef) -> bool {
+        // A nested container is pruned from the graph and lives in the catalog only.
+        !self.elements.contains_key(&container.container_id)
+            && container
+                .tools
+                .iter()
+                .any(|t| matches!(t.kind, AdHocToolKind::SubProcess { .. }))
     }
 
     /// Whether this definition holds an [`ElementKind::ReceiveTask`] (#2751).
@@ -2291,6 +2441,22 @@ impl ProcessDefinition {
             .collect();
         matched.sort_by(|a, b| a.0.cmp(b.0));
         matched.into_iter()
+    }
+
+    /// The scope each event sub-process sits directly in; none for one at the
+    /// process level.
+    fn event_subprocess_hosts(&self) -> impl Iterator<Item = &str> {
+        self.elements
+            .values()
+            .filter(|e| matches!(e.kind, ElementKind::EventSubProcess { .. }))
+            .filter_map(|e| e.parent.as_deref())
+    }
+
+    /// Whether an event sub-process sits directly in `scope`. For an ad-hoc
+    /// container this is what needs the `adhoc-event-subprocess-v1` capability
+    /// and the fence in the stored form (#4717).
+    pub fn hosts_event_subprocess(&self, scope: &str) -> bool {
+        self.event_subprocess_hosts().any(|host| host == scope)
     }
 
     /// Upgrades the historical agent-only model shape without changing event
@@ -3686,7 +3852,11 @@ impl ProcessBuilder {
 
         // Apply sub-process containment.
         for (child, parent) in &self.parents {
-            if !elements.contains_key(parent) {
+            // A nested ad-hoc container lives only in the tool catalog of the
+            // container around it; what stays in the graph below it (an event
+            // sub-process, #4717) still names it as its scope.
+            let is_container = || self.adhoc.iter().any(|d| d.container_id == *parent);
+            if !elements.contains_key(parent) && !is_container() {
                 return Err(BuildError::UnknownParent {
                     child: child.clone(),
                     parent: parent.clone(),

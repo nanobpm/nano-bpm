@@ -490,6 +490,9 @@ pub fn falcon_engine_checked(frame: &ClientFrame) -> bool {
         | F::AwaitPendingOpens { .. }
         | F::ConfirmLeaderQuorum { .. }
         | F::RaftReadIndex { .. }
+        | F::ReplicaLineage { .. }
+        | F::ReplicaStatus { .. }
+        | F::LayoutGroup { .. }
         | F::Raft { .. }
         | F::LeaseDigest { .. }
         | F::RetirementDigest { .. }
@@ -510,6 +513,7 @@ pub fn falcon_engine_checked(frame: &ClientFrame) -> bool {
         | F::PromotionLineages { .. }
         | F::ApplyIdentityCommand { .. }
         | F::ApplyResourceDeletion { .. }
+        | F::HistoryExchange { .. }
         | F::ApplyResourceDeletionFence { .. } => false,
     }
 }
@@ -586,6 +590,9 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::AwaitPendingOpens { .. }
         | F::ConfirmLeaderQuorum { .. }
         | F::RaftReadIndex { .. }
+        | F::ReplicaLineage { .. }
+        | F::ReplicaStatus { .. }
+        | F::LayoutGroup { .. }
         | F::Raft { .. }
         | F::LeaseDigest { .. }
         | F::RetirementDigest { .. }
@@ -606,6 +613,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::PromotionLineages { .. }
         | F::ApplyIdentityCommand { .. }
         | F::ApplyResourceDeletion { .. }
+        | F::HistoryExchange { .. }
         | F::ApplyResourceDeletionFence { .. } => (Action::ClusterPeer, R::System),
     };
     (action, Resource::of(kind))

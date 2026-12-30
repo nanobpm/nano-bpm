@@ -1119,7 +1119,7 @@ fn an_oversized_recipient_teardown_is_split_across_commands() {
         let mut terminated: Vec<Key> = log
             .iter()
             .filter_map(|e| match e {
-                Event::ProcessInstanceTerminated { instance_key } => Some(*instance_key),
+                Event::ProcessInstanceTerminated { instance_key, .. } => Some(*instance_key),
                 _ => None,
             })
             .collect();
@@ -1485,7 +1485,10 @@ fn agent_cleanup_sizing_covers_the_completed_form() {
     let (instance_key, agent) = active_agent_instance(&mut engine);
     assert_eq!(agent.completed_at, 0);
     engine.now = u64::MAX / 2;
-    let terminated = Event::ProcessInstanceTerminated { instance_key };
+    let terminated = Event::ProcessInstanceTerminated {
+        instance_key,
+        terminated_at: 0,
+    };
     let sized = engine.emission_bytes(&terminated);
     let mut log = Vec::new();
     engine.emit(&mut log, terminated);
@@ -1515,8 +1518,10 @@ fn forced_cancel_finalization_is_byte_bounded() {
     let finalization = engine.emission_bytes(&Event::FanoutContinuationCleared {
         partition: engine.partition_id,
         key: instance_key,
-    }) + engine
-        .emission_bytes(&Event::ProcessInstanceTerminated { instance_key });
+    }) + engine.emission_bytes(&Event::ProcessInstanceTerminated {
+        instance_key,
+        terminated_at: 0,
+    });
     // Each part fits a chunk alone; both together do not.
     let budget = discard.max(finalization);
     engine.set_fanout_byte_budget(budget);
@@ -1906,6 +1911,112 @@ fn a_chunked_scope_teardown_terminates_parents_before_children() {
             );
         }
         assert!(nested >= WIDE, "{shape}: the nesting was exercised");
+    }
+}
+
+/// A wall-clock-sized command instant (#4906): thirteen digits on each record.
+const CLOCK: u64 = 1_790_000_000_000;
+
+/// [`drive_rounds`] with every command stamped at [`CLOCK`].
+fn drive_rounds_at_clock(
+    engine: &mut Engine,
+    variables: &BTreeMap<String, Value>,
+) -> Vec<Vec<Event>> {
+    let mut commands = vec![engine
+        .apply_command_at(broadcast(variables), CLOCK)
+        .unwrap()];
+    loop {
+        let keys = engine.pending_fanout_keys();
+        if keys.is_empty() {
+            return commands;
+        }
+        for key in keys {
+            commands.push(
+                engine
+                    .apply_command_at(Command::ContinueFanout { key }, CLOCK)
+                    .unwrap(),
+            );
+        }
+        assert!(commands.len() < 1_000, "the chain terminates");
+    }
+}
+
+/// Red/green for #4906 (PR #4958 review): the instants `emit` stamps on the
+/// lifecycle records count against a scope teardown's byte budget. Sweeps the
+/// budget across more than one member's teardown, so some value sits right at
+/// the edge where the unstamped records fit and the stamped ones do not.
+#[test]
+fn lifecycle_instants_count_against_the_scope_teardown_budget() {
+    for (shape, def) in [
+        ("boundary", wide_scope(true, false)),
+        ("event sub-process", wide_scope(false, false)),
+    ] {
+        for budget in (8 * 1024..9 * 1024).step_by(8) {
+            let (engine, commands, _) =
+                drive_teardown_with(&def, 1, budget, 4, true, drive_rounds_at_clock);
+            for out in &commands {
+                let bytes = bytes_without_continuation(out);
+                assert!(
+                    bytes <= budget,
+                    "{shape}: a command emitted {bytes} > budget {budget}"
+                );
+            }
+            assert!(engine.state().pending_fanouts.is_empty(), "{shape}");
+        }
+    }
+}
+
+/// #4906 (PR #4958 review): both scope-teardown planners size what `emit`
+/// journals once the lifecycle instants are recorded. Until a replicated
+/// partition activates them they keep the previous release's sizing of the
+/// raw records: it decides where a chunk ends, so replicas on both releases
+/// must agree on it.
+#[test]
+fn scope_teardown_sizing_switches_with_the_lifecycle_instants_latch() {
+    let def = ProcessBuilder::new("p")
+        .start_event("start")
+        .service_task("work", "work")
+        .end_event("end")
+        .connect("start", "work")
+        .connect("work", "end")
+        .build()
+        .unwrap();
+    for (host, latched) in [(false, false), (false, true), (true, false)] {
+        let mut engine = Engine::new();
+        engine.set_element_lifecycle_instants(host);
+        if latched {
+            engine
+                .state
+                .activated_capabilities
+                .insert(crate::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY.into());
+        }
+        engine
+            .apply_command_at(Command::DeployProcess(def.clone()), CLOCK)
+            .unwrap();
+        engine
+            .apply_command_at(Command::create_instance("p"), CLOCK)
+            .unwrap();
+        // A durably activated job carries a terminal deadline, which `emit` adds too.
+        let job = engine
+            .activate_jobs_with_options("work", "w", 1, 1_000, CLOCK, lease_options())
+            .remove(0);
+        let members = [job.element_instance_key];
+        let raw = engine.element_teardown_events(job.instance_key, &members, None);
+        let whole = engine.scope_members_teardown_bytes(job.instance_key, &members);
+        let prefix = engine.scope_teardown_prefix(job.instance_key, &members, false);
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0].0, whole, "both planners size alike");
+        let mut log = Vec::new();
+        for event in raw.clone() {
+            engine.emit(&mut log, event);
+        }
+        assert!(journal_bytes(&raw) < journal_bytes(&log));
+        let expected = if host || latched { &log } else { &raw };
+        assert_eq!(
+            whole,
+            journal_bytes(expected),
+            "host={host} latched={latched}"
+        );
     }
 }
 
@@ -3513,5 +3624,391 @@ fn a_gate_closed_mid_teardown_still_clears_the_teardown_before_delivery() {
         );
         let replayed = Engine::replay(log.iter().cloned());
         assert_eq!(replayed.state().instances, engine.state().instances);
+    }
+}
+
+/// #4058: `n` parallel multi-instance sub-processes in `outer`, each parking
+/// a user task, torn down by an interrupting signal.
+fn wide_multi_instance_scope(boundary: bool) -> ProcessDefinition {
+    let b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .sub_process("outer", "outer_start")
+        .start_event("outer_start")
+        .sub_process("each", "s_start")
+        .start_event("s_start")
+        .user_task("work")
+        .end_event("s_end")
+        .end_event("outer_end")
+        .end_event("end")
+        .contained_in("outer_start", "outer")
+        .contained_in("each", "outer")
+        .contained_in("outer_end", "outer")
+        .contained_in("s_start", "each")
+        .contained_in("work", "each")
+        .contained_in("s_end", "each")
+        .connect("start", "outer")
+        .connect("outer", "end")
+        .connect("outer_start", "each")
+        .connect("each", "outer_end")
+        .connect("s_start", "work")
+        .connect("work", "s_end")
+        .with_multi_instance(
+            "each",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: None,
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        );
+    if boundary {
+        b.end_event("after")
+            .signal_boundary_event("sig", "outer", "all-clear")
+            .connect("sig", "after")
+    } else {
+        b.event_sub_process(
+            "esp",
+            "esp_start",
+            crate::model::EventSubProcessTrigger::Signal {
+                signal_name: "all-clear".into(),
+            },
+            true,
+        )
+        .start_event("esp_start")
+        .end_event("esp_end")
+        .connect("esp_start", "esp_end")
+        .contained_in("esp_start", "esp")
+        .contained_in("esp_end", "esp")
+    }
+    .build()
+    .unwrap()
+}
+
+/// Red/green for #4058: every command of a wide scope's teardown reads the
+/// scope tree a constant number of times, whether the teardown is staged
+/// over many chunks or fits one command. Before, each container rescanned
+/// every member, and each leaf of a boundary's chunk re-enumerated the
+/// whole scope, on the partition's apply thread.
+#[test]
+fn a_wide_teardown_reads_the_scope_a_constant_number_of_times_per_command() {
+    use crate::engine::flow_scope::SCOPE_ENTRIES_READ;
+    const N: usize = 300;
+    /// Reads per scope entry one command may make.
+    const PASSES: usize = 16;
+    for boundary in [true, false] {
+        for (budget, staged) in [
+            (8 * 1024, true),
+            (48 * 1024, true),
+            (64 * 1024 * 1024, false),
+        ] {
+            let mut engine = Engine::new();
+            engine.set_fanout_byte_budget(budget);
+            engine.set_fanout_teardown_continuations(true);
+            engine
+                .apply_command(Command::DeployProcess(wide_multi_instance_scope(boundary)))
+                .unwrap();
+            let items = (0..N as i64).map(Value::Int).collect();
+            engine
+                .apply_command(Command::create_instance_with(
+                    "await-signal",
+                    BTreeMap::from([("items".to_string(), Value::List(items))]),
+                ))
+                .unwrap();
+            // The outer scope, the loop body, and a container and a task each.
+            let entries = 2 * N + 2;
+            let mut pending = vec![broadcast(&BTreeMap::new())];
+            let (mut commands, mut canceled, mut worst) = (0usize, 0usize, 0usize);
+            while !pending.is_empty() {
+                for command in std::mem::take(&mut pending) {
+                    SCOPE_ENTRIES_READ.with(|c| c.set(0));
+                    let out = engine.apply_command(command).unwrap();
+                    worst = worst.max(SCOPE_ENTRIES_READ.with(std::cell::Cell::get));
+                    commands += 1;
+                    canceled += out
+                        .iter()
+                        .filter(|e| matches!(e, Event::UserTaskCanceled { .. }))
+                        .count();
+                }
+                assert!(commands < 2_000, "the chain terminates");
+                pending.extend(
+                    engine
+                        .pending_fanout_keys()
+                        .into_iter()
+                        .map(|key| Command::ContinueFanout { key }),
+                );
+            }
+            assert_eq!(canceled, N);
+            assert_eq!(commands > 1, staged, "{commands} commands");
+            assert!(
+                worst <= PASSES * entries,
+                "boundary {boundary}, budget {budget}: one command read {worst} scope \
+                 entries of a {entries}-entry scope"
+            );
+        }
+    }
+}
+
+/// #4058 review: a chunk does not list the scope's innermost members when
+/// that list cannot matter. A retry on a suspended instance with no spent
+/// stage only resolves the scope, and with incremental stage cleanup off an
+/// announcement-only chunk skips the pass the cleanup check needs.
+#[test]
+fn a_chunk_that_terminates_nothing_does_not_list_the_leaves() {
+    use crate::engine::flow_scope::SCOPE_ENTRIES_READ;
+    const N: usize = 300;
+    let reads = |engine: &mut Engine, command: Command| {
+        SCOPE_ENTRIES_READ.with(|c| c.set(0));
+        let out = engine.apply_command(command).unwrap();
+        (out, SCOPE_ENTRIES_READ.with(std::cell::Cell::get))
+    };
+    // A teardown with containers left to announce, and its record's key.
+    let pending_teardown = |boundary: bool, cleanup: bool| {
+        let mut engine = Engine::new();
+        engine.set_fanout_byte_budget(8 * 1024);
+        engine.set_fanout_teardown_continuations(true);
+        engine.set_scope_teardown_stages(true);
+        engine.set_scope_teardown_stage_cleanup(cleanup);
+        engine
+            .apply_command(Command::DeployProcess(wide_multi_instance_scope(boundary)))
+            .unwrap();
+        let items = (0..N as i64).map(Value::Int).collect();
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::from([("items".to_string(), Value::List(items))]),
+            ))
+            .unwrap();
+        engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
+        let key = engine
+            .state()
+            .pending_fanouts
+            .iter()
+            .find_map(|(k, c)| {
+                matches!(c, crate::state::FanoutContinuation::ScopeTeardown {
+                    subscription_key, ..
+                } if k == subscription_key)
+                .then_some(*k)
+            })
+            .expect("the teardown is pending");
+        (engine, key)
+    };
+    for boundary in [true, false] {
+        for cleanup in [true, false] {
+            let (mut engine, key) = pending_teardown(boundary, cleanup);
+            assert!(!engine.has_spent_stages(key));
+            let instance_key = *engine.state().instances.keys().next().unwrap();
+            engine
+                .apply_command(Command::SuspendInstance { instance_key })
+                .unwrap();
+            SCOPE_ENTRIES_READ.with(|c| c.set(0));
+            let members = engine.signal_recipient_scope(key).unwrap().2.len();
+            let resolve = SCOPE_ENTRIES_READ.with(std::cell::Cell::get);
+            assert!(
+                resolve > 0,
+                "boundary {boundary}: the scope read is counted"
+            );
+            let (out, read) = reads(&mut engine, Command::ContinueFanout { key });
+            assert!(out.is_empty(), "a suspended teardown waits");
+            assert_eq!(
+                read, resolve,
+                "boundary {boundary}, cleanup {cleanup}: the retry only resolves the scope"
+            );
+
+            // The broadcast waiting on that teardown resolves the scope once
+            // and lists its leaves (one `scope_of` per member) to see that
+            // chunks are left. It does not enumerate the scope again for the
+            // called instances.
+            let waiting: Vec<Key> = engine
+                .pending_fanout_keys()
+                .into_iter()
+                .filter(|k| *k != key)
+                .collect();
+            let [broadcast_key] = waiting[..] else {
+                panic!("one waiting broadcast, got {waiting:?}");
+            };
+            let (out, read) = reads(&mut engine, Command::ContinueFanout { key: broadcast_key });
+            assert!(out.is_empty(), "the broadcast waits for the teardown");
+            assert_eq!(
+                read,
+                resolve + members,
+                "boundary {boundary}, cleanup {cleanup}: the waiting broadcast \
+                 enumerates the scope once"
+            );
+        }
+
+        let (mut with, key) = pending_teardown(boundary, true);
+        let (mut without, twin) = pending_teardown(boundary, false);
+        assert_eq!(key, twin);
+        let (out, eager) = reads(&mut with, Command::ContinueFanout { key });
+        let (same, lazy) = reads(&mut without, Command::ContinueFanout { key });
+        assert_eq!(out, same);
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, Event::ElementTerminating { .. }))
+                && !out
+                    .iter()
+                    .any(|e| matches!(e, Event::ElementTerminated { .. })),
+            "the chunk only announces"
+        );
+        assert!(
+            lazy + 2 * N <= eager,
+            "boundary {boundary}: {lazy} reads without cleanup, {eager} with it"
+        );
+    }
+}
+
+/// #4058 review: suspension holds back a teardown's members, not its stage
+/// bookkeeping (#4055). Suspended when only the trigger's reserved member is
+/// left and spent stages are pending, the teardown's chunks still clear
+/// those stages without terminating that member, and the broadcast waits
+/// while any is left. The signal is delivered once, after the resume here.
+#[test]
+fn a_suspended_teardown_still_clears_its_spent_stages() {
+    const BUDGET: u64 = 1024;
+    for boundary in [true, false] {
+        let mut engine = Engine::new();
+        configure_sibling_engine(&mut engine, BUDGET, true);
+        engine.set_scope_teardown_stage_cleanup(true);
+        let mut log = engine
+            .apply_command(Command::DeployProcess(sibling_containers(boundary)))
+            .unwrap();
+        log.extend(
+            engine
+                .apply_command(Command::create_instance_with(
+                    "await-signal",
+                    BTreeMap::new(),
+                ))
+                .unwrap(),
+        );
+        log.extend(engine.apply_command(broadcast(&BTreeMap::new())).unwrap());
+        let key = scope_teardown_keys(&engine)[0];
+        let members = |e: &Engine| e.signal_recipient_scope(key).map(|scope| scope.2);
+        let mut chunks = 0usize;
+        while members(&engine).is_some_and(|m| m.len() > 1) {
+            log.extend(
+                engine
+                    .apply_command(Command::ContinueFanout { key })
+                    .unwrap(),
+            );
+            chunks += 1;
+            assert!(chunks < 1_000, "the members are torn down");
+        }
+        let reserved = members(&engine).expect("the reserved member is left");
+        assert_eq!(reserved.len(), 1);
+        assert!(engine.has_spent_stages(key), "spent stages are pending");
+        let stages = stage_keys(&log);
+
+        let instance_key = *engine.state().instances.keys().next().unwrap();
+        engine
+            .apply_command(Command::SuspendInstance { instance_key })
+            .unwrap();
+        let mut clearing = 0usize;
+        while engine.has_spent_stages(key) {
+            // Every other key is the broadcast's own retry.
+            for waiting in engine.pending_fanout_keys() {
+                if waiting != key {
+                    let out = engine
+                        .apply_command(Command::ContinueFanout { key: waiting })
+                        .unwrap();
+                    assert!(out.is_empty(), "boundary {boundary}: {out:?}");
+                }
+            }
+            let out = engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            assert!(!out.is_empty(), "boundary {boundary}: no stage was cleared");
+            assert_eq!(
+                stage_clear_events(&out, &stages).len(),
+                out.len(),
+                "boundary {boundary}: a suspended chunk only clears stages"
+            );
+            clearing += 1;
+            assert!(
+                clearing <= stages.len(),
+                "boundary {boundary}: stage cleanup stalled, {clearing} chunks for {} stages",
+                stages.len()
+            );
+            assert_eq!(members(&engine).as_ref(), Some(&reserved));
+        }
+        assert!(clearing > 1, "the stages were cleared across chunks");
+        // Nothing is left to clear, so the teardown's own chunk waits.
+        let out = engine
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap();
+        assert!(out.is_empty(), "boundary {boundary}: {out:?}");
+        assert_eq!(members(&engine).as_ref(), Some(&reserved));
+
+        engine
+            .apply_command(Command::ResumeInstance { instance_key })
+            .unwrap();
+        let mut commands = Vec::new();
+        continue_all(&mut engine, &mut commands);
+        assert_eq!(commands.iter().map(|c| correlated(c)).sum::<usize>(), 1);
+        assert!(engine.state().pending_fanouts.is_empty());
+        assert_eq!(
+            engine.state().instances[&instance_key].state,
+            ProcessInstanceState::Completed
+        );
+    }
+}
+
+/// #4058 review: spent stages pile up while a running teardown still has
+/// members to terminate, so a chunk that starts with one must not read the
+/// stages at all. Reading them first would rescan every stage on each chunk.
+#[test]
+fn a_running_teardown_with_members_left_does_not_read_its_stages() {
+    use crate::engine::fanout::STAGES_EXAMINED;
+    const BUDGET: u64 = 1024;
+    for boundary in [true, false] {
+        let mut engine = Engine::new();
+        configure_sibling_engine(&mut engine, BUDGET, true);
+        engine.set_scope_teardown_stage_cleanup(true);
+        engine
+            .apply_command(Command::DeployProcess(sibling_containers(boundary)))
+            .unwrap();
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap();
+        engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
+        let key = scope_teardown_keys(&engine)[0];
+        let (mut chunks, mut with_spent_stages) = (0usize, 0usize);
+        while let Some((instance_key, _, members, _)) = engine.signal_recipient_scope(key) {
+            if engine
+                .chunkable_scope_members(instance_key, &members)
+                .is_empty()
+            {
+                break;
+            }
+            // Checked before the final reset: it reads the stages itself.
+            STAGES_EXAMINED.with(|c| c.set(0));
+            if engine.has_spent_stages(key) {
+                assert!(
+                    STAGES_EXAMINED.with(std::cell::Cell::get) > 0,
+                    "boundary {boundary}: a stage read is counted"
+                );
+                with_spent_stages += 1;
+            }
+            STAGES_EXAMINED.with(|c| c.set(0));
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            assert_eq!(
+                STAGES_EXAMINED.with(std::cell::Cell::get),
+                0,
+                "boundary {boundary}, chunk {chunks}: members are left, so no stage is read"
+            );
+            chunks += 1;
+            assert!(chunks < 1_000, "the members are torn down");
+        }
+        assert!(
+            with_spent_stages > 0,
+            "boundary {boundary}: no chunk ran while spent stages were pending"
+        );
     }
 }

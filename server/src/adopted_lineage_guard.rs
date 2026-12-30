@@ -59,6 +59,55 @@ pub(crate) fn refuses_replayed_sole_vote(is_observer: bool, me: u64, voters: &[u
     is_observer && voters.len() == 1 && voters.first() == Some(&me)
 }
 
+/// How the sender guard fences a partition (#4312). Pure. `pinned`: a
+/// completed adoption pins the partition; `adoption_pending`: an adoption of
+/// another node's lineage was decided but not completed (its record may be
+/// unwritten). Returns `(fenced, trust_members)`:
+///
+/// - pinned: fenced, and the receiver's own members are trusted (only the
+///   adopted lineage can have written them);
+/// - pending with no pin: the old core may still be running with the OLD
+///   voting membership, so its members are NOT trusted: only the admitted
+///   leader may send Vote/AppendEntries. Without this, a failed record write
+///   left the old core free to help an old leader commit beside the
+///   promoted lineage. This holds although the register already names the
+///   promoted observer, so it is decided before the next case;
+/// - neither, but the register names a promoted observer (`names_observer`):
+///   fenced, members trusted (#4104). While a hand-back is in flight neither
+///   the old leader nor the new voter holds a pin, and the joint
+///   configuration disarms the generic lineage guard;
+/// - none of them: not fenced.
+pub(crate) fn fence_mode(
+    pinned: bool,
+    adoption_pending: bool,
+    names_observer: bool,
+) -> (bool, bool) {
+    if pinned {
+        return (true, true);
+    }
+    if adoption_pending {
+        return (true, false);
+    }
+    (names_observer, names_observer)
+}
+
+/// Whether a core still on the OLD lineage must be suspended (#4312): sending
+/// no RPC and accepting no proposal. Pure. [`fence_mode`] refuses what the old
+/// lineage sends IN; this stops the old core itself from campaigning or
+/// committing. True while an adoption is pending and the register names
+/// another node; a pending self-promotion is not an adoption.
+pub(crate) fn old_core_must_suspend(
+    adoption_pending: bool,
+    register_leader: Option<u64>,
+    me: u64,
+    no_leader: u64,
+) -> bool {
+    match register_leader {
+        Some(leader) => adoption_pending && leader != me && leader != no_leader,
+        None => false,
+    }
+}
+
 /// Whether an install advances `p`'s pin to the promotion register
 /// (#3704 review): an install that completes the adoption (`token_completes`,
 /// a non-zero adoption token, i.e. the register is durably recorded) always
@@ -280,11 +329,42 @@ pub(crate) fn recovered_core_is_handoff_receiver(
 
 #[cfg(test)]
 mod tests {
+    /// #4312: a pending (unrecorded) adoption fences the old membership.
+    #[test]
+    fn a_pending_adoption_distrusts_the_old_membership() {
+        assert_eq!(fence_mode(false, false, false), (false, false));
+        // #4104: a hand-back in flight fences by the register alone ...
+        assert_eq!(fence_mode(false, false, true), (true, true));
+        for names_observer in [false, true] {
+            // ... which never makes a pending adoption trust the old members.
+            assert_eq!(fence_mode(false, true, names_observer), (true, false));
+            assert_eq!(fence_mode(true, false, names_observer), (true, true));
+            assert_eq!(fence_mode(true, true, names_observer), (true, true));
+        }
+        // The old leader, a member of the old core, is refused while pending.
+        let (fenced, trust) = fence_mode(false, true, true);
+        let members: &[u64] = if trust { &[0, 1, 2] } else { &[] };
+        assert!(refuses(fenced, Some(3), members, Some(0)));
+        assert!(!refuses(fenced, Some(3), members, Some(3)));
+    }
+
+    #[test]
+    fn only_a_pending_peer_adoption_suspends_the_old_core() {
+        const NONE: u64 = u64::MAX;
+        assert!(old_core_must_suspend(true, Some(3), 1, NONE));
+        assert!(!old_core_must_suspend(false, Some(3), 1, NONE));
+        // A pending self-promotion is not an adoption.
+        assert!(!old_core_must_suspend(true, Some(1), 1, NONE));
+        assert!(!old_core_must_suspend(true, Some(NONE), 1, NONE));
+        assert!(!old_core_must_suspend(true, None, 1, NONE));
+    }
+
     use super::{
-        PinRelease, RecordState, admitted_leader, discard_old_log_after_publish,
-        fresh_receiver_goes_durable, is_durable_handoff_target, pin_advances, pin_before_publish,
-        pin_release, receiver_bound_to, recovered_core_is_handoff_receiver, recovery_rebuild,
-        refuses, sole_voter_election_blocked, volatile_voter_refuses_recovery,
+        PinRelease, RecordState, admitted_leader, discard_old_log_after_publish, fence_mode,
+        fresh_receiver_goes_durable, is_durable_handoff_target, old_core_must_suspend,
+        pin_advances, pin_before_publish, pin_release, receiver_bound_to,
+        recovered_core_is_handoff_receiver, recovery_rebuild, refuses, sole_voter_election_blocked,
+        volatile_voter_refuses_recovery,
     };
 
     #[test]

@@ -99,7 +99,10 @@ fn modify_terminating_the_last_token_terminates_the_instance() {
         canceled_at: 0,
         deadline: None,
     }));
-    assert!(events.contains(&Event::ProcessInstanceTerminated { instance_key: inst }));
+    assert!(events.contains(&Event::ProcessInstanceTerminated {
+        instance_key: inst,
+        terminated_at: 0
+    }));
     assert!(!events
         .iter()
         .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. })));

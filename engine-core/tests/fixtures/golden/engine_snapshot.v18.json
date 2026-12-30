@@ -9,57 +9,57 @@
     "activatable_jobs": {
       "cancel-job": [
         [
-          -50,
+          0,
           43
         ]
       ],
       "esp-gate": [
         [
-          -50,
+          0,
           136
         ]
       ],
       "gw-end-audit": [
         [
-          -50,
+          0,
           159
         ]
       ],
       "payment": [
         [
-          -50,
+          0,
           19
         ],
         [
-          -50,
+          0,
           93
         ],
         [
-          -50,
+          0,
           99
         ],
         [
-          -50,
+          0,
           104
         ],
         [
-          -50,
+          0,
           108
         ],
         [
-          -50,
+          0,
           113
         ]
       ],
       "sync-task": [
         [
-          -50,
+          0,
           34
         ]
       ],
       "whole-cancel-job": [
         [
-          -50,
+          0,
           55
         ]
       ]
@@ -736,6 +736,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000024,
+        "element_started_at": {
+          "103": 1700000000024
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [
@@ -773,6 +776,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000025,
+        "element_started_at": {
+          "107": 1700000000025
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -841,6 +847,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000027,
+        "element_started_at": {
+          "112": 1700000000027
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -947,6 +956,10 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000025,
+        "element_started_at": {
+          "132": 1700000000025,
+          "135": 1700000000026
+        },
         "esp_held_payloads": {
           "135": {
             "payload": {
@@ -997,6 +1010,10 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000029,
+        "element_started_at": {
+          "144": 1700000000029,
+          "147": 1700000000029
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "gateway_subscriptions": {
@@ -1049,6 +1066,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000031,
+        "element_started_at": {
+          "154": 1700000000031
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "gateway_triggers": {
@@ -1101,6 +1121,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000004,
+        "element_started_at": {
+          "18": 1700000000004
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -1140,6 +1163,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000034,
+        "element_started_at": {
+          "165": 1700000000034
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -1217,6 +1243,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000010,
+        "element_started_at": {
+          "33": 1700000000010
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -1291,6 +1320,10 @@
           }
         },
         "created_at": 1700000000011,
+        "element_started_at": {
+          "40": 1700000000011,
+          "42": 1700000000011
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -1353,6 +1386,10 @@
           }
         },
         "created_at": 1700000000013,
+        "element_started_at": {
+          "52": 1700000000013,
+          "54": 1700000000013
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -1460,6 +1497,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000013,
+        "element_started_at": {
+          "81": 1700000000013
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [
@@ -1501,6 +1541,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000015,
+        "element_started_at": {
+          "87": 1700000000015
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [
@@ -1538,6 +1581,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000018,
+        "element_started_at": {
+          "92": 1700000000018
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -1591,6 +1637,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000022,
+        "element_started_at": {
+          "98": 1700000000022
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [
@@ -1633,7 +1682,7 @@
         "key": 104,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1653,7 +1702,7 @@
         "key": 108,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1673,7 +1722,7 @@
         "key": 113,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1694,7 +1743,7 @@
         "key": 117,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Completed",
         "terminal_end": {
@@ -1724,7 +1773,7 @@
           }
         },
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1745,7 +1794,7 @@
         "key": 14,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 2,
         "state": "Completed",
         "terminal_end": {
@@ -1775,7 +1824,7 @@
           }
         },
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1795,7 +1844,7 @@
         "key": 19,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1815,7 +1864,7 @@
         "key": 34,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1835,7 +1884,7 @@
         "key": 43,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1855,7 +1904,7 @@
         "key": 55,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1877,7 +1926,7 @@
         "key": 88,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Errored",
         "worker": "worker-3"
@@ -1897,7 +1946,7 @@
         "key": 93,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null
@@ -1917,7 +1966,7 @@
         "key": 99,
         "kind": "BpmnElement",
         "lease_token": null,
-        "priority": 50,
+        "priority": 0,
         "retries": 3,
         "state": "Created",
         "worker": null

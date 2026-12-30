@@ -151,7 +151,7 @@ fn archived_format_journals_remain_replayable_after_version_bumps() {
             .iter()
             .filter_map(|e| match e {
                 Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } => Some(*instance_key),
+                | Event::ProcessInstanceTerminated { instance_key, .. } => Some(*instance_key),
                 _ => None,
             })
             .collect();
@@ -167,7 +167,7 @@ fn archived_format_journals_remain_replayable_after_version_bumps() {
             let mut epoch = 0u64;
             for event in &journal {
                 if let Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } = event
+                | Event::ProcessInstanceTerminated { instance_key, .. } = event
                 {
                     epoch += 1;
                     terminal_epoch_by_instance.insert(*instance_key, epoch);
@@ -730,4 +730,33 @@ fn remove_key(v: &mut serde_json::Value, key: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// #4663: a journal written before Camunda job priority (undeclared = 50, and
+/// listener records without a priority at all) still replays into exactly the
+/// state that build held. The fixtures are the last such golden corpus.
+#[test]
+fn journal_from_before_job_priority_replays_into_the_same_state() {
+    let read = |name: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pre-job-priority")
+            .join(name);
+        std::fs::read_to_string(path).unwrap()
+    };
+    let raw = read("event_corpus.json");
+    let values: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+    assert!(
+        values.iter().any(|e| e
+            .get("ExecutionListenerJobCreated")
+            .is_some_and(|b| b.get("priority").is_none())),
+        "the fixture must hold a listener job without a priority"
+    );
+    let journal: Vec<Event> = serde_json::from_str(&raw).unwrap();
+    let mut before: EngineSnapshot = serde_json::from_str(&read("engine_snapshot.json")).unwrap();
+    before.state.rebuild_armed_timer_index();
+    before.state.rebuild_element_resource_index();
+    before.state.rebuild_scope_teardown_announced();
+    let engine = Engine::replay_partition(before.partition_id, journal);
+    assert_eq!(engine.state(), &before.state);
+    assert!(engine.state().jobs.values().all(|j| j.priority == 50));
 }

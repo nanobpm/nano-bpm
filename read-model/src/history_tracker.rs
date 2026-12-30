@@ -24,6 +24,9 @@
 //! their audit entries, and neither side counts them ([`node_local_from`]).
 //! Nor do they, or evicted instances, change which other audit entries the
 //! projection drops at the cap (`cap_journaled` in `store/audit.rs`).
+//!
+//! **Hot and history stores (ADR 0075).** A split read model is refused, on
+//! either side: its history is spread over files the triggers do not see.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -203,6 +206,17 @@ impl HistoryTracker {
         wal_budget: u64,
     ) -> Result<Self, String> {
         let text = |e: rusqlite::Error| e.to_string();
+        // The mover, a recall and a removal change which file holds an instance
+        // without a change to the history, and the triggers see one file only.
+        // Two equal histories would differ, and moved instances would pass for
+        // evicted ones and not be compared at all.
+        if hold.store.is_split() {
+            return Err(
+                "the history of a read model that is split into a hot and a history \
+                 store cannot be compared while it is written"
+                    .into(),
+            );
+        }
         let path = hold
             .store
             .path()

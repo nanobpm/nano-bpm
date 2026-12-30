@@ -21,8 +21,10 @@
 //!
 //! **Adding a gated FIELD** instead of a variant: older releases ignore an
 //! unknown field, so also persist it where they fail to decode, as
-//! `AdHocSubProcessDef::compensation` is (#4730). The journal and snapshots
-//! carry no cluster version.
+//! `AdHocSubProcessDef::compensation` is (#4730). The same holds for a gated
+//! SHAPE made of released variants, as [`NESTED_ADHOC_SUBPROCESS_CAPABILITY`]
+//! (#4814) and [`ADHOC_EVENT_SUBPROCESS_CAPABILITY`] (#4717) are. The journal
+//! and snapshots carry no cluster version.
 //!
 //! **Audit of the pre-registry additions (#3014).** Error end events
 //! (`ErrorEndEvent`) and event sub-processes (`EventSubProcess`) shipped in
@@ -32,14 +34,17 @@
 //! tasks (#2751) are the first gated shape; their per-element predicates
 //! (`carries_receive_task`) are derived from this table, not hand-matched.
 
-use crate::model::{AdHocSubProcessDef, AdHocToolKind, ElementKind, ProcessDefinition};
+use crate::model::{AdHocSubProcessDef, ElementKind, ProcessDefinition};
 
 /// Every capability [`element_kind_capability`] can return: the single
 /// source of truth the cluster handshake advertises for model shapes.
 pub const MODEL_CAPABILITIES: &[&str] = &[
     RECEIVE_TASK_CAPABILITY,
+    JOB_PRIORITY_CAPABILITY,
     ADHOC_COMPENSATION_CAPABILITY,
+    ADHOC_EVENT_SUBPROCESS_CAPABILITY,
     NESTED_ADHOC_SUBPROCESS_CAPABILITY,
+    NESTED_ADHOC_END_LISTENERS_CAPABILITY,
 ];
 
 /// The capability a peer must advertise to decode `ElementKind::ReceiveTask`
@@ -49,15 +54,29 @@ pub const MODEL_CAPABILITIES: &[&str] = &[
 /// sticky fragment latch keeps it required after a fragment-only recovery.
 pub const RECEIVE_TASK_CAPABILITY: &str = "receive-task-v1";
 
+/// Camunda job priority (#4663): a peer must advertise it to decode the job
+/// priority of an ad-hoc tool, and to apply a priority update. Once every
+/// member of a partition does, the generic activation latch turns on Camunda's
+/// resolution (an undeclared priority is 0, an out-of-range one an incident).
+pub const JOB_PRIORITY_CAPABILITY: &str = "job-priority-v1";
+
 /// An ad-hoc sub-process that takes part in compensation (#633,
 /// [`crate::model::AdHocSubProcessDef::compensation`]): an older peer can
 /// neither decode its compensation-throw tool nor replay its execution paths.
 pub const ADHOC_COMPENSATION_CAPABILITY: &str = "adhoc-compensation-v1";
 
+/// An event sub-process directly inside an ad-hoc sub-process (#4717): an older
+/// peer never arms it and would complete the container around it.
+pub const ADHOC_EVENT_SUBPROCESS_CAPABILITY: &str = "adhoc-event-subprocess-v1";
+
 /// An embedded sub-process tool of a *nested* ad-hoc container (#4729): an
 /// older peer decodes the shape but takes the tool's flow scope to be the outer
 /// container, so it would plan a modification or migration of it differently.
 pub const NESTED_ADHOC_SUBPROCESS_CAPABILITY: &str = "adhoc-nested-subprocess-v1";
+
+/// `end` execution listeners on a *nested* ad-hoc container (#4862): an older
+/// peer completes the container without running them.
+pub const NESTED_ADHOC_END_LISTENERS_CAPABILITY: &str = "adhoc-nested-end-listeners-v1";
 
 /// The requirement a model capability this build does not know resolves to
 /// ([`resolve_model_capability`]). No peer ever advertises it, so a record
@@ -163,15 +182,21 @@ pub(crate) fn adhoc_container_capabilities(
     def: &ProcessDefinition,
     container: &AdHocSubProcessDef,
 ) -> impl Iterator<Item = &'static str> {
-    // A nested container is pruned from the graph and lives in the catalog only.
-    let nested_subprocess_tool = !def.elements.contains_key(&container.container_id)
-        && container
-            .tools
-            .iter()
-            .any(|t| matches!(t.kind, AdHocToolKind::SubProcess { .. }));
     [
+        (container.has_prioritized_tool(), JOB_PRIORITY_CAPABILITY),
         (container.compensation, ADHOC_COMPENSATION_CAPABILITY),
-        (nested_subprocess_tool, NESTED_ADHOC_SUBPROCESS_CAPABILITY),
+        (
+            def.hosts_event_subprocess(&container.container_id),
+            ADHOC_EVENT_SUBPROCESS_CAPABILITY,
+        ),
+        (
+            def.has_nested_subprocess_tool(container),
+            NESTED_ADHOC_SUBPROCESS_CAPABILITY,
+        ),
+        (
+            !container.end_listeners.is_empty(),
+            NESTED_ADHOC_END_LISTENERS_CAPABILITY,
+        ),
     ]
     .into_iter()
     .filter_map(|(needed, cap)| needed.then_some(cap))
@@ -406,8 +431,11 @@ mod tests {
             MODEL_CAPABILITIES,
             &[
                 RECEIVE_TASK_CAPABILITY,
+                JOB_PRIORITY_CAPABILITY,
                 ADHOC_COMPENSATION_CAPABILITY,
-                NESTED_ADHOC_SUBPROCESS_CAPABILITY
+                ADHOC_EVENT_SUBPROCESS_CAPABILITY,
+                NESTED_ADHOC_SUBPROCESS_CAPABILITY,
+                NESTED_ADHOC_END_LISTENERS_CAPABILITY
             ]
         );
         assert!(def(true).required_model_capabilities().is_empty());

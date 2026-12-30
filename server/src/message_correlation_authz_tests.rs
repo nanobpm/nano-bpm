@@ -147,15 +147,17 @@ async fn correlation_authz_waits_for_every_peer() {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_MESSAGE_CORRELATION_AUTHZ, LOCAL_CLUSTER_FEATURES,
     };
-    let topology = || cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 1,
-        replication_factor: 2,
-        observers: Vec::new(),
+    let topology = || {
+        cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+            observers: Vec::new(),
+        })
     };
     let legacy: Vec<&str> = LOCAL_CLUSTER_FEATURES
         .iter()
@@ -279,13 +281,13 @@ async fn a_correlation_refused_after_an_empty_match_is_a_rejection() {
 /// refused answers the refusal (403), not the 404 of an empty match.
 #[tokio::test]
 async fn a_refused_message_start_after_an_unmatched_hash_partition_is_forbidden() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://127.0.0.1:1".to_string()],
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = (0..2).map(Journal::in_memory_partition).collect();
     let server = build_server_in_memory(journals, topology);
     enforce_with_message_start(&server).await;
@@ -546,15 +548,17 @@ async fn the_subscription_process_id_waits_for_every_peer() {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_SUBSCRIPTION_PROCESS_ID, LOCAL_CLUSTER_FEATURES,
     };
-    let topology = || cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 2,
-        replication_factor: 2,
-        observers: Vec::new(),
+    let topology = || {
+        cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 2,
+            replication_factor: 2,
+            observers: Vec::new(),
+        })
     };
     let correlation_key = (0..64)
         .map(|i| format!("k{i}"))

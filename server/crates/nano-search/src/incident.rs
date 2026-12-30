@@ -78,28 +78,33 @@ pub fn search_incident_rows(
         body.and_then(|q| q.page.as_ref()),
         &sort,
         "incidentKey",
-        |r, f| incident_sort_val(r, f),
+        incident_sort_field,
     )?;
     let items: Vec<models::IncidentResult> = page.items.into_iter().map(incident_result).collect();
     Ok(models::IncidentSearchQueryResult::new(page.response, items))
 }
 
 /// The incident search sort projection.
-pub fn incident_sort_val(inc: &readstore::IncidentRow, field: &str) -> query::SortVal {
+pub fn incident_sort_field(field: &str) -> query::SortField<readstore::IncidentRow> {
     match field {
-        "incidentKey" => query::SortVal::Num(inc.key as i128),
-        "creationTime" => query::SortVal::Num(inc.created_at_ms as i128),
-        "state" => query::SortVal::Str(incident_state_enum(inc.state).to_string()),
-        "errorType" => query::SortVal::Str(incident_error_type_enum(inc.kind).to_string()),
-        "processInstanceKey" => query::SortVal::Num(inc.instance_key as i128),
-        "elementId" => query::SortVal::Str(inc.element_id.clone()),
-        "elementInstanceKey" => query::SortVal::Num(inc.element_instance_key as i128),
-        "jobKey" => query::opt_num_sort_val(inc.job_key.map(|k| k as i128)),
-        "processDefinitionId" => query::SortVal::Str(inc.process_definition_id.clone()),
-        "processDefinitionKey" => query::key_sort_val(&inc.process_definition_key),
-        "tenantId" => query::SortVal::Str("<default>".to_string()),
-        _ => query::SortVal::Num(inc.key as i128),
+        "incidentKey" => query::SortField::Num(|inc| inc.key as i128),
+        "creationTime" => query::SortField::Num(|inc| inc.created_at_ms as i128),
+        "state" => query::SortField::Text(|inc| incident_state_enum(inc.state).to_string()),
+        "errorType" => query::SortField::Text(|inc| incident_error_type_enum(inc.kind).to_string()),
+        "processInstanceKey" => query::SortField::Num(|inc| inc.instance_key as i128),
+        "elementId" => query::SortField::Text(|inc| inc.element_id.clone()),
+        "elementInstanceKey" => query::SortField::Num(|inc| inc.element_instance_key as i128),
+        "jobKey" => query::SortField::OptNum(|inc| inc.job_key.map(|k| k as i128)),
+        "processDefinitionId" => query::SortField::Text(|inc| inc.process_definition_id.clone()),
+        "processDefinitionKey" => query::SortField::Key(|inc| &inc.process_definition_key),
+        "tenantId" => query::SortField::Text(|_| "<default>".to_string()),
+        _ => query::SortField::Num(|inc| inc.key as i128),
     }
+}
+
+/// The value of `inc` on `field` (see [`incident_sort_field`]).
+pub fn incident_sort_val(inc: &readstore::IncidentRow, field: &str) -> query::SortVal {
+    incident_sort_field(field).value(inc)
 }
 
 /// Maps an engine [`IncidentKind`] to the REST `errorType` taxonomy.

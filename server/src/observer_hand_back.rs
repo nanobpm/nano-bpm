@@ -292,6 +292,18 @@ type Transfer = (Arc<crate::raft::RaftPartition>, Vec<u64>, TransferStep);
 const HAND_BACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl ServerImpl {
+    /// The epoch this node claims for a FRESH log over `register`: the one
+    /// rule of every self-promotion path, gated (#4684) or not. Over a manually
+    /// promoted observer it skips the epoch an operator hand-back assigns: the
+    /// hand-back may still commit through our old core, and that epoch then
+    /// names the inherited log (#4104).
+    pub(crate) fn self_promotion_claim(&self, (epoch, leader): (u64, u64)) -> u64 {
+        let topology = self.engine.topology();
+        let leader_is_observer = u32::try_from(leader).is_ok_and(|n| topology.is_observer(n));
+        let me = u64::from(topology.node_id);
+        crate::fence::next_self_promotion_epoch(epoch, leader, me, leader_is_observer)
+    }
+
     /// [`Self::follow_moved_vote`] for every partition.
     pub(crate) fn follow_moved_votes(&self) {
         for p in 0..self.engine.topology().num_partitions {

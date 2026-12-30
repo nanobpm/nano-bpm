@@ -33,6 +33,23 @@
 //! compensation (`NANO_ADHOC_OLD_BIN`) must refuse it rather than run it without compensating, and
 //! must serve the same container without the boundary.
 //!
+//! A fourth scenario (#4814) does the same with an embedded sub-process as a
+//! tool of a nested ad-hoc sub-process. That release does not know this shape
+//! either, and must refuse it rather than resolve the tool's scope to the outer
+//! container. It must serve the released shapes next to it: such a tool in a
+//! top-level container, and a leaf tool in a nested one.
+//!
+//! A fifth (#4663) does the same with an ad-hoc tool that declares a job
+//! priority, which that release would drop. A sixth has it replay a waiting
+//! execution or task listener job, whose priority 0 it would read as 50.
+//!
+//! A seventh (#4717) does the same with an event sub-process directly inside
+//! an ad-hoc sub-process, which that release never arms. It must serve
+//! the released shape: the event sub-process in the body of an embedded
+//! sub-process tool. The interruption record such an event sub-process writes
+//! is checked on its own: with the fence taken out of the stored definition,
+//! that release must refuse the record rather than skip it.
+//!
 //! The old binaries are built from their tags by
 //! `scripts/upgrade-harness.sh downgrade-run`, which CI runs nightly
 //! (`.github/workflows/upgrade-harness.yml`); the tests that need one are
@@ -763,7 +780,7 @@ fn stopped_child_is_not_reported_exited() {
     let mut cmd = Command::new("sleep");
     cmd.arg("30");
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut guard = server_guard::ServerGuard::new(cmd.spawn().unwrap());
+    let guard = server_guard::ServerGuard::new(cmd.spawn().unwrap());
     let pid = libc::pid_t::try_from(guard.id()).unwrap();
     // SAFETY: the guard has not reaped the child, so `pid` is still ours.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
@@ -907,7 +924,7 @@ fn write_storage(root: &Path, enforce: bool) -> PathBuf {
 /// An ad-hoc sub-process holding one tool, with a compensation boundary and
 /// its handler when `compensating` (#4730). It has no compensation throw, whose
 /// tool kind the previous release already refuses.
-fn adhoc_bpmn(compensating: bool) -> String {
+fn compensation_bpmn(compensating: bool) -> String {
     let compensation = if compensating {
         r#"<bpmn:boundaryEvent id="c" attachedToRef="t"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
 <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo" /></bpmn:extensionElements></bpmn:serviceTask>
@@ -915,19 +932,131 @@ fn adhoc_bpmn(compensating: bool) -> String {
     } else {
         ""
     };
+    adhoc_bpmn(&format!("{}{compensation}", service_task("t")))
+}
+
+/// An embedded sub-process tool and a nested ad-hoc sub-process holding a leaf
+/// tool. The embedded sub-process is a tool of the nested container when
+/// `nested`, else of the outer one, which every release knows (#4814).
+fn subprocess_tool_bpmn(nested: bool) -> String {
+    let tool = format!(
+        r#"<bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />{}<bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="t" /></bpmn:subProcess>"#,
+        service_task("t")
+    );
+    let (inner, outer) = if nested {
+        (tool, String::new())
+    } else {
+        (String::new(), tool)
+    };
+    adhoc_bpmn(&format!(
+        r#"{outer}<bpmn:adHocSubProcess id="in1">{}{inner}</bpmn:adHocSubProcess>"#,
+        service_task("leaf")
+    ))
+}
+
+/// An ad-hoc sub-process holding one tool, which declares a job priority when
+/// `prioritized` (#4663).
+fn tool_priority_bpmn(prioritized: bool) -> String {
+    let priority = if prioritized {
+        r#"<zeebe:jobPriorityDefinition priority="70" />"#
+    } else {
+        ""
+    };
+    adhoc_bpmn(&service_task("t").replace(
+        "</bpmn:extensionElements>",
+        &format!("{priority}</bpmn:extensionElements>"),
+    ))
+}
+
+/// An embedded sub-process tool and an interrupting timer event sub-process,
+/// which fires at once. The event sub-process sits directly in the ad-hoc
+/// container when `direct`, else in the tool's body, which every release knows
+/// (#4717).
+fn event_subprocess_bpmn(direct: bool) -> String {
+    let handler = format!(
+        r#"<bpmn:subProcess id="esp" triggeredByEvent="true"><bpmn:startEvent id="es"><bpmn:timerEventDefinition><bpmn:timeDuration>PT0S</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:startEvent>{}<bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="h" /></bpmn:subProcess>"#,
+        service_task("h")
+    );
+    let (inner, outer) = if direct {
+        (String::new(), handler)
+    } else {
+        (handler, String::new())
+    };
+    adhoc_bpmn(&format!(
+        r#"{outer}<bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />{}<bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="t" />{inner}</bpmn:subProcess>"#,
+        service_task("t")
+    ))
+}
+
+/// An ad-hoc sub-process with an `end` listener: nested in the container when
+/// `nested`, else beside it in an embedded sub-process tool, which every release
+/// knows (#4862).
+fn end_listener_bpmn(nested: bool) -> String {
+    let inner = format!(
+        r#"<bpmn:adHocSubProcess id="in"><bpmn:extensionElements><zeebe:executionListeners><zeebe:executionListener eventType="end" type="l" /></zeebe:executionListeners></bpmn:extensionElements>{}</bpmn:adHocSubProcess>"#,
+        service_task("t")
+    );
+    if nested {
+        return adhoc_bpmn(&inner);
+    }
+    adhoc_bpmn(&format!(
+        r#"<bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />{inner}<bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="in" /></bpmn:subProcess>"#
+    ))
+}
+
+fn service_task(id: &str) -> String {
     format!(
-        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" targetNamespace="http://example.com">
-<bpmn:process id="p" isExecutable="true"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
-<bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
-{compensation}</bpmn:adHocSubProcess>
-<bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
+        r#"<bpmn:serviceTask id="{id}"><bpmn:extensionElements><zeebe:taskDefinition type="{id}" /></bpmn:extensionElements></bpmn:serviceTask>"#
     )
 }
 
-/// Runs this build over the fresh directory `root/data`, deploys
-/// [`adhoc_bpmn`] and stops it. With `snapshot`, the storage is then
-/// snapshotted and compacted. Returns the data directory.
-fn write_adhoc_storage(root: &Path, compensating: bool, snapshot: bool) -> PathBuf {
+/// The process `p`, whose ad-hoc sub-process `host` holds `content`.
+fn adhoc_bpmn(content: &str) -> String {
+    let host = format!("<bpmn:adHocSubProcess id=\"host\">\n{content}</bpmn:adHocSubProcess>");
+    process_bpmn(&host, "host")
+}
+
+/// The process `p`, which starts at `element`, whose id is `id`.
+fn process_bpmn(element: &str, id: &str) -> String {
+    format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" targetNamespace="http://example.com">
+<bpmn:process id="p" isExecutable="true"><bpmn:startEvent id="s" />{element}
+<bpmn:sequenceFlow id="f" sourceRef="s" targetRef="{id}" /></bpmn:process></bpmn:definitions>"#
+    )
+}
+
+/// Runs this build over the fresh directory `root/data`, deploys `bpmn` and
+/// stops it. With `snapshot`, the storage is then snapshotted and compacted.
+/// With `start`, one instance is created first. Returns the data directory.
+fn write_model_storage(root: &Path, bpmn: &str, start: bool, snapshot: bool) -> PathBuf {
+    let data = deploy_and(root, bpmn, |port, _| {
+        if start {
+            create_instance(port);
+        }
+    });
+    if snapshot {
+        snapshot_and_compact(&journal_dir(&data), false);
+    }
+    data
+}
+
+/// Creates one instance of the process `p`.
+fn create_instance(port: u16) {
+    let answer = post(
+        port,
+        "/v2/process-instances",
+        r#"{"processDefinitionId":"p"}"#,
+    );
+    assert!(
+        matches!(answer, Some((200, _))),
+        "creation failed: {answer:?}"
+    );
+}
+
+/// Runs this build over the fresh directory `root/data`, deploys `bpmn`, calls
+/// `then` with the port and the data directory, and stops it. Returns the data
+/// directory.
+fn deploy_and(root: &Path, bpmn: &str, then: impl FnOnce(u16, &Path)) -> PathBuf {
     let data = root.join("data");
     fs::create_dir_all(&data).unwrap();
     let log = root.join("new.log");
@@ -935,8 +1064,7 @@ fn write_adhoc_storage(root: &Path, compensating: bool, snapshot: bool) -> PathB
     let port = ready(&mut new, &log);
     let body = format!(
         "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"p.bpmn\"\r\n\
-         Content-Type: application/octet-stream\r\n\r\n{}\r\n--b--\r\n",
-        adhoc_bpmn(compensating)
+         Content-Type: application/octet-stream\r\n\r\n{bpmn}\r\n--b--\r\n"
     );
     let answer = exchange(
         port,
@@ -951,11 +1079,9 @@ fn write_adhoc_storage(root: &Path, compensating: bool, snapshot: bool) -> PathB
         matches!(answer, Some((200, _))),
         "deployment failed: {answer:?}"
     );
+    then(port, &data);
     new.kill();
     drop(new);
-    if snapshot {
-        snapshot_and_compact(&journal_dir(&data), false);
-    }
     data
 }
 
@@ -965,36 +1091,190 @@ fn write_adhoc_storage(root: &Path, compensating: bool, snapshot: bool) -> PathB
 #[test]
 #[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
 fn previous_release_binary_refuses_adhoc_compensation() {
-    let old_bin = PathBuf::from(
-        std::env::var("NANO_ADHOC_OLD_BIN")
-            .expect("NANO_ADHOC_OLD_BIN must name the previous release's server binary"),
+    assert_adhoc_shape_refused(compensation_bpmn, "Compensating");
+}
+
+/// #4814: the previous release refuses the storage of a nested ad-hoc
+/// sub-process with an embedded sub-process tool, from the journal and past a
+/// snapshot; it serves the same elements in released shapes.
+#[test]
+#[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_a_nested_adhoc_subprocess_tool() {
+    assert_adhoc_shape_refused(subprocess_tool_bpmn, "NestedSubProcessTool");
+}
+
+/// #4663: the previous release refuses the storage of an ad-hoc tool with a job
+/// priority, from the journal and past a snapshot, rather than drop it; it
+/// serves the same tool without one.
+#[test]
+#[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_an_adhoc_tool_priority() {
+    assert_adhoc_shape_refused(tool_priority_bpmn, "PrioritizedTool");
+}
+
+/// #4663: the previous release refuses to replay a waiting listener job, whose
+/// priority 0 it would read as 50, moving the job in the activation order; it
+/// serves an ordinary job, whose record always carried the priority. A snapshot
+/// stores the priority of every job, so only the journal is at stake.
+#[test]
+#[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_a_listener_job_it_would_reorder() {
+    let root = scratch();
+    let listener = |kind: &str, event: &str| {
+        format!(
+            r#"<zeebe:{kind}Listeners><zeebe:{kind}Listener eventType="{event}" type="l" /></zeebe:{kind}Listeners>"#
+        )
+    };
+    let user_task = format!(
+        r#"<bpmn:userTask id="t"><bpmn:extensionElements><zeebe:userTask />{}</bpmn:extensionElements></bpmn:userTask>"#,
+        listener("task", "creating")
     );
-    let old_tag = std::env::var("NANO_ADHOC_OLD_TAG").unwrap_or_else(|_| "previous".into());
+    let execution = service_task("t").replace(
+        "</bpmn:extensionElements>",
+        &format!(
+            "{}</bpmn:extensionElements>",
+            listener("execution", "start")
+        ),
+    );
+    for (name, task, record) in [
+        ("execution", execution, Some("ExecutionListenerJobCreated")),
+        ("task", user_task, Some("TaskListenerJobCreated")),
+        ("none", service_task("t"), None),
+    ] {
+        let dir = root.join(name);
+        let bpmn = process_bpmn(&task, "t");
+        let data = write_model_storage(&dir, &bpmn, true, false);
+        let expected = record.unwrap_or("JobCreated");
+        assert!(
+            inventory(&journal_dir(&data))
+                .values()
+                .any(|bytes| String::from_utf8_lossy(bytes)
+                    .contains(&format!("{{\"{expected}\":"))),
+            "no {expected} in the journal ({name})"
+        );
+        assert_adhoc_release(&dir, &data, record.map(|_| "Prioritized"), name);
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// #4717: the previous release refuses the storage of an ad-hoc sub-process
+/// with an event sub-process directly inside it, from the journal and past a
+/// snapshot, instead of never arming it; it serves the same elements in a
+/// released shape.
+#[test]
+#[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_an_event_subprocess_in_an_adhoc_subprocess() {
+    assert_adhoc_shape_refused(event_subprocess_bpmn, "EventSubProcessHost");
+}
+
+/// #4862: the previous release refuses the storage of a nested ad-hoc
+/// sub-process with an `end` listener, from the journal and past a snapshot,
+/// instead of never running it; it serves the same elements in a released shape.
+#[test]
+#[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_nested_adhoc_end_listeners() {
+    assert_adhoc_shape_refused(end_listener_bpmn, "NestedEndListeners");
+}
+
+/// #4717: the previous release refuses the interruption record on its own, and
+/// does not skip it. The definition is deployed before any instance runs, so
+/// its fence always refuses first; here the fence is taken out of the journal.
+/// The same journal cut just before the record is served, so nothing else in it
+/// is refused.
+#[test]
+#[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_the_adhoc_interruption_record() {
+    const RECORD: &str = "AdHocInterrupted";
+    let root = scratch();
+    let interruption = |lines: &[String]| lines.iter().position(|l| l.contains(RECORD));
+    let data = deploy_and(&root, &event_subprocess_bpmn(true), |port, data| {
+        create_instance(port);
+        let started = Instant::now();
+        while unfenced_journal(data).is_none_or(|lines| interruption(&lines).is_none()) {
+            assert!(started.elapsed() < READY, "the container never interrupted");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let lines = unfenced_journal(&data).expect("a readable journal");
+    let at = interruption(&lines).expect("the interruption record");
+    for refused in [true, false] {
+        let kept = if refused { &lines[..] } else { &lines[..at] };
+        let dir = root.join(format!("old-{refused}"));
+        let data = dir.join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join(JOURNAL), kept.concat()).unwrap();
+        let case = format!("{RECORD}: {refused}");
+        assert_adhoc_release(&dir, &data, refused.then_some(RECORD), &case);
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The active journal file.
+const JOURNAL: &str = "journal.jsonl";
+
+/// The events of the uncompacted journal under `data`, one plain journal line
+/// each, with the event sub-process fence taken out of the stored definition.
+/// `None` while a write is in progress.
+fn unfenced_journal(data: &Path) -> Option<Vec<String>> {
+    const FENCE: &str = r#"{"EventSubProcessHost":"JobWorker"}"#;
+    let path = journal_dir(data).join(JOURNAL);
+    let events = nano_server_storage::journal::Journal::read_events(path).ok()?;
+    let stored: Vec<String> = events
+        .iter()
+        .map(|e| serde_json::to_string(e).unwrap() + "\n")
+        .collect();
+    assert!(
+        stored.iter().any(|l| l.contains(FENCE)),
+        "the stored definition holds no {FENCE}"
+    );
+    let plain = |line: String| line.replace(FENCE, r#""JobWorker""#);
+    Some(stored.into_iter().map(plain).collect())
+}
+
+/// The newest release without the ad-hoc fences and its ref, from the
+/// environment.
+fn adhoc_old_release() -> (PathBuf, String) {
+    let bin = std::env::var("NANO_ADHOC_OLD_BIN")
+        .expect("NANO_ADHOC_OLD_BIN must name the previous release's server binary");
+    let tag = std::env::var("NANO_ADHOC_OLD_TAG").unwrap_or_else(|_| "previous".into());
+    (PathBuf::from(bin), tag)
+}
+
+/// Runs `NANO_ADHOC_OLD_BIN` over this build's storage of `bpmn(true)`, which
+/// it must refuse naming the variant `fence`, and of `bpmn(false)`, which it
+/// must serve; each from the journal and past a snapshot.
+fn assert_adhoc_shape_refused(bpmn: fn(bool) -> String, fence: &str) {
     let root = scratch();
     for snapshot in [false, true] {
-        for compensating in [true, false] {
-            let case = format!("snapshot: {snapshot}, compensating: {compensating}");
-            let dir = root.join(format!("{snapshot}-{compensating}"));
-            let data = write_adhoc_storage(&dir, compensating, snapshot);
-            let before = inventory(&data);
-            let old_log = dir.join("old.log");
-            let (exit, served) =
-                run_to_refusal(common::server_command_for(&old_bin), &data, &old_log, false);
-            let log = fs::read_to_string(&old_log).unwrap_or_default();
-            if compensating {
-                let named = "unknown variant `Compensating`";
-                if let Err(why) =
-                    fail_closed_verdict(exit, served, &log, named, &before, &inventory(&data))
-                {
-                    panic!("{old_tag} did not refuse fail closed ({case}): {why}\n{log}");
-                }
-            } else {
-                assert!(served, "{old_tag} did not serve ({case}): {exit:?}\n{log}");
-            }
-            eprintln!("[downgrade] {old_tag} behaved as expected ({case})");
+        for gated in [true, false] {
+            let case = format!("snapshot: {snapshot}, {fence}: {gated}");
+            let dir = root.join(format!("{snapshot}-{gated}"));
+            let data = write_model_storage(&dir, &bpmn(gated), false, snapshot);
+            assert_adhoc_release(&dir, &data, gated.then_some(fence), &case);
         }
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+/// Runs `NANO_ADHOC_OLD_BIN` over `data`, logging to `dir`. It must refuse it
+/// naming the variant `fence`, or serve it when there is none.
+fn assert_adhoc_release(dir: &Path, data: &Path, fence: Option<&str>, case: &str) {
+    let (old_bin, old_tag) = adhoc_old_release();
+    let before = inventory(data);
+    let old_log = dir.join("old.log");
+    let (exit, served) =
+        run_to_refusal(common::server_command_for(&old_bin), data, &old_log, false);
+    let log = fs::read_to_string(&old_log).unwrap_or_default();
+    if let Some(fence) = fence {
+        let named = format!("unknown variant `{fence}`");
+        if let Err(why) = fail_closed_verdict(exit, served, &log, &named, &before, &inventory(data))
+        {
+            panic!("{old_tag} did not refuse fail closed ({case}): {why}\n{log}");
+        }
+    } else {
+        assert!(served, "{old_tag} did not serve ({case}): {exit:?}\n{log}");
+    }
+    eprintln!("[downgrade] {old_tag} behaved as expected ({case})");
 }
 
 #[test]

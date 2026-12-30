@@ -35,6 +35,51 @@ pub(super) enum BootGate {
     RefuseDivergedSnapshotLineage,
 }
 
+/// A member that was built but not published, so its outbound replication may
+/// still be held (#2241, [`RaftPartition::bootstrap_member_held`]). A held
+/// leader acknowledges writes that never reach its learners, so the member
+/// cannot be taken out of this type: [`publish`](Self::publish) registers it
+/// and settles its replication in one step (#4312 review). Built from a plain
+/// member too, for a caller that hosts either.
+#[must_use = "an unpublished member replicates nothing"]
+pub struct HeldPartition(RaftPartition);
+
+impl From<RaftPartition> for HeldPartition {
+    fn from(part: RaftPartition) -> Self {
+        Self(part)
+    }
+}
+
+impl std::ops::Deref for HeldPartition {
+    type Target = RaftPartition;
+
+    fn deref(&self) -> &RaftPartition {
+        &self.0
+    }
+}
+
+impl HeldPartition {
+    /// Registers the member through `register`, then opens its replication, or
+    /// [suspends](RaftPartition::suspend) it when `must_suspend`. That is
+    /// asked after the registration: whoever decides later to suspend the
+    /// partition's member finds this one registered.
+    ///
+    /// `Err` when its replication could not be released because its core has
+    /// stopped. The dead member stays registered: whether something rebuilds
+    /// it, or the node must refuse to start, is the caller's decision.
+    pub async fn publish(
+        self,
+        register: impl FnOnce(Arc<RaftPartition>),
+        must_suspend: impl FnOnce() -> bool,
+    ) -> Result<Arc<RaftPartition>, String> {
+        let part = Arc::new(self.0);
+        register(part.clone());
+        let suspend = must_suspend();
+        part.open_or_suspend(suspend).await?;
+        Ok(part)
+    }
+}
+
 /// A Raft-managed partition: the openraft instance plus handles to its stores.
 pub struct RaftPartition {
     pub raft: openraft::Raft<RaftConfig>,
@@ -91,6 +136,9 @@ pub struct RaftPartition {
     /// Outbound replication gate shared with this member's
     /// [`PartitionNetwork`] (#2241): while `false` the member sends no RPC.
     outbound_open: Arc<AtomicBool>,
+    /// Latched by [`suspend`](Self::suspend) (#4312). Every release takes this
+    /// lock, so none can reopen a suspended member.
+    suspended: std::sync::Mutex<bool>,
     /// Count of snapshots this member's state machine BUILT and published as
     /// current (#2241): lets [`compact_to_applied`](Self::compact_to_applied)
     /// wait for a fresh capture, not just a snapshot index an older (possibly
@@ -98,12 +146,83 @@ pub struct RaftPartition {
     published_builds: Arc<AtomicU64>,
     /// The halt seam shared with this member's state machine (#4497).
     sm_halt: Arc<super::halt::SmHalt>,
+    /// The capped read-index checks of this group (#4706 review).
+    read_index: super::read_index::ReadIndexGate,
+    /// The capped inbound RPCs of this member (#4706 review).
+    inbound: super::inbound::InboundRpcGate,
     /// Stop-and-join handle of the durable log store's background flusher
     /// (#4497); `None` for an in-memory log.
     log_flusher: Option<Arc<crate::raft_logstore::FlusherStop>>,
 }
 
 impl RaftPartition {
+    /// Decodes an inbound RPC of this member. A large one is refused at once
+    /// while [`MAX_LARGE_INBOUND_RPCS`](crate::codec_gate::MAX_LARGE_INBOUND_RPCS)
+    /// are held; hold its slot until the core has answered (#4706 review).
+    pub async fn decode_inbound(
+        &self,
+        rpc: &str,
+        compressed: bool,
+    ) -> Result<
+        (
+            crate::raft_net::RaftRpcRequest,
+            Option<crate::codec_gate::CodecSlot>,
+        ),
+        crate::raft_net::DecodeError,
+    > {
+        crate::raft_net::decode_request_offloaded(rpc, compressed, &self.inbound.large).await
+    }
+
+    /// A slot for the inbound `req`, taken before anything is asked of the
+    /// Raft core and held until the core has answered it; refused at once while
+    /// [`MAX_OUTSTANDING_INBOUND_RPCS`](super::MAX_OUTSTANDING_INBOUND_RPCS)
+    /// such RPCs are outstanding (#4706 review).
+    pub fn admit_inbound(
+        &self,
+        req: &crate::raft_net::RaftRpcRequest,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+        self.inbound.admit(req)
+    }
+
+    /// Takes no inbound RPC from now on, so its log is final while node
+    /// `candidate` promotes itself (#4684). `false`: an RPC admitted earlier
+    /// was not answered within `budget`, so the log may still grow. A member
+    /// that replaces this one is not sealed.
+    pub async fn seal_inbound(&self, candidate: u64, budget: std::time::Duration) -> bool {
+        self.inbound.seal(candidate, budget).await
+    }
+
+    /// The nodes this member is sealed for, and since when.
+    pub fn sealed_for(&self) -> Vec<(u64, tokio::time::Instant)> {
+        self.inbound
+            .sealed()
+            .iter()
+            .map(|(n, t)| (*n, *t))
+            .collect()
+    }
+
+    /// Ends the seal for `candidate`, unless it was renewed after `since`.
+    pub fn unseal_inbound(&self, candidate: u64, since: tokio::time::Instant) {
+        self.inbound
+            .sealed()
+            .retain(|n, at| *n != candidate || *at > since);
+    }
+
+    /// This leader's quorum-confirmed `(read_log_id, applied)`, refused at once
+    /// while [`MAX_OUTSTANDING_READ_INDEX_CHECKS`](super::MAX_OUTSTANDING_READ_INDEX_CHECKS)
+    /// checks are outstanding (#4706 review).
+    pub async fn read_log_id(
+        &self,
+    ) -> Result<(Option<LogId<NodeId>>, Option<LogId<NodeId>>), String> {
+        self.read_index.read_log_id().await
+    }
+
+    /// [`read_log_id`](Self::read_log_id), then wait until this member applied
+    /// through it. The caller bounds the wait.
+    pub async fn ensure_linearizable(&self) -> Result<Option<LogId<NodeId>>, String> {
+        self.read_index.ensure_linearizable().await
+    }
+
     /// Holds every proposal on this member (#3590), client or internal: each
     /// is refused at the batcher's submission boundary with the retryable
     /// [`ProposeError::Leader`] until
@@ -115,8 +234,44 @@ impl RaftPartition {
     }
 
     /// Lifts [`hold_proposals`](Self::hold_proposals).
+    /// No effect on a [suspended](Self::suspend) member.
     pub fn release_proposals(&self) {
-        self.batcher.set_held(false);
+        let suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+        if !*suspended {
+            self.batcher.set_held(false);
+        }
+    }
+
+    /// Suspends this member for the rest of its life (#4312): closes its
+    /// outbound gate and proposal intake, then STOPS its Raft core and waits
+    /// for it to exit. Once this returns `Ok`, nothing the core still had
+    /// queued (a client write, a peer's reply, an inbound RPC) can append,
+    /// vote or commit. For a member whose lineage this node has already
+    /// abandoned but may not replace yet. No release lifts it: only a
+    /// replacement member resumes the partition. Nothing on disk is deleted.
+    ///
+    /// `Err` when the core did not exit within the retirement bound (wedged
+    /// storage): the latch and the stop request stand, but the caller must not
+    /// yet rely on the core being stopped.
+    pub async fn suspend(&self) -> Result<(), String> {
+        {
+            let mut suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            *suspended = true;
+            self.outbound_open.store(false, Ordering::SeqCst);
+            self.batcher.set_held(true);
+        }
+        match tokio::time::timeout(RETIRE_DRAIN_BOUND, self.raft.shutdown()).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(format!(
+                "partition {}: the suspended raft core did not stop within {RETIRE_DRAIN_BOUND:?}",
+                self.partition_id
+            )),
+        }
+    }
+
+    /// Whether this member is [suspended](Self::suspend).
+    pub fn is_suspended(&self) -> bool {
+        *self.suspended.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether proposals are currently held.
@@ -203,6 +358,7 @@ impl RaftPartition {
         members.insert(node_id, BasicNode::new(addr));
         raft.initialize(members).await?;
 
+        let read_index = super::read_index::ReadIndexGate::new(raft.clone());
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
@@ -227,8 +383,11 @@ impl RaftPartition {
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
+            suspended: std::sync::Mutex::new(false),
             published_builds,
             sm_halt,
+            read_index,
+            inbound: super::inbound::InboundRpcGate::default(),
         })
     }
 
@@ -304,6 +463,7 @@ impl RaftPartition {
             raft.initialize(members).await?;
         }
 
+        let read_index = super::read_index::ReadIndexGate::new(raft.clone());
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
@@ -328,8 +488,11 @@ impl RaftPartition {
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
+            suspended: std::sync::Mutex::new(false),
             published_builds,
             sm_halt,
+            read_index,
+            inbound: super::inbound::InboundRpcGate::default(),
         };
         // The durable log append runs on the blocking pool (#4590), so the
         // sole voter's self-election may still be in flight here. Wait for it
@@ -447,14 +610,16 @@ impl RaftPartition {
     /// and purged) but sends no RPC to any peer until
     /// [`release_outbound`](Self::release_outbound). Used for a legacy
     /// partition-0 owner, whose restored leader would otherwise start shipping
-    /// its legacy log to a resyncing replica before it is compacted.
+    /// its legacy log to a resyncing replica before it is compacted. The
+    /// result is a [`HeldPartition`]: only publishing it yields a member the
+    /// node can register.
     pub async fn bootstrap_member_held(
         node_id: NodeId,
         partition_id: u64,
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
         log_dir: Option<std::path::PathBuf>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<HeldPartition> {
         Self::bootstrap_member_inner(
             node_id,
             partition_id,
@@ -464,6 +629,20 @@ impl RaftPartition {
             BootGate::RefuseDivergedHeld,
         )
         .await
+        .map(HeldPartition)
+    }
+
+    /// Settles a member that has just been registered (#4312): suspends it
+    /// when `suspend`, else opens its replication. A failed suspension is only
+    /// logged, because the member stays latched. A failed release is returned.
+    pub async fn open_or_suspend(&self, suspend: bool) -> Result<(), String> {
+        if !suspend {
+            return self.release_outbound().await;
+        }
+        if let Err(e) = self.suspend().await {
+            tracing::error!(partition = self.partition_id, "raft: {e} (#4312)");
+        }
+        Ok(())
     }
 
     /// Opens a member booted by
@@ -473,17 +652,35 @@ impl RaftPartition {
     /// failed or timed out across the compaction's log purge, so a leader
     /// re-runs its election: a new term rebuilds every replication stream
     /// from scratch, and a target behind the purged prefix is then sent the
-    /// snapshot. A non-leader has no streams to reset.
+    /// snapshot. A non-leader has no streams to reset. No effect on a
+    /// [suspended](Self::suspend) member. Fails when a held member's core has
+    /// stopped, unless a suspension stopped it.
     pub async fn release_outbound(&self) -> Result<(), String> {
-        let was_held = !self.outbound_open.swap(true, Ordering::SeqCst);
-        if was_held && self.raft.metrics().borrow().current_leader == Some(self.node_id) {
-            self.raft
-                .trigger()
-                .elect()
-                .await
-                .map_err(|e| format!("re-elect after release: {e}"))?;
+        let was_held = {
+            let suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            if *suspended {
+                return Ok(());
+            }
+            !self.outbound_open.swap(true, Ordering::SeqCst)
+        };
+        if !was_held {
+            return Ok(());
         }
-        Ok(())
+        let released = if self.is_shutdown() {
+            Err("its raft core has stopped".to_string())
+        } else if self.raft.metrics().borrow().current_leader == Some(self.node_id) {
+            let elected = self.raft.trigger().elect().await;
+            elected.map_err(|e| format!("re-elect after release: {e}"))
+        } else {
+            Ok(())
+        };
+        match released {
+            Err(e) if !self.is_suspended() => Err(format!(
+                "partition {}: cannot release replication: {e}",
+                self.partition_id
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Whether this member may currently send RPCs to its peers.
@@ -611,6 +808,7 @@ impl RaftPartition {
                 (raft, Arc::new(AtomicI64::new(0)), None)
             }
         };
+        let read_index = super::read_index::ReadIndexGate::new(raft.clone());
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
@@ -634,8 +832,11 @@ impl RaftPartition {
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
+            suspended: std::sync::Mutex::new(false),
             published_builds,
             sm_halt,
+            read_index,
+            inbound: super::inbound::InboundRpcGate::default(),
         })
     }
 
@@ -708,7 +909,8 @@ impl RaftPartition {
         )
         .await?;
         if let Err(e) = part.ensure_fresh_receiver_state().await {
-            part.raft.shutdown().await.ok();
+            // Close its log too: the caller's retry discards `log_dir`.
+            part.retire().await.ok();
             return Err(e);
         }
         // The member directory was (re)created by the log and snapshot setup,
@@ -716,7 +918,8 @@ impl RaftPartition {
         // durable (the directory and its parent) before the receiver can be
         // confirmed as a durable hand-off target; fail closed otherwise.
         if let Err(e) = sync_member_dir_barrier(&log_dir) {
-            part.raft.shutdown().await.ok();
+            // Close its log too: the caller's retry discards `log_dir`.
+            part.retire().await.ok();
             return Err(e.into());
         }
         Ok(part)
@@ -927,6 +1130,120 @@ impl RaftPartition {
                     .collect()
             })
             .await?)
+    }
+
+    /// The last entry this member holds of its group's log, applied or not
+    /// (#4684). An error means its core did not answer within `budget`: how
+    /// much it holds is unknown, which is not the same as nothing.
+    ///
+    /// Entries past the commit position count only while the leader they came
+    /// from is a sole voter: it never truncates its log and may have
+    /// acknowledged them before it could tell this member so. Any other group
+    /// can still drop them. A stopped core can no longer apply what it only
+    /// received, so it holds what it applied.
+    pub async fn received_log_id(
+        &self,
+        budget: std::time::Duration,
+    ) -> anyhow::Result<Option<openraft::LogId<NodeId>>> {
+        Ok(self.received(budget).await?.0)
+    }
+
+    /// [`received_log_id`](Self::received_log_id), and the vote of the leader
+    /// whose entries past the commit position count, unless this member is
+    /// that leader and commits them itself.
+    async fn received(
+        &self,
+        budget: std::time::Duration,
+    ) -> anyhow::Result<(
+        Option<openraft::LogId<NodeId>>,
+        Option<openraft::Vote<NodeId>>,
+    )> {
+        let applied = || self.raft.metrics().borrow().last_applied;
+        if self.is_shutdown() {
+            return Ok((applied(), None));
+        }
+        let me = self.raft.metrics().borrow().id;
+        let read = self.raft.with_raft_state(move |s| {
+            let vote = *s.vote_ref();
+            let ms = &s.membership_state;
+            let sole_voter = |node: NodeId| {
+                [ms.committed(), ms.effective()].into_iter().any(|m| {
+                    m.membership()
+                        .get_joint_config()
+                        .iter()
+                        .any(|voters| voters.len() == 1 && voters.contains(&node))
+                })
+            };
+            let leader = vote.leader_id().node_id;
+            let follows = leader != me && vote.is_committed() && sole_voter(leader);
+            let whole_log = follows || sole_voter(me);
+            (s.committed, whole_log, follows.then_some(vote))
+        });
+        let (committed, whole_log, vote) = match tokio::time::timeout(budget, read).await {
+            Ok(Ok(read)) => read,
+            // It stopped while it was asked.
+            Ok(Err(_)) => (None, false, None),
+            Err(_) => anyhow::bail!(
+                "partition {}: the raft core did not report its log within {budget:?}",
+                self.partition_id
+            ),
+        };
+        // The core publishes its log position before it takes a request, so
+        // this is at least what it held when it was asked.
+        let logged = self.raft.data_metrics().borrow().last_log;
+        Ok((
+            committed.max(logged.filter(|_| whole_log)).max(applied()),
+            vote,
+        ))
+    }
+
+    /// Applies everything this member received
+    /// ([`received_log_id`](Self::received_log_id)) to its engine, within
+    /// `budget` (#4684). For a member about to seed a new lineage from its
+    /// engine after its leader died: the last commit position a sole voter
+    /// reached is lost with it, so this member commits what it holds itself,
+    /// as the leader's next heartbeat would have.
+    pub async fn apply_received(&self, budget: std::time::Duration) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let (Some(target), vote) = self.received(budget).await? else {
+            return Ok(());
+        };
+        let mut metrics = self.raft.metrics();
+        if metrics.borrow().last_applied >= Some(target) {
+            return Ok(());
+        }
+        let apply = async {
+            if let Some(vote) = vote {
+                let answer = self
+                    .raft
+                    .append_entries(openraft::raft::AppendEntriesRequest {
+                        vote,
+                        prev_log_id: Some(target),
+                        entries: Vec::new(),
+                        leader_commit: Some(target),
+                    })
+                    .await?;
+                anyhow::ensure!(
+                    matches!(answer, openraft::raft::AppendEntriesResponse::Success),
+                    "partition {}: its log changed while it was applied: {answer:?}",
+                    self.partition_id
+                );
+            }
+            metrics
+                .wait_for(|m| m.last_applied >= Some(target) || m.running_state.is_err())
+                .await?
+                .running_state
+                .clone()?;
+            Ok(())
+        };
+        tokio::time::timeout_at(deadline, apply)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "partition {}: the entries up to {target} are received but not applied yet",
+                    self.partition_id
+                )
+            })?
     }
 
     /// Fails unless this member's Raft state is that of a fresh receiver: no log,
@@ -1261,9 +1578,9 @@ impl RaftPartition {
     /// [`DeepthiHandle::lifecycle_enter`]), so retirement is just:
     ///
     /// 1. Shut the Raft core down (no new state-machine work is dispatched).
-    /// 2. Close the member's snapshot-receive gate (#4497): chunk writes run on
-    ///    the inbound RPC's task, not under the lifecycle lock, so a started
-    ///    write is drained and every later one is refused.
+    /// 2. Close the member's snapshot files (#4497, #4828): openraft receives and
+    ///    sends snapshots on tasks it does not join, outside the lifecycle lock,
+    ///    so a started read or write is drained and every later one is refused.
     /// 3. Take the engine's lifecycle lock EXCLUSIVE (steps 2 and 3 share the
     ///    [`RETIRE_DRAIN_BOUND`]). Acquiring it retires this member's epoch and
     ///    waits until no shared holder is in flight; any operation that starts
@@ -1285,16 +1602,35 @@ impl RaftPartition {
     }
 
     /// [`retire`](Self::retire) with an explicit drain bound.
+    ///
+    /// Also closes the durable log (#4684): what it still deferred is flushed
+    /// and its background flusher joined. No file in the member directory is open
+    /// afterwards (#4828), so the caller may move, replace or reopen it.
     pub async fn retire_within(
+        &self,
+        bound: std::time::Duration,
+    ) -> std::io::Result<LifecycleExclusive> {
+        let exclusive = self.shut_down_and_drain(bound).await?;
+        if let Some(flusher) = self.log_flusher.clone() {
+            tokio::task::spawn_blocking(move || flusher.flush_and_close())
+                .await
+                .map_err(std::io::Error::other)??;
+        }
+        Ok(exclusive)
+    }
+
+    /// Shuts the core down and joins its state-machine work; the durable log
+    /// stays open.
+    async fn shut_down_and_drain(
         &self,
         bound: std::time::Duration,
     ) -> std::io::Result<LifecycleExclusive> {
         self.orphan_stop.stop();
         self.raft.shutdown().await.ok();
-        let gate = self.sm_halt.receive_gate();
+        let gate = self.sm_halt.snapshot_gate();
         let drain = async {
-            // The chunk writes of a snapshot being received run on the RPC's
-            // task, outside the lifecycle lock: refuse and drain them first.
+            // Snapshots are received and sent on openraft's own tasks, outside
+            // the lifecycle lock: drain and close their files first.
             tokio::task::spawn_blocking(move || gate.close())
                 .await
                 .map_err(std::io::Error::other)?;
@@ -1331,9 +1667,9 @@ impl RaftPartition {
     ///
     /// Halts the state machine first, so an install that has not published
     /// yet (including one parked on an [`InstallBarrier`](super::InstallBarrier))
-    /// refuses to publish, then [`retire`](Self::retire)s the member, which
-    /// shuts the core down, drains and refuses received snapshot chunk writes,
-    /// and joins every apply, detached snapshot build and install through the
+    /// refuses to publish, then drains the member like
+    /// [`retire`](Self::retire), which shuts the core down, drains and refuses
+    /// received snapshot chunk writes, and joins every apply, detached snapshot build and install through the
     /// engine lifecycle lock. A durable directory is left
     /// exactly as the crash found it.
     pub async fn crash(&self) -> std::io::Result<()> {
@@ -1344,15 +1680,29 @@ impl RaftPartition {
             let _publish = self.sm_engine.snapshot_publish_lock().await;
             self.sm_halt.halt();
         }
-        let retired = self.retire().await.map(drop);
-        // Stop and join the durable log flusher, so it can never persist this
-        // member's `state.json` over a successor's reopened directory.
+        let retired = self.shut_down_and_drain(RETIRE_DRAIN_BOUND).await.map(drop);
+        // Unlike a retirement, a crash flushes nothing. Stop and join the
+        // durable log flusher, so it can never persist this member's
+        // `state.json` over a successor's reopened directory.
         if let Some(flusher) = self.log_flusher.clone() {
             tokio::task::spawn_blocking(move || flusher.stop_and_join())
                 .await
                 .map_err(std::io::Error::other)?;
         }
         retired
+    }
+
+    /// TEST-ONLY (#4684): whether the durable log is fenced against writes.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn log_is_closed(&self) -> bool {
+        self.log_flusher.as_ref().is_some_and(|f| f.is_stopped())
+    }
+
+    /// TEST-ONLY (#4828): one more owner of the durable log, as a replication
+    /// task that outlives the shutdown is.
+    #[cfg(test)]
+    pub(super) fn log_owner_for_test(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.log_flusher.as_ref()?.owner_for_test()
     }
 
     /// TEST-ONLY (#4497): arms a one-shot barrier this member's next snapshot
@@ -1373,10 +1723,10 @@ impl RaftPartition {
         self.sm_engine.lifecycle_epoch() != self.sm_epoch
     }
 
-    /// Test-only: the gate this member's snapshot-receive writes run under.
+    /// Test-only: the gate that owns this member's open snapshot files.
     #[cfg(test)]
-    pub(crate) fn receive_gate(&self) -> Arc<super::halt::ReceiveGate> {
-        self.sm_halt.receive_gate()
+    pub(crate) fn snapshot_gate(&self) -> Arc<super::halt::SnapshotGate> {
+        self.sm_halt.snapshot_gate()
     }
 
     /// Test-only: this member's snapshot directory (for the volatile-reclaim
@@ -1510,6 +1860,34 @@ impl RaftPartition {
                 return Err(format!("log purge did not reach index {applied} in time"));
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Starts a new snapshot when the newest one names other voters than the
+    /// committed membership, i.e. predates the hand-off that made this node the
+    /// leader (#4854): the previous leader refuses it
+    /// ([`crate::lineage_guard`]). Only queues the build, so it is cheap to
+    /// call on every recovery tick. Best effort: it gives up when the raft core
+    /// does not answer within `budget`, and the next tick asks again.
+    pub async fn refresh_superseded_snapshot(&self, budget: std::time::Duration) {
+        let read = self.raft.with_raft_state(|st| {
+            let carried: Vec<NodeId> = st
+                .snapshot_meta
+                .last_membership
+                .membership()
+                .voter_ids()
+                .collect();
+            let committed: Vec<NodeId> = st
+                .membership_state
+                .committed()
+                .membership()
+                .voter_ids()
+                .collect();
+            crate::lineage_guard::snapshot_is_superseded(&carried, &committed)
+        });
+        let superseded = matches!(tokio::time::timeout(budget, read).await, Ok(Ok(true)));
+        if superseded && let Err(e) = self.raft.trigger().snapshot().await {
+            tracing::warn!("cannot replace a snapshot from before a hand-off: {e}");
         }
     }
 

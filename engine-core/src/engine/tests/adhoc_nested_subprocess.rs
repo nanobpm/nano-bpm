@@ -202,7 +202,7 @@ fn a_modification_cannot_create_a_tool_in_an_active_container() {
 /// modified by a retained Raft entry. Those accept the modification, so this
 /// build must too: rejecting it would make the replicas diverge.
 /// A replicated host registers the tool only once the partition activated
-/// `ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY` (#4761, see `adhoc_modify`).
+/// `ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY` (#4761, #4801, see `adhoc_modify`).
 #[test]
 fn a_modification_of_a_released_container_shape_is_decided_as_before() {
     let inner = task("B", "") + &sub_process("sub", "A", &task("A", ""));
@@ -335,4 +335,137 @@ fn only_a_nested_subprocess_tool_requires_the_capability() {
     assert!(!requires(model("p", &activating(r#"["sub"]"#), &sub, "")));
     let leaf = container("in1", r#"["A"]"#, &task("A", ""));
     assert!(!requires(model("p", &activating(r#"["in1"]"#), &leaf, "")));
+}
+
+/// `nested`, with a compensable body when `compensating`.
+#[cfg(feature = "serde")]
+fn gated(compensating: bool) -> ProcessDefinition {
+    if !compensating {
+        return nested("p");
+    }
+    let sub = sub_process("sub", "A", &compensable_task("A"));
+    let in1 = container("in1", r#"["sub"]"#, &sub);
+    model("p", &activating(r#"["in1"]"#), &in1, "")
+}
+
+/// Each container's stored `impl_type`, by container id.
+#[cfg(feature = "serde")]
+pub(super) fn stored_impl_types(record: &serde_json::Value) -> BTreeMap<String, serde_json::Value> {
+    record["ProcessDeployed"]["process"]["adhoc"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let id = c["container_id"].as_str().unwrap().to_string();
+            (id, c["impl_type"].clone())
+        })
+        .collect()
+}
+
+/// #4814: the stored form of the shape carries an `impl_type` variant no
+/// release before it knows, on the nested container only. A definition with
+/// the released shapes keeps the plain form.
+#[cfg(feature = "serde")]
+#[test]
+fn only_a_nested_subprocess_tool_is_stored_fenced() {
+    use serde_json::json;
+
+    use super::adhoc_compensation::record_of;
+    let stored = |def| stored_impl_types(&record_of(def));
+    let plain = json!("BpmnTask");
+    assert_eq!(
+        stored(nested("p")),
+        BTreeMap::from([
+            ("host".into(), plain.clone()),
+            ("in1".into(), json!({"NestedSubProcessTool": "BpmnTask"})),
+        ])
+    );
+    assert_eq!(
+        stored(gated(true))["in1"],
+        json!({"Compensating": {"NestedSubProcessTool": "BpmnTask"}})
+    );
+    // Released shapes: the tool in a top-level container, and a nested leaf.
+    let inner =
+        sub_process("sub", "A", &task("A", "")) + &container("in1", r#"["B"]"#, &task("B", ""));
+    let released = model("p", &activating(r#"["sub", "in1"]"#), &inner, "");
+    assert_eq!(
+        stored(released),
+        BTreeMap::from([("host".into(), plain.clone()), ("in1".into(), plain)])
+    );
+}
+
+/// #4814: the fenced form round-trips through the journal decoder and engine
+/// state (the snapshot payload), and the unfenced form `main` builds wrote
+/// before it is still read, as the same definition.
+#[cfg(feature = "serde")]
+#[test]
+fn the_fence_round_trips_and_reads_the_unreleased_form() {
+    use super::adhoc_compensation::record_of;
+    for compensating in [false, true] {
+        let def = gated(compensating);
+        let record = record_of(def.clone());
+        let event = crate::decode_event_json(&record.to_string()).unwrap();
+        let Event::ProcessDeployed { process, .. } = &event else {
+            panic!("{event:?}");
+        };
+        assert_eq!(*process, def);
+        assert_eq!(serde_json::to_value(&event).unwrap(), record);
+
+        let mut state = crate::state::State::default();
+        crate::state::apply(&mut state, &event);
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains(r#"{"NestedSubProcessTool":"BpmnTask"}"#));
+        let restored: crate::state::State = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_string(&restored).unwrap(), json);
+
+        let unfenced = record
+            .to_string()
+            .replace(r#"{"NestedSubProcessTool":"BpmnTask"}"#, r#""BpmnTask""#);
+        assert_ne!(unfenced, record.to_string());
+        assert_eq!(crate::decode_event_json(&unfenced).unwrap(), event);
+    }
+}
+
+/// The defect class of #4730, #4814 and #4717: each model capability has a variant in
+/// the stored form that a release without the capability cannot decode. The
+/// journal and snapshots have no other protection.
+#[cfg(feature = "serde")]
+#[test]
+fn every_model_capability_is_fenced_in_the_stored_form() {
+    use crate::model_capability::*;
+    for cap in MODEL_CAPABILITIES {
+        let (def, fence) = match *cap {
+            RECEIVE_TASK_CAPABILITY => {
+                let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+                    <bpmn:message id="m" name="m"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+                    <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:receiveTask id="r" messageRef="m" />
+                    <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="r" /></bpmn:process></bpmn:definitions>"#;
+                (
+                    crate::bpmn::parse_bpmn(xml).unwrap().remove(0),
+                    "ReceiveTask",
+                )
+            }
+            ADHOC_COMPENSATION_CAPABILITY => {
+                let inner = compensable_task("a");
+                (
+                    model("p", &activating(r#"["a"]"#), &inner, ""),
+                    "Compensating",
+                )
+            }
+            ADHOC_EVENT_SUBPROCESS_CAPABILITY => (
+                super::adhoc_event_subprocess::hosting(""),
+                "EventSubProcessHost",
+            ),
+            JOB_PRIORITY_CAPABILITY => (super::job_priority::prioritized_tool(), "PrioritizedTool"),
+            NESTED_ADHOC_SUBPROCESS_CAPABILITY => (nested("p"), "NestedSubProcessTool"),
+            NESTED_ADHOC_END_LISTENERS_CAPABILITY => (
+                super::adhoc_nested_end_listeners::nested(),
+                "NestedEndListeners",
+            ),
+            other => panic!("`{other}` needs a fence in the stored form (#4814)"),
+        };
+        assert_eq!(def.required_model_capabilities(), [*cap]);
+        let stored = serde_json::to_string(&def).unwrap();
+        assert!(stored.contains(&format!(r#"{{"{fence}":"#)), "{stored}");
+    }
 }

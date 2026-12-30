@@ -12,8 +12,10 @@
 //! - `POST /standby/v1/base-copy`: makes sure the outbox
 //!   (`NANOBPMN_STANDBY_OUTBOX`, outside the data directory) holds a
 //!   verified base copy, taking one if not, and returns its manifest. A
-//!   copy already in the outbox is reused, so a standby that resumes after
-//!   either side restarted pulls the same copy.
+//!   copy already in the outbox is reused while it can still be followed, so
+//!   a standby that resumes pulls the same copy. One that would be past the
+//!   hold budget is never handed out: the source waits for its exporter, then
+//!   refuses (#4777).
 //! - `GET /standby/v1/tail?after=&docs_after=`: the journal records and the
 //!   `local` document store's changes (#4454) after the standby's position.
 //! - `GET /standby/v1/document?seq=&offset=`: up to [`CHUNK_MAX`] bytes of the
@@ -39,6 +41,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -63,6 +66,12 @@ pub(crate) const OUTBOX_ENV: &str = "NANOBPMN_STANDBY_OUTBOX";
 /// Test hook: the release this source reports (honoured only with
 /// `NANOBPMN_DEBUG_BASE_COPY=1`), to exercise the release-window refusal.
 const DEBUG_RELEASE_ENV: &str = "NANOBPMN_DEBUG_STANDBY_RELEASE";
+/// Test hook, honoured like [`DEBUG_RELEASE_ENV`]: how long an attach waits
+/// for the exporter, in milliseconds, instead of [`BUDGET_WAIT`].
+const DEBUG_BUDGET_WAIT_ENV: &str = "NANOBPMN_DEBUG_STANDBY_BUDGET_WAIT_MS";
+/// How long an attach waits for the exporter to bring a new base copy within
+/// the hold budget before it is refused (#4777).
+const BUDGET_WAIT: Duration = Duration::from_secs(60);
 
 /// The most bytes one file request returns.
 pub(crate) const CHUNK_MAX: u64 = 8 * 1024 * 1024;
@@ -130,9 +139,7 @@ static OUTBOX: OnceLock<PathBuf> = OnceLock::new();
 
 /// Gathers the standby-source inputs from the environment and plans the
 /// source listener; a misconfiguration refuses to start (exit 2).
-pub(crate) fn source_plan_or_exit(partitions: usize, journal: Option<&Path>) -> Option<SourcePlan> {
-    let single_node =
-        crate::cluster::Topology::try_from_env(partitions as u64).is_ok_and(|t| t.is_single_node());
+pub(crate) fn source_plan_or_exit(single_node: bool, journal: Option<&Path>) -> Option<SourcePlan> {
     let plan = crate::falcon::internal_addr_from_env()
         .and_then(|addr| plan_source(single_node, addr, journal));
     match plan {
@@ -320,12 +327,15 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
         ));
     };
     let mut verified = VERIFIED.lock().await;
+    // A hold past its budget is released here, not only at the next compaction
+    // or tail request, so its copy is not handed out again (#4777).
+    check_hold();
     if let Some(m) = verified.as_ref() {
         // A copy whose hold was released can no longer be tailed: hand it out
         // again and every attach would end in 410 (#4455 review). Take a new
         // one instead. A copy still held is reused, so a resumed pull keeps
         // its manifest.
-        if may_reuse_copy(hold_released_for_reuse()) && documents_followable(m) {
+        if may_reuse_copy(hold_released_for_reuse()) && copy_followable(m) {
             return Ok(m.clone());
         }
         *verified = None;
@@ -336,7 +346,7 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
         if reuse_existing && dir.join(basecopy::MANIFEST_NAME).exists() {
             basecopy::verify_base_copy(&dir)
                 .ok()
-                .filter(documents_followable)
+                .filter(copy_followable)
         } else {
             None
         }
@@ -347,6 +357,8 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
     let manifest = match existing {
         Some(m) => m,
         None => {
+            // Before anything is cleared or held: a refusal changes nothing.
+            wait_for_budget().await?;
             // A cut-off or stale outbox copy: take a new one. Only a
             // directory positively identified as a base copy is cleared,
             // and never one that overlaps a storage source of this node.
@@ -367,7 +379,7 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
             // compaction must not remove events after its base position in
             // that window (#4455 review). The read model's cursor now is at
             // or below every position the copy can pin.
-            let previous = install_pre_copy_hold();
+            let previous = install_pre_copy_hold()?;
             match crate::base_copy_trigger::take(outbox).await {
                 Ok(m) => m,
                 Err(e) => {
@@ -382,13 +394,8 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
     // released the pre-copy hold while the copy streamed, the records it
     // needs may be gone: refuse this copy and keep the release, so the next
     // attach takes a new one (#4455 review).
-    if !finalize_copy_hold(manifest.read_model_position.min(manifest.base_position)) {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the segment hold was released while the base copy was taken; \
-             attach again to take a new one\n"
-                .into(),
-        ));
+    if !finalize_copy_hold(copy_start(&manifest)) {
+        return Err(outgrown_during_copy());
     }
     note_served(manifest.base_position).map_err(served_unrecorded)?;
     // The copy holds these changes: free them. A standby that follows an older
@@ -403,8 +410,154 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
                 .into(),
         ));
     }
+    // The writes during the copy count too, and no compaction may have looked
+    // since: never hand out a copy the first tail request refuses (#4777).
+    check_hold();
+    if hold_released_for_reuse() == Some(true) {
+        return Err(outgrown_during_copy());
+    }
     *verified = Some(manifest.clone());
     Ok(manifest)
+}
+
+/// The position a standby of the copy `m` asks from first.
+fn copy_start(m: &Manifest) -> u64 {
+    m.read_model_position.min(m.base_position)
+}
+
+/// Waits until a base copy taken now is within the hold budget (#4777). A copy
+/// starts at the read model's position, so an exporter that is behind makes it
+/// too old from the start. Refuses after [`BUDGET_WAIT`].
+async fn wait_for_budget() -> Result<(), (StatusCode, String)> {
+    let (source, shard) = crate::base_copy_trigger::registered()?;
+    let budget = standby_tail::hold_budget_from_env();
+    wait_within_budget(&source.shared, &shard, budget, budget_wait()).await
+}
+
+/// The position `shard` has projected, without waiting for its connection: a
+/// long operation may hold that for longer than any limit of the caller, so
+/// this reads the last commit through a connection of its own.
+fn read_model_position(
+    shard: &nanobpmn_read_model::ReadStore,
+) -> Result<u64, (StatusCode, String)> {
+    let db = shard.path().ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            "base copy refused: the read model is in memory\n".to_string(),
+        )
+    })?;
+    basecopy::exported_position(db).map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("cannot read the position of the source's read model: {e}\n"),
+        )
+    })
+}
+
+async fn wait_within_budget(
+    shared: &Arc<nano_server_storage::seglog::SegShared>,
+    shard: &Arc<nanobpmn_read_model::ReadStore>,
+    budget: u64,
+    limit: Duration,
+) -> Result<(), (StatusCode, String)> {
+    let started = Instant::now();
+    let mut reported = false;
+    loop {
+        let (log, store) = (Arc::clone(shared), Arc::clone(shard));
+        // Off the runtime: it reads files. Documents do not count: a new copy
+        // brings them all.
+        let (behind, decision) = tokio::task::spawn_blocking(move || {
+            let exported = read_model_position(&store)?;
+            let head = log.total_events.load(Ordering::Acquire);
+            Ok((
+                head.saturating_sub(exported),
+                standby_tail::decide_hold_now(&log, exported, 0, budget),
+            ))
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")))??;
+        let standby_tail::HoldDecision::Release { held_bytes } = decision else {
+            return Ok(());
+        };
+        if started.elapsed() >= limit {
+            let why = past_budget(behind, held_bytes, budget, limit);
+            tracing::warn!("{why}");
+            return Err((StatusCode::SERVICE_UNAVAILABLE, format!("{why}\n")));
+        }
+        if !reported {
+            tracing::info!(
+                behind,
+                held_bytes,
+                budget,
+                "standby attach: waiting for the read model before the base copy"
+            );
+            reported = true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn budget_wait() -> Duration {
+    std::env::var(DEBUG_BUDGET_WAIT_ENV)
+        .ok()
+        .filter(|_| crate::base_copy_trigger::enabled())
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(BUDGET_WAIT, Duration::from_millis)
+}
+
+/// Why no base copy was taken, and what to do: the read model is `behind`
+/// events after `waited`, or it is not and the active segment is too large.
+fn past_budget(behind: u64, held_bytes: u64, budget: u64, waited: Duration) -> String {
+    let (cause, action) = if behind > 0 {
+        (
+            format!("the source's read model is still {behind} events behind its journal"),
+            "Attach again once the read model has caught up. If it does not catch up, look for \
+             \"read-model export failed\" in the source's log"
+                .to_string(),
+        )
+    } else {
+        (
+            "the source's current journal segment is too large".to_string(),
+            format!(
+                "Attach again after the source's next snapshot, or restart the source with a \
+                 larger {}",
+                standby_tail::HOLD_BUDGET_ENV
+            ),
+        )
+    };
+    format!(
+        "standby attach refused: after a wait of {} s, {cause}. A base copy taken now would start \
+         {held_bytes} bytes behind, past the hold budget of {budget} bytes ({}), so the standby \
+         could not follow it. No copy was taken, and the source serves on. {action}",
+        waited.as_secs(),
+        standby_tail::HOLD_BUDGET_ENV
+    )
+}
+
+/// The refusal of a copy that fell past the hold budget while it was taken.
+fn outgrown_during_copy() -> (StatusCode, String) {
+    let env = standby_tail::HOLD_BUDGET_ENV;
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!(
+            "standby attach refused: while the base copy was taken, the journal and documents \
+             after it grew past the hold budget of {} bytes ({env}), so the standby could not follow the copy. The \
+             source serves on. Attach again at a quieter time to take a new copy. If this happens \
+             again, restart the source with a larger {env}\n",
+            standby_tail::hold_budget_from_env()
+        ),
+    )
+}
+
+/// Whether everything after the copy `m` is still held. Once a standby followed
+/// past its start, compaction may have removed what a new one needs (#4777).
+fn copy_followable(m: &Manifest) -> bool {
+    let hold = *HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    holds_from(hold, copy_start(m)) && documents_followable(m)
+}
+
+fn holds_from(hold: Option<Hold>, start: u64) -> bool {
+    hold.is_some_and(|h| !h.released && h.acked <= start)
 }
 
 /// Whether every document change since the copy `m` can still be sent
@@ -688,18 +841,22 @@ pub(crate) fn check_hold() {
 /// Installs a hold at the source read model's cursor ahead of a new base
 /// copy, returning the hold it replaced (#4455 review). Without a
 /// registered source there is nothing to compact, so nothing is held.
-fn install_pre_copy_hold() -> Option<Hold> {
+fn install_pre_copy_hold() -> Result<Option<Hold>, (StatusCode, String)> {
+    let acked = match crate::base_copy_trigger::registered() {
+        Ok((_, shard)) => Some(read_model_position(&shard)?),
+        Err(_) => None,
+    };
     let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
     let previous = *hold;
-    if let Ok((_, shard)) = crate::base_copy_trigger::registered() {
+    if let Some(acked) = acked {
         *hold = Some(Hold {
-            acked: shard.exported_position() as u64,
+            acked,
             released: false,
             generation: next_hold_generation(),
         });
         persist(&hold);
     }
-    previous
+    Ok(previous)
 }
 
 /// Puts back the hold [`install_pre_copy_hold`] replaced, after a failed copy.
@@ -1125,6 +1282,12 @@ async fn file(
     if let Err(r) = secret_gate(&headers) {
         return r.into_response();
     }
+    offered_file(q).await
+}
+
+/// The answer to an authorized [`file`] request. It waits while a base copy is
+/// written or checked for another attach.
+async fn offered_file(q: FileQuery) -> Response {
     let (Some(outbox), Some(manifest)) = (OUTBOX.get().cloned(), VERIFIED.lock().await.clone())
     else {
         return (
@@ -1283,31 +1446,116 @@ pub(crate) async fn run_cli(args: &[String]) -> Option<i32> {
     }
 }
 
+/// How long a source may stay silent before a standby gives up on it (#4895).
+/// A healthy source answers most requests within seconds.
+const SILENCE: Duration = Duration::from_secs(30);
+/// [`SILENCE`] for the event tail: it needs the source's read-model
+/// connection, which a long scan or history deletion can hold for minutes.
+const TAIL_SILENCE: Duration = Duration::from_secs(5 * 60);
+/// [`SILENCE`] for a file of the base copy: the source answers only once it no
+/// longer writes or checks a copy for another attach (it holds [`VERIFIED`]).
+const FILE_SILENCE: Duration = Duration::from_secs(60 * 60);
+
+/// The time `limit` allows, or a short one under the test hook.
+fn silence(limit: Duration) -> Duration {
+    if nano_server_storage::handover::hooked("standby-short-silence") {
+        return Duration::from_secs(2);
+    }
+    limit
+}
+
+/// What a standby reads from its source. Each has its own silence limit.
+#[derive(Clone, Copy)]
+enum Resource {
+    File,
+    Tail,
+    Document,
+}
+
+impl Resource {
+    fn path(self) -> &'static str {
+        match self {
+            Self::File => FILE_PATH,
+            Self::Tail => TAIL_PATH,
+            Self::Document => DOCUMENT_PATH,
+        }
+    }
+
+    fn silence_limit(self) -> Duration {
+        match self {
+            Self::File => FILE_SILENCE,
+            Self::Tail => TAIL_SILENCE,
+            Self::Document => SILENCE,
+        }
+    }
+}
+
+/// Why no whole answer came from the source.
+fn no_answer(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        format!("the source did not answer in time: {e}")
+    } else {
+        e.to_string()
+    }
+}
+
 #[derive(Clone)]
 struct Remote {
     client: reqwest::Client,
+    /// One client per [`Resource`], as reqwest limits silence per client.
+    files: reqwest::Client,
+    tail: reqwest::Client,
+    documents: reqwest::Client,
     base: String,
 }
 
 impl Remote {
     fn new(base: String) -> Result<Self, String> {
-        let mut builder = nano_tls::reqwest_client_builder();
         let mut base = base;
         let tls = nano_server_net::cluster_tls::ClusterTls::effective();
-        if let Some(cfg) = tls.client_config().map_err(|e| e.to_string())? {
-            builder = builder.use_preconfigured_tls((*cfg).clone());
-            if let Some(up) = nano_server_net::cluster_tls::upgrade_plaintext_url(&base) {
-                base = up;
-            }
+        let tls = tls.client_config().map_err(|e| e.to_string())?;
+        let builder = || match &tls {
+            Some(cfg) => nano_tls::reqwest_client_builder().use_preconfigured_tls((**cfg).clone()),
+            None => nano_tls::reqwest_client_builder(),
+        };
+        if tls.is_some()
+            && let Some(up) = nano_server_net::cluster_tls::upgrade_plaintext_url(&base)
+        {
+            base = up;
         }
+        let reader = |what: Resource| {
+            builder()
+                .read_timeout(silence(what.silence_limit()))
+                .build()
+                .map_err(|e| e.to_string())
+        };
         Ok(Self {
-            client: builder.build().map_err(|e| e.to_string())?,
+            client: builder().build().map_err(|e| e.to_string())?,
+            files: reader(Resource::File)?,
+            tail: reader(Resource::Tail)?,
+            documents: reader(Resource::Document)?,
             base,
         })
     }
 
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let mut req = self.client.request(method, format!("{}{path}", self.base));
+    /// A `GET` of `what`, which fails when the source stays silent for longer
+    /// than [`Resource::silence_limit`] (#4895).
+    fn read(&self, what: Resource) -> reqwest::RequestBuilder {
+        let client = match what {
+            Resource::File => &self.files,
+            Resource::Tail => &self.tail,
+            Resource::Document => &self.documents,
+        };
+        self.authorized(client.get(format!("{}{}", self.base, what.path())))
+    }
+
+    /// A `POST`. It has no time limit of its own: a source is silent while it
+    /// writes a base copy or drains, for as long as that takes.
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        self.authorized(self.client.post(format!("{}{path}", self.base)))
+    }
+
+    fn authorized(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         // The installed secret set (config file or env), as peer probes send it.
         if let Some((header, value)) = nano_server_net::secret::outbound_peer_credential() {
             req = req.header(header, value);
@@ -1320,9 +1568,9 @@ impl Remote {
         &self,
         req: reqwest::RequestBuilder,
     ) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
-        let resp = req.send().await.map_err(|e| (None, e.to_string()))?;
+        let resp = req.send().await.map_err(|e| (None, no_answer(&e)))?;
         let status = resp.status();
-        let body = resp.bytes().await.map_err(|e| (None, e.to_string()))?;
+        let body = resp.bytes().await.map_err(|e| (None, no_answer(&e)))?;
         if !status.is_success() {
             let code = StatusCode::from_u16(status.as_u16()).ok();
             return Err((
@@ -1345,7 +1593,7 @@ impl Remote {
         let resp = req
             .send()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, no_answer(&e)))?;
         let id = resp
             .headers()
             .get(JOURNAL_ID_HEADER)
@@ -1355,7 +1603,7 @@ impl Remote {
         let body = resp
             .bytes()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, no_answer(&e)))?;
         if !status.is_success() {
             return Err(io::Error::other(format!(
                 "the source answered {status}: {}",
@@ -1372,12 +1620,12 @@ impl Remote {
         let resp = req
             .send()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, no_answer(&e)))?;
         let status = resp.status();
         let body = resp
             .bytes()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, no_answer(&e)))?;
         if !status.is_success() {
             return Err(io::Error::other(format!(
                 "the source answered {status}: {}",
@@ -1395,7 +1643,8 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
     let raw = remote
         .send(
             remote
-                .request(reqwest::Method::POST, ATTACH_PATH)
+                .post(ATTACH_PATH)
+                .timeout(silence(SILENCE))
                 .header("content-type", "application/json")
                 .body(body),
         )
@@ -1410,7 +1659,7 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
         source.release, source.snapshot_format
     );
     let (manifest_raw, journal_id) = remote
-        .send_with_journal(remote.request(reqwest::Method::POST, BASE_COPY_PATH))
+        .send_with_journal(remote.post(BASE_COPY_PATH))
         .await
         .map_err(|e| e.to_string())?;
     let _: Manifest = serde_json::from_slice(&manifest_raw)
@@ -1452,12 +1701,11 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
         // The crash points of the recovery (#4424): the real-process tests
         // kill the attach at each one and run it again.
         nano_server_storage::handover::crash_point("copy recovered");
-        let store = nanobpmn_read_model::ReadStore::open(Some(&dest.join("read-model.sqlite")))
-            .map_err(|e| {
-                PullError::Io(io::Error::other(format!(
-                    "opening the copied read model: {e}"
-                )))
-            })?;
+        let store = open_read_model(&dest, &recovery).map_err(|e| {
+            PullError::Io(io::Error::other(format!(
+                "opening the copied read model: {e}"
+            )))
+        })?;
         nano_server_storage::handover::crash_point("read model opened");
         // The engine-dependent backfills a read-model upgrade leaves pending
         // (the same ones normal recovery runs; both are idempotent).
@@ -1578,6 +1826,26 @@ struct Round<'a> {
     store: &'a Arc<nanobpmn_read_model::ReadStore>,
 }
 
+/// The copied read model, with its history files when the split is on. A copy of
+/// a split read model is refused when it is off.
+fn open_read_model(
+    dir: &Path,
+    recovery: &nano_server_storage::seglog::SegRecovery,
+) -> Result<nanobpmn_read_model::ReadStore, nanobpmn_read_model::history::HistoryError> {
+    use crate::split_history;
+    let volume = dir.to_path_buf();
+    split_history::open_store(
+        Some(&dir.join("read-model.sqlite")),
+        0,
+        Some(split_history::LogRange {
+            floor: recovery.first_index,
+            end: recovery.total_events,
+        }),
+        0,
+        Box::new(move || Some(crate::disk_space_bytes(&volume)?.0)),
+    )
+}
+
 /// Refuses a source whose journal ends below the standby's own (`own`). The
 /// request names only the read model's cursor, which may trail the journal
 /// after an interrupted projection, so the source cannot see this itself.
@@ -1606,11 +1874,10 @@ fn follow_blocking(
         basecopy_transfer::check_attached(dir, source).map_err(|e| other(&e))?;
     let (mut engine, recovery) = seglog::recover(dir).map_err(|e| other(&e))?;
     let shared = Arc::clone(&recovery.shared);
+    let read_model = open_read_model(dir, &recovery);
     drop(recovery);
     let mut seg = standby_tail::open_durable(Arc::clone(&shared)).map_err(|e| other(&e))?;
-    let store = nanobpmn_read_model::ReadStore::open(Some(&dir.join("read-model.sqlite")))
-        .map_err(|e| other(&e))?;
-    let store = Arc::new(store);
+    let store = Arc::new(read_model.map_err(|e| other(&e))?);
     // Recovery replays terminal instances back into memory. When the read
     // model has projected the whole journal they are all projected, so reap
     // them now (#4455 review); otherwise the first round projects the rest
@@ -1630,7 +1897,7 @@ fn follow_blocking(
         // base copy's `R`..`B`), so those events are projected too.
         let after = (store.exported_position() as u64).min(own);
         let req = remote
-            .request(reqwest::Method::GET, TAIL_PATH)
+            .read(Resource::Tail)
             .query(&[("after", after), ("max", TAIL_MAX)])
             .query(&[("journal", journal.as_str())])
             .query(&docs_seq.map(|seq| [("docs_after", seq)]));
@@ -1756,7 +2023,7 @@ fn apply_documents(
         let size = change.put.as_ref().map_or(0, |p| p.bytes);
         while (content.len() as u64) < size {
             let req = remote
-                .request(reqwest::Method::GET, DOCUMENT_PATH)
+                .read(Resource::Document)
                 .query(&[("seq", change.seq), ("offset", content.len() as u64)])
                 .query(&[("journal", journal)]);
             let chunk = match handle.block_on(remote.send_status(req)) {
@@ -1817,7 +2084,7 @@ impl HttpSource {
     fn chunk(&self, path: &str, offset: u64) -> io::Result<bytes::Bytes> {
         let req = self
             .remote
-            .request(reqwest::Method::GET, FILE_PATH)
+            .read(Resource::File)
             .query(&[("path", path)])
             .query(&[("offset", offset), ("len", CHUNK_MAX)]);
         self.handle.block_on(self.remote.send(req))
@@ -1826,11 +2093,10 @@ impl HttpSource {
 
 impl CopySource for HttpSource {
     fn manifest(&mut self) -> io::Result<Manifest> {
-        let (raw, id) =
-            self.handle
-                .block_on(self.remote.send_with_journal(
-                    self.remote.request(reqwest::Method::POST, BASE_COPY_PATH),
-                ))?;
+        let (raw, id) = self.handle.block_on(
+            self.remote
+                .send_with_journal(self.remote.post(BASE_COPY_PATH)),
+        )?;
         if id != self.journal_id {
             return Err(io::Error::other(
                 "the source's journal changed during the attach; attach again",
@@ -1882,11 +2148,136 @@ impl Read for ChunkReader {
 mod tests {
     /// #4455 review: an outbox copy is reused only under a live hold this
     /// process installed; a restarted source (no hold) regenerates it.
+    /// A healthy source may be silent for long on these two only: see
+    /// [`TAIL_SILENCE`] and [`FILE_SILENCE`] (#4895).
+    #[test]
+    fn only_the_tail_and_files_may_wait_for_a_busy_source() {
+        assert_eq!(Resource::Document.silence_limit(), SILENCE);
+        assert!(Resource::Tail.silence_limit() >= Duration::from_secs(5 * 60));
+        assert!(Resource::File.silence_limit() >= Duration::from_secs(60 * 60));
+    }
+
+    /// The file route waits while the source writes a base copy for another
+    /// attach, so a pull may not give up on it as on a document (#4895).
+    #[tokio::test(start_paused = true)]
+    async fn a_file_request_waits_out_another_base_copy() {
+        let copying = VERIFIED.lock().await;
+        let answer = offered_file(FileQuery {
+            path: "x".into(),
+            offset: 0,
+            len: None,
+        });
+        tokio::pin!(answer);
+        let given_up = tokio::time::timeout(SILENCE * 2, &mut answer).await;
+        assert!(given_up.is_err(), "it answered during the copy");
+        drop(copying);
+        let limit = Resource::File.silence_limit();
+        assert!(tokio::time::timeout(limit, answer).await.is_ok());
+    }
+
     #[test]
     fn an_outbox_copy_is_reused_only_under_a_live_hold() {
         assert!(!may_reuse_copy(None));
         assert!(!may_reuse_copy(Some(true)));
         assert!(may_reuse_copy(Some(false)));
+    }
+
+    /// #4777: a copy is handed out again only while the hold still starts at
+    /// or below it.
+    #[test]
+    fn a_copy_the_hold_moved_past_is_not_reused() {
+        let hold = |acked, released| {
+            Some(Hold {
+                acked,
+                released,
+                generation: 1,
+            })
+        };
+        assert!(holds_from(hold(5, false), 5));
+        assert!(!holds_from(hold(6, false), 5));
+        assert!(!holds_from(hold(5, true), 5));
+        assert!(!holds_from(None, 5));
+    }
+
+    /// #4777: the wait ends at its limit, also while a long operation holds
+    /// the read model's connection.
+    #[tokio::test]
+    async fn the_budget_wait_ends_while_the_read_model_is_busy() {
+        use nanobpmn_engine_core::dmn::{DecisionType, EvaluatedDecision};
+        use nanobpmn_engine_core::{Event, Value};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = tmp.path().join("journal.jsonl");
+        std::fs::write(&journal, [b'x'; 200]).unwrap();
+        let shared = nano_server_storage::seglog::SegShared::legacy(journal);
+        shared.total_events.store(7, Ordering::Release);
+        let db = tmp.path().join("read-model.sqlite");
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(Some(&db)).unwrap());
+        store
+            .export(&[&Event::DecisionEvaluated {
+                instance_key: 5,
+                element_instance_key: 6,
+                element_id: "brt".into(),
+                decision_key: 8,
+                decision_id: "d".into(),
+                decision_output: Value::Int(0),
+                evaluated_decisions: vec![EvaluatedDecision {
+                    decision_id: "d".into(),
+                    decision_name: "d".into(),
+                    decision_type: DecisionType::DecisionTable,
+                    decision_output: Value::Int(0),
+                    evaluated_inputs: Vec::new(),
+                    matched_rules: Vec::new(),
+                    decision_key: 8,
+                    decision_version: 1,
+                }],
+                evaluated_at: 1,
+                decision_evaluation_key: 9,
+                failure: None,
+                decision_requirements_key: 7,
+                decision_requirements_id: "drg".into(),
+            }])
+            .unwrap();
+
+        // The visit runs with the connection held, until `release` is dropped.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (entered, holding) = std::sync::mpsc::channel();
+        let busy = Arc::clone(&store);
+        let holder = std::thread::spawn(move || {
+            busy.try_visit_decision_instances_with_archive(&mut |_| {
+                entered.send(()).unwrap();
+                let _ = released.recv();
+            })
+        });
+        holding.recv().unwrap();
+        assert_eq!(store.try_exported_position(), None, "connection held");
+
+        let waited = tokio::time::timeout(
+            Duration::from_secs(30),
+            wait_within_budget(&shared, &store, 100, Duration::from_millis(200)),
+        )
+        .await;
+        drop(release);
+        holder.join().unwrap().unwrap();
+        let (status, why) = waited.expect("the wait is bounded").unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(why.contains("still 6 events behind"), "{why}");
+    }
+
+    /// #4777: a caught-up read model is not blamed for a large segment.
+    #[test]
+    fn the_budget_refusal_names_its_cause_and_what_to_do() {
+        let wait = Duration::from_secs(60);
+        let lagging = past_budget(7, 200, 100, wait);
+        assert!(lagging.contains("still 7 events behind"), "{lagging}");
+        assert!(lagging.contains("once the read model"), "{lagging}");
+        let large = past_budget(0, 200, 100, wait);
+        assert!(large.contains("segment is too large"), "{large}");
+        assert!(large.contains("next snapshot"), "{large}");
+        for why in [lagging, large] {
+            assert!(why.contains("200 bytes behind"), "{why}");
+            assert!(why.contains("100 bytes (NANOBPMN_STANDBY_HOLD_BYTES)"));
+        }
     }
 
     /// #4543: a hold restored at boot is tailed, but its outbox copy is

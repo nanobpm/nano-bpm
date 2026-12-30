@@ -108,7 +108,7 @@ fn fill(port: u16, dir: &Path, bytes: u64) {
                     }
                     if !n.is_multiple_of(ACTIVE_EVERY) {
                         for job in activate_of(port, JOB_TYPE, 1, 600_000) {
-                            assert_eq!(complete(port, &job), 204);
+                            assert_eq!(complete(port, &job), Some(204));
                         }
                     }
                     if n.is_multiple_of(2000) {
@@ -155,11 +155,16 @@ fn write_pause_of_a_go_live() {
     let copied =
         nano_server_storage::basecopy::latest_snapshot_covered(&pair.standby_dir()).unwrap();
 
-    // Clients that write to the source until the pause.
+    // Clients that write to the source until the pause: as fast as they can
+    // for a real measurement, otherwise at the standby's pace (#4755).
     let stop = Arc::new(AtomicBool::new(false));
+    let pace = Pace::new();
+    if !measured {
+        pace.limit();
+    }
     let writers: Vec<_> = (0..2)
         .map(|_| {
-            let (port, stop) = (source.port, Arc::clone(&stop));
+            let (port, stop, pace) = (source.port, Arc::clone(&stop), Arc::clone(&pace));
             std::thread::spawn(move || {
                 let mut keys = BTreeSet::new();
                 // When the last accepted write was sent: it committed before
@@ -167,7 +172,9 @@ fn write_pause_of_a_go_live() {
                 let mut last_sent = None;
                 while !stop.load(Ordering::Relaxed) {
                     let sent = Instant::now();
-                    if let Some(key) = create_of(port, PROCESS) {
+                    if pace.admits()
+                        && let Some(key) = create_of(port, PROCESS)
+                    {
                         keys.insert(key);
                         last_sent = Some(sent);
                     }
@@ -193,10 +200,25 @@ fn write_pause_of_a_go_live() {
             .unwrap(),
     );
     let (log, ports) = watch(&mut leader);
-    let started = Instant::now();
+    // The budget is for one round, not for the whole go-live: how many rounds
+    // it takes, and how long each is, depends on the machine.
+    let (mut rounds, mut progressed) = (0, Instant::now());
     while seen(&log, "STANDBY_LEADING").is_none() {
         assert!(leader.exited().is_none(), "the go-live failed");
-        assert!(measured || started.elapsed() < BUDGET, "no go-live");
+        let now = {
+            let log = log.lock().unwrap();
+            log.iter().filter(|(_, l)| l.starts_with(ROUND)).count()
+        };
+        if now > rounds {
+            (rounds, progressed) = (now, Instant::now());
+            if !measured {
+                pace.round();
+            }
+        }
+        assert!(
+            measured || progressed.elapsed() < BUDGET,
+            "no go-live: no progress since round {rounds}"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     // Its own clock: the checkpoint before the drain may take long on real data.

@@ -3,26 +3,39 @@
 //!
 //! A process kill keeps everything the process wrote. A power loss keeps only
 //! what was synced: a file's bytes as of its last fsync, a directory's entries
-//! as of the directory's last fsync. A [`Recorder`] watches one flat directory
-//! and tracks exactly that, from two sources: the journal's own barriers
-//! ([`crate::seglog::sync_file`]) and SQLite's, through a VFS that forwards to
-//! the default one ([`store_uri`]).
+//! as of the directory's last fsync. A [`Recorder`] watches one directory tree
+//! and tracks exactly that, from two sources: our own barriers
+//! ([`crate::durable_fs::sync_file`]) and SQLite's, through a VFS that forwards
+//! to the default one ([`store_uri`]). A rename must stay within one directory:
+//! one across directories is seen as an unrelated creation and removal.
 //!
 //! Around every barrier, and at each [`step`], it captures the disks a power
 //! loss at that moment could leave ([`Loss`]). A test boots each of them.
 //!
 //! A barrier the recorder does not see makes its model lose MORE than a real
 //! disk would, so a missing hook shows up as a failing test, never as a
-//! falsely passing one.
+//! falsely passing one. The reverse, a sync the model assumes and SQLite does
+//! not make, could hide a defect: `sqlite_makes_the_syncs_the_model_records`
+//! compares the model with the syncs the bundled SQLite really makes.
+//!
+//! # What the model assumes
+//!
+//! - SQLite's default VFS is its Unix one, built without
+//!   `SQLITE_DISABLE_DIRSYNC`. The first sync of a WAL or rollback journal that
+//!   it opened to create also syncs the directory, and so does a deletion that
+//!   asks for it.
+//! - A rename is atomic: a power loss leaves the old name or the new one.
+//! - The filesystem and the disk honour a sync of a file and of a directory:
+//!   once it returns, those contents or entries survive.
 
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     reason = "test-only module: clippy.toml allow-unwrap-in-tests covers only cfg(test) modules, \
-not one gated by cfg(all(test, unix))"
+not one the test-hooks feature also compiles"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::fs::{self, File};
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -33,31 +46,38 @@ use rusqlite::ffi;
 
 /// What a power loss takes with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Loss {
+pub enum Loss {
     /// Every unsynced write: file contents, creations, renames and removals.
     Everything,
     /// Unsynced file contents only: the filesystem had already committed the
     /// creations, renames and removals on its own.
     Contents,
     /// Every unsynced write but one creation, rename or removal of a name: a
-    /// filesystem may commit unrelated directory changes in any order.
+    /// filesystem may commit unrelated directory changes in any order. A
+    /// recursive removal is one such change per name, so it can be half done.
     AllButOneName,
 }
 
 /// The files a power loss leaves behind.
 #[derive(Clone)]
-pub(crate) struct Image {
-    pub(crate) loss: Loss,
+pub struct Image {
+    pub loss: Loss,
     /// The last [`step`] reached, if any.
-    pub(crate) after: Option<String>,
-    pub(crate) files: BTreeMap<String, Arc<Vec<u8>>>,
+    pub after: Option<String>,
+    /// By path below the watched directory, `/`-separated.
+    pub files: BTreeMap<String, Arc<Vec<u8>>>,
+    /// The directories below the watched one, parents first.
+    pub dirs: BTreeSet<String>,
 }
 
 impl Image {
     /// Writes the image as directory `dir`, replacing what is there.
-    pub(crate) fn restore(&self, dir: &Path) {
+    pub fn restore(&self, dir: &Path) {
         let _ = fs::remove_dir_all(dir);
         fs::create_dir_all(dir).unwrap();
+        for name in &self.dirs {
+            fs::create_dir(dir.join(name)).unwrap();
+        }
         for (name, bytes) in &self.files {
             fs::write(dir.join(name), bytes.as_slice()).unwrap();
         }
@@ -71,54 +91,96 @@ struct Synced {
     bytes: Arc<Vec<u8>>,
 }
 
+/// What a directory entry names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Node {
+    ino: u64,
+    dir: bool,
+}
+
+type Entries = BTreeMap<String, Node>;
+
+/// The entries of every directory, by its inode.
+type Tree = BTreeMap<u64, Entries>;
+
 struct Disk {
     root: PathBuf,
     root_ino: u64,
-    /// The directory entries as of its last sync: name to inode.
-    entries: BTreeMap<String, u64>,
+    /// The entries of each directory as of its last sync. One never synced has
+    /// none.
+    synced: Tree,
+    /// Keeps the inode number of each synced directory from being reused.
+    dir_handles: BTreeMap<u64, File>,
     contents: BTreeMap<u64, Synced>,
     after: Option<String>,
     images: Vec<Image>,
+    /// The completed syncs: the inode, and its path below `root`.
+    syncs: Vec<(u64, PathBuf)>,
     /// Whether syncing the directory fails.
     broken: bool,
 }
 
 impl Disk {
-    /// The current entries. SQLite rebuilds its shared-memory index after a
-    /// crash and never syncs it, so it is not part of the disk.
-    fn listing(&self) -> BTreeMap<String, u64> {
-        let entries = fs::read_dir(&self.root).unwrap().flatten();
-        entries
-            .filter_map(|e| {
+    /// The current entries of every directory, and the path of every inode.
+    /// SQLite rebuilds its shared-memory index after a crash and never syncs
+    /// it, so it is not part of the disk.
+    fn listing(&self) -> (Tree, BTreeMap<u64, PathBuf>) {
+        let mut tree = Tree::new();
+        let mut paths = BTreeMap::from([(self.root_ino, self.root.clone())]);
+        let mut pending = vec![(self.root_ino, self.root.clone())];
+        while let Some((dir_ino, dir)) = pending.pop() {
+            let mut entries = Entries::new();
+            // Something removed since it was listed is simply not there.
+            for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
-                // A file removed since the listing is simply not there.
-                let meta = e.metadata().ok()?;
-                (meta.is_file() && !name.ends_with("-shm")).then(|| (name, meta.ino()))
-            })
-            .collect()
+                let Ok(meta) = e.metadata() else { continue };
+                if name.ends_with("-shm") || !(meta.is_file() || meta.is_dir()) {
+                    continue;
+                }
+                let (ino, dir) = (meta.ino(), meta.is_dir());
+                paths.insert(ino, e.path());
+                if dir {
+                    pending.push((ino, e.path()));
+                }
+                entries.insert(name, Node { ino, dir });
+            }
+            tree.insert(dir_ino, entries);
+        }
+        (tree, paths)
     }
 
-    fn sync_contents(&mut self, name: &str, ino: u64) {
-        if !self.contents.contains_key(&ino) {
-            let handle = File::open(self.root.join(name)).unwrap();
-            let bytes = Arc::default();
-            self.contents.insert(ino, Synced { handle, bytes });
-        }
+    fn sync_contents(&mut self, path: &Path, ino: u64) {
+        self.contents.entry(ino).or_insert_with(|| Synced {
+            handle: File::open(path).unwrap(),
+            bytes: Arc::default(),
+        });
         let synced = self.contents.get_mut(&ino).unwrap();
         let mut bytes = vec![0; synced.handle.metadata().unwrap().len() as usize];
         synced.handle.read_exact_at(&mut bytes, 0).unwrap();
         synced.bytes = Arc::new(bytes);
     }
 
+    /// Makes `path`, of inode `ino`, durable as it is now.
+    fn sync_node(&mut self, tree: &Tree, path: &Path, ino: u64) {
+        if let Some(entries) = tree.get(&ino) {
+            let handles = &mut self.dir_handles;
+            handles
+                .entry(ino)
+                .or_insert_with(|| File::open(path).unwrap());
+            self.synced.insert(ino, entries.clone());
+        } else {
+            self.sync_contents(path, ino);
+        }
+    }
+
     /// Records a completed sync of inode `ino`, if it is on this disk.
     fn synced(&mut self, ino: u64) {
-        if ino == self.root_ino {
+        let (tree, paths) = self.listing();
+        if let Some(path) = paths.get(&ino) {
+            let name = path.strip_prefix(&self.root).unwrap();
+            self.syncs.push((ino, name.to_owned()));
             self.capture();
-            self.entries = self.listing();
-            self.capture();
-        } else if let Some((name, _)) = self.listing().into_iter().find(|(_, i)| *i == ino) {
-            self.capture();
-            self.sync_contents(&name, ino);
+            self.sync_node(&tree, path, ino);
             self.capture();
         }
     }
@@ -126,48 +188,88 @@ impl Disk {
     /// Captures the disk each [`Loss`] would leave now, unless it was already
     /// captured.
     fn capture(&mut self) {
-        let current = self.listing();
-        let mut losses = vec![(Loss::Everything, self.entries.clone())];
-        let changed = current
-            .iter()
-            .filter(|(name, ino)| self.entries.get(*name) != Some(*ino));
-        for (name, ino) in changed {
-            let mut entries = self.entries.clone();
-            put(&mut entries, &current, name, *ino);
-            losses.push((Loss::AllButOneName, entries));
-        }
-        for (name, ino) in &self.entries {
-            // A name whose file lives on under another one was renamed.
-            if !current.contains_key(name) && !current.values().any(|i| i == ino) {
-                let mut entries = self.entries.clone();
-                entries.remove(name);
-                losses.push((Loss::AllButOneName, entries));
+        let (current, _) = self.listing();
+        let mut losses = vec![(Loss::Everything, self.synced.clone())];
+        let none = Entries::new();
+        let inos: BTreeSet<u64> = self.synced.keys().chain(current.keys()).copied().collect();
+        for dir in inos {
+            let synced = self.synced.get(&dir).unwrap_or(&none);
+            // A removed directory was emptied first.
+            let current = current.get(&dir).unwrap_or(&none);
+            for entries in one_name_kept(synced, current) {
+                let mut tree = self.synced.clone();
+                tree.insert(dir, entries);
+                losses.push((Loss::AllButOneName, tree));
             }
         }
         losses.push((Loss::Contents, current));
-        for (loss, entries) in losses {
-            let files: BTreeMap<_, _> = entries
-                .into_iter()
-                .map(|(name, ino)| {
-                    let bytes = self.contents.get(&ino).map(|s| Arc::clone(&s.bytes));
-                    (name, bytes.unwrap_or_default())
-                })
-                .collect();
-            let known = |i: &Image| i.loss == loss && i.after == self.after && i.files == files;
+        for (loss, tree) in losses {
+            let image = self.image(loss, &tree);
+            let known = |i: &Image| {
+                i.loss == loss
+                    && i.after == image.after
+                    && i.files == image.files
+                    && i.dirs == image.dirs
+            };
             if !self.images.iter().any(known) {
-                let after = self.after.clone();
-                self.images.push(Image { loss, after, files });
+                self.images.push(image);
             }
+        }
+    }
+
+    /// The files reachable from the root of `tree`, with their synced contents.
+    fn image(&self, loss: Loss, tree: &Tree) -> Image {
+        let mut files = BTreeMap::new();
+        let mut dirs = BTreeSet::new();
+        let mut pending = vec![(self.root_ino, String::new())];
+        while let Some((ino, prefix)) = pending.pop() {
+            for (name, node) in tree.get(&ino).into_iter().flatten() {
+                let path = format!("{prefix}{name}");
+                if node.dir {
+                    pending.push((node.ino, format!("{path}/")));
+                    dirs.insert(path);
+                } else {
+                    let bytes = self.contents.get(&node.ino).map(|s| Arc::clone(&s.bytes));
+                    files.insert(path, bytes.unwrap_or_default());
+                }
+            }
+        }
+        Image {
+            loss,
+            after: self.after.clone(),
+            files,
+            dirs,
         }
     }
 }
 
-/// Gives `name` to inode `ino` in `entries`. A rename is atomic: the inode loses
+/// `synced` with each single change that `current` made to it.
+fn one_name_kept(synced: &Entries, current: &Entries) -> Vec<Entries> {
+    let mut all = Vec::new();
+    for (name, node) in current {
+        if synced.get(name) != Some(node) {
+            let mut entries = synced.clone();
+            put(&mut entries, current, name, *node);
+            all.push(entries);
+        }
+    }
+    for (name, node) in synced {
+        // A name whose file lives on under another one was renamed.
+        if !current.contains_key(name) && !current.values().any(|n| n == node) {
+            let mut entries = synced.clone();
+            entries.remove(name);
+            all.push(entries);
+        }
+    }
+    all
+}
+
+/// Gives `name` to `node` in `entries`. A rename is atomic: the inode loses
 /// the name it had, and a file that `name` belonged to has already moved on to
 /// its own name in `current`, if it still has one.
-fn put(entries: &mut BTreeMap<String, u64>, current: &BTreeMap<String, u64>, name: &str, ino: u64) {
-    entries.retain(|n, i| *i != ino || current.get(n) == Some(&ino));
-    if let Some(displaced) = entries.insert(name.to_owned(), ino)
+fn put(entries: &mut Entries, current: &Entries, name: &str, node: Node) {
+    entries.retain(|n, i| *i != node || current.get(n) == Some(&node));
+    if let Some(displaced) = entries.insert(name.to_owned(), node)
         && let Some((moved, _)) = current.iter().find(|(_, i)| **i == displaced)
     {
         entries.insert(moved.clone(), displaced);
@@ -179,48 +281,63 @@ fn disks() -> MutexGuard<'static, Vec<Disk>> {
     DISKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Watches one directory until dropped.
-pub(crate) struct Recorder {
+/// Watches one directory tree until dropped.
+pub struct Recorder {
     root: PathBuf,
 }
 
 impl Recorder {
     /// Starts watching `dir`, creating it if needed. What it already holds
     /// counts as synced.
-    pub(crate) fn start(dir: &Path) -> Self {
+    pub fn start(dir: &Path) -> Self {
         fs::create_dir_all(dir).unwrap();
         let root = dir.canonicalize().unwrap();
         let mut disk = Disk {
             root_ino: fs::metadata(&root).unwrap().ino(),
             root: root.clone(),
-            entries: BTreeMap::new(),
+            synced: Tree::new(),
+            dir_handles: BTreeMap::new(),
             contents: BTreeMap::new(),
             after: None,
             images: Vec::new(),
+            syncs: Vec::new(),
             broken: false,
         };
-        disk.entries = disk.listing();
-        for (name, ino) in disk.entries.clone() {
-            disk.sync_contents(&name, ino);
+        let (tree, paths) = disk.listing();
+        for (ino, path) in &paths {
+            disk.sync_node(&tree, path, *ino);
         }
         disks().push(disk);
         Self { root }
     }
 
     /// Makes every later sync of the directory fail, or succeed again.
-    pub(crate) fn break_dir_syncs(&self, broken: bool) {
+    pub fn break_dir_syncs(&self, broken: bool) {
         let mut disks = disks();
         let disk = disks.iter_mut().find(|d| d.root == self.root).unwrap();
         disk.broken = broken;
     }
 
+    /// Records that the code under test reached `name`.
+    pub fn step(&self, name: &str) {
+        step(&self.root, name);
+    }
+
     /// The images captured since the last call, the one of this moment included.
-    pub(crate) fn take_images(&self) -> Vec<Image> {
+    pub fn take_images(&self) -> Vec<Image> {
         let mut disks = disks();
         let disk = disks.iter_mut().find(|d| d.root == self.root).unwrap();
         disk.capture();
         disk.after = None;
         std::mem::take(&mut disk.images)
+    }
+
+    /// The syncs recorded since the last call, in order: the inode, and its
+    /// path below the watched directory (empty for that directory itself).
+    pub fn take_syncs(&self) -> Vec<(u64, PathBuf)> {
+        let mut disks = disks();
+        let disk = disks.iter_mut().find(|d| d.root == self.root).unwrap();
+        std::mem::take(&mut disk.syncs)
     }
 }
 
@@ -231,7 +348,7 @@ impl Drop for Recorder {
 }
 
 /// Fails when `file` is a watched directory whose syncs a test broke.
-pub(crate) fn check_sync(file: &File) -> std::io::Result<()> {
+pub fn check_sync(file: &File) -> std::io::Result<()> {
     let disks = disks();
     if disks.iter().any(|d| d.broken) {
         let ino = file.metadata()?.ino();
@@ -243,7 +360,7 @@ pub(crate) fn check_sync(file: &File) -> std::io::Result<()> {
 }
 
 /// Records that `file`, or the directory it is a handle of, was synced.
-pub(crate) fn synced(file: &File) {
+pub fn synced(file: &File) {
     let mut disks = disks();
     if disks.is_empty() {
         return;
@@ -252,8 +369,8 @@ pub(crate) fn synced(file: &File) {
     disks.iter_mut().for_each(|d| d.synced(ino));
 }
 
-/// Records that the adoption writing in `dir` reached `name`.
-pub(crate) fn step(dir: &Path, name: &str) {
+/// Records that the code writing in the watched directory `dir` reached `name`.
+pub fn step(dir: &Path, name: &str) {
     let mut disks = disks();
     if disks.is_empty() {
         return;
@@ -266,7 +383,7 @@ pub(crate) fn step(dir: &Path, name: &str) {
 }
 
 /// The path to open the SQLite file `path` by, so that its syncs are recorded.
-pub(crate) fn store_uri(path: &Path) -> PathBuf {
+pub fn store_uri(path: &Path) -> PathBuf {
     register_vfs();
     PathBuf::from(format!("file:{}?vfs=power-loss", path.display()))
 }
@@ -377,6 +494,68 @@ fn synced_path(path: &Path) {
     disks().iter_mut().for_each(|d| d.synced(ino));
 }
 
+/// Observes the syncs this process really makes. SQLite calls `fsync` directly,
+/// not through its table of replaceable system calls, so this test binary
+/// defines the function itself and forwards to libc's.
+#[cfg(test)]
+mod native_syncs {
+    use std::cell::RefCell;
+    use std::ffi::{CStr, c_int};
+    use std::fs::File;
+    use std::mem::ManuallyDrop;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    thread_local! {
+        /// The inodes this thread synced, while [`observe`] runs.
+        static SEEN: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` and returns the inode of each sync this thread made in it.
+    pub fn observe(f: impl FnOnce()) -> Vec<u64> {
+        SEEN.set(Some(Vec::new()));
+        f();
+        SEEN.take().unwrap()
+    }
+
+    /// # Safety
+    /// `name` must name a libc function of type `int (int fd)`.
+    unsafe fn forward(name: &CStr, fd: c_int) -> c_int {
+        // SAFETY: the caller's contract; `RTLD_NEXT` skips the definitions below.
+        let rc = unsafe {
+            let real = libc::dlsym(libc::RTLD_NEXT, name.as_ptr());
+            assert!(!real.is_null(), "libc has no {name:?}");
+            std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(c_int) -> c_int>(real)(fd)
+        };
+        if rc == 0 {
+            // A thread that is shutting down has no observer left.
+            let _ = SEEN.try_with(|seen| {
+                if let Some(seen) = seen.borrow_mut().as_mut() {
+                    // SAFETY: the sync succeeded, so `fd` is open; it stays the
+                    // caller's, as the `File` is never dropped.
+                    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+                    seen.push(file.metadata().unwrap().ino());
+                }
+            });
+        }
+        rc
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn fsync(fd: c_int) -> c_int {
+        // SAFETY: the name and type of this function.
+        unsafe { forward(c"fsync", fd) }
+    }
+
+    /// What SQLite calls when it is built with `HAVE_FDATASYNC`.
+    #[cfg(not(target_vendor = "apple"))]
+    #[unsafe(no_mangle)]
+    extern "C" fn fdatasync(fd: c_int) -> c_int {
+        // SAFETY: the name and type of this function.
+        unsafe { forward(c"fdatasync", fd) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -457,6 +636,46 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A tree: each directory's names need that directory's own sync, and a
+    /// recursive removal can be half done.
+    #[test]
+    fn every_directory_of_a_tree_needs_its_own_sync() {
+        let dir = temp_dir("tree");
+        let recorder = Recorder::start(&dir);
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        for name in ["a", "b"] {
+            let file = File::create(sub.join(name)).unwrap();
+            sync_file(&file).unwrap();
+        }
+        crate::seglog::fsync_dir(&dir).unwrap();
+        let everything = |images: &[Image]| {
+            let lost = images.iter().rfind(|i| i.loss == Loss::Everything);
+            let lost = lost.unwrap().clone();
+            let dirs: Vec<_> = lost.dirs.into_iter().collect();
+            (dirs, lost.files.into_keys().collect::<Vec<_>>())
+        };
+        let names = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).into()).collect() };
+        let images = recorder.take_images();
+        assert_eq!(everything(&images), (names(&["sub"]), names(&[])));
+
+        crate::seglog::fsync_dir(&sub).unwrap();
+        fs::rename(&sub, dir.join("moved")).unwrap();
+        crate::seglog::fsync_dir(&dir).unwrap();
+        fs::remove_dir_all(dir.join("moved")).unwrap();
+        let images = recorder.take_images();
+        let both = names(&["moved/a", "moved/b"]);
+        assert_eq!(everything(&images), (names(&["moved"]), both));
+        let half = |i: &Image| i.files.len() == 1 && i.files.contains_key("moved/b");
+        assert!(images.iter().any(half), "a removal cut short");
+        let after = dir.with_extension("after");
+        images.iter().find(|i| half(i)).unwrap().restore(&after);
+        assert!(after.join("moved/b").is_file());
+        drop(recorder);
+        fs::remove_dir_all(&after).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The SQLite half: a commit at `synchronous=NORMAL` is lost, one at FULL
     /// is kept.
     #[test]
@@ -484,6 +703,50 @@ mod tests {
         assert_eq!(survivors("FULL"), 1);
         assert_eq!(survivors("NORMAL"), 1);
         assert_eq!(survivors("FULL"), 3);
+        drop(db);
+        drop(recorder);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The model infers SQLite's directory syncs from open flags. Here they are
+    /// compared with the ones it makes, in order: creating a WAL or a rollback
+    /// journal, reusing it, and deleting it.
+    #[test]
+    fn sqlite_makes_the_syncs_the_model_records() {
+        // SAFETY: a NUL-terminated option name.
+        let disabled = unsafe { ffi::sqlite3_compileoption_used(c"DISABLE_DIRSYNC".as_ptr()) };
+        assert_eq!(disabled, 0, "SQLite is built with SQLITE_DISABLE_DIRSYNC");
+
+        let dir = temp_dir("native");
+        let recorder = Recorder::start(&dir);
+        let db = rusqlite::Connection::open(store_uri(&dir.join("db"))).unwrap();
+        let check = |sql: &str, expected: &[&str]| {
+            let native = native_syncs::observe(|| db.execute_batch(sql).unwrap());
+            let (inodes, names): (Vec<u64>, Vec<PathBuf>) =
+                recorder.take_syncs().into_iter().unzip();
+            assert_eq!(
+                native, inodes,
+                "SQLite's syncs, the model's ({names:?}): {sql}"
+            );
+            let expected: Vec<PathBuf> = expected.iter().map(PathBuf::from).collect();
+            assert_eq!(names, expected, "{sql}");
+        };
+        // The empty name is the directory.
+        check(
+            "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE t (x)",
+            &["db-journal", "", "db-journal", "db"],
+        );
+        check(
+            "PRAGMA synchronous=EXTRA; INSERT INTO t VALUES (1)",
+            &["db-journal", "", "db-journal", "db", ""],
+        );
+        // The switch itself is a write to the database header.
+        check(
+            "PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL",
+            &["db-journal", "", "db-journal", "db"],
+        );
+        check("INSERT INTO t VALUES (2)", &["db-wal", "", "db-wal"]);
+        check("INSERT INTO t VALUES (3)", &["db-wal"]);
         drop(db);
         drop(recorder);
         fs::remove_dir_all(&dir).unwrap();

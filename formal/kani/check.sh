@@ -99,6 +99,14 @@ ALL_HARNESSES=(
   compensation_target_total_and_exact
   interrupted_tool_picks_newest_dead_member
   dead_tool_release_is_consistent
+  adhoc_event_host_drains_only_when_idle
+  adhoc_closes_after_listeners_exactly_when_idle
+  adhoc_drained_step_total_and_exact
+  adhoc_waits_for_tools_total_and_exact
+  adhoc_runs_end_listeners_total_and_exact
+  adhoc_cancel_keeps_end_listener_total_and_exact
+  adhoc_refusal_records_cancel_total_and_exact
+  unhandled_error_retry_total_and_exact
   script_result_route_follows_scope_captures
   seeded_result_scope_follows_scope_captures
   handoff_has_outputs_is_exact
@@ -139,6 +147,7 @@ ALL_HARNESSES=(
   genesis_voter_slots_are_distinct
   genesis_placement_is_total
   may_start_on_layout_runs_only_on_genesis
+  first_layout_voters_only_from_an_agreeing_majority
   may_vote_only_from_the_known_directory
   identity_at_start_never_takes_another_members_directory
 )
@@ -159,6 +168,7 @@ harness_crate() {
       split_batches_tiles | select_documents_never_sends_an_event_before_its_documents) echo server/crates/nano-server-storage ;;
     takeover_never_two_leaders | decide_takeover_planned_needs_fence_proof | \
       genesis_voter_slots_are_distinct | genesis_placement_is_total | may_start_on_layout_runs_only_on_genesis | \
+      first_layout_voters_only_from_an_agreeing_majority | \
       may_vote_only_from_the_known_directory | identity_at_start_never_takes_another_members_directory) echo server/crates/nano-server-runtime ;;
     *) echo engine-core ;;
   esac

@@ -398,6 +398,7 @@ pub const INSTANCE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("gateway_subscriptions", FieldRule::KeyedMap),
     ("gateway_triggers", FieldRule::KeyedMap),
     ("latched_activations", FieldRule::KeySet),
+    ("element_started_at", FieldRule::KeyedMap),
     ("incidents", FieldRule::KeyList),
     ("variables_spilled", FieldRule::Exact),
     (
@@ -449,6 +450,9 @@ pub const ADHOC_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("path_roots", FieldRule::KeyToKeyMap),
     ("path_ends", FieldRule::KeyRef),
     ("completing", FieldRule::Exact),
+    ("interrupted", FieldRule::Exact),
+    ("cancelled", FieldRule::Exact),
+    ("outputs_applied", FieldRule::Exact),
 ];
 
 /// Every serialized field of `CompensationWait` (`src/state/types.rs`). The

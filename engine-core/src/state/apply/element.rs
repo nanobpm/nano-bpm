@@ -42,6 +42,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             element_instance_key,
             element_id,
             scope,
+            started_at,
             race,
         } => {
             register_token(
@@ -55,6 +56,11 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 instance.last_root_completed = None;
                 instance.activating.insert(*element_instance_key);
+                if *started_at != 0 {
+                    instance
+                        .element_started_at
+                        .insert(*element_instance_key, *started_at);
+                }
                 if latched {
                     instance.latched_activations.insert(*element_instance_key);
                 }
@@ -114,6 +120,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                     _ => None,
                 };
                 instance.active.remove(element_instance_key);
+                instance.element_started_at.remove(element_instance_key);
                 instance.activating.remove(element_instance_key);
                 instance.latched_activations.remove(element_instance_key);
                 let parent_scope = instance.scopes.remove(element_instance_key);
@@ -311,6 +318,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                 for eik in parked {
                     instance.parked_joins.remove(&eik);
                     instance.active.remove(&eik);
+                    instance.element_started_at.remove(&eik);
                     instance.activating.remove(&eik);
                     instance.latched_activations.remove(&eik);
                     instance.scopes.remove(&eik);
@@ -688,6 +696,9 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                         path_roots: std::collections::BTreeMap::new(),
                         path_ends: Vec::new(),
                         completing: false,
+                        cancelled: false,
+                        interrupted: false,
+                        outputs_applied: false,
                     },
                 );
             }
@@ -737,6 +748,8 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                     .insert(*child_key, local_variables.clone());
                 if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
                     adhoc.active.insert(*child_key);
+                    // New work: the container's outputs are due again.
+                    adhoc.outputs_applied = false;
                 }
             }
         }
@@ -792,6 +805,34 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                 if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
                     adhoc.completion_condition_fulfilled = true;
                 }
+            }
+        }
+
+        // An interrupting event sub-process took the container over (#4717).
+        Event::AdHocInterrupted {
+            instance_key,
+            container_key,
+        } => {
+            if let Some(instance) = state.instances.get_mut(instance_key) {
+                if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
+                    adhoc.interrupted = true;
+                }
+            }
+        }
+
+        // The container completes once the tools that hold it open drain.
+        Event::AdHocCompletionDeferred {
+            instance_key,
+            container_key,
+            cancelled,
+        } => {
+            if let Some(adhoc) = state
+                .instances
+                .get_mut(instance_key)
+                .and_then(|i| i.adhoc_instances.get_mut(container_key))
+            {
+                adhoc.completing = true;
+                adhoc.cancelled |= *cancelled;
             }
         }
 

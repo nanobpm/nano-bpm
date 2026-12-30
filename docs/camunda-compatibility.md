@@ -86,7 +86,7 @@ documentation, foreign `zeebe:*`/`nano:*` extension children — is still ignore
 | `boundaryEvent` — error | **executed** | `ElementKind::ErrorBoundaryEvent`; `engine/boundary.rs`. |
 | `boundaryEvent` — timer / message / signal / conditional | **executed** (interrupting + non-interrupting) | `ElementKind::TimerBoundaryEvent` / `MessageBoundaryEvent` / `SignalBoundaryEvent` / `ConditionalBoundaryEvent`; `engine/boundary.rs`. |
 | escalation events | **executed** | An `escalationEventDefinition` on an intermediate throw or end event (`ElementKind::EscalationThrowEvent`) raises the code, which propagates up the scope hierarchy to an escalation boundary on a sub-process (`ElementKind::EscalationBoundaryEvent`) or an escalation event sub-process; exact code beats catch-all; interrupting or non-interrupting. An uncaught escalation is **ignored** (no incident), matching BPMN/Zeebe (`raise_escalation_from_throw` in `engine/compensation_escalation.rs`, #1173). Cross-instance (call-activity) propagation is out of scope, consistent with error events. |
-| compensation events | **executed** (see the gaps below) | `ElementKind::CompensationBoundaryEvent` (boundary + `isForCompensation` handler joined by an association) and `ElementKind::CompensationThrowEvent` (intermediate throw **and** end event). A throw compensates the **whole scope** it runs in: it runs the handler of every completed compensable activity in that scope, including handlers inside **completed sub-processes** (nested scopes) and every completed **multi-instance** child, and rests until all of them finish. Handlers may be tasks, sub-processes or multi-instance activities. A throw inside a sub-process compensates only that sub-process's scope. A throw with nothing to compensate passes through. A throw whose `compensateEventDefinition` carries **`activityRef`** (#2709, `ElementKind::CompensationActivityThrowEvent`) compensates only the referenced activity (every completed instance of a multi-instance activity; the inner handlers of a referenced sub-process). Deploy validation matches Zeebe's `CompensationEventDefinitionValidator`: the referenced activity must exist, must have a compensation boundary event or be a sub-process, and must be in the throw's scope (or the enclosing scope, for a throw in an event sub-process); `engine/compensation_target.rs`. Compensation subscriptions are carried across **process-instance migration** (`compensation_boundary_type_change` in `engine/migration.rs`). Evidence: `engine/compensation_escalation.rs`, `engine/lifecycle.rs`, tests in `engine/tests/compensation_escalation.rs`. |
+| compensation events | **executed** (see the gaps below) | `ElementKind::CompensationBoundaryEvent` (boundary + `isForCompensation` handler joined by an association) and `ElementKind::CompensationThrowEvent` (intermediate throw **and** end event). A throw compensates the **whole scope** it runs in: it runs the handler of every completed compensable activity in that scope, including handlers inside **completed sub-processes** (nested scopes) and every completed **multi-instance** child, and rests until all of them finish. Handlers may be tasks, sub-processes or multi-instance activities. A throw inside a sub-process compensates only that sub-process's scope; one directly in an **event sub-process** also compensates the scope around it, in one completion order (https://github.com/nanobpm/nano-bpm/issues/4798; in a replicated group once every member advertises `event-subprocess-enclosing-compensation-v1`; `engine/tests/event_subprocess_compensation.rs`). A throw with nothing to compensate passes through. A throw whose `compensateEventDefinition` carries **`activityRef`** (#2709, `ElementKind::CompensationActivityThrowEvent`) compensates only the referenced activity (every completed instance of a multi-instance activity; the inner handlers of a referenced sub-process). Deploy validation matches Zeebe's `CompensationEventDefinitionValidator`: the referenced activity must exist, must have a compensation boundary event or be a sub-process, and must be in the throw's scope (or the enclosing scope, for a throw in an event sub-process); `engine/compensation_target.rs`. Compensation subscriptions are carried across **process-instance migration** (`compensation_boundary_type_change` in `engine/migration.rs`). Evidence: `engine/compensation_escalation.rs`, `engine/lifecycle.rs`, tests in `engine/tests/compensation_escalation.rs`. |
 
 Compensation gaps (real, still open — milestone M22):
 
@@ -102,6 +102,48 @@ Other event definitions — `cancelEventDefinition` and any definition on an eve
 type that does not model it (for example a compensation or escalation **catch**
 event) — are rejected at deploy.
 
+### Extension elements
+
+As in Camunda, a child of `extensionElements` is read only in the Zeebe namespace
+(`http://camunda.org/schema/zeebe/1.0`), under any prefix. An element of another
+namespace is ignored with everything inside it, even when its local name matches a
+Zeebe tag (#4831). **Deviation:** a prefix that is not bound to any namespace is
+read as Zeebe.
+
+### Job priority
+
+`zeebe:jobPriorityDefinition` on a job-based element or on the process is
+**executed** as in Camunda 8.10 (#4663; `engine-core/src/engine/resolve.rs`):
+
+- **Resolution.** The element's own priority wins, then the process default, then
+  `0`. A value is a literal or a FEEL expression evaluated when the job is
+  created. Any 32-bit integer is valid: another literal is rejected at deploy,
+  another expression result raises an incident. This covers service, send, script
+  and business rule tasks, and message throw and end events with a
+  `zeebe:taskDefinition`. Listener jobs and an ad-hoc sub-process's own jobs have
+  priority 0.
+- **Order.** Jobs of a type are served highest priority first, then oldest first.
+  This holds for polls, long polls, the push stream and jobs moved out of memory.
+- **Update and search.** `updateJob` and `updateJobsBatchOperation` set `priority`;
+  a waiting job is re-ordered at once, an activated one at its next activation.
+  `activateJobs` and `searchJobs` return it, and `searchJobs` filters and sorts by it.
+
+**Deviations:**
+
+- `zeebe:priorityDefinition` on a job-based task still sets its job priority
+  (Camunda reads it on user tasks only). It is deprecated: deploying it logs a
+  warning, and `zeebe:jobPriorityDefinition` wins when both are present.
+- A job created before the upgrade without a declared priority keeps the old
+  default, 50, so it is served before new jobs that declare none.
+- A job that ended before the upgrade has no stored priority. `searchJobs` returns
+  0 for it, sorts it last by `priority` in both directions, and a `priority`
+  filter does not match it. A rebuild of the read model gives it the priority the
+  journal or snapshot holds, usually 50. A job that threw an error can still be
+  updated while its process instance runs, so it keeps its real priority.
+
+The same scenario runs on the Nano server (`server/tests/job_priority_e2e.rs`) and
+on live Camunda (`formal/parity/runtime/job-priority.live.test.mjs`).
+
 ### Sub-processes and markers
 
 | Element | Status | Evidence |
@@ -116,8 +158,8 @@ An embedded sub-process is a tool of a nested ad-hoc sub-process as it is of a
 top-level one: its body runs by token flow
 (https://github.com/nanobpm/nano-bpm/issues/4729). During a rolling upgrade, a
 definition with such a tool is refused with a retryable `503` until every member
-advertises `adhoc-nested-subprocess-v1`; do not downgrade once one is deployed
-([cluster version 25](upgrading/cluster-version-25.md)). Pinned by
+advertises `adhoc-nested-subprocess-v1`, and a downgraded binary refuses storage
+that holds one ([cluster version 25](upgrading/cluster-version-25.md)). Pinned by
 `engine/tests/adhoc_nested_subprocess.rs`.
 
 A process instance modification cannot create a tool in a running ad-hoc
@@ -138,12 +180,61 @@ container therefore compensates only its own execution path, and a throw in the
 enclosing scope reaches every tool once the container has completed. Cancelled
 paths, and an interrupted container, drop their subscriptions. An
 `isForCompensation` activity wired to a compensation boundary is a handler, not a
-tool: it cannot be activated by id. A compensation throw nested in an event
-sub-process directly inside the container is rejected at deploy. During a rolling
+tool: it cannot be activated by id. During a rolling
 upgrade, a definition using any of this is refused with a retryable `503` until
 every member advertises `adhoc-compensation-v1`, and a downgraded binary refuses
 storage that holds one ([cluster version 24](upgrading/cluster-version-24.md)). Pinned by
 `engine/tests/adhoc_compensation.rs`.
+
+**Deviation:** Camunda rejects an activation (`INVALID_STATE`) once the ad-hoc
+sub-process is no longer active, for example while its `end` listeners run. Nano
+accepts it: the container waits for the new tool, then runs its `end` listeners
+again before it completes (#4779). The same holds while the completion is parked
+on an incident: once that is resolved, the container completes when the new tool
+ends, and an agent gets no further job
+(https://github.com/nanobpm/nano-bpm/issues/4785). In a replicated group this holds once
+every member advertises `adhoc-completion-wait-v1`. Pinned by
+`engine/tests/adhoc_completion_wait.rs` and `engine/tests/adhoc_compensation.rs`.
+
+A nested ad-hoc sub-process whose result the outer one refuses (its
+`outputCollection` is not a list) stays open with an incident. Resolving it
+completes the nested one as a container, also when it had cancelled its remaining
+instances (https://github.com/nanobpm/nano-bpm/issues/4768). In a replicated group
+this needs the same capability. Pinned by `engine/tests/adhoc_nested_redrive.rs`.
+
+The `end` execution listeners of a nested ad-hoc sub-process are **executed**
+(https://github.com/nanobpm/nano-bpm/issues/4862). As in Camunda they run before
+its result reaches the outer one, and after its output mappings, also when it
+cancels its remaining instances. If the outer `outputCollection` is not a list,
+the incident is raised after them, and resolving it does not run them again. A
+tool activated while that incident is open resolves it: once the tool is done, the
+listeners run again and the result is handed over again. **Gap:** a `start` listener on a nested
+ad-hoc sub-process is still rejected at deploy, like any listener on another tool.
+During a rolling upgrade, such a definition needs every member to advertise
+`adhoc-nested-end-listeners-v1`, and a downgraded binary refuses storage that
+holds one ([cluster version 28](upgrading/cluster-version-28.md)). Pinned by
+`engine/tests/adhoc_nested_end_listeners.rs`.
+
+An event sub-process directly inside an ad-hoc sub-process is **executed**
+(https://github.com/nanobpm/nano-bpm/issues/4717). As in Camunda it is not a tool:
+neither it nor its body can be activated by id. Its trigger is armed while the
+container is active, per multi-instance child, and a running one keeps the
+container open. A non-interrupting one runs next to the agent and the tools; an
+interrupting one cancels the container's job and tools and resolves their
+incidents, and the container completes when it ends. Errors and escalations of
+the tools reach it before the container's own boundary events. It catches nothing
+once the container's `end` listeners have started. Its own `start` and `end`
+listeners run. Cancelling the
+remaining instances (the default when the completion condition is met) cancels a
+running one too. Compensation and escalation throws are allowed inside it.
+As in Camunda, a compensation throw in it whose `activityRef` names a completed
+tool runs no handler: the tool's subscription is in its own inner instance.
+Without an `activityRef` it compensates the finished tools too, as in any event
+sub-process it compensates the enclosing scope
+(https://github.com/nanobpm/nano-bpm/issues/4798). During a rolling upgrade, such
+a definition needs every member to advertise `adhoc-event-subprocess-v1`, and a
+downgraded binary refuses storage that holds one ([cluster version 27](upgrading/cluster-version-27.md)). Pinned by
+`engine/tests/adhoc_event_subprocess.rs`.
 
 | Element | Status | Evidence |
 |---|---|---|
@@ -262,6 +353,27 @@ updates may omit the token for operator updates, but a supplied token is checked
 Expiry alone does not supersede the token: the previous worker can finish until
 a subsequent activation replaces it.
 
+**A listener job cannot throw a BPMN error (#4839).** As in Camunda, throwing an
+error for an execution or task listener job is rejected with `INVALID_STATE`
+(HTTP 409), and no boundary event or event sub-process catches it. The job keeps
+its lock and retries, so the worker can still complete or fail it. In a
+replicated group this holds once every member advertises
+`listener-job-error-rejection-v1`; see the
+[upgrade note](upgrading/listener-job-errors.md). Pinned by
+`engine/tests/listener_job_error.rs`.
+
+**`end` listeners of a cancelling ad-hoc sub-process (#4853).** As in Camunda, an
+ad-hoc sub-process that completes by cancelling its remaining instances (the
+agent reports `completionConditionFulfilled`, the completion condition is met, or
+`cancelRemainingInstances` is requested) runs its `end` execution listeners
+before the next element starts. **Deviation:** Camunda rejects a cancel request
+once the sub-process is completing. Nano accepts it: an open `end` listener job
+keeps running if nothing else is left, otherwise the rest is cancelled and the
+`end` listeners start again. In a replicated group this
+holds once every member advertises `adhoc-cancelled-end-listeners-v1`; see the
+[upgrade note](upgrading/adhoc-cancelled-end-listeners.md). Pinned by
+`engine/tests/adhoc_cancelled_end_listeners.rs`.
+
 **Lease-token parity and idempotent settlement replay (#1181).** Since #1137,
 Nano mints an opaque, deadline-independent `nano-lease:<hex>` token per leased
 activation (`engine-core/src/lease.rs`), matching Camunda's
@@ -328,7 +440,7 @@ served set below is the `OVERRIDES` map; the handlers are the checked-in
 | **Incidents** | `getIncident`, `resolveIncident`, `searchIncidents` | `*_incident_impl` handlers. |
 | **Decisions** | `evaluateDecision`, get definition + **XML**, get requirements + **XML**, get instance, delete instance, search (definitions / requirements / instances) | `*_decision_*_impl` handlers; DMN evaluated in-engine. |
 | **Process definitions** | `getProcessDefinition`, get **XML**, `getStartProcessForm`, `searchProcessDefinitions`, `suspendProcessDefinitions`, `resumeProcessDefinitions` | `main.rs` `get_process_definition_xml_impl` / `search_process_definitions_impl`. |
-| **Element instances** | `getElementInstance`, `activateAdHocSubProcessActivities` (`POST /v2/element-instances/ad-hoc-activities/{adHocSubProcessInstanceKey}/activation`, see §1), `searchElementInstances` (incl. `$or`), `searchElementInstanceIncidents`, `searchElementInstanceWaitStates`, set/create variables, `getVariable`, `searchVariables` | `main.rs` `get_element_instance_impl` / `search_element_instances_impl` / `search_element_instance_incidents_impl` / `search_element_instance_wait_states_impl`. Element instances are projected into the read model from the engine's per-element lifecycle events (`ElementActivating`/`ElementActivated`/`ElementCompleted`; process-scope `ProcessInstanceTerminated` terminates still-active elements). Wait states are derived from the jobs read model (`JOB`, an activatable job) and a dedicated message-subscription read model (`MESSAGE`, an open message catch). `searchElementInstanceIncidents` returns incidents of the element instance and its scope-subtree descendants (transitive `scope_key` closure). `rootProcessInstanceKey` is the top-level ancestor of the instance: call activities spawn real child process instances, and the root is found by walking the parent chain (`root_process_instance_key` in `read-model/src/store.rs`), so it equals `processInstanceKey` only for a top-level instance — matching Camunda. **Deviations:** `startDate`/`endDate` are stamped at projection time (the lifecycle events carry no engine-authored timestamp, so a full read-model rebuild re-dates them); the `type = UNKNOWN` fallback is defensive only (unreachable at runtime — every runtime element id is in the deployed model); `startDate`/`endDate` filters are not yet honoured. |
+| **Element instances** | `getElementInstance`, `activateAdHocSubProcessActivities` (`POST /v2/element-instances/ad-hoc-activities/{adHocSubProcessInstanceKey}/activation`, see §1), `searchElementInstances` (incl. `$or`), `searchElementInstanceIncidents`, `searchElementInstanceWaitStates`, set/create variables, `getVariable`, `searchVariables` | `main.rs` `get_element_instance_impl` / `search_element_instances_impl` / `search_element_instance_incidents_impl` / `search_element_instance_wait_states_impl`. Element instances are projected into the read model from the engine's per-element lifecycle events (`ElementActivating`/`ElementActivated`/`ElementCompleted`; process-scope `ProcessInstanceTerminated` terminates still-active elements). Wait states are derived from the jobs read model (`JOB`, an activatable job) and a dedicated message-subscription read model (`MESSAGE`, an open message catch). `searchElementInstanceIncidents` returns incidents of the element instance and its scope-subtree descendants (transitive `scope_key` closure). `rootProcessInstanceKey` is the top-level ancestor of the instance: call activities spawn real child process instances, and the root is found by walking the parent chain (`root_process_instance_key` in `read-model/src/store.rs`), so it equals `processInstanceKey` only for a top-level instance — matching Camunda. **Deviations:** records written before `element-lifecycle-instants-v1` carry no `startDate`/`endDate` instant, so those elements keep their projection time (#4906, [upgrade note](upgrading/element-instance-dates.md); later ones are dated from the log, identically on every replica); the `type = UNKNOWN` fallback is defensive only (unreachable at runtime — every runtime element id is in the deployed model); `startDate`/`endDate` filters are not yet honoured. |
 | **User tasks** | get, search, `assign`, `unassign`, `complete`, `update`, `getUserTaskForm`, `getFormByKey` | `*_user_task_impl` handlers. |
 | **Batch operations** | `getBatchOperation`, `searchBatchOperations`, `searchBatchOperationItems`, `suspendBatchOperation`, `resumeBatchOperation`, `cancelBatchOperation`; process-instance batches (cancel, delete, resolve incidents, migrate, modify) | `*_batch_operation*_impl` handlers. |
 | **Resources** | `getResource`, `getResourceContent`, `getResourceContentBinary`, `searchResources`, `deleteResource` | `*_resource*_impl` handlers. |
@@ -337,7 +449,7 @@ served set below is the `OVERRIDES` map; the handlers are the checked-in
 | **Conditionals** | `evaluateConditionals` | Fires conditional start events. |
 | **Agent instances** | `createAgentInstance`, `getAgentInstance`, `updateAgentInstance`, `searchAgentInstances`, `searchAgentInstanceHistory` | See §3. |
 | **Identity** (#2702) | Users, groups, roles, tenants, mapping rules, authorizations: create / get / update / delete / search; every membership assign / unassign (users, clients, groups, roles, mapping rules to groups, roles and tenants) and its search; `getAuthentication` (`GET /v2/authentication/me`) and `searchOwnAuthorizations` | `server/src/identity_api.rs` over `nano-search/src/identity/` (request → `Command::Identity`, state → response, searches with filter, sort and paging), shared with the in-browser engine's `handle()` gateway. Every operation of the identity tags is delegated by derivation (`IDENTITY_MODULES` in `scripts/gen-stub-server.py`) and contract-validated. See §5 *Identity REST deviations*. |
-| **Cluster** | `getTopology` | `get_topology_impl` (`OVERRIDES` module `cluster`). |
+| **Cluster** | `getTopology` | `get_topology_impl` (`OVERRIDES` module `cluster`) over `server/src/live_topology.rs` (#4888). Reports what the gateway you ask knows, like Camunda's: a broker it does not hear from is left out of `brokers` (`clusterSize` still counts it), a partition without a known leader has no `leader` entry, and a replica whose health is not known is `unhealthy` (`dead` is never reported). A stopped broker is left out after about 5 seconds. `state` is always `active`: it is the state in the cluster configuration, which does not change at runtime. During a rolling upgrade, a broker of a release that does not report its replicas is `unhealthy`. |
 | **Cluster variables** | create / update / get / delete / search (global and tenant-scoped), incl. the `SECRET_REFERENCE` kind | `main.rs` `*_cluster_variable_impl` (#1296). A `SECRET_REFERENCE` value is stored and returned as its `camunda.secrets.<name>` reference text — create/get/search never resolve it, and nothing resolved is ever written to the journal, a snapshot, events or instance variables. **Job activation (#1640):** trusted references are resolved into the activated-job payload only (`server/src/secrets.rs`, one choke point for REST, stream, Raft and peer activation). Trusted = a job element's `zeebe:input` mapping whose FEEL source is structurally a `camunda.secrets.<name>` literal path or a direct read of a `SECRET_REFERENCE` cluster variable (the same fail-closed attribution as `referencedSecrets`). Trust is captured **when the input mappings run** and journaled on `JobCreated` as `secret_provenance` (target path + secret names, never plaintext); activation never re-derives it from the live cluster variables. Resolution happens only at that exact target path. References from process/request variables, a process or parent-scope variable shadowing a `SECRET_REFERENCE` root, JSON-kind cluster variables (including a JSON-kind tenant variable shadowing a trusted global), static (non-`=`) mapping literals, the bare cluster-variable overlay, a sibling path holding equal text, or a target overwritten by a later untrusted mapping stay reference text. Jobs created on a deferred path (start execution listeners, incident re-drive, multi-instance / ad-hoc children) and jobs journaled before #1640 carry no provenance and resolve nothing (fail closed). Secret store: env-pointer (ADR 0027 §5) — secret `<name>` is env var `NANOBPMN_SECRET_<name>` (prefix overridable via `NANOBPMN_SECRET_ENV_PREFIX`), store id `default`. **Operator opt-in (#2303):** resolution is OFF by default while the API is unauthenticated — set `NANOBPMN_SECRET_RESOLUTION_ENABLED=true` to enable it; when off, activated jobs carry the unresolved reference text (no incident) and startup logs why. When enabled, a missing secret raises an incident on the element (job failed with no retries) with Zeebe's message: *Failed to resolve secret '<name>' from default. Ensure the secret exists and the store is available, then resolve the incident to retry.* |
 | **Expression** | `evaluateExpression` (`POST /v2/expression/evaluation`) | `main.rs` `evaluate_expression_impl` (#908, #1296). As in Camunda, only an expression with a leading `=` is FEEL; any other value is a static literal returned as its own text, never parsed (#3208). Stateless FEEL evaluation against the request-body variables layered over the cluster variables. **`referencedSecrets` semantics are deliberately conservative (fail-closed, PR #1636 round-8):** a secret is reported only when the expression's result is *structurally* a trusted reference — (1) a bare `camunda.secrets.<name>` literal path as the whole result, (2) a direct read (name, member path, or numeric index) of a `SECRET_REFERENCE`-kind cluster variable whose selected value carries the reference, or (3) a list/context literal composed of those. Anything else — a conditional, a call, an operator, a filter, a concatenation — reports nothing, even when its result happens to be a trusted reference's text. This chooses false negatives over false positives: an unreported reference stays unresolved (visible and safe), while an untrusted request-body value reported as trusted would let caller-side secret resolution be steered by attacker-controlled input (an exfiltration vector). A reference string arriving via a request-body or JSON-kind variable is never trusted, even when its text matches a trusted reference. |
 
@@ -420,7 +532,7 @@ the same. This is intrinsic to Nano's self-optimizing design, not a fault.
   by memory-safety rails).
 
 It is switchable at runtime, cluster-wide. [ADR 0021](adr/0021-process-sla-as-a-first-class-abstraction.md)
-tracks unifying this with `zeebe:priorityDefinition` job priority into a declared
+tracks unifying this with `zeebe:jobPriorityDefinition` job priority into a declared
 per-process SLA.
 
 ### Per-definition admission (Tier-2) is observe-only by default

@@ -103,6 +103,11 @@ pub const FEATURE_EXPORTING_SOFT_PAUSE: &str = "exporting-soft-pause-v1";
 /// check makes the status unknowable.
 pub const FEATURE_EXPORTING_REPLICA_STATUS: &str = "exporting-replica-status-v1";
 
+/// Separate history files (ADR 0075): this binary answers the intra-cluster
+/// `HistoryExchange` frame. An older binary decodes no such frame, so nothing
+/// is sent to it: the update waits.
+pub const FEATURE_HISTORY_EXCHANGE: &str = "history-exchange-v1";
+
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
 /// leader stamps claims only while EVERY other member advertises this, so a
@@ -298,6 +303,15 @@ pub const FEATURE_SCOPE_TEARDOWN_STAGES: &str = "scope-teardown-stages-v1";
 /// semantics until then; a non-replicated journal always runs the cleanup.
 pub const FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP: &str =
     nanobpmn_engine_core::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY;
+/// Ad-hoc completion wait (#4779): an ad-hoc container that takes no part in
+/// compensation waits for a tool activated while its completion was pending,
+/// where a previous release completes around it, so replicas would journal
+/// different commands. Activated only through the generic one-way latch
+/// ([`FEATURE_CAPABILITY_ACTIVATION_LATCH`]), like
+/// [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]; a non-replicated journal always
+/// waits.
+pub const FEATURE_ADHOC_COMPLETION_WAIT: &str =
+    nanobpmn_engine_core::ADHOC_COMPLETION_WAIT_CAPABILITY;
 /// A modification releases the ad-hoc tools it terminates from their container
 /// and registers the ones it activates (#4761), where a previous release
 /// leaves the container waiting for the former and unaware of the latter, so
@@ -306,6 +320,34 @@ pub const FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP: &str =
 /// latch; a non-replicated journal always releases them.
 pub const FEATURE_ADHOC_TERMINATED_TOOL_RELEASE: &str =
     nanobpmn_engine_core::ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY;
+/// A compensation throw without an `activityRef` in an event sub-process also
+/// compensates the scope around it (#4798), where a previous release
+/// compensates only the event sub-process, so replicas would journal different
+/// events. Activated like [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through
+/// the generic one-way latch; a non-replicated journal always does so.
+pub const FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION: &str =
+    nanobpmn_engine_core::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY;
+/// A BPMN error thrown from a listener job is rejected, and resolving the
+/// incident of one a previous release accepted creates the listener's job again
+/// (#4839). A previous release accepts the command and journals other events,
+/// so replicas would diverge. Activated like
+/// [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through the generic one-way
+/// latch; a non-replicated journal always rejects.
+pub const FEATURE_LISTENER_JOB_ERROR_REJECTION: &str =
+    nanobpmn_engine_core::LISTENER_JOB_ERROR_REJECTION_CAPABILITY;
+/// An ad-hoc container that completes by cancelling its remaining instances
+/// runs its `end` listeners (#4853), where a previous release completes at
+/// once, so replicas would journal different events. Activated like
+/// [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through the generic one-way
+/// latch; a non-replicated journal always runs them.
+pub const FEATURE_ADHOC_CANCELLED_END_LISTENERS: &str =
+    nanobpmn_engine_core::ADHOC_CANCELLED_END_LISTENERS_CAPABILITY;
+/// Element lifecycle records carry the instant they happened (#4906), where a
+/// previous release writes them without it, so replicas would journal different
+/// events. Activated like [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through
+/// the generic one-way latch; a non-replicated journal always records them.
+pub const FEATURE_ELEMENT_LIFECYCLE_INSTANTS: &str =
+    nanobpmn_engine_core::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY;
 /// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast
 /// stages an oversized recipient's output-mapping writes across commands as
 /// `SignalOutputStaged` / `SignalOutputCommitted` /
@@ -661,6 +703,20 @@ pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
 /// read index before it lists `deleteHistory` history; a leader that does
 /// not advertise it is never asked, so the follower fails closed (503).
 pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
+/// Replica lineage report (#4684): this binary answers the intra-cluster
+/// `ReplicaLineage` frame with how much of each partition it holds. A
+/// leader-durable node asks before it leads; a peer that does not advertise
+/// it counts as one that did not answer.
+pub const FEATURE_REPLICA_LINEAGE: &str = "replica-lineage-v1";
+/// Replica status report (#4888): this binary answers the intra-cluster
+/// `ReplicaStatus` frame with the role and health of its own replicas, for the
+/// peers' `GET /v2/topology`. A connected peer that does not advertise it is
+/// listed there with its health unknown (`unhealthy`).
+pub const FEATURE_REPLICA_STATUS: &str = "replica-status-v1";
+/// The layout group (#4714, ADR 0076): this binary answers the intra-cluster
+/// `LayoutGroup` frame. While a member does not advertise it, a fresh cluster
+/// does not form the group; the partitions run as before.
+pub const FEATURE_LAYOUT_GROUP: &str = "layout-group-v1";
 /// Confirmed leadership hand-off (#3479 review): this binary, as the
 /// returning owner, sends the intra-cluster `HandoffReserved` frame once it
 /// has durably reserved the hand-off promotion epoch, and, as the incumbent,
@@ -686,6 +742,19 @@ pub const FEATURE_INSTALL_DEPLOYMENT_TRANSFER: &str = "install-deployment-transf
 pub const FEATURE_RECEIVE_TASK: &str =
     nanobpmn_engine_core::model_capability::RECEIVE_TASK_CAPABILITY;
 
+/// Camunda job priority (#4663): this binary resolves a job without a
+/// declared priority to 0 (a previous release: 50), refuses an out-of-range
+/// one instead of clamping it, and applies a priority update of an existing
+/// job. Each decision is journalled in the job's record, so members that
+/// decide differently would diverge. A partition therefore switches only when
+/// it activates this capability through the generic one-way latch
+/// ([`FEATURE_CAPABILITY_ACTIVATION_LATCH`]); an entry needs no mark of its
+/// own, because a previous release refuses the activating entry (an unknown
+/// name fails its decode closed). It is also the model-shape capability of an
+/// ad-hoc tool that declares a priority.
+pub const FEATURE_JOB_PRIORITY: &str =
+    nanobpmn_engine_core::model_capability::JOB_PRIORITY_CAPABILITY;
+
 /// Compensation inside an ad-hoc sub-process (#633): this binary decodes a
 /// compensation-throw ad-hoc tool and replays the execution paths of a
 /// container that takes part in compensation. Deploy admission, replication
@@ -693,11 +762,23 @@ pub const FEATURE_RECEIVE_TASK: &str =
 pub const FEATURE_ADHOC_COMPENSATION: &str =
     nanobpmn_engine_core::model_capability::ADHOC_COMPENSATION_CAPABILITY;
 
+/// Event sub-processes directly inside an ad-hoc sub-process (#4717): this
+/// binary arms them with the container and keeps it open while one runs.
+/// Gated through the model-capability registry like the features above.
+pub const FEATURE_ADHOC_EVENT_SUBPROCESS: &str =
+    nanobpmn_engine_core::model_capability::ADHOC_EVENT_SUBPROCESS_CAPABILITY;
+
 /// Embedded sub-process tools of a nested ad-hoc container (#4729): this binary
 /// resolves such a tool's flow scope to the nested container. Gated like
 /// [`FEATURE_ADHOC_COMPENSATION`].
 pub const FEATURE_NESTED_ADHOC_SUBPROCESS: &str =
     nanobpmn_engine_core::model_capability::NESTED_ADHOC_SUBPROCESS_CAPABILITY;
+
+/// `end` execution listeners on a nested ad-hoc container (#4862): this binary
+/// runs them before the container's result reaches its parent. Gated like
+/// [`FEATURE_ADHOC_COMPENSATION`].
+pub const FEATURE_NESTED_ADHOC_END_LISTENERS: &str =
+    nanobpmn_engine_core::model_capability::NESTED_ADHOC_END_LISTENERS_CAPABILITY;
 
 /// Paged collection frames (#3374): this binary answers a
 /// `ListDefinitionInstances`, `ListDecisionRequirementsEvaluations` or
@@ -755,6 +836,14 @@ pub const FEATURE_SUBSCRIPTION_PROCESS_ID: &str = "subscription-process-id-v1";
 /// it, and every replica keeps the committed entry byte-identical.
 pub const FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE: &str = "subscription-process-id-envelope-v1";
 
+/// Fenced survivor instance reads (#4706 review): asked for a process instance
+/// of a partition it does not own, this binary answers only from state it
+/// proved current (its fenced replica engine, or proven promoted history). An
+/// older promoted observer answers from its projection as it stands, which may
+/// lag a committed resume, so a peer that does not advertise this is never
+/// asked in the owner's place. Forwards to the owner itself do not need it.
+pub const FEATURE_FENCED_INSTANCE_READ: &str = "fenced-instance-read-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -766,6 +855,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_EXPORTING_REVISION,
     FEATURE_EXPORTING_SOFT_PAUSE,
     FEATURE_EXPORTING_REPLICA_STATUS,
+    FEATURE_HISTORY_EXCHANGE,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,
@@ -817,6 +907,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FANOUT_BYTE_BOUNDS,
     FEATURE_DEPLOYMENT_REUSED_DEFINITION,
     FEATURE_ADHOC_CONTAINER_OUTPUTS,
+    FEATURE_JOB_PRIORITY,
     FEATURE_CAPABILITY_ACTIVATION_LATCH,
     FEATURE_PAGED_COLLECTION,
     FEATURE_PAGED_INSTANCE_FACTS,
@@ -824,16 +915,27 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
     FEATURE_SCOPE_TEARDOWN_STAGES,
     FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
+    FEATURE_ADHOC_COMPLETION_WAIT,
     FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
+    FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION,
+    FEATURE_LISTENER_JOB_ERROR_REJECTION,
+    FEATURE_ADHOC_CANCELLED_END_LISTENERS,
+    FEATURE_ELEMENT_LIFECYCLE_INSTANTS,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
+    FEATURE_LAYOUT_GROUP,
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
     FEATURE_HANDOFF_RESERVATION,
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
     FEATURE_SUBSCRIPTION_PROCESS_ID,
     FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
+    FEATURE_REPLICA_LINEAGE,
+    FEATURE_REPLICA_STATUS,
+    FEATURE_FENCED_INSTANCE_READ,
     FEATURE_ADHOC_COMPENSATION,
+    FEATURE_ADHOC_EVENT_SUBPROCESS,
+    FEATURE_NESTED_ADHOC_END_LISTENERS,
     FEATURE_NESTED_ADHOC_SUBPROCESS,
 ];
 

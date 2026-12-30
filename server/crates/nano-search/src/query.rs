@@ -1365,14 +1365,30 @@ pub enum SortVal {
     Null,
     Num(i128),
     Str(String),
+    /// An absent value that sorts after every present one in BOTH directions
+    /// (#4663), where the API contract asks for that. Compare with
+    /// [`SortVal::cmp_directed`], never by reversing [`Ord`].
+    Last,
 }
 
 impl SortVal {
+    /// The order of two rows' values under a sort direction: the one place a
+    /// descending sort reverses the ascending order.
+    pub fn cmp_directed(&self, other: &Self, descending: bool) -> std::cmp::Ordering {
+        let ord = self.cmp(other);
+        if descending && *self != SortVal::Last && *other != SortVal::Last {
+            ord.reverse()
+        } else {
+            ord
+        }
+    }
+
     fn rank(&self) -> u8 {
         match self {
             SortVal::Null => 0,
             SortVal::Num(_) => 1,
             SortVal::Str(_) => 2,
+            SortVal::Last => 3,
         }
     }
 }
@@ -1420,6 +1436,56 @@ pub fn opt_str_sort_val(v: Option<&str>) -> SortVal {
     v.map_or(SortVal::Null, |s| SortVal::Str(s.to_string()))
 }
 
+/// How a search sorts by one field: the type of its values, declared together
+/// with the projection of a row, so neither can drift from the other. The type
+/// is known without a row, also for a column no row has a value for (#4772).
+pub enum SortField<R: ?Sized> {
+    /// A number (key, timestamp, count) every row has.
+    Num(fn(&R) -> i128),
+    /// A number that sorts as [`SortVal::Null`] when absent.
+    OptNum(fn(&R) -> Option<i128>),
+    /// A number that sorts as [`SortVal::Last`] when absent.
+    NumOrLast(fn(&R) -> Option<i128>),
+    /// A text every row has.
+    Text(fn(&R) -> String),
+    /// A text that sorts as [`SortVal::Null`] when absent.
+    OptText(fn(&R) -> Option<&str>),
+    /// An entity key stored as text (see [`key_sort_val`]).
+    Key(fn(&R) -> &str),
+}
+
+impl<R: ?Sized> SortField<R> {
+    /// The row's sort value.
+    pub fn value(&self, row: &R) -> SortVal {
+        match self {
+            Self::Num(f) => SortVal::Num(f(row)),
+            Self::OptNum(f) => opt_num_sort_val(f(row)),
+            Self::NumOrLast(f) => f(row).map_or(SortVal::Last, SortVal::Num),
+            Self::Text(f) => SortVal::Str(f(row)),
+            Self::OptText(f) => opt_str_sort_val(f(row)),
+            Self::Key(f) => key_sort_val(f(row)),
+        }
+    }
+
+    /// Whether a cursor may pin `pin` for this field: a value of its type, or
+    /// the absence it projects. A key is a number: one that is not is placed
+    /// by its row, as is any value that does not fit.
+    fn admits(&self, pin: &SortVal) -> bool {
+        matches!(
+            (self, pin),
+            (
+                Self::Num(_) | Self::OptNum(_) | Self::NumOrLast(_) | Self::Key(_),
+                SortVal::Num(_)
+            ) | (Self::Text(_) | Self::OptText(_), SortVal::Str(_))
+                | (
+                    Self::OptNum(_) | Self::OptText(_) | Self::Key(_),
+                    SortVal::Null
+                )
+                | (Self::NumOrLast(_), SortVal::Last)
+        )
+    }
+}
+
 /// Stably sorts `items` by the given sort keys, breaking ties by entity key so
 /// the order is fully deterministic (and stable for cursor paging). `project`
 /// returns the [`SortVal`] for a given `(item, field)`; `key` returns the
@@ -1432,8 +1498,7 @@ pub fn sort_items<T, K: Ord>(
 ) {
     items.sort_by(|a, b| {
         for sk in keys {
-            let ord = project(a, &sk.field).cmp(&project(b, &sk.field));
-            let ord = if sk.descending { ord.reverse() } else { ord };
+            let ord = project(a, &sk.field).cmp_directed(&project(b, &sk.field), sk.descending);
             if ord != std::cmp::Ordering::Equal {
                 return ord;
             }
@@ -1711,27 +1776,25 @@ pub fn paginate<T, K: CursorKey>(
 /// `key_field` names the sort field that is the entity key itself: a sort led
 /// by it is key order, which is immutable and keeps key-only cursors. Pass
 /// `""` when no single field is the key (a composite key). `totalItems` is
-/// the full count.
-pub fn paginate_pinned<T, K: CursorKey + Ord>(
+/// the full count. `sort_field` declares each sort field ([`SortField`]).
+pub fn paginate_pinned<T: std::borrow::Borrow<R>, R, K: CursorKey + Ord>(
     sorted: Vec<(K, T)>,
     page: Option<&models::SearchQueryPageRequest>,
     keys: &[SortKey],
     key_field: &str,
-    project: impl Fn(&T, &str) -> SortVal,
+    sort_field: impl Fn(&str) -> SortField<R>,
 ) -> Result<Page<T>, InvalidCursor> {
+    let project = |t: &T, f: &str| sort_field(f).value(t.borrow());
     if !pins_sort(keys, key_field) {
         return paginate(sorted, page);
     }
     let total = i64::try_from(sorted.len()).unwrap_or(i64::MAX);
     let (window, limit) = page_window::<K>(page)?;
-    // A cursor is client input: values no row could hold are ignored.
-    let pinned = pinned_position::<K>(page, keys)
-        .filter(|pv| pins_fit(&sorted, keys, pv, |(_, t), f| project(t, f)));
+    let pinned = pinned_position::<K, R>(page, keys, &sort_field);
     // Orders a row against the pinned position as `sort_items` orders rows.
     let cmp_to = |(k, t): &(K, T), pv: &[SortVal], pk: K| {
         for (sk, pv) in keys.iter().zip(pv) {
-            let ord = project(t, &sk.field).cmp(pv);
-            let ord = if sk.descending { ord.reverse() } else { ord };
+            let ord = project(t, &sk.field).cmp_directed(pv, sk.descending);
             if ord != std::cmp::Ordering::Equal {
                 return ord;
             }
@@ -1782,29 +1845,6 @@ pub fn paginate_pinned<T, K: CursorKey + Ord>(
     })
 }
 
-/// Whether every pinned value has the type its field sorts by, as far as
-/// `rows` show it: a value whose type none of the rows' present values has
-/// would order before or after all of them, and so skip or repeat rows. An
-/// absent value fits any field, and any value fits a field no row has.
-fn pins_fit<R>(
-    rows: &[R],
-    keys: &[SortKey],
-    pins: &[SortVal],
-    project: impl Fn(&R, &str) -> SortVal,
-) -> bool {
-    keys.iter().zip(pins).all(|(key, pin)| {
-        if *pin == SortVal::Null {
-            return true;
-        }
-        let mut present = rows
-            .iter()
-            .map(|r| project(r, &key.field))
-            .filter(|v| *v != SortVal::Null)
-            .peekable();
-        present.peek().is_none() || present.any(|v| v.rank() == pin.rank())
-    })
-}
-
 /// Whether a search sorted by `keys` pins sort values in its cursors: not in
 /// key order (no sort, or one led by the unique `key_field`).
 fn pins_sort(keys: &[SortKey], key_field: &str) -> bool {
@@ -1814,11 +1854,12 @@ fn pins_sort(keys: &[SortKey], key_field: &str) -> bool {
 /// The read-model position a request's cursor pins for `keys`, for a query
 /// layer whose stored sort values are the reference ones; `None` to resume by
 /// key lookup.
-pub fn pinned_values(
+pub fn pinned_values<R>(
     page: Option<&models::SearchQueryPageRequest>,
     keys: &[SortKey],
+    sort_field: impl Fn(&str) -> SortField<R>,
 ) -> Option<Vec<nanobpmn_read_model::query::field::Value>> {
-    pinned_position::<u64>(page, keys)?
+    pinned_position::<u64, R>(page, keys, sort_field)?
         .iter()
         .map(value_of_sort_val)
         .collect()
@@ -1845,7 +1886,8 @@ pub fn seekable(
 /// The read-model value of a pinned [`SortVal`], for a query layer seeking
 /// from it. The read model stores a `u64` key as its `i64` bits, so a key
 /// above `i64::MAX` converts to its (negative) stored value; `None` for a
-/// number no column can hold.
+/// number no column can hold and for [`SortVal::Last`], which no stored value
+/// orders as.
 pub fn value_of_sort_val(v: &SortVal) -> Option<nanobpmn_read_model::query::field::Value> {
     use nanobpmn_read_model::query::field::Value;
     Some(match v {
@@ -1856,6 +1898,7 @@ pub fn value_of_sort_val(v: &SortVal) -> Option<nanobpmn_read_model::query::fiel
                 .ok()?,
         ),
         SortVal::Str(s) => Value::Text(s.clone()),
+        SortVal::Last => return None,
     })
 }
 
@@ -1890,6 +1933,7 @@ fn push_sort_val(out: &mut Vec<u8>, v: &SortVal) {
             out.push(2);
             push_bytes(out, s.as_bytes());
         }
+        SortVal::Last => out.push(3),
     }
 }
 
@@ -1944,6 +1988,7 @@ impl<'a> CursorReader<'a> {
             0 => SortVal::Null,
             1 => SortVal::Num(i128::from_be_bytes(self.array()?)),
             2 => SortVal::Str(self.text()?),
+            3 => SortVal::Last,
             _ => return None,
         })
     }
@@ -1993,8 +2038,10 @@ impl SeekCursor {
     /// Orders two cursors exactly as [`sort_items`] orders their rows.
     fn cmp_in(&self, other: &Self, keys: &[SortKey]) -> std::cmp::Ordering {
         for (i, sk) in keys.iter().enumerate() {
-            let ord = self.vals.get(i).cmp(&other.vals.get(i));
-            let ord = if sk.descending { ord.reverse() } else { ord };
+            let ord = match (self.vals.get(i), other.vals.get(i)) {
+                (Some(a), Some(b)) => a.cmp_directed(b, sk.descending),
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            };
             if ord != std::cmp::Ordering::Equal {
                 return ord;
             }
@@ -2200,7 +2247,7 @@ pub struct PinnedCursor<K = u64> {
 fn pin_size_floor(field: &str, value: &SortVal) -> usize {
     let text = match value {
         SortVal::Str(s) => s.len(),
-        SortVal::Null | SortVal::Num(_) => 0,
+        SortVal::Null | SortVal::Num(_) | SortVal::Last => 0,
     };
     field.len().saturating_add(text).saturating_add(5)
 }
@@ -2324,6 +2371,10 @@ impl<K: CursorKey> PinnedCursor<K> {
 /// A sort value's version-3 bytes (tag + payload); `None` for a number
 /// beyond `i64`, which needs version 4.
 fn v3_value(v: &SortVal) -> Option<Vec<u8>> {
+    // The released version 3 reader has no tag for it.
+    if *v == SortVal::Last {
+        return None;
+    }
     let mut out = Vec::new();
     if let SortVal::Num(n) = v {
         out.push(1);
@@ -2338,9 +2389,16 @@ fn v3_value(v: &SortVal) -> Option<Vec<u8>> {
 /// sort key, if the cursor pins exactly the fields of `keys` (see
 /// [`PinnedCursor`]). Values pinned for another sort are ignored, so a cursor
 /// reused under a different sort cannot seek from foreign values.
-pub fn pinned_position<K: CursorKey>(
+///
+/// A cursor is client input, so every pin is checked against its declared
+/// `sort_field`: one mistyped value would order before or after every row and
+/// skip or repeat rows, so such a cursor is only good for its key. All the
+/// request's pins are checked here, before a query layer may drop a criterion
+/// that never decides (#4772).
+pub fn pinned_position<K: CursorKey, R>(
     page: Option<&models::SearchQueryPageRequest>,
     keys: &[SortKey],
+    sort_field: impl Fn(&str) -> SortField<R>,
 ) -> Option<Vec<SortVal>> {
     let cursor = match page? {
         models::SearchQueryPageRequest::CursorForwardPagination(p) => p.after.as_deref(),
@@ -2350,7 +2408,10 @@ pub fn pinned_position<K: CursorKey>(
     let c = PinnedCursor::<K>::decode(cursor)?;
     let same_sort = !c.pins.is_empty()
         && c.pins.len() == keys.len()
-        && c.pins.iter().zip(keys).all(|((f, _), k)| *f == k.field);
+        && c.pins
+            .iter()
+            .zip(keys)
+            .all(|((f, v), k)| *f == k.field && sort_field(f).admits(v));
     same_sort.then(|| c.pins.into_iter().map(|(_, v)| v).collect())
 }
 
@@ -2610,7 +2671,7 @@ mod tests {
             assert_eq!(decode_cursor(&c), Some(u64::MAX - 3));
             // A value pinned for one sort is never applied to another.
             let page = after(c.clone());
-            let at = |f: &[&str]| pinned_position::<u64>(Some(&page), &sort(f));
+            let at = |f: &[&str]| pinned_position::<u64, _>(Some(&page), &sort(f), |_| fitting(a));
             assert_eq!(at(&["hasIncident"]), Some(vec![a.clone()]));
             assert_eq!(at(&["startDate"]), None);
             assert_eq!(at(&["hasIncident", "startDate"]), None);
@@ -2628,7 +2689,11 @@ mod tests {
                 assert_eq!(PinnedCursor::decode(&c), Some(two));
                 assert_eq!(decode_cursor(&c), Some(7));
                 let page = after(c.clone());
-                let at = |f: &[&str]| pinned_position::<u64>(Some(&page), &sort(f));
+                let at = |f: &[&str]| {
+                    pinned_position::<u64, _>(Some(&page), &sort(f), |f| {
+                        fitting(if f == "state" { a } else { b })
+                    })
+                };
                 assert_eq!(
                     at(&["state", "startDate"]),
                     Some(vec![a.clone(), b.clone()])
@@ -2660,6 +2725,136 @@ mod tests {
         .encode();
         assert_eq!(PinnedCursor::<u64>::decode(&seek), None);
         assert_eq!(decode_cursor(&seek), None);
+    }
+
+    /// A field that admits `v`.
+    fn fitting(v: &SortVal) -> SortField<()> {
+        match v {
+            SortVal::Null => SortField::OptNum(|()| None),
+            SortVal::Num(_) => SortField::Num(|()| 0),
+            SortVal::Str(_) => SortField::Text(|()| String::new()),
+            SortVal::Last => SortField::NumOrLast(|()| None),
+        }
+    }
+
+    /// Every declared field admits each value it projects, and no value of
+    /// another type (#4772).
+    #[test]
+    fn a_field_admits_only_what_it_projects() {
+        type Row = (Option<i128>, Option<&'static str>);
+        let (null, last) = (SortVal::Null, SortVal::Last);
+        let (num, text) = (SortVal::Num(5), SortVal::Str("x".into()));
+        let fields: [(SortField<Row>, &[&SortVal]); 6] = [
+            (SortField::Num(|r| r.0.unwrap_or(0)), &[&num]),
+            (SortField::OptNum(|r| r.0), &[&num, &null]),
+            (SortField::NumOrLast(|r| r.0), &[&num, &last]),
+            (SortField::Text(|r| r.1.unwrap_or("").into()), &[&text]),
+            (SortField::OptText(|r| r.1), &[&text, &null]),
+            (SortField::Key(|r| r.0.map_or("", |_| "5")), &[&num, &null]),
+        ];
+        for (i, (field, fits)) in fields.iter().enumerate() {
+            for pin in [&null, &num, &text, &last] {
+                assert_eq!(field.admits(pin), fits.contains(&pin), "field {i} {pin:?}");
+            }
+            for row in [(None, None), (Some(5), Some("x"))] {
+                assert!(field.admits(&field.value(&row)), "field {i} {row:?}");
+            }
+        }
+    }
+
+    /// #4663 (review): `SortVal::Last` ends the list in both directions, and
+    /// every cursor kind pages through it without a skip or a repeat.
+    #[test]
+    fn last_sorts_after_every_value_in_both_directions_and_pages() {
+        let field = |_: &str| {
+            SortField::<u64>::NumOrLast(|k| match k {
+                1 | 4 => None,
+                2 => Some(-5),
+                _ => Some(5),
+            })
+        };
+        let value = |k: &u64, f: &str| field(f).value(k);
+        for (descending, want) in [(false, [2, 3, 1, 4]), (true, [3, 2, 1, 4])] {
+            let keys = [SortKey {
+                field: "priority".into(),
+                descending,
+            }];
+            let mut rows = vec![4u64, 3, 2, 1];
+            sort_items(&mut rows, &keys, value, |k| *k);
+            assert_eq!(rows, want);
+
+            let walk = |page: &dyn Fn(&models::SearchQueryPageRequest) -> Page<u64>| {
+                let mut seen = Vec::new();
+                let mut after = None::<String>;
+                for _ in 0..want.len() {
+                    let mut req = serde_json::json!({ "limit": 1 });
+                    if let Some(c) = &after {
+                        req["after"] = serde_json::json!(c);
+                    }
+                    let req = serde_json::from_value(req).expect("page request");
+                    let out = page(&req);
+                    seen.extend(out.items);
+                    after = match out.response.end_cursor {
+                        crate::types::Nullable::Present(c) => Some(c),
+                        crate::types::Nullable::Null => None,
+                    };
+                }
+                seen
+            };
+            let keyed = || rows.iter().map(|k| (*k, *k)).collect::<Vec<_>>();
+            assert_eq!(walk(&|p| paginate(keyed(), Some(p)).expect("page")), want);
+            assert_eq!(
+                walk(&|p| paginate_pinned(keyed(), Some(p), &keys, "key", field).expect("page")),
+                want
+            );
+            assert_eq!(
+                walk(&|p| {
+                    paginate_seek(rows.clone(), Some(p), &keys, value, |k| k.to_string())
+                        .expect("page")
+                }),
+                want
+            );
+        }
+    }
+
+    /// A page that ended on an absent value sorted last resumes there after
+    /// its boundary row gained a value or left, although no other row left
+    /// has an absent value.
+    #[test]
+    fn a_pinned_last_resumes_after_its_boundary_row_changed() {
+        for descending in [false, true] {
+            let keys = ["priority", "name"].map(|f| SortKey {
+                field: f.into(),
+                descending,
+            });
+            for keys in [&keys[..1], &keys[..]] {
+                let cursor = PinnedCursor::pinning(3u64, keys, |f| match f {
+                    "priority" => SortVal::Last,
+                    _ => SortVal::Null,
+                });
+                assert_eq!(PinnedCursor::decode(&cursor.encode()), Some(cursor.clone()));
+                let req = |field: &str| -> models::SearchQueryPageRequest {
+                    serde_json::from_value(
+                        serde_json::json!({ "limit": 9, field: cursor.encode() }),
+                    )
+                    .expect("page request")
+                };
+                let sort_field = |f: &str| match f {
+                    "priority" => SortField::<u64>::NumOrLast(|_| Some(5)),
+                    _ => SortField::OptText(|_| None),
+                };
+                for left in [vec![1u64, 2, 3], vec![1, 2]] {
+                    let page = |field: &str| {
+                        let rows = left.iter().map(|k| (*k, *k)).collect();
+                        paginate_pinned(rows, Some(&req(field)), keys, "key", sort_field)
+                            .expect("page")
+                            .items
+                    };
+                    assert_eq!(page("after"), Vec::<u64>::new());
+                    assert_eq!(page("before"), left);
+                }
+            }
+        }
     }
 
     /// The single-value bytes issued before #4718 stay readable and are
@@ -3439,8 +3634,8 @@ mod pinned_reference_walk_tests {
         keys: &[SortKey],
         req: &models::SearchQueryPageRequest,
     ) -> (Vec<u64>, models::SearchQueryPageResponse) {
-        let p = paginate_pinned(sorted(rows, keys), Some(req), keys, "key", |r, _| {
-            SortVal::Num(i128::from(r.1))
+        let p = paginate_pinned(sorted(rows, keys), Some(req), keys, "key", |_| {
+            SortField::<(u64, i64)>::Num(|r| i128::from(r.1))
         })
         .expect("valid cursor");
         (p.items.iter().map(|r| r.0).collect(), p.response)
@@ -3499,7 +3694,7 @@ mod pinned_reference_walk_tests {
         }
     }
 
-    /// A pin whose type no row's value has cannot place the walk: the
+    /// A pin whose type its field never has cannot place the walk: the
     /// cursor is then only good for its key.
     #[test]
     fn a_mistyped_pin_resumes_at_the_row() {
@@ -3531,11 +3726,24 @@ mod pinned_reference_walk_tests {
             assert_eq!(page(&rows, &keys, &back).0, before);
             // The row a key-only cursor names must exist.
             let gone = fwd(Some(bad(9)), 9);
-            let missing =
-                paginate_pinned(sorted(&rows, &keys), Some(&gone), &keys, "key", |r, _| {
-                    SortVal::Num(i128::from(r.1))
-                });
+            let missing = paginate_pinned(sorted(&rows, &keys), Some(&gone), &keys, "key", |_| {
+                SortField::<(u64, i64)>::Num(|r| i128::from(r.1))
+            });
             assert!(missing.is_err());
+            // The field's type is declared, not read off the rows (#4772):
+            // no row has a value here, or there is no row at all.
+            let absent = |rows: &[u64], req: &models::SearchQueryPageRequest| {
+                let rows = rows.iter().map(|k| (*k, *k)).collect();
+                paginate_pinned(rows, Some(req), &keys, "key", |_| {
+                    SortField::<u64>::OptNum(|_| None)
+                })
+                .map(|p| p.items)
+                .ok()
+            };
+            let next = fwd(Some(bad(2)), 9);
+            assert_eq!(absent(&[1, 2, 3], &next), Some(vec![3]));
+            assert_eq!(absent(&[1, 2, 3], &back), Some(vec![1]));
+            assert_eq!(absent(&[], &next), None);
         }
     }
 
@@ -3560,12 +3768,18 @@ mod pinned_reference_walk_tests {
     fn multi_key_and_composite_walks_do_not_move() {
         type Row = ((u64, u64), i64, i64);
         let run = |rows: &[Row], keys: &[SortKey], req: &models::SearchQueryPageRequest| {
-            let project =
-                |r: &Row, f: &str| SortVal::Num(i128::from(if f == "a" { r.1 } else { r.2 }));
+            let field = |f: &str| {
+                SortField::<Row>::Num(if f == "a" {
+                    |r| i128::from(r.1)
+                } else {
+                    |r| i128::from(r.2)
+                })
+            };
+            let project = |r: &Row, f: &str| field(f).value(r);
             let mut v = rows.to_vec();
             sort_items(&mut v, keys, project, |r| r.0);
             let sorted = v.into_iter().map(|r| (r.0, r)).collect();
-            let p = paginate_pinned(sorted, Some(req), keys, "", project).expect("valid cursor");
+            let p = paginate_pinned(sorted, Some(req), keys, "", field).expect("valid cursor");
             let ids: Vec<(u64, u64)> = p.items.iter().map(|r| r.0).collect();
             (ids, p.response)
         };

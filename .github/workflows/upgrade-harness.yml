@@ -102,6 +102,51 @@ jobs:
           - feature: standby-attach-upgrade
             allow-unreleased: ''
             tag: v0.30.1
+          # #4715 (ADR 0076 section 7): a cluster without a stored layout is
+          # upgraded one node at a time and adopts its placement as version 1,
+          # also when members crash or go back to the old release (#4848).
+          # Not a capability: pin the last release without layouts. The test
+          # checks that on the binary.
+          - feature: cluster-layout-adoption
+            allow-unreleased: ''
+            tag: v0.30.1
+          # #4880: in `leader-durable` mode an upgraded former leader rejoins a
+          # leader without the snapshot refresh of #4854. Not a capability: pin
+          # the last release without it. The test checks that on the binary.
+          - feature: leader-durable-hand-off-rejoin
+            allow-unreleased: ''
+            tag: v0.30.1
+          # RELEASE.md section 1e2 for cluster versions 24 (#4730), 25 (#4729)
+          # and 26 (#4663): ad-hoc shapes refused while an old member remains,
+          # then deployed, run and restarted.
+          - feature: adhoc-compensation-v1
+            allow-unreleased: '1'
+          - feature: adhoc-nested-subprocess-v1
+            allow-unreleased: '1'
+          - feature: job-priority-v1
+            allow-unreleased: '1'
+          # #4834: by-key instance reads through an upgraded gateway beside
+          # members of a release without fenced survivor reads (#4706), with
+          # the owner stopped, a Raft core stalled or an old observer promoted.
+          - feature: fenced-instance-read-v1
+            allow-unreleased: '1'
+          # #4700: a signal broadcast whose first partition commits after its
+          # client was answered, between an old and an upgraded member. Not a
+          # capability: pin the last release without the background delivery
+          # (#4575). The test checks that on the binary.
+          - feature: signal-broadcast-slow-commit
+            allow-unreleased: ''
+            tag: v0.30.1
+          # #4850 (RELEASE.md section 1e2): an event sub-process directly
+          # inside an ad-hoc sub-process (#4717, cluster version 27): refused
+          # while an old member remains, then deployed, fired and restarted.
+          - feature: adhoc-event-subprocess-v1
+            allow-unreleased: '1'
+          # #4868 (RELEASE.md section 1e2): `end` listeners of a nested ad-hoc
+          # sub-process (#4862, cluster version 28): refused while an old member
+          # remains, then deployed, run before the parent collects, restarted.
+          - feature: adhoc-nested-end-listeners-v1
+            allow-unreleased: '1'
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -226,7 +271,11 @@ jobs:
   # same way, and this build must then finish it.
   # A third scenario (#4730) deploys an ad-hoc sub-process with compensation:
   # the newest release that does not know its fence must refuse it, and must
-  # serve the same container without compensation.
+  # serve the same container without compensation. A fourth (#4814) does the
+  # same with an embedded sub-process tool of a nested ad-hoc sub-process, a
+  # fifth (#4663) with an ad-hoc tool that declares a job priority, and a
+  # seventh (#4717) with an event sub-process directly inside an ad-hoc
+  # sub-process, whose interruption record that release must also refuse.
   downgrade-refusal:
     name: downgrade-refusal (previous release binary over HEAD's fenced storage)
     runs-on: ubuntu-24.04
@@ -280,3 +329,47 @@ jobs:
           path: ${{ runner.temp }}/upgrade/runs/**/*.log
           if-no-files-found: ignore
           retention-days: 7
+
+  # Upgrade of a loaded single node through a standby (#4335, ADR 0074): the
+  # newest release is the source, this build the standby that takes over. The
+  # release is derived from the tags and must have the standby source side.
+  standby-upgrade:
+    name: standby-upgrade (previous release -> HEAD through a standby)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the old release is resolved and built from its tag
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: REST codegen (Java + uv, also used for the old tag's build)
+        uses: ./.github/actions/rest-codegen
+      - name: Resolve the previous release
+        # Always derived: the dispatch `tag` input names a capability baseline.
+        id: old
+        run: |
+          tag=$(scripts/upgrade-harness.sh standby-ref)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Cache the previous release binary
+        # Empty tag: the newest release has no standby source side yet; the run
+        # step then skips and says so.
+        if: steps.old.outputs.tag != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/upgrade/bin
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate HEAD's codegen and stub the console
+        run: |
+          make generate
+          mkdir -p console/dist
+          [ -f console/dist/index.html ] || echo stub > console/dist/index.html
+      - name: Upgrade a loaded node through a standby
+        run: scripts/upgrade-harness.sh standby-run "$RUNNER_TEMP/upgrade"

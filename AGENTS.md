@@ -226,7 +226,7 @@ crate that is failing it — these are the traps the fleet hit:
   run the pinned-nightly `make fmt` — it reflows the longer chains.
 
 - **Windows-only code is clippy-gated too (#1372).** `cfg(windows)` /
-  `not(unix)` / `target_env = "msvc"` code in `server` is linted
+  `not(unix)` / `target_env = "msvc"` code in `server` and `read-model` is linted
   by the `*-windows*` entries of `scripts/clippy-matrix.json`, which cross-check
   `x86_64-pc-windows-msvc` from the Linux runner via `cargo xwin clippy`
   (check only, no link) inside the existing `server` required
@@ -773,7 +773,7 @@ merges it:
     { "name": "determinism cell (${{ matrix.os }}, ${{ matrix.profile }})", "reason": "Matrix leg aggregated by the required 'determinism (seed/profile/platform/previous-release)' (always(), fails on a failed leg)." },
     { "name": "server (clippy)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (build test archive)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
-    { "name": "server (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "server (test ${{ matrix.shard }}/${{ strategy.job-total }})", "reason": "Matrix leg (test shard, #4882); member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (console login TLS e2e)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (security e2e)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "read-model (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
@@ -810,7 +810,9 @@ merges it:
     { "workflow": "publish-c8ctl-binaries.yml", "name": "security-gate", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
     { "workflow": "publish-c8ctl-binaries.yml", "name": "Release build legs all succeeded", "reason": "Tag-only release job (if: always() && ref_type == tag); never runs on a PR." },
     { "workflow": "publish-c8ctl-binaries.yml", "name": "Upload binaries + trigger plugin release", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
-    { "workflow": "raft-windows.yml", "name": "nano-server-raft snapshot durability (native Windows)", "reason": "Path-gated native NTFS evidence for the snapshot install path (#4059); skipped on drafts, so it could never satisfy a required check on a Mergify batch." },
+    { "workflow": "raft-windows.yml", "name": "nano-server-raft snapshot durability (native Windows)", "reason": "Path-gated native NTFS evidence for the snapshot install path (#4059), the promotion directory swap (#4828) and the layout group's store (#4840); skipped on drafts, so it could never satisfy a required check on a Mergify batch." },
+    { "workflow": "raft-windows.yml", "name": "REST codegen for the native Windows history tests", "reason": "Plumbing of 'split history files (native Windows)', which needs it." },
+    { "workflow": "raft-windows.yml", "name": "split history files (native Windows)", "reason": "Path-gated native NTFS evidence for the read model's history files (#4593, #4873); skipped on drafts, so it could never satisfy a required check on a Mergify batch." },
     { "workflow": "security-gate-check.yml", "name": "resolve", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
     { "workflow": "security-gate-check.yml", "name": "security-gate", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
     { "workflow": "zeebe-conformance-nightly.yml", "name": "warm", "reason": "Path-gated PR smoke of a nightly/daily lane; cache warm-up plumbing for the conformance leg." },
@@ -876,6 +878,11 @@ not a check run with the read-only CI token.
   "Expected" from the draft run, through marking the PR ready, until the full run
   on that head passes. To make a new job run on drafts, gate it on a `quick_*`
   output of `changes` and add it to the `needs` of `merge-gates`.
+- **Server tests run in shards (#4882).** `server-test` runs the one build archive
+  in `matrix.shard` jobs (`cargo nextest run --partition slice:i/N`). `server
+  (clippy + test)` fails unless every shard passed and their test lists cover the
+  full list exactly once (`scripts/nextest-shards.mjs`). When a shard nears 25
+  minutes, append a number to the matrix; do not raise the 40 minute step limit.
 - **Upgrade harness and live Camunda parity do not run on ordinary PRs.** To run
   one early, add the **`ci:upgrade-harness`** or **`ci:parity-camunda`** label
   before marking the PR ready (or close and reopen it); their path filters still

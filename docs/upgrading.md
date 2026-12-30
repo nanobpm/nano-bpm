@@ -10,7 +10,10 @@ every member supports it. After that commit, going back to an older binary
 is a downgrade, and Nano BPM does not support downgrades.
 
 - **Before the transition commits** (some members still run the old release),
-  you can roll back to the previous release as usual.
+  you can roll back to the previous release as usual. One exception: if an
+  observer crashed during a manual promotion under the new release, start it
+  once with the new release first
+  ([details](upgrading/observer-promotion-crash-rollback.md)).
 - **After it commits**, do not roll back. A binary that finds a committed
   cluster version newer than it supports, in its Raft log or in a snapshot,
   refuses to start with an error that says so. It does not run on and ignore
@@ -24,10 +27,18 @@ Each change that needs operator action has its own page under
 [`docs/upgrading/`](upgrading/), so parallel changes do not collide in one
 file. Add a new page there and link it here, newest first.
 
+- [Observer: finish a crashed promotion before going back to the older release (#4775)](upgrading/observer-promotion-crash-rollback.md)
+- [`leader-durable`: a former leader can wait for the leader's upgrade (#4880)](upgrading/leader-durable-hand-off-rejoin.md)
+- [Element instance `startDate` and `endDate` come from the log (#4906)](upgrading/element-instance-dates.md)
+- [Ad-hoc sub-processes run their `end` listeners when they cancel remaining instances (#4853)](upgrading/adhoc-cancelled-end-listeners.md)
+- [Listener jobs can no longer throw a BPMN error (#4839)](upgrading/listener-job-errors.md)
+- [Cluster version 27: event sub-processes directly inside an ad-hoc sub-process (#4717)](upgrading/cluster-version-27.md)
+- [Cluster version 28: `end` listeners of a nested ad-hoc sub-process (#4862)](upgrading/cluster-version-28.md)
 - [Cluster version 25: embedded sub-process tools in a nested ad-hoc sub-process (#4729)](upgrading/cluster-version-25.md)
 - [Cluster version 24: compensation inside an ad-hoc sub-process (#4730)](upgrading/cluster-version-24.md)
-- [Moving a single node to a new host or release with a standby (#4333)](upgrading/standby-go-live.md)
+- [Moving or upgrading a single node through a standby: operator guide (#4333, #4336)](upgrading/standby-go-live.md)
 - [Cold-job backlog move after upgrading a large job history (#4322)](upgrading/cold-job-backlog.md)
+- [Cluster version 26: job priority follows Camunda (#4663)](upgrading/job-priority.md)
 - [Cluster version 22: ad-hoc sub-process output mappings (#4222)](upgrading/cluster-version-22.md)
 - [Cluster version 23: capability gates stay on when a member is down (#4237)](upgrading/cluster-version-23.md)
 - [Process id on canonical message subscriptions (#3927)](upgrading/subscription-process-id.md)

@@ -176,6 +176,7 @@ mod tests {
         let parent = super::super::boundary::compensation_parents(
             subs.iter().map(|s| (s.0, s.1, s.2)),
             root,
+            None,
         );
         let is_scope: Vec<bool> = subs.iter().map(|s| s.2).collect();
         trigger_order(&parent, &is_scope)

@@ -1875,7 +1875,8 @@ fn should_parse_an_adhoc_subprocess_as_a_single_job_and_prune_its_tools() {
     assert_eq!(
         cat.tools[0].kind,
         crate::model::AdHocToolKind::ServiceTask {
-            job_type: "io.camunda:http-json:1".to_string()
+            job_type: "io.camunda:http-json:1".to_string(),
+            priority: None,
         }
     );
     assert_eq!(
@@ -2129,7 +2130,6 @@ fn should_retain_the_tool_catalog_from_the_camunda_golden_fixture() {
         "Jokes_API",
         "Fetch_URL",
         "AskHumanToSendEmail",
-        "Handle_Message",
     ] {
         assert!(
             cat.tools.iter().any(|t| t.element_id == tool),
@@ -2143,6 +2143,19 @@ fn should_retain_the_tool_catalog_from_the_camunda_golden_fixture() {
         ElementKind::ServiceTask { .. }
     ));
     assert!(def.element("Search_Recipe").is_none());
+    // The event sub-process is no tool, and neither is its body: the agent
+    // cannot activate them, its message does (#4717).
+    for id in ["Event_Sub_Process", "On_Message", "Handle_Message"] {
+        assert!(!cat.tools.iter().any(|t| t.element_id == id), "{id}");
+        assert!(def.element(id).is_some(), "{id} is executable");
+    }
+    assert!(matches!(
+        def.element("Event_Sub_Process").unwrap().kind,
+        ElementKind::EventSubProcess {
+            interrupting: false,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -8427,13 +8440,15 @@ fn adhoc_script_tools_are_inline_and_send_and_rule_tools_are_job_tools_whose_bou
     assert_eq!(
         kind_of("tool_send"),
         Some(crate::model::AdHocToolKind::ServiceTask {
-            job_type: "send".to_string()
+            job_type: "send".to_string(),
+            priority: None,
         })
     );
     assert_eq!(
         kind_of("tool_rule"),
         Some(crate::model::AdHocToolKind::ServiceTask {
-            job_type: "tool_rule".to_string()
+            job_type: "tool_rule".to_string(),
+            priority: None,
         })
     );
     assert_eq!(
@@ -8541,4 +8556,287 @@ fn should_ignore_a_vendor_prefixed_is_executable_false() {
 
     // when / then
     assert!(parse_bpmn(xml).is_ok());
+}
+
+/// One case per Zeebe extension tag the parser reads (#4831): the tag under
+/// test, the element that owns the `extensionElements`, and the extension
+/// markup, with `z:` as the prefix whose binding the test varies.
+const ZEEBE_EXTENSION_CASES: &[(&str, &str, &str)] = &[
+    (
+        "taskDefinition",
+        "serviceTask",
+        r#"<z:taskDefinition type="pay" retries="7" />"#,
+    ),
+    (
+        "jobPriorityDefinition",
+        "serviceTask",
+        r#"<z:jobPriorityDefinition priority="42" />"#,
+    ),
+    (
+        "priorityDefinition",
+        "userTask",
+        r#"<z:priorityDefinition priority="42" />"#,
+    ),
+    (
+        "assignmentDefinition",
+        "userTask",
+        r#"<z:assignmentDefinition assignee="ada" />"#,
+    ),
+    (
+        "taskSchedule",
+        "userTask",
+        r#"<z:taskSchedule dueDate="2030-01-01T00:00:00Z" />"#,
+    ),
+    (
+        "formDefinition",
+        "userTask",
+        r#"<z:formDefinition formId="form-1" />"#,
+    ),
+    (
+        "script",
+        "scriptTask",
+        r#"<z:script expression="=1 + 1" resultVariable="sum" />"#,
+    ),
+    (
+        "calledDecision",
+        "businessRuleTask",
+        r#"<z:calledDecision decisionId="d" resultVariable="r" />"#,
+    ),
+    (
+        "calledElement",
+        "callActivity",
+        r#"<z:calledElement processId="other" />"#,
+    ),
+    (
+        "agentDefinition",
+        "serviceTask",
+        r#"<z:agentDefinition agentType="aiAgentTask" />"#,
+    ),
+    (
+        "ioMapping",
+        "serviceTask",
+        r#"<z:ioMapping><z:input source="=a" target="b" /><z:output source="=c" target="d" /></z:ioMapping>"#,
+    ),
+    (
+        "taskHeaders",
+        "serviceTask",
+        r#"<z:taskHeaders><z:header key="k" value="v" /></z:taskHeaders>"#,
+    ),
+    (
+        "properties",
+        "serviceTask",
+        r#"<z:properties><z:property name="n" value="v" /></z:properties>"#,
+    ),
+    (
+        "linkedResources",
+        "serviceTask",
+        r#"<z:linkedResources><z:linkedResource resourceId="r" resourceType="t" bindingType="latest" linkName="l" /></z:linkedResources>"#,
+    ),
+    (
+        "executionListeners",
+        "serviceTask",
+        r#"<z:executionListeners><z:executionListener eventType="start" type="l" /></z:executionListeners>"#,
+    ),
+    (
+        "taskListeners",
+        "userTask",
+        r#"<z:taskListeners><z:taskListener eventType="creating" type="l" /></z:taskListeners>"#,
+    ),
+];
+
+/// Parses `s -> <owner id="t"> -> e`, the owner holding `extensions`, with the
+/// prefix `z` bound to `z_uri` (unbound when `None`). The retained source XML is
+/// cleared so definitions compare by meaning.
+fn parse_owner_with_extensions(
+    owner: &str,
+    extensions: &str,
+    z_uri: Option<&str>,
+) -> Result<ProcessDefinition, ParseError> {
+    let binding = z_uri.map_or(String::new(), |uri| format!(r#"xmlns:z="{uri}""#));
+    // A call activity needs a callee; the attribute form is the fallback the
+    // extension overrides.
+    let attrs = if owner == "callActivity" {
+        r#"calledElement="fallback""#
+    } else {
+        ""
+    };
+    let xml = format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="{ZEEBE_NS}" {binding}>
+          <bpmn:process id="p" isExecutable="true">
+            <bpmn:startEvent id="s" />
+            <bpmn:{owner} id="t" {attrs}>
+              <bpmn:extensionElements>{extensions}</bpmn:extensionElements>
+            </bpmn:{owner}>
+            <bpmn:endEvent id="e" />
+            <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="t" />
+            <bpmn:sequenceFlow id="f2" sourceRef="t" targetRef="e" />
+          </bpmn:process>
+        </bpmn:definitions>"#
+    );
+    let mut def = parse_bpmn(&xml)?.remove(0);
+    def.xml = String::new();
+    Ok(def)
+}
+
+#[test]
+fn should_bind_every_zeebe_extension_tag_to_the_zeebe_namespace() {
+    for (tag, owner, extensions) in ZEEBE_EXTENSION_CASES {
+        // given: the same element without the extension
+        let bare = parse_owner_with_extensions(owner, "", None).unwrap();
+
+        // when
+        let zeebe = parse_owner_with_extensions(owner, extensions, Some(ZEEBE_NS))
+            .unwrap_or_else(|e| panic!("{tag}: Zeebe namespace, other prefix: {e:?}"));
+        let unbound = parse_owner_with_extensions(owner, extensions, None)
+            .unwrap_or_else(|e| panic!("{tag}: unbound prefix: {e:?}"));
+
+        // then: the Zeebe tag has an effect whatever its prefix, and an unbound
+        // prefix stays lenient
+        assert_ne!(zeebe, bare, "{tag}: the Zeebe tag must have an effect");
+        assert_eq!(unbound, zeebe, "{tag}: an unbound prefix is read as Zeebe");
+
+        // and: any other namespace makes it vendor metadata without effect
+        for uri in [
+            "urn:vendor",
+            "http://camunda.org/schema/1.0/bpmn",
+            "http://www.omg.org/spec/BPMN/20100524/MODEL",
+        ] {
+            let foreign = parse_owner_with_extensions(owner, extensions, Some(uri))
+                .unwrap_or_else(|e| panic!("{tag} in {uri} must not reject: {e:?}"));
+            assert_eq!(foreign, bare, "{tag} in {uri} must have no effect");
+        }
+    }
+}
+
+#[test]
+fn should_not_reject_a_foreign_extension_with_an_invalid_zeebe_value() {
+    // Each of these rejects the deployment as a Zeebe tag (#4831).
+    for (owner, extensions) in [
+        (
+            "serviceTask",
+            r#"<z:jobPriorityDefinition priority="high" />"#,
+        ),
+        ("serviceTask", r#"<z:agentDefinition agentType="robot" />"#),
+        (
+            "serviceTask",
+            r#"<z:taskListeners><z:taskListener eventType="creating" type="l" /></z:taskListeners>"#,
+        ),
+    ] {
+        assert!(
+            parse_owner_with_extensions(owner, extensions, Some(ZEEBE_NS)).is_err(),
+            "the Zeebe form must be rejected: {extensions}"
+        );
+        assert_eq!(
+            parse_owner_with_extensions(owner, extensions, Some("urn:vendor")).unwrap(),
+            parse_owner_with_extensions(owner, "", None).unwrap(),
+            "{extensions}"
+        );
+    }
+}
+
+#[test]
+fn should_ignore_a_foreign_extension_subtree_and_keep_its_zeebe_siblings() {
+    let real = r#"<zeebe:taskDefinition type="pay" />
+        <zeebe:taskHeaders><zeebe:header key="k" value="v" /></zeebe:taskHeaders>"#;
+    let expected = parse_owner_with_extensions("serviceTask", real, None).unwrap();
+
+    for extensions in [
+        // Foreign subtrees around the Zeebe tags; Zeebe children of a foreign
+        // element, and BPMN-named foreign elements, are vendor metadata too.
+        format!(
+            r#"<z:taskDefinition type="x"><zeebe:taskDefinition type="y" /></z:taskDefinition>
+               {real}
+               <z:ioMapping><zeebe:input source="=a" target="b" /></z:ioMapping>
+               <z:extensionElements><z:serviceTask id="ghost" /></z:extensionElements>
+               <z:userTask id="ghost2"></z:userTask>"#
+        ),
+        // The binding is declared on the foreign element itself.
+        format!(r#"<own:taskDefinition xmlns:own="urn:own" type="x" />{real}"#),
+        format!(r#"{real}<taskDefinition xmlns="urn:own" type="x" />"#),
+        // A foreign child of a real Zeebe container.
+        real.replace(
+            "<zeebe:header ",
+            r#"<z:header key="ghost" value="g" /><zeebe:header "#,
+        ),
+    ] {
+        assert_eq!(
+            parse_owner_with_extensions("serviceTask", &extensions, Some("urn:vendor")).unwrap(),
+            expected,
+            "{extensions}"
+        );
+    }
+}
+
+/// The Zeebe tags whose owner is a process, a loop or an ad-hoc sub-process (#4831).
+#[test]
+fn should_bind_container_extensions_to_the_zeebe_namespace() {
+    let parse = |uri: &str| {
+        let xml = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:z="{uri}">
+              <bpmn:process id="p" isExecutable="true">
+                <bpmn:extensionElements><z:jobPriorityDefinition priority="=marker_priority" /></bpmn:extensionElements>
+                <bpmn:startEvent id="s" />
+                <bpmn:serviceTask id="multi">
+                  <bpmn:multiInstanceLoopCharacteristics>
+                    <bpmn:extensionElements>
+                      <z:loopCharacteristics inputCollection="=marker_items" inputElement="i" />
+                    </bpmn:extensionElements>
+                  </bpmn:multiInstanceLoopCharacteristics>
+                </bpmn:serviceTask>
+                <bpmn:adHocSubProcess id="adhoc">
+                  <bpmn:extensionElements>
+                    <z:adHoc activeElementsCollection="=marker_tools" />
+                  </bpmn:extensionElements>
+                  <bpmn:serviceTask id="tool" />
+                </bpmn:adHocSubProcess>
+                <bpmn:endEvent id="e" />
+                <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="multi" />
+                <bpmn:sequenceFlow id="f2" sourceRef="multi" targetRef="adhoc" />
+                <bpmn:sequenceFlow id="f3" sourceRef="adhoc" targetRef="e" />
+              </bpmn:process>
+            </bpmn:definitions>"#
+        );
+        parse_bpmn(&xml).map(|mut defs| {
+            let mut def = defs.remove(0);
+            def.xml = String::new();
+            format!("{def:?}")
+        })
+    };
+
+    let zeebe = parse(ZEEBE_NS).unwrap();
+    for marker in ["marker_priority", "marker_items", "marker_tools"] {
+        assert!(zeebe.contains(marker), "{marker}: {zeebe}");
+    }
+    let foreign = parse("urn:vendor").unwrap();
+    assert!(!foreign.contains("marker_"), "{foreign}");
+}
+
+#[test]
+fn should_not_read_a_foreign_subscription_correlation_key() {
+    let key = |uri: &str| {
+        let xml = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:z="{uri}">
+              <bpmn:message id="m" name="msg">
+                <bpmn:extensionElements><z:subscription correlationKey="=marker_key" /></bpmn:extensionElements>
+              </bpmn:message>
+              <bpmn:process id="p" isExecutable="true">
+                <bpmn:startEvent id="s" />
+                <bpmn:intermediateCatchEvent id="c">
+                  <bpmn:messageEventDefinition messageRef="m" />
+                </bpmn:intermediateCatchEvent>
+                <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="c" />
+              </bpmn:process>
+            </bpmn:definitions>"#
+        );
+        match parse_bpmn(&xml) {
+            Ok(mut defs) => {
+                let mut def = defs.remove(0);
+                def.xml = String::new();
+                format!("{def:?}")
+            }
+            Err(e) => format!("{e:?}"),
+        }
+    };
+    assert!(key(ZEEBE_NS).contains("marker_key"));
+    assert!(!key("urn:vendor").contains("marker_key"));
 }

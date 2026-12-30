@@ -43,7 +43,8 @@ const FENCE_PATH: &str = "/standby/v1/handover/fence";
 /// Names the new leader on every answer of a fenced node.
 const NEW_LEADER_HEADER: &str = "x-nano-new-leader";
 
-/// How long the source pauses writes for one go-live before it resumes.
+/// How long the source pauses writes for one go-live before it resumes. The
+/// standby reads the same setting for how long it waits for the drain.
 const DRAIN_TIMEOUT_ENV: &str = "NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS";
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -51,6 +52,11 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const RESTART_DELAY: Duration = Duration::from_millis(300);
 /// How long the standby asks for the fence before it gives up for this run.
 const FENCE_WAIT: Duration = Duration::from_secs(30);
+/// How long a fence, abort or history request waits for its answer.
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How much longer than the drain timeout the standby waits for the drain, so
+/// that a source that gives up can still say why.
+const DRAIN_REPLY_MARGIN: Duration = Duration::from_secs(5);
 /// How long a fenced node waits for the data-directory lock at its start.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
@@ -328,6 +334,8 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
     let documents = documents::store().tail().map(|t| t.head());
     req.check_lag(events(), documents, shard.exported_position() as u64)?;
     let attempt = uuid::Uuid::new_v4().simple().to_string();
+    // One budget for the whole drain, as the standby waits no longer for it.
+    let began = Instant::now();
     let (commit, comparison) = {
         let mut state = DRAIN.lock().await;
         // From here on it belongs to this drain and ends with it.
@@ -370,15 +378,22 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
     };
     // Without the lock, so the timer can end this drain while the journal's
     // writer stalls.
-    let durable = tokio::time::timeout(drain_timeout(), commit.wait_durable()).await;
+    let durable = tokio::time::timeout(drain_timeout(), async {
+        if handover::hooked("source-journal-slow") {
+            tokio::time::sleep(DRAIN_TIMEOUT + Duration::from_secs(1)).await;
+        }
+        commit.wait_durable().await
+    })
+    .await;
     if !matches!(durable, Ok(true)) {
         abort(&attempt).await;
         return Err(unavailable("the journal could not be made durable"));
     }
     // Before `F` is read: a change under way may name a later position. Within
-    // the timeout too, as another process may hold the store's lock.
+    // the same budget too, as another process may hold the store's lock.
     let settled = tokio::task::spawn_blocking(|| documents::store().settle());
-    let documents = match tokio::time::timeout(drain_timeout(), settled).await {
+    let left = drain_timeout().saturating_sub(began.elapsed());
+    let documents = match tokio::time::timeout(left, settled).await {
         Ok(Ok(Ok(documents))) => documents,
         failure => {
             abort(&attempt).await;
@@ -396,9 +411,8 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
     crash_point("source-draining");
     // Nothing is written from here on, so this is the end of the journal.
     let position = events();
-    let waited = Instant::now();
     while (shard.exported_position() as u64) < position {
-        if waited.elapsed() > drain_timeout() {
+        if began.elapsed() > drain_timeout() {
             abort(&attempt).await;
             return Err(unavailable(
                 "the read model did not reach the journal's end",
@@ -1106,18 +1120,20 @@ pub(super) fn post(
     handle: &tokio::runtime::Handle,
     path: &str,
     body: &impl serde::Serialize,
+    timeout: Duration,
 ) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
-    handle.block_on(post_async(remote, path, body))
+    handle.block_on(post_async(remote, path, body, timeout))
 }
 
 pub(super) async fn post_async(
     remote: &Remote,
     path: &str,
     body: &impl serde::Serialize,
+    timeout: Duration,
 ) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
     let req = remote
-        .request(reqwest::Method::POST, path)
-        .timeout(DRAIN_TIMEOUT)
+        .post(path)
+        .timeout(timeout)
         .header("content-type", "application/json")
         .body(serde_json::to_vec(body).map_err(|e| (None, e.to_string()))?);
     remote.send_status(req).await
@@ -1239,6 +1255,7 @@ fn apply_through_fence(
                     documents: round.documents,
                     retention: RetentionSettings::configured(),
                 },
+                drain_timeout().saturating_add(DRAIN_REPLY_MARGIN),
             );
             let raw = match answer {
                 Ok(raw) => raw,
@@ -1293,7 +1310,7 @@ fn apply_through_fence(
         (Err(e), ticket) => {
             // The source resumes now rather than at its timeout.
             if let Some(ticket) = ticket {
-                let _ = post(remote, handle, ABORT_PATH, &ticket);
+                let _ = post(remote, handle, ABORT_PATH, &ticket, REQUEST_TIMEOUT);
             }
             comparison.end();
             Err(match e {
@@ -1315,7 +1332,7 @@ fn prove_fence(
 ) -> Result<Ticket, Stop> {
     let started = Instant::now();
     loop {
-        let why = match post(remote, handle, FENCE_PATH, &request) {
+        let why = match post(remote, handle, FENCE_PATH, &request, REQUEST_TIMEOUT) {
             Ok(raw) => match serde_json::from_slice(&raw) {
                 Ok(FenceAnswer::Proven { ticket }) if ticket == request.ticket => {
                     let proof = Record::FenceProof {
