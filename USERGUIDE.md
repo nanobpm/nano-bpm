@@ -928,6 +928,9 @@ reconstruct state exactly.
   — the standard at-least-once BPMN contract.)
 - **Where it lives:** set `NANOBPMN_DATA_DIR` to a stable path. With neither a data
   dir nor a journal configured, Nano runs **fully in-memory and persists nothing**.
+- **Moving or upgrading a single node:** a standby can take over with its state
+  and history after a short pause in writes; see
+  [the guide](docs/upgrading/standby-go-live.md).
 - **Your authoring assets are separate:** models and workers live in the
   `NANOBPMN_WORKSPACE_DIR` workspace, which survives deleting the engine data dir.
 

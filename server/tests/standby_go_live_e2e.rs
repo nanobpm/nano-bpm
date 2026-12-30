@@ -25,6 +25,7 @@ mod ports;
 #[cfg(target_os = "linux")]
 mod power_loss;
 mod server_guard;
+mod standby_guide;
 mod standby_write_pause;
 
 use std::collections::{BTreeMap, BTreeSet};
