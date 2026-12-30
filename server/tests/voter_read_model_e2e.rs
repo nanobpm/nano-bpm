@@ -365,16 +365,20 @@ fn a_voter_away_longer_than_the_log_comes_back_complete() {
 fn an_owner_only_cluster_fills_its_other_voters_in_the_background() {
     let mut c = boot(&[
         ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "20".to_string()),
-        ("NANOBPMN_RAFT_KEEP_LOGS", "0".to_string()),
+        // Shorter than the load, so the other voters need a copy; longer than
+        // an owner's restart, so that it gets the entries it missed and never a
+        // snapshot. Only the leader that saw it go keeps more for it, and that
+        // one may lose the next election.
+        ("NANOBPMN_RAFT_KEEP_LOGS", "50".to_string()),
     ]);
     let mut e = Expected::default();
-    load(&c, 100, &mut e);
+    load(&c, 300, &mut e);
     assert!(metric(&c, 0, "current").is_empty(), "owner-only by default");
     c.set_env(SETTING, "voters");
     for id in 0..NODES {
-        // As the runbook asks. An owner that is still behind when another node
-        // stops can be sent a snapshot in place of the entries it lacks. Then
-        // no complete store is left, and reads correctly stay at 503.
+        // As the runbook asks. The owner has the only complete store: a
+        // snapshot in place of entries it lacks would leave none, and reads
+        // would correctly stay at 503.
         c.wait_caught_up(&format!("all nodes before stopping node {id}"));
         c.stop(id);
         c.wait_converged("the others to go on");
@@ -384,6 +388,13 @@ fn an_owner_only_cluster_fills_its_other_voters_in_the_background() {
     }
     assert_all_found(&c, "after the upgrade", &e);
     assert_identical(&c, "after the upgrade");
+    for (id, m) in c.members.iter().enumerate() {
+        let log = std::fs::read_to_string(m.log_path()).unwrap();
+        assert!(
+            log.contains("voter read model filled from node"),
+            "node {id} copied nothing: the load was not longer than the log"
+        );
+    }
 }
 
 #[test]
