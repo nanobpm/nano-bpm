@@ -117,7 +117,7 @@ impl ReadStore {
             hot::durably(&mut conn, |tx| {
                 for k in &update.deleted {
                     if hot::tombstone(tx, *k)? {
-                        hot::delete_tree(tx, *k)?;
+                        hot::delete_tree(tx, *k, crate::store::now_ms())?;
                     }
                 }
                 // Most updates need it, but one of deletions alone does not.
