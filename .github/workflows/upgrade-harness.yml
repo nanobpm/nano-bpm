@@ -116,6 +116,15 @@ jobs:
           - feature: leader-durable-hand-off-rejoin
             allow-unreleased: ''
             tag: v0.30.1
+          # RELEASE.md section 1e2 for cluster versions 24 (#4730), 25 (#4729)
+          # and 26 (#4663): ad-hoc shapes refused while an old member remains,
+          # then deployed, run and restarted.
+          - feature: adhoc-compensation-v1
+            allow-unreleased: '1'
+          - feature: adhoc-nested-subprocess-v1
+            allow-unreleased: '1'
+          - feature: job-priority-v1
+            allow-unreleased: '1'
           # #4850 (RELEASE.md section 1e2): an event sub-process directly
           # inside an ad-hoc sub-process (#4717, cluster version 27): refused
           # while an old member remains, then deployed, fired and restarted.

@@ -1,5 +1,5 @@
-//! Kani harnesses for the pure ad-hoc completion kernels (#4779, #4717, #4853). See
-//! `formal/kani/README.md`.
+//! Kani harnesses for the pure ad-hoc completion kernels (#4779, #4717, #4853,
+//! #4768). See `formal/kani/README.md`.
 use super::*;
 
 /// A drained container starts another turn exactly when it has an agent and
@@ -160,4 +160,26 @@ fn adhoc_cancel_keeps_end_listener_total_and_exact() {
     kani::cover!(!keeps && after_cancel && open && !tools && live && !blocked);
     kani::cover!(!keeps && after_cancel && open && !tools && !live && blocked);
     kani::cover!(!keeps && !after_cancel && open && !tools && !live && !blocked);
+}
+
+/// Over every input: a completion that cancelled nothing, was accepted, or
+/// already recorded the cancellation before its `end` listeners records none;
+/// any other refusal records it exactly while the wait is active.
+#[kani::proof]
+fn adhoc_refusal_records_cancel_total_and_exact() {
+    let cancelling: bool = kani::any();
+    let refused: bool = kani::any();
+    let listeners_done: bool = kani::any();
+    let wait_active: bool = kani::any();
+    let records = refusal_records_cancel(cancelling, refused, listeners_done, wait_active);
+    if !cancelling || !refused || listeners_done {
+        assert!(!records);
+    } else {
+        assert_eq!(records, wait_active);
+    }
+    kani::cover!(records);
+    kani::cover!(!records && !cancelling && refused && !listeners_done && wait_active);
+    kani::cover!(!records && cancelling && !refused && !listeners_done && wait_active);
+    kani::cover!(!records && cancelling && refused && listeners_done && wait_active);
+    kani::cover!(!records && cancelling && refused && !listeners_done && !wait_active);
 }

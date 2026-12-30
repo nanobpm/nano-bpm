@@ -3449,14 +3449,14 @@ async fn a_failed_higher_promotion_never_leaves_a_watermark_above_the_lower_mark
     assert_restart_resumes(observer, root.path(), &marker, 2).await;
 }
 
-/// #4231 review: when the rollback cannot restore the watermark (an I/O
-/// fault), a later LOWER generation is refused before anything changes, also
-/// once only the file still holds the raised watermark (a restart): it would
-/// commit a marker the next boot refuses, losing its acknowledged writes. A
-/// generation at the retained watermark succeeds and survives a restart. Red
-/// before the fix: generation 3 committed.
+/// #4775: when the rollback cannot restore a watermark (an I/O fault), every
+/// retry is refused before anything changes while the fault lasts. Once it
+/// clears, a retry first finishes that restore, so a second failed promotion
+/// still knows the original watermark and a LOWER generation succeeds and
+/// survives a restart. Red before the fix: the second attempt recorded the
+/// raised watermark as the prior and generation 3 was refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lower_promotion_is_refused_while_a_failed_restore_retains_the_watermark() {
+async fn a_promotion_retried_after_a_failed_restore_keeps_the_original_watermarks() {
     let (nodes, root) = observer_ready_to_promote().await;
     let observer = &nodes[OBSERVER as usize];
     let stride = crate::fence::RECOVERY_EPOCH_STRIDE;
@@ -3468,12 +3468,121 @@ async fn a_lower_promotion_is_refused_while_a_failed_restore_retains_the_waterma
     let blocker = crate::promoted_lineage::atomic_staging_path(&watermark);
     std::fs::create_dir(&blocker).expect("block the restore");
     fail_generation_5_at_p2(observer, root.path()).await;
+    let raised = (Some(5 * stride), Some(5 * stride));
+    assert_eq!(formed_watermark(observer, 0), raised, "the restore failed");
+    for generation in [3, 5, 6] {
+        let result = observer.promote_observer(generation).await;
+        assert!(
+            matches!(result, Err(crate::ObserverPromotionError::Persist(_))),
+            "generation {generation} while the restore still fails: {result:?}"
+        );
+        assert_eq!(formed_watermark(observer, 0), raised);
+        assert!((0..3).all(|p| !observer.i_lead_raft(p)));
+    }
     std::fs::remove_dir(&blocker).expect("the fault clears");
+
+    fail_generation_5_at_p2(observer, root.path()).await;
     assert_eq!(
-        crate::restart_safe_formed_epoch(None, Some(&watermark)).expect("readable"),
-        Some(5 * stride),
-        "the restore failed"
+        formed_watermark(observer, 0),
+        (Some(stride), Some(stride)),
+        "the second rollback restores the original watermark"
     );
+    for p in 1..3u64 {
+        assert_eq!(formed_watermark(observer, p), (None, None), "p{p}");
+    }
+
+    observer
+        .promote_observer(3)
+        .await
+        .expect("a lower generation after both rollbacks");
+    let marker = crate::promoted_lineage::read_marker(root.path())
+        .expect("readable marker")
+        .expect("committed marker");
+    assert_eq!(marker.generation, 3);
+    for p in 0..3u64 {
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        create_obs_instance(&part, p).await;
+    }
+    assert_restart_resumes(observer, root.path(), &marker, 2).await;
+}
+
+/// #4775 review: once the original watermarks are durable on disk, a failure to
+/// drop the staging record (its removal, or only the directory sync after it)
+/// never keeps the raised ones in memory: with the record gone, nothing could
+/// lower them before a restart. Red before the fix: the first rollback left
+/// memory at generation 5 with no record, and generation 3 was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_staging_record_cleanup_never_keeps_the_raised_watermarks() {
+    use crate::promoted_lineage::faults;
+    let (nodes, root) = observer_ready_to_promote().await;
+    let observer = &nodes[OBSERVER as usize];
+    let stride = crate::fence::RECOVERY_EPOCH_STRIDE;
+    let watermark = observer.formed_epoch_marker(0).expect("marker path");
+    std::fs::create_dir_all(watermark.parent().expect("parent")).expect("raft dir");
+    std::fs::write(&watermark, format!("{stride}\n")).expect("earlier watermark");
+    let record = crate::promoted_lineage::staging_path(root.path());
+    let assert_original = |after: &str| {
+        let all: Vec<_> = (0..3).map(|p| formed_watermark(observer, p)).collect();
+        let original = [(None, Some(stride)), (None, None), (None, None)];
+        assert_eq!(all, original, "{after}");
+    };
+
+    faults::arm(&record, faults::Op::SyncAfterRemove);
+    fail_generation_5_at_p2(observer, root.path()).await;
+    faults::clear(&record);
+    assert!(!record.exists(), "only the sync failed");
+    assert_original("the rollback's last sync failed");
+
+    faults::arm(&record, faults::Op::Remove);
+    fail_generation_5_at_p2(observer, root.path()).await;
+    assert!(record.exists(), "the removal failed");
+    assert_original("the record could not be removed");
+    // A retry meets the same fault, then only a failing sync: both are refused.
+    for op in [faults::Op::Remove, faults::Op::SyncAfterRemove] {
+        faults::clear(&record);
+        faults::arm(&record, op);
+        let result = observer.promote_observer(3).await;
+        assert!(
+            matches!(result, Err(crate::ObserverPromotionError::Persist(_))),
+            "{op:?}: {result:?}"
+        );
+        assert_original("a refused retry");
+    }
+    faults::clear(&record);
+
+    observer
+        .promote_observer(3)
+        .await
+        .expect("a lower generation without a restart");
+    let marker = crate::promoted_lineage::read_marker(root.path())
+        .expect("readable marker")
+        .expect("committed marker");
+    assert_eq!(marker.generation, 3);
+    for p in 0..3u64 {
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        create_obs_instance(&part, p).await;
+    }
+    assert_restart_resumes(observer, root.path(), &marker, 2).await;
+}
+
+/// #4231 review: a generation below a formed-epoch watermark that no staging
+/// record can restore (one of an earlier build names no priors) is refused
+/// before anything changes, whether memory or only the file (a restart) holds
+/// it: it would commit a marker the next boot refuses, losing its acknowledged
+/// writes. A generation at the watermark succeeds and survives a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_below_a_retained_watermark_is_refused() {
+    let (nodes, root) = observer_ready_to_promote().await;
+    let observer = &nodes[OBSERVER as usize];
+    let stride = crate::fence::RECOVERY_EPOCH_STRIDE;
+    let watermark = observer.formed_epoch_marker(0).expect("marker path");
+    std::fs::create_dir_all(watermark.parent().expect("parent")).expect("raft dir");
+    std::fs::write(&watermark, format!("{}\n", 5 * stride)).expect("retained watermark");
+    observer
+        .promotion_formed_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, 5 * stride);
 
     let refused = Some(crate::ObserverPromotionError::Generation(
         crate::fence::RecoveryGenerationError::BelowFormed {
