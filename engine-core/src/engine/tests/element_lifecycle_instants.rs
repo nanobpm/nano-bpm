@@ -148,3 +148,62 @@ fn a_replicated_partition_records_them_only_after_the_latch() {
         }
     }
 }
+
+/// #4957: a replicated partition keeps what the log says about each ended
+/// element, through a replay and a snapshot, until it is projected.
+#[test]
+fn a_replicated_partition_keeps_ended_elements_until_they_are_projected() {
+    let ended = |e: &Engine| -> Vec<(String, u64, u64, bool)> {
+        e.state()
+            .ended_elements
+            .iter()
+            .map(|r| (r.element_id.clone(), r.started_at, r.ended_at, r.completed))
+            .collect()
+    };
+    let mut plain = Engine::new();
+    run(&mut plain);
+    assert_eq!(ended(&plain), [], "no Raft log, no snapshot to serve");
+
+    let applied = |index| Event::RaftEntryApplied {
+        index,
+        raft_state: String::new(),
+        start_dispatch_rr: 0,
+    };
+    let mut engine = Engine::new();
+    engine.set_raft_applied(1, String::new());
+    let mut log = vec![applied(1)];
+    log.extend(run(&mut engine));
+    engine.set_raft_applied(2, String::new());
+    log.push(applied(2));
+    let want = [
+        ("start".to_string(), START, START, true),
+        ("first".to_string(), START, DONE, true),
+        ("second".to_string(), DONE, CANCELLED, false),
+    ];
+    assert_eq!(ended(&engine), want);
+
+    let mut tail = Engine::new();
+    tail.apply_replayed_events(log.clone());
+    let restored = Engine::from_snapshot(engine.snapshot());
+    for (case, mut engine) in [
+        ("live", engine),
+        ("replayed", Engine::replay(log)),
+        ("tail", tail),
+        ("restored", restored),
+    ] {
+        assert_eq!(ended(&engine), want, "{case}");
+        #[cfg(feature = "serde")]
+        let digest = crate::digest::full_engine_digest(&engine.snapshot()).expect("digest");
+        engine.ended_elements_projected_through(1);
+        assert_eq!(ended(&engine), want, "{case}");
+        engine.ended_elements_projected_through(2);
+        assert_eq!(ended(&engine), [], "{case}");
+        // Replicas drop them at different times: their digests still agree.
+        #[cfg(feature = "serde")]
+        assert_eq!(
+            crate::digest::full_engine_digest(&engine.snapshot()).expect("digest"),
+            digest,
+            "{case}"
+        );
+    }
+}

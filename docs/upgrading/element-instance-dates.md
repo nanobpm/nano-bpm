@@ -12,6 +12,15 @@ Nothing. Elements that started or ended before the upgrade have no recorded
 instant. They keep the date already stored, and a read model rebuilt from the
 log dates them at the time of the rebuild, as before.
 
+**After a snapshot install (#4957)**
+
+A replica that fell behind and catches up from a Raft snapshot now reports the
+elements that ended in the gap with their real state and dates, including those
+that also started there. Each replica keeps an ended element in memory and in its
+snapshots until the member that projects the partition has projected it, at most
+the last 262,144 per partition. A snapshot written before the upgrade
+does not have them: elements that ended in its gap are reported as before.
+
 **Rolling upgrade**
 
 There is no new cluster version. A partition starts recording the instants once

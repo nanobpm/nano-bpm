@@ -585,6 +585,32 @@ pub(crate) fn retire_terminal_keys(
     }
 }
 
+/// The last Raft entry `events` complete, if any.
+pub(crate) fn last_raft_entry<'a>(
+    events: impl DoubleEndedIterator<Item = &'a nanobpmn_engine_core::Event>,
+) -> Option<u64> {
+    events.rev().find_map(|e| match e {
+        nanobpmn_engine_core::Event::RaftEntryApplied { index, .. } => Some(*index),
+        _ => None,
+    })
+}
+
+/// Tells partition `partition`'s engine that its Raft entries up to `index` are
+/// projected, so it drops the ended element instances it kept for a snapshot
+/// (#4957). Fire-and-forget, like the eviction of [`retire_terminal_keys`].
+pub(crate) fn acknowledge_projected_entry(
+    index: Option<u64>,
+    partition: u64,
+    engine: &Partitions,
+    promoted: Option<&(u64, DeepthiHandle)>,
+) {
+    if let Some(index) = index
+        && let Some(handle) = eviction_handle(engine, promoted, partition)
+    {
+        handle.spawn_job(move |journal| journal.elements_projected_through(index));
+    }
+}
+
 /// The engine handle a terminal key minted on partition `p` is evicted
 /// through: the statically owned handle, else the promoted partition's own
 /// engine (#3732 review) when this exporter projects that promoted partition.

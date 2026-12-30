@@ -1,8 +1,59 @@
 //! Element-family appliers: element lifecycle, sequence flows, joins, multi-instance, ad-hoc and compensation.
 
 use crate::event::Event;
-use crate::model::Value;
+use crate::model::{ElementId, Value};
+use crate::state::ended_elements::EndedElement;
 use crate::state::types::*;
+
+/// Keeps the element instances that end now (#4957): `element`, or every open
+/// one of the instance. Call it while hot state still holds them. A parked join
+/// never activated, so it has no element instance to report.
+pub(super) fn record_ended(
+    state: &mut State,
+    instance_key: Key,
+    element: Option<(Key, &ElementId)>,
+    ended_at: u64,
+    completed: bool,
+) {
+    if !state.ended_elements.is_recording() {
+        return;
+    }
+    let Some(instance) = state.instances.get(&instance_key) else {
+        return;
+    };
+    let ended = |(element_instance_key, element_id): (Key, &ElementId)| EndedElement {
+        instance_key,
+        element_instance_key,
+        element_id: element_id.clone(),
+        scope: instance
+            .scopes
+            .get(&element_instance_key)
+            .copied()
+            .unwrap_or(0),
+        process_id: instance.process_id.clone(),
+        process_definition_key: instance.process_definition_key,
+        started_at: instance
+            .element_started_at
+            .get(&element_instance_key)
+            .copied()
+            .unwrap_or(0),
+        ended_at,
+        completed,
+    };
+    let reported = |key: &Key| !instance.parked_joins.contains(key);
+    match element {
+        Some(one) => {
+            if reported(&one.0) {
+                state.ended_elements.push(ended(one));
+            }
+        }
+        None => {
+            for (key, element_id) in instance.active.iter().filter(|(key, _)| reported(key)) {
+                state.ended_elements.push(ended((*key, element_id)));
+            }
+        }
+    }
+}
 
 pub(super) fn apply_element(state: &mut State, event: &Event) {
     match event {
@@ -108,6 +159,26 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             // #2118: a call activity leaving its token consumes (or drops)
             // its retained release.
             state.remove_pending_call_release(*element_instance_key);
+            if let Event::ElementCompleted {
+                element_id,
+                ended_at,
+                ..
+            }
+            | Event::ElementTerminated {
+                element_id,
+                ended_at,
+                ..
+            } = event
+            {
+                let completed = matches!(event, Event::ElementCompleted { .. });
+                record_ended(
+                    state,
+                    *instance_key,
+                    Some((*element_instance_key, element_id)),
+                    *ended_at,
+                    completed,
+                );
+            }
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 // #2165: remember a root-scope completion as the last step;
                 // anything else (a nested or terminated element) clears it.

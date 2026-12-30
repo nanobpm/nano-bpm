@@ -5041,6 +5041,7 @@ impl Journal {
     pub fn acknowledge_backfill(&mut self) {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
         self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
+        self.engine.ended_elements_projected();
         self.ended.all_projected();
     }
 
@@ -5065,8 +5066,21 @@ impl Journal {
         }
     }
 
-    /// The Raft index up to which every instance ended in this partition has
-    /// been projected, on the member that projects it (#4517): what that member
+    /// The exporter projected every Raft entry up to `index`: the element
+    /// instances those ended are in the read model (#4957). Ignored above this
+    /// engine's applied index, which only a log this engine left can name.
+    pub fn elements_projected_through(&mut self, index: u64) {
+        if self
+            .engine
+            .raft_applied()
+            .is_some_and(|(at, _)| index <= *at)
+        {
+            self.engine.ended_elements_projected_through(index);
+        }
+    }
+
+    /// The Raft index up to which every instance and element instance ended in
+    /// this partition has been projected, on the member that projects it (#4517): what that member
     /// broadcasts for [`retire_projected`](Self::retire_projected). `None` when
     /// nothing is projected through any applied entry yet (see
     /// [`ProjectionLedger::projected_through`]).
@@ -5075,8 +5089,14 @@ impl Journal {
         if self.projection_ledger_at(applied).prune_due() {
             self.prune_projection_ledger();
         }
+        // An ended element of a running instance awaits projection too (#4957).
+        let elements = match self.engine.state().ended_elements.first_pending_index() {
+            Some(first) => first.checked_sub(1).filter(|&p| p > 0)?,
+            None => applied,
+        };
         self.projection_ledger_at(applied)
             .projected_through(applied)
+            .map(|instances| instances.min(elements))
     }
 
     /// Replica-side reaping for the projecting member's retirement mark (#4517):
@@ -5099,6 +5119,9 @@ impl Journal {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
         // A mark ahead of this replica's apply names entries it cannot place.
         let projected = projected.filter(|&p| p <= applied);
+        if let Some(index) = projected {
+            self.engine.ended_elements_projected_through(index);
+        }
         let covered = projected
             .map(|p| self.projection_ledger_at(applied).covered_by(p, max_remove))
             .unwrap_or_default();
@@ -21498,6 +21521,8 @@ mod tests {
             .unwrap();
         apply_raft_entry(journal, 3, Command::cancel_instance(key));
         apply_raft_entry(journal, 4, Command::create_instance("demo"));
+        // The elements of the instances are projected, their ends are not.
+        journal.elements_projected_through(4);
         key
     }
 
@@ -21529,6 +21554,44 @@ mod tests {
             1,
             "the live one stays"
         );
+    }
+
+    /// #4957: a replica keeps an ended element instance, and serves it in its
+    /// snapshot, until the projecting member projected the entry that ended it.
+    #[test]
+    fn a_replica_keeps_an_ended_element_until_it_is_projected() {
+        let kept = |j: &Journal| j.engine().state().ended_elements.len();
+        let mut owner = Journal::in_memory();
+        let mut replica = Journal::in_memory();
+        for journal in [&mut owner, &mut replica] {
+            apply_raft_entry(journal, 1, Command::DeployProcess(demo()));
+            // Its start event ends in entry 2; the instance keeps running.
+            apply_raft_entry(journal, 2, Command::create_instance("demo"));
+            apply_raft_entry(journal, 3, Command::DeployProcess(demo()));
+        }
+        assert!(kept(&owner) > 0);
+        assert_eq!(kept(&owner), kept(&replica));
+        assert_eq!(owner.projected_through(), Some(1));
+
+        let low_water = owner.retirement_low_water();
+        replica.retire_projected(owner.projected_through(), low_water, 100);
+        assert_eq!(kept(&replica), kept(&owner), "not projected yet");
+        let mut adopted = Journal::in_memory();
+        adopted
+            .restore_engine_from_snapshot(replica.engine_snapshot())
+            .expect("adopts");
+        assert_eq!(kept(&adopted), kept(&replica), "the snapshot has them");
+        assert_eq!(adopted.projected_through(), Some(1));
+        adopted.acknowledge_backfill();
+        assert_eq!(kept(&adopted), 0);
+
+        owner.elements_projected_through(9);
+        assert!(kept(&owner) > 0, "an index of another log");
+        owner.elements_projected_through(2);
+        assert_eq!(kept(&owner), 0);
+        assert_eq!(owner.projected_through(), Some(3));
+        replica.retire_projected(owner.projected_through(), low_water, 100);
+        assert_eq!(kept(&replica), 0);
     }
 
     /// #4517 review: a member that starts projecting after instances ended
@@ -21569,6 +21632,7 @@ mod tests {
                 .find_map(|e| e.instance_key())
                 .unwrap();
             apply_raft_entry(&mut member, 6, Command::cancel_instance(next));
+            member.elements_projected_through(6);
             assert_eq!(member.projected_through(), Some(5), "{case}");
         }
     }

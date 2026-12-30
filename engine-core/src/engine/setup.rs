@@ -1520,6 +1520,18 @@ impl Engine {
     /// replay.
     pub fn set_raft_applied(&mut self, index: u64, raft_state: String) {
         self.raft_applied = Some((index, raft_state));
+        self.state.ended_elements.applied(index);
+    }
+
+    /// Drops the ended element instances (#4957) of the Raft entries up to
+    /// `index`: the read model holds them.
+    pub fn ended_elements_projected_through(&mut self, index: u64) {
+        self.state.ended_elements.projected_through(index);
+    }
+
+    /// Drops every ended element instance: the read model holds them all.
+    pub fn ended_elements_projected(&mut self) {
+        self.state.ended_elements.clear();
     }
 
     pub(super) fn mint_key(&mut self) -> Key {
@@ -1632,6 +1644,7 @@ impl Replay {
         } = event
         {
             self.raft_applied = Some((*index, raft_state.clone()));
+            self.state.ended_elements.applied(*index);
             self.start_dispatch_rr = *start_dispatch_rr;
             return;
         }
