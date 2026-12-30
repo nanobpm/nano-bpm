@@ -1259,6 +1259,63 @@ fn an_attach_past_the_hold_budget_is_refused() {
     assert_eq!(code, 0, "follow after the attach: {stderr}");
 }
 
+/// #4777: a copy that the source's writes outgrow while it is taken is not
+/// handed out. Without snapshots nothing compacts, so only the attach itself
+/// can notice. After a snapshot the next attach takes a copy to follow.
+#[test]
+fn a_copy_outgrown_while_it_is_taken_is_refused() {
+    let scratch = Scratch::new("budget-outgrown");
+    let data = scratch.0.join("source");
+    std::fs::create_dir_all(&data).unwrap();
+    let outbox = scratch.0.join("outbox");
+    let hold = scratch.0.join("hold");
+    let budget = ("NANOBPMN_STANDBY_HOLD_BYTES", "32768");
+    let env = [
+        budget,
+        ("NANOBPMN_DEBUG_BASE_COPY_HOLD", hold.to_str().unwrap()),
+    ];
+    let source = Source::boot(&data, &outbox, &env);
+    load(source.port, 5, 2);
+    let dest = scratch.0.join("standby");
+    let attach = standby(&source.standby_url, &dest, &[], &[]);
+    let attach = std::thread::spawn(move || run(attach));
+    let started = Instant::now();
+    while !hold.exists() {
+        assert!(!attach.is_finished(), "{:?}", attach.join());
+        assert!(started.elapsed() < BUDGET, "the copy never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started = Instant::now();
+    while journal_bytes(&data) <= 3 * 32768 {
+        assert!(started.elapsed() < BUDGET, "the journal never grew");
+        load(source.port, 20, 1);
+    }
+    std::fs::remove_file(&hold).expect("the copy was still held");
+    let (code, _, stderr) = attach.join().unwrap();
+    assert_eq!(code, 1, "refused: {stderr}");
+    for part in [
+        "while the base copy was taken",
+        "past the hold budget of 32768 bytes",
+        "Attach again at a quieter time",
+    ] {
+        assert!(stderr.contains(part), "{part:?} in {stderr}");
+    }
+    drop(source);
+
+    let env = [budget, ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "200")];
+    let source = Source::boot(&data, &outbox, &env);
+    let started = Instant::now();
+    while journal_bytes(&data) > 32768 {
+        assert!(started.elapsed() < BUDGET, "the journal never shrank");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "attach after a snapshot: {stderr}");
+    let caught_up = ["--until-caught-up"];
+    let (code, _, stderr) = run(follow(&source.standby_url, &dest, &caught_up, &[]));
+    assert_eq!(code, 0, "follow after the attach: {stderr}");
+}
+
 /// #4777: once a standby followed past its copy's start, the source may have
 /// compacted what follows it. A new attach takes a new copy it can follow.
 #[test]

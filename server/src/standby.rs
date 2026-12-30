@@ -379,7 +379,7 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
             // compaction must not remove events after its base position in
             // that window (#4455 review). The read model's cursor now is at
             // or below every position the copy can pin.
-            let previous = install_pre_copy_hold();
+            let previous = install_pre_copy_hold()?;
             match crate::base_copy_trigger::take(outbox).await {
                 Ok(m) => m,
                 Err(e) => {
@@ -429,24 +429,53 @@ fn copy_start(m: &Manifest) -> u64 {
 /// starts at the read model's position, so an exporter that is behind makes it
 /// too old from the start. Refuses after [`BUDGET_WAIT`].
 async fn wait_for_budget() -> Result<(), (StatusCode, String)> {
-    let limit = budget_wait();
+    let (source, shard) = crate::base_copy_trigger::registered()?;
     let budget = standby_tail::hold_budget_from_env();
+    wait_within_budget(&source.shared, &shard, budget, budget_wait()).await
+}
+
+/// The position `shard` has projected, without waiting for its connection: a
+/// long operation may hold that for longer than any limit of the caller, so
+/// this reads the last commit through a connection of its own.
+fn read_model_position(
+    shard: &nanobpmn_read_model::ReadStore,
+) -> Result<u64, (StatusCode, String)> {
+    let db = shard.path().ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            "base copy refused: the read model is in memory\n".to_string(),
+        )
+    })?;
+    basecopy::exported_position(db).map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("cannot read the position of the source's read model: {e}\n"),
+        )
+    })
+}
+
+async fn wait_within_budget(
+    shared: &Arc<nano_server_storage::seglog::SegShared>,
+    shard: &Arc<nanobpmn_read_model::ReadStore>,
+    budget: u64,
+    limit: Duration,
+) -> Result<(), (StatusCode, String)> {
     let started = Instant::now();
     let mut reported = false;
     loop {
-        let (source, shard) = crate::base_copy_trigger::registered()?;
-        // Off the runtime: the exporter may keep the store's connection busy.
-        // Documents do not count: a new copy brings them all.
+        let (log, store) = (Arc::clone(shared), Arc::clone(shard));
+        // Off the runtime: it reads files. Documents do not count: a new copy
+        // brings them all.
         let (behind, decision) = tokio::task::spawn_blocking(move || {
-            let exported = shard.exported_position() as u64;
-            let head = source.shared.total_events.load(Ordering::Acquire);
-            (
+            let exported = read_model_position(&store)?;
+            let head = log.total_events.load(Ordering::Acquire);
+            Ok((
                 head.saturating_sub(exported),
-                standby_tail::decide_hold_now(&source.shared, exported, 0, budget),
-            )
+                standby_tail::decide_hold_now(&log, exported, 0, budget),
+            ))
         })
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")))?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")))??;
         let standby_tail::HoldDecision::Release { held_bytes } = decision else {
             return Ok(());
         };
@@ -812,18 +841,22 @@ pub(crate) fn check_hold() {
 /// Installs a hold at the source read model's cursor ahead of a new base
 /// copy, returning the hold it replaced (#4455 review). Without a
 /// registered source there is nothing to compact, so nothing is held.
-fn install_pre_copy_hold() -> Option<Hold> {
+fn install_pre_copy_hold() -> Result<Option<Hold>, (StatusCode, String)> {
+    let acked = match crate::base_copy_trigger::registered() {
+        Ok((_, shard)) => Some(read_model_position(&shard)?),
+        Err(_) => None,
+    };
     let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
     let previous = *hold;
-    if let Ok((_, shard)) = crate::base_copy_trigger::registered() {
+    if let Some(acked) = acked {
         *hold = Some(Hold {
-            acked: shard.exported_position() as u64,
+            acked,
             released: false,
             generation: next_hold_generation(),
         });
         persist(&hold);
     }
-    previous
+    Ok(previous)
 }
 
 /// Puts back the hold [`install_pre_copy_hold`] replaced, after a failed copy.
@@ -2164,6 +2197,71 @@ mod tests {
         assert!(!holds_from(hold(6, false), 5));
         assert!(!holds_from(hold(5, true), 5));
         assert!(!holds_from(None, 5));
+    }
+
+    /// #4777: the wait ends at its limit, also while a long operation holds
+    /// the read model's connection.
+    #[tokio::test]
+    async fn the_budget_wait_ends_while_the_read_model_is_busy() {
+        use nanobpmn_engine_core::dmn::{DecisionType, EvaluatedDecision};
+        use nanobpmn_engine_core::{Event, Value};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = tmp.path().join("journal.jsonl");
+        std::fs::write(&journal, [b'x'; 200]).unwrap();
+        let shared = nano_server_storage::seglog::SegShared::legacy(journal);
+        shared.total_events.store(7, Ordering::Release);
+        let db = tmp.path().join("read-model.sqlite");
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(Some(&db)).unwrap());
+        store
+            .export(&[&Event::DecisionEvaluated {
+                instance_key: 5,
+                element_instance_key: 6,
+                element_id: "brt".into(),
+                decision_key: 8,
+                decision_id: "d".into(),
+                decision_output: Value::Int(0),
+                evaluated_decisions: vec![EvaluatedDecision {
+                    decision_id: "d".into(),
+                    decision_name: "d".into(),
+                    decision_type: DecisionType::DecisionTable,
+                    decision_output: Value::Int(0),
+                    evaluated_inputs: Vec::new(),
+                    matched_rules: Vec::new(),
+                    decision_key: 8,
+                    decision_version: 1,
+                }],
+                evaluated_at: 1,
+                decision_evaluation_key: 9,
+                failure: None,
+                decision_requirements_key: 7,
+                decision_requirements_id: "drg".into(),
+            }])
+            .unwrap();
+
+        // The visit runs with the connection held, until `release` is dropped.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (entered, holding) = std::sync::mpsc::channel();
+        let busy = Arc::clone(&store);
+        let holder = std::thread::spawn(move || {
+            busy.try_visit_decision_instances_with_archive(&mut |_| {
+                entered.send(()).unwrap();
+                let _ = released.recv();
+            })
+        });
+        holding.recv().unwrap();
+        assert_eq!(store.try_exported_position(), None, "connection held");
+
+        let waited = tokio::time::timeout(
+            Duration::from_secs(30),
+            wait_within_budget(&shared, &store, 100, Duration::from_millis(200)),
+        )
+        .await;
+        drop(release);
+        holder.join().unwrap().unwrap();
+        let (status, why) = waited.expect("the wait is bounded").unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(why.contains("still 6 events behind"), "{why}");
     }
 
     /// #4777: a caught-up read model is not blamed for a large segment.
