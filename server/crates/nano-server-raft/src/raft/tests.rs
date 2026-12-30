@@ -2532,6 +2532,86 @@ async fn a_competing_publisher_waits_for_the_publication_lock() {
     );
 }
 
+/// Serves the current snapshot while `publish` replaces it, just before the
+/// body is opened. The publisher gets time to unlink the replaced body; if the
+/// serve makes it wait, the serve goes on and the publisher finishes after it.
+async fn serve_while_publishing(
+    sm: &mut Arc<PartitionStateMachine>,
+    publish: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let old = sm
+        .current_snapshot()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("a published snapshot")
+        .path()
+        .to_path_buf();
+    let (replaced_tx, replaced_rx) = std::sync::mpsc::channel();
+    let body = old.clone();
+    sm.before_next_snapshot_replacement(move || {
+        replaced_tx.send(body.exists()).ok();
+    });
+    let runtime = tokio::runtime::Handle::current();
+    let (publisher_tx, publisher_rx) = std::sync::mpsc::channel();
+    sm.before_next_snapshot_open(move || {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let publisher = runtime.spawn(async move {
+            publish.await;
+            done_tx.send(()).ok();
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .ok();
+        publisher_tx.send(publisher).ok();
+    });
+    let served = sm.get_current_snapshot().await;
+    let mut served = served
+        .expect("a replaced snapshot must not fail the read: openraft stops the core on it")
+        .expect("a current snapshot");
+    let mut body = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut served.snapshot, &mut body)
+        .await
+        .expect("read the served body");
+    assert!(!body.is_empty(), "the served body is readable");
+    publisher_rx
+        .recv()
+        .expect("the publisher ran")
+        .await
+        .expect("publisher task");
+    assert!(
+        replaced_rx.recv().expect("the snapshot was replaced"),
+        "a body is unlinked only after it is no longer the current one"
+    );
+    assert!(!old.exists(), "the publisher replaced the served snapshot");
+}
+
+/// #4943: a leader serves its snapshot to a returning member while a build
+/// publishes a newer one and unlinks the served body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serving_a_snapshot_survives_a_build_that_replaces_it() {
+    let (mut sm, _dir, _meta, _build_member, _received) = publication_race_fixture().await;
+    let mut builder = sm.get_snapshot_builder().await;
+    serve_while_publishing(&mut sm, async move {
+        builder.build_snapshot().await.expect("racing build");
+    })
+    .await;
+}
+
+/// #4943: the same for an install, which also reaps every superseded body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serving_a_snapshot_survives_an_install_that_replaces_it() {
+    let (mut sm, _dir, donor_meta, _build_member, received) = publication_race_fixture().await;
+    let installer = sm.clone();
+    serve_while_publishing(&mut sm, async move {
+        installer
+            .install_snapshot_skip_adoption_for_test(&donor_meta, received)
+            .await
+            .expect("racing install");
+    })
+    .await;
+}
+
 /// #1664 review: a snapshot build captured BEFORE a divergence latch
 /// trips, released into publication AFTER it, must not publish — the
 /// diverged state can never become the durable boot baseline again.
