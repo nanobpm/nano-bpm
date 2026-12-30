@@ -115,6 +115,17 @@
       "why": "all(feature = \"test-clock\", not(target_arch = \"wasm32\")) — the opt-in per-thread projection clock override engine-wasm's search parity tests pin (#3708)."
     },
     {
+      "id": "read-model-native-test-hooks",
+      "job": "engine-wasm-ffi-dist",
+      "dir": "read-model",
+      "target": "host",
+      "scope": "lib",
+      "features": [
+        "test-hooks"
+      ],
+      "why": "feature = \"test-hooks\" outside cfg(test): the sync watch and the history split's step hook that nano-server-storage's power-loss tests use (#4847). --lib: under cfg(test) the step hook is on anyway."
+    },
+    {
       "id": "read-model-wasm",
       "job": "engine-wasm-ffi-dist",
       "dir": "read-model",

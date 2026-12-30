@@ -1,5 +1,5 @@
 //! Kani harnesses for the pure ad-hoc completion kernels (#4779, #4717, #4853,
-//! #4768). See `formal/kani/README.md`.
+//! #4768, #4826). See `formal/kani/README.md`.
 use super::*;
 
 /// A drained container starts another turn exactly when it has an agent and
@@ -182,4 +182,70 @@ fn adhoc_refusal_records_cancel_total_and_exact() {
     kani::cover!(!records && cancelling && !refused && !listeners_done && wait_active);
     kani::cover!(!records && cancelling && refused && listeners_done && wait_active);
     kani::cover!(!records && cancelling && refused && !listeners_done && !wait_active);
+}
+
+/// Over every input, for the rules composed as the engine composes them: a
+/// cancelling completion always goes ahead; a natural one exactly when no
+/// incident blocks the container and nothing [`waits_for_tools`] counts is
+/// outstanding; and a container that waits records it exactly once, never
+/// before the wait is active.
+#[kani::proof]
+fn adhoc_completes_now_total_and_exact() {
+    let cancelling: bool = kani::any();
+    let wait_active: bool = kani::any();
+    let compensation: bool = kani::any();
+    let paths: bool = kani::any();
+    let tools: bool = kani::any();
+    let blocked: bool = kani::any();
+    let marked: bool = kani::any();
+    let tracked = tracks_completion(wait_active, compensation);
+    assert_eq!(!tracked, !wait_active && !compensation);
+    let outstanding = waits_for_tools(paths, wait_active, tools, tracked, blocked);
+    let now = completes_now(cancelling, blocked, outstanding);
+    if cancelling {
+        assert!(now);
+    } else if wait_active {
+        assert_eq!(now, !paths && !tools && !blocked);
+    } else {
+        assert_eq!(now, !paths && !blocked);
+    }
+    let records = records_deferral(wait_active, marked);
+    if !wait_active || marked {
+        assert!(!records);
+    } else {
+        assert!(records);
+    }
+    kani::cover!(now && cancelling && blocked && tools);
+    kani::cover!(now && !cancelling && tools);
+    kani::cover!(!now && !paths && !blocked);
+    kani::cover!(!now && !tracked);
+    kani::cover!(!now && records);
+    kani::cover!(!now && wait_active && !records);
+}
+
+/// Over every job state (a failed job is live) and input: a terminal job is
+/// never cancelled; a tracked container, or a teardown that may start `end`
+/// listeners, leaves no live job behind; otherwise only a cancelling teardown
+/// cancels one, and only a failed one.
+#[kani::proof]
+fn adhoc_cancels_container_job_total_and_exact() {
+    let tracked: bool = kani::any();
+    let cancelling: bool = kani::any();
+    let after_cancel: bool = kani::any();
+    let live: bool = kani::any();
+    let failed: bool = kani::any();
+    kani::assume(live || !failed);
+    let cancels = cancels_container_job(tracked, cancelling, after_cancel, live, failed);
+    if !live {
+        assert!(!cancels);
+    } else if tracked || (cancelling && after_cancel) {
+        assert!(cancels);
+    } else {
+        assert_eq!(cancels, cancelling && failed);
+    }
+    kani::cover!(cancels && tracked && !cancelling);
+    kani::cover!(cancels && !tracked && !failed);
+    kani::cover!(cancels && !tracked && !after_cancel);
+    kani::cover!(!cancels && live && cancelling);
+    kani::cover!(!cancels && live && failed);
 }

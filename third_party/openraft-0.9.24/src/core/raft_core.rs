@@ -55,6 +55,7 @@ use crate::error::InitializeError;
 use crate::error::QuorumNotEnough;
 use crate::error::RPCError;
 use crate::error::Timeout;
+use crate::error::WriteOutcomeUnknown;
 use crate::log_id::LogIdOptionExt;
 use crate::log_id::RaftLogId;
 use crate::metrics::RaftDataMetrics;
@@ -576,6 +577,30 @@ where
         }
 
         true
+    }
+
+    /// nano-bpm (#4797): tell the clients whose entries an accepted snapshot covers that the outcome
+    /// is unknown. These entries are never applied one by one, so nothing else would answer them.
+    ///
+    /// `committed` is the first index not committed before the snapshot was accepted: entries below it
+    /// are already queued to be applied, and are answered by that. It must run before the engine's
+    /// commands do: when the snapshot conflicts with a local entry, `DeleteConflictLog` answers every
+    /// uncommitted write as not applied, although the snapshot may include the ones it covers.
+    fn answer_writes_covered_by_snapshot(&mut self, committed: u64) {
+        let covered_end = self.engine.state.committed().next_index();
+        if covered_end <= committed {
+            // Rejected, or not newer than the local state: nothing is installed.
+            return;
+        }
+
+        let mut covered = self.client_resp_channels.split_off(&committed);
+        let mut above = covered.split_off(&covered_end);
+        self.client_resp_channels.append(&mut above);
+
+        for (log_index, tx) in covered {
+            tracing::warn!(log_index, "a snapshot covers a pending write: its outcome is unknown");
+            tx.send(Err(ClientWriteError::WriteOutcomeUnknown(WriteOutcomeUnknown { log_index })));
+        }
     }
 
     /// Send a heartbeat message to every followers/learners.
@@ -1273,7 +1298,9 @@ where
                 self.engine.handle_begin_receiving_snapshot(tx);
             }
             RaftMsg::InstallFullSnapshot { vote, snapshot, tx } => {
+                let committed = self.engine.state.committed().next_index();
                 self.engine.handle_install_full_snapshot(vote, snapshot, tx);
+                self.answer_writes_covered_by_snapshot(committed);
             }
             RaftMsg::CheckIsLeaderRequest { tx } => {
                 self.handle_check_is_leader_request(tx).await;
