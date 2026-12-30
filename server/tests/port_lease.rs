@@ -14,7 +14,7 @@ mod ports;
 mod raft_cluster;
 mod server_guard;
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::process::Command;
 use std::time::Duration;
 
@@ -62,6 +62,8 @@ fn while_threads_spawn_processes<T>(check: impl FnOnce() -> T) -> T {
 #[cfg(unix)]
 #[test]
 fn a_leased_port_is_free_while_other_threads_spawn_processes() {
+    use std::net::TcpStream;
+
     let taken: Vec<u16> = while_threads_spawn_processes(|| {
         (0..200)
             .flat_map(|_| ports::reserve_ports::<1>())
