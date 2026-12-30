@@ -25428,26 +25428,19 @@ impl ServerImpl {
             // forms the group as the SOLE voter and adds the other replicas as
             // learners (below), so a write acks on the leader alone and ships to the
             // learners asynchronously — `acks=1` for the workflow log.
-            'form: for p in topology.replica_partitions() {
+            for p in topology.replica_partitions() {
                 if topology.leader_of(p) != topology.node_id {
                     continue;
                 }
-                let Some(part) = server.raft_registry().get(p) else {
+                // #3704: an adopted lineage never forms the old group. One adopted
+                // since boot read the records is seen under the rebuild lock, in
+                // `form_group_at_boot`.
+                if adopted.contains_key(&p) || led.as_ref().is_some_and(|led| !led.contains(&p)) {
                     continue;
-                };
+                }
                 // Phase E: a reachable peer leads this owned partition — defer to a
                 // leadership hand-off (recovery tick) instead of forming a competing
                 // group. Leave the member an uninitialized receiver.
-                // #3704: likewise an adopted lineage never forms the old group.
-                // #4312: nor does one adopted, or pending, since boot began.
-                let superseded =
-                    || server.peer_adoption_pending(p) || server.receiver_adopted_for(p).is_some();
-                if adopted.contains_key(&p)
-                    || superseded()
-                    || led.as_ref().is_some_and(|led| !led.contains(&p))
-                {
-                    continue;
-                }
                 if handoff_incumbents.contains(&p) {
                     tracing::info!(
                         "raft: node {} deferring partition {p} to leadership hand-off (a peer leads it)",
@@ -25471,28 +25464,9 @@ impl ServerImpl {
                         (n as u64, openraft::BasicNode::new(addr))
                     })
                     .collect();
-                loop {
-                    match part.initialize(members.clone()).await {
-                        Ok(()) => {
-                            tracing::info!(
-                                "raft: node {} formed the group for partition {p} (mode {:?}, voters {:?})",
-                                topology.node_id,
-                                server.replication_mode,
-                                members.keys().collect::<Vec<_>>(),
-                            );
-                            break;
-                        }
-                        Err(e) => {
-                            // #4312: an adoption stopped this core; its
-                            // group is never formed.
-                            if superseded() {
-                                continue 'form;
-                            }
-                            tracing::warn!("raft: initialize partition {p} failed: {e}; retrying");
-                        }
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                }
+                let Some(part) = server.form_group_at_boot(p, &members).await else {
+                    continue;
+                };
                 // Leader-durable: register the remaining replicas as non-voting
                 // learners so they tail the log without gating the write quorum.
                 //
@@ -35022,6 +34996,7 @@ impl ServerImpl {
                 "activeInstancesWithoutIncidentCount" => {
                     query::SortVal::Num(r.active_instances_without_incident_count.into())
                 }
+                "processDefinitionId" => query::SortVal::Str(r.process_definition_id.clone()),
                 _ => query::SortVal::Str(r.process_definition_id.clone()),
             },
             |r| r.process_definition_id.clone(),
@@ -35140,6 +35115,9 @@ impl ServerImpl {
                 // Every row shares the filtered definition id: compare equal so
                 // the next sort field decides.
                 "processDefinitionId" => query::SortVal::Num(0),
+                "processDefinitionVersion" => {
+                    query::SortVal::Num(r.process_definition_version.into())
+                }
                 _ => query::SortVal::Num(r.process_definition_version.into()),
             },
             |r| r.process_definition_version,
