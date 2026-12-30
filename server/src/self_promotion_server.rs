@@ -1245,7 +1245,7 @@ impl ServerImpl {
                     .map(HeldPartition::from),
             ),
             P0Hosting::OwnerLegacy(dir) => Some(
-                crate::host_legacy_partition_owner(
+                crate::promoted_lineage_server::host_legacy_partition_owner(
                     me,
                     p,
                     engine,

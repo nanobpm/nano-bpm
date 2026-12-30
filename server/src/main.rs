@@ -25342,7 +25342,7 @@ impl ServerImpl {
                     let Some(dir) = log_dir else {
                         continue;
                     };
-                    host_legacy_partition_owner(
+                    promoted_lineage_server::host_legacy_partition_owner(
                         topology.node_id as u64,
                         p,
                         engine,
@@ -25376,11 +25376,7 @@ impl ServerImpl {
                         {
                             refuse_to_start(&e);
                         }
-                        if let Err(e) = server.publish_booted_core(p, part).await {
-                            // Shutdown recovery rebuilds the stopped member. Its replay may
-                            // be incomplete, so bar the GC sweep as for a failed hosting.
-                            tracing::error!("raft: hosting a stopped member: {e} (#2241)");
-                            server.gc_recovery_incomplete.store(true, Ordering::Relaxed);
+                        if !server.publish_booted_or_bar_gc(p, part).await {
                             continue;
                         }
                         tracing::info!(
@@ -25490,11 +25486,7 @@ impl ServerImpl {
                     };
                     match hosted {
                         Ok(part) => {
-                            if let Err(e) = server.publish_booted_core(p, part).await {
-                                // Shutdown recovery rebuilds the stopped member. Its replay may
-                                // be incomplete, so bar the GC sweep as for a failed hosting.
-                                tracing::error!("raft: hosting a stopped member: {e} (#2241)");
-                                server.gc_recovery_incomplete.store(true, Ordering::Relaxed);
+                            if !server.publish_booted_or_bar_gc(p, part).await {
                                 continue;
                             }
                             tracing::info!(
@@ -45877,96 +45869,6 @@ enum P0Hosting {
     /// subscriptions, timer arming and allocator state must never become
     /// leader. The next boot retries the repair.
     Fenced,
-}
-
-/// Hosts this node's member of `partition` — which it statically owns — from
-/// its unmarked legacy directory (#2241; every partition since #2284, whose
-/// legacy logs predate deployments reaching them through their own log) with outbound replication HELD, compacts its log to a
-/// freshly built snapshot, and returns it still held: publishing it
-/// ([`ServerImpl::publish_booted_core`]) releases replication, unless a peer's
-/// adoption is pending (#4312). The legacy log
-/// lacks pre-#2229 deployments, so a resyncing replica must reach the owner's
-/// state through that snapshot, never by replaying the log — and a restored
-/// leader would start replaying it to peers the moment its core runs. Fails
-/// closed: if compaction fails the member is retired and NOT returned, so
-/// partition 0 is not hosted on this node this boot (the next boot retries)
-/// rather than replicating a log that rebuilds replicas without deployments.
-async fn host_legacy_partition_owner(
-    node_id: u64,
-    partition: u64,
-    engine: DeepthiHandle,
-    transport: Arc<dyn crate::raft_net::RaftTransport>,
-    dir: PathBuf,
-    deploy_source: Option<(u64, DeepthiHandle)>,
-) -> anyhow::Result<crate::raft::HeldPartition> {
-    let seed_target = engine.clone();
-    let part = crate::raft::RaftPartition::bootstrap_member_held(
-        node_id,
-        partition,
-        engine,
-        transport,
-        Some(dir.clone()),
-    )
-    .await?;
-    // A legacy SIBLING's definitions reached it out of the log (#2284 round
-    // 6): durably they live only in the node's deployment-copy journal —
-    // partition 0's on its owner, else the node's FIRST owned partition's
-    // (round 8, see [`legacy_deploy_source_partition`]) — and this boot no
-    // longer installs them out of the log. Restore them from that locally
-    // recovered state BEFORE the cutover snapshot, so the snapshot (what
-    // every replica resyncs from) never holds retained instances without the
-    // definitions they resolve. Version-guarded: never regresses newer state.
-    if let Some((source_partition, source)) = deploy_source
-        && source_partition != partition
-    {
-        let events = source
-            .with(|journal| deployment_replication_events(journal))
-            .await;
-        if !events.is_empty()
-            && let Err(e) = seed_target
-                .with(move |journal| journal.install_deployment_if_newer(&events))
-                .await
-        {
-            tracing::error!(error = %e, "deployment install refused: partition fenced (#2447)");
-        }
-    }
-    // Stamp the marker BEFORE replication is released (fail closed): once the
-    // member votes or acks, an unmarked dir would be moved aside on a later
-    // non-owner boot, discarding acknowledged entries and its vote.
-    let compacted = match part.compact_to_applied(30_000).await {
-        Ok(index) => {
-            legacy_owner_snapshot_check(index, crate::raft::durable_snapshot_index(&dir), &dir)
-                .and_then(|index| {
-                    write_deploy_raft_log_marker(&dir)
-                        .map(|()| index)
-                        .map_err(|e| {
-                            anyhow::anyhow!("stamping the deploy-through-Raft-log marker: {e}")
-                        })
-                })
-        }
-        Err(e) => Err(anyhow::anyhow!(e)),
-    };
-    match compacted {
-        Ok(index) => {
-            tracing::info!(
-                "raft: compacted partition {partition}'s legacy log through index {index} so \
-                 replicas resync from the owner's snapshot (#2241, #2284)"
-            );
-            Ok(part)
-        }
-        Err(e) => {
-            if let Err(re) = part.retire().await {
-                tracing::error!(
-                    "raft: retiring partition {partition} after a failed compaction: {re}"
-                );
-            }
-            anyhow::bail!(
-                "could not compact partition {partition}'s legacy log ({e}); not hosting it \
-                 this boot so no replica replays it without its pre-upgrade deployments, \
-                 retried on the next boot (#2241, #2284)"
-            )
-        }
-    }
 }
 
 /// Verifies a legacy owner's compaction left a durable snapshot covering

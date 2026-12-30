@@ -4775,7 +4775,7 @@ async fn a_legacy_owner_core_replicates_only_once_published() {
         let root = tempfile::tempdir().expect("tempdir");
         let dir = root.path().join(format!("p{p}"));
         write_leader_log(1, p, &dir, false).await;
-        let part = crate::host_legacy_partition_owner(
+        let part = crate::promoted_lineage_server::host_legacy_partition_owner(
             1,
             p,
             DeepthiHandle::spawn(Journal::in_memory_partition(p), 0, None),
@@ -4798,6 +4798,36 @@ async fn a_legacy_owner_core_replicates_only_once_published() {
         part.raft.shutdown().await.ok();
     }
     shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4312: boot does not count a core that stopped before its release as hosted,
+/// and bars the post-recovery GC sweep: its replay may be incomplete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_core_that_stops_before_its_release_bars_the_gc_sweep() {
+    for stopped in [false, true] {
+        let node = unbooted_voter();
+        let p = node.engine.topology().local_partitions()[0];
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join(format!("p{p}"));
+        let me = u64::from(node.engine.topology().node_id);
+        write_leader_log(me, p, &dir, false).await;
+        let part = crate::promoted_lineage_server::host_legacy_partition_owner(
+            me,
+            p,
+            DeepthiHandle::spawn(Journal::in_memory_partition(p), 0, None),
+            Arc::new(crate::raft_net::LocalCluster::default()),
+            dir,
+            None,
+        )
+        .await
+        .expect("hosted");
+        if stopped {
+            part.raft.shutdown().await.expect("the core stops");
+        }
+        assert_eq!(node.publish_booted_or_bar_gc(p, part).await, !stopped);
+        assert_eq!(node.gc_recovery_incomplete.load(Ordering::Relaxed), stopped);
+        shutdown_members(&node).await;
+    }
 }
 
 /// #4312 review: a promoted lineage whose core stops between its validation
