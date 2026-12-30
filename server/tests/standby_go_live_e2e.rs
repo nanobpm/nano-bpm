@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bounded_command::{COMMAND_BUDGET, run_within};
+use bounded_command::{COMMAND_BUDGET, run_watched, run_within};
 use nano_server_net::cluster_tls::{AutoTls, upgrade_plaintext_url};
 use nano_server_net::secret::CLUSTER_SECRET_HEADER;
 use nano_server_storage::handover::{self, Record};
@@ -97,35 +97,18 @@ impl Pair {
     /// Runs the go-live of a pair [`Pair::under_load`] while clients write at
     /// `pace`. Writers that do not wait for the standby outrun it on a slow
     /// machine: each round then takes longer than the one before, and the
-    /// go-live may never end (#4755).
+    /// go-live may never end (#4755). With 8 busy loops on 2 CPUs a whole test
+    /// with a paced go-live took up to 83 s, so [`COMMAND_BUDGET`] is enough;
+    /// after it the command is killed and the test fails with its output.
     fn go_live_under_load(&self, pace: &Pace, env: &[(&str, &str)]) -> (i32, String, String) {
-        let mut command = self.unpaced_go_live(env);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         pace.limit();
-        let mut child = command.spawn().expect("run a standby command");
-        let mut stderr = child.stderr.take().unwrap();
-        let errors = std::thread::spawn(move || {
-            let mut raw = Vec::new();
-            stderr.read_to_end(&mut raw).map(|_| raw)
-        });
-        let mut stdout = Vec::new();
-        let mut lines = BufReader::new(child.stdout.take().unwrap());
-        loop {
-            let from = stdout.len();
-            if lines.read_until(b'\n', &mut stdout).unwrap() == 0 {
-                break;
-            }
-            if stdout[from..].starts_with(ROUND.as_bytes()) {
+        let done = run_watched(self.unpaced_go_live(env), COMMAND_BUDGET, |line| {
+            if line.starts_with(ROUND) {
                 pace.round();
             }
-        }
-        let status = child.wait().unwrap();
+        });
         pace.lift();
-        outcome(std::process::Output {
-            status,
-            stdout,
-            stderr: errors.join().unwrap().unwrap(),
-        })
+        done
     }
 
     /// The command of [`Pair::go_live_under_load`]. Only a rehearsal, which
