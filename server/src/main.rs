@@ -34996,6 +34996,7 @@ impl ServerImpl {
                 "activeInstancesWithoutIncidentCount" => {
                     query::SortVal::Num(r.active_instances_without_incident_count.into())
                 }
+                "processDefinitionId" => query::SortVal::Str(r.process_definition_id.clone()),
                 _ => query::SortVal::Str(r.process_definition_id.clone()),
             },
             |r| r.process_definition_id.clone(),
@@ -35114,6 +35115,9 @@ impl ServerImpl {
                 // Every row shares the filtered definition id: compare equal so
                 // the next sort field decides.
                 "processDefinitionId" => query::SortVal::Num(0),
+                "processDefinitionVersion" => {
+                    query::SortVal::Num(r.process_definition_version.into())
+                }
                 _ => query::SortVal::Num(r.process_definition_version.into()),
             },
             |r| r.process_definition_version,
