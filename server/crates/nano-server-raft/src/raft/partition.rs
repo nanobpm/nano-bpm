@@ -1076,24 +1076,27 @@ impl RaftPartition {
             let leader = vote.leader_id().node_id;
             let follows = leader != me && vote.is_committed() && sole_voter(leader);
             let whole_log = follows || sole_voter(me);
-            (
-                s.committed,
-                whole_log,
-                follows.then_some(vote),
-                sole_voter(me),
-            )
+            // Stricter than `sole_voter`: during a hand-off this member may be
+            // only one half of a joint membership, and still be copying from
+            // the leader that is the other half (#4878).
+            let halves = ms.effective().membership().get_joint_config();
+            let whole_group = !halves.is_empty()
+                && halves
+                    .iter()
+                    .all(|voters| voters.len() == 1 && voters.contains(&me));
+            (s.committed, whole_log, follows.then_some(vote), whole_group)
         });
-        let (committed, whole_log, vote, own_group) = match tokio::time::timeout(budget, read).await
-        {
-            Ok(Ok(read)) => read,
-            // It stopped while it was asked.
-            Ok(Err(_)) => (None, false, None, false),
-            Err(_) => anyhow::bail!(
-                "partition {}: the raft core did not report its log within {budget:?}",
-                self.partition_id
-            ),
-        };
-        if own_group {
+        let (committed, whole_log, vote, whole_group) =
+            match tokio::time::timeout(budget, read).await {
+                Ok(Ok(read)) => read,
+                // It stopped while it was asked.
+                Ok(Err(_)) => (None, false, None, false),
+                Err(_) => anyhow::bail!(
+                    "partition {}: the raft core did not report its log within {budget:?}",
+                    self.partition_id
+                ),
+            };
+        if whole_group {
             self.first_copy.led();
         }
         // The core publishes its log position before it takes a request, so

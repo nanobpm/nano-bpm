@@ -14634,6 +14634,101 @@ async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
     part.raft.shutdown().await.ok();
 }
 
+/// #4878: a member that takes part in a hand-off is one half of a joint
+/// membership, so it is not the whole group and its first copy is not
+/// complete. Only a member that is every half's only voter has nothing to
+/// copy.
+#[tokio::test]
+async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
+    use openraft::raft::AppendEntriesRequest;
+    use openraft::{CommittedLeaderId, LogId, Membership, Vote};
+
+    use crate::raft_net::{RaftRpcRequest, dispatch};
+
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+    let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
+    let membership = |index: u64, configs: &[u64]| Entry::<RaftConfig> {
+        log_id: lid(index),
+        payload: EntryPayload::Membership(Membership::new(
+            configs.iter().map(|&n| BTreeSet::from([n])).collect(),
+            None,
+        )),
+    };
+    // Node 1 starts empty and accepts `entries` from node 0, which announces
+    // that it committed `commit`.
+    let receive = |entries: Vec<Entry<RaftConfig>>, commit: Option<u64>| async move {
+        let part = RaftPartition::bootstrap_member(
+            1,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            Arc::new(NullTransport),
+            None,
+        )
+        .await
+        .expect("empty receiver");
+        let req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+            vote: Vote::new_committed(1, 0),
+            prev_log_id: None,
+            entries,
+            leader_commit: commit.map(lid),
+        });
+        let announced = RaftPartition::leader_commit_of(&req);
+        let resp = dispatch(&part.raft, req).await.expect("accepted");
+        part.observe_leader_commit(announced, &resp);
+        part
+    };
+    // Node 1 must not campaign: that would change the leader it reports.
+    super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(true));
+
+    // The hand-off's joint membership, with most of the log still missing.
+    let joint = receive(vec![membership(0, &[1]), membership(1, &[1, 0])], Some(100)).await;
+    let (_, partial) = joint.received_copy(BUDGET).await.expect("the core answers");
+    assert_eq!(
+        partial,
+        Some(PartialCopy {
+            of: Some(101),
+            from: 0
+        }),
+        "one half of a joint membership is not the whole group"
+    );
+    joint.raft.shutdown().await.ok();
+
+    // A completed hand-off to node 1. No position was announced, so only the
+    // membership can say that the copy is complete.
+    let target = receive(
+        vec![
+            membership(0, &[0]),
+            membership(1, &[0, 1]),
+            membership(2, &[1]),
+        ],
+        None,
+    )
+    .await;
+    let (_, partial) = target
+        .received_copy(BUDGET)
+        .await
+        .expect("the core answers");
+    assert_eq!(partial, None, "the group's only voter has nothing to copy");
+    target.raft.shutdown().await.ok();
+    super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(false));
+
+    // A leader that formed its own group.
+    let leader = RaftPartition::bootstrap_single(
+        1,
+        0,
+        "http://self".into(),
+        DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+    )
+    .await
+    .expect("bootstrap single-voter raft");
+    let (_, partial) = leader
+        .received_copy(BUDGET)
+        .await
+        .expect("the core answers");
+    assert_eq!(partial, None, "a sole leader has nothing to copy");
+    leader.raft.shutdown().await.ok();
+}
+
 /// #4854 review: the recovery supervisor refreshes snapshots partition by
 /// partition, so one stalled core must not keep it from the next partition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
