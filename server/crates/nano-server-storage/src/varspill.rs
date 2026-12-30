@@ -2587,6 +2587,15 @@ mod tests {
         assert_eq!(got.get("data"), Some(&Value::Str("hello".to_string())));
     }
 
+    /// Drops `store` and checks that this closed its database. A test that cloned
+    /// the connection calls this before it removes the file: Windows refuses to
+    /// remove an open one, and the cleanup ignores that error.
+    fn close_database(store: VarSpillStore) {
+        let conn = Arc::downgrade(&store.conn);
+        drop(store);
+        assert_eq!(conn.strong_count(), 0, "the database is still open");
+    }
+
     /// Epic #1357 failure-injection guard: a poisoned connection mutex must be
     /// RECOVERED (the guard is taken from the poison) on every public path —
     /// never a panic. Poisoning means some thread panicked mid-mutation; the
@@ -2688,7 +2697,8 @@ mod tests {
         assert_eq!(store.try_get(2).unwrap(), Some(vars("b")));
         assert_eq!(store.try_get(3).unwrap(), Some(vars("c")));
 
-        drop(store);
+        drop(conn);
+        close_database(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3628,7 +3638,9 @@ mod tests {
             file_after < file_peak / 2,
             "the pass should shrink the file (peak={file_peak}, after={file_after})"
         );
-        drop(store);
+        // The reclaimer shares the connection, so it goes first.
+        drop(reclaimer);
+        close_database(store);
         let _ = std::fs::remove_file(&path);
     }
 
