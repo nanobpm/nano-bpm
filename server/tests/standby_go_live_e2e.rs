@@ -278,7 +278,8 @@ struct Node {
 /// What a process printed so far, line by line, with the time it was read.
 type Log = Arc<Mutex<Vec<(Instant, String)>>>;
 
-/// Collects what `child` prints; the ports it reports are also sent.
+/// Collects what `child` prints; the ports it reports are also sent,
+/// each once its line is in the log.
 fn watch(child: &mut ServerGuard) -> (Log, std::sync::mpsc::Receiver<u16>) {
     let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
     let (tx, ports) = std::sync::mpsc::channel();
@@ -289,10 +290,13 @@ fn watch(child: &mut ServerGuard) -> (Log, std::sync::mpsc::Receiver<u16>) {
         while out.read_line(&mut line).is_ok_and(|n| n > 0) {
             let at = Instant::now();
             let text = line.trim().to_string();
-            if let Some(p) = text.strip_prefix("LISTENING_PORT=") {
-                let _ = tx.send(p.parse().unwrap());
-            }
+            let port = text.strip_prefix("LISTENING_PORT=");
+            let port = port.map(|p| p.parse().unwrap());
+            // Logged first: who receives the port may read the log at once.
             lines.lock().unwrap().push((at, text));
+            if let Some(port) = port {
+                let _ = tx.send(port);
+            }
             line.clear();
         }
     });

@@ -84,6 +84,7 @@ repeat: for example, send the job key as an idempotency key.
 | Host | Free space |
 |---|---|
 | Old | One more full copy, in the outbox. Also up to 512 MiB of held journal (`NANOBPMN_STANDBY_HOLD_BYTES`), and room to grow: the node deletes no old history during the go-live. |
+| Old, for an upgrade | Also the backup, on the file system that holds it: up to one more full copy, as data that is already compressed does not shrink. A [restore](#after-the-first-write) needs one more, because it keeps the fenced directory. |
 | New | One full copy, plus growth. For an upgrade, plan for two: a new release may rewrite stores. |
 
 **Time.** On 15.9 GB of data the attach took 45 minutes while the old node served, and writes then paused
@@ -157,7 +158,7 @@ Check that it is healthy:
 
 ```bash
 # old host
-curl -s http://localhost:8080/health
+curl -fsS http://localhost:8080/health
 ```
 
 ```text
@@ -166,11 +167,13 @@ curl -s http://localhost:8080/health
 
 ### 3. Copy the old node
 
-On the new host, use the old node's other settings and these. Leave out the two document settings if the
-old node has no local document store.
+On the new host, use the old node's other settings and these. The new node is not a source, so it does not
+take over the three settings that step 2 added for that. Leave out the two document settings if the old
+node has no local document store.
 
 ```bash
 # new host
+unset NANOBPMN_STANDBY_SOURCE NANOBPMN_STANDBY_OUTBOX NANOBPMN_INTERNAL_ADDR
 export NANOBPMN_DATA_DIR=/var/lib/nanobpm/data
 export NANOBPMN_CLUSTER_SECRET="$(cat /etc/nanobpm/cluster-secret)"
 export NANOBPM_DOCUMENT_STORE=local
@@ -268,13 +271,22 @@ Until a client arrives at the new node, the old one answers each request with 50
 `x-nano-new-leader`, also after a restart. Clients and workers that retry then go on by themselves.
 Falcon streams close and reconnect.
 
-Check the new node, first directly and then through the client address. `gatewayVersion` is the new
-node's release.
+Check the new node directly. `gatewayVersion` is the new node's release.
 
 ```bash
 # new host
-curl -s http://localhost:8080/v2/topology
-curl -s https://nano.example.com/v2/topology
+curl -fsS http://localhost:8080/v2/topology
+```
+
+```text
+"gatewayVersion":"<version>"
+```
+
+Then check it through the client address. An error 503 means that the address still leads to the old node:
+
+```bash
+# new host
+curl -fsS https://nano.example.com/v2/topology
 ```
 
 ```text
@@ -315,8 +327,10 @@ while the old node serves. **Read [Know the way back first](#know-the-way-back-f
 write on the new release, only a restore brings the old release back.**
 
 You can use a second host, or the same one. On the same host, give the new node another data directory,
-another `PORT`, and its own copy of the binary; the disk needs the space of both rows in
-[Requirements](#requirements).
+another `PORT`, and its own copy of the binary. Start it without `NANOBPMN_STANDBY_SOURCE`,
+`NANOBPMN_STANDBY_OUTBOX` and `NANOBPMN_INTERNAL_ADDR`: the fenced old node keeps that listener, and with
+the same address only one of the two can start. `--source` still names the old node's listener. The disk
+needs the space of all rows in [Requirements](#requirements).
 
 ### Upgrade step 1: check the release
 
@@ -334,8 +348,19 @@ nanobpm-gateway-rest-server <version>
 
 ### Upgrade step 2: set up the old node and back it up
 
-Do steps [1](#1-check-the-disk-space) and [2](#2-set-up-the-old-node) of the move. While the node is
-stopped for its restart in step 2, make the backup, so that it stops only once:
+Do step [1](#1-check-the-disk-space) of the move, and check the space for the backup too:
+
+```bash
+# old host
+df -h /var/backups
+```
+
+```text
+Filesystem ... Mounted on
+```
+
+Then do step [2](#2-set-up-the-old-node) of the move. While the node is stopped for its restart in step
+2, make the backup, so that it stops only once:
 
 ```bash
 # old host, server stopped
@@ -403,7 +428,8 @@ the old host.
 
 **After an upgrade**, restore the backup. Every write since the backup is lost, and workers may repeat
 jobs that they completed since then. Stop the new node for good first, or both nodes lead. The old data
-directory cannot be used: it is fenced.
+directory cannot be used: it is fenced. It stays as `data-fenced`, so the restore needs the space of one
+more full copy. If that is missing, remove the outbox first.
 
 ```bash
 # old host, server stopped

@@ -350,6 +350,50 @@ fn every_command_of_the_guide_is_run() {
     assert!(!shows("a b", "a <n> b") && !shows("events=10", "events=0"));
 }
 
+/// No request of the guide fails unnoticed: `curl` exits 0 on an HTTP error
+/// unless it is told to fail, and the output of two requests in one block could
+/// be that of either one.
+#[test]
+fn every_request_of_the_guide_is_checked() {
+    for block in blocks() {
+        let requests: Vec<&str> = block
+            .script
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("curl "))
+            .collect();
+        assert!(requests.len() <= 1, "split:\n{}", block.script);
+        for request in requests {
+            let shows_status = block.expected.iter().any(|l| l.starts_with("HTTP/"));
+            assert!(
+                request.starts_with("-fsS ") || shows_status,
+                "an HTTP error passes: curl {request}"
+            );
+            assert!(!block.expected.is_empty(), "no output: curl {request}");
+        }
+    }
+}
+
+/// Who waits for a port finds the line that reported it, and all before it, in
+/// the log.
+#[test]
+fn a_reported_port_is_in_the_log() {
+    let mut command = common::server_command_for(Path::new("sh"));
+    command
+        .args(["-c", "read -r go; echo LISTENING_PORT=1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = ServerGuard::new(command.spawn().unwrap());
+    let (log, ports) = watch(&mut child);
+    let held = log.lock().unwrap();
+    let mut stdin = child.child_mut().stdin.take().unwrap();
+    stdin.write_all(b"go\n").unwrap();
+    let early = ports.recv_timeout(Duration::from_millis(500));
+    assert!(early.is_err(), "reported before it was logged");
+    drop(held);
+    assert_eq!(ports.recv_timeout(BUDGET), Ok(1));
+    assert_eq!(log.lock().unwrap().last().unwrap().1, "LISTENING_PORT=1");
+}
+
 /// The move, then the way back on the same release: a second move, which loses
 /// nothing written in between.
 #[test]
@@ -381,7 +425,9 @@ fn the_guide_moves_a_node_and_back() {
 }
 
 /// The upgrade, and the restore after the new node took writes: the old node
-/// has what the backup held, and no more.
+/// has what the backup held, and no more. The new node starts from all settings
+/// of the old one, as on the same host, where the fenced node keeps its internal
+/// listener.
 #[test]
 fn the_guide_upgrades_a_node_and_restores_the_backup() {
     let mut hosts = Hosts::new("upgrade");
@@ -389,6 +435,7 @@ fn the_guide_upgrades_a_node_and_restores_the_backup() {
     for heading in [RELEASE, DISK, BACK_UP, SET_UP] {
         hosts.step(heading);
     }
+    hosts.new.settings = hosts.old.settings.clone();
     hosts.switch();
     let later = create_n(hosts.new.port, 2);
 
