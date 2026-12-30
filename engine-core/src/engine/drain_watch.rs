@@ -149,6 +149,11 @@ pub(super) struct DrainWatch {
     /// [`Self::observe`]; dropped whenever an instance's scopes change
     /// untracked, and when a command leaves them unread.
     children: BTreeMap<Key, ScopeChildren>,
+    /// Instances whose kept child counts [`Self::reset`] decides on: those
+    /// read lately and those a scope teardown stopped holding. The counts a
+    /// pending teardown holds are not listed, so a command does not pay for
+    /// the teardowns pending in other instances (#4799).
+    recheck: BTreeSet<Key>,
     /// Whether the last command drained to a fixpoint and nothing has
     /// changed state outside `Engine::emit` since (#3562). The next command
     /// then starts with a bounded window: only what it touches can newly
@@ -181,14 +186,46 @@ impl DrainWatch {
         self.bounded = std::mem::take(&mut self.settled);
         self.parked_hosts.clear();
         self.swept_to = 0;
-        self.children
-            .retain(|instance, c| std::mem::take(&mut c.used) || chunked(*instance));
+        let children = &mut self.children;
+        self.recheck.retain(|instance| {
+            #[cfg(test)]
+            super::scope_plan::count_cache_visit();
+            let Some(counts) = children.get_mut(instance) else {
+                return false;
+            };
+            if std::mem::take(&mut counts.used) {
+                return true;
+            }
+            if !chunked(*instance) {
+                children.remove(instance);
+            }
+            false
+        });
+    }
+
+    /// A scope teardown of `instance_key` is being cleared: its counts are
+    /// no longer held by it, so the next [`Self::reset`] decides on them.
+    pub(super) fn release_counts(&mut self, instance_key: Key) {
+        self.recheck.insert(instance_key);
+    }
+
+    /// Every kept count is either held by a pending teardown (`chunked`) or
+    /// up for a decision, so none can leak.
+    #[cfg(test)]
+    pub(super) fn assert_no_count_leaks(&self, chunked: impl Fn(Key) -> bool) {
+        for instance in self.children.keys() {
+            assert!(
+                self.recheck.contains(instance) || chunked(*instance),
+                "the child counts of {instance} leaked"
+            );
+        }
     }
 
     /// Drops every kept child count: state changed outside `Engine::emit`
     /// (replay, a test's direct `state_mut`).
     pub(super) fn forget_counts(&mut self) {
         self.children.clear();
+        self.recheck.clear();
         self.settled = false;
     }
 
@@ -321,6 +358,7 @@ impl DrainWatch {
             *children = ScopeChildren::build(scopes);
         }
         children.used = true;
+        self.recheck.insert(instance_key);
         children
     }
 }

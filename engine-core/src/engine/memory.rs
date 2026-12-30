@@ -250,7 +250,7 @@ impl Engine {
             buffer_candidates: std::collections::BTreeMap::new(),
             sweep_from: 0,
             drain_watch: Default::default(),
-            scope_plans: BTreeMap::new(),
+            scope_plans: Default::default(),
             #[cfg(test)]
             scope_plans_disabled: false,
             raft_applied: snapshot.raft_applied,

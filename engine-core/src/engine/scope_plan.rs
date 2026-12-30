@@ -255,6 +255,78 @@ impl ScopePlan {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The cached plans, and kept child counts of the drain sweep, that
+    /// commands visited to maintain them (#4799).
+    pub(crate) static CACHE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn count_cache_visit() {
+    CACHE_VISITS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+/// The cached plans, by subscription key, with an index by the instance each
+/// tears down in: an event only visits the plans of the instances it
+/// concerns, however many teardowns are pending elsewhere.
+#[derive(Debug, Default)]
+pub(super) struct ScopePlans {
+    plans: BTreeMap<Key, ScopePlan>,
+    /// `(instance, subscription)` of every entry of `plans`.
+    by_instance: BTreeSet<(Key, Key)>,
+}
+
+impl ScopePlans {
+    pub(super) fn is_empty(&self) -> bool {
+        self.plans.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.plans.len()
+    }
+
+    pub(super) fn get(&self, subscription_key: &Key) -> Option<&ScopePlan> {
+        self.plans.get(subscription_key)
+    }
+
+    fn insert(&mut self, subscription_key: Key, plan: ScopePlan) {
+        self.remove(&subscription_key);
+        self.by_instance
+            .insert((plan.target.instance_key, subscription_key));
+        self.plans.insert(subscription_key, plan);
+    }
+
+    fn remove(&mut self, subscription_key: &Key) {
+        if let Some(plan) = self.plans.remove(subscription_key) {
+            self.by_instance
+                .remove(&(plan.target.instance_key, *subscription_key));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.plans.clear();
+        self.by_instance.clear();
+    }
+
+    /// Updates every plan of `instance_key`, dropping those `keep` refuses.
+    fn update_in(&mut self, instance_key: Key, mut keep: impl FnMut(&mut ScopePlan) -> bool) {
+        let subscriptions: Vec<Key> = self
+            .by_instance
+            .range((instance_key, Key::MIN)..=(instance_key, Key::MAX))
+            .map(|(_, subscription_key)| *subscription_key)
+            .collect();
+        for subscription_key in subscriptions {
+            #[cfg(test)]
+            count_cache_visit();
+            if !self.plans.get_mut(&subscription_key).is_some_and(&mut keep) {
+                self.remove(&subscription_key);
+            }
+        }
+    }
+}
+
 /// How many element instances an instance registers, by map.
 type Registered = [usize; 3];
 
@@ -372,9 +444,8 @@ impl Engine {
                     event,
                     Event::ProcessInstanceMigrated { .. } | Event::ProcessInstanceModified { .. }
                 );
-            plans.retain(|_, plan| {
-                plan.target.instance_key != instance_key
-                    || (attributed && self.observe_member(plan, before.element, event))
+            plans.update_in(instance_key, |plan| {
+                attributed && self.observe_member(plan, before.element, event)
             });
             let call = self.live_call_of(instance_key);
             if call != before.call {
@@ -382,12 +453,10 @@ impl Engine {
                     let Some((parent, element)) = link else {
                         continue;
                     };
-                    for plan in plans
-                        .values_mut()
-                        .filter(|p| p.target.instance_key == parent)
-                    {
+                    plans.update_in(parent, |plan| {
                         plan.set_call(element, live);
-                    }
+                        true
+                    });
                 }
             }
         }
@@ -396,10 +465,7 @@ impl Engine {
             _ => None,
         };
         for (instance_key, announced) in before.replaced.into_iter().chain(recorded) {
-            for plan in plans
-                .values_mut()
-                .filter(|p| p.target.instance_key == instance_key)
-            {
+            plans.update_in(instance_key, |plan| {
                 for member in &announced {
                     plan.set_announced(
                         *member,
@@ -407,7 +473,8 @@ impl Engine {
                             .scope_teardown_has_announced(instance_key, *member),
                     );
                 }
-            }
+                true
+            });
         }
         self.scope_plans = plans;
     }
@@ -460,12 +527,6 @@ impl Engine {
     /// Drops every plan: state changed without an event to observe.
     pub(super) fn forget_scope_plans(&mut self) {
         self.scope_plans.clear();
-    }
-
-    /// Drops the plans of teardowns no longer pending.
-    pub(super) fn prune_scope_plans(&mut self) {
-        let pending = &self.state.pending_fanouts;
-        self.scope_plans.retain(|key, _| pending.contains_key(key));
     }
 
     /// Makes sure the scope teardown pending for `subscription_key` has a
@@ -637,11 +698,26 @@ impl Engine {
     pub(super) fn assert_scope_plans_consistent(&self) {
         // Reading the scope here must not count against the command's reads.
         let reads = super::flow_scope::SCOPE_ENTRIES_READ.with(std::cell::Cell::get);
-        for (subscription_key, plan) in &self.scope_plans {
+        let indexed: BTreeSet<(Key, Key)> = self
+            .scope_plans
+            .plans
+            .iter()
+            .map(|(subscription_key, plan)| (plan.target.instance_key, *subscription_key))
+            .collect();
+        assert_eq!(self.scope_plans.by_instance, indexed);
+        self.drain_watch
+            .assert_no_count_leaks(|i| self.state.scope_teardowns_in(i).next().is_some());
+        for (subscription_key, plan) in &self.scope_plans.plans {
+            // Only a `FanoutContinuationCleared` ends a teardown, and it
+            // drops the plan, so no sweep over the plans is needed.
+            assert!(
+                self.state.pending_fanouts.contains_key(subscription_key),
+                "scope plan of {subscription_key} outlived its teardown"
+            );
             let Some(target) = self.signal_recipient_target(*subscription_key) else {
                 continue;
             };
-            if target != plan.target || !self.state.pending_fanouts.contains_key(subscription_key) {
+            if target != plan.target {
                 continue;
             }
             let members = self.scope_target_members(target);

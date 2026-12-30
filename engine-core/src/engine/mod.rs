@@ -719,7 +719,7 @@ pub struct Engine {
     drain_watch: drain_watch::DrainWatch,
     /// The plan of each pending staged scope teardown, by its subscription
     /// key (#4799). Derived from the state, never journaled or snapshotted.
-    scope_plans: BTreeMap<Key, scope_plan::ScopePlan>,
+    scope_plans: scope_plan::ScopePlans,
     /// Test-only: derive every chunk's plan afresh, to compare the events.
     #[cfg(test)]
     scope_plans_disabled: bool,

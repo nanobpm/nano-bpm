@@ -290,7 +290,6 @@ impl Engine {
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
         self.announced_terminating.clear();
-        self.prune_scope_plans();
     }
 
     /// Translates `command` into the initial `(log, queue)` the fixpoint loop
@@ -8388,6 +8387,14 @@ impl Engine {
         // scan for it in this window.
         if let Event::ProcessInstanceResumed { instance_key } = event {
             self.drain_watch.untrack(*instance_key);
+            return;
+        }
+        if let Event::FanoutContinuationCleared { key, .. } = event {
+            if let Some(state::FanoutContinuation::ScopeTeardown { instance_key, .. }) =
+                self.state.pending_fanouts.get(key)
+            {
+                self.drain_watch.release_counts(*instance_key);
+            }
             return;
         }
         let target = match (event, settled_job) {

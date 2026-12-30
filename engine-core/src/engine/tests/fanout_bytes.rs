@@ -3978,6 +3978,77 @@ fn a_teardown_chunk_reads_its_stage_not_the_remaining_scope() {
     }
 }
 
+/// The most cached plans and kept child counts one command visits while `n`
+/// independent teardowns are pending: over one chunk of each, and by a
+/// command on an instance none of them is in.
+fn worst_cache_visits(boundary: bool, n: usize) -> (usize, usize) {
+    use crate::engine::scope_plan::CACHE_VISITS;
+    let visits = |engine: &mut Engine, command: Command| {
+        CACHE_VISITS.with(|c| c.set(0));
+        engine.apply_command(command).unwrap();
+        CACHE_VISITS.with(std::cell::Cell::get)
+    };
+    let (mut engine, _) = planned_engine(&[wide_multi_instance_scope(boundary)], 40, true, false);
+    let forty = BTreeMap::from([(
+        "items".to_string(),
+        Value::List((0..40).map(Value::Int).collect()),
+    )]);
+    let idle = ProcessBuilder::new("idle")
+        .start_event("start")
+        .user_task("wait")
+        .connect("start", "wait")
+        .build()
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(idle)).unwrap();
+    for _ in 1..n {
+        engine
+            .apply_command(Command::create_instance_with("await-signal", forty.clone()))
+            .unwrap();
+    }
+    // A recipient under teardown is reserved for its own broadcast, so each
+    // broadcast starts the teardown of the next instance.
+    for _ in 0..n {
+        engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
+    }
+    let teardowns = scope_teardown_keys(&engine);
+    assert_eq!(teardowns.len(), n, "every teardown is pending");
+    for _ in 0..2 {
+        for key in teardowns.clone() {
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+        }
+    }
+    let chunk = teardowns
+        .into_iter()
+        .map(|key| visits(&mut engine, Command::ContinueFanout { key }))
+        .max()
+        .unwrap();
+    assert_eq!(engine.scope_plans.len(), n, "every plan is cached");
+    let unrelated = visits(
+        &mut engine,
+        Command::create_instance_with("idle", BTreeMap::new()),
+    );
+    (chunk, unrelated)
+}
+
+/// #4799 review: keeping the caches of `n` independent teardowns in step
+/// costs a command only what its own instance has cached, so `n` chunks do
+/// not visit `n` plans each and unrelated work does not pay for them.
+#[test]
+fn a_command_visits_only_the_teardown_caches_of_its_instance() {
+    for boundary in [true, false] {
+        let few = worst_cache_visits(boundary, 2);
+        let many = worst_cache_visits(boundary, 16);
+        assert!(few.0 > 0, "boundary {boundary}: a chunk maintains its plan");
+        assert!(
+            many.0 <= few.0.saturating_add(4) && many.1 <= few.1.max(1),
+            "boundary {boundary}: (chunk, unrelated) visits {many:?} with 16 \
+             teardowns pending, {few:?} with 2"
+        );
+    }
+}
+
 /// Members at several depths, a called instance and a leaf each.
 fn scope_with_calls(boundary: bool) -> ProcessDefinition {
     let mut b = ProcessBuilder::new("await-signal")
