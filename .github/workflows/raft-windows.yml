@@ -11,8 +11,9 @@
 # directory sync.
 #
 # The history jobs run every test of the read model's history files (#4593,
-# #4873), and the real server on them: it is killed, restarted, and loses its
-# read model. Those files are renamed and deleted while SQLite uses them, NTFS
+# #4873), including those that interrupt a hand-off, retention, a rebuild or a
+# retraction (#4899), and the real server on them: it is killed, restarted, and
+# loses its read model. Those files are renamed and deleted while SQLite uses them, NTFS
 # flushes a file only through a handle that may write, and it refuses to delete
 # a file that is open.
 #
