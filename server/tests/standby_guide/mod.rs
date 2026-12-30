@@ -480,3 +480,47 @@ fn the_guide_replaces_a_lost_host() {
     holds_all(hosts.new.port, &instances);
     serves_documents(hosts.new.port, &known);
 }
+
+/// A restart of the old node after the attach: the copy goes on as it is,
+/// unless a local document store makes the guide's exit code 3 ask for another.
+#[test]
+fn the_guide_goes_on_after_the_old_node_restarts() {
+    for documents in [false, true] {
+        let mut hosts = Hosts::new(&format!("restart-{documents}"));
+        let mut instances = if documents {
+            hosts.in_use().0
+        } else {
+            hosts.old.settings =
+                format!("export NANOBPMN_DATA_DIR={}\n", hosts.old.data().display());
+            hosts.start_old();
+            create_n(hosts.old.port, 5)
+        };
+        hosts.step(SET_UP);
+        let copy = under(COPY);
+        let (attach, settings) = copy.split_last().unwrap();
+        for block in settings {
+            hosts.run_block(block, 0);
+        }
+        if !documents {
+            // The guide leaves these out without a local document store.
+            hosts
+                .new
+                .settings
+                .push_str("unset NANOBPM_DOCUMENT_STORE NANOBPM_DOCUMENT_STORE_PATH\n");
+        }
+        hosts.run_block(attach, 0);
+
+        hosts.start_old();
+        instances.extend(create_n(hosts.old.port, 3));
+        if documents {
+            let check = under(CHECK).remove(0);
+            let why = hosts.run_block(&check, 3);
+            assert!(why.contains("standby must take a new base copy"), "{why}");
+            std::fs::remove_dir_all(hosts.new.data()).unwrap();
+            hosts.run_block(attach, 0);
+        }
+        hosts.step(CHECK);
+        hosts.step(GO_LIVE);
+        holds_all(hosts.new.port, &instances);
+    }
+}

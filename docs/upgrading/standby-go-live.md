@@ -142,8 +142,11 @@ export NANOBPMN_STANDBY_OUTBOX=/var/lib/nanobpm/outbox
 export NANOBPMN_INTERNAL_ADDR=0.0.0.0:9080
 ```
 
-Restart the node with them. Do not restart it again before the go-live: a restart after the attach means
-that you have to attach again.
+Restart the node with them, and avoid another restart before the go-live. If the node does restart after
+the attach, keep the copy and run the command you were at again (`follow` or `go-live`). With the same
+release and settings it can go on from there. Attach again only if the command
+[exits with 3 or 5](#if-something-fails) and tells you to. With a local document store that is always
+needed, because the old node keeps the list of document changes only in memory.
 
 ```bash
 # old host, server stopped
@@ -453,7 +456,7 @@ they differ again, restart the old node before the next attach, so that it takes
 | 0 | This node leads. | Start the server if you did not use `--serve`. |
 | 1 | It failed; the message says why. | Fix the cause and run it again. |
 | 2 | Wrong usage or configuration. | Correct the command. |
-| 3 | The copy can no longer follow the old node, for example because the old node restarted. | Remove the new data directory, attach and go live again. |
+| 3 | The copy can no longer follow the old node, for example because it fell too far behind, or because the old node restarted with a local document store, another release or other settings. | Remove the new data directory, attach and go live again. |
 | 4 | The old node ended the follow. | Read the message. |
 | 5 | It is unknown whether the old node is fenced. This node does not lead. | Start the old node on its own data directory, not a backup, and run it again. If the old node does run there and serves clients, it restarted before the fence: remove the new data directory, attach and go live again. |
 
