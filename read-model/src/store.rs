@@ -10148,6 +10148,53 @@ impl ReadStore {
         commit_or_rollback(&conn, body)
     }
 
+    /// Deletes the archived copy of every instance that runs in `state`, the
+    /// engine state at the end of the journal (#4554). Such a copy was captured
+    /// at a completion the truncated journal lost, so it holds rows of lost
+    /// events. A restore would merge them into the live instance, and a later
+    /// capture only upserts, so they would outlive that too. As for any running
+    /// instance, a reseed then has what `state` holds. Correlation history
+    /// stays: a reseed keeps it on purpose ([`Self::reset_for_reseed`]).
+    ///
+    /// Call it before [`Self::replay_terminal_archive`]. Idempotent.
+    pub fn retract_archived_running(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<()> {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(());
+        };
+        if !archive_present(archive)? {
+            return Ok(());
+        }
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        attach_archive(&conn, archive)?;
+        let body = (|| -> rusqlite::Result<()> {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let tables = dependent_row_deletes("terminal_archive", |table| {
+                !archived_independently(table) && table != "message_correlation_definitions"
+            });
+            let mut running = state
+                .instances
+                .values()
+                .filter(|i| i.state == ProcessInstanceState::Active);
+            let body = running.try_for_each(|i| {
+                let key = i.key as i64;
+                conn.prepare_cached(
+                    "DELETE FROM terminal_archive.process_instances WHERE key = ?1",
+                )?
+                .execute(params![key])?;
+                // Also without that row: a first capture may be half done.
+                delete_dependent_rows(&conn, &tables, key, usize::MAX, DISCARD_CHUNK_ROWS)?;
+                Ok(())
+            });
+            commit_or_rollback(&conn, body)
+        })();
+        detach_archive(&conn);
+        body
+    }
+
     /// Like [`ReadStore::reset`], but keeps the consumption-time correlation
     /// definition snapshots (#2045). For the below-floor reseed (#732) only: the
     /// engine snapshot it reseeds from cannot rebuild those immutable facts, and
@@ -37639,6 +37686,52 @@ mod element_instance_tests {
             shard.instances_provably_absent(&[INST]).unwrap(),
             vec![false]
         );
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #4554: the archived copy of an instance that runs again (the journal lost
+    /// its completion) goes with its rows; every other one stays.
+    #[test]
+    fn archived_copies_of_running_instances_are_retracted() {
+        let base = temp_base("4554-running");
+        let shard = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        let created = |key| Event::ProcessInstanceCreated {
+            instance_key: key,
+            process_id: "p".to_string(),
+            variables: BTreeMap::from([("x".to_string(), nanobpmn_engine_core::Value::Int(1))]),
+            created_at: 5,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let completed = |key| Event::ProcessInstanceCompleted { instance_key: key };
+        let events = [created(1), completed(1), created(2), completed(2)];
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        while shard.drain_terminal_captures(16).unwrap() {}
+        let archive = rusqlite::Connection::open(shard.archive_path.clone().unwrap()).unwrap();
+        let archived = |sql: &str| -> Vec<i64> {
+            let mut stmt = archive.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let instances = "SELECT key FROM process_instances ORDER BY key";
+        let variables = "SELECT instance_key FROM variables ORDER BY instance_key";
+        assert_eq!(archived(instances), [1, 2]);
+        assert_eq!(archived(variables), [1, 2]);
+
+        // The journal ends before the completion of 2.
+        let [first, end, second, _] = events;
+        let engine = nanobpmn_engine_core::Engine::replay_partition(0, [first, end, second]);
+        for _ in 0..2 {
+            shard.retract_archived_running(engine.state()).unwrap();
+            assert_eq!(archived(instances), [1]);
+            assert_eq!(archived(variables), [1]);
+        }
+        drop(archive);
         drop(shard);
         let _ = std::fs::remove_dir_all(&base);
     }

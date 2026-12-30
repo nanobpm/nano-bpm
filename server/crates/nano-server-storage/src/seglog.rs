@@ -6337,7 +6337,7 @@ pub fn restore_pending_reseeds_before_tail(
             // path does, then retract every deletion in the skipped interval
             // so the archive never resurrects history deleted there.
             let (skipped, _) = surviving.split_at(span(floor, to)?);
-            restore_terminal_archive_below_floor(shard, skipped).map_err(io::Error::other)?;
+            restore_terminal_archive_below_floor(shard, None, skipped).map_err(io::Error::other)?;
         }
         if from == cursor && from < to {
             // #2589 review: an event in the interval may reference a
@@ -6440,13 +6440,19 @@ fn span(floor: u64, to: u64) -> io::Result<usize> {
 /// exporting). Shared by the engine-state reprojection, the tail rebuild and
 /// the pending-adoption boot path so none drops archived history (#831, #1948,
 /// #2589).
+///
+/// `end` is the engine state at the end of the journal, if the shard was
+/// reprojected from it: archived copies of the instances it runs are ahead of
+/// the journal, and are dropped instead (#4554).
 fn restore_terminal_archive_below_floor(
     shard: &crate::readstore::ReadStore,
+    end: Option<&nanobpmn_engine_core::State>,
     skipped: &[&Event],
 ) -> rusqlite::Result<()> {
     // Best-effort: an archive read failure must not abort boot recovery of
     // the live state.
-    match shard.replay_terminal_archive() {
+    let retracted = end.map_or(Ok(()), |state| shard.retract_archived_running(state));
+    match retracted.and_then(|()| shard.replay_terminal_archive()) {
         Ok(restored) if restored > 0 => tracing::info!(
             restored,
             "restored {restored} terminal/completed process instances from the durable \
@@ -6585,7 +6591,8 @@ fn reseed_from_engine_state(
     // (issue #831): the snapshot only carries live instances. #1948: the
     // cursor is planted past the surviving tail WITHOUT exporting it, so every
     // surviving deletion is retracted from the live store and the archive.
-    restore_terminal_archive_below_floor(shard, surviving)?;
+    // #4554: `state` alone says what the instances it runs look like.
+    restore_terminal_archive_below_floor(shard, Some(state), surviving)?;
     // #3430: the reset wiped the recorded exporting phase and hold. Restore
     // the phase from the authoritative engine state, so the exporter's gate
     // starts in it (a paused engine stays paused), holding compaction at the
@@ -6731,7 +6738,7 @@ fn rebuild_from_surviving_tail(
         // in the archive. Restored before the cursor is planted, so a crash
         // in between rebuilds again; the tail exported below then applies its
         // own deletions to them.
-        restore_terminal_archive_below_floor(shard, &[])?;
+        restore_terminal_archive_below_floor(shard, None, &[])?;
         shard.advance_exported(floor as usize)?;
     }
     if !surviving.is_empty() {
@@ -10342,12 +10349,17 @@ pub(crate) mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// Held by the tests that set `NANOBPMN_READ_MODEL_LOSSY_REBUILD` or need
+    /// it unset.
+    pub(crate) static LOSSY_REBUILD_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn wiped_read_model_over_compacted_journal_is_refused() {
         use nanobpmn_engine_core::Command;
 
         use crate::readstore::ReadStore;
 
+        let _env = LOSSY_REBUILD_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("readmodel-gap-600");
 
         // Build a segmented journal, snapshot+rotate+compact so history moves
@@ -10414,7 +10426,7 @@ pub(crate) mod tests {
         );
 
         // Opt-in escape hatch: rebuild from the surviving tail (lossy, but loud).
-        // Safe from cross-test env races: this is the only test touching this var.
+        // Safe from cross-test env races: `LOSSY_REBUILD_ENV` is held.
         unsafe { std::env::set_var("NANOBPMN_READ_MODEL_LOSSY_REBUILD", "1") };
         let rebuilt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = catch_up_shard(
