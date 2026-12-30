@@ -64,7 +64,7 @@ pub(crate) struct NodeStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NodeView {
     Reported(NodeStatus),
-    /// Connected, but its release does not report its replicas (a rolling
+    /// It answers, but its release does not report its replicas (a rolling
     /// upgrade).
     Legacy,
 }
@@ -255,8 +255,8 @@ impl ServerImpl {
         LiveTopology { nodes, leaders }
     }
 
-    /// The leader this node's own member follows, when that is a connected peer
-    /// of a release that cannot say so itself.
+    /// The leader this node's own member follows, when that is a peer it
+    /// hears from of a release that cannot say so itself.
     fn legacy_leader(&self, p: u64, nodes: &[Option<NodeView>]) -> Option<u32> {
         let leader = if self.raft_replicated() {
             let part = self.raft_registry().get(p)?;
@@ -276,7 +276,10 @@ impl ServerImpl {
             return;
         };
         if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_REPLICA_STATUS) {
-            self.peer_statuses.record(node, NodeView::Legacy);
+            // An open link is no sign of life: the peer must answer.
+            if link.ping(REFRESH_BUDGET).await.is_ok() {
+                self.peer_statuses.record(node, NodeView::Legacy);
+            }
             return;
         }
         let answer =
@@ -407,5 +410,58 @@ mod tests {
         .unwrap();
         let replica = status.partitions[&2];
         assert!(replica.leads && !replica.healthy);
+    }
+
+    /// A peer of a release without `ReplicaStatus`: it advertises no features
+    /// and answers pings until `silent`, then keeps its sockets open.
+    async fn legacy_peer(silent: tokio::sync::watch::Receiver<bool>) -> String {
+        use futures_util::StreamExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut silent = silent.clone();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    tokio::select! {
+                        biased;
+                        () = async { drop(silent.wait_for(|s| *s).await) } => {}
+                        () = async { while let Some(Ok(_)) = ws.next().await {} } => return,
+                    }
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        crate::test_peer_url::peer_url(port)
+    }
+
+    #[tokio::test]
+    async fn an_open_link_does_not_keep_a_silent_legacy_peer_listed() {
+        let (silence, silent) = tokio::sync::watch::channel(false);
+        let topology = Topology::genesis(crate::cluster::ClusterSettings {
+            node_id: 0,
+            peers: vec!["http://n0".into(), legacy_peer(silent).await],
+            num_partitions: 2,
+            replication_factor: 1,
+            observers: Vec::new(),
+        });
+        let journals = topology
+            .local_partitions()
+            .iter()
+            .map(|p| crate::Journal::in_memory_partition(*p))
+            .collect();
+        let server = crate::build_server_in_memory(journals, topology);
+
+        server.refresh_peer_status(1).await;
+        assert_eq!(server.peer_statuses.current(1), Some(NodeView::Legacy));
+
+        silence.send(true).unwrap();
+        server.peer_statuses.0.lock().unwrap().clear();
+        server.refresh_peer_status(1).await;
+        assert!(
+            server.peers.raft_link(1).await.unwrap().is_raft_connected(),
+            "the link still looks connected"
+        );
+        assert_eq!(server.peer_statuses.current(1), None);
     }
 }

@@ -327,6 +327,12 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
         .collect();
     assert!(!led_by_gateway.is_empty(), "node 0 leads a partition");
     for peer in 1..=OBSERVER {
+        // A real node answers the ping that stands in for a report of a release
+        // without one.
+        let link = gateway.peers.raft_link(peer).await.expect("link");
+        link.ping(std::time::Duration::from_secs(5))
+            .await
+            .expect("pong");
         gateway.refresh_peer_status(peer).await;
     }
     let t = match gateway.get_topology_impl().await.expect("topology") {
