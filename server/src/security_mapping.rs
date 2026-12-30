@@ -512,6 +512,7 @@ pub fn falcon_engine_checked(frame: &ClientFrame) -> bool {
         | F::PromotionLineages { .. }
         | F::ApplyIdentityCommand { .. }
         | F::ApplyResourceDeletion { .. }
+        | F::HistoryExchange { .. }
         | F::ApplyResourceDeletionFence { .. } => false,
     }
 }
@@ -610,6 +611,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::PromotionLineages { .. }
         | F::ApplyIdentityCommand { .. }
         | F::ApplyResourceDeletion { .. }
+        | F::HistoryExchange { .. }
         | F::ApplyResourceDeletionFence { .. } => (Action::ClusterPeer, R::System),
     };
     (action, Resource::of(kind))
