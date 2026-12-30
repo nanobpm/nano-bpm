@@ -94,12 +94,16 @@ impl Hosts {
     }
 }
 
-/// Cuts the power after the 1st, 2nd, ... sync of `kind` of an attach, until
-/// an attach ends without reaching the cut. After each cut nothing half done
-/// is adoptable, the attach run again ends as an uninterrupted one, and a
-/// finished attach survives one more power loss.
-fn cut_every_sync(kind: &str) {
-    let hosts = Hosts::new(kind);
+/// The most cuts that one test makes. Each runs up to two attaches, which
+/// takes seconds on a busy machine, and a test has 180 s.
+const MAX_CUTS: usize = 10;
+
+/// Cuts the power after every `step`-th sync of `kind` of an attach, from the
+/// `first` one until an attach ends without reaching the cut. After each cut
+/// nothing half done is adoptable, the attach run again ends as an
+/// uninterrupted one, and a finished attach survives one more power loss.
+fn cut_syncs(kind: &str, first: usize, step: usize) {
+    let hosts = Hosts::new(&format!("{kind}-{first}"));
     let archive = hosts.root.join("source-archive");
     let source = hosts.source(&[(ARCHIVE, archive.to_str().unwrap()), SEAL]);
     let mut acked = create_n(source.port, 5);
@@ -117,7 +121,7 @@ fn cut_every_sync(kind: &str) {
     hosts.drop_standby();
 
     let (mut in_pull, mut in_recovery) = (0, 0);
-    for n in 1.. {
+    for (made, n) in (first..).step_by(step).enumerate() {
         let cut = format!("{kind} * {n}");
         let (code, _, err) = hosts.try_attach(&[(CUT, &cut)]);
         if code == 0 {
@@ -125,6 +129,11 @@ fn cut_every_sync(kind: &str) {
         }
         assert_eq!(code, -1, "{cut}: {err}");
         hosts.was_cut(&cut);
+        assert!(
+            made < MAX_CUTS,
+            "{cut}: more than {MAX_CUTS} cuts in one test (of {step}): \
+             add a test to `cut_every_sync!`"
+        );
         let named = hosts.standby_is_named();
         hosts.standby_loses_power();
 
@@ -155,18 +164,32 @@ fn cut_every_sync(kind: &str) {
         assert_eq!(hosts.finished(&cut), whole, "{cut}: after it finished");
         hosts.drop_standby();
     }
-    assert!(in_pull > 3 && in_recovery > 0, "{in_pull}, {in_recovery}");
+    assert!(in_pull > 1 && in_recovery > 1, "{in_pull}, {in_recovery}");
 }
 
-#[test]
-fn power_lost_after_each_file_sync_of_an_attach() {
-    cut_every_sync("file-after");
+/// Deals the syncs of one kind out to the tests listed, in turn, so that they
+/// cut every sync between them and each has the whole time limit of a test.
+macro_rules! cut_every_sync {
+    ($name:ident: $kind:literal, $($test:ident),+) => {
+        mod $name {
+            const TESTS: &[&str] = &[$(stringify!($test)),+];
+            $(
+                #[test]
+                fn $test() {
+                    let at = TESTS.iter().position(|t| *t == stringify!($test));
+                    super::cut_syncs($kind, at.unwrap() + 1, TESTS.len());
+                }
+            )+
+        }
+    };
 }
 
-#[test]
-fn power_lost_after_each_directory_sync_of_an_attach() {
-    cut_every_sync("name-after");
-}
+cut_every_sync!(power_lost_after_each_file_sync_of_an_attach: "file-after", first, second, third);
+
+cut_every_sync!(
+    power_lost_after_each_directory_sync_of_an_attach: "name-after",
+    first, second, third, fourth
+);
 
 /// The control: a finished attach whose directory syncs lied does not survive.
 #[test]

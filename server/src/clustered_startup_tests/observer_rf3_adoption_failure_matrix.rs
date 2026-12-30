@@ -126,6 +126,51 @@ async fn a_failed_record_write_takes_the_voter_out_of_the_old_quorum() {
     }
 }
 
+/// Restarts the voter on the disk `image` of a power loss during its adoption
+/// of `p`. With the record it discards the old log and hosts a receiver, which
+/// refuses the old leader. Without it the old log satisfies `whole`, and a node
+/// that hears the announcement again before it can write starts no core on that
+/// log. Returns whether the image has the record.
+#[cfg(unix)]
+async fn restart_after_power_loss(
+    image: &nano_server_storage::powerloss::Image,
+    p: u64,
+    whole: impl AsyncFnOnce(&std::path::Path) -> bool,
+) -> bool {
+    let at = format!("after {:?}, losing {:?}", image.after, image.loss);
+    let lost = tempfile::tempdir().expect("tempdir");
+    image.restore(lost.path());
+    let recorded = crate::adopted_lineage::is_recorded(lost.path(), p);
+
+    let node = unbooted_voter();
+    set_promotion_root(&node, lost.path());
+    let dir = node.raft_member_dir(p).expect("member dir");
+    let adopted = node.recover_adopted_lineages_at_boot(node.engine.topology());
+    assert_eq!(adopted.contains_key(&p), recorded, "{at}");
+    if let Some(entry) = adopted.get(&p) {
+        assert!(!dir.exists(), "{at}: boot keeps the old voting log");
+        let engine = node.replica_engine_for(p).await.expect("replica engine");
+        let transport = Arc::new(crate::raft_net::LocalCluster::default());
+        node.host_adopted_receiver(p, *entry, engine, transport)
+            .await;
+        assert_eq!(node.receiver_adopted_for(p), Some((EPOCH, PROMOTED)));
+        for request in [vote_from(0, 1_000), append_from(0, 1_000)] {
+            let reply = dispatch_to(&node, p, request).await;
+            assert!(reply.is_err(), "{at}: answered {reply:?}");
+        }
+    } else {
+        assert!(whole(&dir).await, "{at}: the old log changed");
+        RecordFault::FileSync.inject(lost.path());
+        assert!(!node.handle_promotion(p, EPOCH, PROMOTED).await, "{at}");
+        assert!(node.boot_leaves_unhosted(p, None), "{at}: boot may host it");
+        assert!(!node.recover_shutdown_partition(p).await, "{at}");
+        assert!(node.raft_registry().get(p).is_none(), "{at}");
+        RecordFault::FileSync.heal(lost.path());
+    }
+    shutdown_cluster(std::slice::from_ref(&node), Vec::new()).await;
+    recorded
+}
+
 /// A power loss at any point between stopping the old core and acknowledging
 /// the adoption leaves one of two disks. Without the record nothing was
 /// acknowledged and the old log is whole; a restarted node that hears the
@@ -161,44 +206,170 @@ async fn a_power_loss_at_any_step_of_an_adoption_never_revives_the_old_lineage()
 
     let (mut without, mut with) = (0, 0);
     for image in &images {
-        let at = format!("after {:?}, losing {:?}", image.after, image.loss);
-        let lost = tempfile::tempdir().expect("tempdir");
-        image.restore(lost.path());
-        let recorded = crate::adopted_lineage::is_recorded(lost.path(), p);
-        let written = image.after.as_deref() != Some(STEPS[0]);
-        assert!(recorded || !written, "{at}: a returned write was lost");
-
-        let node = unbooted_voter();
-        set_promotion_root(&node, lost.path());
-        let dir = node.raft_member_dir(p).expect("member dir");
-        let adopted = node.recover_adopted_lineages_at_boot(node.engine.topology());
-        assert_eq!(adopted.contains_key(&p), recorded, "{at}");
-        if let Some(entry) = adopted.get(&p) {
+        let whole = async |dir: &std::path::Path| {
+            dir_contents(dir).into_values().collect::<Vec<_>>() == old_log
+        };
+        if restart_after_power_loss(image, p, whole).await {
             with += 1;
-            assert!(!dir.exists(), "{at}: boot keeps the old voting log");
-            let engine = node.replica_engine_for(p).await.expect("replica engine");
-            let transport = Arc::new(crate::raft_net::LocalCluster::default());
-            node.host_adopted_receiver(p, *entry, engine, transport)
-                .await;
-            assert_eq!(node.receiver_adopted_for(p), Some((EPOCH, PROMOTED)));
-            for request in [vote_from(0, 1_000), append_from(0, 1_000)] {
-                let reply = dispatch_to(&node, p, request).await;
-                assert!(reply.is_err(), "{at}: answered {reply:?}");
-            }
         } else {
             without += 1;
-            let found: Vec<Vec<u8>> = dir_contents(&dir).into_values().collect();
-            assert!(found == old_log, "{at}: the old log changed");
-            RecordFault::FileSync.inject(lost.path());
-            assert!(!node.handle_promotion(p, EPOCH, PROMOTED).await, "{at}");
-            assert!(node.boot_leaves_unhosted(p, None), "{at}: boot may host it");
-            assert!(!node.recover_shutdown_partition(p).await, "{at}");
-            assert!(node.raft_registry().get(p).is_none(), "{at}");
-            RecordFault::FileSync.heal(lost.path());
+            let at = image.after.as_deref();
+            assert_eq!(at, Some(STEPS[0]), "a returned write was lost");
         }
-        shutdown_cluster(std::slice::from_ref(&node), Vec::new()).await;
     }
     assert!(without > 0 && with > 0, "{without} without, {with} with");
+}
+
+/// The index of the last entry, and the vote, in the durable log in `dir`.
+#[cfg(unix)]
+async fn log_and_vote(dir: &std::path::Path) -> (Option<u64>, Option<openraft::Vote<u64>>) {
+    use openraft::storage::RaftLogStorage;
+
+    let mut log = crate::raft_logstore::RaftLogStore::open(dir).expect("a readable log");
+    let vote = log.read_vote().await.expect("a readable vote");
+    let last = log.last_log_id().map(|l| l.index);
+    log.flusher_handle().stop_and_join();
+    (last, vote)
+}
+
+/// The same power loss through the real path: a live voter of a running
+/// cluster, on a durable log, handles the announcement
+/// ([`ServerImpl::handle_promotion`]). Until the record is durable every disk
+/// still has all the old lineage acknowledged and its vote; from the
+/// acknowledgement on, every disk has the record and none has the old log.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_power_loss_while_a_live_voter_adopts_never_revives_the_old_lineage() {
+    use nano_server_storage::powerloss::Recorder;
+
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let original = leader_view(&nodes[0], p).expect("original leader");
+    let leader = nodes[original as usize]
+        .raft_registry()
+        .get(p)
+        .expect("leader");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let (durable, dir) = rehost_on_a_durable_log(node, p).await;
+    assert!(commits(&leader, 20).await, "the old lineage writes");
+    let written = leader.raft.metrics().borrow().last_log_index;
+    assert!(
+        eventually(|| durable
+            .raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map(|l| l.index)
+            >= written)
+        .await,
+        "the voter holds every entry"
+    );
+    let held = {
+        let metrics = durable.raft.metrics().borrow().clone();
+        (metrics.last_log_index, Some(metrics.vote))
+    };
+
+    let recorder = Recorder::start(root.path());
+    recorder.step("announced");
+    assert!(node.handle_promotion(p, EPOCH, PROMOTED).await, "adopted");
+    recorder.step("acknowledged");
+    let images = recorder.take_images();
+    drop(recorder);
+    assert!(durable.is_shutdown() && !dir.exists());
+    let reply = dispatch_to(node, p, append_from(original, 1_000)).await;
+    assert!(reply.is_err(), "answered {reply:?}");
+    shutdown_cluster(&nodes, handles).await;
+
+    let (mut without, mut with) = (0, 0);
+    for image in &images {
+        let acknowledged = image.after.as_deref() == Some("acknowledged");
+        let whole = async |dir: &std::path::Path| log_and_vote(dir).await == held;
+        let recorded = restart_after_power_loss(image, p, whole).await;
+        assert!(
+            recorded || !acknowledged,
+            "an acknowledged adoption is lost"
+        );
+        if acknowledged {
+            let old = format!("raft/p{p}");
+            assert!(!image.dirs.contains(&old), "the old log came back");
+        }
+        if recorded { with += 1 } else { without += 1 }
+    }
+    assert!(without > 0 && with > 0, "{without} without, {with} with");
+}
+
+/// The old core stops, and shutdown recovery runs, WHILE the record is being
+/// written. Recovery waits for the write and never starts a core on the old
+/// log: if the write fails the partition stays down with its files, and if it
+/// succeeds the receiver is the only core. Neither lets the old leader in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_recovery_during_the_record_write_never_resumes_the_old_log() {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    for write_fails in [true, false] {
+        let case = format!("write fails: {write_fails}");
+        let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+        let node = &nodes[1];
+        let p = followed_partition(node);
+        let original = leader_view(&nodes[0], p).expect("original leader");
+        let root = tempfile::tempdir().expect("tempdir");
+        set_promotion_root(node, root.path());
+        let (durable, dir) = rehost_on_a_durable_log(node, p).await;
+
+        let record = crate::adopted_lineage::record_path(root.path());
+        let held = faults::hold(&record, faults::Op::SyncFile);
+        // Its own thread: the held write blocks it.
+        let adopting = node.clone();
+        let adoption = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current()
+                .block_on(adopting.handle_promotion(p, EPOCH, PROMOTED))
+        });
+        let held = tokio::task::spawn_blocking(move || held.reached(LIMIT).then_some(held))
+            .await
+            .expect("join")
+            .expect("the record is being written");
+
+        // The write is in progress: the core stops, again, and recovery runs.
+        durable.raft.shutdown().await.ok();
+        assert!(durable.is_shutdown(), "{case}");
+        let recovering = node.clone();
+        let recovery = tokio::spawn(async move { recovering.recover_shutdown_partition(p).await });
+        for request in [vote_from(original, 1_000), append_from(original, 1_000)] {
+            let reply = dispatch_to(node, p, request).await;
+            assert!(reply.is_err(), "{case}: answered {reply:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!recovery.is_finished(), "{case}: recovery did not wait");
+        assert!(!adoption.is_finished(), "{case}: acknowledged unrecorded");
+        let hosted = node.raft_registry().get(p).expect("registered");
+        assert!(Arc::ptr_eq(&hosted, &durable), "{case}: a new core");
+        assert!(dir.exists(), "{case}: discarded before the record");
+
+        if write_fails {
+            RecordFault::FileSync.inject(root.path());
+        }
+        drop(held);
+        assert_eq!(adoption.await.expect("join"), !write_fails, "{case}");
+        assert!(
+            !recovery.await.expect("join"),
+            "{case}: recovery hosted a core"
+        );
+        let hosted = node.raft_registry().get(p).expect("registered");
+        assert_eq!(Arc::ptr_eq(&hosted, &durable), write_fails, "{case}");
+        assert_eq!(dir.exists(), write_fails, "{case}: the old log");
+        if write_fails {
+            assert_old_core_is_inert(node, p).await;
+            RecordFault::FileSync.heal(root.path());
+            assert!(node.handle_promotion(p, EPOCH, PROMOTED).await, "retried");
+        }
+        assert_eq!(node.receiver_adopted_for(p), Some((EPOCH, PROMOTED)));
+        assert!(!dir.exists(), "{case}: the old log is discarded");
+        let reply = dispatch_to(node, p, append_from(original, 1_000)).await;
+        assert!(reply.is_err(), "{case}: answered {reply:?}");
+        shutdown_cluster(&nodes, handles).await;
+    }
 }
 
 /// A process that dies while it writes the record, at every change it makes to
