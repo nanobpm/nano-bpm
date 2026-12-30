@@ -11,6 +11,8 @@
 //!   and `leader-durable`) never moves ownership or leadership to the
 //!   observer, re-adds it as a learner and lets it catch up once healed.
 
+use nano_server_raft::raft_logstore::assert_no_open_files;
+
 use super::*;
 
 const OBSERVER: u32 = 3;
@@ -44,21 +46,23 @@ async fn start_observer_cluster() -> [ServerImpl; 4] {
 /// Starts three voters (RF=3, `quorum`) plus the `observers` (node ids
 /// `3..`), in process.
 async fn start_cluster_with_observers(observers: &[u32]) -> Vec<ServerImpl> {
-    start_served_cluster_with_observers(observers).await.0
+    start_served_cluster_with_observers(observers).await.nodes
 }
 
 /// Serves `server`'s peer-facing app (Falcon `/cluster` included) on
-/// `listener`, returning the serve task.
+/// `listener`, returning the serve task and the registry of the connections it
+/// accepted.
 fn serve_peer_facing(
     server: &ServerImpl,
     listener: tokio::net::TcpListener,
-) -> tokio::task::JoinHandle<()> {
+) -> (tokio::task::JoinHandle<()>, Arc<falcon::Registry>) {
     let registry = falcon::Registry::new();
     falcon::spawn_dispatcher(server.clone(), registry.clone());
-    let app = peer_facing_app(server.clone(), registry);
-    tokio::spawn(async move {
+    let app = peer_facing_app(server.clone(), registry.clone());
+    let serving = tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
-    })
+    });
+    (serving, registry)
 }
 
 /// A second handle to `listener`'s socket. While it lives the port stays
@@ -70,16 +74,21 @@ fn same_socket(listener: &std::net::TcpListener) -> tokio::net::TcpListener {
     tokio::net::TcpListener::from_std(clone).expect("register listener")
 }
 
-/// [`start_cluster_with_observers`], also returning a second handle to each
-/// node's listening socket ([`same_socket`]) and its serve task, so a test can
-/// stop a node's process and serve a restarted one on the same address.
-async fn start_served_cluster_with_observers(
-    observers: &[u32],
-) -> (
-    Vec<ServerImpl>,
-    Vec<std::net::TcpListener>,
-    Vec<tokio::task::JoinHandle<()>>,
-) {
+/// A served cluster, indexed by node id: what a test needs to stop one node's
+/// process and serve a restarted one on the same address.
+struct ServedCluster {
+    nodes: Vec<ServerImpl>,
+    /// A second handle to each node's listening socket ([`same_socket`]).
+    listeners: Vec<std::net::TcpListener>,
+    /// Each node's serve task.
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    /// The connections each node has accepted. They run on detached tasks, so
+    /// they outlive an aborted serve task.
+    accepted: Vec<Arc<falcon::Registry>>,
+}
+
+/// [`start_cluster_with_observers`], keeping what serves each node.
+async fn start_served_cluster_with_observers(observers: &[u32]) -> ServedCluster {
     let count = 3 + observers.len() as u32;
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
@@ -109,13 +118,19 @@ async fn start_served_cluster_with_observers(
         build_server_in_memory(journals, topology)
     };
     let nodes: Vec<ServerImpl> = (0..count).map(build_node).collect();
-    let mut handles = Vec::new();
-    for (server, listener) in nodes.iter().zip(&listeners) {
-        handles.push(serve_peer_facing(server, same_socket(listener)));
-    }
+    let (handles, accepted) = nodes
+        .iter()
+        .zip(&listeners)
+        .map(|(server, listener)| serve_peer_facing(server, same_socket(listener)))
+        .unzip();
     futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
 
-    (nodes, listeners, handles)
+    ServedCluster {
+        nodes,
+        listeners,
+        handles,
+        accepted,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2433,6 +2448,64 @@ async fn shutdown_partitions(nodes: &[&ServerImpl]) {
     }
 }
 
+/// Stops node `i`'s process on a cluster whose nodes are all cut off from each
+/// other, and checks that nothing of it survives to act on its successor: it
+/// serves nothing, no peer socket is open, and nothing holds `root` (#4677).
+async fn stop_isolated_process(cluster: &mut ServedCluster, i: usize, root: &std::path::Path) {
+    cluster.handles[i].abort();
+    let _ = (&mut cluster.handles[i]).await;
+
+    // Every link was cut, but a dial then under way may have cached its link
+    // since: cut again until no node has an accepted socket left. A socket
+    // is dialled by one node and accepted by another, so that covers both ends.
+    let mut open = Vec::new();
+    for _ in 0..500 {
+        for (from, node) in cluster.nodes.iter().enumerate() {
+            for to in (0..cluster.nodes.len()).filter(|to| *to != from) {
+                node.peers.fail_node(to as u32).await;
+            }
+        }
+        open = cluster
+            .accepted
+            .iter()
+            .map(|r| r.connection_count())
+            .collect();
+        if open.iter().all(|n| *n == 0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        open.iter().all(|n| *n == 0),
+        "peer sockets outlive the stopped process (open per node): {open:?}"
+    );
+
+    let node = &cluster.nodes[i];
+    {
+        // Under the rebuild locks, so no rebuild is writing to `root` now, and
+        // a later one finds neither a member nor a data root to reopen.
+        let mut rebuilds = Vec::new();
+        for p in 0..3u64 {
+            rebuilds.push(node.partition_rebuild_lock(p).lock_owned().await);
+        }
+        crash_members(node).await;
+        for p in 0..3u64 {
+            node.raft_registry().remove_for_test(p);
+        }
+        *node
+            .rebuild_depth_probe
+            .promotion_data_root
+            .lock()
+            .expect("probe lock") = None;
+    }
+    assert!(
+        node.raft_registry().is_empty(),
+        "the old node hosts nothing"
+    );
+    assert_eq!(node.observer_promotion_root(), None);
+    assert_no_open_files(&root.canonicalize().expect("promotion root"));
+}
+
 /// #4443: a REAL restart of the promoted observer A, not a toggled flag. The
 /// restarted process serves the cluster channel before its bootstrap has
 /// recovered the durable promoted lineage: B's promotion must refuse as
@@ -2441,11 +2514,10 @@ async fn shutdown_partitions(nodes: &[&ServerImpl]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recovers() {
     use nano_server_runtime::observer_promotion::PromotionRefusal;
-    let (nodes, listeners, mut handles) = start_served_cluster_with_observers(&[3, 4]).await;
-    let (a, b) = (&nodes[3], &nodes[4]);
+    let mut cluster = start_served_cluster_with_observers(&[3, 4]).await;
     let root = tempfile::tempdir().expect("tempdir");
-    set_promotion_root(a, root.path());
-    observer_a_promotes_while_b_is_cut_off(&nodes).await;
+    set_promotion_root(&cluster.nodes[3], root.path());
+    observer_a_promotes_while_b_is_cut_off(&cluster.nodes).await;
     assert!(
         crate::promoted_lineage::read_marker(root.path())
             .expect("readable marker")
@@ -2453,11 +2525,16 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
         "A's promotion is durable"
     );
 
-    // Stop A's process: its Raft cores and its serve task. `listeners` keeps
-    // A's port bound until the restarted process serves it.
-    shutdown_partitions(&[a]).await;
-    handles[3].abort();
-    let _ = (&mut handles[3]).await;
+    // Stop A's process. `listeners` keeps A's port bound until the restarted
+    // process serves it.
+    stop_isolated_process(&mut cluster, 3, root.path()).await;
+    let ServedCluster {
+        nodes,
+        listeners,
+        mut handles,
+        ..
+    } = cluster;
+    let (a, b) = (&nodes[3], &nodes[4]);
     // Restart it over the same data root and address, serving the cluster
     // channel before its bootstrap runs (as a booting process does).
     // Built in Raft mode, as production observers are: its lineage state then
@@ -2471,7 +2548,7 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
     for i in [0u32, 1, 2, 4] {
         restarted.peers.fail_node(i).await;
     }
-    handles[3] = serve_peer_facing(&restarted, same_socket(&listeners[3]));
+    (handles[3], _) = serve_peer_facing(&restarted, same_socket(&listeners[3]));
 
     forget_a_promotion_on_b(b).await;
     b.peers.heal_node(3).await;
@@ -2573,7 +2650,9 @@ async fn assert_answers_lineages_like_an_unknown_frame(port: u16) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_without_promotion_lineages_makes_discovery_inconclusive() {
     use nano_server_runtime::observer_promotion::PromotionRefusal;
-    let (nodes, listeners, _handles) = start_served_cluster_with_observers(&[3, 4]).await;
+    let ServedCluster {
+        nodes, listeners, ..
+    } = start_served_cluster_with_observers(&[3, 4]).await;
     let (a, b) = (&nodes[3], &nodes[4]);
     observer_a_promotes_while_b_is_cut_off(&nodes).await;
     a.rebuild_depth_probe
@@ -3049,7 +3128,7 @@ async fn restart_with_snapshot_only_requirement(
             .await
             .expect("the learner joins the promoted group");
     }
-    shutdown_members(observer).await;
+    crash_members(observer).await;
 
     let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
     set_promotion_root(&restarted, root);
@@ -3327,13 +3406,21 @@ async fn fail_generation_5_at_p2(observer: &ServerImpl, root: &std::path::Path) 
 
 /// Stops every Raft member of `node` before a successor reopens its data root.
 /// A plain `raft.shutdown()` leaves the log flusher running, which could still
-/// write the old `state.json` over the successor's; `crash` joins it.
+/// write the old `state.json` over the successor's; `crash` joins it. Checks
+/// that each member let go of its directory (#4677).
 async fn crash_members(node: &ServerImpl) {
     for p in 0..3u64 {
         if let Some(part) = node.raft_registry().get(p) {
             part.crash()
                 .await
                 .unwrap_or_else(|e| panic!("p{p} stops: {e}"));
+            assert!(
+                !part.has_durable_log() || part.log_is_closed(),
+                "p{p}'s log can still be written"
+            );
+            if let Some(dir) = node.raft_member_dir(p).and_then(|d| d.canonicalize().ok()) {
+                assert_no_open_files(&dir);
+            }
         }
     }
 }

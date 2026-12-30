@@ -897,11 +897,12 @@ impl FlusherStop {
     }
 }
 
-/// NTFS refuses to move a directory while a file in it is open, so a closed
-/// member must hold none, on every platform.
-#[cfg(all(test, target_os = "linux"))]
+/// TEST-ONLY: asserts that this process holds no file open under `dir` (checked
+/// on Linux only). NTFS refuses to move a directory while a file in it is open,
+/// so a closed member must hold none, on every platform.
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
 #[allow(clippy::expect_used, reason = "test helper")]
-pub(crate) fn assert_no_open_files(dir: &Path) {
+pub fn assert_no_open_files(dir: &Path) {
     let open: Vec<_> = fs::read_dir("/proc/self/fd")
         .expect("open files")
         .flatten()
@@ -911,8 +912,9 @@ pub(crate) fn assert_no_open_files(dir: &Path) {
     assert!(open.is_empty(), "still open after the close: {open:?}");
 }
 
-#[cfg(all(test, not(target_os = "linux")))]
-pub(crate) fn assert_no_open_files(_: &Path) {}
+/// TEST-ONLY: a no-op where open files cannot be listed; see the Linux version.
+#[cfg(all(any(test, feature = "test-hooks"), not(target_os = "linux")))]
+pub fn assert_no_open_files(_: &Path) {}
 
 /// Records a purge the gate deferred, once the snapshot covering it is
 /// published (#4497). Handed to the state machine, which publishes installs.
