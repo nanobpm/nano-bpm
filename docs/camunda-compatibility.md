@@ -102,6 +102,14 @@ Other event definitions — `cancelEventDefinition` and any definition on an eve
 type that does not model it (for example a compensation or escalation **catch**
 event) — are rejected at deploy.
 
+### Extension elements
+
+As in Camunda, a child of `extensionElements` is read only in the Zeebe namespace
+(`http://camunda.org/schema/zeebe/1.0`), under any prefix. An element of another
+namespace is ignored with everything inside it, even when its local name matches a
+Zeebe tag (#4831). **Deviation:** a prefix that is not bound to any namespace is
+read as Zeebe.
+
 ### Job priority
 
 `zeebe:jobPriorityDefinition` on a job-based element or on the process is

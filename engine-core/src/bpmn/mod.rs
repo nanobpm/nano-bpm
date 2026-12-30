@@ -5,9 +5,12 @@
 //! (e.g. exported by the Camunda Modeler) instead of only being built
 //! programmatically with [`crate::ProcessBuilder`].
 //!
-//! It is deliberately tiny and dependency-free: a hand-rolled, namespace-prefix
-//! agnostic XML scanner plus a single pass that recognises the supported flow
-//! nodes. It is **not** a conformant BPMN/XML implementation — it understands
+//! It is deliberately tiny and dependency-free: a hand-rolled XML scanner plus a
+//! single pass that recognises the supported flow nodes by local name, whatever
+//! their prefix. Inside `extensionElements` only elements of the Zeebe namespace
+//! ([`ZEEBE_NS`], under any prefix) are read: the subtree of an element in
+//! another namespace is vendor metadata and is ignored, even when its local name
+//! matches a Zeebe tag (#4831). An unbound prefix is read leniently. It is **not** a conformant BPMN/XML implementation — it understands
 //! exactly the constructs the engine can execute and ignores the rest
 //! (diagram interchange, documentation, lanes, …).
 //!
@@ -169,6 +172,10 @@ use crate::model::{ProcessBuilder, ProcessDefinition};
 /// `bpmn::ParseError` path keeps resolving (#1203).
 pub use crate::validate::error::ParseError;
 use crate::xml::{attr, local_name, tokenize, Token};
+
+/// The Zeebe extension namespace URI. Extension elements are read only in this
+/// namespace, whatever prefix it is bound to.
+pub const ZEEBE_NS: &str = "http://camunda.org/schema/zeebe/1.0";
 
 mod build;
 mod expr_depth;
