@@ -630,7 +630,7 @@ fn a_digest_recovers_exactly_the_leases_that_were_not_released() {
     let mut released = crate::ReleasedLeases::default();
     for key in 0..JOBS {
         match key % 4 {
-            0 => {} // never released
+            0 => {}                                                    // never released
             1 => assert!(released.add(key, &activation(key + 1), 10)), // another activation
             _ => assert!(released.add(key, &activation(key), 10)),
         }
