@@ -126,9 +126,6 @@ async fn a_failed_record_write_takes_the_voter_out_of_the_old_quorum() {
     }
 }
 
-/// The steps of an adoption, in order, as the recorder names them.
-const STEPS: [&str; 4] = ["stopped", "recorded", "discarded", "acknowledged"];
-
 /// A power loss at any point between stopping the old core and acknowledging
 /// the adoption leaves one of two disks. Without the record nothing was
 /// acknowledged and the old log is whole; a restarted node that hears the
@@ -139,6 +136,9 @@ const STEPS: [&str; 4] = ["stopped", "recorded", "discarded", "acknowledged"];
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_power_loss_at_any_step_of_an_adoption_never_revives_the_old_lineage() {
+    /// The steps of an adoption, in order, as the recorder names them.
+    const STEPS: [&str; 4] = ["stopped", "recorded", "discarded", "acknowledged"];
+
     use nano_server_storage::powerloss::Recorder;
 
     let node = unbooted_voter();
