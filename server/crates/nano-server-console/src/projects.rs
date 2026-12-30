@@ -7738,9 +7738,12 @@ fn overlay_lockfile(
     match cur_bytes {
         None => plan.create.push(lock),
         // Lock already current: nothing to write unless a stale project
-        // shrinkwrap still shadows it. Then schedule the (idempotent) lock
-        // rewrite so the plan carries a writable change and Apply is enabled.
-        Some(cur) if cur == new_bytes && !local_shrink.is_file() => return Ok(false),
+        // shrinkwrap still shadows it, or it must be reconciled with a diverged
+        // manifest (#4434). Then schedule the (idempotent) lock rewrite so the
+        // plan carries a writable change, Apply is enabled and the refresh runs.
+        Some(cur) if cur == new_bytes && !local_shrink.is_file() && !plan.lockfile_mismatch => {
+            return Ok(false);
+        }
         Some(_) => plan.overwrite.push(lock),
     }
     if apply {
@@ -18636,6 +18639,10 @@ case \"$*\" in __warm__) exit 0;; *--help*) {help_prelude}printf 'urban data [--
                 let plan = overlay(&proj, &new, Some(&base), &["package-lock.json"]);
                 assert!(plan.lockfile_mismatch, "{case}: {plan:?}");
                 assert_eq!(plan.deps_refresh(), DepsRefresh::Install, "{case}");
+                // The console enables Apply only for a plan with a write, and
+                // without Apply the promised `npm install` never runs.
+                let writes = [plan.create.as_slice(), &plan.overwrite].concat();
+                assert_eq!(writes, ["package-lock.json"], "{case}");
                 assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
                 assert_eq!(read(&proj, "package.json"), user);
             }
