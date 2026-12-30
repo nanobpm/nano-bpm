@@ -272,6 +272,10 @@ struct Cluster {
     /// Extra environment for every member boot (a binary that does not know a
     /// variable ignores it).
     env: Vec<(&'static str, &'static str)>,
+    /// Pins every member to this one CPU: they share it, and each server sizes
+    /// its async runtime to a single worker thread (Linux only).
+    #[cfg(target_os = "linux")]
+    cpu: Option<usize>,
 }
 
 impl Cluster {
@@ -327,6 +331,8 @@ impl Cluster {
             observers,
             members,
             env: Vec::new(),
+            #[cfg(target_os = "linux")]
+            cpu: None,
         }
     }
 
@@ -398,6 +404,10 @@ impl Cluster {
         if bin == Bin::Old {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(cpu) = self.cpu {
+            pin_to_cpu(&mut cmd, cpu);
         }
         let child = cmd.spawn().expect("spawn server");
         eprintln!(
@@ -7978,6 +7988,352 @@ fn oversized_scope_teardown_is_staged_after_a_real_rolling_upgrade() {
     assert_state_on(&mut c, &all, &probes, "COMPLETED");
     assert_visible_everywhere(&mut c, &keys);
     c.assert_no_divergence("after replaying the oversized teardown");
+}
+
+// ---------------------------------------------------------------------------
+// #4988: the oversized create on three members that share one CPU.
+
+/// How long after the create the members are watched, as in #4789.
+#[cfg(target_os = "linux")]
+const ONE_CPU_WATCH: Duration = Duration::from_secs(240);
+/// How long no member may apply an entry before the oversized create starts.
+#[cfg(target_os = "linux")]
+const ONE_CPU_QUIET: Duration = Duration::from_secs(10);
+
+/// AppendEntries requests, `[all, heartbeats]`, that the members' logs report
+/// as not answered by their deadline.
+#[cfg(target_os = "linux")]
+fn append_timeouts(logs: &str) -> [usize; 2] {
+    // openraft logs three lines per timeout. One names the RPC error, another
+    // the request, which is `HeartBeat` or `AppendEntries(id)`.
+    ["RPCError", "HeartBeat"].map(|marker| {
+        logs.lines()
+            .filter(|l| l.contains("when AppendEntries") && l.contains(marker))
+            .count()
+    })
+}
+
+/// One timeout counts once, although openraft logs it three times.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_append_timeout_counts_once() {
+    let log = |request: &str| {
+        format!(
+            "WARN openraft::replication: error replication to target=0 error=timeout after 1s when AppendEntries 1->0\n\
+             ERROR openraft::replication: RPCError err=timeout after 1s when AppendEntries 1->0\n\
+             WARN handler: update progress error request_id={request} result=timeout after 1s when AppendEntries 1->0\n"
+        )
+    };
+    assert_eq!(append_timeouts(&log("AppendEntries(6)")), [1, 0]);
+    assert_eq!(append_timeouts(&log("HeartBeat")), [1, 1]);
+    assert_eq!(
+        append_timeouts("ERROR RPCError err=Unreachable node"),
+        [0, 0]
+    );
+}
+
+/// The CPU set that holds only `cpu`.
+#[cfg(target_os = "linux")]
+fn cpu_set(cpu: usize) -> libc::cpu_set_t {
+    // SAFETY: an all-zero `cpu_set_t` is the empty set, and `CPU_SET` bounds
+    // checks `cpu`.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        set
+    }
+}
+
+/// Makes `cmd` start on `cpu` only.
+#[cfg(target_os = "linux")]
+fn pin_to_cpu(cmd: &mut Command, cpu: usize) {
+    use std::os::unix::process::CommandExt;
+    let set = cpu_set(cpu);
+    // SAFETY: `sched_setaffinity` is a plain system call on a copied set, safe
+    // between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            match libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+}
+
+/// The CPUs thread `tid` may use (0: the calling thread), if it exists.
+#[cfg(target_os = "linux")]
+fn allowed_cpus(tid: libc::pid_t) -> Option<libc::cpu_set_t> {
+    // SAFETY: the call fills the zeroed set, of the size given.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        (libc::sched_getaffinity(tid, size_of::<libc::cpu_set_t>(), &mut set) == 0).then_some(set)
+    }
+}
+
+/// The first CPU this process may use.
+#[cfg(target_os = "linux")]
+fn first_allowed_cpu() -> usize {
+    let set = allowed_cpus(0).expect("own CPU set");
+    (0..libc::CPU_SETSIZE as usize)
+        // SAFETY: `cpu` is below `CPU_SETSIZE`.
+        .find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) })
+        .expect("an allowed CPU")
+}
+
+/// Narrows every thread of process `pid` that may use more than `cpu` back to
+/// it, and returns whether there was one.
+#[cfg(target_os = "linux")]
+fn narrow_to_cpu(pid: u32, cpu: usize) -> bool {
+    let only = cpu_set(cpu);
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task"));
+    let mut widened = false;
+    for tid in threads.into_iter().flatten().flatten() {
+        let Some(tid) = tid.file_name().to_str().and_then(|t| t.parse().ok()) else {
+            continue;
+        };
+        // SAFETY: both sets are initialized.
+        if allowed_cpus(tid).is_some_and(|set| unsafe { !libc::CPU_EQUAL(&set, &only) }) {
+            widened = true;
+            // SAFETY: the set is initialized, of the size given.
+            unsafe { libc::sched_setaffinity(tid, size_of::<libc::cpu_set_t>(), &only) };
+        }
+    }
+    widened
+}
+
+/// Keeps processes on one CPU until dropped. Pinning at spawn is not enough: a
+/// host that manages the CPUs of its jobs can reset the set of every process.
+/// This only ever narrows: once the test itself may not use the CPU, it stops.
+#[cfg(target_os = "linux")]
+struct OneCpu {
+    /// `[checks, checks that found a widened process]`.
+    checks: std::sync::Arc<[std::sync::atomic::AtomicUsize; 2]>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl OneCpu {
+    fn hold(pids: Vec<u32>, cpu: usize) -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        let held = OneCpu {
+            checks: Default::default(),
+            stop: Default::default(),
+        };
+        let (checks, stop) = (held.checks.clone(), held.stop.clone());
+        std::thread::spawn(move || {
+            // The main thread keeps the CPUs the host gave to this test.
+            let test = std::process::id() as libc::pid_t;
+            // SAFETY: `cpu` is below `CPU_SETSIZE`.
+            let ours = || allowed_cpus(test).is_some_and(|s| unsafe { libc::CPU_ISSET(cpu, &s) });
+            while !stop.load(SeqCst) && ours() {
+                let widened = pids.iter().filter(|&&pid| narrow_to_cpu(pid, cpu)).count() > 0;
+                checks[0].fetch_add(1, SeqCst);
+                checks[1].fetch_add(usize::from(widened), SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            stop.store(true, SeqCst);
+        });
+        held
+    }
+
+    /// The share of checks, in percent, that found a widened process. `None`
+    /// if the pin was given up.
+    fn widened(&self) -> Option<f64> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let [all, wide] = [0, 1].map(|i| self.checks[i].load(SeqCst) as f64);
+        (!self.stop.load(SeqCst)).then_some(100.0 * wide / all.max(1.0))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OneCpu {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A process whose CPU set is widened from outside is put back on its CPU.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_widened_process_returns_to_its_one_cpu() {
+    let wide = allowed_cpus(0).expect("own CPU set");
+    // SAFETY: the set is initialized.
+    if unsafe { libc::CPU_COUNT(&wide) } < 2 {
+        eprintln!("[one-cpu] skipped: only one CPU is allowed here");
+        return;
+    }
+    let cpu = first_allowed_cpu();
+    let child = Command::new("sleep").arg("60").spawn().expect("sleep");
+    let pid = child.id();
+    let _guard = server_guard::ServerGuard::new(child);
+    let one = || {
+        // SAFETY: both sets are initialized.
+        allowed_cpus(pid as libc::pid_t)
+            .is_some_and(|set| unsafe { libc::CPU_EQUAL(&set, &cpu_set(cpu)) })
+    };
+    let held = OneCpu::hold(vec![pid], cpu);
+    for _ in 0..2 {
+        assert!(holds_within(Duration::from_secs(20), one));
+        // SAFETY: the set is initialized, of the size given.
+        unsafe { libc::sched_setaffinity(pid as libc::pid_t, size_of::<libc::cpu_set_t>(), &wide) };
+    }
+    assert!(holds_within(Duration::from_secs(20), one));
+    assert!(held.widened().is_some_and(|share| share > 0.0));
+}
+
+/// CPU seconds member `id` has used so far.
+#[cfg(target_os = "linux")]
+fn cpu_seconds(c: &Cluster, id: usize) -> f64 {
+    let pid = c.members[id].child.as_ref().unwrap().0.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    // utime and stime are fields 14 and 15; the name before `)` may hold spaces.
+    let ticks: u64 = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest.split_whitespace().skip(11).take(2))
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.parse::<u64>().ok())
+        .sum();
+    // SAFETY: `sysconf` only reads a constant.
+    ticks as f64 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64
+}
+
+/// One oversized create makes no member miss a heartbeat and no partition lose
+/// its leader, although all three members share one CPU (#4789). A leader that
+/// is replaced and comes back counts as lost: its term has moved on.
+///
+/// The members compete with everything else on that CPU, so the report names
+/// the share of it that they got.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs an optimized server in NANO_ONE_CPU_BIN; runs for over 4 minutes"]
+fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
+    let Some(bin) = std::env::var_os("NANO_ONE_CPU_BIN") else {
+        eprintln!("[one-cpu] skipped: NANO_ONE_CPU_BIN names no optimized server");
+        return;
+    };
+    let mut c = Cluster::new("one-cpu");
+    c.new_bin = Some(bin.into());
+    // The orphan sweep reads the read model, which projecting the create holds
+    // for most of a minute (#4988). At its default of once a minute most runs
+    // miss that window; this often, none does.
+    c.env = vec![("NANOBPMN_ORPHAN_SWEEP_INTERVAL_MS", "5000")];
+    let cpu = first_allowed_cpu();
+    c.cpu = Some(cpu);
+    for id in 0..NODES {
+        c.start(id, Bin::New);
+    }
+    let pids = c.members.iter().filter_map(|m| m.child.as_ref());
+    let held = OneCpu::hold(pids.map(|child| child.0.id()).collect(), cpu);
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_resource(&c, 0, "one-cpu.bpmn", &oversized_teardown_bpmn());
+    // The deployment is itself large, and the other partitions still install it
+    // after it was answered: start once every member has applied the same
+    // entries and no more came for a while. Only the create is measured.
+    let mut quiet: Option<(Vec<Vec<LeaderView>>, Instant)> = None;
+    wait_for(
+        "every member to agree on every leader and applied entry",
+        Duration::from_secs(120),
+        || {
+            let views = leader_views(&c).filter(|v| v.iter().all(|member| *member == v[0]));
+            quiet = match (quiet.take(), views) {
+                (Some((last, since)), Some(now)) if last == now => Some((last, since)),
+                (_, now) => now.map(|v| (v, Instant::now())),
+            };
+            quiet
+                .as_ref()
+                .is_some_and(|(_, since)| since.elapsed() >= ONE_CPU_QUIET)
+        },
+        &c,
+    );
+    let before = quiet.and_then(|(v, _)| leaderships(&v)).unwrap();
+    let timeouts = |c: &Cluster| append_timeouts(&c.all_logs());
+    let used = |c: &Cluster| (0..NODES).map(|id| cpu_seconds(c, id)).sum::<f64>();
+    let (at_start, used_before) = (timeouts(&c), used(&c));
+
+    let started = Instant::now();
+    let answer = request_within(
+        OVERSIZED_LIMIT,
+        c.port(0),
+        "POST",
+        "/v2/process-instances",
+        Some(&format!(
+            r#"{{"processDefinitionId":"{OVERSIZED_PROCESS}"}}"#
+        )),
+    );
+    let (created, at_answer) = (started.elapsed(), timeouts(&c));
+    std::thread::sleep(ONE_CPU_WATCH);
+    let at_end = timeouts(&c);
+    let share = 100.0 * (used(&c) - used_before) / started.elapsed().as_secs_f64();
+    let widened = held.widened();
+    let mut after = None;
+    holds_within(Duration::from_secs(120), || {
+        after = leader_views(&c).and_then(|v| leaderships(&v));
+        after.is_some()
+    });
+    let since = |to: [usize; 2], from: [usize; 2]| [to[0] - from[0], to[1] - from[1]];
+    let status = answer.as_ref().map(|(code, _)| *code);
+    let active = oversized_is_active(&c);
+    eprintln!(
+        "[one-cpu] create answered {status:?} after {created:.1?}, instance active: {active}; \
+         AppendEntries timeouts [all, heartbeats]: {:?} until then, {:?} in the {ONE_CPU_WATCH:?} after; (leader, \
+         term) per partition {before:?} -> {after:?}; the members used {share:.0}% of the CPU and \
+         were found on more CPUs in {widened:.1?}% of the checks",
+        since(at_answer, at_start),
+        since(at_end, at_answer),
+    );
+    // Not a finding about the server: without the limit the run says nothing.
+    assert!(
+        widened.is_some_and(|w| w < 2.0) && share < 105.0,
+        "the members were not limited to one CPU"
+    );
+    assert_eq!(
+        after.as_ref(),
+        Some(&before),
+        "a partition lost its leader\n{}",
+        tail(&c.all_logs())
+    );
+    assert_eq!(at_end, at_start, "AppendEntries timed out");
+    // The answer alone does not show that the workload ran: a forwarded create
+    // is answered with an error after 30 s, and may still commit.
+    wait_for(
+        "the oversized instance to be active",
+        Duration::from_secs(120),
+        || oversized_is_active(&c),
+        &c,
+    );
+    c.assert_no_divergence("after the oversized create");
+}
+
+/// Whether exactly one oversized instance exists and is active. A search
+/// answers with the rows its own member projects, so every member is asked.
+#[cfg(target_os = "linux")]
+fn oversized_is_active(c: &Cluster) -> bool {
+    let filter =
+        format!(r#"{{"filter":{{"processDefinitionId":"{OVERSIZED_PROCESS}","state":"ACTIVE"}}}}"#);
+    let search = "/v2/process-instances/search";
+    let found = (0..NODES).map(|id| {
+        let (_, body) = request(c.port(id), "POST", search, Some(&filter))?;
+        let page: serde_json::Value = serde_json::from_str(&body).ok()?;
+        page["page"]["totalItems"].as_u64()
+    });
+    found.sum::<Option<u64>>() == Some(1)
+}
+
+/// Per partition its `(leader, term)`, if all members name the same one.
+#[cfg(target_os = "linux")]
+fn leaderships(views: &[Vec<LeaderView>]) -> Option<Vec<(i128, i128)>> {
+    (0..PARTITIONS as usize)
+        .map(|p| {
+            let [leader, term, _] = views[0][p];
+            let agreed = views.iter().all(|v| v[p][..2] == [leader, term]);
+            (agreed && leader >= 0).then_some((leader, term))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

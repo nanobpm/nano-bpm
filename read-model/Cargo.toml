@@ -37,6 +37,9 @@ rusqlite = { version = "0.41", default-features = false, features = ["cache", "h
 # runtime unless a consumer installs a subscriber (the gateway `server` does,
 # and captures these `warn!`s exactly as before the read-model extraction).
 tracing = { version = "0.1", default-features = false }
+# `native` only: lets a caller that must wait for a store lock leave its async
+# worker first (#4988, `src/hold.rs`). Never part of the wasm32 build.
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread"], optional = true }
 
 # The in-memory SQLite backend for wasm32 (MemoryVFS). Optional + declared now so
 # the `wasm` feature and this exact dependency name are a FIXED CONTRACT siblings
@@ -74,7 +77,7 @@ default = ["native"]
 # current backend. This is the ONLY path the `server` crate consumes. `rusqlite`
 # itself is a non-optional dep (above); this feature only turns on `bundled`.
 # `functions` backs the row hash the history tracker's triggers call (#4542).
-native = ["rusqlite/bundled", "rusqlite/functions"]
+native = ["rusqlite/bundled", "rusqlite/functions", "dep:tokio"]
 # In-memory SQLite for wasm32 via `sqlite-wasm-rs` (MemoryVFS). Declared here as a
 # fixed contract; the backend body is a compiling stub (`src/backend/wasm.rs`) a
 # sibling task fills in. `rusqlite` stays the shared query surface (no `bundled`;

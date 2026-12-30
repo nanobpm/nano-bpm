@@ -12,6 +12,9 @@
 //!   It is current on a thread between [`WaitRecorder::enter`] and the drop of
 //!   its guard; [`propagate`] carries it onto a blocking worker.
 //!
+//! A caller that has to wait does so [`off_worker`], so a long hold never stops
+//! the async tasks of the thread that waits for it (#4988).
+//!
 //! `wasm32-unknown-unknown` has no clock (`Instant::now` panics), so nothing
 //! is timed there.
 
@@ -217,6 +220,27 @@ pub(crate) fn released(what: &str, holder: &Location<'_>, since: Timer) {
     }
 }
 
+/// Runs `wait`, which blocks this thread, without blocking the async tasks
+/// this thread is a worker for: they move to another thread first (#4988). A
+/// projection may hold the shared connection for minutes, and on a member with
+/// one worker a single async caller waiting for it stopped everything else,
+/// the Raft heartbeats included. Off a runtime, on a blocking thread and on a
+/// single-threaded runtime (which has no thread to move to) this only runs
+/// `wait`.
+#[cfg(feature = "native")]
+fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(wait),
+        _ => wait(),
+    }
+}
+
+#[cfg(not(feature = "native"))]
+fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
+    wait()
+}
+
 /// A `Mutex` that knows who holds it; see the module docs. The API is the part
 /// of `Mutex` the store uses.
 pub struct HeldMutex<T> {
@@ -277,8 +301,14 @@ impl<T> HeldMutex<T> {
     pub fn lock_yielding(&self) -> LockResult<HeldGuard<'_, T>> {
         let at = Location::caller();
         let started = Timer::start();
-        while self.waiting.load(Ordering::SeqCst) > 0 && started.elapsed() < YIELD_MAX {
-            std::thread::sleep(YIELD_POLL);
+        let others_first =
+            || self.waiting.load(Ordering::SeqCst) > 0 && started.elapsed() < YIELD_MAX;
+        if others_first() {
+            off_worker(|| {
+                while others_first() {
+                    std::thread::sleep(YIELD_POLL);
+                }
+            });
         }
         self.lock_at(at, false)
     }
@@ -304,7 +334,7 @@ impl<T> HeldMutex<T> {
         }
         #[cfg(test)]
         self.blocked.fetch_add(1, Ordering::SeqCst);
-        let locked = self.inner.lock();
+        let locked = off_worker(|| self.inner.lock());
         if priority {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
         }
@@ -425,6 +455,59 @@ mod tests {
             blocked.longest_wait().unwrap(),
             format!("test lock (held by hold.rs:{holder_line})")
         );
+    }
+
+    /// #4988: an async caller that has to wait for the lock stops no other
+    /// task, even on a runtime with a single worker.
+    #[cfg(feature = "native")]
+    #[test]
+    fn an_async_caller_waiting_for_the_lock_stops_no_other_task() {
+        type Take = fn(&HeldMutex<()>);
+        let ways: [(&str, Take); 2] = [
+            ("lock", |l| drop(l.lock())),
+            ("lock_yielding", |l| drop(l.lock_yielding())),
+        ];
+        for (way, take) in ways {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .build()
+                .unwrap();
+            let lock = Arc::new(HeldMutex::new("test lock", ()));
+            let held = lock.lock().unwrap();
+            let waiter = rt.spawn({
+                let lock = Arc::clone(&lock);
+                async move { take(&lock) }
+            });
+            while lock.blocked() == 0 {
+                std::thread::yield_now();
+            }
+            let (ran, other) = std::sync::mpsc::channel();
+            rt.spawn(async move { ran.send(()) });
+            let other = other.recv_timeout(Duration::from_secs(10));
+            drop(held);
+            rt.block_on(waiter).unwrap();
+            assert!(other.is_ok(), "{way} stopped the runtime's other tasks");
+        }
+    }
+
+    /// A single-threaded runtime has no other thread for its tasks: the wait
+    /// is a plain one, not a panic.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_single_threaded_runtime_just_waits_for_the_lock() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let lock = HeldMutex::new("test lock", ());
+        let held = lock.lock().unwrap();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| rt.block_on(async { drop(lock.lock()) }));
+            while lock.blocked() == 0 {
+                std::thread::yield_now();
+            }
+            drop(held);
+            waiter.join().unwrap();
+        });
     }
 
     #[test]
