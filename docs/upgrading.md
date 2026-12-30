@@ -27,6 +27,7 @@ Each change that needs operator action has its own page under
 [`docs/upgrading/`](upgrading/), so parallel changes do not collide in one
 file. Add a new page there and link it here, newest first.
 
+- [Clusters on an unreleased `main` build: upgrade all members together (#4927)](upgrading/adhoc-refusal-main-builds.md)
 - [Observer: finish a crashed promotion before going back to the older release (#4775)](upgrading/observer-promotion-crash-rollback.md)
 - [`leader-durable`: a former leader can wait for the leader's upgrade (#4880)](upgrading/leader-durable-hand-off-rejoin.md)
 - [Ad-hoc sub-processes run their `end` listeners when they cancel remaining instances (#4853)](upgrading/adhoc-cancelled-end-listeners.md)
