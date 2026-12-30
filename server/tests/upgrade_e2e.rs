@@ -4358,6 +4358,35 @@ fn tool_priority_bpmn() -> String {
     )
 }
 
+/// Drives `demo` instances until every member applied the entry that switches
+/// each partition to the new job priority rules. Until then a job without a
+/// declared priority gets 50, as in the previous release
+/// (docs/upgrading/job-priority.md). A partition switches with an entry its
+/// leader proposes once it sees every member support the rules, which can be
+/// later than the last member's start. The engine records the switch at the end
+/// of that entry's command, so a job the switching entry itself creates still
+/// gets 50.
+fn await_job_priority_rules(c: &mut Cluster, keys: &mut Vec<String>) {
+    drive_until_covered(
+        c,
+        keys,
+        "the switch to the new job priority rules",
+        |data, p, applied| {
+            raft_batches(data, p)
+                .iter()
+                .filter(|(index, _)| *index <= applied)
+                .flat_map(|(_, batch)| batch["items"].as_array().into_iter().flatten())
+                .flat_map(|item| {
+                    item["activate_capabilities"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                })
+                .any(|name| name == TOOL_PRIORITY_FEATURE)
+        },
+    );
+}
+
 impl SteppedProbe {
     /// Waits until the members show `n` first-step jobs in total, all with the
     /// declared priority. A search covers only the partitions of the member asked
@@ -4469,6 +4498,7 @@ fn a_gated_adhoc_shape_survives_a_real_rolling_upgrade() {
     let (mut c, mut keys) = model.roll_while_refused(model.process);
 
     // ---- Phase 2: fully upgraded.
+    await_job_priority_rules(&mut c, &mut keys);
     model.deploy_everywhere(&c);
     let mut probes = create_on_every_partition(&c, 1, model.process);
     probe.await_priority(&c, probes.len(), "after the upgrade");
