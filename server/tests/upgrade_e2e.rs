@@ -128,7 +128,7 @@ fn envelope_field() -> &'static str {
 
 /// `NANO_UPGRADE_FEATURE` values that select a scenario but name no capability
 /// latch, so the generic latch test skips them.
-const NOT_A_LATCH: [&str; 8] = [
+const NOT_A_LATCH: [&str; 11] = [
     ENFORCEMENT_FEATURE,
     DELEGATION_FEATURE,
     SEQUENCE_FLOW_IDS_FEATURE,
@@ -137,6 +137,9 @@ const NOT_A_LATCH: [&str; 8] = [
     HAND_OFF_REJOIN_FEATURE,
     // Capabilities that gate a deployment ([`GatedModel`]), not latches: their
     // entries carry a cluster version but no envelope field.
+    COMPENSATION_FEATURE,
+    NESTED_SUBPROCESS_FEATURE,
+    TOOL_PRIORITY_FEATURE,
     EVENT_SUBPROCESS_FEATURE,
     END_LISTENERS_FEATURE,
 ];
@@ -3949,7 +3952,7 @@ fn adhoc_container_outputs_survive_a_real_rolling_upgrade() {
 
 // ---------------------------------------------------------------------------
 // Model shapes gated by a capability: refused at deploy while an old member
-// remains. Shared by the scenarios of cluster versions 27 and 28.
+// remains. Shared by the scenarios of cluster versions 24 to 28.
 // ---------------------------------------------------------------------------
 
 /// A model shape that every member must support before it can be deployed.
@@ -4153,7 +4156,8 @@ impl GatedModel {
 /// refusal by the mixed cluster would not test this gate.
 #[test]
 fn gated_model_probes_need_only_their_own_capability() {
-    for model in [EVENT_SUBPROCESS, END_LISTENERS] {
+    let stepped = STEPPED_PROBES.iter().map(|p| &p.model);
+    for model in stepped.chain([&EVENT_SUBPROCESS, &END_LISTENERS]) {
         let defs = nanobpmn_engine_core::bpmn::parse_bpmn(&(model.bpmn)()).expect("probe parses");
         let [def] = defs.as_slice() else {
             panic!("{}: {} processes", model.process, defs.len());
@@ -4203,6 +4207,286 @@ fn await_jobs(c: &Cluster, job_type: &str, n: usize, phase: &str) {
         },
         c,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Cluster versions 24 to 26: compensation inside an ad-hoc sub-process (#4730),
+// an embedded sub-process tool in a nested one (#4729) and a tool with a job
+// priority (#4663).
+// ---------------------------------------------------------------------------
+
+/// The capability of cluster version 24 (#4730).
+const COMPENSATION_FEATURE: &str =
+    nanobpmn_engine_core::model_capability::ADHOC_COMPENSATION_CAPABILITY;
+/// The capability of cluster version 25 (#4729).
+const NESTED_SUBPROCESS_FEATURE: &str =
+    nanobpmn_engine_core::model_capability::NESTED_ADHOC_SUBPROCESS_CAPABILITY;
+/// The capability of cluster version 26 (#4663). It is also a latch; its lane
+/// covers the deployment gate.
+const TOOL_PRIORITY_FEATURE: &str = nanobpmn_engine_core::model_capability::JOB_PRIORITY_CAPABILITY;
+
+/// A gated shape whose instances run `steps`, one job each, one after the other,
+/// and then complete.
+struct SteppedProbe {
+    model: GatedModel,
+    steps: &'static [&'static str],
+    /// The priority every job of the first step has.
+    priority: i64,
+}
+
+const STEPPED_PROBES: [SteppedProbe; 3] = [
+    SteppedProbe {
+        model: GatedModel {
+            feature: COMPENSATION_FEATURE,
+            process: "upgrade-adhoc-comp",
+            bpmn: compensation_bpmn,
+            stamp: "\"cluster_version\":24",
+            fence: "Compensating",
+        },
+        steps: &["upgrade-adhoc-comp-tool", "upgrade-adhoc-comp-undo"],
+        priority: 0,
+    },
+    SteppedProbe {
+        model: GatedModel {
+            feature: NESTED_SUBPROCESS_FEATURE,
+            process: "upgrade-nested-sub",
+            bpmn: nested_subprocess_bpmn,
+            stamp: "\"cluster_version\":25",
+            fence: "NestedSubProcessTool",
+        },
+        steps: &["upgrade-nested-sub-tool"],
+        priority: 0,
+    },
+    SteppedProbe {
+        model: GatedModel {
+            feature: TOOL_PRIORITY_FEATURE,
+            process: "upgrade-tool-priority",
+            bpmn: tool_priority_bpmn,
+            stamp: "\"cluster_version\":26",
+            fence: "PrioritizedTool",
+        },
+        steps: &["upgrade-tool-priority-tool"],
+        priority: 70,
+    },
+];
+
+/// `start -> ad-hoc container -> end`, with DI. The container starts its tool
+/// `first` at once and holds `content`; `end` is the content of the end event.
+fn stepped_bpmn(id: &str, first: &str, content: &str, shapes: &str, end: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{id}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:adHocSubProcess id="host">
+      <bpmn:extensionElements><zeebe:adHoc activeElementsCollection="=[&quot;{first}&quot;]" /></bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming>
+      <bpmn:outgoing>f2</bpmn:outgoing>
+      {content}
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming>{end}</bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="host" />
+    <bpmn:sequenceFlow id="f2" sourceRef="host" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{id}">
+    <bpmndi:BPMNPlane id="pl-{id}" bpmnElement="{id}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="242" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="host_di" bpmnElement="host" isExpanded="true"><dc:Bounds x="200" y="80" width="480" height="360" /></bpmndi:BPMNShape>
+      {shapes}
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="740" y="242" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="260" /><di:waypoint x="200" y="260" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="680" y="260" /><di:waypoint x="740" y="260" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+/// The tool has a compensation handler, which the end event of the process
+/// triggers once the container is complete.
+fn compensation_bpmn() -> String {
+    stepped_bpmn(
+        "upgrade-adhoc-comp",
+        "tool",
+        r#"<bpmn:serviceTask id="tool"><bpmn:extensionElements><zeebe:taskDefinition type="upgrade-adhoc-comp-tool" /></bpmn:extensionElements></bpmn:serviceTask>
+      <bpmn:boundaryEvent id="comp" attachedToRef="tool"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+      <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="upgrade-adhoc-comp-undo" /></bpmn:extensionElements></bpmn:serviceTask>
+      <bpmn:association id="assoc" associationDirection="One" sourceRef="comp" targetRef="undo" />"#,
+        r#"<bpmndi:BPMNShape id="tool_di" bpmnElement="tool"><dc:Bounds x="260" y="130" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="comp_di" bpmnElement="comp"><dc:Bounds x="292" y="192" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="undo_di" bpmnElement="undo"><dc:Bounds x="420" y="280" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="assoc_di" bpmnElement="assoc"><di:waypoint x="310" y="228" /><di:waypoint x="310" y="320" /><di:waypoint x="420" y="320" /></bpmndi:BPMNEdge>"#,
+        "<bpmn:compensateEventDefinition />",
+    )
+}
+
+/// The container's tool is a nested ad-hoc sub-process, whose tool is an
+/// embedded sub-process with one service task.
+fn nested_subprocess_bpmn() -> String {
+    stepped_bpmn(
+        "upgrade-nested-sub",
+        "nested",
+        r#"<bpmn:adHocSubProcess id="nested">
+        <bpmn:extensionElements><zeebe:adHoc activeElementsCollection="=[&quot;sub&quot;]" /></bpmn:extensionElements>
+        <bpmn:subProcess id="sub">
+          <bpmn:startEvent id="sub_start"><bpmn:outgoing>s1</bpmn:outgoing></bpmn:startEvent>
+          <bpmn:serviceTask id="tool"><bpmn:extensionElements><zeebe:taskDefinition type="upgrade-nested-sub-tool" /></bpmn:extensionElements><bpmn:incoming>s1</bpmn:incoming><bpmn:outgoing>s2</bpmn:outgoing></bpmn:serviceTask>
+          <bpmn:endEvent id="sub_end"><bpmn:incoming>s2</bpmn:incoming></bpmn:endEvent>
+          <bpmn:sequenceFlow id="s1" sourceRef="sub_start" targetRef="tool" />
+          <bpmn:sequenceFlow id="s2" sourceRef="tool" targetRef="sub_end" />
+        </bpmn:subProcess>
+      </bpmn:adHocSubProcess>"#,
+        r#"<bpmndi:BPMNShape id="nested_di" bpmnElement="nested" isExpanded="true"><dc:Bounds x="230" y="120" width="420" height="280" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sub_di" bpmnElement="sub" isExpanded="true"><dc:Bounds x="260" y="170" width="360" height="180" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sub_start_di" bpmnElement="sub_start"><dc:Bounds x="290" y="242" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="tool_di" bpmnElement="tool"><dc:Bounds x="380" y="220" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sub_end_di" bpmnElement="sub_end"><dc:Bounds x="540" y="242" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="s1_di" bpmnElement="s1"><di:waypoint x="326" y="260" /><di:waypoint x="380" y="260" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="s2_di" bpmnElement="s2"><di:waypoint x="480" y="260" /><di:waypoint x="540" y="260" /></bpmndi:BPMNEdge>"#,
+        "",
+    )
+}
+
+/// The container's tool declares a job priority.
+fn tool_priority_bpmn() -> String {
+    stepped_bpmn(
+        "upgrade-tool-priority",
+        "tool",
+        r#"<bpmn:serviceTask id="tool"><bpmn:extensionElements><zeebe:taskDefinition type="upgrade-tool-priority-tool" /><zeebe:jobPriorityDefinition priority="70" /></bpmn:extensionElements></bpmn:serviceTask>"#,
+        r#"<bpmndi:BPMNShape id="tool_di" bpmnElement="tool"><dc:Bounds x="390" y="220" width="100" height="80" /></bpmndi:BPMNShape>"#,
+        "",
+    )
+}
+
+impl SteppedProbe {
+    /// Waits until the members show `n` first-step jobs in total, all with the
+    /// declared priority. A search covers only the partitions of the member asked
+    /// (docs/runbook-cluster.md), so it asks every one.
+    fn await_priority(&self, c: &Cluster, n: usize, phase: &str) {
+        let body = format!(
+            r#"{{"filter":{{"type":"{}"}},"page":{{"limit":100}}}}"#,
+            self.steps[0]
+        );
+        let mut answers = Vec::new();
+        let mut priorities = Vec::new();
+        let found = holds_within(Duration::from_secs(60), || {
+            answers = (0..NODES)
+                .map(|id| request(c.port(id), "POST", "/v2/jobs/search", Some(&body)))
+                .collect();
+            priorities.clear();
+            for answer in &answers {
+                let Some((200, raw)) = answer else {
+                    return false;
+                };
+                let Ok(found) = serde_json::from_str::<serde_json::Value>(raw) else {
+                    return false;
+                };
+                let items = found["items"].as_array().into_iter().flatten();
+                priorities.extend(items.map(|j| j["priority"].as_i64()));
+            }
+            priorities.len() == n
+        });
+        assert!(
+            found,
+            "{phase}: expected {n} {} job(s) in search, last answers: {answers:?}",
+            self.steps[0]
+        );
+        assert!(
+            priorities.iter().all(|p| *p == Some(self.priority)),
+            "{phase}: expected priority {}: {priorities:?}",
+            self.priority
+        );
+    }
+
+    /// Completes every job until all `probes` are completed, then asserts that
+    /// each of them ran every step exactly once. `ran` holds the job keys per
+    /// step of all probes so far.
+    fn finish(
+        &self,
+        c: &mut Cluster,
+        ran: &mut [std::collections::BTreeSet<String>],
+        probes: &[String],
+        phase: &str,
+    ) {
+        let mut via = 0;
+        wait_for(
+            &format!("every {} instance to complete {phase}", self.model.process),
+            Duration::from_secs(180),
+            || {
+                for (step, seen) in self.steps.iter().zip(ran.iter_mut()) {
+                    for (key, _) in activate_jobs(c, via, step, "none") {
+                        let path = format!("/v2/jobs/{key}/completion");
+                        let _ = request(c.port(via), "POST", &path, Some("{}"));
+                        seen.insert(key);
+                    }
+                }
+                via = (via + 1) % NODES;
+                probes
+                    .iter()
+                    .all(|k| instance_state(c, via, k).as_deref() == Some("COMPLETED"))
+            },
+            c,
+        );
+        assert_state_on(c, &[0, 1, 2], probes, "COMPLETED");
+        for (step, seen) in self.steps.iter().zip(ran.iter()) {
+            assert_eq!(
+                seen.len(),
+                probes.len(),
+                "{phase}: {step} did not run once per instance: {seen:?}"
+            );
+        }
+        assert_same_engine_states(c, phase);
+        c.assert_no_divergence(phase);
+    }
+}
+
+/// RELEASE.md section 1e2 for cluster versions 24, 25 and 26, each in its own
+/// workflow lane, on a real 3-node, RF=3 cluster rolled from the previous release
+/// onto HEAD:
+///
+/// 1. **mixed cluster**: with two and with one old member left, every upgraded
+///    member refuses the deployment with a retryable `503`, and no member
+///    writes any of it;
+/// 2. **fully upgraded**: the same deployment is accepted (a stamped entry on
+///    every member), and an instance on every partition runs each step once;
+/// 3. **restart**: every member in turn restarts from a journal snapshot plus a
+///    tail while instances wait on their first job, and agrees with its peers.
+///    Then those complete too;
+/// 4. **rollback refusal**: the previous release refuses a member's storage.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_gated_adhoc_shape_survives_a_real_rolling_upgrade() {
+    let Some(probe) = STEPPED_PROBES.iter().find(|p| p.model.feature == feature()) else {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} selects none of cluster versions 24 to 26",
+            feature()
+        );
+        return;
+    };
+    let model = &probe.model;
+    let mut ran = vec![std::collections::BTreeSet::new(); probe.steps.len()];
+    // ---- Phase 1: rolling upgrade.
+    let (mut c, mut keys) = model.roll_while_refused(model.process);
+
+    // ---- Phase 2: fully upgraded.
+    model.deploy_everywhere(&c);
+    let mut probes = create_on_every_partition(&c, 1, model.process);
+    probe.await_priority(&c, probes.len(), "after the upgrade");
+    probe.finish(&mut c, &mut ran, &probes, "after the upgrade");
+    // These wait on their first job across the restarts.
+    let waiting = create_on_every_partition(&c, 2, model.process);
+    assert_visible_everywhere(&mut c, &waiting);
+
+    // ---- Phase 3: every member restarts from a snapshot and a journal tail.
+    restart_every_member(&mut c, &mut keys, &waiting);
+    probes.extend(waiting);
+    probe.await_priority(&c, probes.len(), "after the restarts");
+    probe.finish(&mut c, &mut ran, &probes, "after the restarts");
+
+    // ---- Phase 4: rollback refusal. A snapshot leaves no job record in the
+    // journal tail for replay to meet before the definition's fence.
+    force_journal_snapshot(&c, 2);
+    model.assert_rollback_refused(&mut c, &[model.fence], &mut keys);
 }
 
 // ---------------------------------------------------------------------------
