@@ -103,6 +103,11 @@ pub const FEATURE_EXPORTING_SOFT_PAUSE: &str = "exporting-soft-pause-v1";
 /// check makes the status unknowable.
 pub const FEATURE_EXPORTING_REPLICA_STATUS: &str = "exporting-replica-status-v1";
 
+/// Separate history files (ADR 0075): this binary answers the intra-cluster
+/// `HistoryExchange` frame. An older binary decodes no such frame, so nothing
+/// is sent to it: the update waits.
+pub const FEATURE_HISTORY_EXCHANGE: &str = "history-exchange-v1";
+
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
 /// leader stamps claims only while EVERY other member advertises this, so a
@@ -844,6 +849,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_EXPORTING_REVISION,
     FEATURE_EXPORTING_SOFT_PAUSE,
     FEATURE_EXPORTING_REPLICA_STATUS,
+    FEATURE_HISTORY_EXCHANGE,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,

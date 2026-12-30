@@ -1450,12 +1450,11 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
         // The crash points of the recovery (#4424): the real-process tests
         // kill the attach at each one and run it again.
         nano_server_storage::handover::crash_point("copy recovered");
-        let store = nanobpmn_read_model::ReadStore::open(Some(&dest.join("read-model.sqlite")))
-            .map_err(|e| {
-                PullError::Io(io::Error::other(format!(
-                    "opening the copied read model: {e}"
-                )))
-            })?;
+        let store = open_read_model(&dest, &recovery).map_err(|e| {
+            PullError::Io(io::Error::other(format!(
+                "opening the copied read model: {e}"
+            )))
+        })?;
         nano_server_storage::handover::crash_point("read model opened");
         // The engine-dependent backfills a read-model upgrade leaves pending
         // (the same ones normal recovery runs; both are idempotent).
@@ -1576,6 +1575,26 @@ struct Round<'a> {
     store: &'a Arc<nanobpmn_read_model::ReadStore>,
 }
 
+/// The copied read model, with its history files when the split is on. A copy of
+/// a split read model is refused when it is off.
+fn open_read_model(
+    dir: &Path,
+    recovery: &nano_server_storage::seglog::SegRecovery,
+) -> Result<nanobpmn_read_model::ReadStore, nanobpmn_read_model::history::HistoryError> {
+    use crate::split_history;
+    let volume = dir.to_path_buf();
+    split_history::open_store(
+        Some(&dir.join("read-model.sqlite")),
+        0,
+        Some(split_history::LogRange {
+            floor: recovery.first_index,
+            end: recovery.total_events,
+        }),
+        0,
+        Box::new(move || Some(crate::disk_space_bytes(&volume)?.0)),
+    )
+}
+
 /// Refuses a source whose journal ends below the standby's own (`own`). The
 /// request names only the read model's cursor, which may trail the journal
 /// after an interrupted projection, so the source cannot see this itself.
@@ -1604,11 +1623,10 @@ fn follow_blocking(
         basecopy_transfer::check_attached(dir, source).map_err(|e| other(&e))?;
     let (mut engine, recovery) = seglog::recover(dir).map_err(|e| other(&e))?;
     let shared = Arc::clone(&recovery.shared);
+    let read_model = open_read_model(dir, &recovery);
     drop(recovery);
     let mut seg = standby_tail::open_durable(Arc::clone(&shared)).map_err(|e| other(&e))?;
-    let store = nanobpmn_read_model::ReadStore::open(Some(&dir.join("read-model.sqlite")))
-        .map_err(|e| other(&e))?;
-    let store = Arc::new(store);
+    let store = Arc::new(read_model.map_err(|e| other(&e))?);
     // Recovery replays terminal instances back into memory. When the read
     // model has projected the whole journal they are all projected, so reap
     // them now (#4455 review); otherwise the first round projects the rest

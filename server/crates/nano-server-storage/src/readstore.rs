@@ -354,6 +354,18 @@ impl ProjectionSink for ReadStore {
                 "deferred read-model deletion reconcile failed; the next boot retries it"
             );
         }
+        if let Err(e) = retry_with_backoff(
+            DEFERRED_RECONCILE_ATTEMPTS,
+            DEFERRED_RECONCILE_BASE_DELAY,
+            std::thread::sleep,
+            || self.end_deferred_split_replay(),
+        ) {
+            tracing::error!(
+                error = %e,
+                "the rebuild of the read model could not be ended; its history stays \
+                 unreadable and the journal is kept until the next boot rebuilds it"
+            );
+        }
     }
 }
 
@@ -3053,6 +3065,21 @@ impl ReadModel {
             }
         }
         Ok(v)
+    }
+
+    /// Each owned partition's current projected position, indexed by global
+    /// partition id (#4575), for diagnostics: uncapped by any exporting-pause
+    /// hold, never waiting for a shard's lock (`None` while it is busy or the
+    /// partition has no shard here).
+    pub fn projected_positions_nonblocking(&self, num_partitions: usize) -> Vec<Option<u64>> {
+        let topo = self.topo();
+        let mut v = vec![None; num_partitions];
+        for (&pid, &idx) in &topo.slot_by_partition {
+            if let (Some(slot), Some(shard)) = (v.get_mut(pid as usize), topo.shards.get(idx)) {
+                *slot = shard.try_exported_position().map(|n| n as u64);
+            }
+        }
+        v
     }
 }
 
