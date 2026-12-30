@@ -96,10 +96,44 @@ pub struct SqliteHistory {
     owner: AtomicI64,
 }
 
-/// `PRAGMA synchronous` for every commit that ownership depends on. The unit
-/// tests stop the process's work, not the machine, so they need no disk sync,
-/// and the exhaustive ones would take an hour with it.
-pub(super) const DURABLE: &str = if cfg!(test) { "OFF" } else { "FULL" };
+/// `PRAGMA synchronous` for every commit that ownership depends on.
+const PRODUCTION_SYNC: &str = "FULL";
+
+#[cfg(not(test))]
+pub(super) fn durable() -> &'static str {
+    PRODUCTION_SYNC
+}
+
+/// The unit tests stop the process's work, not the machine, so they need no
+/// disk sync, and the exhaustive ones would take an hour with it. Those inside
+/// [`with_production_sync`] get what production uses.
+#[cfg(test)]
+pub(super) fn durable() -> &'static str {
+    if SYNC_AS_IN_PRODUCTION.get() {
+        PRODUCTION_SYNC
+    } else {
+        "OFF"
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYNC_AS_IN_PRODUCTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `body` with the sync setting of production, on this thread only.
+#[cfg(test)]
+pub(super) fn with_production_sync<T>(body: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SYNC_AS_IN_PRODUCTION.set(false);
+        }
+    }
+    let _reset = Reset;
+    SYNC_AS_IN_PRODUCTION.set(true);
+    body()
+}
 
 /// Makes the content of the file at `path` durable. The handle may write:
 /// Windows refuses to flush through one that only reads.
@@ -122,13 +156,13 @@ pub(super) fn sync_parent(path: &Path) -> Result<(), HistoryError> {
 }
 
 /// Opens an existing file; never creates one.
-fn open_existing(path: &Path) -> rusqlite::Result<Connection> {
+pub(super) fn open_existing(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    conn.pragma_update(None, "synchronous", DURABLE)?;
+    conn.pragma_update(None, "synchronous", durable())?;
     Ok(conn)
 }
 

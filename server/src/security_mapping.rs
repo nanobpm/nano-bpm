@@ -492,6 +492,7 @@ pub fn falcon_engine_checked(frame: &ClientFrame) -> bool {
         | F::RaftReadIndex { .. }
         | F::ReadModelPeer { .. }
         | F::ReplicaLineage { .. }
+        | F::ReplicaStatus { .. }
         | F::LayoutGroup { .. }
         | F::Raft { .. }
         | F::LeaseDigest { .. }
@@ -592,6 +593,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::RaftReadIndex { .. }
         | F::ReadModelPeer { .. }
         | F::ReplicaLineage { .. }
+        | F::ReplicaStatus { .. }
         | F::LayoutGroup { .. }
         | F::Raft { .. }
         | F::LeaseDigest { .. }

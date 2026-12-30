@@ -790,7 +790,21 @@ impl PeerLink {
                         }
                     }
                     Ok(Message::Close(_)) | Err(_) => break,
-                    // Ping/Pong/frame: tungstenite answers pings itself.
+                    // The answer to `ping`, which carries its `corr`.
+                    Ok(Message::Pong(payload)) => {
+                        if let Ok(corr) = <[u8; 8]>::try_from(payload.as_ref())
+                            && let Some(tx) = reader_pending
+                                .lock()
+                                .await
+                                .remove(&u64::from_be_bytes(corr))
+                        {
+                            let _ = tx.send(PeerResult {
+                                status: 200,
+                                body: None,
+                            });
+                        }
+                    }
+                    // Ping/frame: tungstenite answers pings itself.
                     Ok(_) => {}
                 }
             }
@@ -912,6 +926,18 @@ impl PeerLink {
         if !lane_up.load(Ordering::Relaxed) {
             return Err(PeerError::NotSent);
         }
+        Self::await_reply(out, pending, corr, Message::Text(txt.into()), timeout).await
+    }
+
+    /// Queues `message` and awaits what the reader resolves `corr` with, all
+    /// within `timeout`.
+    async fn await_reply(
+        out: &mpsc::Sender<Message>,
+        pending: &Pending,
+        corr: u64,
+        message: Message,
+        timeout: Duration,
+    ) -> Result<PeerResult, PeerError> {
         let (tx, rx) = oneshot::channel();
         pending.lock().await.insert(corr, tx);
         // Cancellation safety (#1582): from here on, however this future ends —
@@ -929,12 +955,11 @@ impl PeerLink {
         // an attempt never exceeds `timeout` in total. The guard above cleans
         // up the entry either way.
         let deadline = tokio::time::Instant::now() + timeout;
-        let sent =
-            match tokio::time::timeout_at(deadline, out.send(Message::Text(txt.into()))).await {
-                Ok(sent) => sent,
-                // Admission timed out: the frame never entered the queue.
-                Err(_) => return Err(PeerError::NotSent),
-            };
+        let sent = match tokio::time::timeout_at(deadline, out.send(message)).await {
+            Ok(sent) => sent,
+            // Admission timed out: the frame never entered the queue.
+            Err(_) => return Err(PeerError::NotSent),
+        };
         if sent.is_err() {
             // The writer is gone: the frame was never queued.
             return Err(PeerError::NotSent);
@@ -2027,6 +2052,33 @@ impl PeerLink {
             &self.raft_connected,
             budget,
             |corr| ClientFrame::ReplicaLineage { corr, seal },
+        )
+        .await
+    }
+
+    /// Whether this peer still answers on the Raft lane, within `budget`. The
+    /// connected flags do not tell: they stay set when a host is lost without
+    /// closing its sockets. A WebSocket ping, so every release answers it.
+    pub async fn ping(&self, budget: Duration) -> Result<(), PeerError> {
+        if !self.is_raft_connected() {
+            return Err(PeerError::NotSent);
+        }
+        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+        let ping = Message::Ping(corr.to_be_bytes().to_vec().into());
+        Self::await_reply(&self.out_raft, &self.pending_raft, corr, ping, budget)
+            .await
+            .map(|_| ())
+    }
+
+    /// Asks this peer for the role and health of its own replicas (#4888). On
+    /// the Raft lane, like [`replica_lineage`](Self::replica_lineage).
+    pub async fn replica_status(&self, budget: Duration) -> Result<PeerResult, PeerError> {
+        self.request_on(
+            &self.out_raft,
+            &self.pending_raft,
+            &self.raft_connected,
+            budget,
+            |corr| ClientFrame::ReplicaStatus { corr },
         )
         .await
     }

@@ -1830,6 +1830,7 @@ async fn handle_client_frame_body(
         ClientFrame::RaftReadIndex { .. } => "raft_read_index",
         ClientFrame::ReadModelPeer { .. } => "read_model_peer",
         ClientFrame::ReplicaLineage { .. } => "replica_lineage",
+        ClientFrame::ReplicaStatus { .. } => "replica_status",
         ClientFrame::LayoutGroup { .. } => "layout_group",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
@@ -3285,13 +3286,15 @@ async fn handle_client_frame_body(
         // each Raft core, bounded, which must not stall the reader loop.
         ClientFrame::ReplicaLineage { corr, seal } => {
             let server = server.clone();
-            let conn = conn.clone();
-            nano_server_raft::caller::spawn(async move {
-                conn.send(ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: Some(server.replica_lineage_report(seal).await),
-                });
+            spawn_partition_report(conn, corr, async move {
+                server.replica_lineage_report(seal).await
+            });
+        }
+        // The state of this node's own replicas (#4888): reads memory only.
+        ClientFrame::ReplicaStatus { corr } => {
+            let server = server.clone();
+            spawn_partition_report(conn, corr, async move {
+                serde_json::to_value(server.own_replica_status()).unwrap_or(Value::Null)
             });
         }
         ClientFrame::LayoutGroup { corr, rpc } => {
@@ -4329,6 +4332,22 @@ where
         let (status, body) = fut.await;
         deliver_committed_reply(&conn, corr, status, body, slice_cap).await;
     });
+}
+
+/// Answers a peer with a report that has an entry per partition, so it grows
+/// with the cluster. A message over the peer's limit would close the Raft lane
+/// it shares, so the report is sliced to the smallest limit a peer can have.
+fn spawn_partition_report<F>(conn: &Arc<Connection>, corr: u64, report: F)
+where
+    F: std::future::Future<Output = Value> + Send + 'static,
+{
+    let cap = nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES;
+    spawn_committed_reply(
+        conn,
+        corr,
+        Some(cap),
+        async move { (200, Some(report.await)) },
+    );
 }
 
 /// Sends a committed reply (see [`spawn_committed_reply`]); every frame,
@@ -5621,6 +5640,67 @@ mod registry_tests {
         };
         assert!(count > 4);
         assert_eq!(done, (200, Some(expected)));
+    }
+
+    /// #4888: a report with an entry per partition reaches a peer on the
+    /// smallest message limit. One frame over it closes the peer's Raft lane,
+    /// and the next report closes it again.
+    #[tokio::test]
+    async fn a_report_of_many_partitions_fits_the_smallest_peer_limit() {
+        const PARTITIONS: u64 = 4096;
+        let cap = nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES;
+        // A replica of every partition that leads only a few of them.
+        let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
+            node_id: 0,
+            peers: (0..64).map(|n| format!("http://n{n}")).collect(),
+            num_partitions: PARTITIONS,
+            replication_factor: 64,
+            observers: Vec::new(),
+        });
+        let journals = topology
+            .local_partitions()
+            .iter()
+            .map(|p| crate::Journal::in_memory_partition(*p))
+            .collect();
+        let server = crate::build_server_in_memory(journals, topology);
+        let registry = Registry::new();
+
+        for frame in [
+            ClientFrame::ReplicaStatus { corr: 9 },
+            ClientFrame::ReplicaLineage {
+                corr: 9,
+                seal: None,
+            },
+        ] {
+            let name = format!("{frame:?}");
+            let (conn, mut rx) = reply_test_connection(1);
+            handle_client_frame(&server, &registry, &conn, "w", frame, Channel::Cluster).await;
+            let mut slices = nano_falcon_protocol::reply_transfer::ReplyReassembly::new(usize::MAX);
+            let (status, body) = loop {
+                let frame = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let len = serde_json::to_string(&frame).unwrap().len();
+                assert!(len <= cap, "{name}: a {len}-byte frame, the limit is {cap}");
+                let ServerFrame::CommandResultSlice {
+                    corr,
+                    seq,
+                    bytes,
+                    last,
+                } = frame
+                else {
+                    panic!("{name}: the report is too small to test the limit");
+                };
+                assert_eq!(corr, 9);
+                if let Some(done) = slices.accept(corr, seq, &bytes, last).unwrap() {
+                    break done;
+                }
+            };
+            assert_eq!(status, 200);
+            let reported = body.unwrap()["partitions"].as_object().unwrap().len();
+            assert_eq!(reported as u64, PARTITIONS, "{name}");
+        }
     }
 
     fn test_connection(id: ConnId) -> Arc<Connection> {
