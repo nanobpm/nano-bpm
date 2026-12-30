@@ -13,7 +13,7 @@ use nano_falcon_protocol::LineageSeal;
 use serde::{Deserialize, Serialize};
 
 use crate::deepthi::DeepthiHandle;
-use crate::lineage_gate::{History, LineageVerdict, PeerLineage, decide};
+use crate::lineage_gate::{History, LineageVerdict, PeerLineage, decide, must_keep};
 use crate::raft::{HeldPartition, RaftPartition};
 use crate::self_promotion::{self, LocalKind, LocalLineage};
 use crate::{P0Hosting, RebuildEngineMode, ReplicationMode, ServerImpl};
@@ -46,6 +46,9 @@ pub(crate) struct LineageState {
     declined: Mutex<HashMap<u64, String>>,
     /// The epoch of the lineage this node follows, as its leader reported it.
     followed: Mutex<HashMap<u64, u64>>,
+    /// The epoch at which the lineage this node leads or follows last began
+    /// from nothing: no older copy is in it ([`must_keep`]).
+    origins: Mutex<HashMap<u64, u64>>,
     /// Promotions from their reservation until their lineage is durable.
     promotions: Mutex<HashMap<u64, Promotion>>,
     /// The epoch each led lineage is durably stamped with.
@@ -94,6 +97,10 @@ struct ReportedReplica {
     forming: bool,
     /// What it received, applied or not. Absent while it does not know.
     history: Option<History>,
+    /// The epoch at which its lineage last began from nothing (0: never, or
+    /// the peer predates the field).
+    #[serde(default)]
+    origin: u64,
 }
 
 /// The body of a `ReplicaLineage` answer. `partitions` is absent until the
@@ -167,6 +174,12 @@ impl LineageView {
         }
     }
 
+    /// The origin of the lineage of `p` that `node` reported.
+    fn origin(&self, node: u32, p: u64) -> Option<u64> {
+        let partitions = self.reports.get(&node)?.partitions.as_ref()?;
+        partitions.get(&p).map(|r| r.origin)
+    }
+
     /// Whether `node` may still be promoting itself for `p`.
     fn may_be_forming(&self, node: u32, p: u64) -> bool {
         match self.reports.get(&node) {
@@ -221,6 +234,7 @@ impl ServerImpl {
         locked(&l.held).clear();
         locked(&l.declined).clear();
         locked(&l.followed).clear();
+        locked(&l.origins).clear();
         locked(&l.promotions).clear();
         locked(&l.stamped).clear();
         locked(&l.read).clear();
@@ -442,6 +456,7 @@ impl ServerImpl {
                             .await
                             .ok()
                             .filter(|_| growing != Some(p)),
+                        origin: self.lineage_origin(p),
                     };
                     (p, replica)
                 });
@@ -682,7 +697,7 @@ impl ServerImpl {
         let reserved = self.reserved_handoff(p)?;
         let owned = self.engine.topology().is_local(p);
         let me = u64::from(self.engine.topology().node_id);
-        tokio::task::spawn_blocking(move || {
+        let (found, origin) = tokio::task::spawn_blocking(move || {
             let mut found = self_promotion::inspect(&dir, owned)?;
             if let Some(entry) = reserved
                 && found.kind != LocalKind::Forming
@@ -699,10 +714,42 @@ impl ServerImpl {
                     entry.incumbent_epoch()
                 };
             }
-            Ok(found)
+            let origin = self_promotion::origin(&dir)?;
+            Ok::<_, std::io::Error>((found, origin))
         })
         .await
-        .map_err(std::io::Error::other)?
+        .map_err(std::io::Error::other)??;
+        locked(&self.lineage.origins).insert(p, origin);
+        Ok(found)
+    }
+
+    fn lineage_origin(&self, p: u64) -> u64 {
+        locked(&self.lineage.origins).get(&p).copied().unwrap_or(0)
+    }
+
+    /// Before a receiver of `leader`'s lineage at `epoch` replaces this node's
+    /// copy of `p`: learns whether that lineage descends from the copy. A
+    /// leader that does not say is taken to have begun from nothing, so the
+    /// copy is kept.
+    pub(crate) async fn learn_origin(&self, p: u64, leader: u64, epoch: u64) {
+        let copy = self.stored_history(p);
+        if !self.lineage_gated() || copy.entries == 0 || copy.epoch > epoch {
+            return;
+        }
+        let Ok(node) = u32::try_from(leader) else {
+            return;
+        };
+        let origin = match self.ask_lineage(node, None).await {
+            LineageAnswer::Legacy => 0,
+            LineageAnswer::Report(report) => LineageView {
+                reports: HashMap::from([(node, report)]),
+                ..LineageView::default()
+            }
+            .origin(node, p)
+            .unwrap_or(epoch),
+            LineageAnswer::Unanswered | LineageAnswer::Unreachable => epoch,
+        };
+        locked(&self.lineage.origins).insert(p, origin);
     }
 
     /// Reads what the disk held of `p` before this process hosts its first
@@ -739,7 +786,8 @@ impl ServerImpl {
     }
 
     /// Before a receiver of the lineage at `epoch` replaces the retired member
-    /// of `p`: a copy on disk of a newer lineage is kept for the operator.
+    /// of `p`: a copy on disk of a newer lineage, or of one the followed
+    /// lineage does not descend from, is kept for the operator.
     /// `false`: it could not be read or kept, so nothing may replace it. The
     /// caller holds the rebuild lock.
     pub(crate) async fn keep_newer_copy(&self, p: u64, epoch: u64) -> bool {
@@ -765,12 +813,13 @@ impl ServerImpl {
         true
     }
 
-    /// This node's copy of `p`, when it is of a newer lineage than `epoch`.
+    /// This node's copy of `p`, when the lineage at `epoch` must not replace
+    /// it ([`must_keep`]).
     fn newer_copy(&self, p: u64, epoch: u64) -> Option<LocalLineage> {
         locked(&self.lineage.disk)
             .get(&p)
             .copied()
-            .filter(|l| l.history.entries > 0 && l.history.epoch > epoch)
+            .filter(|l| must_keep(l.history, epoch, self.lineage_origin(p)))
     }
 
     /// Before an adoption of the lineage at `epoch` is recorded, which makes
@@ -975,6 +1024,9 @@ impl ServerImpl {
             LineageVerdict::Yield(i) => match peer {
                 Some(PeerLineage::Leads(theirs)) => match self.lineage_peers(p).0.get(i).copied() {
                     Some(leader) => {
+                        if let Some(origin) = view.origin(leader, p) {
+                            locked(&self.lineage.origins).insert(p, origin);
+                        }
                         self.follow_live_leader(p, local, u64::from(leader), theirs)
                             .await;
                     }
@@ -1076,14 +1128,16 @@ impl ServerImpl {
     }
 
     /// Node `leader` leads `p`: joins it with an empty log. A local copy that
-    /// reaches further than the leader's is kept for the operator.
+    /// reaches further than the leader's, or that the leader's does not descend
+    /// from, is kept for the operator.
     ///
     /// An adoption of another lineage (a hand-off its incumbent did not
     /// survive) is replaced by this leader's first, durably: its pin would
     /// refuse the leader's replication, and its record would bring the pin
     /// back after a restart.
     async fn follow_live_leader(&self, p: u64, local: LocalLineage, leader: u64, theirs: History) {
-        let further = local.history > theirs && local.history.entries > 0;
+        let further = (local.history > theirs && local.history.entries > 0)
+            || must_keep(local.history, theirs.epoch, self.lineage_origin(p));
         let repin = self.is_adopted_receiver(p);
         if repin {
             if self.promotion_adoption_pending(p) {
@@ -1290,6 +1344,9 @@ impl ServerImpl {
             return;
         };
         locked(&self.lineage.followed).insert(p, theirs.epoch);
+        if let Some(origin) = u32::try_from(leader).ok().and_then(|n| view.origin(n, p)) {
+            locked(&self.lineage.origins).insert(p, origin);
+        }
         locked(&self.lineage.declined).remove(&p);
         locked(&self.lineage.promotions).remove(&p);
         // This node follows a newer lineage than the one it once led: it must
@@ -1705,6 +1762,11 @@ impl ServerImpl {
             .load(Ordering::SeqCst);
         #[cfg(not(test))]
         let injected = false;
+        // A promotion that carried nothing over begins the partition anew.
+        let origin = match self.carried_history(p) {
+            Some(from) if from.entries == 0 => epoch,
+            _ => self.lineage_origin(p),
+        };
         let committed = tokio::task::spawn_blocking(move || {
             if injected {
                 return Err(std::io::Error::other("injected commit failure"));
@@ -1712,6 +1774,7 @@ impl ServerImpl {
             if live.is_none() || crate::raft::durable_snapshot_index(&dir) < live {
                 return Ok(false);
             }
+            self_promotion::record_origin(&dir, origin)?;
             self_promotion::commit(&dir, epoch).map(|()| true)
         })
         .await
@@ -1728,6 +1791,7 @@ impl ServerImpl {
                 return false;
             }
         }
+        locked(&self.lineage.origins).insert(p, origin);
         let history = self.applied_history(p).unwrap_or_default();
         locked(&self.lineage.disk).insert(
             p,
@@ -1782,7 +1846,8 @@ impl ServerImpl {
         if !self.lineage_gated() || !part.has_durable_log() {
             return true;
         }
-        match self_promotion::stamp(&dir, epoch) {
+        let recorded = self_promotion::record_origin(&dir, self.lineage_origin(p));
+        match recorded.and_then(|()| self_promotion::stamp(&dir, epoch)) {
             Ok(()) => true,
             Err(e) => {
                 tracing::error!(

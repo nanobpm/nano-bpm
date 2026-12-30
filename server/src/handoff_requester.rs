@@ -264,6 +264,12 @@ impl ServerImpl {
         if expected.is_some() && self.raft.get(p).is_none() && !self.lineage_readable(p).await {
             return false;
         }
+        let followed = expected
+            .map(|(epoch, _)| epoch)
+            .or(handoff.map(|o| o.offered));
+        if let Some(epoch) = followed {
+            self.learn_origin(p, leader_node, epoch).await;
+        }
         if let Some((epoch, _)) = expected
             && !self.persist_adopted_lineage(p, epoch, leader_node)
         {
@@ -319,10 +325,8 @@ impl ServerImpl {
             );
             return false;
         };
-        // #4684: this node's own newer copy is never lost to the receiver.
-        let followed = expected
-            .map(|(epoch, _)| epoch)
-            .or(handoff.map(|o| o.offered));
+        // #4684: a copy the followed lineage does not hold is never lost to
+        // the receiver.
         if let Some(epoch) = followed
             && !self.keep_newer_copy(p, epoch).await
         {

@@ -31,6 +31,14 @@ pub struct History {
     pub entries: u64,
 }
 
+/// Whether a node that follows a lineage at `followed` must keep its own copy
+/// `local` for the operator: it is newer, or the lineage does not descend from
+/// it. `origin` is the epoch at which that lineage last began from nothing (0:
+/// it never did), so nothing older is in it.
+pub fn must_keep(local: History, followed: u64, origin: u64) -> bool {
+    local.entries > 0 && (local.epoch > followed || local.epoch < origin)
+}
+
 /// What one configured peer says about the partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerLineage {
@@ -115,6 +123,19 @@ mod tests {
             term,
             entries,
         }
+    }
+
+    #[test]
+    fn a_copy_is_kept_unless_the_followed_lineage_descends_from_it() {
+        // An ordinary failover carried the copy over.
+        assert!(!must_keep(h(0, 1, 9), 1, 0));
+        assert!(!must_keep(h(1, 1, 9), 2, 1));
+        // The lineage began from nothing, now or before a later failover.
+        assert!(must_keep(h(0, 1, 9), 1, 1));
+        assert!(must_keep(h(0, 1, 9), 3, 1));
+        // A newer copy, and nothing to keep.
+        assert!(must_keep(h(2, 1, 9), 1, 0));
+        assert!(!must_keep(h(0, 1, 0), 1, 1));
     }
 
     #[test]

@@ -111,6 +111,27 @@ pub fn stamp(dir: &Path, epoch: u64) -> Result<()> {
     write_atomic(&stamp_path(dir), &bytes)
 }
 
+/// `origin.json` inside a member directory: the epoch at which its lineage
+/// last began from nothing. It moves and goes with the log it describes.
+#[derive(Serialize, Deserialize)]
+struct Origin {
+    epoch: u64,
+}
+
+/// The epoch at which the lineage in `dir` last began from nothing; 0: never.
+pub fn origin(dir: &Path) -> Result<u64> {
+    Ok(read_json::<Origin>(&dir.join("origin.json"))?.map_or(0, |o| o.epoch))
+}
+
+/// Durably records [`origin`]. Write it before the stamp that commits `dir`.
+pub fn record_origin(dir: &Path, epoch: u64) -> Result<()> {
+    if origin(dir)? == epoch {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(&Origin { epoch }).map_err(Error::other)?;
+    write_atomic(&dir.join("origin.json"), &bytes)
+}
+
 /// Withdraws the stamp of a lineage a newer one replaced, so this node no
 /// longer resumes it after a restart.
 pub fn unstamp(dir: &Path) -> Result<()> {
@@ -388,6 +409,18 @@ mod tests {
         let found = inspect(&dir, true).unwrap();
         assert_eq!(found.kind, LocalKind::Forming);
         assert_eq!(found.history, history(2, 9));
+    }
+
+    #[test]
+    fn an_origin_stays_with_its_lineage() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = dir_with(root.path(), "log");
+        assert_eq!(origin(&dir).unwrap(), 0);
+        record_origin(&dir, 1).unwrap();
+        commit(&dir, 1).unwrap();
+        assert_eq!(origin(&dir).unwrap(), 1, "it survives the commit");
+        discard(&dir).unwrap();
+        assert_eq!(origin(&dir).unwrap(), 0, "the next lineage has its own");
     }
 
     /// #4773 review: a hand-off reserved at a higher epoch than it was
