@@ -17,36 +17,46 @@ fn fanout(signal_key: Option<u64>) -> SignalFanout {
     }
 }
 
-/// The ERROR events `f` logs on this thread, each as its rendered fields.
-pub(crate) fn errors_logged(f: impl FnOnce()) -> Vec<String> {
-    use tracing_subscriber::layer::SubscriberExt as _;
+/// Collects ERROR events, each as its rendered fields.
+#[derive(Clone, Default)]
+pub(crate) struct ErrorLog(Arc<std::sync::Mutex<Vec<String>>>);
 
-    #[derive(Clone, Default)]
-    struct Errors(Arc<std::sync::Mutex<Vec<String>>>);
-    struct Fields(String);
-    impl tracing::field::Visit for Fields {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0.push_str(&format!("{field}={value:?};"));
-        }
+impl ErrorLog {
+    pub(crate) fn dispatch(&self) -> tracing::Dispatch {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        tracing_subscriber::registry().with(self.clone()).into()
     }
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Errors {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if *event.metadata().level() == tracing::Level::ERROR {
-                let mut fields = Fields(String::new());
-                event.record(&mut fields);
-                self.0.lock().expect("errors").push(fields.0);
+
+    pub(crate) fn events(&self) -> Vec<String> {
+        self.0.lock().expect("errors").clone()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLog {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{field}={value:?};"));
             }
         }
+        if *event.metadata().level() == tracing::Level::ERROR {
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().expect("errors").push(fields.0);
+        }
     }
+}
 
-    let errors = Errors::default();
-    let subscriber = tracing_subscriber::registry().with(errors.clone());
-    tracing::subscriber::with_default(subscriber, f);
-    errors.0.lock().expect("errors").clone()
+/// The ERROR events `f` logs on this thread.
+fn errors_logged(f: impl FnOnce()) -> Vec<String> {
+    let log = ErrorLog::default();
+    tracing::dispatcher::with_default(&log.dispatch(), f);
+    log.events()
 }
 
 /// A late admission rejection was never proposed, so it is retryable (#4575).

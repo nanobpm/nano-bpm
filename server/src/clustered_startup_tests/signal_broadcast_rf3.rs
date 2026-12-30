@@ -565,33 +565,43 @@ async fn rf3_peer_continuation_retries_internally_once_accepted() {
     shutdown(nodes, handles).await;
 }
 
-/// #4797: a node left with an unknown partition whose outcome never comes
-/// (as after a lost peer reply) does not continue the broadcast, so it logs
-/// the signal and every partition that may lack it.
+/// #4797: a peer applies the first partition, but its reply is lost. The peer
+/// is done and the ingress may not send an unkeyed broadcast on, so nobody
+/// finishes it. The client is told the outcome is unknown, and the ingress
+/// logs the signal and every partition that may lack it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rf3_signal_broadcast_logs_what_it_gives_up_on() {
-    use crate::late_apply_tests::errors_logged;
+async fn rf3_signal_broadcast_logs_what_a_lost_peer_reply_leaves_undelivered() {
+    use tracing::instrument::WithSubscriber as _;
     let (n0, n1, n2, handles, probes) = boot().await;
     let nodes = [&n0, &n1, &n2];
+    // The ingress leads nothing, so it learns no key of its own.
+    super::rf3_transfer_leadership(nodes, 1, 2).await;
+    assert_eq!(leader_view(&n1, 0), Some(0), "node 0 leads partition 0");
 
-    let logged = errors_logged(|| {
-        n0.continue_peer_signal_broadcast(
-            SIGNAL.into(),
-            None,
-            None,
-            None,
-            KeyedApply {
-                failed: vec![0],
-                ..Default::default()
-            },
-        );
-    });
+    let (held, release) = hold_next_proposal(&n0);
+    let link = n1.peers.link(0).await.expect("node 1 reaches node 0");
+    let log = crate::late_apply_tests::ErrorLog::default();
+    let ingress = n1
+        .broadcast_signal_cluster(SIGNAL.into(), None, None)
+        .with_subscriber(log.dispatch());
+    let lose_reply = async {
+        held.await.expect("partition 0's proposal was held back");
+        link.retire_app_lane().await;
+        release.send(()).expect("the proposal is still held back");
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(REPLY_BOUND, async { tokio::join!(ingress, lose_reply) })
+            .await
+            .expect("the broadcast is answered");
+    assert!(matches!(outcome.reply(), SignalBroadcastReply::Unknown));
+
+    let logged = log.events();
     assert_eq!(logged.len(), 1, "{logged:?}");
     let signal = format!("signal_name={SIGNAL};");
     for part in [signal.as_str(), "unknown=[0];", "undelivered=[1, 2];"] {
         assert!(logged[0].contains(part), "{part} in {logged:?}");
     }
-    await_deliveries(&nodes, &probes, &[0, 0, 0]).await;
+    await_deliveries(&nodes, &probes, &[1, 0, 0]).await;
 
     shutdown(nodes, handles).await;
 }
