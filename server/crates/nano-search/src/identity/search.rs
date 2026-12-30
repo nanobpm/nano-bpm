@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     models,
-    query::{self, SortKey, SortVal},
+    query::{self, SortField, SortKey},
     types::Nullable,
 };
 
@@ -44,7 +44,7 @@ fn entity_page<'a, E, R>(
     key: impl Fn(&E) -> u64,
     keep: impl Fn(&E) -> bool,
     sort: &[SortKey],
-    project: impl Fn(&E, &str) -> SortVal,
+    sort_field: impl Fn(&str) -> SortField<E>,
     page: Option<&models::SearchQueryPageRequest>,
     shape: impl Fn(&E) -> R,
 ) -> Result<(Vec<R>, models::SearchQueryPageResponse), IdentityProblem>
@@ -52,9 +52,14 @@ where
     E: 'a,
 {
     let mut matched: Vec<&E> = rows.filter(|e| keep(e)).collect();
-    query::sort_items(&mut matched, sort, |e, f| project(e, f), |e| key(e));
+    query::sort_items(
+        &mut matched,
+        sort,
+        |e, f| sort_field(f).value(e),
+        |e| key(e),
+    );
     let sorted: Vec<(u64, &E)> = matched.into_iter().map(|e| (key(e), e)).collect();
-    let p = query::paginate_pinned(sorted, page, sort, "", |e, f| project(e, f))?;
+    let p = query::paginate_pinned(sorted, page, sort, "", sort_field)?;
     Ok((p.items.into_iter().map(shape).collect(), p.response))
 }
 
@@ -175,10 +180,6 @@ fn memberships_of(
     v
 }
 
-fn str_val(s: &str) -> SortVal {
-    SortVal::Str(s.to_string())
-}
-
 // ---- users ----
 
 /// An optional text the engine stores as `""` when unset, as the response
@@ -194,12 +195,12 @@ fn user_matches(u: &User, f: &models::UserFilterFields) -> bool {
         && query::match_string_opt(&f.email, stored_opt(&u.email))
 }
 
-fn user_sort(u: &User, field: &str) -> SortVal {
+fn user_sort_field(field: &str) -> SortField<User> {
     match field {
-        "username" => str_val(&u.username),
-        "name" => query::opt_str_sort_val(stored_opt(&u.name)),
-        "email" => query::opt_str_sort_val(stored_opt(&u.email)),
-        _ => SortVal::Null,
+        "username" => SortField::Text(|u| u.username.clone()),
+        "name" => SortField::OptText(|u| stored_opt(&u.name)),
+        "email" => SortField::OptText(|u| stored_opt(&u.email)),
+        _ => SortField::OptNum(|_| None),
     }
 }
 
@@ -231,7 +232,7 @@ fn users_where<'a>(
             })
         },
         &sort,
-        user_sort,
+        user_sort_field,
         q.and_then(|q| q.page.as_ref()),
         user_result,
     )?;
@@ -256,12 +257,12 @@ fn role_matches(r: &NamedEntity, f: &models::RoleFilterFields) -> bool {
     query::match_string(&f.role_id, &r.id) && query::match_string(&f.name, &r.name)
 }
 
-fn named_sort(id_field: &'static str) -> impl Fn(&NamedEntity, &str) -> SortVal {
-    move |e, field| match field {
-        "name" => str_val(&e.name),
-        "key" => SortVal::Num(i128::from(e.key)),
-        f if f == id_field => str_val(&e.id),
-        _ => SortVal::Null,
+fn named_sort_field(id_field: &'static str) -> impl Fn(&str) -> SortField<NamedEntity> {
+    move |field| match field {
+        "name" => SortField::Text(|e| e.name.clone()),
+        "key" => SortField::Num(|e| i128::from(e.key)),
+        f if f == id_field => SortField::Text(|e| e.id.clone()),
+        _ => SortField::OptNum(|_| None),
     }
 }
 
@@ -291,7 +292,7 @@ pub fn search_groups(
             )
         },
         &sort,
-        named_sort("groupId"),
+        named_sort_field("groupId"),
         q.and_then(|q| q.page.as_ref()),
         group_result,
     )?;
@@ -321,7 +322,7 @@ fn roles_where<'a>(
             })
         },
         &sort,
-        named_sort("roleId"),
+        named_sort_field("roleId"),
         q.and_then(|q| q.page.as_ref()),
         role_result,
     )
@@ -382,7 +383,7 @@ pub fn search_tenants(
             })
         },
         &sort,
-        named_sort("tenantId"),
+        named_sort_field("tenantId"),
         q.and_then(|q| q.page.as_ref()),
         tenant_result,
     )?;
@@ -398,13 +399,13 @@ fn rule_matches(r: &MappingRule, f: &models::MappingRuleFilterFields) -> bool {
         && query::match_string(&f.mapping_rule_id, &r.mapping_rule_id)
 }
 
-fn rule_sort(r: &MappingRule, field: &str) -> SortVal {
+fn rule_sort_field(field: &str) -> SortField<MappingRule> {
     match field {
-        "mappingRuleId" => str_val(&r.mapping_rule_id),
-        "claimName" => str_val(&r.claim_name),
-        "claimValue" => str_val(&r.claim_value),
-        "name" => str_val(&r.name),
-        _ => SortVal::Null,
+        "mappingRuleId" => SortField::Text(|r| r.mapping_rule_id.clone()),
+        "claimName" => SortField::Text(|r| r.claim_name.clone()),
+        "claimValue" => SortField::Text(|r| r.claim_value.clone()),
+        "name" => SortField::Text(|r| r.name.clone()),
+        _ => SortField::OptNum(|_| None),
     }
 }
 
@@ -439,7 +440,7 @@ fn rules_where<'a>(
             })
         },
         &sort,
-        rule_sort,
+        rule_sort_field,
         q.and_then(|q| q.page.as_ref()),
         mapping_rule_result,
     )
@@ -597,15 +598,14 @@ fn authorization_matches(a: &Authorization, f: &models::AuthorizationFilter) -> 
             .is_none_or(|ps| prop.is_some_and(|p| ps.iter().any(|i| i == p)))
 }
 
-fn authorization_sort(a: &Authorization, field: &str) -> SortVal {
-    let (rid, prop) = resource_fields(&a.resource);
+fn authorization_sort_field(field: &str) -> SortField<Authorization> {
     match field {
-        "ownerId" => str_val(&a.owner_id),
-        "ownerType" => str_val(a.owner_type.as_str()),
-        "resourceId" => query::opt_str_sort_val(rid),
-        "resourcePropertyName" => query::opt_str_sort_val(prop),
-        "resourceType" => str_val(a.resource_type.as_str()),
-        _ => SortVal::Null,
+        "ownerId" => SortField::Text(|a| a.owner_id.clone()),
+        "ownerType" => SortField::Text(|a| a.owner_type.as_str().to_string()),
+        "resourceId" => SortField::OptText(|a| resource_fields(&a.resource).0),
+        "resourcePropertyName" => SortField::OptText(|a| resource_fields(&a.resource).1),
+        "resourceType" => SortField::Text(|a| a.resource_type.as_str().to_string()),
+        _ => SortField::OptNum(|_| None),
     }
 }
 
@@ -630,7 +630,7 @@ pub fn authorizations_where<'a>(
         |a| a.key,
         |a| f.is_none_or(|f| authorization_matches(a, f)),
         &sort,
-        authorization_sort,
+        authorization_sort_field,
         q.and_then(|q| q.page.as_ref()),
         authorization_result,
     )

@@ -57,7 +57,7 @@ pub fn search_process_instances_visible<S: ReadSource + ?Sized>(
         body.and_then(|q| q.page.as_ref()),
         &sort,
         "processInstanceKey",
-        |inst, field| process_instance_sort_val(inst, field),
+        process_instance_sort_field,
     )?;
     // Build result models only for the returned page, never the whole
     // (potentially very large) matched set. One memoised root resolver spans
@@ -224,34 +224,43 @@ pub fn process_instance_rows_page<S: ReadSource + ?Sized>(
 }
 
 /// The `searchProcessInstances` sort projection: every spec sort field.
+pub fn process_instance_sort_field(field: &str) -> query::SortField<readstore::ProcessInstanceRow> {
+    match field {
+        "processDefinitionId" => query::SortField::Text(|inst| inst.process_definition_id.clone()),
+        "processDefinitionKey" => query::SortField::Key(|inst| &inst.process_definition_key),
+        "state" => {
+            query::SortField::Text(|inst| process_instance_state_enum(inst.state).to_string())
+        }
+        "businessId" => query::SortField::OptText(|inst| inst.business_id.as_deref()),
+        "startDate" => query::SortField::Num(|inst| inst.start_date_ms as i128),
+        "suspendedDate" => {
+            query::SortField::OptNum(|inst| inst.suspended_date_ms.map(|ms| ms as i128))
+        }
+        "endDate" => query::SortField::OptNum(|inst| inst.end_date_ms.map(|ms| ms as i128)),
+        "hasIncident" => query::SortField::Num(|inst| i128::from(inst.has_incident)),
+        "parentProcessInstanceKey" => {
+            query::SortField::OptNum(|inst| inst.parent_process_instance_key.map(|k| k as i128))
+        }
+        "parentElementInstanceKey" => {
+            query::SortField::OptNum(|inst| inst.parent_element_instance_key.map(|k| k as i128))
+        }
+        "processDefinitionVersion" => query::SortField::Num(|inst| i128::from(inst.version)),
+        // Constant in Nano: the result always projects these as null
+        // (`process_instance_result`), so every row ties and the
+        // entity-key tiebreak orders them.
+        "processDefinitionName" | "processDefinitionVersionTag" => query::SortField::Num(|_| 0),
+        "processInstanceKey" => query::SortField::Num(|inst| inst.key as i128),
+        "tenantId" => query::SortField::Text(|_| "<default>".to_string()),
+        _ => query::SortField::Num(|inst| inst.key as i128),
+    }
+}
+
+/// The value of `inst` on `field` (see [`process_instance_sort_field`]).
 pub fn process_instance_sort_val(
     inst: &readstore::ProcessInstanceRow,
     field: &str,
 ) -> query::SortVal {
-    match field {
-        "processDefinitionId" => query::SortVal::Str(inst.process_definition_id.clone()),
-        "processDefinitionKey" => query::key_sort_val(&inst.process_definition_key),
-        "state" => query::SortVal::Str(process_instance_state_enum(inst.state).to_string()),
-        "businessId" => query::opt_str_sort_val(inst.business_id.as_deref()),
-        "startDate" => query::SortVal::Num(inst.start_date_ms as i128),
-        "suspendedDate" => query::opt_num_sort_val(inst.suspended_date_ms.map(|ms| ms as i128)),
-        "endDate" => query::opt_num_sort_val(inst.end_date_ms.map(|ms| ms as i128)),
-        "hasIncident" => query::SortVal::Num(i128::from(inst.has_incident)),
-        "parentProcessInstanceKey" => {
-            query::opt_num_sort_val(inst.parent_process_instance_key.map(|k| k as i128))
-        }
-        "parentElementInstanceKey" => {
-            query::opt_num_sort_val(inst.parent_element_instance_key.map(|k| k as i128))
-        }
-        "processDefinitionVersion" => query::SortVal::Num(i128::from(inst.version)),
-        // Constant in Nano: the result always projects these as null
-        // (`process_instance_result`), so every row ties and the
-        // entity-key tiebreak orders them.
-        "processDefinitionName" | "processDefinitionVersionTag" => query::SortVal::Num(0),
-        "processInstanceKey" => query::SortVal::Num(inst.key as i128),
-        "tenantId" => query::SortVal::Str("<default>".to_string()),
-        _ => query::SortVal::Num(inst.key as i128),
-    }
+    process_instance_sort_field(field).value(inst)
 }
 
 /// How a process-instance batch matcher treats the call-activity hierarchy
