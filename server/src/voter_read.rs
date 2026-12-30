@@ -74,6 +74,7 @@ struct Requirements {
     retention_off: bool,
     local_exporter: bool,
     on_disk: bool,
+    split_off: bool,
 }
 
 impl Requirements {
@@ -88,6 +89,11 @@ impl Requirements {
             "the local read model (NANOBPMN_READ_EXPORTER=sqlite)"
         } else if !self.on_disk {
             "a data directory (NANOBPMN_DATA_DIR): a store in memory cannot be copied between nodes"
+        } else if !self.split_off {
+            // Searches do not read the history files yet (#4594), and each
+            // node moves instances at its own pace: voters would answer the
+            // same search differently.
+            "separate history files to be off (NANOBPMN_HISTORY_SPLIT)"
         } else {
             return Ok(());
         };
@@ -429,6 +435,7 @@ impl VoterReads {
         let db = resolve_data_paths().1;
         let requirements = Requirements {
             on_disk: db.is_some(),
+            split_off: !nano_server_storage::split_history::enabled(),
             quorum: raft_enabled() && replication_mode_from_env() == ReplicationMode::Quorum,
             every_node_holds_every_partition: topology.replication_factor >= topology.num_nodes(),
             retention_off: retention_from_env(0) == RetentionCfg::Off,
@@ -1033,13 +1040,14 @@ mod tests {
     }
 
     #[test]
-    fn voters_needs_quorum_full_replication_no_retention_and_the_local_store() {
+    fn voters_needs_quorum_full_replication_no_retention_no_split_and_the_local_store() {
         let met = Requirements {
             quorum: true,
             every_node_holds_every_partition: true,
             retention_off: true,
             local_exporter: true,
             on_disk: true,
+            split_off: true,
         };
         assert_eq!(met.check(), Ok(()));
         for unmet in [
@@ -1061,6 +1069,10 @@ mod tests {
             },
             Requirements {
                 on_disk: false,
+                ..met
+            },
+            Requirements {
+                split_off: false,
                 ..met
             },
         ] {

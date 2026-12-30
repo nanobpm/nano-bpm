@@ -251,6 +251,9 @@ pub fn is_bookkeeping_table(name: &str) -> bool {
         // #4467: the terminal-archive capture queue is per-store progress,
         // not projected history.
         || name == "terminal_capture"
+        // The ownership record of the history split (ADR 0075): where a row
+        // is, never what it says.
+        || name.starts_with("split_")
         // #4207: which take came last and which tokens are parked at a join is
         // per-store tracking, dropped or re-keyed by a gap or a reseed.
         || name == "join_last_take"
@@ -571,16 +574,21 @@ impl RowSum {
             sum: self.sum.wrapping_add(other.sum),
         }
     }
+
+    /// Takes out rows that were added before.
+    pub(crate) fn without(self, other: Self) -> Self {
+        Self {
+            count: self.count.wrapping_sub(other.count),
+            sum: self.sum.wrapping_sub(other.sum),
+        }
+    }
 }
 
 /// What only the history tracker needs.
 #[cfg(feature = "native")]
 impl RowSum {
     pub(crate) fn remove(self, row: u128) -> Self {
-        Self {
-            count: self.count.wrapping_sub(1),
-            sum: self.sum.wrapping_sub(row),
-        }
+        self.without(Self { count: 1, sum: row })
     }
 
     pub(crate) fn to_bytes(self) -> Vec<u8> {
@@ -674,26 +682,54 @@ impl PlannedTable<'_> {
         plan: &DigestPlan,
         excluded: Option<&HashSet<i64>>,
     ) -> rusqlite::Result<RowSum> {
-        let width = self.columns.len();
         let mut sum = RowSum::default();
         for source in &self.sources {
-            let select = self.select_list(plan, &stored_columns(conn, source)?);
-            let instance = instance_column(source).map_or("NULL".into(), quote);
             let counted = excluded
                 .and_then(|_| node_local_from(source))
                 .map_or(String::new(), |(c, from)| {
-                    format!(" WHERE {} < {from}", quote(c))
+                    format!("WHERE {} < {from}", quote(c))
                 });
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {select}, {instance} FROM {}{counted}",
-                quote(source)
-            ))?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let instance = row.get_ref(width)?;
-                if !excluded.is_some_and(|e| is_excluded(instance, e)) {
-                    sum = sum.add(hash_row((0..width).map(|i| row.get_ref(i)))?);
-                }
+            sum = sum.merge(self.sum_where(conn, plan, source, &counted, &[], excluded)?);
+        }
+        Ok(sum)
+    }
+
+    /// Whether rows of the stored table `source` belong to this table.
+    pub(crate) fn covers(&self, source: &str) -> bool {
+        self.name == source || MERGED_TABLES.contains(&(self.name, source))
+    }
+
+    /// Sums the rows of the stored table `source` that match `filter` (a
+    /// `WHERE` clause or nothing), as [`Self::sum`] does.
+    pub(crate) fn sum_where(
+        &self,
+        conn: &Connection,
+        plan: &DigestPlan,
+        source: &str,
+        filter: &str,
+        params: &[i64],
+        excluded: Option<&HashSet<i64>>,
+    ) -> rusqlite::Result<RowSum> {
+        let stored = stored_columns(conn, source)?;
+        // SQLite would read a quoted unknown name as a string literal.
+        if let Some(missing) = self.columns.iter().find(|c| !stored.contains(*c)) {
+            return Err(rusqlite::Error::InvalidColumnName(format!(
+                "{source}.{missing}"
+            )));
+        }
+        let width = self.columns.len();
+        let select = self.select_list(plan, &stored);
+        let instance = instance_column(source).map_or("NULL".into(), quote);
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {select}, {instance} FROM {} {filter}",
+            quote(source)
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+        let mut sum = RowSum::default();
+        while let Some(row) = rows.next()? {
+            let instance = row.get_ref(width)?;
+            if !excluded.is_some_and(|e| is_excluded(instance, e)) {
+                sum = sum.add(hash_row((0..width).map(|i| row.get_ref(i)))?);
             }
         }
         Ok(sum)
@@ -763,26 +799,49 @@ pub fn interruptible<T>(
     stop: impl Fn() -> Option<String> + Send + 'static,
     work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
 ) -> Result<T, String> {
-    let stopped = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
-    let flag = std::sync::Arc::clone(&stopped);
-    conn.progress_handler(
-        STOP_CHECK_STEPS,
-        Some(move || match stop() {
-            Some(why) => {
-                *flag.lock().unwrap_or_else(|p| p.into_inner()) = Some(why);
-                true
-            }
-            None => false,
-        }),
-    )
-    .map_err(|e| e.to_string())?;
-    let result = work(conn);
-    let cleared = conn.progress_handler(0, None::<fn() -> bool>);
+    interruptible_all(conn, &mut [], stop, |conn, _| work(conn))
+}
+
+/// [`interruptible`] for work that also scans `others`: `stop` interrupts it
+/// whichever connection it is reading.
+pub fn interruptible_all<T, E: std::fmt::Display>(
+    conn: &mut Connection,
+    others: &mut [&mut Connection],
+    stop: impl Fn() -> Option<String> + Send + 'static,
+    work: impl FnOnce(&Connection, &[&Connection]) -> Result<T, E>,
+) -> Result<T, String> {
+    use std::sync::{Arc, Mutex};
+    let stopped = Arc::new(Mutex::new(None::<String>));
+    let stop = Arc::new(Mutex::new(stop));
+    let watched = std::iter::once(&mut *conn)
+        .chain(others.iter_mut().map(|c| &mut **c))
+        .try_for_each(|c| {
+            let (flag, stop) = (Arc::clone(&stopped), Arc::clone(&stop));
+            c.progress_handler(
+                STOP_CHECK_STEPS,
+                Some(
+                    move || match (*stop.lock().unwrap_or_else(|p| p.into_inner()))() {
+                        Some(why) => {
+                            *flag.lock().unwrap_or_else(|p| p.into_inner()) = Some(why);
+                            true
+                        }
+                        None => false,
+                    },
+                ),
+            )
+        });
+    let result = watched.map_err(|e| e.to_string()).and_then(|()| {
+        let others: Vec<&Connection> = others.iter().map(|c| &**c).collect();
+        work(conn, &others).map_err(|e| e.to_string())
+    });
+    let cleared = std::iter::once(conn)
+        .chain(others.iter_mut().map(|c| &mut **c))
+        .try_for_each(|c| c.progress_handler(0, None::<fn() -> bool>));
     if let Some(why) = stopped.lock().unwrap_or_else(|p| p.into_inner()).take() {
         return Err(why);
     }
     cleared.map_err(|e| e.to_string())?;
-    result.map_err(|e| e.to_string())
+    result
 }
 
 /// Digests the history on `conn` under `plan`, inside one read transaction
@@ -794,7 +853,7 @@ pub fn interruptible<T>(
 /// other users behind the scan.
 pub fn digest(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
     conn.execute_batch("BEGIN DEFERRED")?;
-    let result = digest_in_txn(conn, plan);
+    let result = digest_in_snapshot(conn, plan);
     let end = conn.execute_batch("COMMIT");
     let out = result?;
     end?;
@@ -805,14 +864,20 @@ pub fn digest(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryD
 /// caller already holds (a pinned snapshot, as a base copy holds at its
 /// barrier), so the digest describes exactly that snapshot.
 pub fn digest_in_snapshot(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
-    digest_in_txn(conn, plan)
+    digest_with(conn, plan, &mut |_| Ok(RowSum::default()))
 }
 
-fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
+/// [`digest_in_snapshot`], with the rows `elsewhere` reports for each logical
+/// table added to those on `conn`. A row counts the same wherever it is.
+pub(crate) fn digest_with(
+    conn: &Connection,
+    plan: &DigestPlan,
+    elsewhere: &mut dyn FnMut(&PlannedTable<'_>) -> rusqlite::Result<RowSum>,
+) -> rusqlite::Result<HistoryDigest> {
     let exported_position = meta_value(conn, "exported_position")?.unwrap_or(0);
     let mut tables = Vec::with_capacity(plan.tables.len());
     for t in planned_tables(conn, plan)? {
-        let rows = t.sum(conn, plan, None)?;
+        let rows = t.sum(conn, plan, None)?.merge(elsewhere(&t)?);
         tables.push(finish_table(t.name, t.columns, rows));
     }
     Ok(HistoryDigest {

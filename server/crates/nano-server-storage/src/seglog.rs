@@ -5818,6 +5818,10 @@ pub fn catch_up_shard(
     reseed_state: Option<&nanobpmn_engine_core::State>,
     route: TailRoute,
 ) -> rusqlite::Result<Vec<Event>> {
+    prepare_split_catch_up(shard, floor, floor.saturating_add(surviving.len() as u64))?;
+    if shard.split_rebuilding()? {
+        return rebuild_split_shard(shard, floor, surviving, reseed_state, route);
+    }
     let mut redeliver = Vec::new();
     let exported = shard.exported_position() as u64;
     match plan_catch_up(exported, floor, surviving.len() as u64) {
@@ -6316,6 +6320,7 @@ pub fn restore_pending_reseeds_before_tail(
         return restore_pending_phase_for_redelivery(shard, dir, partition, floor, surviving);
     }
     let end = floor.saturating_add(surviving.len() as u64);
+    prepare_split_catch_up(shard, floor, end).map_err(io::Error::other)?;
     let pending = pending_reseed_entries(dir, partition)?;
     // #4534 review: a shard that was reset replays the events after the first
     // fence at or above the floor (all of them when it needs no such fence),
@@ -6654,6 +6659,101 @@ fn mark_undated_replay(
         shard.set_history_incomplete(true)?;
     }
     Ok(())
+}
+
+/// Readies a shard whose completed instances live in history files (ADR 0075)
+/// for catch-up. One that must be rebuilt is wiped, which first hands over
+/// what the log cannot bring back, and starts at the journal floor.
+/// Idempotent: an interrupted rebuild starts over, and one that this boot
+/// already started goes on. A no-op without the split.
+fn prepare_split_catch_up(
+    shard: &crate::readstore::ReadStore,
+    floor: u64,
+    end: u64,
+) -> rusqlite::Result<()> {
+    if !shard.is_split() {
+        return Ok(());
+    }
+    shard.set_split_log_range(crate::split_history::LogRange { floor, end });
+    let exported = shard.exported_position() as u64;
+    let rebuilding = shard.split_rebuilding()?;
+    if (floor..=end).contains(&exported) && (!rebuilding || shard.split_replaying()) {
+        return Ok(());
+    }
+    tracing::warn!(
+        exported,
+        floor,
+        end,
+        "rebuilding the read model from the journal; its history files are kept"
+    );
+    if exported > 0 || !rebuilding {
+        shard.reset()?;
+    }
+    shard.begin_split_rebuild()?;
+    if floor > 0 {
+        shard.disable_correlation_gc()?;
+        shard.advance_exported(floor as usize)?;
+    }
+    Ok(())
+}
+
+/// Ends the rebuild [`prepare_split_catch_up`] started: replays the journal,
+/// then takes from the engine `state` what started before the floor. A tail
+/// that [`route_tail`] leaves to the exporter is returned instead, and the end
+/// of the rebuild waits for its delivery (`boot_redelivered`).
+fn rebuild_split_shard(
+    shard: &crate::readstore::ReadStore,
+    floor: u64,
+    surviving: &[&Event],
+    state: Option<&nanobpmn_engine_core::State>,
+    route: TailRoute,
+) -> rusqlite::Result<Vec<Event>> {
+    if floor > 0 && state.is_none() && !read_model_lossy_rebuild_enabled() {
+        return Err(nanobpmn_read_model::history::HistoryError::Blocked(format!(
+            "the journal starts at event {floor} and there is no engine snapshot to rebuild \
+             the read model from"
+        ))
+        .into());
+    }
+    let done = (shard.exported_position() as u64).saturating_sub(floor) as usize;
+    let rest = surviving.get(done..).unwrap_or(&[]);
+    // As in `reseed_from_engine_state`: the wipe took the recorded phase. It
+    // comes first, because it may hold the tail. A phase change in the tail
+    // supersedes it: the gate takes the phase from there.
+    if let Some(state) = state
+        && !rest
+            .iter()
+            .any(|e| matches!(e, Event::ExportingPhaseSet { .. }))
+    {
+        let phase = state.exporting_phase;
+        shard.record_exporting_state(
+            phase,
+            nanobpmn_engine_core::next_exporting_hold(phase, None, floor),
+            state.exporting_revision,
+        )?;
+    }
+    // The tail may name a definition deployed below the floor.
+    if let Some(state) = state {
+        shard.seed_definitions_from_engine_state(state)?;
+    }
+    let end = crate::split_history::ReplayEnd {
+        state: state.cloned(),
+        completed: surviving
+            .iter()
+            .filter_map(|e| e.terminal_instance_key())
+            .collect(),
+    };
+    let routed = if rest.is_empty() {
+        Vec::new()
+    } else {
+        route_tail(shard, rest, route)?
+    };
+    if routed.is_empty() {
+        shard.end_split_replay(&end)?;
+    } else {
+        shard.defer_split_replay_end(end)?;
+    }
+    Ok(routed)
 }
 
 /// Resets a shard and rebuilds it from just the surviving tail. Because
@@ -16585,6 +16685,130 @@ pub(crate) mod tests {
         );
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The rebuild of a split read model goes through the same gate: what
+    /// follows a hard pause is delivered by the exporter, and only then does
+    /// the rebuild end.
+    #[test]
+    fn a_split_rebuild_leaves_a_phase_gated_tail_to_the_exporter() {
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let dir = temp_dir("split-rebuild-gated");
+        fs::create_dir_all(&dir).expect("temp dir");
+        let pause = Event::ExportingPhaseSet {
+            phase: nanobpmn_engine_core::ExportingPhase::Paused,
+            revision: 1,
+        };
+        let events = [pi_created(7), pause, pi_created(8)];
+        let surviving: Vec<&Event> = events.iter().collect();
+        let store = ReadStore::open_split(
+            &dir.join("read-model.sqlite"),
+            crate::split_history::SplitConfig::default(),
+            crate::split_history::LogRange {
+                floor: 0,
+                end: events.len() as u64,
+            },
+            0,
+            Box::new(|| None),
+        )
+        .expect("open");
+        // The hot store ran ahead of the journal: it must be rebuilt.
+        store.advance_exported(9).expect("advance");
+        let tail = catch_up_shard(&store, 0, &surviving, None, TailRoute::Local).expect("catch up");
+        assert_eq!(tail.len(), 3, "the gated tail goes to the exporter");
+        assert_eq!(store.exported_position(), 0);
+        assert!(store.split_rebuilding().expect("state"));
+        store
+            .export(&tail.iter().collect::<Vec<_>>())
+            .expect("deliver");
+        assert!(store.split_rebuilding().expect("state"));
+        ProjectionSink::boot_redelivered(&store);
+        assert!(!store.split_rebuilding().expect("state"));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A tail that migrates an instance to a definition deployed below the
+    /// floor, live or deleted since, replays: the definition comes first.
+    #[test]
+    fn a_split_rebuild_restores_definitions_before_the_tail() {
+        use crate::readstore::ReadStore;
+
+        for delete in [false, true] {
+            let dir = temp_dir("split-rebuild-definitions");
+            fs::create_dir_all(&dir).expect("temp dir");
+            let process = ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap();
+            let deploy = Event::ProcessDeployed {
+                deployment_key: 1,
+                process_definition_key: 42,
+                version: 3,
+                process,
+            };
+            let mut tail = vec![
+                pi_created(7),
+                Event::ProcessInstanceMigrated {
+                    instance_key: 7,
+                    target_process_id: "p".to_string(),
+                    target_process_definition_key: 42,
+                    element_mappings: Vec::new(),
+                    migrated_flow_scopes: Vec::new(),
+                    subscriptions: Vec::new(),
+                    child_instances: Vec::new(),
+                    join_scoped: true,
+                    compensation_subscriptions: Vec::new(),
+                    compensation_migrated: true,
+                },
+                Event::ProcessInstanceCompleted { instance_key: 7 },
+            ];
+            if delete {
+                tail.push(Event::ResourceDeleted {
+                    resource_key: 42,
+                    kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+                    delete_history: false,
+                });
+            }
+            let engine =
+                Engine::replay(std::iter::once(deploy.clone()).chain(tail.iter().cloned()));
+            let surviving: Vec<&Event> = tail.iter().collect();
+            let path = dir.join("read-model.sqlite");
+            let open = |floor: u64, end: u64| {
+                ReadStore::open_split(
+                    &path,
+                    crate::split_history::SplitConfig::default(),
+                    crate::split_history::LogRange { floor, end },
+                    0,
+                    Box::new(|| None),
+                )
+                .expect("open")
+            };
+            // The deployment is compacted, then the hot store is lost.
+            let store = open(0, 1);
+            catch_up_shard(&store, 0, &[&deploy], None, TailRoute::Local).expect("first boot");
+            store.refresh_split_log_bound().expect("mirror");
+            drop(store);
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = fs::remove_file(dir.join(format!("read-model.sqlite{suffix}")));
+            }
+            let store = open(1, 1 + tail.len() as u64);
+            catch_up_shard(
+                &store,
+                1,
+                &surviving,
+                Some(engine.state()),
+                TailRoute::Local,
+            )
+            .expect("catch up");
+            assert!(!store.split_rebuilding().expect("state"));
+            assert_eq!(store.process_definition_by_key(42).is_none(), delete);
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// #2634: the legacy-journal boot path routes the tail identically.

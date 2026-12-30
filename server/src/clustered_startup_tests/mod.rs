@@ -20615,7 +20615,29 @@ async fn rf3_transfer_leadership_polling(
             .iter()
             .all(|m| m.as_ref().and_then(|m| m.current_leader) == Some(to as u64))
         {
-            return;
+            // The views alone do not prove a settled leader (#4766): an
+            // election triggered from a stale view may still be queued in the
+            // target's core, and running it deposes the target. The core
+            // handles its queue in order and only this loop adds elections,
+            // so its answer comes after the last of them.
+            let part = nodes[to].raft_registry().get(p).expect("target hosts it");
+            let led_term = part.raft.with_raft_state(|s| {
+                (s.server_state == openraft::ServerState::Leader)
+                    .then(|| s.vote_ref().leader_id().term)
+            });
+            let led_term = tokio::time::timeout_at(deadline.into(), led_term)
+                .await
+                .expect("the target's core answers before the deadline")
+                .expect("the target's core is running");
+            if led_term.is_some()
+                && views
+                    .iter()
+                    .all(|m| m.as_ref().map(|m| m.current_term) == led_term)
+            {
+                return;
+            }
+            tokio::time::sleep(poll).await;
+            continue;
         }
         let max_peer_last_log = views
             .iter()

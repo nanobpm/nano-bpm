@@ -42,6 +42,7 @@ mod cold_jobs_tests;
 mod entry_instant;
 pub use entry_instant::has_undated_entry;
 mod export_window;
+pub mod history;
 #[cfg(test)]
 mod job_priority_tests;
 mod open_waits;
@@ -1507,6 +1508,11 @@ fn list_user_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 fn drop_all_user_tables(conn: &Connection) -> rusqlite::Result<()> {
     let mut drop_sql = String::new();
     for name in list_user_tables(conn)? {
+        // The split's ownership record outlives the read model: no log can
+        // rebuild it (ADR 0075).
+        if name.starts_with("split_") {
+            continue;
+        }
         drop_sql.push_str(&format!(
             "DROP TABLE IF EXISTS \"{}\";",
             name.replace('"', "\"\"")
@@ -1826,7 +1832,7 @@ fn read_correlation_gc_floors(
 /// batch, for [`archive_pending_correlations`] (#2147). Being TEMP, its
 /// writes join the projection transaction and roll back with it.
 const CORRELATION_PENDING_DDL: &str = "CREATE TEMP TABLE IF NOT EXISTS _correlation_pending( \
-     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, \
+     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, position INTEGER NOT NULL, \
      PRIMARY KEY (message_key, subscription_key))";
 
 /// Writes the correlation history rows projected since the last call through
@@ -2528,6 +2534,11 @@ fn without_column(cols: &str, name: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+/// `meta` key naming a store format an older build must not write to.
+const REQUIRED_FORMAT_KEY: &str = "required_format";
+/// The format of a hot store whose completed instances are in the history.
+const SPLIT_FORMAT: i64 = 2;
 
 /// The next `decision_instance_key` of the live `decision_instances` table
 /// (#3871): one past the largest key held. An SQL expression, so projection
@@ -3592,6 +3603,7 @@ fn rebuild_schema_queueing_retractions(
         if keep == RebuildKeep::ReseedState {
             stash_opening_business_ids(conn)?;
         }
+        history::hot::before_wipe(conn)?;
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         if keep == RebuildKeep::ReseedState {
@@ -3679,7 +3691,8 @@ fn rebuild_schema_queueing_retractions(
                 params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{k}"), k],
             )?;
         }
-        enqueue_archive_decision_retractions(conn, &pending_evaluations)
+        enqueue_archive_decision_retractions(conn, &pending_evaluations)?;
+        history::hot::after_wipe(conn)
     })();
     commit_or_rollback(conn, body)
 }
@@ -6845,7 +6858,7 @@ fn incident_kind_from(code: i64) -> IncidentKind {
 
 // --- denormalized read rows (carry everything a result projection needs) ---
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ProcessInstanceRow {
     pub key: Key,
     pub process_id: String,
@@ -7365,6 +7378,7 @@ pub struct VariableRow {
 /// A projected decision-instance record (one per evaluated decision in a
 /// `businessRuleTask`'s decision evaluation), materialized from
 /// [`Event::DecisionEvaluated`] for the DecisionInstance query API.
+#[derive(Debug)]
 pub struct DecisionInstanceRow {
     /// `<decisionEvaluationKey>-<index>`, the decision instance's unique id.
     pub eval_instance_key: String,
@@ -7506,9 +7520,7 @@ fn read_wal_truncate_bytes() -> u64 {
 /// This is the single canonical implementation of read-model space accounting.
 /// The `server` crate re-exports it as `crate::sqlite_space::page_stats` so its
 /// disk-relative retention / var-spill sizing reuse the exact same derivation
-/// (no drift surface). Native-only: it underpins the server-only pruning and
-/// disk-sizing methods below, none of which exist on the wasm (in-memory) build.
-#[cfg(feature = "native")]
+/// (no drift surface).
 pub fn page_stats(conn: &Connection) -> (u64, u64) {
     let page_count: i64 = conn
         .query_row("PRAGMA page_count", [], |r| r.get(0))
@@ -7640,7 +7652,6 @@ impl From<rusqlite::Error> for PruneError {
 
 /// Converts one SQLite cell into JSON for an archived record: integers and
 /// reals as numbers, text as a string, a blob as a lowercase hex string.
-#[cfg(feature = "native")]
 fn sql_cell_json(v: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
     use rusqlite::types::ValueRef;
     match v {
@@ -7701,14 +7712,51 @@ fn archive_line_for_instance(conn: &Connection, key: i64) -> rusqlite::Result<St
             }
         }
     }
-    Ok(serde_json::json!({
+    Ok(archive_record(key as Key, tables))
+}
+
+/// The archive line of one instance.
+fn archive_record(key: Key, tables: serde_json::Map<String, serde_json::Value>) -> String {
+    serde_json::json!({
         "format": ARCHIVE_RECORD_FORMAT,
         // SQLite stores keys as i64; a high-partition key (bit 63 set) reads
-        // back negative. Restore the public u64 identity.
-        "instanceKey": key as Key,
+        // back negative. The record carries the public u64 identity.
+        "instanceKey": key,
         "tables": tables,
     })
-    .to_string())
+    .to_string()
+}
+
+/// [`archive_line_for_instance`] for rows already read.
+fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
+    use history::Cell;
+    use rusqlite::types::ValueRef;
+    let mut tables = serde_json::Map::new();
+    for t in rows {
+        let name = if t.table == "jobs_cold" {
+            "jobs"
+        } else {
+            &t.table
+        };
+        let entry = tables
+            .entry(name)
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        for row in &t.rows {
+            let cells = row.iter().map(|c| {
+                sql_cell_json(match c {
+                    Cell::Null => ValueRef::Null,
+                    Cell::Int(v) => ValueRef::Integer(*v),
+                    Cell::Real(v) => ValueRef::Real(*v),
+                    Cell::Text(v) => ValueRef::Text(v.as_bytes()),
+                    Cell::Blob(v) => ValueRef::Blob(v),
+                })
+            });
+            if let Some(list) = entry.as_array_mut() {
+                list.push(t.columns.iter().cloned().zip(cells).collect());
+            }
+        }
+    }
+    archive_record(key, tables)
 }
 
 /// Streams the full records of `keys` to `hook` in sub-batches of at most
@@ -8534,6 +8582,8 @@ fn lock_counter_conn(
 pub struct CopyBarrier<'a> {
     _write: HeldGuard<'a, ()>,
     _gate: std::sync::RwLockWriteGuard<'a, ()>,
+    /// Released last, as it is taken first.
+    _mover: Option<std::sync::MutexGuard<'a, ()>>,
 }
 
 /// The guard of a try-lock, `None` when the lock is held. A poisoned lock is
@@ -8667,6 +8717,8 @@ pub struct ReadStore {
     /// path, so the field is inert there.
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     path: Option<PathBuf>,
+    /// The history side (ADR 0075), when the split is on.
+    split: Option<history::split::Split>,
     /// Path of the co-located **durable terminal-audit archive** (issue #831), or
     /// `None` for `:memory:` stores and for the archive store itself (which never
     /// nests an archive). Completed/terminal instances are copied here as they
@@ -8840,7 +8892,41 @@ impl ReadStore {
     /// with an additive migration (or cannot be read); a subsequent rebuild from
     /// the journal then repopulates it.
     pub fn open(path: Option<&Path>) -> rusqlite::Result<Self> {
-        Self::open_inner(path, true)
+        if let Some(p) = path
+            && p.exists()
+        {
+            // Opened without the split, a split store would show half of the
+            // instances and hand off nothing (ADR 0075, L5).
+            let conn = backend::open_connection(path)?;
+            if history::hot::is_split(&conn)? {
+                return Err(history::HistoryError::Blocked(format!(
+                    "{} was split into a hot and a history store; switch the split on again, \
+                     or rebuild the read model (see docs/history-retention.md)",
+                    p.display()
+                ))
+                .into());
+            }
+        }
+        // The hot store may be gone or replaced while its history is still
+        // there: a store without the split would silently ignore that.
+        if let Some(p) = path
+            && let Some(left) = history::sqlite::SqliteHistory::left_beside(p)?
+        {
+            return Err(history::HistoryError::Blocked(format!(
+                "{} holds history of the read model {}; switch the split on again, or remove \
+                 the history files to give that history up (see docs/history-retention.md)",
+                left.display(),
+                p.display()
+            ))
+            .into());
+        }
+        Self::open_inner(path, true, None)
+    }
+
+    /// Opens the hot store of a split: without the terminal archive, whose
+    /// place the history takes.
+    fn open_for_split(path: &Path, split: history::split::Split) -> rusqlite::Result<Self> {
+        Self::open_inner(Some(path), false, Some(split))
     }
 
     /// Co-located durable terminal-audit archive path for a read-model file:
@@ -8884,7 +8970,11 @@ impl ReadStore {
     /// co-located durable terminal-audit archive is opened once (creating/migrating
     /// its schema — it shares [`SCHEMA`], so it benefits from the same additive
     /// migrations and is never destructively wiped) and its path is retained.
-    fn open_inner(path: Option<&Path>, with_archive: bool) -> rusqlite::Result<Self> {
+    fn open_inner(
+        path: Option<&Path>,
+        with_archive: bool,
+        split: Option<history::split::Split>,
+    ) -> rusqlite::Result<Self> {
         let conn = backend::open_connection(path)?;
         if path.is_some() {
             backend::size_projection_cache(&conn)?;
@@ -8897,7 +8987,7 @@ impl ReadStore {
                 let ap = Self::terminal_archive_path(p);
                 // Open once to create/migrate the archive schema and prove it is
                 // writable, then drop the connection — capture/replay re-attach it.
-                Self::open_inner(Some(&ap), false)?;
+                Self::open_inner(Some(&ap), false, None)?;
                 Some(ap)
             }
             _ => None,
@@ -8912,6 +9002,7 @@ impl ReadStore {
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             total_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
+            split,
             archive_path,
             search_conn: HeldMutex::new("agent search connection", None),
             capture_conn: CaptureSlot(HeldMutex::new("terminal capture connection", None)),
@@ -9203,7 +9294,9 @@ impl ReadStore {
 
     fn ensure_schema(&self) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Self::ensure_schema_on(&conn, self.archive_path.as_deref())
+        Self::ensure_schema_guarded(&conn, self.archive_path.as_deref(), &|conn| {
+            Ok(self.check_schema_wipe(conn)?)
+        })
     }
 
     /// Brings the database at `conn` up to [`SCHEMA`] **non-destructively**
@@ -9221,7 +9314,13 @@ impl ReadStore {
     ///
     /// `archive` is the store's terminal archive, if it has one: the
     /// destructive fallback archives the queued captures into it first.
-    fn ensure_schema_on(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
+    ///
+    /// `may_wipe` can refuse that fallback, before anything is dropped.
+    fn ensure_schema_guarded(
+        conn: &Connection,
+        archive: Option<&Path>,
+        may_wipe: &dyn Fn(&Connection) -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<()> {
         let user_tables = list_user_tables(conn)?;
         if user_tables.is_empty() {
             create_fresh_schema(conn)?;
@@ -9306,6 +9405,7 @@ impl ReadStore {
                  version; rebuilding from scratch (live instances are recovered by the \
                  engine-snapshot reprojection, issue #732/#831)"
             );
+            may_wipe(conn)?;
             // #4534 review: completed instances may still be queued for the
             // archive, and the compacted journal cannot replay them. Old
             // tables that cannot supply them must not keep the store from
@@ -9561,6 +9661,24 @@ impl ReadStore {
         Ok(())
     }
 
+    /// Brings the schema of the file at `path` up to date before anything opens
+    /// it as a store. `may_wipe` can refuse the destructive fallback.
+    fn migrate_schema(
+        path: &Path,
+        archive: Option<&Path>,
+        may_wipe: &dyn Fn(&Connection) -> Result<(), history::HistoryError>,
+    ) -> Result<(), history::HistoryError> {
+        let conn = backend::open_connection(Some(path))?;
+        Ok(Self::ensure_schema_guarded(&conn, archive, &|conn| {
+            Ok(may_wipe(conn)?)
+        })?)
+    }
+
+    #[cfg(test)]
+    fn ensure_schema_on(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
+        Self::ensure_schema_guarded(conn, archive, &|_| Ok(()))
+    }
+
     /// How many journal events have already been durably projected. A boot
     /// catch-up replays only events at or after this offset.
     pub fn exported_position(&self) -> usize {
@@ -9588,13 +9706,14 @@ impl ReadStore {
     /// survive a power loss. The store commits without a sync
     /// (`synchronous=NORMAL`), because a rewound projection is rebuilt from the
     /// journal. Before the journal is compacted, use this position: the events
-    /// before it are gone afterwards (#4537).
+    /// before it are gone afterwards (#4537). When the history is in separate
+    /// files it is lower: capped by what those need after the loss of this
+    /// store (ADR 0075, H5).
     #[cfg(feature = "native")]
     pub fn sync_exported_position(&self) -> std::io::Result<usize> {
         // The position first: the sync covers every commit before it.
         let position = self.exported_position();
-        self.sync_commits()?;
-        Ok(position)
+        Ok(self.sync_releasable(position as u64)? as usize)
     }
 
     /// How far the journal may be compacted for this store's sake:
@@ -9612,11 +9731,23 @@ impl ReadStore {
                 Self::read_exporting_record(&conn).map_err(std::io::Error::other)?,
             )
         };
-        self.sync_commits()?;
+        let position = self.sync_releasable(position as u64)?;
         Ok(nanobpmn_engine_core::exporting_compaction_watermark(
-            position as u64,
+            position,
             record.hold,
         ))
+    }
+
+    /// Syncs the store, which has projected up to `position`, and returns how
+    /// much of the journal it can do without. An error if the history files'
+    /// share of that cannot be read.
+    #[cfg(feature = "native")]
+    fn sync_releasable(&self, position: u64) -> std::io::Result<u64> {
+        let bound = self.split_log_bound().map_err(|e| {
+            std::io::Error::other(format!("the history files' log bound cannot be read: {e}"))
+        })?;
+        self.sync_commits()?;
+        Ok(bound.map_or(position, |bound| position.min(bound)))
     }
 
     /// Makes every commit so far survive a power loss.
@@ -10036,6 +10167,7 @@ impl ReadStore {
         &self,
         replayed: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<()> {
+        self.drain_before_wipe()?;
         let retract = match &self.archive_path {
             Some(_) => created_instances(replayed),
             None => Vec::new(),
@@ -10107,6 +10239,7 @@ impl ReadStore {
     /// no journal replay re-derives them. Never use it before a replay from the
     /// journal start — see [`ReadStore::reset`].
     pub fn reset_for_reseed(&self) -> rusqlite::Result<()> {
+        self.drain_before_wipe()?;
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // #2147: archive every correlation history row first, so write-through
@@ -10391,6 +10524,7 @@ impl ReadStore {
                 archived,
                 enqueue,
                 now_ms,
+                self.split.as_ref(),
                 &mut commit,
             ),
         };
@@ -10469,6 +10603,7 @@ impl ReadStore {
     /// tree from the live store at its own log position (walking the archive
     /// too when `archived`) and, when `enqueue`, queues it in the
     /// archive-retraction outbox — inside the same transaction (#1948).
+    #[allow(clippy::too_many_arguments)]
     fn export_in(
         conn: &mut Connection,
         base_hint: Option<u64>,
@@ -10476,9 +10611,13 @@ impl ReadStore {
         archived: bool,
         enqueue: bool,
         now: u64,
+        split: Option<&history::split::Split>,
         commit_time: &mut std::time::Duration,
     ) -> rusqlite::Result<(Vec<Key>, i64)> {
         let tx = conn.transaction()?;
+        let mut split = split
+            .map(|s| history::projection::SplitBatch::begin(&tx, s))
+            .transpose()?;
         let mut terminal_keys = Vec::new();
         let mut inflight_delta: i64 = 0;
         // #1347: each event's durable identity is its absolute, 1-based journal
@@ -10522,6 +10661,15 @@ impl ReadStore {
         let instants = entry_instant::entry_instants(events, now);
         for (i, (&event, &now)) in events.iter().zip(&instants).enumerate() {
             let position = base.max(0) as u64 + i as u64 + 1;
+            if let Some(batch) = split.as_mut()
+                && batch.route(&tx, event, position, now)? == history::projection::Route::Skip
+            {
+                // The history has it. The audit trail is this store's own, and
+                // the engine may still hold the instance.
+                audit::project_audit(&tx, event, position, now)?;
+                terminal_keys.extend(event.terminal_instance_key());
+                continue;
+            }
             if (archived || enqueue)
                 && let Event::ProcessInstanceHistoryDeleted { instance_key } = event
             {
@@ -10577,6 +10725,9 @@ impl ReadStore {
             // gauge (#3708).
             let terminal = terminal_transition_key(&tx, event)?;
             let d = project(&tx, event, position, now)?;
+            if let Some(batch) = split.as_mut() {
+                batch.projected(&tx, event, position)?;
+            }
             inflight_delta += d;
             if let Some(k) = terminal {
                 terminal_keys.push(k);
@@ -10597,6 +10748,9 @@ impl ReadStore {
             _ => None,
         }) {
             entry_instant::advance_raft_cursor(&tx, index)?;
+        }
+        if let Some(batch) = split {
+            batch.finish(&tx, base.max(0) as u64 + events.len() as u64)?;
         }
         // #4331: the batch's projection time at the cursor it ends at, for a
         // standby tail. An overlap that moved no cursor keeps the first time.
@@ -11338,6 +11492,25 @@ impl ReadStore {
         Ok(())
     }
 
+    /// Projects only the definitions of [`ReadStore::seed_from_engine_state`].
+    /// For a rebuild that replays a tail before it seeds the rest: events copy
+    /// names from definitions deployed below the journal floor. Those the state
+    /// deleted come too; the seed of the rest removes them again.
+    pub fn seed_definitions_from_engine_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        project_engine_definitions(&tx, state)?;
+        // The tail may still migrate an instance to one it deletes later.
+        for deployed in state.deleted_resource_archive.processes.values() {
+            project_process_definition(&tx, state, deployed)?;
+        }
+        tx.commit()
+    }
+
     /// Reconciles this LIVE shard with an engine [`State`] adopted from a
     /// leader's Raft snapshot at runtime (#2589), WITHOUT resetting it and
     /// without moving `exported_position`. Unlike the destructive boot reseed
@@ -11414,6 +11587,13 @@ impl ReadStore {
         if FAIL_RECONCILE_AFTER_COUNT.with(|f| f.get()) {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        // What the history or a deletion already owns does not come back. A
+        // rebuild settles once, when it ends.
+        if let Some(split) = &self.split
+            && history::hot::control(&tx, "rebuilding")? == 0
+        {
+            history::recovery::settle_seeded(&tx, split)?;
+        }
         let after = count_active(&tx)?;
         tx.commit()?;
         // #2836: republish the scrape snapshot after the Active rows moved.
@@ -11444,24 +11624,34 @@ impl ReadStore {
     /// state. Hold it only to pin that state (open read transactions, record
     /// file lengths), never for the copy itself.
     pub fn copy_barrier(&self) -> CopyBarrier<'_> {
-        // Lock order: the prune gate, then the write lock (a prune chunk takes
-        // them in the same order).
+        // Lock order: the split's mover, the prune gate, then the write lock (a
+        // move and a prune chunk take them in the same order).
+        let mover = self
+            .split
+            .as_ref()
+            .map(|s| s.mover.lock().unwrap_or_else(|e| e.into_inner()));
         let gate = self.prune_gate.write().unwrap_or_else(|e| e.into_inner());
         let write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         CopyBarrier {
             _write: write,
             _gate: gate,
+            _mover: mover,
         }
     }
 
     /// [`Self::copy_barrier`] without waiting: `None` while one of the writers
     /// it stops is running.
     pub fn try_copy_barrier(&self) -> Option<CopyBarrier<'_>> {
+        let mover = match self.split.as_ref() {
+            Some(s) => Some(try_guard(s.mover.try_lock())?),
+            None => None,
+        };
         let gate = try_guard(self.prune_gate.try_write())?;
         let write = try_guard(self.write_lock.try_lock())?;
         Some(CopyBarrier {
             _write: write,
             _gate: gate,
+            _mover: mover,
         })
     }
 
@@ -12231,6 +12421,10 @@ impl ReadStore {
         if let Some(parent) = live {
             return Ok(parent.map(|p| p as Key));
         }
+        if self.is_split() {
+            let row = self.split_process_instance(key)?;
+            return Ok(row.and_then(|r| r.parent_process_instance_key));
+        }
         let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
             return Ok(None);
         };
@@ -12253,6 +12447,9 @@ impl ReadStore {
     ) -> rusqlite::Result<Option<ProcessInstanceRow>> {
         if let Some(row) = self.try_process_instance(key)? {
             return Ok(Some(row));
+        }
+        if self.is_split() {
+            return Ok(self.split_process_instance(key)?);
         }
         let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
             return Ok(None);
@@ -12284,6 +12481,9 @@ impl ReadStore {
         &self,
         pushdown: &RowPushdown,
     ) -> rusqlite::Result<Vec<ProcessInstanceRow>> {
+        if self.is_split() {
+            return Ok(self.split_process_instances(pushdown)?);
+        }
         let mut rows = self.process_instances_matching(pushdown);
         if pushdown.is_empty_result() {
             return Ok(rows);
@@ -13468,6 +13668,13 @@ impl ReadStore {
         // share a root-definition-keyed evaluation key, and each owning
         // instance must be deleted. Archived rows queued for retraction are
         // excluded per (instance, key), not per key alone.
+        if self.is_split() {
+            let mut rows = Vec::new();
+            let of = ("decision_evaluation_key", decision_evaluation_key);
+            self.split_decision_instances(Some(of), &mut |r| rows.push(r))?;
+            rows.sort_by_key(|r| r.idx);
+            return Ok(rows);
+        }
         let mut live =
             self.try_decision_instances_by_evaluation_key_live(decision_evaluation_key)?;
         let Some(archive) = self.archive_path.as_deref() else {
@@ -13537,6 +13744,9 @@ impl ReadStore {
         &self,
         visit: &mut dyn FnMut(DecisionInstanceRow),
     ) -> rusqlite::Result<()> {
+        if self.is_split() {
+            return Ok(self.split_decision_instances(None, visit)?);
+        }
         let mut live_pairs: std::collections::HashSet<(Key, Key)> =
             std::collections::HashSet::new();
         {
@@ -13595,6 +13805,14 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
+        if self.is_split() {
+            let mut keys = std::collections::BTreeSet::new();
+            let of = ("decision_requirements_key", decision_requirements_key);
+            self.split_decision_instances(Some(of), &mut |r| {
+                keys.insert(r.decision_evaluation_key);
+            })?;
+            return Ok(keys.into_iter().collect());
+        }
         let mut keys: std::collections::BTreeSet<Key> = self
             .try_decision_evaluation_keys_by_requirements_live(decision_requirements_key)?
             .into_iter()
@@ -16864,59 +17082,18 @@ fn project_engine_state(
     // [`stash_opening_business_ids`]); empty outside a reseed.
     tx.execute_batch(OPENING_BUSINESS_ID_STASH)?;
     project_engine_state_rows(tx, state, now_ms)?;
+    if history::hot::is_split(tx)? {
+        history::hot::adopt_rows(tx)?;
+    }
     tx.execute_batch("DROP TABLE main.reseed_business_ids")
 }
 
-fn project_engine_state_rows(
+/// Projects every definition the engine `state` holds: processes, decision
+/// requirements, decisions, forms and resources. Idempotent.
+fn project_engine_definitions(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
-    now_ms: u64,
 ) -> rusqlite::Result<()> {
-    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
-    //    reseed cannot resurrect a version the engine already deleted.
-    insert_deletion_tombstones(tx, state.deleted_resources.keys().copied())?;
-    // 0a) Tokens parked at a join (#4207).
-    reconcile_join_waiting_flows(tx, state)?;
-    // 0b) A marker-published unit still staging (#2423): its records project
-    //     on the commit marker the journal tail may still carry. The snapshot's
-    //     buffer is the whole unit, so it REPLACES any rows this store already
-    //     staged from earlier batches: keeping them would collide with the
-    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
-    //     earlier batches twice. Cleared even when not marked, so stale rows
-    //     never survive a reseed.
-    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
-    if state.staged_deployment_install_marked {
-        stage_install_records(
-            tx,
-            state.staged_deployment_install_unit,
-            state.staged_deployment_install_seq,
-            &state.staged_deployment_install,
-        )?;
-    }
-    // 0c) Staged signal recipient outputs (#3611), likewise replaced by the
-    //     snapshot's buffers: they project on a commit the tail may carry.
-    tx.cexecute("DELETE FROM staged_signal_output", [])?;
-    tx.cexecute("DELETE FROM staged_signal_generation", [])?;
-    // The snapshot fence (#3611 review): the adopted state reflects every
-    // event at or below the cursor, so a replay of any staged-output event
-    // there (of any generation, any subscription) is stale. A boot reseed
-    // plants its cursor afterwards and raises the fence with it
-    // ([`stamp_staged_signal_fence_to_cursor`]).
-    stamp_staged_signal_fence_to_cursor(tx)?;
-    for (subscription, staged) in &state.staged_signal_outputs {
-        stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
-        // The snapshot replay floor: the buffer above already holds chunks
-        // [0, chunks), so an overlapping replay of any of them is rejected.
-        tx.cexecute(
-            "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
-             VALUES (?1, ?2, 0, ?3)",
-            params![
-                *subscription as i64,
-                staged.signal_key as i64,
-                i64::try_from(staged.chunks).unwrap_or(i64::MAX)
-            ],
-        )?;
-    }
     // 1) Process definitions + their element metadata.
     project_process_definitions(tx, state)?;
 
@@ -17010,6 +17187,61 @@ fn project_engine_state_rows(
             ],
         )?;
     }
+    Ok(())
+}
+
+fn project_engine_state_rows(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
+    //    reseed cannot resurrect a version the engine already deleted.
+    insert_deletion_tombstones(tx, state.deleted_resources.keys().copied())?;
+    // 0a) Tokens parked at a join (#4207).
+    reconcile_join_waiting_flows(tx, state)?;
+    // 0b) A marker-published unit still staging (#2423): its records project
+    //     on the commit marker the journal tail may still carry. The snapshot's
+    //     buffer is the whole unit, so it REPLACES any rows this store already
+    //     staged from earlier batches: keeping them would collide with the
+    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
+    //     earlier batches twice. Cleared even when not marked, so stale rows
+    //     never survive a reseed.
+    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
+    if state.staged_deployment_install_marked {
+        stage_install_records(
+            tx,
+            state.staged_deployment_install_unit,
+            state.staged_deployment_install_seq,
+            &state.staged_deployment_install,
+        )?;
+    }
+    // 0c) Staged signal recipient outputs (#3611), likewise replaced by the
+    //     snapshot's buffers: they project on a commit the tail may carry.
+    tx.cexecute("DELETE FROM staged_signal_output", [])?;
+    tx.cexecute("DELETE FROM staged_signal_generation", [])?;
+    // The snapshot fence (#3611 review): the adopted state reflects every
+    // event at or below the cursor, so a replay of any staged-output event
+    // there (of any generation, any subscription) is stale. A boot reseed
+    // plants its cursor afterwards and raises the fence with it
+    // ([`stamp_staged_signal_fence_to_cursor`]).
+    stamp_staged_signal_fence_to_cursor(tx)?;
+    for (subscription, staged) in &state.staged_signal_outputs {
+        stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
+        // The snapshot replay floor: the buffer above already holds chunks
+        // [0, chunks), so an overlapping replay of any of them is rejected.
+        tx.cexecute(
+            "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
+             VALUES (?1, ?2, 0, ?3)",
+            params![
+                *subscription as i64,
+                staged.signal_key as i64,
+                i64::try_from(staged.chunks).unwrap_or(i64::MAX)
+            ],
+        )?;
+    }
+    // 1) - 4b) What is deployed.
+    project_engine_definitions(tx, state)?;
 
     // 5) Process instances (+ their variables). Resolve the deployed identity the
     //    same way the create projection does: the version the instance is
@@ -17942,6 +18174,8 @@ type PacedCapture = (i64, i64, String, String, String, Option<String>, bool);
 
 /// One instance-scoped `correlated_message_subscriptions` history row.
 struct CorrelationHistory<'a> {
+    /// The journal position of the event that made the correlation.
+    position: u64,
     subscription_key: Key,
     message_key: Key,
     host_key: Key,
@@ -18033,9 +18267,13 @@ fn insert_correlation_history(
     // #2147: queue the row for the post-commit write-through to the archive.
     tx.cexecute(CORRELATION_PENDING_DDL, [])?;
     tx.cexecute(
-        "INSERT OR IGNORE INTO temp._correlation_pending (message_key, subscription_key) \
-         VALUES (?1, ?2)",
-        params![h.message_key as i64, h.subscription_key as i64],
+        "INSERT OR IGNORE INTO temp._correlation_pending (message_key, subscription_key, position) \
+         VALUES (?1, ?2, ?3)",
+        params![
+            h.message_key as i64,
+            h.subscription_key as i64,
+            h.position as i64
+        ],
     )?;
     Ok(())
 }
@@ -18043,9 +18281,11 @@ fn insert_correlation_history(
 /// Records a message correlation's history row and settles its open wait
 /// row (kept for a non-interrupting boundary, which can correlate again).
 /// `host_key` is the wait's [`wait_host_key`].
+#[allow(clippy::too_many_arguments)]
 fn project_message_correlation(
     tx: &rusqlite::Transaction,
     now_ms: u64,
+    position: u64,
     subscription_key: Key,
     message_key: Key,
     host_key: Key,
@@ -18078,6 +18318,7 @@ fn project_message_correlation(
                 tx,
                 now_ms,
                 CorrelationHistory {
+                    position,
                     subscription_key,
                     message_key,
                     host_key,
@@ -19257,6 +19498,7 @@ fn project_event(
             project_message_correlation(
                 tx,
                 now_ms,
+                position,
                 *subscription_key,
                 *message_key,
                 wait_host_key(*instance_key, *element_instance_key),
@@ -19276,6 +19518,7 @@ fn project_event(
             project_message_correlation(
                 tx,
                 now_ms,
+                position,
                 *subscription_key,
                 *message_key,
                 wait_host_key(*instance_key, *element_instance_key),
@@ -19379,6 +19622,7 @@ fn project_event(
                         tx,
                         now_ms,
                         CorrelationHistory {
+                            position,
                             subscription_key: *subscription_key,
                             message_key: *message_key,
                             host_key: *host_key as Key,
@@ -46892,7 +47136,8 @@ mod agent_instance_search_tests {
     /// (a second, empty database that would return no rows).
     #[test]
     fn agent_search_on_a_memory_path_reads_the_same_database() {
-        let store = ReadStore::open_inner(Some(std::path::Path::new(":memory:")), false).unwrap();
+        let store =
+            ReadStore::open_inner(Some(std::path::Path::new(":memory:")), false, None).unwrap();
         let event = Event::AgentInstanceCreated {
             instance_key: 1_001,
             agent_instance: agent(1, 16),

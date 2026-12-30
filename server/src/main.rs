@@ -129,6 +129,7 @@ mod security_gate;
 mod security_mapping;
 mod sequence_flows_read;
 mod serving_lock_dirs;
+mod split_history_tasks;
 mod stub_impls;
 
 // Cross-crate peer-uplink integration tests. `peer` moved into
@@ -201,6 +202,7 @@ pub(crate) use nano_server_storage::readstore;
 pub(crate) use nano_server_storage::remote_sink;
 pub(crate) use nano_server_storage::seglog;
 pub(crate) use nano_server_storage::snapshot_health;
+pub(crate) use nano_server_storage::split_history;
 pub(crate) use nano_server_storage::varspill;
 pub(crate) use nano_server_storage::varstore;
 use nanobpm_gateway_rest::{apis, models, types};
@@ -5188,12 +5190,35 @@ fn open_sharded_read_model(
     db_path: Option<&Path>,
     owned: &[u64],
     single: bool,
+    log: impl Fn(u64) -> Option<split_history::LogRange>,
 ) -> (Arc<ReadModel>, Vec<(u64, Arc<ReadStore>)>) {
+    if split_history::enabled()
+        && matches!(ReadExporterCfg::from_env(), ReadExporterCfg::Remote { .. })
+    {
+        refuse_to_start(&format!(
+            "{} needs the local read model, but NANOBPMN_READ_EXPORTER=remote turns it off",
+            split_history::ENV_SPLIT
+        ));
+    }
+    // The history files grow only while this much of the disk stays free.
+    let reserve = if split_history::enabled() {
+        history_reserve_bytes(&history_disk_inputs(0, 0))
+    } else {
+        0
+    };
     let shards: Vec<(u64, Arc<ReadStore>)> = owned
         .iter()
         .map(|&p| {
             let path = shard_db_path(db_path, p, single);
-            let store = ReadStore::open(path.as_deref()).unwrap_or_else(|e| {
+            let volume = path.as_deref().map(volume_dir_of);
+            let store = split_history::open_store(
+                path.as_deref(),
+                p,
+                log(p),
+                reserve,
+                Box::new(move || Some(disk_space_bytes(volume.as_deref()?)?.0)),
+            )
+            .unwrap_or_else(|e| {
                 let at = path
                     .as_deref()
                     .map(|p| format!(" at {}", p.display()))
@@ -5501,19 +5526,16 @@ fn build_server(
     // Read-model retention (#1781): measure the disk, derive the reserve and the
     // budget from FREE space (not capacity alone), resolve the mode, and split
     // the budget across shards so the TOTAL retained history stays bounded.
-    let read_model_bytes: u64 = pending
-        .iter()
-        .map(|(_, shard, _, _)| shard.db_page_stats().0)
-        .sum();
-    // #2274: the terminal-audit archive is never pruned, so it is accounted
-    // separately — in the budget (deducted from the share) and the gauges.
-    let terminal_archive_bytes: u64 = pending
-        .iter()
-        .map(|(_, shard, _, _)| shard.terminal_archive_bytes())
-        .sum();
+    // The mode decides what retention can reclaim, and does not depend on the
+    // budget, which is set below.
+    let retention = retention_from_env(0);
+    let (read_model_bytes, terminal_archive_bytes) = split_history_tasks::history_footprint(
+        pending.iter().map(|(_, shard, _, _)| shard.as_ref()),
+        matches!(retention, RetentionCfg::Drop { .. }),
+    );
     let disk_inputs = history_disk_inputs(read_model_bytes, terminal_archive_bytes);
     let history_reserve = history_reserve_bytes(&disk_inputs);
-    let retention = retention_from_env(adaptive_history_high_bytes_from_env(
+    let retention = retention.with_budget(adaptive_history_high_bytes_from_env(
         &disk_inputs,
         history_reserve,
     ));
@@ -5700,7 +5722,23 @@ fn build_server(
         // Adaptive (disk-pressure) retention prunes in a dedicated per-shard
         // thread so eviction does not compete for CPU with projection inside the
         // saturated exporter thread. `Off`/`Fixed` need no such thread.
-        if let ShardRetention::Adaptive { high_bytes } = shard_retention {
+        if shard.is_split() {
+            // The history files have their own retention: whole files.
+            shard.set_split_limits(split_history_tasks::limits(
+                shard_retention,
+                archive_target.is_some(),
+            ));
+            let raft = server.raft.clone();
+            let me = server.engine.topology().node_id as u64;
+            let owner_check: nano_server_storage::history_archive::OwnerCheck =
+                Box::new(move || !raft_enabled() || raft_leads(&raft, me, pid));
+            let archive = archive_target.as_ref().and_then(|target| {
+                split_history_tasks::open_history_archive(&shard, pid, target, owner_check)
+            });
+            if let Err(e) = split_history_tasks::spawn_worker(shard.clone(), pid, archive) {
+                refuse_to_start(&format!("cannot start the history thread: {e}"));
+            }
+        } else if let ShardRetention::Adaptive { high_bytes } = shard_retention {
             // #3507: after a 409 the archive re-confirms that this node still
             // leads the partition before it reserves another writer epoch.
             let raft = server.raft.clone();
@@ -5741,7 +5779,12 @@ fn build_server(
             rx,
             sink,
             queued,
-            shard_retention,
+            // Whole history files expire instead, in their own thread.
+            if split_history::enabled() {
+                ShardRetention::Off
+            } else {
+                shard_retention
+            },
             server.engine.clone(),
             server.instances_changed.clone(),
             server.inflight.clone(),
@@ -5761,6 +5804,9 @@ fn build_server(
         );
     }
     read_model_maintenance::spawn(Arc::downgrade(&server.store));
+    if split_history::enabled() {
+        split_history_tasks::spawn_exchange(server.clone());
+    }
     server
 }
 
@@ -6803,9 +6849,6 @@ fn spawn_adaptive_pruner(
     archive_target: Option<&ArchiveTarget>,
     owner_check: nano_server_storage::history_archive::OwnerCheck,
 ) {
-    use nano_server_storage::history_archive::{
-        BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive, ExporterArchive, GenerationSource,
-    };
     // Hold live data between `low_bytes` and `high_bytes` (7/8 hysteresis, matching
     // the former keep-target). Small per-batch/per-wake bounds keep each write-lock
     // acquisition short so the exporter is never starved; the wake cadence lets the
@@ -6816,50 +6859,15 @@ fn spawn_adaptive_pruner(
     let interval = std::time::Duration::from_millis(200);
     let mut archive = match archive_target {
         None => None,
-        Some(target) => match match target {
-            ArchiveTarget::Dir(dir) => DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
-                .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
-            ArchiveTarget::S3(cfg) => nano_server_storage::history_archive_s3::S3Archive::new(
-                cfg.clone(),
-                partition,
-                history_archive_timeout(),
-            )
-            .and_then(|a| BoundedArchive::s3(a, history_archive_timeout(), unix_now_ms)),
-            ArchiveTarget::Exporter(endpoint) => archive_epoch_path(store.path())
-                .and_then(|p| GenerationSource::open(&p))
-                .and_then(|generations| {
-                    ExporterArchive::new(
-                        endpoint.clone(),
-                        ReadExporterCfg::transport_secret(
-                            endpoint,
-                            "history archive",
-                            "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
-                        ),
-                        partition,
-                        history_archive_timeout(),
-                        generations,
-                    )
-                })
-                .map(|a| {
-                    a.with_max_body(history_archive_max_body())
-                        .with_owner_check(owner_check)
-                        .with_boundary_sink(exporter_deletion_coverage_sink(&store, partition))
-                })
-                .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
-        } {
-            Ok(a) => Some(a),
-            Err(e) => {
-                // Fail closed: no archive, no pruning. Disk-pressure degradation
-                // bounds growth instead.
-                tracing::error!(
-                    partition,
-                    target = %target,
-                    "history archive unavailable ({e}); retention disabled for this shard — \
-                     nothing will be deleted"
-                );
-                return;
+        // Fail closed: no archive, no pruning. Disk-pressure degradation
+        // bounds growth instead.
+        Some(target) => {
+            match split_history_tasks::open_history_archive(&store, partition, target, owner_check)
+            {
+                Some(a) => Some(a),
+                None => return,
             }
-        },
+        }
     };
     // #3046: a shard whose deletion coverage started in this build awaits
     // its append-order boundary. This pruner holds the directory archive's
@@ -9018,7 +9026,8 @@ struct HistoryDiskInputs {
     capacity: Option<u64>,
     /// Free bytes an unprivileged writer can use, if measurable.
     free: Option<u64>,
-    /// On-disk size of the read model already (reusable by eviction).
+    /// On-disk size of the read model already (reusable by eviction), with its
+    /// history files: see [`split_history_tasks::history_footprint`].
     read_model_bytes: u64,
     /// On-disk size of the co-located terminal-audit archives (#831/#2274):
     /// history that eviction never reclaims.
@@ -9101,6 +9110,18 @@ enum RetentionCfg {
 }
 
 impl RetentionCfg {
+    /// The same policy with `high_bytes` as its byte budget, if it has one.
+    fn with_budget(mut self, high_bytes: u64) -> Self {
+        match &mut self {
+            RetentionCfg::Off | RetentionCfg::Fixed(_) => {}
+            RetentionCfg::Drop { total_high_bytes }
+            | RetentionCfg::Archive {
+                total_high_bytes, ..
+            } => *total_high_bytes = high_bytes,
+        }
+        self
+    }
+
     /// The mode label used in logs and the `nanobpm_history_retention_mode`
     /// metric.
     fn mode_label(&self) -> &'static str {
@@ -42653,8 +42674,6 @@ async fn main() {
                 // which case the legacy single-file journal is used. Either way we
                 // warm-start by replaying only the events the read store has not
                 // yet projected.
-                let (read_model, shards) = open_sharded_read_model(db_path.as_deref(), &[0], true);
-                let shard = Arc::clone(&shards[0].1);
                 if seglog::segmented_enabled() {
                     let dir = journal_path
                         .parent()
@@ -42664,6 +42683,14 @@ async fn main() {
                         panic!("failed to open segmented journal at {}: {e}", dir.display())
                     });
                     seg_shared = Some(Arc::clone(&recovery.shared));
+                    let (read_model, shards) =
+                        open_sharded_read_model(db_path.as_deref(), &[0], true, |_| {
+                            Some(split_history::LogRange {
+                                floor: recovery.first_index,
+                                end: recovery.total_events,
+                            })
+                        });
+                    let shard = Arc::clone(&shards[0].1);
                     // Before the read model catches up: a loss of records or
                     // projection times already sent to a standby shows only
                     // now (#4543).
@@ -42743,6 +42770,9 @@ async fn main() {
                     let recovered = !journal.is_fresh();
                     (vec![journal], recovered, read_model)
                 } else {
+                    let (read_model, shards) =
+                        open_sharded_read_model(db_path.as_deref(), &[0], true, |_| None);
+                    let shard = Arc::clone(&shards[0].1);
                     let events = Journal::read_events(&journal_path).unwrap_or_else(|e| {
                         panic!("failed to read journal {}: {e}", journal_path.display())
                     });
@@ -42820,7 +42850,9 @@ async fn main() {
                     });
                     multi_seg = Some((Arc::clone(&recovery.shared), partitions as u64));
                     let (read_model, _) =
-                        open_sharded_read_model(db_path.as_deref(), &owned, false);
+                        open_sharded_read_model(db_path.as_deref(), &owned, false, |p| {
+                            Some(split_history_tasks::log_range(&recovery, p))
+                        });
                     catch_up_read_model(&read_model, &recovery);
                     let recovered = !recovery.fresh;
                     let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
@@ -42848,7 +42880,7 @@ async fn main() {
                     });
                     let owned: Vec<u64> = (0..partitions as u64).collect();
                     let (read_model, shards) =
-                        open_sharded_read_model(db_path.as_deref(), &owned, false);
+                        open_sharded_read_model(db_path.as_deref(), &owned, false, |_| None);
                     rebuild_read_model_legacy(&shards, &events, partitions);
 
                     // Split the shared log into each partition's own events (see
@@ -42926,7 +42958,9 @@ async fn main() {
                     });
                     multi_seg = Some((Arc::clone(&recovery.shared), partitions as u64));
                     let (read_model, _) =
-                        open_sharded_read_model(db_path.as_deref(), &owned, false);
+                        open_sharded_read_model(db_path.as_deref(), &owned, false, |p| {
+                            Some(split_history_tasks::log_range(&recovery, p))
+                        });
                     catch_up_read_model(&read_model, &recovery);
                     let recovered = !recovery.fresh;
                     let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
@@ -42954,7 +42988,7 @@ async fn main() {
                         panic!("failed to read journal {}: {e}", journal_path.display())
                     });
                     let (read_model, shards) =
-                        open_sharded_read_model(db_path.as_deref(), &owned, false);
+                        open_sharded_read_model(db_path.as_deref(), &owned, false, |_| None);
                     // The read model demuxes exactly like the engines below:
                     // `ProcessDeployed` (partition-agnostic, keyed to the deployment
                     // partition a peer may not own) into every owned shard; other
@@ -43465,7 +43499,8 @@ async fn main() {
             };
             let owned: Vec<u64> = journals.iter().map(|j| j.partition_id()).collect();
             let single = owned.len() == 1 && owned[0] == 0;
-            let (store, _shards) = open_sharded_read_model(db_path.as_deref(), &owned, single);
+            let (store, _shards) =
+                open_sharded_read_model(db_path.as_deref(), &owned, single, |_| None);
             build_server(journals, store, topology)
         }
     };

@@ -5,6 +5,8 @@
 
 use std::path::Path;
 
+use nanobpmn_read_model::dir_sync::{ensure_persists_entries, open_dir};
+
 /// Syncs `file`, or the directory it is a handle of. Every durability barrier
 /// of the journal, the Raft log and snapshots, and the lineage directories goes
 /// through here, so that the power-loss tests see it (`powerloss`).
@@ -35,11 +37,11 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
 pub fn sync_dir_proven(dir: &Path) -> std::io::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
     sync_fault::check_proven(dir)?;
-    #[cfg(windows)]
-    let check = |handle: &std::fs::File| ensure_directory_persisting_fs(handle, dir);
-    #[cfg(not(windows))]
-    let check = |_: &std::fs::File| Ok(());
-    check_and_sync_dir(dir, check, sync_file)
+    check_and_sync_dir(
+        dir,
+        |handle| ensure_persists_entries(handle, dir),
+        sync_file,
+    )
 }
 
 /// Creates `dir` with every missing directory above it, durably, using `sync`
@@ -93,76 +95,9 @@ fn check_and_sync_dir(
 ) -> std::io::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
     sync_fault::check(dir)?;
-    let handle = open_dir_for_sync(dir)?;
+    let handle = open_dir(dir)?;
     check(&handle)?;
     sync(&handle)
-}
-
-#[cfg(unix)]
-fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(dir)
-}
-
-#[cfg(windows)]
-fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
-}
-
-/// The filesystem name (e.g. `NTFS`) of the volume `handle` is open on.
-#[cfg(windows)]
-fn filesystem_name(handle: &std::fs::File) -> std::io::Result<String> {
-    use std::os::windows::io::AsRawHandle;
-
-    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
-    let mut fs_name = [0u16; 64];
-    let len = u32::try_from(fs_name.len()).map_err(std::io::Error::other)?;
-    // SAFETY: the handle is open for the call; `fs_name` is a valid buffer of
-    // `len` UTF-16 units and every other out-pointer is null (not requested).
-    let ok = unsafe {
-        GetVolumeInformationByHandleW(
-            handle.as_raw_handle(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            fs_name.as_mut_ptr(),
-            len,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let end = fs_name
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(fs_name.len());
-    Ok(String::from_utf16_lossy(fs_name.get(..end).unwrap_or(&[])))
-}
-
-/// Refuses a directory on a filesystem not known to persist directory
-/// entries on `FlushFileBuffers` (only NTFS is).
-#[cfg(windows)]
-fn ensure_directory_persisting_fs(handle: &std::fs::File, dir: &Path) -> std::io::Result<()> {
-    let fs = filesystem_name(handle).map_err(|e| {
-        std::io::Error::other(format!(
-            "directory sync of {dir:?} unproven: cannot read its filesystem ({e})"
-        ))
-    })?;
-    if !fs.eq_ignore_ascii_case("NTFS") {
-        return Err(std::io::Error::other(format!(
-            "directory sync of {dir:?} unproven: filesystem {fs:?} is not known to persist \
-             directory entries (only NTFS is supported on Windows)"
-        )));
-    }
-    Ok(())
 }
 
 /// The on-disk identity of an open file, read from the HANDLE (never from a

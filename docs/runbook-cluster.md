@@ -243,7 +243,7 @@ NANOBPMN_READ_MODEL_REPLICAS=voters
 
 A node refuses to start with it unless the cluster uses quorum replication, every
 node holds every partition (`NANOBPMN_RF` equal to the number of nodes), history
-retention is off, history is in the local SQLite read model, and a data directory
+retention and `NANOBPMN_HISTORY_SPLIT` are off, history is in the local SQLite read model, and a data directory
 (`NANOBPMN_DATA_DIR`) is set. It costs CPU and
 disk on every node: see [the measurement](perf/voter-read-model-cost.md).
 

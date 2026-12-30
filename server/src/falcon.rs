@@ -1836,6 +1836,7 @@ async fn handle_client_frame_body(
         ClientFrame::ExportingPhase { .. } => "exporting_phase",
         ClientFrame::ExportingReplicaPhase { .. } => "exporting_replica_phase",
         ClientFrame::PromotionLineages { .. } => "promotion_lineages",
+        ClientFrame::HistoryExchange { .. } => "history_exchange",
         ClientFrame::ApplyIdentityCommand { .. } => "apply_identity_command",
         ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::ApplyResourceDeletionFence { .. } => "apply_resource_deletion_fence",
@@ -3468,6 +3469,23 @@ async fn handle_client_frame_body(
                         200,
                         Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
                     ),
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
+            });
+        }
+        ClientFrame::HistoryExchange {
+            corr,
+            partition,
+            from: _,
+            update,
+        } => {
+            // Spawned: the write waits for the mover, which retention can hold
+            // for a whole archive upload, and awaiting it inline would stall
+            // every other frame multiplexed on this peer connection.
+            let store = server.store.clone();
+            spawn_committed_reply(conn, corr, None, async move {
+                match crate::split_history_tasks::receive(store, partition, update).await {
+                    Ok(()) => (204, None),
                     Err((status, message)) => (status, Some(Value::String(message))),
                 }
             });

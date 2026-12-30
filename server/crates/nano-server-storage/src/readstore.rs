@@ -359,6 +359,18 @@ impl ProjectionSink for ReadStore {
                 "deferred read-model deletion reconcile failed; the next boot retries it"
             );
         }
+        if let Err(e) = retry_with_backoff(
+            DEFERRED_RECONCILE_ATTEMPTS,
+            DEFERRED_RECONCILE_BASE_DELAY,
+            std::thread::sleep,
+            || self.end_deferred_split_replay(),
+        ) {
+            tracing::error!(
+                error = %e,
+                "the rebuild of the read model could not be ended; its history stays \
+                 unreadable and the journal is kept until the next boot rebuilds it"
+            );
+        }
     }
 }
 

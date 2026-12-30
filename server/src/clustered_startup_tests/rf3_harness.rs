@@ -147,6 +147,57 @@ async fn a_transferred_leader_survives_a_heartbeat_gap_until_it_is_cut() {
     shutdown(nodes, handles).await;
 }
 
+/// #4766: the transfer triggers elections from a metrics view, which can be
+/// stale: the target may win before its core gets to the trigger. A leader runs
+/// a queued election like any other member, so it deposes itself, and once the
+/// peers' lease lapses the partition has no live leader for a while. The
+/// transfer must not return with such an election still queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_outlasts_an_election_still_queued_on_its_target() {
+    let (n0, n1, n2, handles) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 2).await;
+    let leader = n2.raft_registry().get(0).expect("node 2 hosts partition 0");
+
+    // Hold node 2's core, so the election stays queued behind the hold while
+    // every member's metrics already agree on node 2.
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let core = leader.clone();
+    let hold = tokio::spawn(async move {
+        core.raft
+            .with_raft_state(move |_| {
+                held_tx.send(()).ok();
+                release_rx.recv().ok();
+            })
+            .await
+    });
+    held_rx.await.expect("node 2's core is held");
+    leader.raft.trigger().elect().await.expect("queue election");
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        release_tx.send(()).ok();
+    });
+    rf3_transfer_leadership(nodes, 0, 2).await;
+
+    let term = || leader.raft.metrics().borrow().current_term;
+    let led_term = term();
+    let returned = std::time::Instant::now();
+    while returned.elapsed() < std::time::Duration::from_secs(4) {
+        assert_eq!(
+            (nodes.map(|n| leader_view(n, 0)), term()),
+            ([Some(2); 3], led_term),
+            "leadership moved {:?} after the transfer returned",
+            returned.elapsed()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    release.await.expect("release task");
+    hold.await.expect("hold task").expect("node 2's core lives");
+    shutdown(nodes, handles).await;
+}
+
 /// How long [`settle`] waits for a partition's leader to confirm a read index.
 /// A fence that stays unavailable longer than this is a product defect.
 const READ_FENCE_SETTLE_BOUND: std::time::Duration = std::time::Duration::from_secs(10);

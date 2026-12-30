@@ -500,3 +500,18 @@ fn a_scan_past_the_wal_budget_gives_up() {
     assert!(why.contains("budget"), "{why}");
     sql(&store, &instance(3002, 1));
 }
+
+/// Moved instances would pass for evicted ones, and so not be compared.
+#[test]
+fn a_split_read_model_is_refused() {
+    use crate::history::split::{LogRange, SplitConfig};
+    let dir = Dir::new("split");
+    let path = dir.0.join("a.sqlite");
+    let log = LogRange { floor: 0, end: 0 };
+    let store =
+        ReadStore::open_split(&path, SplitConfig::default(), log, 0, Box::new(|| None)).unwrap();
+    let store = Arc::new(store);
+    let hold = HistoryHold::take(Arc::clone(&store));
+    let started = HistoryTracker::start(hold, plan(&store), HashSet::new(), WAL_BUDGET);
+    assert!(started.err().unwrap().contains("split"));
+}
