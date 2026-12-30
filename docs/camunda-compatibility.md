@@ -189,9 +189,12 @@ storage that holds one ([cluster version 24](upgrading/cluster-version-24.md)). 
 **Deviation:** Camunda rejects an activation (`INVALID_STATE`) once the ad-hoc
 sub-process is no longer active, for example while its `end` listeners run. Nano
 accepts it: the container waits for the new tool, then runs its `end` listeners
-again before it completes (#4779). In a replicated group this holds once
+again before it completes (#4779). The same holds while the completion is parked
+on an incident: once that is resolved, the container completes when the new tool
+ends, and an agent gets no further job
+(https://github.com/nanobpm/nano-bpm/issues/4785). In a replicated group this holds once
 every member advertises `adhoc-completion-wait-v1`. Pinned by
-`engine/tests/adhoc_completion_wait.rs`.
+`engine/tests/adhoc_completion_wait.rs` and `engine/tests/adhoc_compensation.rs`.
 
 A nested ad-hoc sub-process whose result the outer one refuses (its
 `outputCollection` is not a list) stays open with an incident. Resolving it
