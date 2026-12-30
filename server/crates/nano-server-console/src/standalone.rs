@@ -12,7 +12,8 @@
 //! This makes "standalone console" the runtime sibling of the build-time
 //! *observe* profile, sourced from remote scrapes rather than a local engine.
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -34,6 +35,10 @@ use super::{
 struct WireTopology {
     #[serde(default)]
     brokers: Vec<WireBroker>,
+    /// Every configured node; `brokers` lists only the ones the gateway hears
+    /// from.
+    #[serde(default)]
+    cluster_size: u32,
     #[serde(default)]
     partitions_count: u64,
     #[serde(default)]
@@ -231,6 +236,46 @@ fn now_ms() -> u64 {
 /// membership, which then drives per-node `/metrics` scrapes.
 pub struct RemoteCluster {
     seeds: Vec<String>,
+    /// Every node seen so far. The topology leaves out a node that is down
+    /// (#4888); the console must still show it, as unreachable.
+    known: Mutex<BTreeMap<u32, KnownNode>>,
+}
+
+/// What stays true of a node while it is down: where it is and which partitions
+/// it holds. Its role and lag do not, so they are not kept.
+#[derive(Clone, Default)]
+struct KnownNode {
+    /// Empty if the node was never seen, which a probe reports as unreachable.
+    url: String,
+    observer: bool,
+    partitions: Vec<u64>,
+}
+
+impl KnownNode {
+    fn of(broker: &WireBroker, url: String) -> Self {
+        Self {
+            url,
+            observer: broker.is_observer(),
+            partitions: broker.partitions.iter().map(|p| p.partition_id).collect(),
+        }
+    }
+
+    /// The entry of a node the topology leaves out. It claims no role.
+    fn unheard(&self, node_id: u32) -> WireBroker {
+        WireBroker {
+            node_id,
+            partitions: self
+                .partitions
+                .iter()
+                .map(|&partition_id| WirePartition {
+                    partition_id,
+                    ..WirePartition::default()
+                })
+                .collect(),
+            nano_observer: Some(self.observer),
+            ..WireBroker::default()
+        }
+    }
 }
 
 impl RemoteCluster {
@@ -241,7 +286,40 @@ impl RemoteCluster {
                 .map(|s| s.trim_end_matches('/').to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
+            known: Mutex::default(),
         }
+    }
+
+    /// Adds to `wire` every node of the cluster that it leaves out, as last
+    /// known, and returns the URL of every node, both in node id order.
+    fn complete(&self, wire: &mut WireTopology, queried_url: &str) -> Vec<(u32, String)> {
+        let urls = node_urls_from_topology(wire, queried_url);
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        for (broker, (id, url)) in wire.brokers.iter().zip(urls) {
+            known.insert(id, KnownNode::of(broker, url));
+        }
+        let listed: BTreeSet<u32> = wire.brokers.iter().map(|b| b.node_id).collect();
+        // A smaller cluster than before no longer has the last nodes.
+        known.retain(|id, _| *id < wire.cluster_size || listed.contains(id));
+        let mut nodes = known.clone();
+        drop(known);
+        for id in 0..wire.cluster_size {
+            nodes.entry(id).or_default();
+        }
+        wire.brokers.extend(
+            nodes
+                .iter()
+                .filter(|(id, _)| !listed.contains(id))
+                .map(|(id, node)| node.unheard(*id)),
+        );
+        wire.brokers.sort_by_key(|b| b.node_id);
+        nodes.into_iter().map(|(id, node)| (id, node.url)).collect()
+    }
+
+    /// The console view of the answer `wire` of `queried_url`.
+    fn topology_dto(&self, mut wire: WireTopology, queried_url: &str) -> TopologyDto {
+        let node_urls = self.complete(&mut wire, queried_url);
+        topology_dto_from_wire(&wire, &node_urls)
     }
 
     /// Fetches `/v2/topology` from the first reachable seed, returning the parsed
@@ -263,7 +341,7 @@ impl RemoteCluster {
     /// the raw seed list (indexed) when no seed answers.
     async fn resolve_nodes(&self) -> Vec<(u32, String)> {
         match self.fetch_topology().await {
-            Some((wire, url)) => node_urls_from_topology(&wire, &url),
+            Some((mut wire, url)) => self.complete(&mut wire, &url),
             None => self
                 .seeds
                 .iter()
@@ -277,10 +355,7 @@ impl RemoteCluster {
     /// a reachable seed. Degrades to a node-only view when no seed answers.
     async fn topology(&self) -> TopologyDto {
         match self.fetch_topology().await {
-            Some((wire, url)) => {
-                let node_urls = node_urls_from_topology(&wire, &url);
-                topology_dto_from_wire(&wire, &node_urls)
-            }
+            Some((wire, url)) => self.topology_dto(wire, &url),
             None => TopologyDto {
                 node_id: u32::MAX,
                 num_nodes: self.seeds.len() as u32,
@@ -564,6 +639,71 @@ mod tests {
             (1, "http://10.0.0.11:8080".to_string()),
             "peer => advertised"
         );
+    }
+
+    /// Three nodes; node 2 is an observer.
+    const ALL_UP: &str = r#"{
+        "brokers": [
+            {"nodeId": 0, "host": "0.0.0.0", "port": 8080,
+             "partitions": [{"partitionId": 1, "role": "leader"},
+                            {"partitionId": 2, "role": "follower"}]},
+            {"nodeId": 1, "host": "10.0.0.11", "port": 8080,
+             "partitions": [{"partitionId": 1, "role": "follower"},
+                            {"partitionId": 2, "role": "leader"}]},
+            {"nodeId": 2, "host": "10.0.0.12", "port": 8080, "nanoObserver": true,
+             "partitions": [{"partitionId": 1, "role": "follower", "nanoReplicationLag": 7},
+                            {"partitionId": 2, "role": "follower"}]}
+        ],
+        "clusterSize": 3, "partitionsCount": 2, "replicationFactor": 2
+    }"#;
+    /// The same cluster while only node 0 is heard from.
+    const ONLY_NODE_0: &str = r#"{
+        "brokers": [{"nodeId": 0, "host": "0.0.0.0", "port": 8080,
+                     "partitions": [{"partitionId": 1, "role": "leader"},
+                                    {"partitionId": 2, "role": "follower"}]}],
+        "clusterSize": 3, "partitionsCount": 2, "replicationFactor": 2
+    }"#;
+
+    #[test]
+    fn a_node_the_topology_leaves_out_is_still_shown() {
+        const SEED: &str = "http://seed:8080";
+        let cluster = RemoteCluster::new(vec![SEED.to_string()]);
+        let addresses = |dto: &TopologyDto| -> Vec<String> {
+            dto.nodes.iter().map(|n| n.address.clone()).collect()
+        };
+
+        let unseen = cluster.topology_dto(wire(ONLY_NODE_0), SEED);
+        assert_eq!(addresses(&unseen), [SEED, "", ""], "never seen: no address");
+        assert_eq!(unseen.partitions[0].replicas, [0]);
+
+        let up = cluster.topology_dto(wire(ALL_UP), SEED);
+        assert_eq!(up.partitions[1].leader, Some(1));
+        assert_eq!(up.partitions[0].observers[0].replication_lag, Some(7));
+
+        // An outage is not a membership change: what a node is stays, what it
+        // was doing does not.
+        let down = cluster.topology_dto(wire(ONLY_NODE_0), SEED);
+        assert_eq!(down.num_nodes, 3);
+        assert_eq!(addresses(&down), addresses(&up));
+        assert!(!down.nodes[1].is_observer && down.nodes[2].is_observer);
+        for p in &down.partitions {
+            assert_eq!(p.replicas, [0, 1]);
+            assert_eq!(p.observers.len(), 1);
+            assert_eq!(p.observers[0].node_id, 2);
+            assert_eq!(p.observers[0].replication_lag, None, "not current");
+        }
+        assert_eq!(down.partitions[0].leader, Some(0));
+        assert_eq!(down.partitions[1].leader, None, "its leader is down");
+        assert!(down.partitions[1].recovering);
+    }
+
+    #[test]
+    fn a_smaller_cluster_forgets_the_nodes_it_no_longer_has() {
+        let cluster = RemoteCluster::new(vec!["http://seed:8080".to_string()]);
+        cluster.topology_dto(wire(ALL_UP), "http://seed:8080");
+        let dto = cluster.topology_dto(wire(TOPO), "http://seed:8080");
+        assert_eq!(dto.num_nodes, 2);
+        assert!(dto.partitions.iter().all(|p| p.observers.is_empty()));
     }
 
     #[test]
