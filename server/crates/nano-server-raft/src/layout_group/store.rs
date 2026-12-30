@@ -572,4 +572,98 @@ mod tests {
         store.save_vote(&Vote::new(1, 0)).await.unwrap_err();
         assert_eq!(store.read_vote().await.unwrap(), None);
     }
+
+    /// The write path stopped at each point of one replacement. A stop before the
+    /// rename leaves the old state, one after it the new state. The change is
+    /// never acknowledged, and the reopened store works on from what it found.
+    #[tokio::test]
+    async fn a_change_stopped_before_its_directory_sync_is_whole_or_absent() {
+        use nano_server_storage::durable_fs::sync_fault;
+        use nano_server_storage::marker_files::faults;
+
+        for renamed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(LAYOUT_FILE);
+            let staged = dir.path().join(format!("{LAYOUT_FILE}.tmp"));
+            LayoutStore::create(dir.path(), "dir-1").unwrap();
+            let mut store = LayoutStore::open(dir.path()).unwrap().unwrap();
+            store.save_vote(&Vote::new(1, 0)).await.unwrap();
+            let before = std::fs::read(&path).unwrap();
+
+            let record = super::super::tests::record(3);
+            let unsynced = renamed.then(|| sync_fault::arm(dir.path()));
+            if !renamed {
+                faults::arm(&path, faults::Op::Rename);
+            }
+            store.agree(record.clone()).await.unwrap_err();
+            faults::clear(&path);
+            drop(unsynced);
+            assert_eq!(store.record(), None, "acknowledged, renamed: {renamed}");
+            assert_eq!(staged.exists(), !renamed);
+            assert_eq!(std::fs::read(&path).unwrap() == before, !renamed);
+            if !renamed {
+                // The process can also stop while it writes the temporary file.
+                std::fs::write(&staged, "{").unwrap();
+            }
+
+            LayoutStore::create(dir.path(), "dir-1").unwrap();
+            let mut again = LayoutStore::open(dir.path()).unwrap().unwrap();
+            assert_eq!(again.record(), renamed.then_some(record));
+            assert_eq!(again.read_vote().await.unwrap(), Some(Vote::new(1, 0)));
+            again.save_vote(&Vote::new(2, 1)).await.unwrap();
+            let mut last = LayoutStore::open(dir.path()).unwrap().unwrap();
+            assert_eq!(last.read_vote().await.unwrap(), Some(Vote::new(2, 1)));
+            assert_eq!(last.record(), again.record());
+            assert!(!staged.exists());
+        }
+    }
+
+    /// A power loss at any moment of a change leaves the state before it or the
+    /// state after it, and after the acknowledgement only the state after it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_power_loss_leaves_the_state_before_or_after_a_change() {
+        use nano_server_storage::powerloss::{Image, Recorder};
+
+        type State = Option<(Option<Genesis>, Option<Vote<NodeId>>)>;
+        async fn state(image: &Image) -> State {
+            let dir = tempfile::tempdir().unwrap();
+            image.restore(dir.path());
+            let mut store = LayoutStore::open(dir.path()).unwrap()?;
+            Some((store.record(), store.read_vote().await.unwrap()))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::start(dir.path());
+        let record = super::super::tests::record(3);
+        let states: [State; 4] = [
+            None,
+            Some((None, None)),
+            Some((Some(record.clone()), None)),
+            Some((Some(record.clone()), Some(Vote::new(1, 0)))),
+        ];
+        for (change, around) in states.windows(2).enumerate() {
+            if change == 0 {
+                LayoutStore::create(dir.path(), "dir-1").unwrap();
+            } else {
+                let mut store = LayoutStore::open(dir.path()).unwrap().unwrap();
+                if change == 1 {
+                    store.agree(record.clone()).await.unwrap();
+                } else {
+                    store.save_vote(&Vote::new(1, 0)).await.unwrap();
+                }
+            }
+            let mut seen = [false; 2];
+            for image in recorder.take_images() {
+                let found = state(&image).await;
+                let at = around.iter().position(|s| *s == found);
+                seen[at.unwrap_or_else(|| panic!("change {change}: {found:?}"))] = true;
+            }
+            assert_eq!(seen, [true; 2], "change {change}");
+            // It is acknowledged now.
+            for image in recorder.take_images() {
+                assert_eq!(state(&image).await, around[1], "change {change}");
+            }
+        }
+    }
 }
