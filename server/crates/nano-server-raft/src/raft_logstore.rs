@@ -897,11 +897,12 @@ impl FlusherStop {
     }
 }
 
-/// NTFS refuses to move a directory while a file in it is open, so a closed
-/// member must hold none, on every platform.
-#[cfg(all(test, target_os = "linux"))]
+/// TEST-ONLY: asserts that this process holds no file open under `dir` (checked
+/// on Linux only). NTFS refuses to move a directory while a file in it is open,
+/// so a closed member must hold none, on every platform.
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
 #[allow(clippy::expect_used, reason = "test helper")]
-pub(crate) fn assert_no_open_files(dir: &Path) {
+pub fn assert_no_open_files(dir: &Path) {
     let open: Vec<_> = fs::read_dir("/proc/self/fd")
         .expect("open files")
         .flatten()
@@ -911,8 +912,9 @@ pub(crate) fn assert_no_open_files(dir: &Path) {
     assert!(open.is_empty(), "still open after the close: {open:?}");
 }
 
-#[cfg(all(test, not(target_os = "linux")))]
-pub(crate) fn assert_no_open_files(_: &Path) {}
+/// TEST-ONLY: a no-op where open files cannot be listed; see the Linux version.
+#[cfg(all(any(test, feature = "test-hooks"), not(target_os = "linux")))]
+pub fn assert_no_open_files(_: &Path) {}
 
 /// Records a purge the gate deferred, once the snapshot covering it is
 /// published (#4497). Handed to the state machine, which publishes installs.
@@ -1856,7 +1858,7 @@ impl RaftLogReader<RaftConfig> for RaftLogStore {
         // instead of blocking its worker on the store mutex.
         let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
         #[cfg(test)]
-        append_gate::wait_to_read(&self.gate_dir).await;
+        append_gate::wait_to_read(&self.gate_dir, bounds.0).await;
         self.offload(move |store| store.read_planned(store.plan_read(&bounds)))
             .await
             .map_err(io_err)
@@ -3424,6 +3426,7 @@ mod append_thread_probe {
 /// very large entry (#4711).
 #[cfg(test)]
 pub(crate) mod append_gate {
+    use std::ops::Bound;
     use std::path::{Path, PathBuf};
     use std::sync::{Condvar, Mutex, MutexGuard};
 
@@ -3431,8 +3434,12 @@ pub(crate) mod append_gate {
     static CLOSED: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
     static OPENED: Condvar = Condvar::new();
 
+    fn lock<T>(list: &'static Mutex<T>) -> MutexGuard<'static, T> {
+        list.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn closed() -> MutexGuard<'static, Vec<(PathBuf, bool)>> {
-        CLOSED.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&CLOSED)
     }
 
     /// Opens again when dropped.
@@ -3456,29 +3463,74 @@ pub(crate) mod append_gate {
         }
     }
 
-    /// The log directories whose reads are held before they queue for `io_order`.
-    static READS_HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-
-    fn reads_held() -> MutexGuard<'static, Vec<PathBuf>> {
-        READS_HELD.lock().unwrap_or_else(|e| e.into_inner())
-    }
+    /// The log directories whose reads are held before they queue for `io_order`,
+    /// each with the last start index it holds.
+    static READS_HELD: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+    /// The log directory of every read that waits now.
+    static READS_WAITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
     /// Lets the reads go on when dropped.
     pub(crate) struct HeldReads(PathBuf);
 
     pub(crate) fn hold_reads(dir: &Path) -> HeldReads {
-        reads_held().push(dir.to_path_buf());
+        hold_reads_up_to(dir, u64::MAX)
+    }
+
+    /// Holds only the reads that start at `index` or before it: those for a
+    /// member that lacks that entry.
+    pub(crate) fn hold_reads_up_to(dir: &Path, index: u64) -> HeldReads {
+        lock(&READS_HELD).push((dir.to_path_buf(), index));
         HeldReads(dir.to_path_buf())
+    }
+
+    impl HeldReads {
+        /// How many reads wait now. A read whose task gave it up does not count.
+        pub(crate) fn waiting(&self) -> usize {
+            let waiting = lock(&READS_WAITING);
+            waiting.iter().filter(|dir| **dir == self.0).count()
+        }
     }
 
     impl Drop for HeldReads {
         fn drop(&mut self) {
-            reads_held().retain(|dir| *dir != self.0);
+            lock(&READS_HELD).retain(|(dir, _)| *dir != self.0);
         }
     }
 
-    pub(super) async fn wait_to_read(dir: &Path) {
-        while reads_held().iter().any(|held| held == dir) {
+    /// One entry of [`READS_WAITING`], also removed when the read is dropped.
+    struct Waiting<'a>(&'a Path);
+
+    impl<'a> Waiting<'a> {
+        fn enter(dir: &'a Path) -> Self {
+            lock(&READS_WAITING).push(dir.to_path_buf());
+            Self(dir)
+        }
+    }
+
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            let mut waiting = lock(&READS_WAITING);
+            if let Some(at) = waiting.iter().position(|dir| dir == self.0) {
+                waiting.swap_remove(at);
+            }
+        }
+    }
+
+    pub(super) async fn wait_to_read(dir: &Path, start: Bound<u64>) {
+        let start = match start {
+            Bound::Included(index) => index,
+            Bound::Excluded(index) => index.saturating_add(1),
+            Bound::Unbounded => 0,
+        };
+        let is_held = || {
+            let held = lock(&READS_HELD);
+            held.iter().any(|(d, upto)| d == dir && start <= *upto)
+        };
+        if !is_held() {
+            return;
+        }
+        let _waiting = Waiting::enter(dir);
+        while is_held() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
