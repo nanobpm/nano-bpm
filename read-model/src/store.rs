@@ -1630,6 +1630,55 @@ const POSITIONED_HISTORY_TABLES: [&str; 3] = [
     TAKEN_FLOW_TABLES[1],
 ];
 
+/// The archived history [`ReadStore::retract_archived_running`] leaves in place
+/// for a running instance: [`POSITIONED_HISTORY_TABLES`], and the
+/// consumption-time definition snapshots, which correlation history refers to.
+/// [`ReadStore::restore_kept_history`] restores exactly these. (Correlation
+/// history itself stays as well, but needs no instance to be restored.)
+fn kept_for_running(table: &str) -> bool {
+    table == "message_correlation_definitions" || POSITIONED_HISTORY_TABLES.contains(&table)
+}
+
+/// The statement that copies the taken flows `select` yields into
+/// `schema.table`, between the live store and the archive (#4554 review). Both
+/// may have a flow, each from another take: the live store can have a repeat
+/// from the surviving tail while the first take, below the compaction floor, is
+/// only in the archive. A plain replace or ignore would lose the first one's
+/// position, and a later truncation then the flow.
+///
+/// `live` and `archived` say how the statement names each side's row: `""` for
+/// the row already in `table`, `"excluded."` for the copied one.
+///
+/// The position is the earliest known one. The archived stamp wins, as it is
+/// the first take's or that of a migration, unless its position is unknown or a
+/// later migration set the live one (its position is then past its take's).
+fn taken_flow_copy_sql(
+    schema: &str,
+    table: &str,
+    cols: &str,
+    select: &str,
+    live: &str,
+    archived: &str,
+) -> String {
+    let archived_wins = format!(
+        "(({live}process_definition_id = '' AND {archived}process_definition_id <> '') \
+          OR ({archived}origin_position <> 0 \
+              AND ({live}origin_position <= {live}event_position \
+                   OR {live}origin_position < {archived}origin_position)))"
+    );
+    format!(
+        "INSERT INTO {schema}.{table} ({cols}) {select} ON CONFLICT DO UPDATE SET \
+         event_position = CASE \
+         WHEN {live}event_position = 0 THEN {archived}event_position \
+         WHEN {archived}event_position = 0 THEN {live}event_position \
+         ELSE MIN({live}event_position, {archived}event_position) END, \
+         origin_position = CASE WHEN {archived_wins} \
+         THEN {archived}origin_position ELSE {live}origin_position END, \
+         process_definition_id = CASE WHEN {archived_wins} \
+         THEN {archived}process_definition_id ELSE {live}process_definition_id END"
+    )
+}
+
 /// One taken sequence flow (#2704): `flow` (a BPMN flow id, or a legacy
 /// `(source, target)` pair) and the process id the instance ran under when it
 /// took it — `''` when unknown, which only a caller who may read every
@@ -5337,6 +5386,17 @@ fn backfill_terminal_rows(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The statement that archives the live rows of the dependent `table` that
+/// `select` yields, over the archived ones. Not for correlation history, see
+/// [`archive_correlation_upsert`].
+fn archive_copy_sql(table: &str, cols: &str, select: &str) -> String {
+    if TAKEN_FLOW_TABLES.contains(&table) {
+        taken_flow_copy_sql("terminal_archive", table, cols, select, "excluded.", "")
+    } else {
+        format!("INSERT OR REPLACE INTO terminal_archive.{table} ({cols}) {select}")
+    }
+}
+
 /// The row copies of [`copy_terminal_to_archive`]; the caller owns the
 /// enclosing savepoint and the archive attachment.
 fn copy_terminal_rows(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
@@ -5393,14 +5453,11 @@ fn copy_terminal_rows(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
                 )?;
                 continue;
             }
-            conn.execute(
-                &format!(
-                    "INSERT OR REPLACE INTO terminal_archive.{table} ({cols}) \
-                     SELECT {cols} FROM main.{table} \
-                     WHERE instance_key IN (SELECT key FROM _terminal_copy)"
-                ),
-                [],
-            )?;
+            let select = format!(
+                "SELECT {cols} FROM main.{table} \
+                 WHERE instance_key IN (SELECT key FROM _terminal_copy)"
+            );
+            conn.execute(&archive_copy_sql(table, &cols, &select), [])?;
         }
         if !capture_incomplete_filter(conn, "terminal_archive", "key")?.is_empty() {
             conn.execute(
@@ -6069,9 +6126,10 @@ fn capture_attached_hold(
                             ),
                         )
                     } else {
-                        format!(
-                            "INSERT OR REPLACE INTO terminal_archive.{table} ({cols}) \
-                             SELECT {cols} FROM main.{table} WHERE {range}"
+                        archive_copy_sql(
+                            table,
+                            &cols,
+                            &format!("SELECT {cols} FROM main.{table} WHERE {range}"),
                         )
                     };
                     conn.prepare_cached(&sql)?
@@ -6295,7 +6353,8 @@ fn discard_abandoned_in_chunks(
 }
 
 /// Copies the rows of the dependent `table` that the live store lacks from the
-/// attached archive, if they meet `filter` (` AND …`, or empty).
+/// attached archive, if they meet `filter` (` AND …`, or empty). A taken flow
+/// both have is merged ([`taken_flow_copy_sql`]).
 fn restore_archived_rows(conn: &Connection, table: &str, filter: &str) -> rusqlite::Result<()> {
     let mut cols = shared_column_list(conn, "terminal_archive", "main", table)?;
     if table == "decision_instances" {
@@ -6315,14 +6374,14 @@ fn restore_archived_rows(conn: &Connection, table: &str, filter: &str) -> rusqli
             capture_incomplete_filter(conn, "terminal_archive", "instance_key")?
         )
     };
-    conn.execute(
-        &format!(
-            "INSERT OR IGNORE INTO main.{table} ({cols}) \
-             SELECT {cols} FROM terminal_archive.{table} WHERE 1{hide}{filter} \
-             ORDER BY rowid"
-        ),
-        [],
-    )?;
+    let select =
+        format!("SELECT {cols} FROM terminal_archive.{table} WHERE 1{hide}{filter} ORDER BY rowid");
+    let sql = if TAKEN_FLOW_TABLES.contains(&table) {
+        taken_flow_copy_sql("main", table, &cols, &select, "", "excluded.")
+    } else {
+        format!("INSERT OR IGNORE INTO main.{table} ({cols}) {select}")
+    };
+    conn.execute(&sql, [])?;
     Ok(())
 }
 
@@ -10549,9 +10608,7 @@ impl ReadStore {
         let body = (|| -> rusqlite::Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let tables = dependent_row_deletes("terminal_archive", |table| {
-                !archived_independently(table)
-                    && table != "message_correlation_definitions"
-                    && !POSITIONED_HISTORY_TABLES.contains(&table)
+                !archived_independently(table) && !kept_for_running(table)
             });
             let marked = !capture_incomplete_filter(&conn, "terminal_archive", "key")?.is_empty();
             let end = i64::try_from(end).unwrap_or(i64::MAX);
@@ -10606,8 +10663,8 @@ impl ReadStore {
         commit_or_rollback(&conn, body)
     }
 
-    /// Restores the archived decision evaluations and taken flows that
-    /// [`Self::retract_archived_running`] kept, for the instances the live
+    /// Restores the archived history that [`Self::retract_archived_running`]
+    /// kept ([`kept_for_running`]), for the instances the live
     /// store holds by now. [`Self::replay_terminal_archive`] does so too, but
     /// a pending adoption supplies its running instances only after that.
     /// Idempotent.
@@ -10627,8 +10684,9 @@ impl ReadStore {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let kept =
                 " AND instance_key NOT IN (SELECT key FROM terminal_archive.process_instances)";
-            let body = POSITIONED_HISTORY_TABLES
+            let body = TERMINAL_ARCHIVE_DEP_TABLES
                 .iter()
+                .filter(|table| kept_for_running(table))
                 .try_for_each(|table| restore_archived_rows(&conn, table, kept))
                 .and_then(|()| assign_decision_instance_keys(&conn).map(|_| ()));
             commit_or_rollback(&conn, body)
@@ -36619,6 +36677,142 @@ mod element_instance_tests {
         assert!(flow_stamps(&store).is_empty());
     }
 
+    /// #4554 review: the first take of a flow, below the compaction floor, is
+    /// only in the archive, and the surviving tail repeats it. A rebuild must
+    /// keep the first one's position and stamp, or the next truncation loses
+    /// the flow. For both flow tables.
+    #[test]
+    fn a_surviving_repeat_does_not_hide_the_archived_first_take() {
+        let legacy = || Event::SequenceFlowTaken {
+            instance_key: INST,
+            from: "a".to_string(),
+            to: "b".to_string(),
+            flow_id: None,
+        };
+        let completed = Event::ProcessInstanceCompleted { instance_key: INST };
+        let journal = [
+            deploy(),
+            join_target(),
+            created(),
+            join_take(INST, "a", "b", "f_a"),
+            legacy(),
+            // The end of the last truncation, and the floor.
+            join_migrated(INST, "target", &[]),
+            join_take(INST, "a", "b", "f_a"),
+            legacy(),
+            completed.clone(),
+        ];
+        let rows = |store: &ReadStore| -> Vec<(i64, i64, String)> {
+            let conn = store.conn.lock().unwrap();
+            super::TAKEN_FLOW_TABLES
+                .iter()
+                .flat_map(|table| {
+                    let sql = format!(
+                        "SELECT event_position, origin_position, process_definition_id FROM {table}"
+                    );
+                    let mut stmt = conn.prepare(&sql).unwrap();
+                    let rows = stmt
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .unwrap();
+                    rows.collect::<Result<Vec<_>, _>>().unwrap()
+                })
+                .collect()
+        };
+        let first = vec![(5, 5, "p".to_string()), (4, 4, "p".to_string())];
+        // Whether the rebuild merges the archive, or only the capture after it.
+        for restored in [true, false] {
+            let files = FlowStore::new(&format!("repeat-{restored}"));
+            let store = files.open();
+            store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            drop(store);
+            files.lose_live_store();
+            // The end of the instance is lost, and it ends again.
+            let store = files.open();
+            if restored {
+                reseed_flows(&store, &journal[..8], 6);
+                assert_eq!(rows(&store), first);
+            } else {
+                let engine =
+                    nanobpmn_engine_core::Engine::replay_partition(0, journal[..8].iter().cloned());
+                store.seed_from_engine_state(engine.state()).unwrap();
+                store
+                    .restore_surviving_sequence_flows(6, &journal[6..8])
+                    .unwrap();
+                store.retract_archived_running(engine.state(), 8).unwrap();
+            }
+            store.advance_exported(8).unwrap();
+            store.export(&[&completed]).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            drop(store);
+            files.lose_live_store();
+            // Then the repeats are lost as well.
+            let store = files.open();
+            reseed_flows(&store, &journal[..6], 6);
+            assert_eq!(rows(&store), first, "restored: {restored}");
+        }
+    }
+
+    /// #4554 review: which stamp a flow gets that both the live store and the
+    /// archive have, in either direction of the copy.
+    #[test]
+    fn merging_a_taken_flow_keeps_the_valid_stamp() {
+        type Row = (i64, i64, &'static str);
+        // (live, archived, merged)
+        let cases: [(Row, Row, Row); 8] = [
+            // A repeat after the first take.
+            ((7, 7, "q"), (3, 3, "p"), (3, 3, "p")),
+            // The archive has a migration that the tail's take lacks.
+            ((7, 7, "p"), (3, 10, "q"), (3, 10, "q")),
+            // The same, from a store that was upgraded at 20.
+            ((7, 7, "p"), (20, 20, "q"), (7, 20, "q")),
+            // The live store has a later migration.
+            ((3, 12, "r"), (3, 3, "p"), (3, 12, "r")),
+            ((7, 12, "r"), (3, 10, "q"), (3, 12, "r")),
+            // Unknown stamps and positions give way.
+            ((7, 0, ""), (3, 3, "p"), (3, 3, "p")),
+            ((7, 7, "q"), (3, 0, ""), (3, 7, "q")),
+            ((7, 7, "q"), (0, 0, "p"), (7, 7, "q")),
+        ];
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let shape = "(id INTEGER PRIMARY KEY, event_position, origin_position, \
+                     process_definition_id)";
+        conn.execute_batch(&format!(
+            "CREATE TABLE t {shape}; CREATE TABLE copied {shape};"
+        ))
+        .unwrap();
+        let cols = "id, event_position, origin_position, process_definition_id";
+        let select = format!("SELECT {cols} FROM copied WHERE 1");
+        for (live, archived, merged) in cases {
+            for (there, copied, l, a) in [
+                (live, archived, "", "excluded."),
+                (archived, live, "excluded.", ""),
+            ] {
+                for (table, row) in [("t", there), ("copied", copied)] {
+                    conn.execute(
+                        &format!("INSERT OR REPLACE INTO {table} VALUES (1, ?1, ?2, ?3)"),
+                        rusqlite::params![row.0, row.1, row.2],
+                    )
+                    .unwrap();
+                }
+                conn.execute(
+                    &super::taken_flow_copy_sql("main", "t", cols, &select, l, a),
+                    [],
+                )
+                .unwrap();
+                let got: (i64, i64, String) = conn
+                    .query_row(
+                        "SELECT event_position, origin_position, process_definition_id FROM t",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap();
+                let want = (merged.0, merged.1, merged.2.to_string());
+                assert_eq!(got, want, "live {live:?}, archived {archived:?}");
+            }
+        }
+    }
+
     const JOIN_TARGET_KEY: u64 = 600;
 
     /// Deploys the migration target, holding every element the join tests map
@@ -37609,6 +37803,50 @@ mod element_instance_tests {
         let before = store.message_correlation_definitions();
         assert_eq!(before.len(), 1);
         store.reset_for_reseed().unwrap();
+        assert_eq!(store.message_correlation_definitions(), before);
+    }
+
+    /// #4554 review: the live store is lost and the instance, which ended after
+    /// it migrated, runs again. A pending adoption supplies it only after the
+    /// archive was replayed, so the later restore must bring the snapshot back.
+    #[test]
+    fn a_running_instance_gets_its_correlation_definition_from_the_archive() {
+        use nanobpmn_engine_core::MessageSubscriptionKind;
+        let files = FlowStore::new("correlation-definition");
+        let subscribed = Event::MessageSubscriptionCreated {
+            start_message_key: None,
+            subscription_key: 4001,
+            instance_key: INST,
+            element_instance_key: TASK_EI,
+            element_id: "await".to_string(),
+            message_name: "OrderPlaced".to_string(),
+            correlation_key: "A1".to_string(),
+            kind: MessageSubscriptionKind::NonInterruptingBoundary {
+                boundary_element_id: "b".to_string(),
+            },
+            process_id: None,
+        };
+        let mut journal = vec![deploy(), created(), subscribed, consumed(4001, 9)];
+        journal.extend(migrate_to(700));
+        let store = files.open();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        let before = store.message_correlation_definitions();
+        assert_eq!(before.len(), 1);
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: INST }])
+            .unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        drop(store);
+        files.lose_live_store();
+
+        let end = journal.len() as u64;
+        let engine = nanobpmn_engine_core::Engine::replay_partition(0, journal);
+        let store = files.open();
+        store.retract_archived_running(engine.state(), end).unwrap();
+        store.replay_terminal_archive().unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        assert!(store.message_correlation_definitions().is_empty());
+        store.restore_kept_history().unwrap();
         assert_eq!(store.message_correlation_definitions(), before);
     }
 
