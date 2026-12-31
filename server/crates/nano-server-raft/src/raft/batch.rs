@@ -328,8 +328,21 @@ where
 }
 
 pub(super) fn is_lease_expired(e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>) -> bool {
-    e.forward_to_leader()
+    rejected_before_append(e)
         .is_some_and(|f| f.reason == openraft::errors::ForwardReason::LeaseExpired)
+}
+
+/// The leader hint of a write that was refused before its entry was appended,
+/// so that sending it again is safe. openraft's own `forward_to_leader()` also
+/// returns the hint of a `LogEntryDiscarded` write, which another leader may
+/// still commit: sending that one again could apply it twice (#4797).
+fn rejected_before_append(
+    e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>,
+) -> Option<&openraft::errors::ForwardToLeader<RaftConfig>> {
+    match e {
+        RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => Some(forward),
+        _ => None,
+    }
 }
 
 impl ProposeError {
@@ -348,10 +361,14 @@ impl ProposeError {
     pub(super) fn from_client_write(
         e: RaftError<RaftConfig, ClientWriteError<RaftConfig>>,
     ) -> Self {
-        if e.forward_to_leader().is_some() {
-            ProposeError::Leader
-        } else {
-            ProposeError::Other(e.to_string())
+        if rejected_before_append(&e).is_some() {
+            return ProposeError::Leader;
+        }
+        match e {
+            RaftError::APIError(ClientWriteError::LogEntryDiscarded(_)) => {
+                ProposeError::Other(format!("the write's outcome is unknown: {e}"))
+            }
+            e => ProposeError::Other(e.to_string()),
         }
     }
 }

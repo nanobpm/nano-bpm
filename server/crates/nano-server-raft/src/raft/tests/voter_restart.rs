@@ -135,7 +135,7 @@ async fn voters_restarted_from_snapshots_that_end_in_blank_entries_miss_nothing(
 
     // A new leader's first entry is a blank one; each snapshot ends in it.
     let next = (leader + 1) % voters.len();
-    let elect = voters[next].part.raft.trigger().elect().await;
+    let elect = voters[next].part.raft.trigger().elect(false).await;
     elect.expect("the election starts");
     project_until(&mut voters, "a blank entry", |all| {
         all.iter().all(|v| v.applied() > journaled)

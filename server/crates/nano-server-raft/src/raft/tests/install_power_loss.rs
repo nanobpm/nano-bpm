@@ -11,8 +11,11 @@
 
 use std::ffi::OsString;
 
-use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest};
+use openraft::raft::AppendEntriesRequest;
 use openraft::storage::RaftLogStorage;
+use openraft_legacy::network_v1::{
+    ChunkedSnapshotReceiver, InstallSnapshotRequest, SnapshotReceiverFactory,
+};
 
 use super::log_gap::{
     LEADER, assert_boot_state, boot_follower, build_snapshot, engine, entry, lid,
@@ -83,7 +86,7 @@ async fn install_request(covered: u64) -> InstallSnapshotRequest<RaftConfig> {
     let _ = std::fs::remove_dir_all(&dir);
     InstallSnapshotRequest {
         vote: Vote::new_committed(2, LEADER),
-        meta: donor.meta().clone(),
+        meta: transfer_meta(donor.meta().clone()),
         offset: 0,
         data,
         done: true,
@@ -278,7 +281,7 @@ async fn assert_recovers(dir: &Path, shape: &Shape, state: &Survivors) {
         .await
         .unwrap_or_else(|e| panic!("{what}: append: {e}"));
     assert!(
-        matches!(response, AppendEntriesResponse::Success),
+        matches!(response, Ok(_)),
         "{what}: {response:?}"
     );
     assert_boot_state(&member, log_end + 1, purged).await;
@@ -355,6 +358,10 @@ impl RaftLogReader<RaftConfig> for RecordingLog {
     ) -> Result<Vec<Entry>, std::io::Error> {
         self.inner.try_get_log_entries(range).await
     }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
+        self.inner.read_vote().await
+    }
 }
 
 impl RaftLogStorage<RaftConfig> for RecordingLog {
@@ -370,10 +377,6 @@ impl RaftLogStorage<RaftConfig> for RecordingLog {
 
     async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
         self.inner.save_vote(vote).await
-    }
-
-    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
-        self.inner.read_vote().await
     }
 
     async fn save_committed(
@@ -393,7 +396,7 @@ impl RaftLogStorage<RaftConfig> for RecordingLog {
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: LogFlushed<RaftConfig>,
+        callback: IOFlushed<RaftConfig>,
     ) -> Result<(), std::io::Error>
     where
         I: IntoIterator<Item = Entry> + OptionalSend,
@@ -406,9 +409,10 @@ impl RaftLogStorage<RaftConfig> for RecordingLog {
         self.inner.append(entries, callback).await
     }
 
-    async fn truncate(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
-        self.calls.push(Call::Truncate(log_id.index));
-        self.inner.truncate(log_id).await
+    async fn truncate_after(&mut self, last: Option<LogId>) -> Result<(), std::io::Error> {
+        let first_removed = last.map_or(0, |id| id.index + 1);
+        self.calls.push(Call::Truncate(first_removed));
+        self.inner.truncate_after(last).await
     }
 
     async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
@@ -423,8 +427,17 @@ struct RecordingStateMachine {
     calls: Calls,
 }
 
+impl SnapshotReceiverFactory<RaftConfig> for RecordingStateMachine {
+    type SnapshotReceiver = SnapshotFile;
+
+    async fn begin_receiving_snapshot(&mut self) -> Result<SnapshotFile, std::io::Error> {
+        SnapshotReceiverFactory::begin_receiving_snapshot(&mut self.inner).await
+    }
+}
+
 impl RaftStateMachine<RaftConfig> for RecordingStateMachine {
     type SnapshotBuilder = PartitionSnapshotBuilder;
+    type SnapshotData = SnapshotFile;
 
     async fn applied_state(
         &mut self,
@@ -433,13 +446,11 @@ impl RaftStateMachine<RaftConfig> for RecordingStateMachine {
         self.inner.applied_state().await
     }
 
-    async fn apply<I>(
-        &mut self,
-        entries: I,
-    ) -> Result<Vec<ReplicatedResponse>, std::io::Error>
+    async fn apply<S>(&mut self, entries: S) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry> + OptionalSend,
-        I::IntoIter: OptionalSend,
+        S: futures_util::Stream<Item = Result<EntryResponder<RaftConfig>, std::io::Error>>
+            + Unpin
+            + OptionalSend,
     {
         self.inner.apply(entries).await
     }
@@ -448,16 +459,10 @@ impl RaftStateMachine<RaftConfig> for RecordingStateMachine {
         self.inner.get_snapshot_builder().await
     }
 
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<Box<SnapshotFile>, std::io::Error> {
-        self.inner.begin_receiving_snapshot().await
-    }
-
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta,
-        snapshot: Box<SnapshotFile>,
+        snapshot: SnapshotFile,
     ) -> Result<(), std::io::Error> {
         let installed = RaftStateMachine::install_snapshot(&mut self.inner, meta, snapshot).await;
         self.calls.push(Call::InstallDone);
@@ -493,7 +498,7 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
     let calls = Calls::default();
     let raft = openraft::Raft::new(
         0,
-        Arc::new(raft_config(0).validate().expect("config")),
+        Arc::new(raft_config(log_retention(0, 0, None)).validate().expect("config")),
         PartitionNetwork::new(
             Arc::new(NullTransport),
             0,
@@ -576,7 +581,7 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
         .expect("join")
     {
         let response = response.expect("append");
-        assert!(matches!(response, AppendEntriesResponse::Success));
+        assert!(matches!(response, Ok(_)));
     }
     let applied = || raft.metrics().borrow_watched().last_applied == Some(new_lid(end + 2));
     assert!(wait_until(10_000, applied).await, "applied");

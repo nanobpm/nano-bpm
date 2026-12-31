@@ -1,10 +1,11 @@
 //! #4497 (review): a durable log with a gap no local recovery point covers.
 //! openraft reads a range's first and last entry only, so before the boot guard
-//! and the vendored range checks a gap inside one range was applied across
+//! and the range checks a gap inside one range was applied across
 //! without an error.
 
-use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest};
+use openraft::raft::AppendEntriesRequest;
 use openraft::storage::RaftLogStorage;
+use openraft_legacy::network_v1::{ChunkedSnapshotReceiver, InstallSnapshotRequest};
 
 use super::*;
 use crate::raft_logstore::RaftLogStore;
@@ -20,7 +21,7 @@ pub(super) fn lid(index: u64) -> LogId {
 pub(super) fn entry(index: u64) -> Entry {
     let payload = if index == 0 {
         let voters = BTreeSet::from([0, LEADER]);
-        EntryPayload::Membership(crate::oraft::Membership::new(vec![voters], None))
+        EntryPayload::Membership(crate::oraft::Membership::new_with_defaults(vec![voters], []))
     } else {
         EntryPayload::Blank
     };
@@ -156,20 +157,20 @@ async fn a_member_boots_over_a_gap_its_snapshot_covers() {
     }
 }
 
-/// The vendored openraft's own range checks, on a store without the boot
-/// guard: both reject a gap whose range has its first and last entry, for a
+/// The store's own range checks (openraft 0.10 has none), without the boot
+/// guard: they reject a gap whose range has its first and last entry, for a
 /// bounded and an open-ended read alike. An empty range stays valid.
 #[tokio::test]
-async fn openraft_rejects_a_gap_in_the_middle_of_a_range() {
-    use openraft::storage::RaftLogReaderExt;
-
+async fn the_store_rejects_a_gap_in_the_middle_of_a_range() {
     let dir = unique_log_dir("4497-gap-ranges");
     write_log(&dir, &[0, 1, 2, 6, 7], 7).await;
     let mut store = RaftLogStore::open(&dir).expect("open store");
-    assert!(store.get_log_entries(0..8).await.is_err(), "bounded");
-    assert!(store.get_log_entries(1..).await.is_err(), "open-ended");
-    assert_eq!(store.get_log_entries(0..3).await.expect("whole").len(), 3);
-    assert_eq!(store.get_log_entries(3..3).await.expect("empty").len(), 0);
+    assert!(store.try_get_log_entries(0..8).await.is_err(), "bounded");
+    assert!(store.try_get_log_entries(1..).await.is_err(), "open-ended");
+    let whole = store.try_get_log_entries(0..3).await.expect("whole");
+    assert_eq!(whole.len(), 3);
+    let empty = store.try_get_log_entries(3..3).await.expect("empty");
+    assert_eq!(empty.len(), 0);
 
     // The boot-time re-apply.
     let mut sm = Arc::new(
@@ -207,7 +208,7 @@ async fn entries_above_an_unpublished_install_never_reach_the_disk() {
         let raft = member.raft.clone();
         let request = InstallSnapshotRequest {
             vote: Vote::new_committed(2, LEADER),
-            meta: donor.meta().clone(),
+            meta: transfer_meta(donor.meta().clone()),
             offset: 0,
             data: body,
             done: true,

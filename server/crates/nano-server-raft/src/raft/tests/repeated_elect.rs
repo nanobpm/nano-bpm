@@ -9,7 +9,7 @@ use super::*;
 
 async fn term_after_elect(raft: &Raft) -> u64 {
     let before = raft.metrics().borrow_watched().current_term;
-    raft.trigger().elect().await.expect("trigger election");
+    raft.trigger().elect(false).await.expect("trigger election");
     let raised = || raft.metrics().borrow_watched().current_term > before;
     assert!(wait_until(10_000, raised).await, "no new election");
     raft.metrics().borrow_watched().current_term
@@ -39,7 +39,7 @@ async fn a_trigger_during_every_vote_save_does_not_restart_the_election() {
     }
 
     assert!(elect_during_vote_save.set(raft.clone()).is_ok());
-    raft.trigger().elect().await.expect("trigger election");
+    raft.trigger().elect(false).await.expect("trigger election");
     assert!(
         wait_until(10_000, leads).await,
         "the election never ends: {:?}",

@@ -108,7 +108,9 @@ mod tests {
         part.raft.external_request(move |_| {
             let _ = in_tx.send(());
             let _ = gate_rx.recv();
-        });
+        })
+        .await
+        .expect("the core runs");
         in_rx.await.expect("the core is stalled");
         for i in 0..MAX_OUTSTANDING_READ_INDEX_CHECKS {
             // Both entry points share one cap.

@@ -47,11 +47,11 @@ async fn removing_a_node_while_the_leader_campaigns_keeps_the_raft_core_alive() 
     // while the election is pending.
     let remove = || raft.change_membership(ChangeMembers::RemoveNodes([LEARNER].into()), false);
     let trigger = raft.trigger();
-    let (elected, removed) = tokio::join!(trigger.elect(), remove());
+    let (elected, removed) = tokio::join!(trigger.elect(false), remove());
     elected.expect("queue the election");
     let refused = removed.expect_err("a campaigning node does not lead");
     assert!(
-        refused.forward_to_leader::<BasicNode>().is_some(),
+        refused.forward_to_leader().is_some(),
         "the caller can retry: {refused:?}"
     );
 

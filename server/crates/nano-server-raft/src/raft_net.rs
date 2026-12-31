@@ -4061,6 +4061,8 @@ mod codec_tests {
             target: 2,
             snapshot_progress: Arc::new(SnapshotSendProgress::default()),
             outbound_open: Arc::new(AtomicBool::new(true)),
+            size_checks: SenderCodecGates::default().of(0, 2),
+            failed_targets: Arc::default(),
         };
         (conn, t)
     }
@@ -4147,15 +4149,15 @@ mod codec_tests {
     fn prefix_response_acknowledges_only_the_prefix() {
         let id = Some(crate::oraft::LogId::new(crate::oraft::leader_id(1, 0), 2));
         assert_eq!(
-            prefix_response(AppendEntriesResponse::Success, None),
+            prefix_response(AppendEntriesResponse::<RaftConfig>::Success, None),
             AppendEntriesResponse::Success
         );
         assert_eq!(
-            prefix_response(AppendEntriesResponse::Success, Some(id)),
+            prefix_response(AppendEntriesResponse::<RaftConfig>::Success, Some(id)),
             AppendEntriesResponse::PartialSuccess(id)
         );
         assert_eq!(
-            prefix_response(AppendEntriesResponse::Conflict(None), Some(id)),
+            prefix_response(AppendEntriesResponse::<RaftConfig>::Conflict(None), Some(id)),
             AppendEntriesResponse::Conflict(None)
         );
     }
@@ -4204,27 +4206,27 @@ mod codec_tests {
         let last = Some(crate::oraft::LogId::new(crate::oraft::leader_id(1, 0), 5));
         let vote = crate::oraft::Vote::new(9, 3);
         assert_eq!(
-            append_result(AppendEntriesResponse::Success, prev, last),
+            append_result(AppendEntriesResponse::<RaftConfig>::Success, prev, last),
             Some(Ok(last))
         );
         assert_eq!(
-            append_result(AppendEntriesResponse::PartialSuccess(prev), prev, last),
+            append_result(AppendEntriesResponse::<RaftConfig>::PartialSuccess(prev), prev, last),
             Some(Ok(prev))
         );
         assert_eq!(
-            append_result(AppendEntriesResponse::Conflict(None), prev, last),
+            append_result(AppendEntriesResponse::<RaftConfig>::Conflict(None), prev, last),
             Some(Err(AppendError::Conflict {
                 log_id: prev_id,
                 hint: None
             }))
         );
         assert_eq!(
-            append_result(AppendEntriesResponse::HigherVote(vote), prev, last),
+            append_result(AppendEntriesResponse::<RaftConfig>::HigherVote(vote), prev, last),
             Some(Err(AppendError::HigherVote(vote)))
         );
         // openraft-legacy's adapter panics here; ours reports a protocol fault.
         assert_eq!(
-            append_result(AppendEntriesResponse::Conflict(None), None, last),
+            append_result(AppendEntriesResponse::<RaftConfig>::Conflict(None), None, last),
             None
         );
     }
@@ -4310,6 +4312,8 @@ mod codec_tests {
             target: 2,
             snapshot_progress: Arc::new(SnapshotSendProgress::default()),
             outbound_open: Arc::new(AtomicBool::new(true)),
+            size_checks: SenderCodecGates::default().of(0, 2),
+            failed_targets: Arc::default(),
         };
         let req = AppendEntriesRequest {
             vote: crate::oraft::Vote::new_committed(1, 0),
@@ -4436,6 +4440,8 @@ mod codec_tests {
             target: 2,
             snapshot_progress: progress.clone(),
             outbound_open: Arc::new(AtomicBool::new(true)),
+            size_checks: SenderCodecGates::default().of(0, 2),
+            failed_targets: Arc::default(),
         };
         let leader = crate::oraft::Vote::new_committed(1, 0);
         let res = conn
@@ -4547,6 +4553,8 @@ mod codec_tests {
                 target: 2,
                 snapshot_progress: Arc::new(SnapshotSendProgress::default()),
                 outbound_open: Arc::new(AtomicBool::new(true)),
+                size_checks: SenderCodecGates::default().of(0, 2),
+                failed_targets: Arc::default(),
             };
             let started = sink.clone();
             let cancel = async move {

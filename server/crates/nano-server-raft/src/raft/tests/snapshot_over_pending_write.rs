@@ -12,8 +12,9 @@
 
 use std::time::Duration;
 
-use openraft::error::{ClientWriteError, Fatal, RaftError};
-use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest};
+use openraft::errors::{ClientWriteError, Fatal, RaftError};
+use openraft::raft::AppendEntriesRequest;
+use openraft_legacy::network_v1::{ChunkedSnapshotReceiver, InstallSnapshotRequest};
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 
@@ -121,7 +122,7 @@ impl DeposedLeader {
                     Answer::Applied(done.log_id.index)
                 }
                 Err(error) => match error.into_api_error().expect("the core still runs") {
-                    ClientWriteError::WriteOutcomeUnknown(_) => Answer::Unknown,
+                    ClientWriteError::LogEntryDiscarded(_) => Answer::Unknown,
                     ClientWriteError::ForwardToLeader(_) => Answer::NotApplied,
                     other => panic!("unexpected answer: {other}"),
                 },
@@ -132,7 +133,7 @@ impl DeposedLeader {
     }
 
     async fn committed(&self) -> LogId {
-        let committed = self.part.raft.with_raft_state(|s| s.committed).await;
+        let committed = self.part.raft.with_raft_state(|s| s.local_committed().copied()).await;
         committed
             .expect("the core runs")
             .expect("something is committed")
@@ -173,8 +174,19 @@ impl DeposedLeader {
         edit(&mut body);
         let meta = donor.meta().clone();
         let _ = std::fs::remove_dir_all(&donor_dir);
-        let receiving = self.part.raft.begin_receiving_snapshot().await;
-        let mut snapshot = receiving.expect("begin receiving");
+        // Where the member itself would receive it.
+        static RECEIVED: AtomicU64 = AtomicU64::new(0);
+        let nth = RECEIVED.fetch_add(1, Ordering::Relaxed);
+        let path = self
+            .part
+            .snapshot_dir()
+            .join(format!("incoming-test-{nth}.tmp"));
+        let mut snapshot = SnapshotFile::receiving(
+            std::fs::File::create_new(&path).expect("begin receiving"),
+            path.clone(),
+            InFlightSnapshot::register(&Arc::default(), &path),
+            &self.part.snapshot_gate(),
+        );
         snapshot.write_all(&body).await.expect("write the body");
         snapshot.shutdown().await.expect("finish the body");
         Snapshot { meta, snapshot }
@@ -195,7 +207,7 @@ impl DeposedLeader {
             leader_commit: Some(commit),
         };
         let response = self.part.raft.append_entries(request).await;
-        assert!(response.expect("append").is_success());
+        assert!(response.expect("append").is_ok());
     }
 
     /// Installs a newer leader's snapshot up to `index`.
@@ -205,7 +217,7 @@ impl DeposedLeader {
         let donor = build_snapshot(&donor_dir, upto).await;
         let request = InstallSnapshotRequest {
             vote: new_vote(),
-            meta: donor.meta().clone(),
+            meta: transfer_meta(donor.meta().clone()),
             offset: 0,
             data: std::fs::read(donor.path()).expect("snapshot body"),
             done: true,

@@ -649,7 +649,10 @@ async fn the_group_forms_when_the_first_candidate_dies_after_its_votes() {
         group: r.group_id(),
         message: RaftMessage::Vote(VoteRequest::new(
             openraft::alias::VoteOf::<LayoutConfig>::new(1, 0),
-            Some(openraft::LogId::default()),
+            Some(openraft::alias::LogIdOf::<LayoutConfig>::new(
+                openraft::vote::RaftLeaderId::new(0, 0),
+                0,
+            )),
         )),
     })
     .unwrap();

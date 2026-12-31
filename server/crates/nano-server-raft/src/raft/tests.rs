@@ -2018,7 +2018,7 @@ fn propose_error_classifies_forward_to_leader_as_retryable_leader() {
     // which `from_client_write` must classify as the retryable
     // `ProposeError::Leader` (→ HTTP 503) — not collapse to `Other` (→ 500).
     // This guards the classification the forwarded-503 contract relies on.
-    use openraft::error::{ClientWriteError, ForwardToLeader, RaftError};
+    use openraft::errors::{ClientWriteError, ForwardToLeader, RaftError};
 
     let fwd = RaftError::APIError(ClientWriteError::ForwardToLeader(ForwardToLeader {
         leader_id: Some(2),
@@ -2050,7 +2050,7 @@ fn propose_error_classifies_forward_to_leader_as_retryable_leader() {
 
     // A non-leader fatal error (a change-membership conflict) is NOT a
     // leadership race: it must fall to `Other`, not be mislabeled retryable.
-    use openraft::error::{ChangeMembershipError, InProgress};
+    use openraft::errors::{ChangeMembershipError, InProgress};
     let fatal = RaftError::APIError(ClientWriteError::<RaftConfig>::from(
         ChangeMembershipError::InProgress(InProgress {
             committed: None,
@@ -8973,6 +8973,11 @@ async fn applied_barrier_tells_a_slow_member_from_a_stalled_one() {
     assert!(start.elapsed() < std::time::Duration::from_secs(8) + APPLY_STALL * 2);
 }
 
+/// `meta` as the chunked transfer (0.9 wire) carries it.
+fn transfer_meta(meta: SnapshotMeta) -> openraft_legacy::network_v1::SnapshotMeta<RaftConfig> {
+    openraft_legacy::network_v1::SnapshotMeta::new(meta, "transfer".into())
+}
+
 /// Waits until every member has applied up to the leader's (node 0's)
 /// current `last_applied` — the applied-index barrier a test needs before
 /// touching a FOLLOWER's state (`propose` only waits for the leader).
@@ -8987,6 +8992,10 @@ async fn wait_all_applied(parts: &[RaftPartition]) {
         .await
         .expect("leader read index");
     let target = read_log_id.index();
+    let applied_index = |p: &RaftPartition| {
+        let applied = p.raft.metrics().borrow_watched().last_applied;
+        applied.map_or(0, |id| id.index)
+    };
     for (id, p) in parts.iter().enumerate() {
         // Lagging, cut off or fail-stopped look alike without the group's state.
         assert!(
@@ -9850,6 +9859,7 @@ async fn retire_drains_in_flight_work_and_fails_closed_past_the_bound() {
 /// writes into the durable directory after `crash` returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_drains_a_paused_snapshot_chunk_write_and_refuses_later_ones() {
+    use openraft_legacy::network_v1::ChunkedSnapshotReceiver;
     use tokio::io::AsyncWriteExt;
 
     let raft_dir = unique_log_dir("4497-receive-crash");
@@ -9865,7 +9875,7 @@ async fn a_crash_drains_a_paused_snapshot_chunk_write_and_refuses_later_ones() {
     // open (`done: false`) and its handle outlives the RPC.
     let chunk = |offset: u64, data: &[u8]| openraft_legacy::network_v1::InstallSnapshotRequest {
         vote: Vote::new_committed(99, 9),
-        meta: SnapshotMeta {
+        meta: openraft_legacy::network_v1::SnapshotMeta {
             last_log_id: None,
             last_membership: StoredMembership::default(),
             snapshot_id: "4497".into(),
@@ -14934,7 +14944,6 @@ async fn snapshot_cadence_driver_snapshots_at_normal_and_multiplied_thresholds()
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport,
         None,
-        false,
     )
     .await
     .expect("boot");
@@ -15085,7 +15094,7 @@ async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
 /// would make the receiver elect itself beside the leader and refuse it.
 #[tokio::test]
 async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
-    use crate::oraft::{LogId, SnapshotMeta, StoredMembership, Vote};
+    use crate::oraft::{LogId, StoredMembership, Vote};
 
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
     let part = RaftPartition::bootstrap_member(
@@ -15102,11 +15111,11 @@ async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
         let voters = std::collections::BTreeSet::from([voter]);
         crate::raft_net::RaftRpcRequest::InstallSnapshot(openraft_legacy::network_v1::InstallSnapshotRequest {
             vote: Vote::new_committed(2, 1),
-            meta: SnapshotMeta {
+            meta: openraft_legacy::network_v1::SnapshotMeta {
                 last_log_id: Some(log_id),
                 last_membership: StoredMembership::new(
                     Some(log_id),
-                    crate::oraft::Membership::new(vec![voters], ()),
+                    crate::oraft::Membership::new_with_defaults(vec![voters], []),
                 ),
                 snapshot_id: format!("names-{voter}"),
             },
@@ -15141,9 +15150,9 @@ async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
     let lid = |index: u64| LogId::new(crate::oraft::leader_id(1, 0), index);
     let membership = |index: u64, configs: &[u64]| Entry {
         log_id: lid(index),
-        payload: EntryPayload::Membership(Membership::new(
+        payload: EntryPayload::Membership(Membership::new_with_defaults(
             configs.iter().map(|&n| BTreeSet::from([n])).collect(),
-            None,
+            [],
         )),
     };
     // Node 1 starts empty and accepts `entries` from node 0, which announces
@@ -15201,7 +15210,7 @@ async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
         );
         // Leading from that prefix does not complete it either.
         if of.is_some() {
-            prefix.raft.trigger().elect().await.expect("elect");
+            prefix.raft.trigger().elect(false).await.expect("elect");
             assert!(
                 prefix
                     .wait_for_self_leadership(BUDGET)
@@ -15266,7 +15275,7 @@ async fn a_member_stopped_before_it_applied_its_first_copy_holds_part_of_it() {
     let entry = |index: u64| Entry {
         log_id: lid(index),
         payload: match index {
-            0 => EntryPayload::Membership(Membership::new(vec![BTreeSet::from([0])], None)),
+            0 => EntryPayload::Membership(Membership::new_with_defaults(vec![BTreeSet::from([0])], [])),
             _ => EntryPayload::Blank,
         },
     };
@@ -15339,7 +15348,9 @@ async fn refreshing_a_snapshot_behind_a_stalled_core_is_bounded() {
     part.raft.external_request(move |_| {
         entered.send(()).ok();
         stalled.recv().ok();
-    });
+    })
+    .await
+    .expect("the core runs");
     core_stalled.await.expect("the core is stalled");
     let refreshed = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -15646,7 +15657,9 @@ async fn park_core(raft: &crate::oraft::Raft) -> std::sync::mpsc::Sender<()> {
             let _ = entered_tx.send(());
             let _ = parked.recv();
         });
-    });
+    })
+    .await
+    .expect("the core runs");
     entered.await.expect("the core is parked");
     unpark
 }
@@ -15684,7 +15697,7 @@ async fn a_write_queued_inside_the_core_cannot_commit_after_a_suspension() {
     await_leader_blank_applied(&part).await;
     let unpark = park_core(&part.raft).await;
     let batch = ReplicatedBatch::new(vec![ReplicatedCommand::new(wait_process_command(), 1)]);
-    let _queued = part.raft.client_write_ff(batch).await.expect("queued");
+    let _queued = part.raft.client_write_ff(batch, None).await.expect("queued");
     assert_suspension_freezes(&part, unpark).await;
 }
 
@@ -15809,7 +15822,7 @@ async fn refuses_a_submission_queued_before_the_hold(suspend: bool) {
 /// not delivered, so an RPC in flight at a suspension completes no quorum.
 #[tokio::test]
 async fn a_reply_that_lands_after_the_gate_closes_is_withheld() {
-    use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+    use openraft::network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2};
     struct ClosesGate(Arc<AtomicBool>);
     impl RaftTransport for ClosesGate {
         fn send<'a>(
@@ -15860,7 +15873,7 @@ async fn a_reply_that_lands_after_the_gate_closes_is_withheld() {
 async fn the_latest_rpc_decides_whether_a_target_is_failing() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+    use openraft::network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2};
 
     struct Refusing(Arc<AtomicBool>);
     impl crate::raft_net::RaftTransport for Refusing {

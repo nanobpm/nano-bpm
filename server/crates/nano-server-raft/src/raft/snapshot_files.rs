@@ -215,11 +215,8 @@ impl GatedFile {
 impl SnapshotFile {
     /// A send-side snapshot handle over `path` (raft_net transfer tests).
     pub(crate) async fn open_for_test(path: PathBuf) -> std::io::Result<Self> {
-        Ok(Self {
-            file: tokio::fs::File::open(&path).await?,
-            path,
-            in_flight: None,
-        })
+        let file = tokio::fs::File::open(&path).await?;
+        Ok(Self::open(file, path, &Default::default()).await)
     }
 }
 
@@ -712,7 +709,6 @@ pub(crate) fn publish_test_snapshot(dir: &Path, last_log_id: LogId) {
     let meta = SnapshotMeta {
         last_log_id: Some(last_log_id),
         last_membership: StoredMembership::default(),
-        snapshot_id: format!("test-snap-{}", last_log_id.index),
     };
     write_snapshot_ptr(dir, &StoredSnapshot::new(meta, path)).expect("write snapshot pointer");
 }

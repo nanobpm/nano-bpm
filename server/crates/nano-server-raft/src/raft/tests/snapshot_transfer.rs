@@ -151,7 +151,7 @@ async fn compacted_leader(
     transport: Arc<dyn RaftTransport>,
 ) -> (RaftPartition, u64) {
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-    let leader = RaftPartition::bootstrap_member(0, 0, engine, transport, None, false)
+    let leader = RaftPartition::bootstrap_member(0, 0, engine, transport, None)
         .await
         .expect("boot leader");
     cluster.register(0, 0, leader.raft.clone());
@@ -200,7 +200,7 @@ async fn learner_catches_up(
     applied: u64,
 ) -> RaftPartition {
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-    let learner = RaftPartition::bootstrap_member(1, 0, engine, transport, None, true)
+    let learner = RaftPartition::bootstrap_member(1, 0, engine, transport, None)
         .await
         .expect("boot learner");
     cluster.register(0, 1, learner.raft.clone());

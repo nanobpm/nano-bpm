@@ -4,7 +4,7 @@
 //! brought up by snapshot instead, and replication to it goes on.
 
 use openraft::storage::RaftLogStorage;
-use openraft::{LogState, OptionalSend, RaftLogReader, SnapshotPolicy, StorageError};
+use openraft::{LogState, OptionalSend, RaftLogReader, SnapshotPolicy};
 
 use super::*;
 
@@ -35,6 +35,10 @@ impl RaftLogReader<RaftConfig> for CompactingReader {
         }
         self.0.inner.try_get_log_entries(range).await
     }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
+        self.0.inner.read_vote().await
+    }
 }
 
 impl RaftLogReader<RaftConfig> for CompactingLogStore {
@@ -43,6 +47,10 @@ impl RaftLogReader<RaftConfig> for CompactingLogStore {
         range: RB,
     ) -> Result<Vec<Entry>, std::io::Error> {
         self.inner.try_get_log_entries(range).await
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
+        self.inner.read_vote().await
     }
 }
 
@@ -61,20 +69,16 @@ impl RaftLogStorage<RaftConfig> for CompactingLogStore {
         if let Some(raft) = self.elect_during_vote_save.get()
             && !vote.is_committed()
         {
-            raft.trigger().elect().await.expect("trigger election");
+            raft.trigger().elect(false).await.expect("trigger election");
             tokio::task::yield_now().await;
         }
         self.inner.save_vote(vote).await
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
-        self.inner.read_vote().await
-    }
-
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: openraft::storage::LogFlushed<RaftConfig>,
+        callback: IOFlushed<RaftConfig>,
     ) -> Result<(), std::io::Error>
     where
         I: IntoIterator<Item = Entry> + OptionalSend,
@@ -83,8 +87,8 @@ impl RaftLogStorage<RaftConfig> for CompactingLogStore {
         self.inner.append(entries, callback).await
     }
 
-    async fn truncate(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
-        self.inner.truncate(log_id).await
+    async fn truncate_after(&mut self, last: Option<LogId>) -> Result<(), std::io::Error> {
+        self.inner.truncate_after(last).await
     }
 
     async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
@@ -138,7 +142,7 @@ pub(super) async fn boot(
     let config = Config {
         snapshot_policy: SnapshotPolicy::Never,
         max_payload_entries,
-        ..raft_config(0)
+        ..raft_config(log_retention(0, 0, None))
     };
     let state_machine = PartitionStateMachine::new(
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),

@@ -99,7 +99,7 @@ async fn move_leadership(
     transport.isolate(Some(old));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        part.raft.trigger().elect().await.expect("trigger election");
+        part.raft.trigger().elect(false).await.expect("trigger election");
         let won = wait_until(500, || {
             part.raft.metrics().borrow_watched().state == openraft::ServerState::Leader
         })
