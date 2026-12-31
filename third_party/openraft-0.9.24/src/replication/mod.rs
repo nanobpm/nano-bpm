@@ -8,6 +8,7 @@ pub(crate) mod request_id;
 pub(crate) mod response;
 
 use std::future::Future;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +59,20 @@ use crate::type_config::alias::JoinHandleOf;
 use crate::type_config::alias::LogIdOf;
 use crate::type_config::TypeConfigExt;
 use crate::AsyncRuntime;
+
+/// AppendEntries requests of this process that were not answered by their deadline. They count
+/// here because a log line can be dropped, and a progress report of an old term is ignored.
+static HEARTBEAT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static ENTRIES_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many AppendEntries requests all Raft instances of this process sent that were not answered
+/// by their deadline: heartbeats, and requests for log entries.
+pub fn append_entries_timeouts() -> (u64, u64) {
+    (
+        HEARTBEAT_TIMEOUTS.load(Ordering::Relaxed),
+        ENTRIES_TIMEOUTS.load(Ordering::Relaxed),
+    )
+}
 use crate::LogId;
 use crate::MessageSummary;
 use crate::OptionalSend;
@@ -540,6 +555,11 @@ where
         tracing::debug!("append_entries res: {:?}", res);
 
         let append_res = res.map_err(|_e| {
+            let timeouts = match request_id {
+                RequestId::HeartBeat => &HEARTBEAT_TIMEOUTS,
+                RequestId::AppendEntries { .. } | RequestId::Snapshot { .. } => &ENTRIES_TIMEOUTS,
+            };
+            timeouts.fetch_add(1, Ordering::Relaxed);
             let to = Timeout {
                 action: RPCTypes::AppendEntries,
                 id: self.session_id.vote_ref().leader_id().voted_for().unwrap(),

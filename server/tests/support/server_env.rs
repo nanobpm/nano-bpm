@@ -6,7 +6,10 @@ use std::process::Command;
 /// True for an inherited variable the server reads as configuration: every
 /// `NANOBPM_*` / `NANOBPMN_*` knob (e.g. `NANOBPMN_DATA_DIR`, which outranks
 /// `NANOBPMN_JOURNAL`; `NANOBPMN_READ_DB`; `NANOBPM_MCP_ENABLED`) plus `PORT`.
+/// In any case, as Windows looks variables up: a server there also reads
+/// `Nanobpmn_Raft_Election_Min_Ms`. Elsewhere it ignores such a name.
 pub fn is_server_config_var(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
     name.starts_with("NANOBPM") || name == "PORT"
 }
 

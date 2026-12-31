@@ -62,6 +62,8 @@ fn server_config_env_class_is_scrubbed() {
         "NANOBPMN_JOURNAL",
         "NANOBPM_MCP_ENABLED",
         "PORT",
+        "Nanobpmn_Raft_Election_Min_Ms",
+        "Port",
     ] {
         assert!(is_server_config_var(name), "{name} must be scrubbed");
     }

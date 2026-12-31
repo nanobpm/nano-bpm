@@ -384,6 +384,20 @@ pub(super) fn raft_config(partition_id: u64) -> Config {
     }
 }
 
+/// AppendEntries requests this process sent that were not answered within
+/// [`Config::append_entries_timeout`], in the Prometheus text format. Counted
+/// where the sender gives up, so unlike the log lines none can be missing.
+pub fn append_timeouts_prometheus_text() -> String {
+    let (heartbeats, entries) = openraft::append_entries_timeouts();
+    format!(
+        "# HELP nanobpm_raft_append_timeouts_total AppendEntries requests sent by this node \
+         that were not answered by their deadline, by kind.\n\
+         # TYPE nanobpm_raft_append_timeouts_total counter\n\
+         nanobpm_raft_append_timeouts_total{{kind=\"heartbeat\"}} {heartbeats}\n\
+         nanobpm_raft_append_timeouts_total{{kind=\"entries\"}} {entries}\n"
+    )
+}
+
 /// Per-partition live-log byte ceiling that drives a byte-based snapshot: when a
 /// partition's non-purged log exceeds this, the compaction governor triggers a
 /// snapshot regardless of the (entry-count) `LogsSinceLast` policy. The

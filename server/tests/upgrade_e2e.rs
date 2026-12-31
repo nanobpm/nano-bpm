@@ -7998,47 +7998,45 @@ const ONE_CPU_SETTLE: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
 const ONE_CPU_QUIET: Duration = Duration::from_secs(10);
 
-/// AppendEntries requests, `[all, heartbeats]`, that the members' logs report
-/// as not answered by their deadline.
+/// AppendEntries requests, `[all, heartbeats]`, that all members together sent
+/// and that were not answered by their deadline. The members count them: their
+/// logs may drop a line. A busy member may need a while to answer.
 #[cfg(target_os = "linux")]
-fn append_timeouts(logs: &str) -> [usize; 2] {
-    // openraft logs three lines per timeout. One names the RPC error, another
-    // the request, which is `HeartBeat` or `AppendEntries(id)`. A heartbeat it
-    // sends while it reads a log batch gets a single line of its own.
-    let during_read = "heartbeat error during a log read";
-    ["RPCError", "HeartBeat"].map(|marker| {
-        logs.lines()
-            .filter(|l| l.contains("when AppendEntries"))
-            .filter(|l| l.contains(marker) || l.contains(during_read))
-            .count()
+fn append_timeouts(c: &Cluster) -> [u64; 2] {
+    let of_member = |id: usize| {
+        let mut counts = None;
+        holds_within(Duration::from_secs(120), || {
+            counts = request(c.port(id), "GET", "/metrics", None)
+                .filter(|(code, _)| *code == 200)
+                .map(|(_, body)| append_timeouts_in(&body));
+            counts.is_some()
+        });
+        counts.unwrap_or_else(|| panic!("node {id} answers no /metrics"))
+    };
+    (0..NODES).map(of_member).fold([0; 2], |sum, member| {
+        [sum[0] + member[0], sum[1] + member[1]]
     })
 }
 
-/// One timeout counts once, although openraft logs it three times.
-#[cfg(target_os = "linux")]
+/// `[all, heartbeats]` in one member's `/metrics` answer.
+fn append_timeouts_in(metrics: &str) -> [u64; 2] {
+    let [heartbeats, entries] = ["heartbeat", "entries"].map(|kind| {
+        let series = format!("nanobpm_raft_append_timeouts_total{{kind=\"{kind}\"}} ");
+        let value = metrics.lines().find_map(|l| l.strip_prefix(&series));
+        value
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("the server does not count its {kind} timeouts"))
+    });
+    [heartbeats + entries, heartbeats]
+}
+
+/// The counters are read from the text the server renders.
 #[test]
-fn an_append_timeout_counts_once() {
-    let log = |request: &str| {
-        format!(
-            "WARN openraft::replication: error replication to target=0 error=timeout after 1s when AppendEntries 1->0\n\
-             ERROR openraft::replication: RPCError err=timeout after 1s when AppendEntries 1->0\n\
-             WARN handler: update progress error request_id={request} result=timeout after 1s when AppendEntries 1->0\n"
-        )
-    };
-    assert_eq!(append_timeouts(&log("AppendEntries(6)")), [1, 0]);
-    assert_eq!(append_timeouts(&log("HeartBeat")), [1, 1]);
-    let during_read = |error: &str| {
-        format!("WARN openraft::replication: heartbeat error during a log read: {error} target=0\n")
-    };
-    assert_eq!(
-        append_timeouts(&during_read("timeout after 1s when AppendEntries 1->0")),
-        [1, 1]
-    );
-    assert_eq!(append_timeouts(&during_read("Unreachable node")), [0, 0]);
-    assert_eq!(
-        append_timeouts("ERROR RPCError err=Unreachable node"),
-        [0, 0]
-    );
+fn append_timeouts_are_read_from_the_metrics() {
+    let text = nano_server_raft::raft::append_timeouts_prometheus_text();
+    assert_eq!(append_timeouts_in(&text), [0, 0]);
+    let text = text.replace("\"} 0\n", "\"} 3\n");
+    assert_eq!(append_timeouts_in(&text), [6, 3]);
 }
 
 /// The CPUs thread `tid` may use (0: the calling thread), if it exists.
@@ -8124,19 +8122,13 @@ fn a_widened_process_is_reported_and_left_alone() {
     let child = sleep.spawn().expect("sleep");
     let pid = child.id();
     let _guard = server_guard::ServerGuard::new(child);
-    // SAFETY: the set is initialized, of the size given, and `pid` is a child
-    // that is not reaped yet.
-    let allow = |set: &libc::cpu_set_t| unsafe {
-        libc::sched_setaffinity(pid as libc::pid_t, size_of::<libc::cpu_set_t>(), set)
-    };
-    // Again if a host that manages the CPUs of its processes undoes it.
-    assert!(holds_within(Duration::from_secs(20), || {
-        allow(&one) == 0 && limited_to(pid, &one)
-    }));
-    assert_eq!(allow(&wide), 0);
+    // The child inherits the CPUs of this thread, so it has more than `one`.
+    // Nothing sets them here: a host may forbid that, or undo it.
     let [checks, widened] = CpuWatch::start(vec![pid], one).finish();
     assert!(checks > 0 && widened == checks, "{widened} of {checks}");
     assert!(!limited_to(pid, &one), "the watch changed the process");
+    let own = allowed_cpus(pid as libc::pid_t).expect("the child's CPU set");
+    assert!(limited_to(pid, &own), "its own CPU set does limit it");
     // A process that cannot be read does not count as limited.
     assert!(!limited_to(u32::MAX, &one));
 }
@@ -8187,7 +8179,7 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
     // miss that window; this often, none does.
     // The filter and the worker count are what the server chooses by itself on
     // one CPU. They are set because this test's own environment, which the
-    // members inherit, could hide the timeouts or add a worker. The server's
+    // members inherit, could hide a divergence or add a worker. The server's
     // own knobs, the Raft timings among them, are not inherited.
     c.env = vec![
         ("NANOBPMN_ORPHAN_SWEEP_INTERVAL_MS", "5000"),
@@ -8222,9 +8214,8 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
         &c,
     );
     let before = quiet.and_then(|(v, _)| leaderships(&v)).unwrap();
-    let timeouts = |c: &Cluster| append_timeouts(&c.all_logs());
     let used = |c: &Cluster| (0..NODES).map(|id| cpu_seconds(c, id)).sum::<f64>();
-    let (at_start, used_before) = (timeouts(&c), used(&c));
+    let (at_start, used_before) = (append_timeouts(&c), used(&c));
     let pids = c.members.iter().filter_map(|m| m.child.as_ref());
     let watch = CpuWatch::start(pids.map(|child| child.0.id()).collect(), one);
 
@@ -8238,7 +8229,7 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
             r#"{{"processDefinitionId":"{OVERSIZED_PROCESS}"}}"#
         )),
     );
-    let (created, at_answer) = (started.elapsed(), timeouts(&c));
+    let (created, at_answer) = (started.elapsed(), append_timeouts(&c));
     std::thread::sleep(ONE_CPU_WATCH);
     // The answer does not show that the workload ran: a forwarded create is
     // answered with an error after 30 s, and may still commit. The watch ends
@@ -8247,7 +8238,7 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
     let active = holds_within(Duration::from_secs(120), || oversized_is_active(&c));
     std::thread::sleep(ONE_CPU_SETTLE);
     let watched = started.elapsed() - created;
-    let at_end = timeouts(&c);
+    let at_end = append_timeouts(&c);
     let share = 100.0 * (used(&c) - used_before) / started.elapsed().as_secs_f64();
     let checks = watch.finish();
     let mut after = None;
@@ -8255,7 +8246,7 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
         after = leader_views(&c).and_then(|v| leaderships(&v));
         after.is_some()
     });
-    let since = |to: [usize; 2], from: [usize; 2]| [to[0] - from[0], to[1] - from[1]];
+    let since = |to: [u64; 2], from: [u64; 2]| [to[0] - from[0], to[1] - from[1]];
     let status = answer.as_ref().map(|(code, _)| *code);
     eprintln!(
         "[one-cpu] create answered {status:?} after {created:.1?}, instance active: {active}; \
@@ -8277,7 +8268,12 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
         "a partition lost its leader\n{}",
         tail(&c.all_logs())
     );
-    assert_eq!(at_end, at_start, "AppendEntries timed out");
+    assert_eq!(
+        at_end,
+        at_start,
+        "AppendEntries timed out\n{}",
+        tail(&c.all_logs())
+    );
     c.assert_no_divergence("after the oversized create");
 }
 

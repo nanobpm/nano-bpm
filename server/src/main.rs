@@ -1867,6 +1867,10 @@ type DurableHandoffReceivers = std::collections::HashMap<
     ),
 >;
 
+/// Told each time the orphan sweep is about to use the read model.
+#[cfg(test)]
+type SweepProbe = Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>>;
+
 /// A closure a test seam runs once.
 #[cfg(test)]
 type TestHook = Box<dyn FnOnce() + Send>;
@@ -2505,6 +2509,11 @@ pub struct ServerImpl {
     /// window in which a proposer crash used to strand them without it.
     #[cfg(test)]
     crash_before_fanout_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only (#4988): when set, the orphan sweep reports each time it is
+    /// about to use the read model, first to read its suspects and then to
+    /// retire the orphans.
+    #[cfg(test)]
+    sweep_uses_read_model_for_test: SweepProbe,
     /// Test-only: fails partition 0's read barrier, so an in-request
     /// reconcile cannot run (#2252 review).
     #[cfg(test)]
@@ -3367,6 +3376,8 @@ impl ServerImpl {
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            sweep_uses_read_model_for_test: SweepProbe::default(),
             #[cfg(test)]
             fail_reconcile_barrier_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -28943,6 +28954,14 @@ impl ServerImpl {
         (live, resident, collected)
     }
 
+    #[cfg(test)]
+    fn report_sweep_uses_read_model(&self) {
+        let probe = self.sweep_uses_read_model_for_test.lock();
+        if let Some(probe) = &*probe.unwrap_or_else(|e| e.into_inner()) {
+            let _ = probe.send(());
+        }
+    }
+
     /// One pass of the orphan sweep; returns how many rows it retired.
     ///
     /// It reads and writes the read model on the blocking pool, never on an
@@ -28979,6 +28998,8 @@ impl ServerImpl {
         // #4311: page the SQLite Active rows and keep only those this first
         // live set does not hold, never the whole active backlog.
         let store = Arc::clone(&self.store);
+        #[cfg(test)]
+        self.report_sweep_uses_read_model();
         let suspects = tokio::task::spawn_blocking(move || {
             let suspects = store.orphan_suspects(&|k| is_orphan_suspect(k, &live, &collected));
             (suspects, live, resident, collected)
@@ -29035,6 +29056,8 @@ impl ServerImpl {
         }
         let live_count = live.len();
         let server = self.clone();
+        #[cfg(test)]
+        self.report_sweep_uses_read_model();
         // The gauge follows in the same job, so a sweep dropped while it waits
         // cannot retire rows without counting them.
         let retired = tokio::task::spawn_blocking(move || {
@@ -38241,6 +38264,7 @@ async fn metrics_body(server: &ServerImpl) -> String {
     // nodes (and over time) exposes it.
     let progress = raft_progress_rows(server).await;
     body.push_str(&render_raft_progress(&progress));
+    body.push_str(&crate::raft::append_timeouts_prometheus_text());
 
     // Observer replication lag (ADR 0072, #3591), from the leader's openraft
     // replication metrics.

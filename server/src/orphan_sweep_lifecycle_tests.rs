@@ -220,6 +220,14 @@ fn a_sweep_waiting_for_the_read_model_stops_no_other_task() {
             server
         }))
         .unwrap();
+    let (probe, uses_read_model) = channel();
+    *server.sweep_uses_read_model_for_test.lock().unwrap() = Some(probe);
+    // Only from here on would a wait for the read model show on the worker.
+    let sweep_reaches_read_model = || {
+        uses_read_model
+            .recv_timeout(Duration::from_secs(30))
+            .is_ok()
+    };
     let shard = server.store.shard_for_partition(0).unwrap();
     let (write, connection) = (shard.hold_write_lock(), shard.hold_connection());
 
@@ -259,6 +267,7 @@ fn a_sweep_waiting_for_the_read_model_stops_no_other_task() {
         let server = server.clone();
         async move { server.reconcile_orphans_once().await }
     });
+    let read_reached = sweep_reaches_read_model();
     let free_while_reading = pool_full && worker_is_free();
     drop(free);
     let read_waited = sweep_waits();
@@ -268,12 +277,17 @@ fn a_sweep_waiting_for_the_read_model_stops_no_other_task() {
     let (free, has_started) = fill_pool();
     drop(connection);
     let pool_full = has_started.recv_timeout(Duration::from_secs(30)).is_ok();
+    let retire_reached = sweep_reaches_read_model();
     let free_while_retiring = pool_full && worker_is_free();
     drop(free);
     let retire_waited = sweep_waits();
 
     drop(write);
     assert_eq!(rt.block_on(sweep).unwrap(), 0);
+    assert!(
+        read_reached && retire_reached,
+        "the sweep did not reach the read model with the pool full"
+    );
     assert!(
         free_while_reading,
         "reading the suspects blocked the worker"
