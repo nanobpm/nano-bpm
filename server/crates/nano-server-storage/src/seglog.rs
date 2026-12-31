@@ -6282,6 +6282,9 @@ pub fn adopt_legacy_exporting_revision(
 /// committed, so its state is already in the shard, and restoring it again
 /// would regress rows later events moved on. A no-op with
 /// [`TailRoute::Redeliver`], whose local shard is not the projection.
+///
+/// `state` is the recovered engine state, at the end of the journal. It tells
+/// which archived copies are ahead of a truncated journal.
 pub fn restore_pending_reseeds_before_tail(
     shard: &crate::readstore::ReadStore,
     dir: &Path,
@@ -6289,6 +6292,7 @@ pub fn restore_pending_reseeds_before_tail(
     floor: u64,
     surviving: &[&Event],
     route: TailRoute,
+    state: Option<&nanobpmn_engine_core::State>,
 ) -> io::Result<crate::readstore::BootPhases> {
     if route != TailRoute::Local {
         return restore_pending_phase_for_redelivery(shard, dir, partition, floor, surviving);
@@ -6316,12 +6320,19 @@ pub fn restore_pending_reseeds_before_tail(
             .retract_replayed_history(replayed.iter().copied())
             .map_err(io::Error::other)?;
     }
+    // As in [`finish_pending_reseeds`]: before the newest adoption is the
+    // recovery base, the recovered engine is older than the adopted state, so
+    // an instance it runs may have ended since.
+    let at_end = state
+        .filter(|_| pending.last().is_some_and(|(_, _, p)| reseed_is_based(p)))
+        .map(|state| (state, end));
     for (_, _, path) in pending {
         let marker = read_reseed_pending(&path)?;
         let cursor = shard.exported_position() as u64;
         if cursor > marker.fence {
             continue;
         }
+        let below_floor = cursor < floor;
         // #2589 review: first project every still-available event below the
         // fence. The adopted state cannot carry what those events did to
         // rows it no longer holds (a completion, a history deletion between
@@ -6329,7 +6340,7 @@ pub fn restore_pending_reseeds_before_tail(
         // set on rows it does hold.
         let from = cursor.max(floor);
         let to = marker.fence.min(end);
-        if cursor < floor {
+        if below_floor {
             // #2589 review: the shard sits below the compaction floor (it was
             // reset), and planting the cursor at this fence bypasses the
             // `CompactedGap` path that would restore completed history from
@@ -6337,7 +6348,8 @@ pub fn restore_pending_reseeds_before_tail(
             // path does, then retract every deletion in the skipped interval
             // so the archive never resurrects history deleted there.
             let (skipped, _) = surviving.split_at(span(floor, to)?);
-            restore_terminal_archive_below_floor(shard, None, skipped).map_err(io::Error::other)?;
+            restore_terminal_archive_below_floor(shard, at_end, skipped)
+                .map_err(io::Error::other)?;
         }
         if from == cursor && from < to {
             // #2589 review: an event in the interval may reference a
@@ -6354,6 +6366,10 @@ pub fn restore_pending_reseeds_before_tail(
             shard.export(&surviving[lo..hi]).map_err(io::Error::other)?;
         }
         reseed_from_adopted_state(shard, &marker.state).map_err(io::Error::other)?;
+        if below_floor {
+            // The restore above had no running instance to add these to.
+            shard.restore_kept_decisions().map_err(io::Error::other)?;
+        }
         // #3430 review: the adoption's phase never reaches the exporting gate
         // when its marker is restored here (no snapshot batch is replayed and
         // the phase events below the fence are skipped), so record it now,
@@ -6441,18 +6457,22 @@ fn span(floor: u64, to: u64) -> io::Result<usize> {
 /// the pending-adoption boot path so none drops archived history (#831, #1948,
 /// #2589).
 ///
-/// `end` is the engine state at the end of the journal, if the shard was
-/// reprojected from it: archived copies of the instances it runs are ahead of
-/// the journal, and are dropped instead (#4554).
+/// `end` is the engine state at the end of the journal and that position, if
+/// known: archived copies of the instances it runs are ahead of the journal,
+/// and are dropped instead (#4554). A failure to drop them is returned, before
+/// the caller moves the cursor: a later capture only upserts, so rows of lost
+/// events left behind would return on the next rebuild.
 fn restore_terminal_archive_below_floor(
     shard: &crate::readstore::ReadStore,
-    end: Option<&nanobpmn_engine_core::State>,
+    end: Option<(&nanobpmn_engine_core::State, u64)>,
     skipped: &[&Event],
 ) -> rusqlite::Result<()> {
+    if let Some((state, position)) = end {
+        shard.retract_archived_running(state, position)?;
+    }
     // Best-effort: an archive read failure must not abort boot recovery of
     // the live state.
-    let retracted = end.map_or(Ok(()), |state| shard.retract_archived_running(state));
-    match retracted.and_then(|()| shard.replay_terminal_archive()) {
+    match shard.replay_terminal_archive() {
         Ok(restored) if restored > 0 => tracing::info!(
             restored,
             "restored {restored} terminal/completed process instances from the durable \
@@ -6592,7 +6612,7 @@ fn reseed_from_engine_state(
     // cursor is planted past the surviving tail WITHOUT exporting it, so every
     // surviving deletion is retracted from the live store and the archive.
     // #4554: `state` alone says what the instances it runs look like.
-    restore_terminal_archive_below_floor(shard, Some(state), surviving)?;
+    restore_terminal_archive_below_floor(shard, Some((state, total)), surviving)?;
     // #3430: the reset wiped the recorded exporting phase and hold. Restore
     // the phase from the authoritative engine state, so the exporter's gate
     // starts in it (a paused engine stays paused), holding compaction at the
@@ -11094,7 +11114,8 @@ pub(crate) mod tests {
             .unwrap();
         let marker = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
         let store = ReadStore::open(None).expect("read store");
-        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local).unwrap();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local, None)
+            .unwrap();
         assert_eq!(store.process_instances().len(), 1);
         assert!(
             !finish_pending_reseeds(&store, &dir, 0, Some(&stale), TailRoute::Local, false)
@@ -11624,8 +11645,16 @@ pub(crate) mod tests {
             confirm_reseed_based(&marker).unwrap();
             let store = ReadStore::open(None).expect("read store");
             let surviving: Vec<&Event> = tail.iter().collect();
-            restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
-                .unwrap();
+            restore_pending_reseeds_before_tail(
+                &store,
+                &dir,
+                0,
+                0,
+                &surviving,
+                TailRoute::Local,
+                None,
+            )
+            .unwrap();
             assert_eq!(store.exported_position() as u64, fence);
             let (got, hold) = store.exporting_state();
             assert_eq!(got, phase);
@@ -11676,6 +11705,7 @@ pub(crate) mod tests {
                 0,
                 &surviving,
                 TailRoute::Redeliver,
+                None,
             )
             .unwrap();
             assert_eq!(below.exported_position(), 0, "no ack advanced");
@@ -11712,6 +11742,7 @@ pub(crate) mod tests {
                 0,
                 &phased_refs,
                 TailRoute::Redeliver,
+                None,
             )
             .unwrap();
             assert_eq!(inorder.exporting_state().0, ExportingPhase::Exporting);
@@ -11732,6 +11763,7 @@ pub(crate) mod tests {
                 0,
                 &surviving,
                 TailRoute::Redeliver,
+                None,
             )
             .unwrap();
             assert_eq!(store.exported_position() as u64, fence, "no ack advanced");
@@ -11814,6 +11846,7 @@ pub(crate) mod tests {
                 0,
                 &surviving,
                 TailRoute::Redeliver,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -11841,6 +11874,7 @@ pub(crate) mod tests {
                 0,
                 &surviving,
                 TailRoute::Redeliver,
+                None,
             )
             .unwrap();
             assert_eq!(again, at_fence, "second restart re-applies the phase");
@@ -11923,10 +11957,18 @@ pub(crate) mod tests {
 
         let store = ReadStore::open(None).expect("read store");
         let surviving: Vec<&Event> = tail.iter().collect();
-        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Redeliver)
-            .unwrap();
+        restore_pending_reseeds_before_tail(
+            &store,
+            &dir,
+            0,
+            0,
+            &surviving,
+            TailRoute::Redeliver,
+            None,
+        )
+        .unwrap();
         assert_eq!(store.exported_position(), 0, "redeliver: no-op");
-        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local, None)
             .unwrap();
         assert_eq!(
             store.exported_position() as u64,
@@ -12001,7 +12043,7 @@ pub(crate) mod tests {
 
         let store = ReadStore::open(None).expect("read store");
         let surviving: Vec<&Event> = tail.iter().collect();
-        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local, None)
             .unwrap();
         assert_eq!(
             store.exporting_state(),
@@ -12067,7 +12109,7 @@ pub(crate) mod tests {
             // Restart with the existing store.
             let store = ReadStore::open(Some(&path)).expect("reopen");
             assert_eq!(store.exported_position(), 5);
-            restore_pending_reseeds_before_tail(&store, &dir, 0, 5, &[], route).unwrap();
+            restore_pending_reseeds_before_tail(&store, &dir, 0, 5, &[], route, None).unwrap();
             assert_eq!(
                 store.exporting_state(),
                 (ExportingPhase::SoftPaused, Some(4)),
@@ -12133,7 +12175,7 @@ pub(crate) mod tests {
 
         let store = ReadStore::open(None).expect("read store");
         let surviving: Vec<&Event> = tail.iter().collect();
-        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local, None)
             .expect("the interval replays over the restored target definition");
         assert_eq!(store.exported_position(), tail.len());
         let row = store.process_instance(instance).expect("migrated instance");
@@ -12200,7 +12242,7 @@ pub(crate) mod tests {
 
         let store = ReadStore::open(None).expect("read store");
         let surviving: Vec<&Event> = tail.iter().collect();
-        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local, None)
             .expect("the interval replays over the restored archived definition");
         assert_eq!(store.exported_position(), tail.len());
         let row = store.process_instance(instance).expect("migrated instance");
@@ -12282,7 +12324,7 @@ pub(crate) mod tests {
 
         let store = ReadStore::open(None).expect("read store");
         let surviving: Vec<&Event> = tail.iter().collect();
-        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local, None)
             .unwrap();
         catch_up_shard(&store, 0, &surviving, Some(&second_state), TailRoute::Local).unwrap();
         finish_pending_reseeds(
@@ -12306,7 +12348,7 @@ pub(crate) mod tests {
         stale.instances.get_mut(&first_key).unwrap().state = ProcessInstanceState::Active;
         mark_reseed_pending(&dir, 0, 1, &stale).unwrap();
         let cursor = store.exported_position();
-        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local, None)
             .unwrap();
         assert_eq!(store.exported_position(), cursor);
         assert_eq!(
@@ -12381,7 +12423,7 @@ pub(crate) mod tests {
 
         let store = ReadStore::open(None).expect("read store");
         let surviving: Vec<&Event> = tail.iter().collect();
-        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local, None)
             .unwrap();
         assert_eq!(store.exported_position(), tail.len());
         assert_eq!(
@@ -12423,7 +12465,8 @@ pub(crate) mod tests {
         fs::write(dir.join(format!("{RESEED_PENDING_PREFIX}0-1-0")), b"{torn").unwrap();
         let store = ReadStore::open(None).expect("read store");
         assert!(
-            restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local).is_err()
+            restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local, None)
+                .is_err()
         );
         assert_eq!(
             pending_reseeds(&dir, 0).unwrap().len(),
@@ -12563,7 +12606,8 @@ pub(crate) mod tests {
         let (engine, _) = crate::journal::Journal::open_segmented(&engine_dir).unwrap();
         let marker = mark_reseed_pending(&dir, 0, 100, engine.engine_state()).unwrap();
         confirm_reseed_based(&marker).unwrap();
-        restore_pending_reseeds_before_tail(&store, &dir, 0, 100, &[], TailRoute::Local).unwrap();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 100, &[], TailRoute::Local, None)
+            .unwrap();
         assert_eq!(store.exported_position(), 100);
         assert_eq!(
             store.process_instance(999).map(|r| r.state),
@@ -12799,8 +12843,16 @@ pub(crate) mod tests {
         let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
         confirm_reseed_based(&marker).unwrap();
 
-        restore_pending_reseeds_before_tail(&store, &dir, 0, floor, &surviving, TailRoute::Local)
-            .unwrap();
+        restore_pending_reseeds_before_tail(
+            &store,
+            &dir,
+            0,
+            floor,
+            &surviving,
+            TailRoute::Local,
+            None,
+        )
+        .unwrap();
         assert_eq!(store.exported_position() as u64, fence);
         catch_up_shard(&store, floor, &surviving, None, TailRoute::Local).unwrap();
         assert_eq!(store.exported_position(), 5);
@@ -12889,6 +12941,7 @@ pub(crate) mod tests {
                     0,
                     &surviving,
                     TailRoute::Local,
+                    None,
                 )
                 .unwrap();
             }
@@ -12934,7 +12987,7 @@ pub(crate) mod tests {
         let marker = mark_reseed_pending(&dir, 0, 2, &adopted).unwrap();
         confirm_reseed_based(&marker).unwrap();
         let surviving = [&created, &completed];
-        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local, None)
             .unwrap();
         while store.drain_terminal_captures(16).unwrap() {}
         rebuild_from_surviving_tail(&store, 2, &[], "second rebuild").unwrap();
@@ -12976,7 +13029,7 @@ pub(crate) mod tests {
             confirm_reseed_based(&marker).unwrap();
         }
         let surviving: Vec<&Event> = log[4..].iter().collect();
-        restore_pending_reseeds_before_tail(&store, &dir, 0, 4, &surviving, TailRoute::Local)
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 4, &surviving, TailRoute::Local, None)
             .unwrap();
         catch_up_shard(&store, 4, &surviving, None, TailRoute::Local).unwrap();
         assert_eq!(store.exported_position(), log.len());

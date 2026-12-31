@@ -6130,6 +6130,38 @@ fn discard_abandoned_in_chunks(
     Ok(deleted)
 }
 
+/// Copies the rows of the dependent `table` that the live store lacks from the
+/// attached archive, if they meet `filter` (` AND …`, or empty).
+fn restore_archived_rows(conn: &Connection, table: &str, filter: &str) -> rusqlite::Result<()> {
+    let mut cols = shared_column_list(conn, "terminal_archive", "main", table)?;
+    if table == "decision_instances" {
+        // An archived key was minted by this store's live table at projection
+        // time and may now be held by another live row: restore without it and
+        // mint fresh ones (#3871).
+        cols = without_column(&cols, "decision_instance_key");
+    }
+    // #4467 review: never restore the parentless rows of an incomplete first
+    // capture, nor any dependent row whose instance the rebuilt store lacks
+    // (e.g. a reopened inferred completion retracted its archived parent).
+    let hide = if archived_independently(table) {
+        String::new()
+    } else {
+        format!(
+            "{} AND instance_key IN (SELECT key FROM main.process_instances)",
+            capture_incomplete_filter(conn, "terminal_archive", "instance_key")?
+        )
+    };
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO main.{table} ({cols}) \
+             SELECT {cols} FROM terminal_archive.{table} WHERE 1{hide}{filter} \
+             ORDER BY rowid"
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
 /// For each dependent archive table `include` accepts, the statement selecting
 /// the rowids of an instance (`?1`) and the one deleting a rowid (`?1`): what
 /// [`delete_dependent_rows`] runs.
@@ -10196,10 +10228,16 @@ impl ReadStore {
     /// instance, a reseed then has what `state` holds. Correlation history
     /// stays: a reseed keeps it on purpose ([`Self::reset_for_reseed`]).
     ///
+    /// Decision evaluations at or before `end`, the journal's last position,
+    /// stay as well: `state` has none, so no reseed could bring them back. One
+    /// of unknown position goes: if it was lost, the instance evaluates again,
+    /// possibly under the same key, and the old row would hide the new one.
+    ///
     /// Call it before [`Self::replay_terminal_archive`]. Idempotent.
     pub fn retract_archived_running(
         &self,
         state: &nanobpmn_engine_core::State,
+        end: u64,
     ) -> rusqlite::Result<()> {
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(());
@@ -10213,8 +10251,11 @@ impl ReadStore {
         let body = (|| -> rusqlite::Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let tables = dependent_row_deletes("terminal_archive", |table| {
-                !archived_independently(table) && table != "message_correlation_definitions"
+                !archived_independently(table)
+                    && table != "message_correlation_definitions"
+                    && table != "decision_instances"
             });
+            let end = i64::try_from(end).unwrap_or(i64::MAX);
             let mut running = state
                 .instances
                 .values()
@@ -10227,8 +10268,44 @@ impl ReadStore {
                 .execute(params![key])?;
                 // Also without that row: a first capture may be half done.
                 delete_dependent_rows(&conn, &tables, key, usize::MAX, DISCARD_CHUNK_ROWS)?;
+                conn.prepare_cached(
+                    "DELETE FROM terminal_archive.decision_instances \
+                     WHERE instance_key = ?1 AND (event_position = 0 OR event_position > ?2)",
+                )?
+                .execute(params![key, end])?;
                 Ok(())
             });
+            commit_or_rollback(&conn, body)
+        })();
+        detach_archive(&conn);
+        body
+    }
+
+    /// Restores the archived decision evaluations that
+    /// [`Self::retract_archived_running`] kept, for the instances the live
+    /// store holds by now. [`Self::replay_terminal_archive`] does so too, but
+    /// a pending adoption supplies its running instances only after that.
+    /// Idempotent.
+    pub fn restore_kept_decisions(&self) -> rusqlite::Result<()> {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(());
+        };
+        if !archive_present(archive)? {
+            return Ok(());
+        }
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Never restore an evaluation whose deletion is still queued.
+        drain_archive_retractions(&conn, Some(archive))?;
+        attach_archive(&conn, archive)?;
+        let body = (|| -> rusqlite::Result<()> {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let body = restore_archived_rows(
+                &conn,
+                "decision_instances",
+                " AND instance_key NOT IN (SELECT key FROM terminal_archive.process_instances)",
+            )
+            .and_then(|()| assign_decision_instance_keys(&conn).map(|_| ()));
             commit_or_rollback(&conn, body)
         })();
         detach_archive(&conn);
@@ -11107,34 +11184,7 @@ impl ReadStore {
                 )?;
             }
             for table in TERMINAL_ARCHIVE_DEP_TABLES {
-                let mut cols = shared_column_list(&conn, "terminal_archive", "main", table)?;
-                if table == "decision_instances" {
-                    // An archived key was minted by this store's live table
-                    // at projection time and may now be held by another live
-                    // row: restore without it and mint fresh ones (#3871).
-                    cols = without_column(&cols, "decision_instance_key");
-                }
-                // #4467 review: never restore the parentless rows of an
-                // incomplete first capture.
-                // #4467 review: nor any dependent row whose instance the
-                // rebuilt store lacks (e.g. a reopened inferred completion
-                // retracted its archived parent).
-                let hide = if archived_independently(table) {
-                    String::new()
-                } else {
-                    format!(
-                        "{} AND instance_key IN (SELECT key FROM main.process_instances)",
-                        capture_incomplete_filter(&conn, "terminal_archive", "instance_key")?
-                    )
-                };
-                conn.execute(
-                    &format!(
-                        "INSERT OR IGNORE INTO main.{table} ({cols}) \
-                         SELECT {cols} FROM terminal_archive.{table} WHERE 1{hide} \
-                         ORDER BY rowid"
-                    ),
-                    [],
-                )?;
+                restore_archived_rows(&conn, table, "")?;
             }
             assign_decision_instance_keys(&conn)?;
             Ok(n)
@@ -32288,6 +32338,39 @@ mod decision_deletion_tests {
         dir
     }
 
+    /// #4554 review: retracting the archived copy of a running instance keeps
+    /// the evaluations the journal still has, not the lost ones, nor one whose
+    /// position is unknown.
+    #[test]
+    fn retracting_a_running_instance_keeps_its_surviving_evaluations() {
+        let dir = temp_dir("4554-kept");
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+        let [created, completed] = instance(5);
+        let (kept, lost) = (evaluated_event(5, 100, 2), evaluated_event(5, 200, 1));
+        store.export(&[&created, &kept, &lost, &completed]).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        let archive = rusqlite::Connection::open(store.archive_path.clone().unwrap()).unwrap();
+        let archived = || -> Vec<i64> {
+            let mut stmt = archive
+                .prepare("SELECT decision_evaluation_key FROM decision_instances ORDER BY 1")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(archived(), [100, 100, 200]);
+        let engine = nanobpmn_engine_core::Engine::replay_partition(0, [created, kept]);
+        store.retract_archived_running(engine.state(), 2).unwrap();
+        assert_eq!(archived(), [100, 100]);
+        archive
+            .execute("UPDATE decision_instances SET event_position = 0", [])
+            .unwrap();
+        store.retract_archived_running(engine.state(), 2).unwrap();
+        assert!(archived().is_empty());
+        drop(archive);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #2478 (2): an evaluation archived with its completed instance (and a
     /// standalone evaluation, whichever way it reached the archive) must not
     /// come back on archive recovery after its deletion; an unrelated
@@ -37790,7 +37873,7 @@ mod element_instance_tests {
         let kept = [first, end, second].into_iter().chain(last);
         let engine = nanobpmn_engine_core::Engine::replay_partition(0, kept);
         for _ in 0..2 {
-            shard.retract_archived_running(engine.state()).unwrap();
+            shard.retract_archived_running(engine.state(), 3).unwrap();
             assert_eq!(archived(instances), [1]);
             assert_eq!(archived(variables), [1]);
         }

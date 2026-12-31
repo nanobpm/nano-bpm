@@ -12,6 +12,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use nanobpmn_engine_core::dmn::{DecisionType, EvaluatedDecision};
 use nanobpmn_engine_core::{Engine, Event, Key, ProcessInstanceState, State, Value};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -67,6 +68,47 @@ fn late(key: Key) -> Event {
         instance_key: key,
         variables: variable("late"),
     }
+}
+
+/// The evaluation key of `decided(key)`, which no other instance shares.
+fn evaluation(key: Key) -> Key {
+    1000 + key
+}
+
+fn decided_as(key: Key, evaluation: Key) -> Event {
+    Event::DecisionEvaluated {
+        instance_key: key,
+        element_instance_key: 500 + key,
+        element_id: "rule".to_string(),
+        decision_key: 70,
+        decision_id: "d".to_string(),
+        decision_output: Value::Int(1),
+        evaluated_decisions: vec![EvaluatedDecision {
+            decision_id: "d".to_string(),
+            decision_name: "D".to_string(),
+            decision_type: DecisionType::DecisionTable,
+            decision_output: Value::Int(1),
+            evaluated_inputs: Vec::new(),
+            matched_rules: Vec::new(),
+            decision_key: 70,
+            decision_version: 1,
+        }],
+        evaluated_at: 6,
+        decision_evaluation_key: evaluation,
+        failure: None,
+        decision_requirements_key: 77,
+        decision_requirements_id: "drg".to_string(),
+    }
+}
+
+/// An evaluation the journal kept. No engine snapshot has it.
+fn decided(key: Key) -> Event {
+    decided_as(key, evaluation(key))
+}
+
+/// What only the truncated part of a journal holds of an instance.
+fn lost_end(key: Key) -> [Event; 3] {
+    [late(key), decided_as(key, 2000 + key), completed(key)]
 }
 
 fn state_after(events: &[Event]) -> State {
@@ -193,7 +235,7 @@ impl Node {
         let (floor, route) = (self.floor as u64, TailRoute::Local);
         let tail: Vec<&Event> = self.log[self.floor..].iter().collect();
         adopt_legacy_exporting_revision(&store, state, Some((dir, 0))).unwrap();
-        restore_pending_reseeds_before_tail(&store, dir, 0, floor, &tail, route).unwrap();
+        restore_pending_reseeds_before_tail(&store, dir, 0, floor, &tail, route, state).unwrap();
         let held = catch_up_shard(&store, floor, &tail, state, route).unwrap();
         assert!(held.is_empty());
         finish_pending_reseeds(&store, dir, 0, state, route, false).unwrap();
@@ -244,6 +286,7 @@ impl Node {
     /// no row of a lost event.
     fn check(&self, store: &ReadStore, log: &[Event], when: &str) {
         let mut want = BTreeMap::new();
+        let mut decisions = BTreeSet::new();
         for event in log {
             match event {
                 Event::ProcessInstanceCreated { instance_key, .. } => {
@@ -252,12 +295,21 @@ impl Node {
                 Event::ProcessInstanceCompleted { instance_key } => {
                     want.insert(*instance_key, ProcessInstanceState::Completed);
                 }
+                Event::DecisionEvaluated { instance_key, .. } => {
+                    decisions.insert((*instance_key, evaluation(*instance_key)));
+                }
                 _ => unreachable!("not in these journals"),
             }
         }
         let rows = store.process_instances();
         let got: BTreeMap<Key, _> = rows.iter().map(|r| (r.key, r.state)).collect();
         assert_eq!(got, want, "{when}");
+        let rows = store.decision_instances();
+        let got: BTreeSet<(Key, Key)> = rows
+            .iter()
+            .map(|r| (r.instance_key, r.decision_evaluation_key))
+            .collect();
+        assert_eq!(got, decisions, "decisions, {when}");
         for key in want.keys() {
             let names: Vec<String> = store
                 .instance_variables(*key)
@@ -289,17 +341,18 @@ impl Node {
 }
 
 /// Instance 1 completed first. The journal then lost all that followed the
-/// creation of 2 and the end of 3.
+/// evaluation in 2 and the end of 3.
 fn truncated_journal() -> (Vec<Event>, Vec<Event>) {
     let kept = vec![
         created(1),
         completed(1),
         created(2),
+        decided(2),
         created(3),
         completed(3),
     ];
     let mut whole = kept.clone();
-    whole.extend([late(2), completed(2)]);
+    whole.extend(lost_end(2));
     (kept, whole)
 }
 
@@ -432,12 +485,14 @@ fn a_full_replay_survives_a_kill_after_every_commit() {
 /// Two pending adoptions, on either side of the floor of a journal that lost
 /// its end, over a wiped read model. Instance 10 runs since before the first
 /// fence and 11 since before the second, so each shows that its adoption is in
-/// the live store while the cursor is still before the fence.
+/// the live store while the cursor is still before the fence. The journal also
+/// lost the end of 10, which no replay creates again.
 #[test]
 fn pending_adoptions_survive_a_kill_after_every_commit() {
-    const FENCES: [usize; 2] = [4, 9];
+    const FENCES: [usize; 2] = [5, 10];
     let kept = vec![
         created(10),
+        decided(10),
         created(1),
         completed(1),
         created(2),
@@ -455,10 +510,11 @@ fn pending_adoptions_survive_a_kill_after_every_commit() {
         created(6),
     ];
     let mut whole = kept.clone();
-    whole.extend([late(6), completed(6)]);
+    whole.extend(lost_end(6));
+    whole.extend(lost_end(10));
     let node = Node {
         log: kept,
-        floor: 5,
+        floor: 6,
         legacy: false,
         snapshot: true,
     };
@@ -466,7 +522,7 @@ fn pending_adoptions_survive_a_kill_after_every_commit() {
         projected(dir, &whole, true);
         ReadStore::open(Some(&dir.join(LIVE)))
             .unwrap()
-            .reset()
+            .reset_for_reseed()
             .unwrap();
         for fence in FENCES {
             let state = state_after(&whole[..fence]);
@@ -499,4 +555,74 @@ fn pending_adoptions_survive_a_kill_after_every_commit() {
         ],
     );
     node.recovers_from_all(&images, 6);
+}
+
+/// A read model in `dir` that lost its live rows, not its archive, and must
+/// adopt the snapshot `adopted` at `fence`. Returns the marker.
+fn wiped_with_adoption(dir: &Path, whole: &[Event], fence: usize, adopted: &State) -> PathBuf {
+    projected(dir, whole, true);
+    let store = ReadStore::open(Some(&dir.join(LIVE))).unwrap();
+    store.reset_for_reseed().unwrap();
+    mark_reseed_pending(dir, 0, fence as u64, adopted).unwrap()
+}
+
+/// If the archive cannot drop the rows of lost events, a start must fail with
+/// its cursor below the floor, so that the next one tries again.
+#[test]
+fn a_failed_retraction_stops_the_start_before_the_cursor_moves() {
+    let kept = vec![created(2), decided(2)];
+    let mut whole = kept.clone();
+    whole.extend(lost_end(2));
+    let node = Node {
+        floor: kept.len(),
+        log: kept,
+        legacy: false,
+        snapshot: true,
+    };
+    for adoption in [false, true] {
+        let dir = temp_dir("failed-retraction");
+        if adoption {
+            let marker = wiped_with_adoption(&dir, &whole, node.floor, &state_after(&node.log));
+            confirm_reseed_based(&marker).unwrap();
+        } else {
+            projected(&dir, &whole, true);
+            // As after a reset for an incompatible schema.
+            let store = ReadStore::open(Some(&dir.join(LIVE))).unwrap();
+            store.reset_for_reseed().unwrap();
+        }
+        let archive = Connection::open(dir.join(ARCHIVE)).unwrap();
+        archive
+            .execute_batch(
+                "CREATE TRIGGER fail BEFORE DELETE ON variables \
+                 BEGIN SELECT RAISE(ABORT, 'no retraction'); END",
+            )
+            .unwrap();
+        let failed = catch_unwind(AssertUnwindSafe(|| node.start(&dir)));
+        assert!(failed.is_err(), "adoption: {adoption}");
+        assert_eq!(Files::read(&dir).cursor, 0, "adoption: {adoption}");
+        archive.execute_batch("DROP TRIGGER fail").unwrap();
+        drop(archive);
+        node.recovers(&dir, 2, &format!("adoption: {adoption}"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Until an adoption is the recovery base, the recovered engine is older than
+/// it: an instance the engine still runs may have ended, and its archived copy
+/// is then the only one.
+#[test]
+fn an_adoption_that_is_not_the_recovery_base_keeps_the_archive() {
+    let log = vec![created(1), completed(1)];
+    let dir = temp_dir("unbased");
+    wiped_with_adoption(&dir, &log, log.len(), &State::default());
+    let store = ReadStore::open(Some(&dir.join(LIVE))).unwrap();
+    let (floor, stale) = (log.len() as u64, state_after(&log[..1]));
+    let route = TailRoute::Local;
+    restore_pending_reseeds_before_tail(&store, &dir, 0, floor, &[], route, Some(&stale)).unwrap();
+    assert_eq!(
+        store.process_instance(1).map(|r| r.state),
+        Some(ProcessInstanceState::Completed)
+    );
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

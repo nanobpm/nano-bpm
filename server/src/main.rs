@@ -5081,6 +5081,7 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
             base_p,
             &p_events,
             route,
+            reseed_state,
         ) {
             Ok(phases) => read_model.stage_boot_phases(*pid, phases),
             Err(e) => {
@@ -41985,6 +41986,7 @@ async fn main() {
                         recovery.first_index,
                         &surviving,
                         ReadExporterCfg::from_env().tail_route(),
+                        Some(journal.engine_state()),
                     ) {
                         Ok(phases) => read_model.stage_boot_phases(0, phases),
                         Err(e) => {
