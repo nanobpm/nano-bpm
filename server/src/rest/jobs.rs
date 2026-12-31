@@ -6,6 +6,7 @@
 //! `search/jobs.rs`.
 
 use nano_server_runtime::activation::activate_across;
+use nanobpmn_engine_core::{ActivationHold, ActivationIdentity};
 
 use crate::*;
 
@@ -1592,6 +1593,204 @@ impl ServerImpl {
         Ok(())
     }
 
+    /// Gives up `activation` of `job_key`, which its worker never got (#4902):
+    /// ends the job's lock on the partition's CURRENT leader, so the next expiry
+    /// tick offers it again. `Ok(false)` when that activation no longer holds
+    /// the job; a later activation is never touched, whether or not either of
+    /// them has a lease token. `deadline` is the end of its lock as the gateway
+    /// knows it.
+    pub(crate) async fn release_job_activation(
+        &self,
+        job_key: Key,
+        activation: ActivationIdentity,
+        deadline: u64,
+    ) -> Result<bool, (u16, String)> {
+        use nano_falcon_protocol::cluster_join::FEATURE_JOB_ACTIVATION_RELEASE;
+        let Some(node) = self.route_by_leader(job_key) else {
+            return self
+                .release_job_activation_local(job_key, activation, deadline)
+                .await;
+        };
+        let link = self.peer_link(node).await?;
+        if !link.supports(FEATURE_JOB_ACTIVATION_RELEASE) {
+            return Err((
+                503,
+                "The partition's leader does not support the release yet.".into(),
+            ));
+        }
+        let response = link
+            .release_job_activation(job_key.to_string(), activation, deadline)
+            .await
+            .map_err(|error| (error.http_status(), error.to_string()))?;
+        match response.status {
+            409 => Ok(false),
+            status if is_ok_status(status) => Ok(true),
+            status => Err((status, peer_detail(&response))),
+        }
+    }
+
+    /// [`Self::release_job_activation`] on this node, which must lead the
+    /// partition.
+    ///
+    /// A soft lock is ended in memory only: no other replica has it, so a
+    /// replicated change would be refused by them and diverge the group. A
+    /// durable lock is ended through the log. The activation guard is held from
+    /// the comparison to the apply, so this node cannot activate the job in
+    /// between; the proposal is refused outside the leadership term of the
+    /// comparison, so no other leader can have done so either.
+    pub(crate) async fn release_job_activation_local(
+        &self,
+        job_key: Key,
+        activation: ActivationIdentity,
+        deadline: u64,
+    ) -> Result<bool, (u16, String)> {
+        let end_lock = Command::UpdateJob {
+            job_key,
+            retries: None,
+            timeout: Some(0),
+            priority: None,
+            lease_token: activation.lease_token.clone(),
+        };
+        let p = nanobpmn_engine_core::partition_of(job_key);
+        let not_led = || (503, format!("This node does not lead partition {p}."));
+        let handle = self.engine_handle_for(p).ok_or_else(not_led)?;
+        if !self.raft_replicated() {
+            let (released, commit) = handle
+                .with(move |journal| {
+                    Self::end_activation_direct(journal, job_key, &activation, end_lock)
+                })
+                .await
+                .map_err(|e| (500, e.to_string()))?;
+            commit.wait().await;
+            return Ok(released);
+        }
+
+        let part = self.raft.get(p).ok_or_else(not_led)?;
+        let _guard = self
+            .activation_guards
+            .get(p as usize)
+            .ok_or_else(not_led)?
+            .lock()
+            .await;
+        let node_id = self.engine.topology().node_id as u64;
+        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+            return Err(not_led());
+        }
+        match self
+            .end_soft_hold(&handle, p, job_key, &activation, deadline)
+            .await
+        {
+            ActivationHold::Soft => return Ok(true),
+            ActivationHold::Gone | ActivationHold::Durable => {}
+        }
+        // A new leader may not have applied its predecessor's last entries. One of
+        // them may be this very activation, or a later one: only the state after
+        // them decides.
+        // The read index is never older than this leadership's first entry, so its
+        // term is the one this node leads in.
+        let term =
+            tokio::time::timeout(crate::falcon::job_ack_timeout(), part.ensure_linearizable())
+                .await
+                .map_err(|_| (503, "The partition's log did not catch up in time.".into()))?
+                .map_err(|e| (503, e))?
+                .map(|read_index| read_index.leader_id.term)
+                .ok_or_else(not_led)?;
+        match self
+            .end_soft_hold(&handle, p, job_key, &activation, deadline)
+            .await
+        {
+            ActivationHold::Gone => return Ok(false),
+            ActivationHold::Soft => return Ok(true),
+            ActivationHold::Durable => {}
+        }
+        #[cfg(test)]
+        JobPark::pause(&BEFORE_LOCK_END).await;
+        // Awaited to its end under the guard, like `activate_on_raft`.
+        let applied = part
+            .propose_result_in_term(end_lock, now_millis(), term)
+            .await
+            .map_err(|e| (503, e.to_string()))?;
+        match applied.error {
+            // The lock ended between the comparison and the apply.
+            Some(_) => Ok(false),
+            None => Ok(true),
+        }
+    }
+
+    /// How `activation` holds `job_key` now; a soft lock is ended in the same
+    /// engine turn. A lease this leader has only in its predecessor's digest is
+    /// soft too. The release is remembered in the same turn, whatever the hold: no
+    /// digest, not even one still on its way here, brings the lease back.
+    async fn end_soft_hold(
+        &self,
+        handle: &DeepthiHandle,
+        p: u64,
+        job_key: Key,
+        activation: &ActivationIdentity,
+        deadline: u64,
+    ) -> ActivationHold {
+        let activation = activation.clone();
+        let uses_digests = self.lease_digest;
+        let digests = self.lease_digests.clone();
+        let released = self.released_leases.clone();
+        handle
+            .with(move |journal| {
+                let hold = journal.engine().activation_hold(job_key, &activation);
+                let in_digest = uses_digests && {
+                    // An `UpdateJob` may have moved either deadline since the offer.
+                    let held_until = (hold != ActivationHold::Gone)
+                        .then(|| journal.state().jobs.get(&job_key)?.deadline)
+                        .flatten();
+                    let digest_until = digests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&p)
+                        .and_then(|digest| digest.lease_until(job_key, &activation));
+                    let until = deadline
+                        .max(held_until.unwrap_or(0))
+                        .max(digest_until.unwrap_or(0));
+                    let newly_released = released
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(p)
+                        .or_default()
+                        .add(job_key, &activation, until);
+                    newly_released && digest_until.is_some()
+                };
+                match hold {
+                    ActivationHold::Soft => {
+                        journal.end_soft_activation(job_key, &activation, now_millis());
+                        ActivationHold::Soft
+                    }
+                    ActivationHold::Gone if in_digest => ActivationHold::Soft,
+                    hold => hold,
+                }
+            })
+            .await
+    }
+
+    /// Compares and ends an activation's lock in ONE engine turn, so no later
+    /// activation can come in between (#4902). Non-Raft only: under Raft a durable
+    /// lock is ended by a proposal (see `release_job_activation_local`).
+    fn end_activation_direct(
+        journal: &mut Journal,
+        job_key: Key,
+        activation: &ActivationIdentity,
+        end_lock: Command,
+    ) -> Result<(bool, Commit), EngineError> {
+        let now = now_millis();
+        match journal.engine().activation_hold(job_key, activation) {
+            ActivationHold::Gone => Ok((false, Commit::ready())),
+            ActivationHold::Soft => Ok((
+                journal.end_soft_activation(job_key, activation, now),
+                Commit::ready(),
+            )),
+            ActivationHold::Durable => journal
+                .apply_command_at(end_lock, now)
+                .map(|(_, commit)| (true, commit)),
+        }
+    }
+
     pub(crate) async fn activate_jobs_impl(
         &self,
         body: &models::JobActivationRequest,
@@ -1729,7 +1928,7 @@ impl ServerImpl {
                 // drained-and-gone one-shot client doesn't keep counting as a live
                 // worker until timeout + grace (masking starvation).
                 return Ok(Resp::Status200_TheListOfActivatedJobs(
-                    models::JobActivationResult::new(jobs),
+                    models::JobActivationResult::new(jobs.into_iter().map(|j| j.job).collect()),
                 ));
             }
 
@@ -1787,7 +1986,7 @@ impl ServerImpl {
         timeout: u64,
         fetch_variable: Option<&[String]>,
         with_lease: bool,
-    ) -> Vec<models::ActivatedJobResult> {
+    ) -> Vec<GrantedJob> {
         // Drain demand for the drain-stall guard (#2839): any activation attempt
         // with capacity, even one that returns no job, means a consumer is
         // present. A zero-capacity poll can drain nothing, so it is not demand.
@@ -1843,7 +2042,7 @@ impl ServerImpl {
         self.resolve_activated_secrets(activated)
             .await
             .into_iter()
-            .map(|activated| activated_job_result(activated, fetch_variable))
+            .map(|activated| GrantedJob::project(activated, fetch_variable))
             .collect()
     }
 
@@ -2040,29 +2239,44 @@ impl ServerImpl {
             Ok(r) if r.error.is_none() => r,
             _ => return Vec::new(),
         };
-        let job_keys: Vec<Key> = response
-            .events
-            .iter()
-            .filter_map(|e| match e {
-                Event::JobActivated { job_key, .. } => Some(*job_key),
-                _ => None,
-            })
-            .collect();
-        if job_keys.is_empty() {
+        let granted = granted_activations(&response.events);
+        if granted.is_empty() {
             return Vec::new();
         }
-        let activated: Vec<ActivatedJobWithIdentity> = handle
-            .with(move |journal| {
-                let jobs = job_keys
-                    .into_iter()
-                    .filter_map(|key| journal.resident_activated_job(key))
-                    .collect();
-                activated_jobs_with_identity(journal, jobs)
-            })
-            .await;
+        #[cfg(test)]
+        JobPark::pause(&BEFORE_PROJECTION).await;
+        let activated = Self::project_activated(&handle, granted).await;
         #[cfg(feature = "console")]
         self.record_trace_activations(&activated, worker);
         activated
+    }
+
+    /// Reads the jobs of a committed activation for their worker. A later engine
+    /// turn than the activation itself: their deadlines may have been moved since.
+    /// Another leader may even have given a job to its next worker, so a job that
+    /// this activation no longer holds is left out: read by its key alone, it
+    /// would carry the next worker's identity, and giving up the failed push would
+    /// end that worker's lock (#4902).
+    pub(crate) async fn project_activated(
+        handle: &DeepthiHandle,
+        granted: Vec<(Key, ActivationIdentity)>,
+    ) -> Vec<ActivatedJobWithIdentity> {
+        handle
+            .with(move |journal| {
+                let jobs = granted
+                    .into_iter()
+                    .filter_map(|(key, activation)| {
+                        match journal.engine().activation_hold(key, &activation) {
+                            ActivationHold::Gone => None,
+                            ActivationHold::Soft | ActivationHold::Durable => {
+                                journal.resident_activated_job(key)
+                            }
+                        }
+                    })
+                    .collect();
+                activated_jobs_with_identity(journal, jobs)
+            })
+            .await
     }
 
     /// Feeds a batch of just-activated jobs into the console trace projection.
@@ -2098,6 +2312,58 @@ fn job_type_equality(filter: &Option<models::StringFilterProperty>) -> Option<St
         Some(models::StringFilterProperty::AdvancedStringFilter(a)) => a.dollar_eq.clone(),
         None => None,
     }
+}
+
+/// The activations a committed `ActivateJobs` granted, as its own events name
+/// them.
+fn granted_activations(events: &[Event]) -> Vec<(Key, ActivationIdentity)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::JobActivated {
+                job_key,
+                worker,
+                activated_at: Some(activated_at),
+                lease_token,
+                ..
+            } => Some((
+                *job_key,
+                ActivationIdentity {
+                    worker: worker.clone(),
+                    activated_at: *activated_at,
+                    lease_token: lease_token.clone(),
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Parks a job's activation or release at a point where another leader can take
+/// the job (#4902).
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct JobPark {
+    pub(crate) reached: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) resume: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+impl JobPark {
+    async fn pause(at: &'static tokio::task::LocalKey<Self>) {
+        if let Ok(park) = at.try_with(Clone::clone) {
+            park.reached.notify_one();
+            park.resume.notified().await;
+        }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Between a release's last comparison and its proposal.
+    pub(crate) static BEFORE_LOCK_END: JobPark;
+    /// Between a committed activation and the read of its jobs.
+    pub(crate) static BEFORE_PROJECTION: JobPark;
 }
 
 #[cfg(test)]

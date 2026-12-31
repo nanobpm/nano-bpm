@@ -124,7 +124,7 @@ fn a_digest_recovered_lease_attributes_the_real_worker_never_the_sentinel() {
     // Failover: the promoted leader recovers the in-flight lease from the
     // previous leader's digest, which carries the real worker.
     let (_, mut promoted, job_key) = leader_and_follower("W");
-    assert!(promoted.recover_lease(job_key, 1_000, Some("W"), 0));
+    assert!(promoted.recover_lease(job_key, 1_000, Some("W"), None, 0));
     let mut command = Command::fail_job(job_key, 0, "boom");
     promoted.stamp_terminal_attribution(&mut command);
     let events = promoted.apply_command(command).unwrap();
@@ -133,14 +133,14 @@ fn a_digest_recovered_lease_attributes_the_real_worker_never_the_sentinel() {
     // A digest from an older leader carries no worker: the lease is held, but
     // the terminal event is attributed to nobody — never the sentinel.
     let (_, mut promoted, job_key) = leader_and_follower("W");
-    assert!(promoted.recover_lease(job_key, 1_000, None, 0));
+    assert!(promoted.recover_lease(job_key, 1_000, None, None, 0));
     let mut command = Command::throw_job_error(job_key, "E", "boom");
     promoted.stamp_terminal_attribution(&mut command);
     let events = promoted.apply_command(command).unwrap();
     assert_eq!(terminal_worker(&events), Some(None));
     // Even unstamped (live-state capture), the sentinel never leaks.
     let (_, mut promoted, job_key) = leader_and_follower("W");
-    assert!(promoted.recover_lease(job_key, 1_000, None, 0));
+    assert!(promoted.recover_lease(job_key, 1_000, None, None, 0));
     let events = promoted
         .apply_command(Command::complete_job(job_key))
         .unwrap();
@@ -179,7 +179,7 @@ fn a_worker_less_digest_lease_never_retains_the_sentinel_in_state() {
         |k| Command::throw_job_error(k, "E", "boom"),
     ] {
         let (_, mut promoted, job_key) = leader_and_follower("W");
-        assert!(promoted.recover_lease(job_key, 1_000, None, 0));
+        assert!(promoted.recover_lease(job_key, 1_000, None, None, 0));
         let mut command: Command = command(job_key);
         promoted.stamp_terminal_attribution(&mut command);
         promoted.apply_command(command).unwrap();
@@ -1117,12 +1117,9 @@ fn cascade_deadlines_ignore_unrelated_activated_jobs_on_both_iteration_sides() {
     );
 }
 
-/// #1856 review: a soft-activated job migrated onto an agent-marked target is
-/// still a soft (unjournaled) activation, so the cascade stamp must cover it —
-/// stamp eligibility and `job_terminal_deadline`'s fallback must use the SAME
-/// soft-activation predicate (live lock state, not model-derived durability).
-#[test]
-fn a_soft_job_migrated_to_an_agent_marked_target_keeps_its_cascade_deadline() {
+/// A leader whose soft-activated job (worker "W", granted at 0 until 1_000) was
+/// migrated onto an agent-marked task, and its follower, which has no lock.
+fn soft_job_on_an_agent_marked_task() -> (Engine, Engine, Key) {
     let (mut leader, mut follower, job_key) = leader_and_follower("W");
     let agent_marked = ProcessBuilder::new("order")
         .start_event("start")
@@ -1161,6 +1158,86 @@ fn a_soft_job_migrated_to_an_agent_marked_target_keeps_its_cascade_deadline() {
             && !leader.state().jobs[&job_key].durable_activation,
         "the migrated job is still a soft activation"
     );
+    (leader, follower, job_key)
+}
+
+/// #4902 review: such a lock is still soft, so it is given up and expired in
+/// memory on the leader only. A replicated change would diverge the replicas.
+#[test]
+fn a_soft_job_migrated_to_an_agent_marked_target_is_released_softly() {
+    let (mut leader, mut follower, job_key) = soft_job_on_an_agent_marked_task();
+    let own = crate::ActivationIdentity {
+        worker: "W".into(),
+        activated_at: 0,
+        lease_token: None,
+    };
+    assert_eq!(
+        leader.activation_hold(job_key, &own),
+        crate::ActivationHold::Soft
+    );
+    assert_eq!(leader.activated_leases(), vec![(job_key, 1_000)]);
+    assert!(leader.end_soft_activation(job_key, &own, 200));
+    for replica in [&mut leader, &mut follower] {
+        let expired = replica
+            .apply_command_at(
+                Command::ExpireJobsByDurability {
+                    now: 200,
+                    durable: true,
+                },
+                200,
+            )
+            .unwrap();
+        assert!(expired.is_empty(), "the replicated expiry leaves it alone");
+    }
+    let expired = leader
+        .apply_command_at(
+            Command::ExpireJobsByDurability {
+                now: 200,
+                durable: false,
+            },
+            200,
+        )
+        .unwrap();
+    assert_eq!(expired.len(), 1, "the leader's own tick frees it");
+    assert_eq!(
+        leader.state().jobs[&job_key].state,
+        crate::state::JobState::Created
+    );
+}
+
+/// The next activation of such a job is replicated: the leader, which still has
+/// the soft lock, must grant it exactly like a follower, which never had one.
+#[test]
+fn a_migrated_soft_job_is_activated_alike_on_every_replica() {
+    let (mut leader, mut follower, job_key) = soft_job_on_an_agent_marked_task();
+    for replica in [&mut leader, &mut follower] {
+        replica
+            .apply_command_at(
+                Command::ActivateJobsByKey {
+                    job_keys: vec![job_key],
+                    worker: "next".into(),
+                    timeout: 1_000,
+                    now: 1_000,
+                    fetch_variables: Vec::new(),
+                    with_lease: false,
+                },
+                1_000,
+            )
+            .unwrap();
+        let job = &replica.state().jobs[&job_key];
+        assert_eq!(job.deadline, Some(2_000));
+        assert!(job.has_replicated_lock());
+    }
+}
+
+/// #1856 review: a soft-activated job migrated onto an agent-marked target is
+/// still a soft (unjournaled) activation, so the cascade stamp must cover it —
+/// stamp eligibility and `job_terminal_deadline`'s fallback must use the SAME
+/// soft-activation predicate (live lock state, not model-derived durability).
+#[test]
+fn a_soft_job_migrated_to_an_agent_marked_target_keeps_its_cascade_deadline() {
+    let (mut leader, mut follower, job_key) = soft_job_on_an_agent_marked_task();
+    let instance_key = leader.state().jobs[&job_key].instance_key;
     let (on_leader, on_follower) = replicate_stamped(
         &mut leader,
         &mut follower,
