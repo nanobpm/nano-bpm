@@ -20,9 +20,8 @@ use crate::model::ElementId;
 use crate::shared_map::{SharedMap, SharedQueue};
 use crate::state::types::Key;
 
-/// Most records kept, projected or not. Past it the
-/// oldest go, and a replica that catches up from the snapshot falls back to
-/// what it knew without them.
+/// Most records kept, projected or not. Past it the oldest go, and a replica
+/// that catches up from the snapshot falls back to what it knew without them.
 pub const ENDED_ELEMENTS_CAP: usize = 1 << 18;
 
 /// One ended element instance, as the read model reports it.

@@ -21523,8 +21523,17 @@ mod tests {
 
     /// Runs `command` on `journal` as the Raft entry at `index`.
     fn apply_raft_entry(journal: &mut Journal, index: u64, command: Command) -> Vec<Event> {
+        apply_raft_entry_at(journal, index, command, 0)
+    }
+
+    fn apply_raft_entry_at(
+        journal: &mut Journal,
+        index: u64,
+        command: Command,
+        now: u64,
+    ) -> Vec<Event> {
         journal.begin_raft_entry();
-        let _ = journal.apply_command_at(command, 0).expect("applies");
+        let _ = journal.apply_command_at(command, now).expect("applies");
         let (events, _) = journal
             .commit_raft_entry(index, String::new())
             .expect("the entry commits");
@@ -21632,16 +21641,23 @@ mod tests {
             rows
         };
         let kept = |j: &Journal| j.engine().state().ended_elements.len();
+        let start: u64 = 1_700_000_000_000;
         let mut member = Journal::in_memory();
-        apply_raft_entry(&mut member, 1, Command::DeployProcess(demo()));
-        apply_raft_entry(&mut member, 2, Command::create_instance("demo"));
+        // Replicated elements are dated once the partition activated it.
+        member.engine.set_capability_activation_envelope(vec![
+            nanobpmn_engine_core::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY.into(),
+        ]);
+        apply_raft_entry_at(&mut member, 1, Command::DeployProcess(demo()), start + 1);
+        apply_raft_entry_at(&mut member, 2, Command::create_instance("demo"), start + 2);
         let before = kept(&member);
         assert!(before > 0);
         member.acknowledge_backfill();
         assert_eq!(member.projected_through(), Some(2));
-        apply_raft_entry(&mut member, 3, Command::create_instance("demo"));
+        apply_raft_entry_at(&mut member, 3, Command::create_instance("demo"), start + 3);
         assert_eq!(member.projected_through(), Some(2));
         let want = rows(&member.engine_snapshot());
+        let ends: Vec<_> = want.iter().filter_map(|r| r.2).collect();
+        assert_eq!(ends, [start + 2, start + 3]);
         member.elements_projected(entry_id(3));
         assert_eq!(member.projected_through(), Some(3));
 
