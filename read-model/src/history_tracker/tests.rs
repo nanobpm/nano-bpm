@@ -66,7 +66,7 @@ fn job(key: i64, instance: i64, retries: i64) -> String {
 }
 
 fn plan(store: &ReadStore) -> DigestPlan {
-    let schema = schema_info(&store.conn.lock().unwrap()).unwrap();
+    let schema = live_schema(schema_info(&store.conn.lock().unwrap()).unwrap());
     live_plan(&schema, &schema).unwrap()
 }
 
@@ -221,6 +221,52 @@ fn the_process_of_a_correlation_is_not_compared() {
     assert_ne!(before, full(&b));
 }
 
+/// #4692 review: a v61 release rolled back onto a v62 store has the columns
+/// of a correlation's process, but fills in none and does not know they are
+/// node-local. A fill on this node alone leaves both histories equal, by the
+/// plan each release derives from the schemas they exchange.
+#[test]
+fn a_rolled_back_v61_peer_does_not_compare_the_process_of_a_correlation() {
+    let dir = Dir::new("rolled-back-v61");
+    let (old, new) = (dir.store("a.sqlite", 3), dir.store("b.sqlite", 3));
+    let correlation = "INSERT INTO correlated_message_subscriptions (message_key, \
+         subscription_key, instance_key, element_instance_key, element_id, message_name, \
+         correlation_key, correlation_time_ms, partition_id) \
+         VALUES (1, 2, 3, 4, 'e', 'm', 'k', 0, 1)";
+    sql(&old, correlation);
+    sql(&new, correlation);
+    sql(
+        &new,
+        "UPDATE correlated_message_subscriptions SET process_definition_id = 'p', \
+         process_definition_key = 7, process_definition_version = 2",
+    );
+    let schema = |store: &ReadStore| schema_info(&store.conn.lock().unwrap()).unwrap();
+    let ours = live_schema(schema(&new));
+    let digest = |store: &ReadStore, plan: &DigestPlan| {
+        digest_file(store.path().unwrap(), plan).unwrap().tables
+    };
+    // It sends its file's schema as it is: rolled back, or never upgraded.
+    let rolled_back = SchemaInfo {
+        release_version: 61,
+        ..schema(&old)
+    };
+    assert_eq!(rolled_back.version, 62);
+    let mut never_upgraded = rolled_back.clone();
+    never_upgraded.version = 61;
+    let correlations = "correlated_message_subscriptions";
+    for column in ["id", "key", "version"].map(|c| format!("process_definition_{c}")) {
+        let columns = never_upgraded.tables.get_mut(correlations).unwrap();
+        assert!(columns.remove(&column));
+    }
+    for peer in [&rolled_back, &never_upgraded] {
+        for plan in [live_plan(peer, &ours), live_plan(&ours, peer)] {
+            let plan = plan.expect("comparable");
+            assert!(plan.tables[correlations].contains("element_id"));
+            assert_eq!(digest(&new, &plan), digest(&old, &plan));
+        }
+    }
+}
+
 /// #4554 review: each node derives the plan with its own release, and a
 /// table's digest covers its column names. So a v61 node must leave out only
 /// what a v60 peer leaves out, or no go-live between the two succeeds.
@@ -289,17 +335,6 @@ fn a_rolled_back_peer_on_a_v61_store_compares_the_same_columns() {
     // Two v61 releases still leave the v61 columns out.
     let both = live_plan(&v61, &schema(&old)).unwrap();
     assert!(!both.tables["sequence_flows_taken"].contains("event_position"));
-    // #4692: a v61 release does not know the v62 columns are node-local.
-    let v61_release = SchemaInfo {
-        release_version: 61,
-        ..schema(&old)
-    };
-    let mixed = live_plan(&v61, &v61_release).unwrap();
-    assert!(!mixed.tables["sequence_flows_taken"].contains("event_position"));
-    for column in ["id", "key", "version"].map(|c| format!("process_definition_{c}")) {
-        assert!(mixed.tables["correlated_message_subscriptions"].contains(&column));
-        assert!(!both.tables["correlated_message_subscriptions"].contains(&column));
-    }
 }
 
 /// Every history table is followed, not only the ones the test above writes.

@@ -835,8 +835,8 @@ impl ServerImpl {
 pub(crate) mod layer {
     use nanobpmn_read_model::query::step_budget;
     use nanobpmn_read_model::query::{
-        Cursor, Op, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
-        ResourceDecl, RowBudget, Sort, Value,
+        Allowance, Cursor, Op, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError,
+        ReadOptions, ResourceDecl, RowBudget, Sort, Value,
     };
     use nanobpmn_search::query;
     use nanobpmn_search::source::ReadSource;
@@ -1031,6 +1031,9 @@ pub(crate) mod layer {
             residual,
             scan_budget,
         } = req;
+        // On a split store every read of the request sees one snapshot (ADR
+        // 0075, Q5), so a row is served in the version it was selected in.
+        let _snapshot = store.pin();
         let mut decide = |c: &nanobpmn_read_model::query::rusqlite::Connection,
                           k: i64,
                           p: &[Predicate]|
@@ -1074,10 +1077,19 @@ pub(crate) mod layer {
             }
         };
         let budget = |want: usize| RowBudget(scan_budget.unwrap_or(0).max(want.saturating_add(2)));
+        // The same over the files of a split store: one allowance for the
+        // total and one for everything the page reads.
+        let allowance_of = |want: usize| match scan_budget {
+            Some(_) => Allowance::for_rows(budget(want).0),
+            None => Allowance::for_files(budget(want).0),
+        };
+        let mut split = allowance_of(limit);
 
-        // Count: key-only, capped. A residual count that would read more
-        // candidates than its budget is not an error: the page below still
-        // answers, and the total is then reported as a lower bound.
+        // Count: key-only, capped. Running out of the budget is not an error
+        // where a count can cost more than its rows (a scan budget, or the
+        // files of a split store): the page below still answers, and the total
+        // is then reported as a lower bound.
+        let bounded = scan_budget.is_some() || store.is_split();
         let count_spec = QuerySpec {
             predicates: predicates.clone(),
             limit: TOTAL_CAP,
@@ -1089,12 +1101,13 @@ pub(crate) mod layer {
             ReadOptions {
                 budget: budget(TOTAL_CAP),
                 explain: false,
+                split: Some(allowance_of(TOTAL_CAP)),
             },
             &mut decide,
         );
         let (counted, mut stats) = match counted {
             Ok((page, stats)) => (Some(page), stats),
-            Err(ReadModelError::RowBudgetExceeded { .. }) if scan_budget.is_some() => {
+            Err(ReadModelError::RowBudgetExceeded { .. }) if bounded => {
                 (None, QueryStats::default())
             }
             Err(e) => return Err(e.into()),
@@ -1171,6 +1184,7 @@ pub(crate) mod layer {
                         ReadOptions {
                             budget: RowBudget(chunk_budget),
                             explain: false,
+                            split: Some(split),
                         },
                         &mut decide,
                     )
@@ -1183,6 +1197,7 @@ pub(crate) mod layer {
                         e => e,
                     })?;
                 add(&mut stats, &page_stats);
+                split.charge(&page_stats);
                 if let Some(a) = allowance.as_mut() {
                     *a = a.saturating_sub(
                         usize::try_from(page_stats.rows_scanned).unwrap_or(usize::MAX),
@@ -1254,10 +1269,12 @@ pub(crate) mod layer {
                 ReadOptions {
                     budget: budget(want),
                     explain: false,
+                    split: Some(split),
                 },
                 &mut decide,
             )?;
             add(&mut stats, &page_stats);
+            split.charge(&page_stats);
             let keys: Vec<u64> = page.items.into_iter().map(|k| k as u64).collect();
             let fetched = fetch(&keys);
             stats.rows_scanned += fetched.len() as u64;
@@ -6214,6 +6231,10 @@ mod resources_layer_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/split_totals.rs"]
+pub(crate) mod split_total_tests;
 
 #[cfg(test)]
 #[path = "tests/variables.rs"]

@@ -2342,6 +2342,30 @@ async fn correlations_of_removed_instances_never_exhaust_a_restricted_search() {
         assert_eq!(total(&page), 3, "{body}");
         assert_eq!(field_values(&page, "processDefinitionId"), ["pa"], "{body}");
     }
+    // A filter list that fills the statement: the second read also binds the
+    // visible processes and a cursor.
+    let mut names: Vec<String> = (0..996).map(|i| format!("other-{i}")).collect();
+    names.push("m".into());
+    let body = serde_json::json!({ "filter": { "messageName": { "$in": names } } });
+    let (status, page) = as_alice(correlated_outcome(s, body)).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(total(&page), 3);
+    // A page that is full before those rows still has the exact total.
+    seed_correlations_of(&f, 1, 900_000, f.instances["pa"]);
+    for limit in [1, 3] {
+        let body = serde_json::json!({ "page": { "limit": limit } });
+        let (status, page) = as_alice(correlated_outcome(s, body)).await;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(page["items"].as_array().map(Vec::len), Some(limit));
+        assert_eq!(page["page"]["totalItems"], 4, "limit {limit}: {page}");
+        assert_eq!(page["page"]["hasMoreTotalItems"], false, "{page}");
+        // So does the page after it.
+        let after = page["page"]["endCursor"].clone();
+        let body = serde_json::json!({ "page": { "limit": 1, "after": after } });
+        let (status, page) = as_alice(correlated_outcome(s, body)).await;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(page["page"]["totalItems"], 4, "after {limit}: {page}");
+    }
 }
 
 /// R9309 (#4136): a restricted walk pages across several SQL chunks with

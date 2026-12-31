@@ -333,10 +333,13 @@ mod tests {
             .with_read_conn(|c| {
                 c.execute_batch(
                     "INSERT INTO process_definitions (process_id, key, version, xml) \
-                       VALUES ('p', 21, 3, ''); \
-                     INSERT INTO message_correlation_definitions \
+                       VALUES ('p', 21, 3, '')",
+                )?;
+                c.execute(
+                    "INSERT INTO message_correlation_definitions \
                        (message_key, subscription_key, instance_key, process_definition_key) \
-                       VALUES (1, 5, 1, '21');",
+                       VALUES (1, 5, ?1, '21')",
+                    [nanobpmn_engine_core::compose_key(2, 100) as i64],
                 )?;
                 Ok(())
             })

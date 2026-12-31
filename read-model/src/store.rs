@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nanobpmn_engine_core::{
     AgentHistoryCommitStatus, AgentHistoryContent, AgentHistoryContentType, AgentHistoryRecord,
@@ -863,7 +863,7 @@ CREATE TABLE correlated_message_subscriptions (
     -- the owning shard's `message_correlation_definitions` snapshot
     -- (`ReadStore::attribute_correlations`), never from the instance's current
     -- row, which a migration changes. NULL = not known yet. Filled at
-    -- each node's own pace (`history_tracker::NODE_LOCAL_COLUMNS`). The key
+    -- each node's own pace (`history_tracker::UNSENT_COLUMNS`). The key
     -- and version of that definition are written with the id, all three or
     -- none, so none is ever paired with the current definition's.
     process_definition_id             TEXT,
@@ -7733,6 +7733,31 @@ pub struct UnattributedCorrelation {
     pub instance_key: Key,
 }
 
+/// How far [`ReadStore::unattributed_correlations_since`] has read (#4692).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreshCorrelations {
+    /// The `rowid` up to which rows were read.
+    after: i64,
+    /// The newest row of the last read and its `rowid`.
+    newest: Option<(i64, UnattributedCorrelation)>,
+    /// The rows below this `rowid` are being read again, newest first.
+    again_below: Option<i64>,
+}
+
+impl FreshCorrelations {
+    /// Leaves the rest of a second read of older rows to the sweep.
+    pub fn end_pass(&mut self) {
+        self.again_below = None;
+    }
+}
+
+/// A row [`ReadStore::unattributed_correlations_since`] reads.
+struct FreshRow {
+    row: UnattributedCorrelation,
+    rowid: i64,
+    unattributed: bool,
+}
+
 impl UnattributedCorrelation {
     /// The row's primary key, and its position in the attribution sweep.
     pub fn id(&self) -> (Key, Key) {
@@ -8129,6 +8154,7 @@ fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
             .entry(name)
             .or_insert_with(|| serde_json::Value::Array(Vec::new()));
         for row in &t.rows {
+            // The rowid of a correlation moves with it, but is no column.
             let cells = row.iter().map(|c| {
                 sql_cell_json(match c {
                     Cell::Null => ValueRef::Null,
@@ -8139,7 +8165,8 @@ fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
                 })
             });
             if let Some(list) = entry.as_array_mut() {
-                list.push(t.columns.iter().cloned().zip(cells).collect());
+                let row = t.columns.iter().cloned().zip(cells);
+                list.push(row.filter(|(c, _)| c != "rowid").collect());
             }
         }
     }
@@ -9054,12 +9081,12 @@ pub struct ReadStore {
     /// [`Self::with_read_conn`](crate::query::conn) (ADR 0073), so query-layer
     /// searches never hold `conn`. `None` for an in-memory store, which reads
     /// through `conn`. Declared before `conn` so its readers close first.
-    pub(crate) read_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) read_pool: Option<Arc<crate::query::conn::ReadPool>>,
     /// Read-only connections for reads that may walk a whole table
     /// (`ReadStore::scan_conn`, #4392): separate from `read_pool`, so any number of
     /// them queue behind each other and never take a reader an indexed search
     /// needs. `None` for an in-memory store.
-    pub(crate) scan_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) scan_pool: Option<Arc<crate::query::conn::ReadPool>>,
     /// The connection terminal captures run on ([`CaptureConnection`]), opened
     /// by the first capture. Lock order: write lock, then this; never taken
     /// while holding `conn`.
@@ -9119,7 +9146,7 @@ pub struct ReadStore {
     /// queueing behind an export batch that holds `conn`.
     active_count_snapshot: std::sync::atomic::AtomicUsize,
     /// Total instance count published with `active_count_snapshot`, read by
-    /// [`Self::instance_count_nonblocking`] (#4392).
+    /// [`Self::instance_total`] (#4392).
     total_count_snapshot: std::sync::atomic::AtomicUsize,
     /// The shard's on-disk path (None for `:memory:`). Retained so the decoupled
     /// adaptive pruner can open its own second connection to the same WAL file and
@@ -9130,7 +9157,7 @@ pub struct ReadStore {
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     path: Option<PathBuf>,
     /// The history side (ADR 0075), when the split is on.
-    split: Option<history::split::Split>,
+    pub(crate) split: Option<history::split::Split>,
     /// Path of the co-located **durable terminal-audit archive** (issue #831), or
     /// `None` for `:memory:` stores and for the archive store itself (which never
     /// nests an archive). Completed/terminal instances are copied here as they
@@ -9394,6 +9421,7 @@ impl ReadStore {
             backend::init_in_memory(&mut conn, create_empty_store)?;
         }
         let search_file = search_file_for(path, conn.path());
+        let sources = split.as_ref().map(|s| Arc::clone(&s.sources));
         #[cfg(feature = "native")]
         let wal_file = wal_file_for(path, conn.path())?;
         let archive_path = match (with_archive, path) {
@@ -9428,13 +9456,19 @@ impl ReadStore {
             captures_pending_estimate: std::sync::atomic::AtomicUsize::new(usize::MAX),
             last_export_stages: Mutex::new(ExportStages::default()),
             read_pool: search_file.clone().map(|file| {
-                crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+                Arc::new(
+                    crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+                        .over(sources.clone()),
+                )
             }),
             scan_pool: search_file.clone().map(|file| {
-                crate::query::conn::ReadPool::named(
-                    "scan pool",
-                    file,
-                    crate::query::conn::SCAN_POOL_SIZE,
+                Arc::new(
+                    crate::query::conn::ReadPool::named(
+                        "scan pool",
+                        file,
+                        crate::query::conn::SCAN_POOL_SIZE,
+                    )
+                    .over(sources.clone()),
                 )
             }),
             search_file,
@@ -12580,8 +12614,33 @@ impl ReadStore {
     /// `ProcessInstanceCreated` events over-counts the deduplicated rows and
     /// inflates the keep target until pruning silently evicts nothing.
     pub fn instance_count(&self) -> usize {
+        if self.is_split() {
+            return self.split_instance_count();
+        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         self.count_total_on(&conn)
+    }
+
+    /// The instances of a split store, wherever they are, without the writer's
+    /// connection.
+    fn split_instance_count(&self) -> usize {
+        let n = crate::query::count_matching(
+            &self.read_conn(),
+            &crate::query::resources::process::PROCESS_INSTANCES,
+            &[],
+        )
+        .or_corrupt("count the instances of a split store");
+        usize::try_from(n).unwrap_or(usize::MAX)
+    }
+
+    /// A connection that sees every row of this store: the shared one, or on a
+    /// split store one that also reads the history (ADR 0075).
+    #[track_caller]
+    fn whole_conn(&self) -> crate::query::conn::ReadConn<'_> {
+        if self.is_split() {
+            return self.read_conn();
+        }
+        crate::query::conn::ReadConn::Shared(self.conn.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn count_total_on(&self, conn: &Connection) -> usize {
@@ -12591,17 +12650,37 @@ impl ReadStore {
         n
     }
 
-    /// [`Self::instance_count`] for searches, which must never queue behind
-    /// whoever holds `conn` (#4392): the live count when `conn` is free,
-    /// otherwise the count published by the last export commit.
-    pub fn instance_count_nonblocking(&self) -> usize {
-        match self.conn.try_lock() {
+    /// [`Self::instance_count`] for searches: `(count, more)`, where `more`
+    /// means the count is a lower bound.
+    pub fn instance_total(&self) -> (usize, bool) {
+        self.instance_total_within(&mut crate::query::Allowance::for_files(0))
+    }
+
+    /// [`Self::instance_total`], where a count over several files is paid from
+    /// `split`, which the stores of one request share. One table has its count
+    /// ready and pays nothing.
+    ///
+    /// It never queues behind whoever holds `conn` (#4392): it is the live
+    /// count when `conn` is free, otherwise the one the last export published.
+    pub fn instance_total_within(&self, split: &mut crate::query::Allowance) -> (usize, bool) {
+        if self.is_split() {
+            let (n, more) = crate::query::count_matching_within(
+                &self.read_conn(),
+                &crate::query::resources::process::PROCESS_INSTANCES,
+                &[],
+                split,
+            )
+            .or_corrupt("count the instances of a split store");
+            return (usize::try_from(n).unwrap_or(usize::MAX), more);
+        }
+        let n = match self.conn.try_lock() {
             Ok(conn) => self.count_total_on(&conn),
             Err(std::sync::TryLockError::Poisoned(e)) => self.count_total_on(&e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => self
                 .total_count_snapshot
                 .load(std::sync::atomic::Ordering::Relaxed),
-        }
+        };
+        (n, false)
     }
 
     /// The number of non-terminal (Active) process instances currently in the
@@ -13154,7 +13233,7 @@ impl ReadStore {
         }
         let mut live_and_newer = Vec::with_capacity(keys.len());
         {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.whole_conn();
             let mut live = conn.prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?;
             // Same-partition keys share their high bits, so their signed (i64
             // bit-pattern) order equals their unsigned order and a range scan on
@@ -13756,38 +13835,71 @@ impl ReadStore {
         })
     }
 
-    /// The correlation history rows without a process id (#4692) projected
-    /// after `after` (a `rowid`), oldest first, at most `limit`, and the
-    /// position to continue from. Reads only the rows after `after`, so rows
-    /// from before it that stay unattributed never delay these. `None` reads no
-    /// row and returns the current end. A position past the end (the newest rows
-    /// were deleted, or the store was rebuilt) returns to the end.
+    /// A page of the correlation history rows without a process id (#4692)
+    /// projected since `position` was taken, which it moves past them, and
+    /// whether there may be more. It reads at most about `limit` rows from
+    /// before `position`, so rows that stay unattributed never delay new ones.
+    /// `None` reads no row and takes the current end.
+    ///
+    /// A new row gets the `rowid` after the newest one, so once the newest rows
+    /// are deleted, new ones reuse their `rowid`s. `position` therefore also
+    /// names the newest row it saw. When that one is gone, the history is read
+    /// again from its end, newest first, for as many pages as the caller asks
+    /// ([`FreshCorrelations::end_pass`]).
     pub fn unattributed_correlations_since(
         &self,
-        after: Option<i64>,
+        position: &mut Option<FreshCorrelations>,
         limit: usize,
-    ) -> Result<(Vec<UnattributedCorrelation>, i64), crate::query::ReadModelError> {
-        self.with_read_conn(|c| {
-            let end: i64 = c
-                .prepare_cached("SELECT MAX(rowid) FROM correlated_message_subscriptions")?
-                .query_row([], |r| r.get::<_, Option<i64>>(0))?
-                .unwrap_or(0);
-            let Some(after) = after.filter(|a| *a < end) else {
-                return Ok((Vec::new(), end));
+    ) -> Result<(Vec<UnattributedCorrelation>, bool), crate::query::ReadModelError> {
+        let max = i64::try_from(limit).unwrap_or(i64::MAX);
+        let was = *position;
+        let (rows, now, more) = self.with_read_conn(|c| {
+            let read = |sql: &str, params: &[i64]| -> rusqlite::Result<Vec<FreshRow>> {
+                c.prepare_cached(sql)?
+                    .query_map(rusqlite::params_from_iter(params), map_fresh_correlation)?
+                    .collect()
             };
-            let mut stmt = c.prepare_cached(FRESH_UNATTRIBUTED_CORRELATIONS_SQL)?;
-            let rows = stmt
-                .query_map(
-                    params![after, end, i64::try_from(limit).unwrap_or(i64::MAX)],
-                    |r| Ok((map_unattributed_correlation(r)?, r.get::<_, i64>(3)?)),
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let next = match rows.last() {
-                Some((_, rowid)) if rows.len() >= limit => *rowid,
-                _ => end,
+            // One statement, so the newest row and its `rowid` belong together.
+            let newest = read(NEWEST_CORRELATIONS_SQL, &[i64::MAX, 1])?
+                .first()
+                .map(|r| (r.rowid, r.row));
+            let end = newest.map_or(0, |(rowid, _)| rowid);
+            let Some(mut at) = was else {
+                let now = FreshCorrelations {
+                    after: end,
+                    newest,
+                    again_below: None,
+                };
+                return Ok((Vec::new(), now, false));
             };
-            Ok((rows.into_iter().map(|(row, _)| row).collect(), next))
-        })
+            if let Some((rowid, row)) = at.newest {
+                let same = c
+                    .prepare_cached(CORRELATION_AT_SQL)?
+                    .query_row([rowid], map_unattributed_correlation)
+                    .optional()?
+                    == Some(row);
+                if !same {
+                    at.after = end;
+                    at.again_below = Some(i64::MAX);
+                }
+            }
+            at.newest = newest;
+            if at.after < end {
+                let rows = read(FRESH_UNATTRIBUTED_CORRELATIONS_SQL, &[at.after, end, max])?;
+                let full = rows.len() >= limit;
+                at.after = rows.last().filter(|_| full).map_or(end, |r| r.rowid);
+                return Ok((rows, at, full || at.again_below.is_some()));
+            }
+            let Some(below) = at.again_below else {
+                return Ok((Vec::new(), at, false));
+            };
+            let mut rows = read(NEWEST_CORRELATIONS_SQL, &[below, max])?;
+            at.again_below = rows.last().filter(|_| rows.len() >= limit).map(|r| r.rowid);
+            rows.retain(|r| r.unattributed);
+            Ok((rows, at, at.again_below.is_some()))
+        })?;
+        *position = Some(now);
+        Ok((rows.into_iter().map(|r| r.row).collect(), more))
     }
 
     /// Records the definition each correlation was consumed under (#4692), in
@@ -14126,7 +14238,7 @@ impl ReadStore {
     /// `(message_key, subscription_key, process_definition_key)`. Joined to
     /// [`Self::correlated_message_subscriptions`] (possibly from another shard).
     pub fn message_correlation_definitions(&self) -> Vec<(Key, Key, String)> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT message_key, subscription_key, process_definition_key \
@@ -14214,7 +14326,7 @@ impl ReadStore {
         &self,
         decision_evaluation_key: Key,
     ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let sql = format!(
             "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
              WHERE decision_evaluation_key = ?1 ORDER BY idx"
@@ -14293,7 +14405,7 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> Vec<Key> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
@@ -14320,7 +14432,7 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
              WHERE decision_requirements_key = ?1",
@@ -15653,9 +15765,26 @@ const UNATTRIBUTED_CORRELATIONS_SQL: &str = "SELECT message_key, subscription_ke
 /// INDEXED` makes it a `rowid` range: the partial index would read, and sort,
 /// every older unattributed row.
 const FRESH_UNATTRIBUTED_CORRELATIONS_SQL: &str = "SELECT message_key, subscription_key, \
-     instance_key, rowid FROM correlated_message_subscriptions NOT INDEXED \
+     instance_key, rowid, 1 FROM correlated_message_subscriptions NOT INDEXED \
      WHERE process_definition_id IS NULL AND rowid > ?1 AND rowid <= ?2 \
      ORDER BY rowid LIMIT ?3";
+
+/// Correlations below a `rowid`, newest first, attributed ones too, so `LIMIT`
+/// bounds the rows read.
+const NEWEST_CORRELATIONS_SQL: &str = "SELECT message_key, subscription_key, instance_key, \
+     rowid, process_definition_id IS NULL FROM correlated_message_subscriptions NOT INDEXED \
+     WHERE rowid < ?1 ORDER BY rowid DESC LIMIT ?2";
+
+const CORRELATION_AT_SQL: &str = "SELECT message_key, subscription_key, instance_key \
+     FROM correlated_message_subscriptions WHERE rowid = ?1";
+
+fn map_fresh_correlation(r: &rusqlite::Row) -> rusqlite::Result<FreshRow> {
+    Ok(FreshRow {
+        row: map_unattributed_correlation(r)?,
+        rowid: r.get(3)?,
+        unattributed: r.get(4)?,
+    })
+}
 
 fn map_unattributed_correlation(r: &rusqlite::Row) -> rusqlite::Result<UnattributedCorrelation> {
     Ok(UnattributedCorrelation {
@@ -22900,12 +23029,24 @@ pub enum AgentSearchGuard<'a> {
     Shared(HeldGuard<'a, Connection>),
     /// A file-backed shard's dedicated read-only search connection.
     Own(HeldGuard<'a, Option<Connection>>),
+    /// A reader of a split store and its history (ADR 0075), already inside
+    /// its read transaction.
+    Split(SplitReader<'a>),
 }
 
+/// See [`AgentSearchGuard::Split`].
+pub struct SplitReader<'a>(crate::query::conn::ReadConn<'a>);
+
 impl AgentSearchGuard<'_> {
+    /// Whether the guard opened the read transaction itself, and will end it.
+    fn is_begun(&self) -> bool {
+        matches!(self, Self::Split(_))
+    }
+
     fn conn(&self) -> rusqlite::Result<&Connection> {
         match self {
             Self::Shared(conn) => Ok(conn),
+            Self::Split(reader) => Ok(&reader.0),
             Self::Own(slot) => slot.as_ref().ok_or(rusqlite::Error::InvalidQuery),
         }
     }
@@ -22939,7 +23080,7 @@ impl AgentSearchSnapshot<'_, '_> {
         impl Drop for Rollback<'_, '_> {
             fn drop(&mut self) {
                 for guard in self.guards.iter().take(self.begun) {
-                    if let Ok(conn) = guard.conn() {
+                    if let (false, Ok(conn)) = (guard.is_begun(), guard.conn()) {
                         let _ = conn.execute_batch("ROLLBACK");
                     }
                 }
@@ -22947,10 +23088,12 @@ impl AgentSearchSnapshot<'_, '_> {
         }
         let mut tx = Rollback { guards, begun: 0 };
         for guard in guards {
-            guard
-                .conn()
-                .and_then(|c| c.execute_batch("BEGIN"))
-                .map_err(E::from)?;
+            if !guard.is_begun() {
+                guard
+                    .conn()
+                    .and_then(|c| c.execute_batch("BEGIN"))
+                    .map_err(E::from)?;
+            }
             tx.begun += 1;
         }
         // A deferred transaction takes its snapshot at its first read: pin
@@ -23245,6 +23388,9 @@ impl ReadStore {
     /// open a second, empty database. The dedicated connection opens the
     /// file SQLite resolved for `conn`, so it is always the same database.
     pub fn agent_search_guard(&self) -> rusqlite::Result<AgentSearchGuard<'_>> {
+        if self.is_split() {
+            return Ok(AgentSearchGuard::Split(SplitReader(self.read_conn())));
+        }
         let mut slot = self.search_conn.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             let Some(file) = self.search_file.as_deref() else {
@@ -48724,6 +48870,7 @@ mod agent_instance_search_tests {
     #[test]
     fn element_key_lookup_reads_only_its_matches() {
         use crate::query::resources::agent_wait::agents_for_element_keys;
+        let left = &mut crate::query::Allowance::for_rows(10);
         let store = store(2_000, 0);
         store
             .with_read_conn(|c| {
@@ -48741,14 +48888,15 @@ mod agent_instance_search_tests {
                     "{plan}"
                 );
                 // A non-owning (re-entry) key finds its agent.
-                let (keys, read) = agents_for_element_keys(c, &[201_234], 10)?;
+                let (keys, read) = agents_for_element_keys(c, &[201_234], 10, &[], left)?;
                 assert_eq!(keys, Some(vec![1_234]));
                 assert_eq!(read, 1);
-                let (keys, read) = agents_for_element_keys(c, &[101_234, 100_007, 5], 10)?;
+                let (keys, read) =
+                    agents_for_element_keys(c, &[101_234, 100_007, 5], 10, &[], left)?;
                 assert_eq!(keys, Some(vec![7, 1_234]));
                 assert_eq!(read, 2);
                 // More matches than allowed: the caller keeps its own path.
-                let (keys, _) = agents_for_element_keys(c, &[100_001, 100_002], 1)?;
+                let (keys, _) = agents_for_element_keys(c, &[100_001, 100_002], 1, &[], left)?;
                 assert_eq!(keys, None);
                 Ok(())
             })
@@ -49313,30 +49461,56 @@ mod agent_instance_search_tests {
         assert_eq!(recorded, [(1, as_p(first[1], "p").1)]);
 
         // Rows projected from here on are read by their projection order.
-        let (none, end) = store.unattributed_correlations_since(None, 2).unwrap();
-        assert!(none.is_empty());
-        {
-            let conn = store.conn.lock().unwrap();
-            conn.execute_batch(
-                "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
-                   instance_key, element_instance_key, element_id, message_name, \
-                   correlation_key, correlation_time_ms, partition_id) VALUES \
-                   (9, 5, 10, 11, 'e', 'm', 'k', 0, 1), (3, 5, 10, 11, 'e', 'm', 'k', 0, 1), \
-                   (-10, 5, 10, 11, 'e', 'm', 'k', 0, 1);",
-            )
-            .unwrap();
-        }
-        let since = |after| {
-            let (rows, next) = store
-                .unattributed_correlations_since(Some(after), 2)
+        let mut position = None;
+        let mut since = |end_pass: bool| {
+            let (rows, more) = store
+                .unattributed_correlations_since(&mut position, 2)
                 .unwrap();
+            if end_pass {
+                position.as_mut().unwrap().end_pass();
+            }
             let keys: Vec<_> = rows.iter().map(|r| r.message_key as i64).collect();
-            (keys, next)
+            (keys, more)
         };
-        assert_eq!(since(end), (vec![9, 3], end + 2));
-        assert_eq!(since(end + 2), (vec![-10], end + 3));
-        assert_eq!(since(end + 3), (vec![], end + 3));
-        assert_eq!(since(end + 99), (vec![], end + 3), "back to the end");
+        let insert = |keys: &[i64]| {
+            let conn = store.conn.lock().unwrap();
+            for key in keys {
+                conn.execute(
+                    "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                       instance_key, element_instance_key, element_id, message_name, \
+                       correlation_key, correlation_time_ms, partition_id) VALUES \
+                       (?1, 5, 10, 11, 'e', 'm', 'k', 0, 1)",
+                    [key],
+                )
+                .unwrap();
+            }
+        };
+        let delete = |keys: &str| {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(&format!(
+                "DELETE FROM correlated_message_subscriptions WHERE message_key IN ({keys})"
+            ))
+            .unwrap();
+        };
+        assert_eq!(since(false), (vec![], false));
+        insert(&[9, 3, -10]);
+        assert_eq!(since(false), (vec![9, 3], true));
+        assert_eq!(since(false), (vec![-10], false));
+        assert_eq!(since(false), (vec![], false));
+        // #4692 review: the newest rows go and new ones reuse their `rowid`s:
+        // as many, fewer or more. The new rows still come first.
+        delete("-10");
+        insert(&[20]);
+        assert_eq!(since(true), (vec![20, 3], true));
+        assert_eq!(since(false), (vec![], false));
+        delete("20, 3");
+        insert(&[21]);
+        assert_eq!(since(true), (vec![21, 9], true));
+        delete("21");
+        insert(&[22, 23, 24]);
+        assert_eq!(since(false), (vec![24, 23], true));
+        assert_eq!(since(true).0[0], 22);
+        assert_eq!(since(false), (vec![], false));
 
         {
             let conn = store.conn.lock().unwrap();

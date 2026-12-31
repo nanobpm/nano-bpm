@@ -14,7 +14,7 @@ use axum::body::Body;
 use nanobpmn_engine_core::Command;
 use nanobpmn_read_model::ReadStore;
 use nanobpmn_read_model::digest::{SchemaInfo, digest_file, open_for_digest, schema_info};
-use nanobpmn_read_model::history_tracker::{installed_triggers, live_plan};
+use nanobpmn_read_model::history_tracker::{installed_triggers, live_plan, live_schema};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -166,7 +166,7 @@ impl Harness {
         late_end::delay();
         let path = shard.path().unwrap();
         let reader = open_for_digest(path).unwrap();
-        let schema = schema_info(&reader).unwrap();
+        let schema = live_schema(schema_info(&reader).unwrap());
         let new = Self {
             app: source_router().merge(history_check::source_router()),
             server,

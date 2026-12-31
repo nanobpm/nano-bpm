@@ -4,6 +4,7 @@
 use rusqlite::{Connection, params_from_iter, types::ValueRef};
 
 use super::{Cell, HistoryError, TableRows, UnitId};
+use crate::query::step_budget::settle;
 use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
 
 /// The table a remote correlation's only row is in.
@@ -54,8 +55,14 @@ fn read_part(
     conn: &Connection,
     (table, filter, params): (&'static str, String, Vec<i64>),
 ) -> rusqlite::Result<Option<TableRows>> {
+    // Searches name and order correlations by the rowid, so it moves too.
+    let rowid = if table == CORRELATIONS {
+        "rowid AS rowid, "
+    } else {
+        ""
+    };
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT * FROM main.{table} WHERE {filter} ORDER BY rowid"
+        "SELECT {rowid}* FROM main.{table} WHERE {filter} ORDER BY rowid"
     ))?;
     let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
     let mut rows = stmt.query(params_from_iter(params))?;
@@ -105,16 +112,22 @@ pub(super) fn value(c: &Cell) -> rusqlite::types::Value {
 /// Inserts `rows` into `conn`, which must not hold them.
 pub(super) fn write_rows(conn: &Connection, rows: &[TableRows]) -> rusqlite::Result<()> {
     for t in rows {
-        let marks: Vec<String> = (1..=t.columns.len()).map(|i| format!("?{i}")).collect();
-        let mut stmt = conn.prepare_cached(&format!(
-            "INSERT INTO main.{} ({}) VALUES ({})",
-            t.table,
-            t.columns.join(", "),
-            marks.join(", ")
-        ))?;
-        for row in &t.rows {
-            stmt.execute(params_from_iter(row.iter().map(value)))?;
-        }
+        write_rows_to(conn, &format!("main.{}", t.table), t)?;
+    }
+    Ok(())
+}
+
+/// Inserts `t` into the table named `into`.
+pub(super) fn write_rows_to(conn: &Connection, into: &str, t: &TableRows) -> rusqlite::Result<()> {
+    let marks: Vec<String> = (1..=t.columns.len()).map(|i| format!("?{i}")).collect();
+    let mut stmt = conn.prepare_cached(&format!(
+        "INSERT INTO {into} ({}) VALUES ({})",
+        t.columns.join(", "),
+        marks.join(", ")
+    ))?;
+    for row in &t.rows {
+        stmt.execute(params_from_iter(row.iter().map(value)))?;
+        settle(&stmt)?;
     }
     Ok(())
 }

@@ -498,9 +498,9 @@ pub struct CorrelationAttribution {
 /// replaced store is released.
 struct AttributionLane {
     store: std::sync::Weak<ReadStore>,
-    /// The `rowid` up to which new rows were read; `None` before the first
-    /// pass, whose rows are the sweep's.
-    fresh_after: Option<i64>,
+    /// Up to where new rows were read; `None` before the first pass, whose
+    /// rows are the sweep's.
+    fresh: Option<nanobpmn_read_model::FreshCorrelations>,
     waiting: std::collections::VecDeque<UnattributedCorrelation>,
     sweep: Option<(Key, Key)>,
 }
@@ -528,7 +528,7 @@ impl CorrelationAttribution {
             if !self.lanes.iter().any(known) {
                 self.lanes.push(AttributionLane {
                     store: Arc::downgrade(store),
-                    fresh_after: None,
+                    fresh: None,
                     waiting: std::collections::VecDeque::new(),
                     sweep: None,
                 });
@@ -557,9 +557,14 @@ impl AttributionLane {
     ) -> AttributionResult<()> {
         let mut retry: Vec<_> = self.waiting.iter().copied().collect();
         for _ in 0..max_pages {
-            let (page, next) = store.unattributed_correlations_since(self.fresh_after, limit)?;
+            let mut next = self.fresh;
+            let (page, more) = store.unattributed_correlations_since(&mut next, limit)?;
             let left = attribute_page(store, models, &page, filled)?;
-            self.fresh_after = Some(next);
+            self.fresh = next;
+            // A row can be read again while it waits.
+            let read: std::collections::BTreeSet<_> =
+                page.iter().map(UnattributedCorrelation::id).collect();
+            self.waiting.retain(|row| !read.contains(&row.id()));
             // A partition no model hosts never answers.
             self.waiting.extend(left.into_iter().filter(|row| {
                 let owner = partition_of(row.instance_key);
@@ -569,9 +574,12 @@ impl AttributionLane {
             }));
             let excess = self.waiting.len().saturating_sub(WAITING_CORRELATIONS);
             self.waiting.drain(..excess);
-            if page.len() < limit {
+            if !more {
                 break;
             }
+        }
+        if let Some(fresh) = &mut self.fresh {
+            fresh.end_pass();
         }
         // Newest first: the older a row, the less likely its snapshot comes.
         retry.reverse();
@@ -612,12 +620,12 @@ fn attribute_page(
     filled: &mut usize,
 ) -> AttributionResult<Vec<UnattributedCorrelation>> {
     use nanobpmn_read_model::query::resources::message_subscriptions::correlation_definitions;
-    let mut by_owner: BTreeMap<u64, Vec<(Key, Key)>> = BTreeMap::new();
+    let mut by_owner: BTreeMap<u64, Vec<(Key, Key, Key)>> = BTreeMap::new();
     for row in page {
         by_owner
             .entry(partition_of(row.instance_key))
             .or_default()
-            .push(row.id());
+            .push((row.instance_key, row.message_key, row.subscription_key));
     }
     let mut snapshots: BTreeMap<(Key, Key), Key> = BTreeMap::new();
     for (partition, ids) in by_owner {
@@ -2411,7 +2419,8 @@ impl ReadModel {
         fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
     ) -> Result<(Vec<T>, bool), nanobpmn_read_model::query::ReadModelError> {
         use nanobpmn_read_model::query::{
-            PageDirection, QuerySpec, ReadOptions, RowBudget, select_page,
+            Allowance, PageDirection, QuerySpec, ReadModelError, ReadOptions, RowBudget,
+            select_page,
         };
         let chunk = MATCHING_CHUNK.min(cap.saturating_add(1)).max(1);
         // Every predicate is SQL (no residual), so a chunk scans at most
@@ -2419,8 +2428,11 @@ impl ReadModel {
         let opts = ReadOptions {
             budget: RowBudget(chunk.saturating_add(1).saturating_mul(2)),
             explain: false,
+            split: None,
         };
         let max_scan = cap.saturating_mul(MATCHING_SCAN_FACTOR).max(chunk);
+        // Over the files of split shards: one bound for all of them.
+        let mut left = Allowance::for_files(max_scan);
         let mut rows: Vec<T> = Vec::new();
         let mut more = false;
         for shard in shards {
@@ -2439,14 +2451,25 @@ impl ReadModel {
                         direction: PageDirection::After,
                         limit: chunk,
                     };
-                    let (page, _) = select_page(
+                    let read = select_page(
                         conn,
                         resource,
                         &spec,
-                        opts,
+                        ReadOptions {
+                            split: Some(left),
+                            ..opts
+                        },
                         |_, _, _| Ok(true),
                         |c, keys| fetch(c, keys).map_err(Into::into),
-                    )?;
+                    );
+                    let (page, cost) = match read {
+                        // The scan bound of the files.
+                        Err(ReadModelError::RowBudgetExceeded { .. }) if shard.is_split() => {
+                            return Ok(true);
+                        }
+                        read => read?,
+                    };
+                    left.charge(&cost);
                     scanned = scanned.saturating_add(page.items.len());
                     for row in page.items {
                         if keep(&row) {
@@ -2662,7 +2685,8 @@ impl ReadModel {
         fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
     ) -> Result<Vec<T>, nanobpmn_read_model::query::ReadModelError> {
         use nanobpmn_read_model::query::{
-            Op, PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Value, select_page,
+            Allowance, Op, PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Value,
+            select_page,
         };
         let LatestProbe {
             resource,
@@ -2709,6 +2733,7 @@ impl ReadModel {
             let opts = ReadOptions {
                 budget: RowBudget(batch.len().saturating_add(1).saturating_mul(2)),
                 explain: false,
+                split: Some(Allowance::for_files(batch.len())),
             };
             let spec_of = |preds: Vec<Predicate>| QuerySpec {
                 predicates: preds,
@@ -2949,8 +2974,11 @@ impl ReadModel {
             return self.select_shard_local_keys(resource, spec, opts, residual);
         }
         let mut pages = Vec::with_capacity(self.topo().shards.len());
+        let mut left = SplitBudget { opts };
         for shard in &self.topo().shards {
-            pages.push(shard.select_keys(resource, spec, opts, residual)?);
+            pages.push(left.spend(shard, |opts| {
+                shard.select_keys(resource, spec, opts, residual)
+            })?);
         }
         Ok(nanobpmn_read_model::query::merge_key_pages(
             resource, spec, pages,
@@ -2982,11 +3010,14 @@ impl ReadModel {
         use nanobpmn_read_model::query as q;
         let global = |pid: u64, local: i64| compose_key(pid, local as u64) as i64;
         let mut pages = Vec::with_capacity(self.topo().shards.len());
+        let mut left = SplitBudget { opts };
         for (pid, shard) in self.shards() {
             let Some(local) = shard_local_spec(resource, spec, pid)? else {
                 continue;
             };
-            let (page, stats) = shard.select_keys(resource, &local, opts, residual)?;
+            let (page, stats) = left.spend(&shard, |opts| {
+                shard.select_keys(resource, &local, opts, residual)
+            })?;
             let map = |c: q::Cursor| q::Cursor {
                 sort_values: c.sort_values,
                 key: global(pid, c.key),
@@ -3037,10 +3068,13 @@ impl ReadModel {
         }
         let mut by_key = std::collections::BTreeMap::new();
         let mut pages = Vec::with_capacity(self.topo().shards.len());
+        let mut left = SplitBudget { opts };
         for (source, shard) in self.topo().shards.iter().enumerate() {
-            let (page, stats) = shard.with_read_conn(|conn| {
-                q::select_page(conn, resource, spec, opts, &mut *residual, |c, keys| {
-                    fetch(c, keys)
+            let (page, stats) = left.spend(shard, |opts| {
+                shard.with_read_conn(|conn| {
+                    q::select_page(conn, resource, spec, opts, &mut *residual, |c, keys| {
+                        fetch(c, keys)
+                    })
                 })
             })?;
             let key_page = q::Page {
@@ -3083,14 +3117,37 @@ impl ReadModel {
         self.topo().shards.iter().map(|s| s.instance_count()).sum()
     }
 
-    /// [`Self::instance_count`] that never queues behind a shard's writer
-    /// (#4392), for searches.
-    pub fn instance_count_nonblocking(&self) -> usize {
-        self.topo()
-            .shards
-            .iter()
-            .map(|s| s.instance_count_nonblocking())
-            .sum()
+    /// [`Self::instance_count`] for searches: it never queues behind a shard's
+    /// writer (#4392), and split shards are counted within one allowance.
+    /// `(count, more)`, where `more` means the count is a lower bound.
+    pub fn instance_total(&self) -> (usize, bool) {
+        let mut split = nanobpmn_read_model::query::Allowance::for_files(0);
+        let (mut total, mut more) = (0_usize, false);
+        for shard in &self.topo().shards {
+            let (n, bounded) = shard.instance_total_within(&mut split);
+            total = total.saturating_add(n);
+            more |= bounded;
+        }
+        (total, more)
+    }
+
+    /// Whether a shard keeps its history in files of its own (ADR 0075).
+    pub fn is_split(&self) -> bool {
+        self.topo().shards.iter().any(|s| s.is_split())
+    }
+
+    /// Makes every read on this thread see one snapshot per split shard until
+    /// the guard is dropped (see [`ReadStore::pin`]).
+    #[track_caller]
+    pub fn pin(&self) -> query::conn::Pins {
+        query::conn::Pins::over(self.topo().shards.iter().map(|s| &**s))
+    }
+
+    /// [`Self::pin`] for a request that may read a whole table (see
+    /// [`ReadStore::pin_scan`]).
+    #[track_caller]
+    pub fn pin_scan(&self) -> query::conn::Pins {
+        query::conn::Pins::scan_over(self.topo().shards.iter().map(|s| &**s))
     }
 
     /// One newest-first page across every shard: each shard contributes at
@@ -3421,6 +3478,35 @@ fn latest_per_id<S, T>(
         }
     }
     out
+}
+
+/// What one search may spend over the shards (ADR 0075, Q4). A split shard
+/// reads several files, so all it reads comes out of one allowance for the
+/// request. Without the split every shard has the whole budget.
+struct SplitBudget {
+    opts: nanobpmn_read_model::query::ReadOptions,
+}
+
+impl SplitBudget {
+    fn spend<P>(
+        &mut self,
+        shard: &ReadStore,
+        read: impl FnOnce(
+            nanobpmn_read_model::query::ReadOptions,
+        ) -> Result<
+            (P, nanobpmn_read_model::query::QueryStats),
+            nanobpmn_read_model::query::ReadModelError,
+        >,
+    ) -> Result<
+        (P, nanobpmn_read_model::query::QueryStats),
+        nanobpmn_read_model::query::ReadModelError,
+    > {
+        let (page, stats) = read(self.opts)?;
+        if shard.is_split() {
+            self.opts.charge(&stats);
+        }
+        Ok((page, stats))
+    }
 }
 
 /// `spec` (over global keys) as partition `pid`'s shard-local spec, or `None`
@@ -3779,6 +3865,7 @@ mod tests {
         let opts = q::ReadOptions {
             budget: q::RowBudget(1000),
             explain: false,
+            split: None,
         };
         let writer = shard.clone();
         // Commit the completion after the keys were selected, before the rows
@@ -3950,6 +4037,7 @@ mod tests {
         let opts = ReadOptions {
             budget: RowBudget(100),
             explain: false,
+            split: None,
         };
         let observer = ReadModel::from_shards(Vec::new());
         let store = ReadStore::open(None).unwrap();
@@ -3962,6 +4050,87 @@ mod tests {
                 .expect_err("an observer must reject the spec too");
             assert_eq!(got.to_string(), want.to_string(), "{spec:?}");
         }
+    }
+
+    /// All shards of a split read model are paid from one allowance: two that
+    /// each fit it alone, page and all, do not fit it together (ADR 0075, Q4).
+    #[test]
+    fn split_shards_share_one_allowance() {
+        use nanobpmn_read_model::query::resources::process::PROCESS_INSTANCES;
+        use nanobpmn_read_model::query::{
+            QuerySpec, QueryStats, ReadModelError, ReadOptions, RowBudget,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "nano-4594-allowance-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shards: Vec<_> = (0..2u64)
+            .map(|pid| {
+                let store = ReadStore::open_split(
+                    &dir.join(format!("{pid}.db")),
+                    crate::split_history::SplitConfig {
+                        partition: pid,
+                        ..Default::default()
+                    },
+                    crate::split_history::LogRange { floor: 0, end: 0 },
+                    0,
+                    Box::new(|| Some(u64::MAX)),
+                )
+                .unwrap();
+                let events: Vec<Event> = (1..=101)
+                    .map(|k| Event::ProcessInstanceCreated {
+                        instance_key: nanobpmn_engine_core::compose_key(pid, k),
+                        process_id: "p".to_string(),
+                        variables: BTreeMap::new(),
+                        created_at: 0,
+                        tags: Vec::new(),
+                        business_id: None,
+                        process_definition_key: 0,
+                        version: 0,
+                        parent_process_instance_key: None,
+                        parent_element_instance_key: None,
+                    })
+                    .collect();
+                store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+                (pid, Arc::new(store))
+            })
+            .collect();
+        let model = ReadModel::from_shards(shards);
+        let spec = QuerySpec {
+            limit: 100,
+            ..QuerySpec::default()
+        };
+        let mut opts = ReadOptions {
+            budget: RowBudget(150),
+            explain: false,
+            split: None,
+        };
+        let read =
+            |opts| model.select_keys(&PROCESS_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true));
+        assert!(matches!(
+            read(opts),
+            Err(ReadModelError::RowBudgetExceeded { budget: 150 })
+        ));
+        opts.budget = RowBudget(250);
+        let (page, stats) = read(opts).unwrap();
+        assert_eq!((page.items.len(), stats.rows_scanned), (100, 202));
+        // The same for instructions: no shard gets a minimum of its own.
+        opts.charge(&QueryStats {
+            vm_steps: nanobpmn_read_model::query::step_budget::steps_for_rows(250)
+                - stats.vm_steps * 3 / 4,
+            ..QueryStats::default()
+        });
+        assert!(matches!(
+            read(opts),
+            Err(ReadModelError::RowBudgetExceeded { budget: 250 })
+        ));
+        drop(model);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Readiness hooks armed per model: each target's address and the
@@ -4655,7 +4824,7 @@ mod tests {
             })
             .unwrap();
         };
-        let consume = |message: Key| {
+        let consume = |message: Key, instance: Key| {
             owner
                 .with_read_conn(|c| {
                     c.execute(
@@ -4666,8 +4835,8 @@ mod tests {
                     c.execute(
                         "INSERT INTO message_correlation_definitions \
                            (message_key, subscription_key, instance_key, process_definition_key) \
-                         VALUES (?1, 5, 1, '21')",
-                        [message as i64],
+                         VALUES (?1, 5, ?2, '21')",
+                        [message as i64, instance as i64],
                     )?;
                     Ok(())
                 })
@@ -4691,16 +4860,35 @@ mod tests {
         assert_eq!(attribution.pass(&models, 1, 1), 0);
         // Projected before the pass, and after it.
         correlate(compose_key(1, 900), 900);
-        consume(900);
+        consume(900, compose_key(1, 900));
         assert_eq!(attribution.pass(&models, 1, 1), 1);
         assert_eq!(recorded(900), p);
         correlate(compose_key(1, 901), 901);
         assert_eq!(attribution.pass(&models, 1, 1), 0);
-        consume(901);
+        consume(901, compose_key(1, 901));
         assert_eq!(attribution.pass(&models, 1, 1), 1);
         assert_eq!(recorded(901), p);
+        // #4692 review: the newest row goes, and a new one gets its `rowid`.
+        msg.with_read_conn(|c| {
+            c.execute(
+                "DELETE FROM correlated_message_subscriptions WHERE message_key = 901",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        correlate(compose_key(1, 902), 902);
+        consume(902, compose_key(1, 902));
+        assert_eq!(attribution.pass(&models, 1, 1), 1);
+        assert_eq!(recorded(902), p);
+        // #4692 review: the owner still has the snapshot of the instance that
+        // used the keys before a recovery. It says nothing about this one.
+        consume(903, compose_key(1, 800));
+        correlate(compose_key(1, 903), 903);
+        assert_eq!(attribution.pass(&models, 100, 8), 0);
+        assert_eq!(recorded(903), None);
         // An old one is still reached by the sweep.
-        consume(10);
+        consume(10, compose_key(1, 109));
         let filled: usize = (0..50).map(|_| attribution.pass(&models, 1, 1)).sum();
         assert_eq!(filled, 1);
         assert_eq!(recorded(10), p);

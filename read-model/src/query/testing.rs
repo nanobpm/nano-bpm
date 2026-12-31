@@ -124,6 +124,7 @@ pub fn differential_walk<R>(
     let opts = ReadOptions {
         budget: RowBudget(rows.len().saturating_add(spec.limit).saturating_add(2)),
         explain: false,
+        split: None,
     };
     let mut run = |s: &QuerySpec| {
         select_page(conn, resource, s, opts, &mut residual, |_, keys| {
