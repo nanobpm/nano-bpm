@@ -223,6 +223,12 @@ pub struct ReplicatedItem {
     /// read-back. `None` for every other command.
     #[serde(default)]
     pub deployment: Option<crate::deploy_resolution::DeploymentResolution>,
+    /// For a successfully applied `ThrowJobError`: the job it settled, read in
+    /// the SAME engine turn, just before the apply (#4136), so a migration
+    /// committed after the proposal can never misattribute the error. `None`
+    /// for every other command, and when the job was already settled.
+    #[serde(default)]
+    pub job_error: Option<crate::job_error::JobErrorMeta>,
 }
 
 /// Why a [`RaftPartition::propose_result`] failed before the command could be
@@ -341,6 +347,7 @@ pub fn rejected_item(kind: &str, e: &nanobpmn_engine_core::EngineError) -> Repli
         error: Some((p.status, p.detail)),
         error_title: Some(p.kind.title().to_string()),
         deployment: None,
+        job_error: None,
     }
 }
 

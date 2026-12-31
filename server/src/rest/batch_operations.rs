@@ -39,7 +39,15 @@ impl ServerImpl {
                 ),
             )));
         };
+        // #4136: a batch operation the caller cannot read is `403`. The spec
+        // declares no 403 here, so `engine_forbidden::guard` sets the status.
+        let visible = self.read_scope(ReadFamily::BatchOperation).await;
         match self.batch_operations.get(key) {
+            Some(rec) if !visible.admits(&rec.key.to_string()) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    ReadFamily::BatchOperation.forbidden(),
+                ),
+            ),
             Some(rec) => Ok(Resp::Status200_TheBatchOperationWasFound(
                 batch_operation_response(&rec),
             )),

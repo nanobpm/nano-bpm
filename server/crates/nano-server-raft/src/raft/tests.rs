@@ -1511,6 +1511,84 @@ async fn concurrent_redeploys_each_resolve_their_own_metadata() {
     assert!(other.deployment.is_none());
 }
 
+/// #4136: a thrown error is attributed to the process its job has WHEN THE
+/// ERROR APPLIES. A `pa` -> `pb` migration ordered just before it (here in the
+/// same log entry) makes it `pb`'s: a read before the proposal would
+/// still say `pa` and show the error to `pa`'s readers.
+#[tokio::test]
+async fn a_thrown_error_is_attributed_to_the_process_it_applied_under() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+        .await
+        .expect("bootstrap single-voter raft");
+    let mut target = 0;
+    for id in ["pa", "pb"] {
+        let process = ProcessBuilder::new(id)
+            .start_event("s")
+            .service_task("t", "work")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .expect("valid process");
+        let bundle = nanobpmn_engine_core::DeploymentBundle {
+            processes: vec![process],
+            decisions: Vec::new(),
+            forms: Vec::new(),
+            resources: Vec::new(),
+        };
+        let item = part
+            .propose_result(Command::DeployBundle(bundle), 1)
+            .await
+            .expect("deploy");
+        target = item.deployment.expect("resolution").processes[0].1;
+    }
+    let created = part
+        .propose_result(Command::create_instance("pa"), 2)
+        .await
+        .expect("create");
+    assert!(created.error.is_none(), "{:?}", created.error);
+    assert!(created.job_error.is_none(), "only a thrown error has one");
+    part.propose_result(Command::activate_jobs("work", "w", 1, 60_000, 3), 3)
+        .await
+        .expect("activate");
+    let (instance, job) = engine
+        .with(|j| {
+            let job = j.state().jobs.values().next().expect("a job");
+            (job.instance_key, job.key)
+        })
+        .await;
+    // One entry, so the order is fixed: the migration applies first.
+    let batch = ReplicatedBatch::new(vec![
+        ReplicatedCommand::new(
+            Command::migrate_instance(instance, target, vec![("t".into(), "t".into())]),
+            4,
+        ),
+        ReplicatedCommand::new(Command::throw_job_error(job, "E", "m"), 4),
+    ]);
+    let mut items = part
+        .raft
+        .client_write(batch)
+        .await
+        .expect("write")
+        .data
+        .items;
+    let thrown = items.pop().expect("the throw's result");
+    let migrated = items.pop().expect("the migration's result");
+    assert!(migrated.error.is_none(), "{:?}", migrated.error);
+    assert!(thrown.error.is_none(), "{:?}", thrown.error);
+    let meta = thrown.job_error.expect("the thrown error's job");
+    assert_eq!(meta.process_id.as_deref(), Some("pb"));
+    assert_eq!(meta.job_type, "work");
+    // A rejected throw settled no job.
+    let again = part
+        .propose_result(Command::throw_job_error(job, "E", "m"), 5)
+        .await
+        .expect("propose");
+    assert!(again.error.is_some());
+    assert!(again.job_error.is_none());
+}
+
 /// #1570: proposing `CancelInstance` through `RaftPartition::propose`
 /// stamps the leader's soft-job deadline onto the replicated entry so the
 /// committed `Event::JobCanceled` carries the real lock deadline.

@@ -54,8 +54,8 @@ pub use audit::{AuditLogRow, fetch_audit_logs};
 #[cfg(test)]
 mod shared_wait_tests;
 pub use open_waits::{
-    OPEN_WAITS_COUNT_CAP, OPEN_WAITS_ROW_BUDGET, OpenWait, OpenWaitKinds, OpenWaitQuery,
-    merge_open_wait_pages,
+    OPEN_WAITS_COUNT_CAP, OPEN_WAITS_ROW_BUDGET, OpenWait, OpenWaitElement, OpenWaitKinds,
+    OpenWaitQuery, OpenWaitSource, merge_open_wait_pages,
 };
 
 /// Monotonic read-model schema version, recorded in `meta(schema_version)`.

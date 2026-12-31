@@ -10438,6 +10438,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
                 Some(&type_filter("START_EVENT")),
                 SubscriptionHistory::Include,
                 0,
+                false,
             )
             .is_ok_and(|rows| rows.is_empty()),
         "a start-only search skips the over-budget process-event reads"
@@ -10448,6 +10449,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
                 Some(&type_filter("PROCESS_EVENT")),
                 SubscriptionHistory::Include,
                 0,
+                false,
             )
             .is_err(),
         "a process-event search reads the over-budget source"
@@ -10463,6 +10465,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
                 Some(&correlated_only),
                 SubscriptionHistory::Include,
                 0,
+                false,
             )
             .is_ok_and(|rows| rows.is_empty()),
         "a correlated-only search skips the over-budget open read"
@@ -10543,7 +10546,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
         ..models::MessageSubscriptionFilter::new()
     };
     let matched = server
-        .matched_message_subscriptions(Some(&wide), SubscriptionHistory::Exclude)
+        .matched_message_subscriptions(Some(&wide), SubscriptionHistory::Exclude, false)
         .unwrap_or_else(|_| panic!("the statistics read must not reject a 999-value filter"));
     assert_eq!(
         matched.iter().filter(|e| !e.is_start_event).count(),
@@ -10551,7 +10554,12 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
         "the in-memory matcher still applies the whole filter"
     );
     assert!(matches!(
-        server.matched_message_subscriptions_within(Some(&wide), SubscriptionHistory::Exclude, 100),
+        server.matched_message_subscriptions_within(
+            Some(&wide),
+            SubscriptionHistory::Exclude,
+            100,
+            false
+        ),
         Err(crate::search::message_subscriptions::NarrowFilter::TooManyValues(_))
     ));
 
@@ -27017,9 +27025,14 @@ async fn rest_job_statistics_is_incomplete_across_restart_boundary() {
 #[test]
 fn job_error_log_eviction_marks_incomplete() {
     let s = JobStatisticsState::with_limits(0, 1);
-    s.record_error("t".into(), None, "E".into(), "m".into(), 5);
+    let meta = || JobErrorMeta {
+        job_type: "t".into(),
+        worker: None,
+        process_id: None,
+    };
+    s.record_error(meta(), "E".into(), "m".into(), 5);
     assert!(!s.errors_incomplete(0));
-    s.record_error("t".into(), None, "E".into(), "m".into(), 9);
+    s.record_error(meta(), "E".into(), "m".into(), 9);
     assert!(s.errors_incomplete(5));
     assert!(!s.errors_incomplete(6));
     assert!(!s.metrics_incomplete(0), "metrics log is independent");
