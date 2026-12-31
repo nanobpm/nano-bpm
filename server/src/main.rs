@@ -5360,6 +5360,10 @@ fn build_server(
         let signals = server.store.export_signals(pid).unwrap_or_default();
         let boot_pause_revision = boot_pause_revisions.get(&pid).copied().unwrap_or(0);
         let suffix_reader = suffix_readers.remove(&pid);
+        let capture_worker = match start_capture_worker(pid, &shard) {
+            Ok(worker) => worker,
+            Err(e) => refuse_to_start(&format!("cannot start the archive capture thread: {e}")),
+        };
         let (sink, remote_index) = exporter_mode.build_sink(pid, shard, active_seed);
         if let Some(index) = remote_index {
             server
@@ -5400,6 +5404,7 @@ fn build_server(
             boot_pause_revision,
             suffix_reader,
             None,
+            capture_worker,
             #[cfg(feature = "console")]
             server.trace_store.clone(),
         );
@@ -5700,6 +5705,19 @@ fn suffix_reader(journal: &Journal) -> Option<exporting_gate::ChunkReader> {
     }))
 }
 
+/// Starts the thread that copies the shard's completed instances into its
+/// terminal archive (#4495), so the exporter never waits for that. `None` for a
+/// shard without an archive. Give it to [`spawn_exporter`], which stops it.
+fn start_capture_worker(
+    partition: u64,
+    shard: &Arc<ReadStore>,
+) -> std::io::Result<Option<nanobpmn_read_model::CaptureWorker>> {
+    shard.start_capture_worker(Box::new(move |took| {
+        use crate::metrics::ProjectionStage;
+        crate::metrics::record_projection_stage(partition, ProjectionStage::Capture, took);
+    }))
+}
+
 /// Spawns one read-model exporter thread for a single partition's shard. It
 /// drains the shard's channel (batching queued commands' events), projects the
 /// batch into the shard's [`ReadStore`], then evicts any now-completed instances
@@ -5733,6 +5751,7 @@ fn spawn_exporter(
     boot_pause_revision: u64,
     suffix_reader: Option<exporting_gate::ChunkReader>,
     promoted_engine: Option<(u64, DeepthiHandle)>,
+    capture_worker: Option<nanobpmn_read_model::CaptureWorker>,
     #[cfg(feature = "console")] trace_store: Arc<nano_trace_store::TraceStore>,
 ) {
     // Read-model history retention (per shard): how many terminal
@@ -5750,6 +5769,8 @@ fn spawn_exporter(
     std::thread::Builder::new()
         .name("nanobpmn-exporter".into())
         .spawn(move || {
+            // Stopped with this thread, before the sink's store goes (#4495).
+            let _capture_worker = capture_worker;
             let mut since_prune = 0usize;
             // #3276: the exporting-phase gate holds every batch after a hard
             // pause (boot tail included) until the matching resume.
@@ -5868,6 +5889,11 @@ fn spawn_exporter(
                                 store.boot_redelivered();
                             }
                             // A sweep may have paused for this segment.
+                            fixed_retention(&mut gate, false, &mut since_prune);
+                            continue;
+                        }
+                        Some(exporting_gate::GateItem::Sweep) => {
+                            since_prune = since_prune.max(prune_threshold);
                             fixed_retention(&mut gate, false, &mut since_prune);
                             continue;
                         }
@@ -6122,11 +6148,11 @@ fn spawn_exporter(
                     &engine,
                     promoted_engine.as_ref(),
                 );
-                // #4534: archive what the export queued, but only when that is
-                // worth its fixed cost and never ahead of waiting batches.
-                let before_capture = std::time::Instant::now();
-                gate.pace_capture(&rx, store.as_ref(), carried.is_some());
-                record_stage(ProjectionStage::Capture, before_capture.elapsed());
+                // #4534: archiving lets waiting batches go first. #4495: it
+                // runs in the shard's capture worker, never here.
+                store.set_projection_behind(
+                    carried.is_some() || gate.has_waiting(&rx, store.as_ref()),
+                );
                 // History retention: the count-capped `Fixed` policy runs here,
                 // in bounded steps with projection between them (#4618): a
                 // sweep that finds batches waiting continues after the next

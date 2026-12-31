@@ -213,6 +213,7 @@ impl ServerImpl {
         // `remote` exporter is therefore teed (local + remote mirror) rather
         // than remote-only, which would leave the local shard frozen at the
         // backfill and the in-flight index empty.
+        let capture_worker = start_capture_worker(p, &shard).map_err(|e| e.to_string())?;
         let (sink, _) =
             promoted_sink_cfg(ReadExporterCfg::from_env()).build_sink(p, shard, Default::default());
         spawn_exporter(
@@ -239,6 +240,7 @@ impl ServerImpl {
             None,
             // Terminal keys evict through the promoted engine (#3732 review).
             Some((p, part.sm_engine().clone())),
+            capture_worker,
             #[cfg(feature = "console")]
             self.trace_store.clone(),
         );

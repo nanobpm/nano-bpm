@@ -133,14 +133,24 @@ pub trait ProjectionSink: Send + Sync {
     /// is not its own (#3611).
     fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome>;
 
-    /// Called after each exported batch: runs at most one bounded step of the
-    /// archiving that [`Self::export_at`] only queued, if one is worth its
-    /// cost (#4534). `behind` says more batches already wait, so catching up
-    /// goes first. Returns whether a step ran and left work. A no-op for sinks
-    /// without a local archive.
-    fn pace_capture(&self, behind: bool) -> bool {
+    /// Tells the sink whether more batches already wait, so catching up goes
+    /// before the archiving that [`Self::export_at`] only queued (#4534). The
+    /// sink archives in its own thread, never in the exporter's (#4495). A
+    /// no-op for sinks without a local archive.
+    fn set_projection_behind(&self, behind: bool) {
         let _ = behind;
+    }
+
+    /// Whether the sink's archiving thread has queued instances left to
+    /// archive (#4495). Retention keeps those until they are archived.
+    fn captures_pending(&self) -> bool {
         false
+    }
+
+    /// How often the sink's archiving thread has finished archiving something
+    /// (#4495), to tell afterwards whether it did since an earlier look.
+    fn captures_finished(&self) -> u64 {
+        0
     }
 
     /// Where the last [`Self::export_at`] spent its time (#4571), for the
@@ -153,13 +163,6 @@ pub trait ProjectionSink: Send + Sync {
     /// without local files.
     fn wal_bytes(&self) -> Option<nanobpmn_read_model::WalBytes> {
         None
-    }
-
-    /// Called while the exporter has nothing to export: runs one bounded step
-    /// of the queued archiving, whatever its size (#4534). Returns whether
-    /// work is left. A no-op for sinks without a local archive.
-    fn capture_when_idle(&self) -> bool {
-        false
     }
 
     /// Advances a sweep that caps retained terminal instances at `max_keep`
@@ -277,33 +280,22 @@ pub fn record_store_exporting_phase(
     Ok(())
 }
 
-/// The outcome of one capture step (#4534). A failure must not stall the
-/// exporter: the capture stays queued, the read model keeps the instances, and
-/// the step after the next batch retries it.
-fn capture_step<E: std::fmt::Display>(step: Result<bool, E>) -> bool {
-    step.unwrap_or_else(|e| {
-        tracing::warn!(
-            error = %e,
-            "failed to write terminal instances to the durable audit archive \
-             (issue #831); the capture stays queued and the read model holds \
-             them until captured"
-        );
-        false
-    })
-}
-
 impl ProjectionSink for ReadStore {
     fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
-        // #4534: the exporter paces the archive capture (`pace_capture`).
+        // #4495: the store's capture worker archives, not the exporter.
         Ok(ReadStore::export_at_deferring_capture(self, base, events)?)
     }
 
-    fn pace_capture(&self, behind: bool) -> bool {
-        capture_step(self.pace_terminal_captures(behind))
+    fn set_projection_behind(&self, behind: bool) {
+        ReadStore::set_projection_behind(self, behind);
     }
 
-    fn capture_when_idle(&self) -> bool {
-        capture_step(self.drain_terminal_captures(1))
+    fn captures_pending(&self) -> bool {
+        ReadStore::captures_pending(self)
+    }
+
+    fn captures_finished(&self) -> u64 {
+        ReadStore::captures_finished(self)
     }
 
     fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
