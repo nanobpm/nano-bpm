@@ -3129,6 +3129,12 @@ impl OrphanCandidates {
         self.len() == 0
     }
 
+    /// The candidates whose key partition `pid` minted.
+    pub fn of_partition(&self, pid: u64) -> Vec<Key> {
+        let keys = self.per_shard.iter().flatten().copied();
+        keys.filter(|k| partition_of(*k) == pid).collect()
+    }
+
     /// Keeps only the candidates `keep` accepts (#3723): the orphan sweep
     /// drops every key whose partition's live set it could not collect, so an
     /// unavailable partition can never make its running instances look orphaned.
