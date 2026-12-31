@@ -366,13 +366,20 @@ impl Group {
         }
     }
 
-    /// Prepares [`Self::assert_queued_ticks_start_no_election`]: no follower may
-    /// elect before that, since a starved one can miss the leader's heartbeats
-    /// for longer than its election timeout.
+    /// Prepares [`Self::assert_queued_ticks_start_no_election`]; call it before
+    /// the I/O of member 1 is held.
+    ///
+    /// No follower may elect before that, since a starved one can miss the
+    /// leader's heartbeats for longer than its election timeout.
+    ///
+    /// Member 1 is cut off by the held I/O itself. A heartbeat that queued up
+    /// behind the I/O would be handled before the ticks, and hide the defect.
     fn only_queued_ticks_may_elect(&self) {
         for follower in &self.parts[1..] {
             follower.raft.runtime_config().elect(false);
         }
+        let cluster = self.cluster.clone();
+        append_gate::when_held(&self.dirs[1], move || cluster.unregister(0, 1));
     }
 
     /// Member 1, cut off, is about to finish an I/O its core has waited for since
@@ -467,9 +474,6 @@ async fn a_follower_never_campaigns_after_its_own_large_append() {
     let gate = append_gate::close(&group.dirs[1]);
     let proposal = group.propose(0, large_command());
     group.wait_for(|| gate.reached(), "append started").await;
-    // Whatever the leader sends from here on is still in transit when the
-    // append finishes, so a tick is the first thing the follower handles.
-    group.cluster.unregister(0, 1);
     group.assert_committed(proposal).await;
 
     tokio::time::sleep(HELD).await;
@@ -490,7 +494,6 @@ async fn a_follower_never_campaigns_after_reading_a_large_entry_to_apply() {
     let proposal = group.propose(0, large_command());
     group.assert_committed(proposal).await;
     group.wait_for(|| reads.waiting() == 1, "read held").await;
-    group.cluster.unregister(0, 1);
 
     tokio::time::sleep(HELD).await;
     group.assert_leader_kept("while the follower reads");
