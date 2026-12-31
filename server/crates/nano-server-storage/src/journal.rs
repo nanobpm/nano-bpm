@@ -67,7 +67,7 @@ type LeanCheckpoint = (
 /// sender in fsync (log) order (see [`forward_shared_export`]). Sharding the map
 /// by partition lets each owned partition drive its own read-store shard +
 /// exporter thread, so projection scales with cores. Empty for the non-shared
-/// journals (which forward from `persist()` and leave this untouched).
+/// journals (which forward through [`LocalExport`] and leave this untouched).
 ///
 /// The value pairs each partition's sender with its exporter-queue byte gauge
 /// (`Arc<AtomicU64>`): the writer increments it by each forwarded command's
@@ -123,7 +123,7 @@ pub struct ExportBatch {
     /// #3624: the partition's cumulative journal event count at the END of
     /// this batch (its events occupy `[position - events.len(), position)` of
     /// the partition's demultiplexed log). Stamped only on a segmented
-    /// journal — by the shared multi-partition writer, and by `persist()` on
+    /// journal — by the shared multi-partition writer, and by `local_export` on
     /// a single-partition one — whose log a hard-paused exporter can re-read
     /// ([`crate::seglog::read_partition_chunk`]) instead of holding the batch
     /// in memory. `None` on every other path and on markers.
@@ -199,6 +199,20 @@ pub(crate) fn live_instance_state(state: nanobpmn_engine_core::ProcessInstanceSt
     }
 }
 
+/// An export item and the exporter it goes to, sent by the writer thread.
+struct LocalExport {
+    exporter: Sender<ExportBatch>,
+    batch: ExportBatch,
+}
+
+impl LocalExport {
+    fn forward(mut self) {
+        // The projection latency starts here, not while the write waited.
+        self.batch.queued_at = self.batch.queued_at.map(|_| Instant::now());
+        let _ = self.exporter.send(self.batch);
+    }
+}
+
 struct WriteRequest {
     bytes: Vec<u8>,
     events: usize,
@@ -210,8 +224,13 @@ struct WriteRequest {
     /// the shared multi-partition writer with a wired exporter cell: the writer
     /// forwards them to the read-model exporter in fsync (log) order, so
     /// `exported_position` stays a true global prefix. `None` everywhere else
-    /// (those paths forward from `persist()` directly).
+    /// (those paths use `local_export`).
     events_arc: Option<Arc<Vec<Event>>>,
+    /// The exporter item of a journal with a private writer: this write's
+    /// events, or an ordered marker. The writer sends it once the write is
+    /// committed, so the read model never holds events the journal does not
+    /// (#5039).
+    local_export: Option<Box<LocalExport>>,
     /// An ordered exporter marker — a projection fence (#2395) or a snapshot
     /// adoption reconcile (#2589) — the shared writer forwards to this
     /// partition's exporter AFTER every write ahead of it in the queue has been
@@ -762,12 +781,11 @@ pub struct Journal {
     /// For a journal backed by the shared multi-partition writer: the writer's
     /// exporter cell. `set_exporter` stores the exporter here instead of in
     /// `self.exporter`, so the SHARED WRITER forwards events to the read model in
-    /// log order (making `exported_position` a true global prefix) and
-    /// `persist()` does not double-project. `None` for every other path (which
-    /// forward from `persist()`).
+    /// log order (making `exported_position` a true global prefix). `None` for
+    /// every other path (which uses `exporter`).
     shared_exporter: Option<ExporterCell>,
-    /// #3624: the journal end position of the last batch forwarded from
-    /// `persist()`, for a single-partition segmented journal: the stamp
+    /// #3624: the journal end position of the last batch handed to the
+    /// writer, for a single-partition segmented journal: the stamp
     /// ([`ExportBatch::position`]) a hard-paused exporter re-reads its held
     /// suffix by. Seeded from the log's event count when the exporter is
     /// wired; `None` on every other path, and dropped for good once a
@@ -1288,7 +1306,7 @@ const SPILL_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(
 
 /// Forwards a shared-writer-backed command's events to the read-model exporter
 /// shard for `partition` (if wired) in fsync/log order. A no-op when `events_arc`
-/// is `None` (the non-shared paths forward from `persist()` instead). An
+/// is `None` (the non-shared paths forward a [`LocalExport`] instead). An
 /// `events_arc` present with no wired exporter sender for the partition is an
 /// ordering bug: every owned partition's exporter must be wired before any shared
 /// write is served; we debug-assert and skip (boot catch-up covers everything
@@ -1490,14 +1508,19 @@ fn writer_loop(
             let mut positions = batch_start_positions(seg.shared(), &deltas);
             for req in batch {
                 let position = next_position(&mut positions, req.partition, req.events);
+                // Committed, so the exporter may have it (#5039). Before the ack:
+                // a caller that saw its commit finds its events queued.
+                if let Some(export) = req.local_export {
+                    export.forward();
+                }
                 // The receiver is gone for fire-and-forget writes (the background
                 // tick and startup seeding never await their commit); that's fine.
                 let _ = req.ack.send(());
                 // Forward to the read-model exporter shard for this write's
                 // partition in log (fsync) order. `None` events_arc means this
-                // journal forwards via `persist()` instead (single-partition /
-                // in-memory / legacy). The serialized size (`req.bytes.len()`) is
-                // the exporter-queue byte estimate for backpressure accounting.
+                // journal has a private writer and used `local_export` above. The
+                // serialized size (`req.bytes.len()`) is the exporter-queue byte
+                // estimate for backpressure accounting.
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
                 forward_shared_export(
                     &exporter,
@@ -1747,6 +1770,10 @@ fn writer_loop_async(
             enter_writer_stage(WriterStage::Ack);
             let mut positions = batch_start_positions(seg.shared(), &deltas);
             for req in batch {
+                // As in `writer_loop`; here "committed" is the page cache.
+                if let Some(export) = req.local_export {
+                    export.forward();
+                }
                 let _ = req.ack.send(());
                 let position = next_position(&mut positions, req.partition, req.events);
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
@@ -1960,7 +1987,7 @@ pub struct SharedWriter {
     /// Exporter cell shared with the writer thread: the read-model exporter
     /// sender is dropped in here (via a shared-backed [`Journal::set_exporter`])
     /// so the writer forwards events in fsync/log order. `None` for the legacy
-    /// path (which forwards from `persist()`).
+    /// path (which forwards a [`LocalExport`]).
     exporter: Option<ExporterCell>,
 }
 
@@ -4943,9 +4970,9 @@ impl Journal {
     ///
     /// For a journal backed by a **segmented shared writer** the exporter is
     /// dropped into the writer's cell instead of `self.exporter`, so the writer
-    /// forwards events to the read model in fsync (log) order — keeping
-    /// `exported_position` a true global prefix across partitions — and
-    /// `persist()` does not also forward (which would double-project).
+    /// forwards events to the read model in fsync (log) order, keeping
+    /// `exported_position` a true global prefix across partitions. A
+    /// journal with a private writer forwards through it too (#5039).
     ///
     /// `queued` is the partition's exporter-queue byte gauge, wired into the
     /// shared cell so the writer can account each forwarded command's size for
@@ -5007,15 +5034,18 @@ impl Journal {
         }
     }
 
-    /// The batch `persist()` forwards for `events` (#3624: stamped with its
-    /// end position on a single-partition segmented journal).
-    fn local_export_batch(&mut self, events: &Arc<Vec<Event>>) -> ExportBatch {
+    /// The export of `events` through this journal's own exporter, `None` when
+    /// it has none or the shared writer forwards for it (#3624: stamped with its
+    /// end position on a single-partition segmented journal). Its bytes are 0:
+    /// this path has no exporter-queue backpressure gauge.
+    fn local_export(&mut self, events: &Arc<Vec<Event>>) -> Option<LocalExport> {
+        let exporter = self.exporter.clone()?;
         let mut batch = ExportBatch::events(Arc::clone(events), 0);
         if let Some(position) = self.export_position.as_mut() {
             *position = position.saturating_add(events.len() as u64);
             batch.position = Some(*position);
         }
-        batch
+        Some(LocalExport { exporter, batch })
     }
 
     /// Evicts a batch of completed instances in a single pass over hot state.
@@ -5280,10 +5310,10 @@ impl Journal {
     /// resource deletion) waits on.
     ///
     /// The fence rides the same strictly ordered path as the events it trails:
-    /// on the shared multi-partition writer it is queued on the writer (whose
-    /// exporter forwarding is log ordered), on every other path it goes straight
-    /// onto the exporter channel, which `persist` feeds in command order from
-    /// this same actor. Must run on the engine actor thread.
+    /// with a writer it is queued on the writer (whose exporter forwarding is
+    /// log ordered); in memory it goes straight onto the exporter channel, which
+    /// `persist` feeds in command order from this same actor. Must run on the
+    /// engine actor thread.
     ///
     /// `None` when no exporter is wired (nothing to wait for). A receiver whose
     /// sender is dropped (writer or exporter gone) reports an error: callers
@@ -5308,10 +5338,9 @@ impl Journal {
     /// Enqueues an ordered, eventless exporter `marker` (a projection fence
     /// #2395, a snapshot adoption reconcile #2589) on this partition's
     /// exporter channel, behind every event this journal already handed to
-    /// the writer. The single ordered path for every marker: on the shared
-    /// multi-partition writer the marker rides the writer queue (the writer
-    /// acks a write BEFORE forwarding its events, so a direct send could
-    /// overtake them); elsewhere events reach the channel from `persist()`
+    /// the writer. The single ordered path for every marker: the writer
+    /// forwards the events, so the marker rides its queue (a direct send could
+    /// overtake them); in memory, events reach the channel from `persist()`
     /// synchronously, so a direct send is ordered. Returns whether an
     /// exporter is wired (`false`: the marker is dropped).
     fn enqueue_export_marker(&self, marker: ExportBatch) -> bool {
@@ -5325,6 +5354,7 @@ impl Journal {
                             events: 0,
                             partition: self.partition_id,
                             events_arc: None,
+                            local_export: None,
                             marker: Some(marker),
                             sync: false,
                             ack,
@@ -5345,7 +5375,27 @@ impl Journal {
         let Some(exporter) = self.exporter.as_ref() else {
             return false;
         };
-        let _ = exporter.send(marker);
+        let Some(writer) = self.writer.as_ref() else {
+            let _ = exporter.send(marker);
+            return true;
+        };
+        let (ack, _ack_rx) = oneshot::channel();
+        let request = WriteRequest {
+            bytes: Vec::new(),
+            events: 0,
+            partition: self.partition_id,
+            events_arc: None,
+            local_export: Some(Box::new(LocalExport {
+                exporter: exporter.clone(),
+                batch: marker,
+            })),
+            marker: None,
+            sync: false,
+            ack,
+        };
+        if writer.send(WriterMsg::Write(request)).is_ok() {
+            crate::metrics::inflight_inc();
+        }
         true
     }
 
@@ -5407,6 +5457,7 @@ impl Journal {
             events: 0,
             partition: self.partition_id,
             events_arc: None,
+            local_export: None,
             marker: None,
             sync,
             ack,
@@ -5529,36 +5580,20 @@ impl Journal {
             None
         };
 
-        // Forward to the read-model exporter in command order (the actor applies
-        // commands serially). Independent of disk persistence, so the in-memory
-        // journal still feeds an in-memory read store. `Arc::clone` is cheap.
-        //
-        // A segmented shared-writer-backed journal does NOT forward here: its
-        // writer forwards in fsync (log) order via the exporter cell (see
-        // `set_exporter`), so `exported_position` stays a true global prefix
-        // across partitions. Forwarding here too would double-project.
-        let shared_backed = self.shared_exporter.is_some();
-        if !shared_backed && self.exporter.is_some() {
-            // Non-shared path (in-memory / legacy single-file): forward with a
-            // zero byte estimate — this path has no exporter-queue backpressure
-            // gauge, so it never accounts (and never sheds) here.
-            let batch = self.local_export_batch(events);
-            if let Some(exporter) = self.exporter.as_ref() {
-                let _ = exporter.send(batch);
-            }
-        }
-
         let Some(bytes) = framed else {
             // No writer: trivially durable only for a journal that never
             // persisted (in-memory); a durable journal whose writer is gone
-            // must not report the write it never enqueued as durable (#1582).
-            return Ok(if self.durable {
-                Commit::failed()
-            } else {
-                Commit::ready()
-            });
+            // must not report the write it never enqueued as durable (#1582),
+            // nor project it (#5039).
+            if self.durable {
+                return Ok(Commit::failed());
+            }
+            if let Some(export) = self.local_export(events) {
+                export.forward();
+            }
+            return Ok(Commit::ready());
         };
-        Ok(self.send_write(bytes, events, shared_backed))
+        Ok(self.send_write(bytes, events))
     }
 
     /// Serializes `events` to the journal's newline-terminated record format
@@ -5594,7 +5629,11 @@ impl Journal {
 
     /// Hands already-serialized `bytes` (carrying `events`) to the writer and
     /// returns their durability barrier.
-    fn send_write(&self, bytes: Vec<u8>, events: &Arc<Vec<Event>>, shared_backed: bool) -> Commit {
+    fn send_write(&mut self, bytes: Vec<u8>, events: &Arc<Vec<Event>>) -> Commit {
+        // The writer forwards the events to the exporter once they are written
+        // (#5039). Handing them over here would let the read model commit
+        // events the journal does not hold yet, and may never hold.
+        let local_export = self.local_export(events).map(Box::new);
         let Some(writer) = self.writer.as_ref() else {
             // As in `persist`: only an in-memory journal is trivially durable
             // with no writer; a durable journal whose writer is gone fails
@@ -5611,12 +5650,13 @@ impl Journal {
         // Only the segmented shared-writer path needs the events Arc (for
         // log-order exporter forwarding) and partition tagging; everything else
         // leaves `events_arc` `None` to avoid an extra refcount/clone.
-        let events_arc = shared_backed.then(|| Arc::clone(events));
+        let events_arc = self.shared_exporter.is_some().then(|| Arc::clone(events));
         match writer.send(WriterMsg::Write(WriteRequest {
             bytes,
             events: events_count,
             partition: self.partition_id,
             events_arc,
+            local_export,
             marker: None,
             sync: false,
             ack,
@@ -5956,20 +5996,13 @@ impl Journal {
             at_ms: self.raft_entry_at_ms,
         });
         let events = Arc::new(events);
-        let shared_backed = self.shared_exporter.is_some();
         let mut record_bytes = 0;
         let commit = if self.writer.is_some() {
             let compress = self.seg.as_ref().is_some_and(|s| s.compress);
             let records = self.serialize_events(&events, &refs);
             record_bytes = records.len();
             let frame = crate::seglog::frame_atomic(&records, events.len() as u64, compress)?;
-            if !shared_backed && self.exporter.is_some() {
-                let batch = self.local_export_batch(&events);
-                if let Some(exporter) = self.exporter.as_ref() {
-                    let _ = exporter.send(batch);
-                }
-            }
-            self.send_write(frame, &events, shared_backed)
+            self.send_write(frame, &events)
         } else {
             // In-memory journal: nothing to frame, but the exporter still sees
             // the entry exactly as `persist` would forward it.
@@ -10535,6 +10568,72 @@ mod tests {
         // Nothing new was written, but a predecessor's tail may be unsynced.
         journal.hold_for_handover().unwrap().blocking_wait();
         assert_eq!(count(), 2);
+    }
+
+    /// #5039: a single-partition journal hands events to the exporter only
+    /// once they are fsynced, and a projection fence never overtakes them. A
+    /// read model fed any earlier can commit events a power loss takes back.
+    #[test]
+    fn a_single_partition_exports_events_only_after_their_fsync() {
+        let dir = crate::basecopy::tests::temp_dir("export-after-fsync");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut journal, recovery) = Journal::open_segmented(&dir).unwrap();
+        let mut seg = ActiveSegment::open(Arc::clone(&recovery.shared)).unwrap();
+        let (syncing_tx, syncing) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        seg.before_fsync = Some(Box::new(move || {
+            let _ = syncing_tx.send(());
+            // Fails once the test is done with holding: run on.
+            let _ = released.recv();
+        }));
+        let (tx, rx) = mpsc::channel();
+        journal.writer = Some(tx);
+        let held_writer = journal.writer_thread.replace(std::thread::spawn(move || {
+            writer_loop(seg, rx, Duration::ZERO, None);
+        }));
+        held_writer.unwrap().join().unwrap();
+        let (tx, exported) = mpsc::channel::<ExportBatch>();
+        journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+
+        let (events, commit) = journal
+            .apply_command_at(Command::DeployProcess(demo()), 1)
+            .unwrap();
+        let fence = journal.projection_fence().expect("an exporter is wired");
+        syncing.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            exported.try_recv().is_err(),
+            "the exporter got a batch before its events were durable"
+        );
+        drop(release);
+        commit.blocking_wait();
+        let batch = exported.try_recv().expect("forwarded before the ack");
+        assert_eq!(batch.events, events);
+        assert_eq!(
+            batch.position,
+            Some(recovery.shared.total_events.load(Ordering::Acquire))
+        );
+        assert_eq!(events_ahead_of_fence(&exported), 0);
+        assert_eq!(fence_outcome(fence), Ok(()));
+        drop(journal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #5039: a write that never reached the writer is not projected either.
+    #[test]
+    fn a_write_the_writer_never_got_is_not_exported() {
+        let dir = crate::basecopy::tests::temp_dir("export-dead-writer");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut journal, _recovery) = Journal::open_segmented(&dir).unwrap();
+        let (tx, exported) = mpsc::channel::<ExportBatch>();
+        journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        journal.kill_writer();
+        let (_, commit) = journal
+            .apply_command_at(Command::DeployProcess(demo()), 1)
+            .unwrap();
+        commit.blocking_wait();
+        assert!(exported.try_recv().is_err());
+        drop(journal);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #4333: the first soft lock after a go-live is noted durably before the

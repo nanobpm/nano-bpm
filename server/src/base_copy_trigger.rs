@@ -6,6 +6,7 @@
 //! no compaction runs while it reads; see
 //! [`nano_server_storage::basecopy`].
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -319,6 +320,46 @@ where
     .await
 }
 
+/// The position the read model must have reached for a base copy of the journal
+/// at `dir`: the newest snapshot (R >= C), and `documents_at`, the head when the
+/// copy pinned its documents.
+pub(crate) fn must_cover(
+    dir: &Path,
+    documents_at: u64,
+) -> Result<u64, (axum::http::StatusCode, String)> {
+    basecopy::latest_snapshot_covered(dir)
+        .map(|c| c.max(documents_at))
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("{e}\n"),
+            )
+        })
+}
+
+/// What to do about a read model that is behind.
+pub(crate) const CATCH_UP: &str = "Attach again once the read model has caught up. If it does not \
+     catch up, look for \"read-model export failed\" in the source's log";
+
+/// Why no base copy was taken: after `waited`, the read model at `exported` has
+/// not reached `covered` ([`must_cover`]), or a long operation keeps it busy.
+pub(crate) fn uncovered(head: u64, exported: u64, covered: u64, waited: Duration) -> String {
+    let waited = waited.as_secs();
+    if exported >= covered {
+        return format!(
+            "base copy refused: after a wait of {waited} s, the source's read model is still busy \
+             with a long operation. No copy was taken, and the source serves on. Attach again later"
+        );
+    }
+    let behind = head.saturating_sub(exported);
+    format!(
+        "base copy refused: after a wait of {waited} s, the source's read model is still {behind} \
+         events behind its journal. A base copy must hold the newest snapshot and document \
+         changes, up to position {covered}, but the read model is at position {exported}. No copy \
+         was taken, and the source serves on. {CATCH_UP}"
+    )
+}
+
 /// Writes a base copy of this node into `dest` (the debug route above, and
 /// the standby source's outbox, #4330).
 pub(crate) async fn take(
@@ -368,10 +409,7 @@ pub(crate) async fn take(
     }
     // No checkpoint, seal or compaction while the copy pins the journal.
     let permit = source.shared.checkpoint_permit().await;
-    // The copy's read model must cover the newest snapshot (R >= C).
-    let covered = basecopy::latest_snapshot_covered(&source.shared.dir)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")))?
-        .max(documents_at);
+    let covered = must_cover(&source.shared.dir, documents_at)?;
     // With several partitions the copy itself waits for every shard to reach
     // the end of the journal, which is past both.
     let partitioned = source.shared.partitions() > 0;
@@ -383,11 +421,17 @@ pub(crate) async fn take(
         })
     {
         if started.elapsed() > EXPORT_WAIT {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the read model has not projected the newest snapshot and document changes yet\n"
-                    .into(),
-            ));
+            let head = source.shared.total_events.load(Ordering::Acquire);
+            let exported = tokio::task::spawn_blocking(move || {
+                shards.iter().try_fold(head, |least, (_, s)| {
+                    crate::standby::read_model_position(s).map(|at| at.min(least))
+                })
+            })
+            .await
+            .map_err(|e| internal(&e))??;
+            let why = uncovered(head, exported, covered, started.elapsed());
+            tracing::warn!("{why}");
+            return Err((StatusCode::SERVICE_UNAVAILABLE, format!("{why}\n")));
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -551,7 +595,27 @@ pub(crate) fn check_restored_copies(journal: Option<&Path>, db: Option<&Path>) {
 mod tests {
     use std::sync::mpsc;
 
-    use super::blocking_with_guard;
+    use super::{blocking_with_guard, uncovered};
+
+    /// #5070: the refusal says how far behind the read model is and what to do,
+    /// and does not call one that is only busy behind.
+    #[test]
+    fn the_coverage_refusal_names_its_cause_and_what_to_do() {
+        let wait = std::time::Duration::from_secs(60);
+        let behind = uncovered(100, 40, 90, wait);
+        for part in [
+            "after a wait of 60 s",
+            "still 60 events behind its journal",
+            "up to position 90",
+            "at position 40",
+            "once the read model has caught up",
+        ] {
+            assert!(behind.contains(part), "{part:?} in {behind}");
+        }
+        let busy = uncovered(100, 90, 90, wait);
+        assert!(busy.contains("still busy"), "{busy}");
+        assert!(!busy.contains("behind"), "{busy}");
+    }
 
     struct Guard(mpsc::Sender<&'static str>);
 
