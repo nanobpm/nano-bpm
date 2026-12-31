@@ -7581,6 +7581,8 @@ pub(crate) struct RebuildDepthProbe {
     /// loses every log entry past the first `entries`, and once accepted its
     /// sender gets an error, so a first copy stays incomplete (#4878).
     pub(crate) cut_first_copy: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// Holds the compaction past an observer's hand-back (#4673).
+    pub(crate) hold_hand_back_compaction: Arc<std::sync::atomic::AtomicBool>,
     /// Stands for `NANOBPMN_LEAD_FROM_EMPTY=1` on this node only (#4878).
     pub(crate) lead_from_empty: Arc<std::sync::atomic::AtomicBool>,
     /// The disk refuses to commit a promoted lineage (#4684).

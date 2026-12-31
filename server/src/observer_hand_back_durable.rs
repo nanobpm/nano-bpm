@@ -23,8 +23,9 @@ use nano_falcon_protocol::cluster_join::FEATURE_DURABLE_HAND_BACK;
 use crate::{
     CatchupStep, DeepthiHandle, HANDOFF_LAG_POLL, HANDOFF_LAG_THRESHOLD, ReplicationMode,
     ServerImpl, adopted_lineage_guard::RecordState, evaluate_catchup, handoff_catchup_max_from_env,
-    handoff_catchup_stall_from_env, promoted_lineage_server::voting_role_evidence,
-    raft::RaftPartition, refuse_to_start, restart_safe_formed_epoch,
+    handoff_catchup_stall_from_env, lineage_gate::PeerLineage,
+    promoted_lineage_server::voting_role_evidence, raft::RaftPartition, refuse_to_start,
+    restart_safe_formed_epoch,
 };
 
 /// The voters of `part`'s latest logged membership, both halves of a joint one.
@@ -53,6 +54,27 @@ pub(crate) fn must_finish_commit(
     has_leader: bool,
 ) -> bool {
     promoted && !votes && committed_votes != Some(false) && !has_leader
+}
+
+/// Whether boot resumes the durable receiver of an observer's hand-back that
+/// has not moved the vote, whatever the self-promotion gate says (#4684). Pure.
+///
+/// The observer that sent the copy is no replica, so the gate never asks it and
+/// would wait for voters that may be down for good. The receiver cannot lead
+/// alone: only the observer's vote makes it a voter. `peer` is the one
+/// the gate yields to, if any; only a peer of a lineage after `incumbent_epoch`, the one the
+/// observer leads, supersedes the copy.
+pub(crate) fn resumes_observer_copy(
+    from_observer: bool,
+    vote_moved: bool,
+    incumbent_epoch: u64,
+    peer: Option<PeerLineage>,
+) -> bool {
+    let theirs = match peer {
+        Some(PeerLineage::Leads(h) | PeerLineage::Holds(h) | PeerLineage::HoldsPart(h)) => h.epoch,
+        Some(PeerLineage::Unknown | PeerLineage::Pending | PeerLineage::Empty) | None => 0,
+    };
+    from_observer && !vote_moved && theirs <= incumbent_epoch
 }
 
 impl ServerImpl {
@@ -146,10 +168,14 @@ impl ServerImpl {
             }
             let committed = voting_role_evidence(&part, me).await;
             let has_leader = part.raft.metrics().borrow().current_leader.is_some();
-            if must_finish_commit(promoted, votes, committed, has_leader)
-                && let Err(e) = part.raft.trigger().elect().await
-            {
-                tracing::warn!(partition = p, "observer hand-back: cannot campaign: {e}");
+            if must_finish_commit(promoted, votes, committed, has_leader) {
+                tracing::warn!(
+                    partition = p,
+                    "observer hand-back: campaigning to finish the vote's move"
+                );
+                if let Err(e) = part.raft.trigger().elect().await {
+                    tracing::warn!(partition = p, "observer hand-back: cannot campaign: {e}");
+                }
             }
             return;
         }
@@ -456,6 +482,7 @@ impl ServerImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lineage_gate::History;
 
     #[test]
     fn only_a_moved_vote_is_resumed() {
@@ -466,6 +493,34 @@ mod tests {
         }
         // An unreplicated partition is its configured group.
         assert!(!resumes_handed_back(0, &[0], &[0]));
+    }
+
+    /// Red before the fix: the gate held the copy for as long as the other
+    /// voters were down, though the observer it came from was up.
+    #[test]
+    fn an_observers_copy_resumes_without_the_other_voters() {
+        let at = |epoch| History {
+            epoch,
+            term: 1,
+            entries: 9,
+        };
+        for peer in [
+            None,
+            Some(PeerLineage::Unknown),
+            Some(PeerLineage::Pending),
+            // A voter of the lineage the promotion superseded, and another
+            // receiver of the same observer.
+            Some(PeerLineage::Leads(at(6))),
+            Some(PeerLineage::Holds(at(7))),
+        ] {
+            assert!(resumes_observer_copy(true, false, 7, peer), "{peer:?}");
+            // Another voter's hand-off, and a vote that moved, take the gate.
+            assert!(!resumes_observer_copy(false, false, 7, peer), "{peer:?}");
+            assert!(!resumes_observer_copy(true, true, 7, peer), "{peer:?}");
+        }
+        for peer in [PeerLineage::Leads(at(8)), PeerLineage::Holds(at(8))] {
+            assert!(!resumes_observer_copy(true, false, 7, Some(peer)));
+        }
     }
 
     #[test]

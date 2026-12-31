@@ -444,7 +444,17 @@ impl ServerImpl {
         let me = u64::from(self.engine.topology().node_id);
         tokio::spawn(async move {
             while server.current_app_epoch(p) == epoch {
+                #[cfg(test)]
+                if server
+                    .rebuild_depth_probe
+                    .hold_hand_back_compaction
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
+                // A stopped member has nothing to compact; its replacement may.
                 if let Some(part) = server.raft.get(p)
+                    && !part.is_shutdown()
                     && sole_voter_of(part.applied_membership().membership()) == Some(me)
                 {
                     match part

@@ -183,6 +183,13 @@ async fn a_durable_hand_back_survives_restarts(mode: ReplicationMode) {
             .await;
     }
     t.observer_serves("after an automatic request").await;
+    // Voter 0 stops before it compacts past the hand-back. The observer comes
+    // back empty and refuses the snapshot that names it sole voter, so only a
+    // compaction after the restart lets it learn.
+    t.node(0)
+        .rebuild_depth_probe
+        .hold_hand_back_compaction
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     hand_back_to_voter_0(&t.cluster.nodes).await;
     t.voter_0_serves(2, "after the hand-back").await;
     t.observer_stands_down("after the hand-back");
@@ -233,11 +240,20 @@ async fn a_voter_crash_before_the_vote_moves_loses_nothing(mode: ReplicationMode
         observer.reply_handoff_ack(0, p, epoch, true).await;
         let reserved = observer.await_handoff_reservation(p, 0, epoch).await;
         assert_eq!(reserved, Ok(epoch + 1), "p{p}");
+        // One partition may crash with an empty log. The others hold a copy,
+        // which the self-promotion gate must resume although voters 1 and 2 are
+        // down.
+        if p != 2 {
+            assert_eq!(observer.await_handoff_catchup(&part, p, 0).await, Ok(()));
+        }
         observer.release_handoff_lease(p);
     }
     t.restart(0).await;
     t.observer_serves("after the crash").await;
-    assert!(applies_every_log(t.node(0), t.observer()).await);
+    assert!(
+        applies_every_log(t.node(0), t.observer()).await,
+        "voter 0 catches up again"
+    );
     hand_back_to_voter_0(&t.cluster.nodes).await;
     t.voter_0_serves(2, "after the retry").await;
     t.observer_stands_down("after the retry");
@@ -291,6 +307,10 @@ async fn a_crash_after_the_vote_moved_keeps_one_leader(mode: ReplicationMode) {
     );
     t.observer_stands_down("after the observer restarted");
     t.voter_0_serves(3, "with the observer back").await;
+    assert!(
+        applies_every_log(t.observer(), t.node(0)).await,
+        "the observer learns from voter 0"
+    );
     t.stop().await;
 }
 

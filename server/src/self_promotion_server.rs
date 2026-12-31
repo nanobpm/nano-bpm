@@ -1037,7 +1037,12 @@ impl ServerImpl {
                             == Some(entry.leader)
                 }
                 _ => false,
-            };
+            } || crate::observer_hand_back_durable::resumes_observer_copy(
+                self.is_observer_node(entry.leader),
+                local.history.epoch >= entry.offered_handoff_epoch(),
+                entry.incumbent_epoch(),
+                peer,
+            );
             if resumes {
                 self.resume_reserved_handoff(p, entry, local).await;
                 return Some(verdict);
@@ -1296,6 +1301,11 @@ impl ServerImpl {
             // An announcement may have suspended it since.
             not_suspended()?;
             return Ok(false);
+        }
+        if local.kind == LocalKind::Stamped && !self.engine.topology().observers.is_empty() {
+            // An observer may have handed this lineage back (#4673), and the
+            // previous process may have stopped before it compacted past that.
+            self.start_handed_back_lineage(p, local.history.epoch);
         }
         tracing::info!(
             partition = p,
@@ -1962,13 +1972,23 @@ impl ServerImpl {
             return;
         }
         let me = u64::from(self.engine.topology().node_id);
+        // Read before the register's lock, which is a leaf.
+        let from_observer = self
+            .handoff_source(p)
+            .is_some_and(|n| self.is_observer_node(n));
         let mut register = locked(&self.promotion_epoch);
         let (seen, leader) = register
             .get(&p)
             .copied()
             .unwrap_or((0, crate::fence::NO_LEADER));
-        if crate::fence::wins(seen, leader, epoch, me) {
-            register.insert(p, (epoch, me));
+        if !crate::fence::wins(seen, leader, epoch, me) {
+            return;
+        }
+        register.insert(p, (epoch, me));
+        drop(register);
+        if from_observer {
+            // The completion finds the register moved and starts nothing.
+            self.start_handed_back_lineage(p, epoch);
         }
     }
 }
