@@ -339,9 +339,12 @@ cmd_run() {
     opt=$(cd "$ROOT/server" && cargo_target_dir Cargo.toml cargo)
     opt="$opt/deploy-fast/$BIN_NAME"
   fi
+  # The one-CPU scenario is no upgrade: it needs a cpuset of one CPU and its own
+  # optimized binary, and fails without them.
   (cd "$ROOT/server" && NANO_UPGRADE_OLD_BIN="$old" NANO_UPGRADE_OLD_TAG="$tag" \
     NANO_UPGRADE_NEW_OPT_BIN="$opt" NANO_UPGRADE_FEATURE="$FEATURE" \
-    cargo test --test upgrade_e2e -- --include-ignored --test-threads=1 --nocapture)
+    cargo test --test upgrade_e2e -- --include-ignored --test-threads=1 --nocapture \
+    --skip every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu)
 }
 
 # The commit REF names now. A REF that does not resolve is an error.
