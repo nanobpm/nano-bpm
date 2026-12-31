@@ -415,21 +415,25 @@ archive, so a cleanup interrupted between the two stores finishes on a later
 pass. Each pass examines at most 512 instances per shard.
 
 A completed instance is queued for the terminal archive in the same
-transaction that projects its completion, so the queue survives a crash. The
-exporter copies the queue in bounded steps. Each step costs an archive fsync,
-so it waits until a full step (64 instances) is pending, 64 batches have
-passed, or the exporter has been idle for 250 ms. While more batches wait, up
-to 4096 instances stay queued, and beyond that one step runs per batch (#4534).
+transaction that projects its completion, so the queue survives a crash. One
+worker thread per shard copies the queue in bounded steps, so the exporter never
+does (#4495). The worker wakes at startup and whenever something is queued, and
+between steps a waiting batch goes first. Each step costs an archive fsync, so
+the worker waits until a full step (64 instances) is pending, 64 batches have
+passed, or no batch has arrived for 250 ms; then it drains the whole queue,
+whatever its size. While more batches wait, up to 4096 instances stay queued,
+and beyond that one step runs per batch (#4534). A failed step is retried after
+1 s, then at growing intervals of up to 60 s.
 Queued instances stay in the read model and remain searchable. A rebuild that
 wipes the read model archives them first. If it cannot, the rebuild stops,
 except when an incompatible old schema makes them unreadable: then it continues
 and logs how many were not archived.
 
 "Not in its archive" only proves the instance is gone because eviction is
-gated on the terminal archive: the export-time capture is deferred and best-effort, so
-before evicting, the pruner advances the queue and keeps live any
-terminal instance the archive still does not hold (or every candidate, if the
-archive cannot be read). A persistently failing archive therefore stops
+gated on the terminal archive: the capture is deferred and best-effort, so
+the pruner keeps live any terminal instance the archive still does not hold (or
+every candidate, if the archive cannot be read). With a fixed count, the
+exporter prunes again once the worker has archived them. A persistently failing archive therefore stops
 eviction rather than letting the GC delete an instance's last history.
 A below-floor reseed likewise archives every terminal instance before it wipes
 the live tables, and fails if it cannot.
@@ -452,7 +456,7 @@ deletes nothing if no floor was recorded.
 | `nanobpm_history_archive_last_success_timestamp_seconds` | Time of the last acknowledged archive batch. Archive lag is now minus this value. |
 | `nanobpm_history_archive_lag_seconds{partition}` | Seconds since the partition's archive last acknowledged a batch while its evictions fail or stall; `0` while it keeps up. Alert when it grows. |
 | `nanobpm_projection_latency_seconds{partition}` | Histogram: time from a command's events being queued for projection to being searchable in the partition's read model. Compare partitions; a higher tail on one means its projection is held up, for example by eviction (#4571). A stall shows once the delayed batch is projected. Not reported with `NANOBPMN_READ_EXPORTER=remote`, where the node does not see when the target makes events searchable. |
-| `nanobpm_projection_stage_seconds{partition,stage}` | Histogram: time one exported batch spent in each projection stage: `queue` (queued until the exporter took it), `trace_ingest`, `lock_wait` (the shard's write lock and connection), `apply`, `commit` (including any WAL auto-checkpoint), `after` (archive retractions and correlation write-through), `capture` (paced archive capture) and `prune`. When `nanobpm_projection_latency_seconds` grows on one partition, the stage whose sum grows names the cause (#4571). |
+| `nanobpm_projection_stage_seconds{partition,stage}` | Histogram: time one exported batch spent in each projection stage: `queue` (queued until the exporter took it), `trace_ingest`, `lock_wait` (the shard's write lock and connection), `apply`, `commit` (including any WAL auto-checkpoint), `after` (archive retractions and correlation write-through), `capture` (one archive step of the shard's capture worker, which runs beside the exporter, #4495) and `prune`. When `nanobpm_projection_latency_seconds` grows on one partition, the stage whose sum grows names the cause (#4571). |
 | `nanobpm_projection_batch_events{partition}` | Histogram: events per projected batch |
 | `nanobpm_read_model_wal_bytes{partition,file}` | Size of the partition's read-model (`file="read_model"`) and terminal-archive (`file="archive"`) WAL after the last batch. A WAL that only grows means readers keep it from being reset. |
 | `nanobpm_history_archive_retries_total` | Object-storage PUTs retried after a transient failure |
