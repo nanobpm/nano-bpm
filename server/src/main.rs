@@ -101,6 +101,7 @@ mod free_text_input_tests;
 mod mark_origin;
 mod mcp;
 mod node_identity;
+mod observer_hand_back;
 #[cfg(test)]
 mod optional_body_guard;
 mod promoted_lineage;
@@ -24504,6 +24505,7 @@ impl ServerImpl {
             loop {
                 tokio::time::sleep(interval).await;
                 for p in observer_learner_reconcile_partitions(&topology) {
+                    server.follow_moved_vote(p);
                     let leads = server.raft.get(p).is_some_and(|part| {
                         part.raft.metrics().borrow().current_leader == Some(me)
                     });
@@ -24740,36 +24742,7 @@ impl ServerImpl {
         let Some(part) = self.raft.get(p) else {
             return false;
         };
-        let voters: Vec<u64> = part
-            .raft
-            .metrics()
-            .borrow()
-            .membership_config
-            .membership()
-            .voter_ids()
-            .collect();
-        // Non-voting learners with their matched log index (leader-only), so a
-        // group whose every voter is an observer can hand voting to the most
-        // caught-up eligible learner instead of keeping the observer voting.
-        let (last_log, learners): (u64, Vec<(u64, u64)>) = {
-            let metrics = part.raft.metrics();
-            let m = metrics.borrow();
-            let last_log = m.last_log_index.unwrap_or(0);
-            let repl = m.replication.as_ref();
-            let learners = m
-                .membership_config
-                .membership()
-                .learner_ids()
-                .map(|n| {
-                    let matched = repl
-                        .and_then(|r| r.get(&n))
-                        .and_then(|l| l.as_ref().map(|id| id.index))
-                        .unwrap_or(0);
-                    (n, matched)
-                })
-                .collect();
-            (last_log, learners)
-        };
+        let (voters, learners, last_log) = observer_hand_back::observer_voting_view(&part);
         let observer_votes = voters
             .iter()
             .any(|v| topology.observers.iter().any(|o| u64::from(*o) == *v));
@@ -24829,6 +24802,12 @@ impl ServerImpl {
         if self.demote_observer_voters(p, topology).await {
             return;
         }
+        // #4104: a promoted lineage (one handed back to this voter) admits a
+        // member only through the step-down barrier, in either mode.
+        let epoch = self.current_app_epoch(p);
+        if epoch > 0 {
+            return self.reconcile_failover_learners(p, epoch, topology).await;
+        }
         let Some(part) = self.raft.get(p) else {
             return;
         };
@@ -24884,6 +24863,7 @@ impl ServerImpl {
         let me = topology.node_id as u64;
         let view = self.lineage_view().await;
         for p in topology.replica_partitions() {
+            self.follow_moved_vote(p);
             if let Some(view) = &view {
                 self.unseal_finished_promotions(p, view);
                 self.release_ended_promotion(p);
@@ -25176,8 +25156,9 @@ impl ServerImpl {
         promotion_witness_answered(&probe)
     }
 
-    /// Reserves the next promotion epoch for partition `p` (current max + 1) and
-    /// records this node as the leader at that epoch. Monotonic per partition.
+    /// Reserves the next promotion epoch for partition `p` (current max + 1;
+    /// one more over a promoted observer) and records this node as the leader at
+    /// that epoch. Monotonic per partition.
     fn next_promotion_epoch(&self, p: u64) -> u64 {
         let me = self.engine.topology().node_id as u64;
         let mut map = self
@@ -25195,7 +25176,7 @@ impl ServerImpl {
         // climb, the load-sensitive `leader_reject` storm. Tying the increment to
         // "overtake a peer", not "promote again", makes the reclaim epoch
         // deterministic (`incumbent + 1`) regardless of scheduling jitter.
-        let next = crate::fence::next_epoch(cur_epoch, cur_leader, me);
+        let next = self.self_promotion_claim((cur_epoch, cur_leader));
         map.insert(p, (next, me));
         next
     }
@@ -25855,6 +25836,8 @@ impl ServerImpl {
     /// observer is not a configured voter, so these must also be unreachable
     /// before another observer may replace its lineage.
     pub(crate) fn current_lineage_incumbents(&self, num_partitions: u64) -> Vec<u32> {
+        // #4104: a promoted observer that handed its vote back is no incumbent.
+        self.follow_moved_votes();
         let mut out = Vec::new();
         {
             let map = self
@@ -25887,8 +25870,10 @@ impl ServerImpl {
     /// still leads partition `p` at its promotion `epoch`, any member that is
     /// not in the fresh group (a returning voter still hosting the lost
     /// lineage) is re-added through the step-down barrier, which makes it
-    /// adopt the higher epoch and rebuild as a receiver. A partition drops out
-    /// once this node no longer leads it at that epoch.
+    /// adopt the higher epoch and rebuild as a receiver. A partition stays
+    /// pending while this node holds its epoch and votes but has not yet won
+    /// the election (a hand-back's new voter), and drops out once this node no
+    /// longer holds that epoch ([`crate::observer_hand_back::promoted_fence_step`]).
     fn spawn_promoted_observer_fence(&self, mut partitions: Vec<(u64, u64)>) {
         if partitions.is_empty() {
             return;
@@ -25900,11 +25885,20 @@ impl ServerImpl {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 let mut still = Vec::with_capacity(partitions.len());
                 for (p, epoch) in partitions {
-                    if server.i_lead_raft(p) && server.current_app_epoch(p) == epoch {
-                        server
-                            .reconcile_failover_learners(p, epoch, &topology)
-                            .await;
-                        still.push((p, epoch));
+                    match crate::observer_hand_back::promoted_fence_step(
+                        server.current_app_epoch(p) == epoch,
+                        server.i_lead_raft(p),
+                        server.votes_in_raft(p),
+                    ) {
+                        crate::observer_hand_back::FenceStep::Act => {
+                            server
+                                .reconcile_failover_learners(p, epoch, &topology)
+                                .await;
+                            server.announce_to_unmatched_members(p, epoch).await;
+                            still.push((p, epoch));
+                        }
+                        crate::observer_hand_back::FenceStep::Wait => still.push((p, epoch)),
+                        crate::observer_hand_back::FenceStep::Drop => {}
                     }
                 }
                 partitions = still;
@@ -26839,6 +26833,8 @@ impl ServerImpl {
         // register between this handler's decision and its rebuild, and an
         // older handler can never replace a newer receiver and still ack.
         let rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        // #4104: a member that already saw the hand-back follows it in place.
+        self.follow_moved_vote(p);
         // #4684: a vote already transferred here fences at its own epoch.
         if !self.fence_transferred_vote(p).await {
             return false;
@@ -40181,7 +40177,8 @@ fn handle_cli_flags() {
 }
 
 /// Usage of the `cluster` admin subcommand (#3590).
-const CLUSTER_ADMIN_USAGE: &str = "usage: cluster promote-observer --generation <N> [--url <observer base URL>]\n\n\
+const CLUSTER_ADMIN_USAGE: &str = "usage: cluster promote-observer --generation <N> [--url <observer base URL>]\n       \
+cluster hand-back [--url <promoted observer base URL>]\n\n\
 Promotes the observer node at <url> (default http://127.0.0.1:$PORT) to the sole voter of every\n\
 partition, for disaster recovery once every voter is lost (ADR 0072). Refused while any voter\n\
 is reachable. Entries the voters committed that the observer had not applied are lost.\n\
@@ -40192,20 +40189,30 @@ Promote only ONE observer: first confirm every other observer is reachable or re
 Observers that cannot reach each other can both be promoted and both serve writes; once they\n\
 reconnect the highest generation wins and the other one's writes since promotion are discarded.\n\
 A node that already holds a durable promoted lineage refuses a new promotion: restart it to\n\
-recover that lineage.\n\
+recover that lineage.\n\n\
+hand-back, run against the promoted observer once the voters returned, hands the vote of every\n\
+promoted partition back to a caught-up returning voter (the observer stays a learner). Refused,\n\
+with nothing changed, while any promoted partition has no caught-up returning voter.\n\
+Limit: in-memory nodes only. It is also refused when the promoted observer or a returning voter\n\
+has a data directory (or a returning voter does not say): voting then stays with the promoted\n\
+observer until you re-form the cluster (ADR 0072, Accepted limits).\n\
 Sends NANOBPM_API_TOKEN as a bearer token when set.";
 
-/// Parses `cluster promote-observer --generation <N> [--url <u>]` into the
+/// Parses `cluster promote-observer --generation <N> [--url <u>]` (or
+/// `cluster hand-back [--url <u>]`, #4104) into the
 /// endpoint URL to POST, `Err(usage)` on bad arguments (including a missing
 /// or invalid generation: never defaulted), `Ok(None)` for another command.
 fn parse_cluster_admin_args(args: &[String], default_port: &str) -> Result<Option<String>, String> {
     if args.first().map(String::as_str) != Some("cluster") {
         return Ok(None);
     }
+    let mut base = format!("http://127.0.0.1:{default_port}");
+    if args.get(1).map(String::as_str) == Some("hand-back") {
+        return observer_hand_back::parse_hand_back_args(&args[2..], base).map(Some);
+    }
     if args.get(1).map(String::as_str) != Some("promote-observer") {
         return Err(CLUSTER_ADMIN_USAGE.to_string());
     }
-    let mut base = format!("http://127.0.0.1:{default_port}");
     let mut generation = None;
     let mut rest = args[2..].iter();
     while let Some(a) = rest.next() {
@@ -40347,7 +40354,8 @@ fn gateway_usage() -> String {
          USAGE:\n  \
          {name} [OPTIONS]\n  \
          {name} cluster-tls <init|issue|issue-client> ...  Private cluster CA tooling\n  \
-         {name} cluster promote-observer --generation <N> [--url <u>]  Disaster-recovery observer promotion\n\n\
+         {name} cluster promote-observer --generation <N> [--url <u>]  Disaster-recovery observer promotion\n  \
+         {name} cluster hand-back [--url <u>]  Hand a promoted observer's partitions back to returning voters (in-memory nodes only)\n\n\
          Starts the gateway server. Configuration is via environment variables.\n\n\
          OPTIONS:\n  \
          -h, --help       Print this help\n  \
@@ -41694,6 +41702,7 @@ async fn main() {
     let snapshot_blockers_srv = server.clone();
     let snapshot_blocker_cancel_srv = server.clone();
     let promote_observer_srv = server.clone();
+    let hand_back_srv = server.clone();
 
     // Background re-drive of failed cross-partition subscription opens (#1866).
     let _failed_open_redrive = server.spawn_failed_open_redrive();
@@ -41899,6 +41908,14 @@ async fn main() {
                         }
                     },
                 ),
+            )
+            // #4104: the operator hand-back of a promoted observer, the only
+            // path that bypasses the automatic-path guard.
+            .route(
+                "/debug/cluster/hand-back",
+                axum::routing::post(move || {
+                    observer_hand_back::observer_hand_back_handler(hand_back_srv.clone())
+                }),
             );
 
     // Spec-generated response-contract guard (issue #1011): validate every

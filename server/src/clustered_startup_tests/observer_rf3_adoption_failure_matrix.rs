@@ -16,7 +16,7 @@ const PROMOTED: u64 = OBSERVER as u64;
 
 /// How the write of the adoption record fails.
 #[derive(Clone, Copy, Debug)]
-enum RecordFault {
+pub(super) enum RecordFault {
     /// The staged file cannot be written.
     Write,
     /// The staged file is written, but its fsync fails: nothing is renamed.
@@ -26,14 +26,14 @@ enum RecordFault {
     DirSync,
 }
 
-const RECORD_FAULTS: [RecordFault; 3] = [
+pub(super) const RECORD_FAULTS: [RecordFault; 3] = [
     RecordFault::Write,
     RecordFault::FileSync,
     RecordFault::DirSync,
 ];
 
 impl RecordFault {
-    fn inject(self, root: &std::path::Path) {
+    pub(super) fn inject(self, root: &std::path::Path) {
         let record = crate::adopted_lineage::record_path(root);
         match self {
             Self::Write => drop(block_record_writes(root)),
@@ -42,7 +42,7 @@ impl RecordFault {
         }
     }
 
-    fn heal(self, root: &std::path::Path) {
+    pub(super) fn heal(self, root: &std::path::Path) {
         let record = crate::adopted_lineage::record_path(root);
         match self {
             Self::Write => {
