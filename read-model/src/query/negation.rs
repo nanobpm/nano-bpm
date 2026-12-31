@@ -1080,7 +1080,7 @@ mod tests {
         store
             .with_read_conn(|c| {
                 seed(c, 400, |_| ("a".into(), 4));
-                c.execute("UPDATE jobs SET created_at_ms = 1", [])?;
+                c.execute("UPDATE jobs SET created_at_ms = 1, last_update_ms = 1", [])?;
                 let floor = Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]);
                 // Every row matches, so a probe would read them all.
                 let not = Predicate::new("lastUpdateTime", Op::Neq, vec![Value::Int(9)]);
