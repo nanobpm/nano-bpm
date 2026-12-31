@@ -24,17 +24,18 @@
 )]
 
 mod common;
+mod server_guard;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::server_command;
 use serde_json::Value;
+use server_guard::ServerGuard;
 
 // ----------------------------------------------------------------------------
 // Server harness
@@ -65,38 +66,25 @@ impl Drop for ScratchDir {
     }
 }
 
-fn kill_child_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        // SAFETY: server children are spawned as process-group leaders.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = child.kill();
-}
-
 /// The real server binary on an ephemeral port, killed and reaped on drop.
 struct Server {
-    child: Child,
+    _server: ServerGuard,
     port: u16,
-    stdout_thread: Option<std::thread::JoinHandle<()>>,
     _scratch: ScratchDir,
 }
 
 impl Server {
     fn boot() -> Self {
         let scratch = ScratchDir::new();
-        let mut child = server_command()
+        let child = server_command()
             .env("NANOBPMN_JOURNAL", scratch.0.join("test.journal"))
             .env("PORT", "0")
             .spawn()
             .expect("spawn server binary");
-        let stdout = child.stdout.take().unwrap();
+        let mut server = ServerGuard::new(child);
+        let stdout = server.child_mut().stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let stdout_thread = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
             // Drain to EOF: dropping the pipe would SIGPIPE later output.
@@ -111,16 +99,11 @@ impl Server {
         });
         let port = match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(port) => port,
-            Err(e) => {
-                kill_child_tree(&mut child);
-                let _ = child.wait();
-                panic!("server never reported its listening port: {e}");
-            }
+            Err(e) => panic!("server never reported its listening port: {e}"),
         };
         let server = Self {
-            child,
+            _server: server,
             port,
-            stdout_thread: Some(stdout_thread),
             _scratch: scratch,
         };
         server.wait_until_ready();
@@ -144,16 +127,6 @@ impl Server {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("server on port {} never became ready", self.port);
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        kill_child_tree(&mut self.child);
-        let _ = self.child.wait();
-        if let Some(t) = self.stdout_thread.take() {
-            let _ = t.join();
-        }
     }
 }
 

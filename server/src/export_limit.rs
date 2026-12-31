@@ -36,16 +36,24 @@ impl Limit {
     }
 
     /// How many of the leading `events` make one full batch: all of them when
-    /// they stay below the limit, and at least one if there are any.
+    /// they stay below the limit, and at least one if there are any. A Raft
+    /// entry is never cut, because its last record dates its events (#4603).
     pub(crate) fn full_batch_len<'a>(self, events: impl IntoIterator<Item = &'a Event>) -> usize {
+        let ends_entry = |event: &Event| matches!(event, Event::RaftEntryApplied { .. });
         let mut fill = Fill::new(Some(self));
-        for event in events {
+        let mut events = events.into_iter();
+        for event in events.by_ref() {
             fill.add_sized(1, events_bytes(std::slice::from_ref(event)));
             if fill.is_full() {
+                if ends_entry(event) {
+                    return fill.events;
+                }
                 break;
             }
         }
-        fill.events
+        // Up to the end of the entry the limit fell into, if there is one.
+        let rest = events.position(ends_entry).map_or(0, |i| i + 1);
+        fill.events.saturating_add(rest)
     }
 }
 
@@ -164,6 +172,30 @@ mod tests {
         assert_eq!(wide.full_batch_len(&vec![event(1); 101]), 100);
         let large = vec![event(LIMIT.bytes as usize); 2];
         assert_eq!(LIMIT.full_batch_len(&large), 1);
+    }
+
+    /// #4603: the last record of a Raft entry dates its events, so a run is only
+    /// cut behind an entry, however large that makes the batch. What no entry
+    /// closes is cut at the limit.
+    #[test]
+    fn a_run_is_never_cut_inside_a_raft_entry() {
+        let end = || Event::RaftEntryApplied {
+            index: 1,
+            raft_state: String::new(),
+            start_dispatch_rr: 0,
+            at_ms: 1_000,
+        };
+        let wide = Limit {
+            bytes: u64::MAX,
+            ..LIMIT
+        };
+        let entry = |events| [vec![event(1); events], vec![end()]].concat();
+        let run = |sizes: &[usize]| sizes.iter().copied().flat_map(entry).collect::<Vec<_>>();
+        assert_eq!(wide.full_batch_len(&run(&[60, 60, 60])), 122);
+        assert_eq!(wide.full_batch_len(&run(&[99, 60])), 100);
+        assert_eq!(wide.full_batch_len(&run(&[500, 60])), 501);
+        let open = [run(&[10]), vec![event(1); 300]].concat();
+        assert_eq!(wide.full_batch_len(&open), 100);
     }
 
     /// The byte limit is for large payloads: it must not end a batch of

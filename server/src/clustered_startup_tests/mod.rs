@@ -1,5 +1,9 @@
 use super::*;
 use crate::mark_origin::MarkOrigin;
+use crate::rest::{
+    EXPORTING_REVISION_REMINT_ATTEMPTS, exporting_fanout_remints, next_exporting_revision,
+    parse_host_port, parse_stale_exporting_revision, unix_millis_now,
+};
 
 mod await_completion_rf3;
 #[cfg(feature = "console")]
@@ -9,6 +13,7 @@ mod deferred_history_failover_rf3;
 mod engine_enforcement_rf3;
 mod exporting_pause_rf3;
 mod exporting_replica_rf3;
+mod first_copy_rf3;
 mod inbound_raft_rf3;
 mod instance_less_forward_rf3;
 mod job_priority_rf3;
@@ -4142,10 +4147,12 @@ async fn raft_mode_by_key_mutation_with_empty_registry_is_retryable_503() {
         .await;
     assert_eq!(before, after, "nothing may be applied outside the Raft log");
     assert_eq!(raft_group_missing(7).0, 503);
-    assert!(!include_str!("../main.rs").contains(concat!(
-        "(500, format!(\"partition {p} has no ",
-        "Raft group"
-    )));
+    let not_retryable = concat!("(500, format!(\"partition {p} has no ", "Raft group");
+    assert!(!include_str!("../main.rs").contains(not_retryable));
+    // Handlers moved out of `main.rs` (#3380) stay under the scan.
+    for (name, area) in crate::rest::AREA_SOURCES {
+        assert!(!area.contains(not_retryable), "rest/{name}");
+    }
 }
 
 /// #1888 red/green: a Raft-mode node whose registry is still empty
@@ -20642,16 +20649,33 @@ async fn rf3_transfer_leadership_polling(
             // election triggered from a stale view may still be queued in the
             // target's core, and running it deposes the target. The core
             // handles its queue in order and only this loop adds elections,
-            // so its answer comes after the last of them.
-            let part = nodes[to].raft_registry().get(p).expect("target hosts it");
-            let led_term = part.raft.with_raft_state(|s| {
-                (s.server_state == openraft::ServerState::Leader)
-                    .then(|| s.vote_ref().leader_id().term)
-            });
-            let led_term = tokio::time::timeout_at(deadline.into(), led_term)
-                .await
-                .expect("the target's core answers before the deadline")
-                .expect("the target's core is running");
+            // so its answer comes after the last of them. A peer's own timer
+            // may also have started an election just before it was held back
+            // (#5077), so each peer's core must still vote for the target too.
+            let mut led_term = None;
+            for (i, n) in nodes.iter().enumerate() {
+                let part = n.raft_registry().get(p).expect("every member hosts it");
+                let vote = part
+                    .raft
+                    .with_raft_state(|s| (s.server_state, *s.vote_ref()));
+                let (state, vote) = tokio::time::timeout_at(deadline.into(), vote)
+                    .await
+                    .expect("the member's core answers before the deadline")
+                    .expect("the member's core is running");
+                let term = vote.leader_id().term;
+                let for_target = vote.is_committed() && vote.leader_id().node_id == to as u64;
+                let holds = for_target
+                    && if i == to {
+                        state == openraft::ServerState::Leader
+                    } else {
+                        led_term.is_none_or(|led| led == term)
+                    };
+                if !holds {
+                    led_term = None;
+                    break;
+                }
+                led_term = Some(term);
+            }
             if led_term.is_some()
                 && views
                     .iter()
@@ -23061,6 +23085,83 @@ async fn raft_rest_create_persists_operation_reference_on_the_leader() {
         }
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #4603: a proof made for the metrics or an earlier read admits no later one,
+/// because the projection can have stalled since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_proof_admits_no_voter_read_after_the_projection_stalled() {
+    let (mut node0, _node1, _node2) = boot_rf3_intake_cluster().await;
+    // Stores that nothing fills: a projection that stalls right away.
+    let partitions = 0..node0.engine.topology().num_partitions;
+    let stores: Vec<_> = partitions
+        .map(|p| {
+            let store = readstore::ReadStore::open(None).expect("opens");
+            (p, Arc::new(store))
+        })
+        .collect();
+    let owned = readstore::ReadModel::from_shards(stores.clone());
+    let voter = voter_read::VoterReads::new(&owned, None);
+    for (p, _) in &stores {
+        let voter = voter.clone();
+        node0
+            .engine_handle_for(*p)
+            .expect("node 0 holds every partition")
+            .with(move |journal| voter.attach_owned(journal))
+            .await;
+    }
+    node0.voter_reads = Some(voter.clone());
+    // Creates rotate over the partitions: each gets an entry its store lacks
+    // (one without entries has nothing to miss).
+    for _ in &stores {
+        node0
+            .create_for_stream(Some("intake".into()), None, Default::default())
+            .await
+            .expect("the create commits");
+    }
+    voter.note_all_verified();
+    // A read is refused until every store caught up: a definition is in all of
+    // them, and a lookup can meet the one that lags.
+    for (_, store) in &stores {
+        let refused = node0.voter_stores_current().await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("did not reach entry")),
+            "{refused:?}"
+        );
+        store.cover_raft_index(u64::MAX >> 1).expect("records");
+    }
+    assert_eq!(node0.voter_stores_current().await, Ok(()));
+    // A replica that changed while the read waited: the applied position came
+    // from another engine or another log than the one the store follows. Only
+    // partition 0's own proof changes its replica: another partition's can end
+    // while partition 0 is still in its fence, which then refuses instead.
+    type Replace = Arc<dyn Fn(&ServerImpl, u64) + Send + Sync>;
+    let retired: Replace = Arc::new(|node: &ServerImpl, p: u64| {
+        if p == 0 {
+            node.raft.remove_for_test(p);
+        }
+    });
+    let promoted: Replace = Arc::new(|node: &ServerImpl, p: u64| {
+        if p == 0 {
+            node.promotion_epoch
+                .lock()
+                .expect("not poisoned")
+                .entry(p)
+                .or_insert((0, 0))
+                .0 += 1;
+        }
+    });
+    for replace in [promoted, retired] {
+        let refused = voter_read::VOTER_READ_BEFORE_RECHECK
+            .scope(replace, node0.voter_stores_current())
+            .await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("was replaced")),
+            "{refused:?}"
+        );
+    }
 }
 
 /// #2054: once its partitions are registered, a Raft node's real tick
@@ -28646,7 +28747,7 @@ async fn status_probes_remote_replicas_when_local_group_is_leaderless() {
 /// `current_leader = Some(me)` while the others elect a healthy replacement.
 #[test]
 fn status_probe_targets_include_other_replicas_beside_known_leader() {
-    use crate::status_probe_targets as t;
+    use crate::rest::status_probe_targets as t;
     assert_eq!(t(Some(0), &[0, 1, 2], 0), vec![0, 1, 2], "minority leader");
     assert_eq!(t(Some(1), &[0, 1, 2], 0), vec![1, 2], "follower");
     assert_eq!(t(None, &[0, 1, 2], 0), vec![1, 2], "leaderless local group");
@@ -28658,7 +28759,7 @@ fn status_probe_targets_include_other_replicas_beside_known_leader() {
 /// and a leader without a quorum never counts as healthy.
 #[test]
 fn status_decision_fails_closed_on_leaderless_raft() {
-    use crate::{PartitionLeaderHealth as H, cluster_status_up_decision as up};
+    use crate::rest::{PartitionLeaderHealth as H, cluster_status_up_decision as up};
     assert!(up(&[H::NotHosted], false));
     assert!(!up(&[], false));
     assert!(
@@ -28933,11 +29034,11 @@ async fn status_probe_race_returns_at_first_confirmation() {
     let confirmed = std::future::ready((2, true)).boxed();
     let got = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        crate::first_confirmed_probe([unconfirmed, hang, confirmed]),
+        crate::rest::first_confirmed_probe([unconfirmed, hang, confirmed]),
     )
     .await;
     assert_eq!(got, Ok(Some(2)), "UP without waiting on the hung probe");
-    let none = crate::first_confirmed_probe([
+    let none = crate::rest::first_confirmed_probe([
         std::future::ready((0, false)).boxed(),
         std::future::ready((1, false)).boxed(),
     ])

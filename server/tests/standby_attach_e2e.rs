@@ -377,15 +377,17 @@ fn an_interrupted_pull_resumes_without_corruption() {
     };
 
     // 1. Kill the standby mid-copy.
-    let child = standby(&source.standby_url, &dest, &slow, &[])
-        .spawn()
-        .unwrap();
+    let child = ServerGuard::new(
+        standby(&source.standby_url, &dest, &slow, &[])
+            .spawn()
+            .unwrap(),
+    );
     let started = Instant::now();
     while !partial(&dest) {
         assert!(started.elapsed() < BUDGET, "the pull started");
         std::thread::sleep(Duration::from_millis(10));
     }
-    drop(ServerGuard::new(child));
+    drop(child);
     assert!(matches!(
         basecopy::startup_check(&dest, None),
         Err(basecopy::BaseCopyError::Incomplete)
@@ -428,6 +430,7 @@ fn an_interrupted_pull_resumes_without_corruption() {
     }
     source.kill();
     let out = child.wait_with_output().unwrap();
+    server_guard::check_exit(Ok(out.status));
     assert_ne!(
         out.status.code(),
         Some(0),
@@ -980,15 +983,17 @@ fn follows_under_load(tag: &str, env: &[(&str, &str)]) {
 
     // Follow while the source keeps taking load, then kill the follower
     // mid-stream and load more while it is down.
-    let follower = follow(&source.standby_url, &dest, &[], env)
-        .spawn()
-        .unwrap();
+    let follower = ServerGuard::new(
+        follow(&source.standby_url, &dest, &[], env)
+            .spawn()
+            .unwrap(),
+    );
     for _ in 0..4 {
         load(source.port, 10, 6);
         load_variables(source.port, 3);
     }
     std::thread::sleep(Duration::from_millis(300));
-    drop(ServerGuard::new(follower));
+    drop(follower);
     load(source.port, 10, 6);
 
     if env.iter().any(|(k, _)| *k == "NANOBPMN_VAR_SPILL") {
@@ -1189,15 +1194,27 @@ fn source_past_the_budget(scratch: &Scratch, wait_ms: &str) -> (Source, rusqlite
         ("NANOBPMN_DEBUG_STANDBY_BUDGET_WAIT_MS", wait_ms),
     ];
     let source = Source::boot(&data, &scratch.0.join("outbox"), &env);
-    let blocker = rusqlite::Connection::open(data.join("read-model.sqlite")).unwrap();
-    blocker.busy_timeout(BUDGET).unwrap();
-    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let blocker = block_read_model(&data);
     let started = Instant::now();
     while journal_bytes(&data) <= 2 * 32768 {
         assert!(started.elapsed() < BUDGET, "the journal never grew");
         load(source.port, 20, 1);
     }
     (source, blocker)
+}
+
+/// Holds the read model's write lock, so that the exporter cannot project.
+fn block_read_model(data: &Path) -> rusqlite::Connection {
+    let blocker = rusqlite::Connection::open(data.join("read-model.sqlite")).unwrap();
+    blocker.busy_timeout(BUDGET).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    blocker
+}
+
+/// Whether the read model has yet to project what the newest snapshot covers.
+fn behind_newest_snapshot(data: &Path) -> bool {
+    basecopy::exported_position(&data.join("read-model.sqlite")).unwrap()
+        < basecopy::latest_snapshot_covered(data).unwrap()
 }
 
 /// #4777: an attach while the source's exporter is further behind than the
@@ -1248,7 +1265,8 @@ fn an_attach_past_the_hold_budget_is_refused() {
     blocker.execute_batch("ROLLBACK").unwrap();
     // The attach waits only 1 s here, so let the exporter catch up first.
     let started = Instant::now();
-    while journal_bytes(&scratch.0.join("source")) > 32768 {
+    let data = scratch.0.join("source");
+    while journal_bytes(&data) > 32768 || behind_newest_snapshot(&data) {
         assert!(started.elapsed() < BUDGET, "the exporter never caught up");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1257,6 +1275,50 @@ fn an_attach_past_the_hold_budget_is_refused() {
     let caught_up = ["--until-caught-up"];
     let (code, _, stderr) = run(follow(&source.standby_url, &dest, &caught_up, &[]));
     assert_eq!(code, 0, "follow after the attach: {stderr}");
+}
+
+/// #5070: an exporter within the hold budget can still be behind the newest
+/// snapshot, which a base copy must hold. The attach is refused after the same
+/// wait, also with the reason and what to do, and a later one works.
+#[test]
+fn an_attach_behind_the_newest_snapshot_is_refused() {
+    let scratch = Scratch::new("snapshot-refusal");
+    let data = scratch.0.join("source");
+    std::fs::create_dir_all(&data).unwrap();
+    let env = [
+        ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "200"),
+        ("NANOBPMN_DEBUG_STANDBY_BUDGET_WAIT_MS", "1000"),
+    ];
+    let source = Source::boot(&data, &scratch.0.join("outbox"), &env);
+    let blocker = block_read_model(&data);
+    load(source.port, 5, 1);
+    let started = Instant::now();
+    while !behind_newest_snapshot(&data) {
+        assert!(started.elapsed() < BUDGET, "no snapshot after the block");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let dest = scratch.0.join("standby");
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 1, "refused: {stderr}");
+    for part in [
+        "after a wait of 1 s",
+        "events behind its journal",
+        "A base copy must hold the newest snapshot",
+        "Attach again once the read model has caught up",
+    ] {
+        assert!(stderr.contains(part), "{part:?} in {stderr}");
+    }
+    assert!(!scratch.0.join("outbox").exists(), "no copy was taken");
+
+    blocker.execute_batch("ROLLBACK").unwrap();
+    // The attach waits only 1 s here, so let the exporter catch up first.
+    let started = Instant::now();
+    while behind_newest_snapshot(&data) {
+        assert!(started.elapsed() < BUDGET, "the exporter never caught up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "attach once caught up: {stderr}");
 }
 
 /// #4777: a copy that the source's writes outgrow while it is taken is not
@@ -1776,14 +1838,16 @@ fn a_following_standby_holds_the_source_documents_under_load() {
     let dest = scratch.0.join("standby");
     let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
     assert_eq!(code, 0, "standby attach: {stderr}");
-    let follower = follow(&source.standby_url, &dest, &[], &[])
-        .spawn()
-        .unwrap();
+    let follower = ServerGuard::new(
+        follow(&source.standby_url, &dest, &[], &[])
+            .spawn()
+            .unwrap(),
+    );
     std::thread::sleep(Duration::from_secs(1));
     // Larger than one response of the document route.
     upload(port, "large", &"large ".repeat(1_500_000));
     std::thread::sleep(Duration::from_millis(500));
-    drop(ServerGuard::new(follower));
+    drop(follower);
     std::thread::sleep(Duration::from_millis(500));
     stop.store(true, Ordering::SeqCst);
     let rounds = writer.join().unwrap();

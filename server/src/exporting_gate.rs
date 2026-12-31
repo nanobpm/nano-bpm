@@ -156,7 +156,7 @@ enum Ready {
 fn plain_events(batch: &ExportBatch) -> bool {
     batch.fence.is_none()
         && batch.adopted_state.is_none()
-        && !batch.disable_correlation_gc
+        && !batch.skipped_entries
         && batch.reseed_pending.is_none()
         && !batch.events.is_empty()
 }
@@ -380,6 +380,16 @@ impl ExportingGate {
         }
         let mut now = Vec::new();
         let mut next = 0usize;
+        // As for a live batch, a change takes effect behind the Raft entry
+        // that carries it: the entry's last record dates its events (#4603),
+        // so the entry is never split between "now" and "held".
+        let mut entry_ends: VecDeque<usize> = tail
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e, Event::RaftEntryApplied { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        let mut changes: Vec<(ExportingPhase, u64)> = Vec::new();
         for (i, event) in tail.into_iter().enumerate() {
             while let Some(&(at, phase, revision)) = phases.get(next) {
                 if at > i {
@@ -388,10 +398,13 @@ impl ExportingGate {
                 self.boot_phase(phase, revision, &mut now, sink);
                 next += 1;
             }
-            let change = match &event {
-                Event::ExportingPhaseSet { phase, revision } => Some((*phase, *revision)),
-                _ => None,
-            };
+            if let Event::ExportingPhaseSet { phase, revision } = &event {
+                changes.push((*phase, *revision));
+            }
+            while entry_ends.front().is_some_and(|end| *end < i) {
+                entry_ends.pop_front();
+            }
+            let inside_entry = entry_ends.front().is_some_and(|end| *end > i);
             if self.paused {
                 let bytes = events_bytes(std::slice::from_ref(&event));
                 self.held_boot.push(event);
@@ -400,7 +413,10 @@ impl ExportingGate {
             } else {
                 now.push(event);
             }
-            if let Some((phase, revision)) = change {
+            if inside_entry {
+                continue;
+            }
+            for (phase, revision) in changes.drain(..) {
                 if phase == ExportingPhase::Paused {
                     self.pause_revision = revision;
                 }
@@ -784,9 +800,13 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         phases: Mutex<Vec<ExportingPhase>>,
+        split: bool,
     }
 
     impl ProjectionSink for Recorder {
+        fn splits_history(&self) -> bool {
+            self.split
+        }
         fn export_at(
             &self,
             _base: Option<u64>,
@@ -1320,7 +1340,7 @@ mod tests {
             exporting_phase: p,
             ..Default::default()
         };
-        ExportBatch::snapshot_adopted(Arc::new(state), None)
+        ExportBatch::snapshot_adopted(Arc::new(state), true, None)
     }
 
     /// #3430: a snapshot-adoption marker carries no events; the phase in its
@@ -1529,40 +1549,79 @@ mod tests {
         assert_eq!(charges, vec![0, 0, 60]);
     }
 
-    /// #4974: a journal chunk can be a whole segment. It is read once and
-    /// handed out in batches of limited size, in order, and its queue charge
-    /// goes with the last one.
+    /// #4974: a journal chunk can be a whole segment. It is read once. Beside a
+    /// history mover it is handed out in batches of limited size, in order, and
+    /// its queue charge goes with the last one; without the split it is one
+    /// batch.
     #[test]
-    fn a_long_journal_chunk_is_exported_in_bounded_batches() {
-        let sink = Recorder::default();
-        let limit = Limit::of(&sink).events as u64;
+    fn a_long_journal_chunk_is_cut_only_with_the_history_split() {
+        let limit = 4_000;
         let n = 2 * limit + 5;
-        let (reads, reader) = journal(n, usize::MAX);
-        let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
-        gate.intake(phase(ExportingPhase::Paused), &sink);
-        gate.intake(positioned(1, n, 60), &sink);
-        gate.intake(phase(ExportingPhase::Exporting), &sink);
-        let mut batches = Vec::new();
-        let mut next = 1;
-        while let Some(GateItem::Batch(b)) = gate.pop() {
-            if phase_change(&b.events).is_some() {
-                continue;
+        for (split, expected) in [
+            (
+                true,
+                vec![
+                    (limit, Some(limit), 0),
+                    (limit, Some(2 * limit), 0),
+                    (5, Some(n), 60),
+                ],
+            ),
+            (false, vec![(n, Some(n), 60)]),
+        ] {
+            let sink = Recorder {
+                split,
+                ..Default::default()
+            };
+            let (reads, reader) = journal(n, usize::MAX);
+            let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
+            gate.intake(phase(ExportingPhase::Paused), &sink);
+            gate.intake(positioned(1, n, 60), &sink);
+            gate.intake(phase(ExportingPhase::Exporting), &sink);
+            let mut batches = Vec::new();
+            let mut next = 1;
+            while let Some(GateItem::Batch(b)) = gate.pop() {
+                if phase_change(&b.events).is_some() {
+                    continue;
+                }
+                for e in b.events.iter() {
+                    assert_eq!(*e, marker(next));
+                    next += 1;
+                }
+                batches.push((b.events.len() as u64, b.position, b.bytes));
             }
-            for e in b.events.iter() {
-                assert_eq!(*e, marker(next));
-                next += 1;
-            }
-            batches.push((b.events.len() as u64, b.position, b.bytes));
+            assert_eq!(batches, expected, "split={split}");
+            assert_eq!(*reads.lock().unwrap(), 1);
         }
-        assert_eq!(
-            batches,
-            [
-                (limit, Some(limit), 0),
-                (limit, Some(2 * limit), 0),
-                (5, Some(n), 60),
-            ]
-        );
-        assert_eq!(*reads.lock().unwrap(), 1);
+    }
+
+    /// #4603: the last record of a Raft entry dates its events, so a phase
+    /// change inside an entry must not separate them from it.
+    #[test]
+    fn a_boot_tail_phase_change_never_splits_a_raft_entry() {
+        let end = |index| Event::RaftEntryApplied {
+            index,
+            raft_state: String::new(),
+            start_dispatch_rr: 0,
+            at_ms: 1_000 * index,
+        };
+        let phase = |phase, revision| Event::ExportingPhaseSet { phase, revision };
+        let first = vec![
+            marker(1),
+            phase(ExportingPhase::Paused, 1),
+            marker(2),
+            end(1),
+        ];
+        let second = vec![marker(3), end(2)];
+        let third = vec![phase(ExportingPhase::Exporting, 2), marker(4), end(3)];
+        let sink = Recorder::default();
+        let tail = [first.clone(), second.clone()].concat();
+        let mut gate = ExportingGate::new(&sink);
+        assert_eq!(gate.boot(tail.clone(), &sink), first);
+        assert_eq!(gate.held_boot, second);
+        let tail = [tail, third].concat();
+        let mut gate = ExportingGate::new(&sink);
+        assert_eq!(gate.boot(tail.clone(), &sink), tail);
+        assert!(gate.held_boot.is_empty());
     }
 
     /// A journal of `n` events `e1..=en` (position `i` holds `e{i+1}`) and a

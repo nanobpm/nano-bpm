@@ -2,7 +2,7 @@ use apis::resource::DeleteResourceResponse as Resp;
 
 use super::*;
 
-async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+pub(crate) async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
     for _ in 0..3000 {
         if ok() {
             return;

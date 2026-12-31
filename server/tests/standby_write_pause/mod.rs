@@ -17,7 +17,17 @@
 //! ADR's target, and the base copy may take four hours, or
 //! `NANOBPMN_MANUAL_ATTACH_SECS`.
 
-use super::*;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::bounded_command::COMMAND_BUDGET;
+use crate::ports;
+use crate::server_guard::ServerGuard;
+use crate::standby_go_live::harness::*;
 
 /// The ADR's target for the whole pause, on at least 9 GB.
 const TARGET: Duration = Duration::from_secs(10);

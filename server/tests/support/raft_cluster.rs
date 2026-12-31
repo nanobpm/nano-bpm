@@ -54,18 +54,23 @@ impl Member {
 }
 
 pub struct Cluster {
-    _dir: tempfile::TempDir,
     nodes: String,
     partitions: u64,
     env: Vec<(String, String)>,
     pub members: Vec<Member>,
+    /// Last: fields drop in order, and a server whose data directory is deleted
+    /// while it runs aborts.
+    _dir: tempfile::TempDir,
 }
 
-/// On a failing test, report every member (#4633), so a timeout or an
-/// unexpected exit says why.
+/// On a failing test, or when a member crashed, report every member (#4633), so
+/// a timeout or an unexpected exit says why.
 impl Drop for Cluster {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
+        // A crashed member fails the test when its guard is dropped, after this.
+        let mut guards = self.members.iter_mut().filter_map(|m| m.guard.as_mut());
+        let crashed = guards.any(|g| g.exited().is_some_and(server_guard::crashed));
+        if !std::thread::panicking() && !crashed {
             return;
         }
         for (id, m) in self.members.iter().enumerate() {
@@ -116,6 +121,12 @@ impl Cluster {
                 .collect(),
             members,
         }
+    }
+
+    /// Sets `key` for every member started from now on.
+    pub fn set_env(&mut self, key: &str, value: &str) {
+        self.env.retain(|(k, _)| k != key);
+        self.env.push((key.to_string(), value.to_string()));
     }
 
     pub fn size(&self) -> usize {
@@ -193,9 +204,15 @@ impl Cluster {
     }
 
     pub fn stop(&mut self, id: usize) {
-        // ServerGuard kills the process group and reaps it on drop.
-        self.members[id].guard = None;
-        self.members[id].paused = false;
+        let m = &mut self.members[id];
+        m.paused = false;
+        let ended = m.guard.as_ref().and_then(ServerGuard::exited);
+        if ended.is_some_and(server_guard::crashed) {
+            eprintln!("--- node {id}, stderr tail:\n{}", m.log_tail(80));
+        }
+        // ServerGuard kills the process group and reaps it on drop, and fails
+        // the test when the member had crashed.
+        m.guard = None;
     }
 
     /// Freezes a running member (SIGSTOP on its process group): its sockets
@@ -297,6 +314,31 @@ impl Cluster {
         agreed
     }
 
+    /// Every member runs, and all hold and applied the same Raft entries of
+    /// every partition: what an operator checks before taking the next node
+    /// down (`docs/runbook-cluster.md`). [`wait_converged`](Self::wait_converged)
+    /// is not enough for that: a node that agrees on the leader can still be
+    /// behind, and a new leader may have cleaned up the entries it lacks. Use
+    /// it without load.
+    pub fn wait_caught_up(&self, what: &str) {
+        assert_eq!(self.running().len(), self.members.len(), "{what}: all run");
+        self.wait_converged(what);
+        wait_for(what, Duration::from_secs(90), || {
+            let logs: Option<Vec<_>> = (0..self.members.len())
+                .map(|id| {
+                    Some((
+                        self.raft_field(id, "last_log")?,
+                        self.raft_field(id, "applied")?,
+                    ))
+                })
+                .collect();
+            logs.is_some_and(|logs| {
+                let (held, applied) = &logs[0];
+                held == applied && !held.contains(&-1) && logs.iter().all(|log| log == &logs[0])
+            })
+        });
+    }
+
     /// The active instances member `id` holds in its own engines (at most 20
     /// per partition), whichever member owns or leads the partition. A read
     /// over the API does not show this: a member forwards it to the owner.
@@ -360,7 +402,18 @@ impl Cluster {
 }
 
 pub fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
-    request_within(Duration::from_secs(15), port, method, path, body)
+    exchange(Duration::from_secs(15), port, method, path, "", body)
+}
+
+/// [`request`] with more header lines, each ended by `\r\n`.
+pub fn request_with(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
+    exchange(Duration::from_secs(15), port, method, path, headers, body)
 }
 
 /// [`request`] that waits up to `bound` for the answer.
@@ -371,6 +424,17 @@ pub fn request_within(
     path: &str,
     body: Option<&str>,
 ) -> Option<(u16, String)> {
+    exchange(bound, port, method, path, "", body)
+}
+
+fn exchange(
+    bound: Duration,
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = TcpStream::connect_timeout(&addr, bound).ok()?;
     s.set_read_timeout(Some(bound)).ok()?;
@@ -378,7 +442,7 @@ pub fn request_within(
     let body = body.unwrap_or("");
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+         {headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).ok()?;

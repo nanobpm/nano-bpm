@@ -17,17 +17,19 @@ clippy.toml allow-unwrap-in-tests does not cover non-#[test] code under tests/"
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../server_guard/mod.rs"]
+pub mod server_guard;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::Child;
 use std::time::{Duration, Instant};
 
 /// The gateway binary (nextest-archive aware).
 pub use common::server_bin;
 #[allow(unused_imports, reason = "used by some harnesses only")]
 pub use common::server_command;
+use server_guard::ServerGuard;
 
 /// How the gateway under test is configured.
 #[derive(Debug, Clone, Default)]
@@ -104,9 +106,9 @@ fn classify(status: u16, allow_status: fn(u16) -> bool) -> Expected {
 
 /// A running gateway, killed on drop.
 pub struct Gateway {
-    child: Child,
+    /// `None` once stopped.
+    server: Option<ServerGuard>,
     pub port: u16,
-    stdout: Option<std::thread::JoinHandle<()>>,
     dir: PathBuf,
 }
 
@@ -141,10 +143,10 @@ impl Gateway {
         for (k, v) in &cfg.env {
             command.env(k, v);
         }
-        let mut child = command.spawn().expect("spawn gateway");
-        let stdout = child.stdout.take().expect("piped stdout");
+        let mut server = ServerGuard::new(command.spawn().expect("spawn gateway"));
+        let stdout = server.child_mut().stdout.take().expect("piped stdout");
         let (tx, rx) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
             loop {
@@ -164,9 +166,8 @@ impl Gateway {
         // Own the child (and its kill-on-drop) before any wait that can
         // panic, so a gateway that never reports its port is still killed.
         let mut gw = Self {
-            child,
+            server: Some(server),
             port: 0,
-            stdout: Some(thread),
             dir,
         };
         gw.port = rx
@@ -260,17 +261,9 @@ impl Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        // SAFETY: the gateway is spawned as a process-group leader.
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        #[cfg(not(unix))]
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(t) = self.stdout.take() {
-            let _ = t.join();
-        }
+        // Stopped first, so nothing writes to the directory any more. A crash
+        // panics here and keeps the directory.
+        drop(self.server.take());
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

@@ -274,7 +274,8 @@ where
     /// election started meanwhile can not be conducted. See `handle_tick_election()`.
     pub(crate) output_blocked: bool,
 
-    /// When the engine's command queue last drained after it had been blocked.
+    /// When the engine's command queue last drained after it had been blocked, or a slow command
+    /// last finished.
     pub(crate) output_unblocked_at: Option<InstantOf<C>>,
 
     pub(crate) span: Span,
@@ -818,7 +819,6 @@ where
 
         let callback = LogFlushed::new(log_io_id, tx);
 
-        let started = C::now();
         let is_leader = self.engine.leader.is_some();
 
         let log_store = &mut self.log_store;
@@ -830,16 +830,7 @@ where
             Ok(())
         };
         let leader_data = self.leader_data.as_mut().filter(|_| is_leader);
-        let res = heartbeat_during_io(io, leader_data, &self.replications, &self.config, &self.runtime_config).await;
-
-        // nanobpmn patch (#4711): this task handled no message during the write, so the last
-        // contact with the leader looks as old as the write took. The ticks queued meanwhile must
-        // not start an election before the leader's queued messages are handled.
-        if started.elapsed() >= Duration::from_millis(self.config.heartbeat_interval) {
-            self.output_unblocked_at = Some(C::now());
-        }
-
-        res
+        heartbeat_during_io(io, leader_data, &self.replications, &self.config, &self.runtime_config).await
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -945,9 +936,13 @@ where
         &mut self,
         target: C::NodeId,
         progress_entry: ProgressEntry<C::NodeId>,
-    ) -> ReplicationHandle<C> {
-        // Safe unwrap(): target must be in membership
-        let target_node = self.engine.state.membership_state.effective().get_node(&target).unwrap();
+    ) -> Option<ReplicationHandle<C>> {
+        // nanobpmn patch (nano-bpm#4891): a target that left the membership needs no stream, and
+        // must not stop this task.
+        let Some(target_node) = self.engine.state.membership_state.effective().get_node(&target) else {
+            tracing::error!(target = display(&target), "do not replicate to a node that is not a member");
+            return None;
+        };
 
         let membership_log_id = self.engine.state.membership_state.effective().log_id();
         let network = self.network.new_client(target.clone(), target_node).await;
@@ -957,7 +952,7 @@ where
 
         let session_id = ReplicationSessionId::new(leader.vote.clone(), membership_log_id.clone());
 
-        ReplicationCore::<C, N>::spawn(
+        let handle = ReplicationCore::<C, N>::spawn(
             target.clone(),
             session_id,
             self.config.clone(),
@@ -970,7 +965,8 @@ where
             self.sm_handle.new_snapshot_reader(),
             self.tx_notify.clone(),
             tracing::span!(parent: &self.span, Level::DEBUG, "replication", id=display(&self.id), target=display(&target)),
-        )
+        );
+        Some(handle)
     }
 
     /// Remove all replication.
@@ -1014,7 +1010,16 @@ where
         while let Some(cmd) = self.engine.output.pop_command() {
             tracing::debug!("run command: {:?}", cmd);
 
+            let started = C::now();
             let res = self.run_command(cmd).await?;
+
+            // nanobpmn patch (#4711, #5049): this task handled no message while it awaited the
+            // command's I/O (an append, or the read of the entries to apply), so the last contact
+            // with the leader looks as old as the I/O took. The ticks queued meanwhile must not
+            // start an election before the leader's queued messages are handled.
+            if started.elapsed() >= Duration::from_millis(self.config.heartbeat_interval) {
+                self.output_unblocked_at = Some(C::now());
+            }
 
             if let Some(cmd) = res {
                 tracing::debug!("early return: postpone command: {:?}", cmd);
@@ -1335,7 +1340,13 @@ where
 
                 match cmd {
                     ExternalCommand::Elect => {
-                        if self.engine.state.membership_state.effective().is_voter(&self.id) {
+                        if self.engine.is_own_vote_pending() {
+                            // The election just started. Restarting it would discard the grant that is
+                            // already on its way, and API messages are processed before that grant: a
+                            // caller that triggers faster than a vote is saved would keep a sole voter
+                            // from ever leading.
+                            tracing::debug!("ExternalCommand: an election is already starting");
+                        } else if self.engine.state.membership_state.effective().is_voter(&self.id) {
                             // TODO: reject if it is already a leader?
                             self.engine.elect();
                             tracing::debug!("ExternalCommand: triggered election");
@@ -1855,7 +1866,12 @@ where
                 self.apply_to_state_machine(seq, already_committed.next_index(), upto.index).await?;
             }
             Command::Replicate { req, target } => {
-                let node = self.replications.get(&target).expect("replication to target node exists");
+                let node = self.replications.get(&target);
+                if node.is_none() && self.engine.state.membership_state.effective().get_node(&target).is_none() {
+                    // See `spawn_replication_stream()`: only a node that is not a member has no stream.
+                    return Ok(None);
+                }
+                let node = node.expect("replication to target node exists");
 
                 match req {
                     Inflight::None => {
@@ -1876,8 +1892,9 @@ where
                 self.remove_all_replication().await;
 
                 for (target, matching) in targets.iter() {
-                    let handle = self.spawn_replication_stream(target.clone(), matching.clone()).await;
-                    self.replications.insert(target.clone(), handle);
+                    if let Some(handle) = self.spawn_replication_stream(target.clone(), matching.clone()).await {
+                        self.replications.insert(target.clone(), handle);
+                    }
                 }
             }
             Command::StateMachine { command } => {

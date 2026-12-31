@@ -61,7 +61,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use nano_server_storage::digest::{ChainDigest, EntryDigest, entry_digest_of};
+use nano_server_storage::digest::{ChainDigest, EntryDigest, entry_digest_of, journaled_index};
 use nano_server_storage::durable_fs::{FileIdentity, ensure_path_names_handle};
 use nanobpmn_engine_core::{Command, Event};
 use openraft::error::{ClientWriteError, RaftError};
@@ -104,6 +104,7 @@ mod command;
 mod debug_stall;
 mod digest_ledger;
 mod event_disposal;
+mod first_copy;
 mod halt;
 mod inbound;
 mod install;
@@ -126,6 +127,7 @@ pub use command::*;
 pub use debug_stall::{DEBUG_CORE_RELEASED_LINE, DEBUG_CORE_STALLED_LINE, DEBUG_STALL_CORE_ENV};
 pub use digest_ledger::*;
 pub use event_disposal::free_off_worker;
+pub use first_copy::{LeaderCommit, PartialCopy};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use halt::InstallBarrier;
 pub use halt::{DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV};
@@ -231,10 +233,10 @@ mod snapshot_ptr_format_compat_tests {
 /// The leader commit an AppendEntries proves (#3723): only one Raft accepted
 /// (`Success`/`PartialSuccess`). A rejected request (`HigherVote` from a stale
 /// leader or superseded lineage, or a log `Conflict`) proves nothing.
-fn accepted_leader_commit(
-    leader_commit: Option<u64>,
+fn accepted_leader_commit<T>(
+    leader_commit: Option<T>,
     resp: &crate::raft_net::RaftRpcResponse,
-) -> Option<u64> {
+) -> Option<T> {
     match resp {
         crate::raft_net::RaftRpcResponse::AppendEntries(
             openraft::raft::AppendEntriesResponse::Success

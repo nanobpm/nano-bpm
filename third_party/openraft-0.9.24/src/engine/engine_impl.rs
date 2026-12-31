@@ -220,6 +220,12 @@ where C: RaftTypeConfig
         let new_term = self.state.vote.leader_id().term + 1;
         let new_vote = Vote::new(new_term, self.config.id.clone());
 
+        // nanobpmn patch (nano-bpm#4891): a leader that campaigns again stops leading now. The
+        // candidate keeps the membership and the last log id of this moment. If the old leader
+        // appended logs until the votes arrive, the new leader would replicate to nodes that were
+        // removed meanwhile and would reuse the indexes of those logs.
+        self.leader = None;
+
         let candidate = self.new_candidate(new_vote.clone());
 
         tracing::info!("{}, new candidate: {}", func_name!(), candidate);
@@ -235,6 +241,13 @@ where C: RaftTypeConfig
         });
 
         self.server_state_handler().update_server_state_if_changed();
+    }
+
+    /// Whether this node is a candidate that has not yet counted its own vote.
+    ///
+    /// The local grant is always delivered, unless a higher vote ends the candidacy first.
+    pub(crate) fn is_own_vote_pending(&self) -> bool {
+        self.candidate.as_ref().map_or(false, |c| !c.granters().any(|id| id == self.config.id))
     }
 
     pub(crate) fn candidate_ref(&self) -> Option<&Candidate<C, LeaderQuorumSet<C::NodeId>>> {
