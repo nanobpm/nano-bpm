@@ -169,8 +169,8 @@ pub use engine::InstallReceipt;
 pub use engine::{adhoc_inner_instance_id, PendingDistribution, ADHOC_INNER_INSTANCE_ID_POSTFIX};
 pub use engine::{
     check_business_id, message_already_exists_deadline, message_already_exists_key,
-    message_already_exists_remaining_ttl, message_retry_mismatch_field, ActivatedJob, Engine,
-    EngineError, BUSINESS_ID_MAX_CHARS,
+    message_already_exists_remaining_ttl, message_retry_mismatch_field, ActivatedJob,
+    ActivationHold, ActivationIdentity, Engine, EngineError, BUSINESS_ID_MAX_CHARS,
 };
 pub use engine::{
     limit_error_message, BudgetScope, ADHOC_CANCELLED_END_LISTENERS_CAPABILITY,

@@ -29,6 +29,7 @@ pub mod caller;
 pub mod codec_gate;
 pub mod deploy_resolution;
 pub mod fence;
+pub mod job_error;
 pub mod layout_group;
 pub mod lineage_gate;
 pub mod lineage_guard;
