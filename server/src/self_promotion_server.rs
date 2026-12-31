@@ -1509,6 +1509,10 @@ impl ServerImpl {
             .entry(p)
             .or_default()
             .attempting = true;
+        let register = self.promotion_register(p);
+        if let Some(promotion) = locked(&self.lineage.promotions).get_mut(&p) {
+            promotion.register = register;
+        }
     }
 
     /// Takes leaderless `p` over at `requested` or above: reserves the
@@ -1572,7 +1576,12 @@ impl ServerImpl {
 
     /// Claims the epoch of the reserved promotion of `p`, unless an
     /// announcement was adopted since the reservation.
-    fn claim_reserved_epoch(&self, p: u64, requested: u64, view: &LineageView) -> Option<u64> {
+    pub(crate) fn claim_reserved_epoch(
+        &self,
+        p: u64,
+        requested: u64,
+        view: &LineageView,
+    ) -> Option<u64> {
         let me = u64::from(self.engine.topology().node_id);
         let past_peers = self.lineage_claim(p, requested, Some(view));
         let reserved = locked(&self.lineage.promotions).get(&p)?.register;
@@ -1581,8 +1590,8 @@ impl ServerImpl {
         if current != reserved {
             return None;
         }
-        let (seen, leader) = current.unwrap_or((0, crate::fence::NO_LEADER));
-        let epoch = crate::fence::next_epoch(seen, leader, me).max(past_peers);
+        let seen = current.unwrap_or((0, crate::fence::NO_LEADER));
+        let epoch = self.self_promotion_claim(seen).max(past_peers);
         register.insert(p, (epoch, me));
         Some(epoch)
     }

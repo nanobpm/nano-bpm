@@ -97,6 +97,9 @@ pub struct RaftPartition {
     /// ([`snapshot_bytes_sent`](Self::snapshot_bytes_sent)) to extend the deadline
     /// while a snapshot install is actively transferring.
     snapshot_progress: Arc<SnapshotSendProgress>,
+    /// Shared with this partition's [`PartitionNetwork`]: the members whose
+    /// latest RPC failed ([`last_rpc_failed`](Self::last_rpc_failed)).
+    failed_targets: Arc<crate::raft_net::FailedTargets>,
     /// The engine actor this member's state machine drives, and the lifecycle
     /// epoch it was bound to (#1473). [`retire`](Self::retire) takes that
     /// engine's lifecycle lock EXCLUSIVE, which retires the epoch and drains
@@ -121,6 +124,9 @@ pub struct RaftPartition {
     /// This member's recent chain digests and divergence latch (#1664),
     /// shared with its state machine and batcher.
     digest: DigestLedger,
+    /// The applied metadata, shared with the state machine: the applied, so
+    /// provably committed, membership ([`applied_membership`](Self::applied_membership)).
+    sm_meta: Arc<Mutex<super::state_machine::SmMeta>>,
     /// Shared with the state machine: whether this member is still a
     /// recovery-only receiver waiting for the leader's snapshot (#1701).
     recovering: Arc<AtomicBool>,
@@ -342,12 +348,14 @@ impl RaftPartition {
         let outbound_open = Arc::new(AtomicBool::new(true));
         let published_builds = state_machine.published_builds();
         let sm_halt = state_machine.halt_handle();
+        let sm_meta = state_machine.meta_handle();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
             snapshot_progress.clone(),
             outbound_open.clone(),
         );
+        let failed_targets = network.failed_targets();
         let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
 
         let mut members = BTreeMap::new();
@@ -366,6 +374,7 @@ impl RaftPartition {
             log_bytes: Arc::new(AtomicI64::new(0)),
             log_flusher: None,
             snapshot_progress,
+            failed_targets,
             sm_engine,
             sm_epoch,
             sm_snapshot_dir,
@@ -374,6 +383,7 @@ impl RaftPartition {
             orphan_stop,
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
+            sm_meta,
             recovering: recovering_flag,
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
@@ -447,12 +457,14 @@ impl RaftPartition {
         let outbound_open = Arc::new(AtomicBool::new(true));
         let published_builds = state_machine.published_builds();
         let sm_halt = state_machine.halt_handle();
+        let sm_meta = state_machine.meta_handle();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
             snapshot_progress.clone(),
             outbound_open.clone(),
         );
+        let failed_targets = network.failed_targets();
         let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
 
         // A fresh log needs the one-shot membership bootstrap; a recovered log
@@ -475,6 +487,7 @@ impl RaftPartition {
             log_bytes,
             log_flusher,
             snapshot_progress,
+            failed_targets,
             sm_engine,
             sm_epoch,
             sm_snapshot_dir,
@@ -483,6 +496,7 @@ impl RaftPartition {
             orphan_stop,
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
+            sm_meta,
             recovering: recovering_flag,
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
@@ -776,12 +790,14 @@ impl RaftPartition {
         let outbound_open = Arc::new(AtomicBool::new(!outbound_held));
         let published_builds = state_machine.published_builds();
         let sm_halt = state_machine.halt_handle();
+        let sm_meta = state_machine.meta_handle();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
             snapshot_progress.clone(),
             outbound_open.clone(),
         );
+        let failed_targets = network.failed_targets();
         // One `Raft` handle, two possible log stores. The handle erases the log
         // storage type, so both arms yield the same `RaftPartition`; building the
         // `Raft` inside each arm avoids needing a common concrete store type. The
@@ -818,6 +834,7 @@ impl RaftPartition {
             log_bytes,
             log_flusher,
             snapshot_progress,
+            failed_targets,
             sm_engine,
             sm_epoch,
             sm_snapshot_dir,
@@ -825,6 +842,7 @@ impl RaftPartition {
             orphan_stop,
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
+            sm_meta,
             recovering: recovering_flag,
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
@@ -1432,6 +1450,13 @@ impl RaftPartition {
         self.snapshot_progress.bytes_sent(node_id)
     }
 
+    /// Whether the latest Raft RPC this member sent to `node_id` failed: the
+    /// target is unreachable or refuses this lineage. Unlike the matched log
+    /// id in the metrics, it does not outlive the target's agreement (#4104).
+    pub fn last_rpc_failed(&self, node_id: NodeId) -> bool {
+        self.failed_targets.contains(node_id)
+    }
+
     /// Replicates `command` (stamped with `now`) through the Raft log and applies
     /// it once committed, returning the events it produced. At RF=1 this commits
     /// as soon as the local log write lands. Routed through the per-partition
@@ -1750,6 +1775,18 @@ impl RaftPartition {
     /// volatile (in-memory-log) partition. Read by the compaction governor.
     pub fn log_bytes(&self) -> i64 {
         self.log_bytes.load(Ordering::Relaxed)
+    }
+
+    /// The membership this member last APPLIED. Applied implies committed, so
+    /// unlike the metrics' `membership_config` (the EFFECTIVE one) it is never
+    /// a merely appended entry, and a later uncommitted one does not hide it.
+    /// Readable after a core shutdown.
+    pub fn applied_membership(&self) -> openraft::StoredMembership<NodeId, BasicNode> {
+        self.sm_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_membership()
+            .clone()
     }
 
     /// Whether this group's committed membership is a JOINT config (more than one
