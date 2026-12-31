@@ -23,6 +23,10 @@ fn leader_view(node: &ServerImpl, p: u64) -> Option<u64> {
         .and_then(|part| part.raft.metrics().borrow().current_leader)
 }
 
+/// How long one step of a test's setup may take. It only tells a hang from a
+/// starved host (#5077), so it is far above what the step needs.
+const SETUP_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Polls `cond` for up to ~10 s.
 async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
     for _ in 0..500 {
@@ -191,7 +195,8 @@ struct ServedCluster {
     accepted: Vec<AcceptedSockets>,
 }
 
-/// [`start_cluster_with_observers`], keeping what serves each node.
+/// [`start_cluster_with_observers`], keeping what serves each node. Every
+/// partition is led by its owner, which keeps the role until it is stopped.
 async fn start_served_cluster_with_observers(observers: &[u32]) -> ServedCluster {
     start_served_cluster_in_mode(observers, ReplicationMode::Quorum).await
 }
@@ -236,6 +241,14 @@ async fn start_served_cluster_in_mode(observers: &[u32], mode: ReplicationMode) 
         .map(|(server, listener)| serve_peer_facing(server, same_socket(listener)))
         .unzip();
     futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
+    // #5077: a test reads a partition's leader once and then works through it.
+    // On a starved host a missed heartbeat would depose that leader in between,
+    // so each owner leads its partition and keeps the role. No test built on
+    // this needs its voters to elect a successor.
+    for p in 0..3u64 {
+        let owner = nodes[0].engine.topology().owner_of(p) as usize;
+        rf3_transfer_leadership([&nodes[0], &nodes[1], &nodes[2]], p, owner).await;
+    }
 
     ServedCluster {
         nodes,
@@ -935,34 +948,36 @@ async fn deploy_obs(leader0: &ServerImpl) {
         )
         .await
         .expect("deploy through partition 0's leader");
+    complete_deferred_installs(leader0).await;
+}
+
+/// Delivers a deployment that a partition could not take in time during the
+/// deploy (#5077). The deploy succeeds anyway and leaves the rest to the
+/// deployment-log reconciler, which in-process nodes do not run: without this,
+/// the definition would never reach that partition.
+async fn complete_deferred_installs(leader0: &ServerImpl) {
+    let deferred = || {
+        leader0
+            .deployment_log_reconcile
+            .pending
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let deadline = std::time::Instant::now() + SETUP_WAIT;
+    while deferred() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a partition never took the deployment"
+        );
+        leader0.reconcile_deployment_logs().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 /// Commits one `obs` instance on `p` through its current `leader`, retrying
 /// until the deployment has reached `p`'s log.
 async fn create_obs_on(leader: &ServerImpl, p: u64) {
     let part = leader.raft_registry().get(p).expect("leader hosts p");
-    for _ in 0..500 {
-        let item = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            part.propose_result(
-                Command::create_instance_full(
-                    "obs",
-                    std::collections::BTreeMap::new(),
-                    Vec::new(),
-                    None,
-                ),
-                now_millis(),
-            ),
-        )
-        .await
-        .expect("a write never waits on the observer")
-        .expect("create commits without the observer");
-        if item.error.is_none() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("create on p{p} never resolved the deployment");
+    create_obs_instance(&part, p).await;
 }
 
 async fn obs_jobs(node: &ServerImpl, p: u64) -> usize {
@@ -1849,7 +1864,7 @@ async fn stale_observer_never_leads_in_leader_durable_mode() {
 async fn create_obs_instance(part: &crate::raft::RaftPartition, p: u64) {
     for _ in 0..500 {
         let item = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            SETUP_WAIT,
             part.propose_result(
                 Command::create_instance_full(
                     "obs",
@@ -3937,36 +3952,7 @@ async fn promoted_observer_lineage_survives_a_restart() {
     let observer = &nodes[OBSERVER as usize];
     let root = tempfile::tempdir().expect("tempdir");
     set_promotion_root(observer, root.path());
-    assert!(
-        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
-        "every partition elects a leader"
-    );
-    deploy_obs(&nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]).await;
-    for p in 0..3u64 {
-        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
-        assert!(
-            await_observer_learner(leader, p).await,
-            "observer learns p{p}"
-        );
-        create_obs_on(leader, p).await;
-        let idx = leader
-            .raft_registry()
-            .get(p)
-            .expect("leader hosts p")
-            .raft
-            .metrics()
-            .borrow()
-            .last_log_index;
-        observer
-            .raft_registry()
-            .get(p)
-            .expect("observer hosts p")
-            .raft
-            .wait(Some(std::time::Duration::from_secs(30)))
-            .applied_index_at_least(idx, "the observer applies the leader's log")
-            .await
-            .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
-    }
+    seed_every_partition(&nodes).await;
     kill_every_voter(&nodes).await;
     // #4280 review: the observer already adopted an earlier lineage of p0.
     // A staged promotion must keep that adoption (record and sender pin)
@@ -4438,17 +4424,9 @@ async fn failed_marker_retirement_fences_the_member() {
     );
 }
 
-/// A cluster whose observer has a data root and applied one acknowledged
-/// instance per partition, with every voter lost: ready to be promoted.
-async fn observer_ready_to_promote() -> ([ServerImpl; 4], tempfile::TempDir) {
-    let nodes = start_observer_cluster().await;
-    let observer = &nodes[OBSERVER as usize];
-    let root = tempfile::tempdir().expect("tempdir");
-    set_promotion_root(observer, root.path());
-    assert!(
-        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
-        "every partition elects a leader"
-    );
+/// Deploys `obs` and commits one instance of it on every partition of a cluster
+/// from [`start_observer_cluster`], and waits until the observer applied it.
+async fn seed_every_partition(nodes: &[ServerImpl]) {
     deploy_obs(&nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]).await;
     for p in 0..3u64 {
         let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
@@ -4465,16 +4443,91 @@ async fn observer_ready_to_promote() -> ([ServerImpl; 4], tempfile::TempDir) {
             .metrics()
             .borrow()
             .last_log_index;
-        observer
+        nodes[OBSERVER as usize]
             .raft_registry()
             .get(p)
             .expect("observer hosts p")
             .raft
-            .wait(Some(std::time::Duration::from_secs(30)))
+            .wait(Some(SETUP_WAIT))
             .applied_index_at_least(idx, "the observer applies the leader's log")
             .await
             .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
     }
+}
+
+/// #5077: a test reads a partition's leader once and then works through it, so
+/// the cluster it starts from must keep its leaders through a gap in their
+/// heartbeats, as a starved host causes. Red before the fix: the followers
+/// elected another leader within the gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_started_cluster_keeps_its_leaders_through_a_heartbeat_gap() {
+    let nodes = start_observer_cluster().await;
+    let voters = &nodes[..3];
+    let views = || -> Vec<[Option<u64>; 3]> {
+        voters
+            .iter()
+            .map(|n| [0, 1, 2].map(|p| leader_view(n, p)))
+            .collect()
+    };
+    let heartbeats = |enabled: bool| {
+        for node in voters {
+            for p in 0..3u64 {
+                let part = node.raft_registry().get(p).expect("a voter hosts p");
+                part.raft.runtime_config().heartbeat(enabled);
+            }
+        }
+    };
+    heartbeats(false);
+    // Longer than the leader lease plus the longest election timeout.
+    let stalled = std::time::Instant::now();
+    while stalled.elapsed() < std::time::Duration::from_secs(4) {
+        assert_eq!(
+            views(),
+            [[Some(0), Some(1), Some(2)]; 3],
+            "leadership moved {:?} into the heartbeat gap",
+            stalled.elapsed()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    heartbeats(true);
+    seed_every_partition(&nodes).await;
+    kill_every_voter(&nodes).await;
+    shutdown_partitions(&[&nodes[OBSERVER as usize]]).await;
+}
+
+/// #5077: a partition that cannot take the deployment in time gets it from the
+/// deployment-log reconciler, which in-process nodes do not run. Red before the
+/// fix: the create never resolved the definition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seeding_completes_a_deployment_a_partition_could_not_take() {
+    use std::sync::atomic::Ordering;
+    let nodes = start_observer_cluster().await;
+    let refused = nodes[0].fail_partition_install_for_test.clone();
+    refused.store(1, Ordering::SeqCst);
+    let accept_once_deferred = async {
+        assert!(
+            eventually(|| nodes[0]
+                .deployment_log_reconcile
+                .pending
+                .load(Ordering::SeqCst))
+            .await,
+            "the refused install is deferred"
+        );
+        refused.store(0, Ordering::SeqCst);
+    };
+    tokio::join!(seed_every_partition(&nodes), accept_once_deferred);
+    kill_every_voter(&nodes).await;
+    shutdown_partitions(&[&nodes[OBSERVER as usize]]).await;
+}
+
+/// A cluster whose observer has a data root and applied one acknowledged
+/// instance per partition, with every voter lost: ready to be promoted.
+async fn observer_ready_to_promote() -> ([ServerImpl; 4], tempfile::TempDir) {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    seed_every_partition(&nodes).await;
     kill_every_voter(&nodes).await;
     (nodes, root)
 }
@@ -4994,36 +5047,7 @@ async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() 
             std::fs::write(dir.join("old-lineage"), b"voting log").expect("old entry");
         }
     }
-    assert!(
-        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
-        "every partition elects a leader"
-    );
-    deploy_obs(&nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]).await;
-    for p in 0..3u64 {
-        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
-        assert!(
-            await_observer_learner(leader, p).await,
-            "observer learns p{p}"
-        );
-        create_obs_on(leader, p).await;
-        let idx = leader
-            .raft_registry()
-            .get(p)
-            .expect("leader hosts p")
-            .raft
-            .metrics()
-            .borrow()
-            .last_log_index;
-        observer
-            .raft_registry()
-            .get(p)
-            .expect("observer hosts p")
-            .raft
-            .wait(Some(std::time::Duration::from_secs(30)))
-            .applied_index_at_least(idx, "the observer applies the leader's log")
-            .await
-            .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
-    }
+    seed_every_partition(&nodes).await;
     kill_every_voter(&nodes).await;
     let report = observer
         .promote_observer(1)
