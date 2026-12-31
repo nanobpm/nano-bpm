@@ -7,10 +7,12 @@
 //! time, so a slow machine cannot fail the test. MSVC builds have no jemalloc
 //! counters to read.
 
+use std::sync::OnceLock;
+
 use tikv_jemalloc_ctl::thread::{allocatedp, deallocatedp};
 
 use super::*;
-use crate::raft_net::LocalCluster;
+use crate::raft_net::{LocalCluster, RaftRpcRequest, RaftRpcResponse, TransportError};
 
 /// Length of the element id that every event of the element repeats.
 const ELEMENT_ID: usize = 1 << 20;
@@ -22,12 +24,56 @@ fn thread_bytes() -> (u64, u64) {
     (allocated.get(), freed.get())
 }
 
+/// Loses every answer of `member` to an append that carries the oversized deploy
+/// until the member has applied the deploy. A slow host does the same when the
+/// append outlasts its deadline (#5037): the member is up to date, but the
+/// leader does not know it and sends the deploy again.
+struct LosesAnswers {
+    cluster: LocalCluster,
+    member: Arc<OnceLock<(NodeId, openraft::Raft<RaftConfig>)>>,
+}
+
+impl RaftTransport for LosesAnswers {
+    fn send<'a>(
+        &'a self,
+        target: NodeId,
+        partition: u64,
+        req: RaftRpcRequest,
+    ) -> futures_util::future::BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
+        Box::pin(async move {
+            let oversized = match &req {
+                RaftRpcRequest::AppendEntries(append) => append
+                    .entries
+                    .iter()
+                    .find(|e| batch::serialized_len(e) >= ELEMENT_ID as u64)
+                    .map(|e| e.log_id),
+                _ => None,
+            };
+            let lost = oversized.is_some_and(|deploy| {
+                self.member.get().is_some_and(|(id, raft)| {
+                    *id == target && raft.metrics().borrow().last_applied < Some(deploy)
+                })
+            });
+            let answer = self.cluster.send(target, partition, req).await;
+            if lost {
+                // Until openraft drops this future at the append's deadline.
+                std::future::pending::<()>().await;
+            }
+            answer
+        })
+    }
+}
+
 /// The test runtime has one thread. It runs the Raft cores, the state machine
 /// workers and the RPCs of all three members, as on a one-CPU host.
 #[tokio::test(flavor = "current_thread")]
 async fn oversized_events_are_neither_copied_nor_freed_on_the_async_worker() {
     let cluster = LocalCluster::default();
-    let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+    let member = Arc::new(OnceLock::new());
+    let transport = Arc::new(LosesAnswers {
+        cluster: cluster.clone(),
+        member: Arc::clone(&member),
+    });
     let mut parts = Vec::new();
     for id in 0..3 {
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
@@ -35,14 +81,18 @@ async fn oversized_events_are_neither_copied_nor_freed_on_the_async_worker() {
             .await
             .expect("boot member");
         cluster.register(0, id, part.raft.clone());
+        // On a slow host the one thread can stall past an election timeout. A
+        // new leader would fail the proposals and could send the deploy again.
+        part.raft.runtime_config().elect(id == 0);
         parts.push(part);
     }
+    let _ = member.set((2, parts[2].raft.clone()));
     let members = (0..3)
         .map(|id| (id, BasicNode::new(format!("local-{id}"))))
         .collect::<BTreeMap<_, _>>();
     parts[0].initialize(members).await.expect("form group");
     let leads = || parts[0].raft.metrics().borrow().current_leader == Some(0);
-    assert!(wait_until(5_000, leads).await, "member 0 leads");
+    assert!(wait_until(20_000, leads).await, "member 0 leads");
 
     let end = "e".repeat(ELEMENT_ID);
     let process = ProcessBuilder::new("p")
@@ -63,6 +113,21 @@ async fn oversized_events_are_neither_copied_nor_freed_on_the_async_worker() {
         })
     };
     assert!(wait_until(20_000, all_applied).await, "deploy applied");
+    // The deploy repeats the element id too, and sending it again copies it. An
+    // applied deploy may still be unacknowledged (#5037), so wait until the
+    // leader knows that all have it.
+    let all_acknowledged = || {
+        let metrics = parts[0].raft.metrics().borrow().clone();
+        let sent = metrics.replication.unwrap_or_default();
+        (0..3).all(|id| {
+            let matched = sent.get(&id).copied().flatten();
+            matched.map(|l| l.index) == metrics.last_log_index
+        })
+    };
+    assert!(
+        wait_until(20_000, all_acknowledged).await,
+        "deploy acknowledged"
+    );
     // Either way a proposer can take the events: with the item, or bare.
     for bare in [false, true] {
         let (allocated, freed) = thread_bytes();
@@ -82,7 +147,9 @@ async fn oversized_events_are_neither_copied_nor_freed_on_the_async_worker() {
         assert!(wait_until(20_000, gone).await, "the events are freed");
         let (allocated_after, freed_after) = thread_bytes();
         let (allocated, freed) = (allocated_after - allocated, freed_after - freed);
-        let limit = ELEMENT_ID as u64;
+        // Half of one member's copy. Heartbeats and polling also allocate, about
+        // 40 KB per second, so a tighter limit would bound the elapsed time.
+        let limit = emitted / 2;
         assert!(
             allocated < limit,
             "bare {bare}: copied {allocated} of {emitted} bytes"

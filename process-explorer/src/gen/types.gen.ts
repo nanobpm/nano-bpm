@@ -1050,6 +1050,10 @@ export type UpdatePlan = {
      */
     conflicts: Array<string>;
     /**
+     * Why each entry of `conflicts` conflicts (same paths, same order). Omitted when there are no conflicts.
+     */
+    conflictDetails?: Array<UpdateConflict>;
+    /**
      * Files present locally but absent from the new pack — kept (never deleted), listed for review.
      */
     orphans: Array<string>;
@@ -1062,14 +1066,40 @@ export type UpdatePlan = {
      */
     checkpointWarning?: string;
     /**
-     * True when the pack ships an `npm-shrinkwrap.json`, which the overlay installs as the project's `package-lock.json`; the refresh then runs `npm ci` against it.
+     * True when the pack ships an `npm-shrinkwrap.json`, which the overlay installs as the project's `package-lock.json`; the refresh then runs `npm ci` against it (unless `lockfileMismatch`).
      */
     lockfileFromPack?: boolean;
+    /**
+     * True when the pack's lockfile is taken upstream while the project keeps a `package.json` that is not the pack's. The two may disagree, which `npm ci` rejects, so the refresh runs `npm install` instead.
+     */
+    lockfileMismatch?: boolean;
     /**
      * True when the pack ships no lockfile but changed `package.json`, so the project's stale `package-lock.json` is discarded (removed on apply; the checkpoint keeps a copy) and re-resolved by `npm install`.
      */
     lockfileDiscarded?: boolean;
     postUpdate?: PostUpdateOutcome;
+};
+
+/**
+ * Why the overlay left one conflicted file unwritten.
+ */
+export type UpdateConflict = {
+    /**
+     * The project-relative path, as listed in `conflicts`.
+     */
+    path: string;
+    /**
+     * `diverged`: both versions differ and could not be merged. `lockfile-mismatch`: the project's `package.json` is not the pack's, so the pack's lockfile may not match it. `symlink`: the file, or a directory above it, is a symlink. `unreadable`: the file could not be read.
+     */
+    reason: 'diverged' | 'lockfile-mismatch' | 'symlink' | 'unreadable';
+    /**
+     * A sentence for the user saying what is wrong and what to do.
+     */
+    message: string;
+    /**
+     * Whether take-upstream resolves it. False for `symlink` and `unreadable`, which must be fixed by hand.
+     */
+    canTakeUpstream: boolean;
 };
 
 /**

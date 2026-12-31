@@ -251,13 +251,15 @@ impl ServerImpl {
         // queued. Only its replacement resumes the partition.
         if expected.is_some()
             && let Some(old) = self.raft.get(p)
-            && let Err(e) = old.suspend().await
         {
-            tracing::error!(
-                partition = p,
-                "not adopting the promoted lineage yet: {e}; a re-announcement retries (#4312)"
-            );
-            return false;
+            if let Err(e) = old.suspend().await {
+                tracing::error!(
+                    partition = p,
+                    "not adopting the promoted lineage yet: {e}; a re-announcement retries (#4312)"
+                );
+                return false;
+            }
+            nano_server_storage::handover::crash_point("adoption-core-stopped");
         }
         // #4684: read this node's own copy first. The record makes boot discard
         // the directory, so a newer copy must be marked before it is written.
