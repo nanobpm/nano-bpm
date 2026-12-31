@@ -62,6 +62,8 @@
 )]
 
 mod common;
+#[path = "support/reaping_guard.rs"]
+mod reaping_guard;
 #[cfg_attr(
     not(unix),
     allow(dead_code, reason = "only the Unix tests use `ServerGuard` itself")
@@ -77,6 +79,8 @@ use std::{
     process::{Child, Command},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use reaping_guard::Guard;
 
 /// The record this build writes that the previous release cannot decode.
 const VARIANT: &str = "EnforcementPolicyFenced";
@@ -124,85 +128,6 @@ fn spawn(mut cmd: Command, data: &Path, log: &Path, enforce: bool) -> Child {
         .stdout(file.try_clone().unwrap())
         .stderr(file);
     cmd.spawn().expect("spawn server")
-}
-
-/// Owns a server child and kills it on drop, so a failed assertion never
-/// strands a server.
-///
-/// The reap state is part of the guard: once `try_wait` or `wait` has
-/// returned a status, the child's ID may belong to another process (group),
-/// so the guard never signals it again. `kill` and `Drop` are idempotent.
-/// Both check that status, whichever call reaped the child: a server that
-/// crashed fails its test ([`server_guard::check_exit`]).
-struct Guard {
-    child: Child,
-    /// The status of the child, once it is reaped.
-    reaped: Option<std::process::ExitStatus>,
-    signals_sent: u32,
-}
-
-impl Guard {
-    fn new(child: Child) -> Self {
-        Self {
-            child,
-            reaped: None,
-            signals_sent: 0,
-        }
-    }
-
-    /// The exit status if the child has exited, WITHOUT reaping it on Unix
-    /// (`waitid(WNOWAIT)`): the zombie keeps holding its ID, so `kill` can
-    /// still signal the whole process group (any subprocess the server left
-    /// behind) before it reaps the child. Off Unix, `Child::try_wait`, which
-    /// reaps and records it.
-    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        if self.reaped.is_some() {
-            return Ok(self.reaped);
-        }
-        #[cfg(unix)]
-        {
-            server_guard::peek_exit(self.child.id())
-        }
-        #[cfg(not(unix))]
-        {
-            self.reaped = self.child.try_wait()?;
-            Ok(self.reaped)
-        }
-    }
-
-    /// `Child::wait`, recording the reaped child.
-    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        let status = self.child.wait()?;
-        self.reaped = Some(status);
-        Ok(status)
-    }
-
-    /// Kills the child's process group while the child is unreaped, then
-    /// reaps it. Once the child is reaped, only checks how it ended.
-    fn kill(&mut self) {
-        if let Some(status) = self.reaped {
-            server_guard::check_exit(Ok(status));
-            return;
-        }
-        self.signals_sent = self.signals_sent.saturating_add(1);
-        #[cfg(unix)]
-        // SAFETY: server children are process-group leaders
-        // (`server_command_for`), and the child is not yet reaped, so its ID
-        // still names its own group.
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        #[cfg(not(unix))]
-        let _ = self.child.kill();
-        let status = self.wait();
-        server_guard::check_exit(status);
-    }
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        self.kill();
-    }
 }
 
 fn listening_port(log: &Path) -> Option<u16> {
@@ -732,98 +657,10 @@ fn history_from_zero_needs_a_gapless_journal() {
     assert!(!history_from_zero(&files(&[("journal.head", "garbage")])));
 }
 
-/// A guard whose child is already reaped never signals its ID again: the ID
-/// may since name an unrelated process group.
-#[test]
-fn reaped_guard_sends_no_signal() {
-    let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "true" });
-    if cfg!(windows) {
-        cmd.args(["/C", "exit 0"]);
-    }
-    let mut guard = Guard::new(cmd.spawn().unwrap());
-    guard.wait().unwrap();
-    guard.kill();
-    guard.kill();
-    assert_eq!(guard.signals_sent, 0, "signalled a reaped child's ID");
-}
-
-/// A crash fails the test also when the guard had already reaped the child, as
-/// `try_wait` does off Unix (#4891).
-#[test]
-fn a_crash_of_a_reaped_child_fails_its_test() {
-    let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
-    if cfg!(windows) {
-        // 0xC0000409, the fail-fast status of `abort`.
-        cmd.args(["/C", "exit -1073740791"]);
-    } else {
-        cmd.args(["-c", "ulimit -c 0; kill -ABRT $$"]);
-    }
-    let mut guard = Guard::new(cmd.spawn().unwrap());
-    let status = guard.wait().unwrap();
-    assert!(server_guard::crashed(status), "not a crash: {status}");
-    assert_eq!(guard.try_wait().unwrap(), Some(status));
-    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(guard)));
-    let message = dropped.expect_err("the crash went unnoticed");
-    let message = message.downcast_ref::<String>().unwrap();
-    assert!(message.contains("a server crashed"), "{message}");
-}
-
-/// An unreaped guard signals once; later kills (and drop) are no-ops.
-#[test]
-fn guard_kill_is_idempotent() {
-    let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sleep" });
-    if cfg!(windows) {
-        cmd.args(["/C", "timeout 30"]);
-    } else {
-        cmd.arg("30");
-    }
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut guard = Guard::new(cmd.spawn().unwrap());
-    guard.kill();
-    guard.kill();
-    assert_eq!(guard.signals_sent, 1);
-    assert!(guard.reaped.is_some());
-}
-
-/// An exited but unreaped child (seen by `try_wait`) still has its group
-/// killed: `try_wait` only peeks, so subprocesses cannot outlive the test.
-#[cfg(unix)]
-#[test]
-fn exited_guard_still_kills_its_group() {
-    let mut cmd = Command::new("sh");
-    // `sleep` inherits the stdout pipe: EOF on it proves the subprocess
-    // stopped, independent of when its zombie is reaped by its adopter.
-    cmd.args(["-c", "sleep 30 & exit 0"])
-        .stdout(std::process::Stdio::piped());
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut guard = Guard::new(cmd.spawn().unwrap());
-    let mut liveness = guard.child.stdout.take().unwrap();
-    let started = Instant::now();
-    while guard.try_wait().unwrap().is_none() {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "child never exited"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(guard.reaped.is_none(), "try_wait reaped the child");
-    guard.kill();
-    assert_eq!(guard.signals_sent, 1);
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut sink = Vec::new();
-        let _ = tx.send(std::io::Read::read_to_end(&mut liveness, &mut sink).map(|_| ()));
-    });
-    rx.recv_timeout(Duration::from_secs(10))
-        .expect("group survived: subprocess still holds the pipe")
-        .unwrap();
-}
-
 /// A child frozen by SIGSTOP is alive, not exited (#4633). macOS `waitid`
 /// reports a stop under `WEXITED` alone, and reading it as an exit failed
 /// every harness that freezes a member with "node N exited unexpectedly".
-/// Covers both peeks: [`server_guard::peek_exit`] and the [`Guard`] above.
+/// Covers both peeks: [`server_guard::peek_exit`] and [`Guard`].
 #[cfg(unix)]
 #[test]
 fn stopped_child_is_not_reported_exited() {
@@ -856,7 +693,7 @@ fn stopped_child_is_not_reported_exited() {
     stopped.arg("30");
     std::os::unix::process::CommandExt::process_group(&mut stopped, 0);
     let mut own = Guard::new(stopped.spawn().unwrap());
-    let pid = libc::pid_t::try_from(own.child.id()).unwrap();
+    let pid = libc::pid_t::try_from(own.id()).unwrap();
     // SAFETY: `own` has not reaped the child.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
     std::thread::sleep(Duration::from_millis(200));
