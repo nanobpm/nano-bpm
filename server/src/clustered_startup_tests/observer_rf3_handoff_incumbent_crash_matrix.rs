@@ -176,6 +176,10 @@ async fn host_isolated(
             dir.to_path_buf(),
         )
         .await
+        .expect("host a durable hand-off target")
+        .publish(|_| {}, || false)
+        .await
+        .expect("published")
     } else {
         crate::raft::RaftPartition::bootstrap_member(
             me,
@@ -185,8 +189,10 @@ async fn host_isolated(
             Some(dir.to_path_buf()),
         )
         .await
+        .map(Arc::new)
+        .expect("host a durable member")
     };
-    Arc::new(part.expect("host a durable member"))
+    part
 }
 
 fn applied_index(part: &crate::raft::RaftPartition) -> Option<u64> {

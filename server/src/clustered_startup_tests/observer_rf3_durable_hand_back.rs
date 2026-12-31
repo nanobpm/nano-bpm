@@ -406,6 +406,14 @@ async fn a_retry_finishes_a_failed_marker_retirement(mode: ReplicationMode) {
         Some(t.promoted[0]),
         "an uncertain retirement is not taken for a finished one"
     );
+    // Red before the fix: a crash here left neither a marker nor a record.
+    let record = crate::adopted_lineage::read_record(t.observer_root.path());
+    let followed = record.expect("readable").and_then(|r| r.of(0));
+    assert_eq!(
+        followed.map(|e| (e.epoch, e.leader)),
+        Some((t.promoted[0].0 + 1, 0)),
+        "whom the observer follows is durable before its marker goes"
+    );
     faults::clear(&marker);
     let mut retried = Err(crate::observer_hand_back::ObserverHandBackError::InProgress);
     for _ in 0..200 {
@@ -470,6 +478,7 @@ async fn a_crash_before_the_final_membership_commits_is_finished(mode: Replicati
     );
     set_link(&t.cluster.nodes, 0, OBSERVER, false).await;
     let mut unfinished = Vec::new();
+    let mut terms = Vec::new();
     for p in 0..3u64 {
         let observer = t.observer();
         let part = observer.raft_registry().get(p).expect("member");
@@ -494,9 +503,20 @@ async fn a_crash_before_the_final_membership_commits_is_finished(mode: Replicati
         };
         let joint = entry(last.index + 1, &[u64::from(OBSERVER), 0]);
         append_as(t.node(0), p, &part, vec![joint.clone()], None).await;
+        terms.push(metrics.current_term);
         let dir = observer.raft_member_dir(p).expect("a data directory");
         unfinished.push((dir, vec![joint, entry(last.index + 2, &[0])]));
     }
+    // Voter 0 campaigns, so the observer cannot resume its old leadership. Red
+    // before the fix: openraft ignored the observer's election.
+    assert!(
+        eventually(|| (0u64..).zip(&terms).all(|(p, term)| {
+            let part = t.node(0).raft_registry().get(p).expect("member");
+            part.raft.metrics().borrow().current_term > *term
+        }))
+        .await,
+        "voter 0 campaigns at a higher term"
+    );
     t.restart_after(OBSERVER, || {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
@@ -511,6 +531,159 @@ async fn a_crash_before_the_final_membership_commits_is_finished(mode: Replicati
     .await;
     t.finishes(false, "after the uncommitted final membership")
         .await;
+    t.stop().await;
+}
+
+/// The observer crashes after it recorded that it follows voter 0 and before
+/// it retired its marker. Boot finishes the retirement and refuses every other
+/// sender from the start.
+async fn a_crash_before_the_marker_retires_is_finished(mode: ReplicationMode) {
+    let mut t = DurableHandBack::start(mode).await;
+    let marker = crate::promoted_lineage::marker_path(t.observer_root.path());
+    let before = std::fs::read(&marker).expect("a committed marker");
+    hand_back_to_voter_0(&t.cluster.nodes).await;
+    t.observer_stands_down("after the hand-back");
+    t.restart_after(OBSERVER, || {
+        std::fs::write(&marker, before).expect("the marker is back");
+    })
+    .await;
+    t.observer_stands_down("after the observer restarted");
+    for (p, (epoch, _)) in (0u64..).zip(&t.promoted) {
+        let pin = t.observer().receiver_adopted_for(p);
+        assert_eq!(pin, Some((epoch + 1, 0)), "p{p} is fenced");
+    }
+    t.voter_0_serves(2, "after the observer restarted").await;
+    t.stop().await;
+}
+
+/// Boot seeds the register from the marker while a tick follows the moved
+/// vote. The tick waits for the marker lock, so it sees the seeded register and
+/// retires the marker. Red before the fix: it looked at the register first and
+/// went on without the marker.
+async fn a_tick_during_boots_seeding_retires_the_marker(mode: ReplicationMode) {
+    let t = DurableHandBack::start(mode).await;
+    let observer = t.observer().clone();
+    let part = observer.raft_registry().get(0).expect("member");
+    assert!(observer.lease_operator_hand_back(0));
+    observer
+        .drive_durable_hand_back(0, &part, 0, std::time::Duration::from_secs(30))
+        .await
+        .expect("the vote moves");
+    observer.release_handoff_lease(0);
+    assert!(
+        eventually(|| {
+            let applied = part.applied_membership();
+            applied.membership().voter_ids().eq([0])
+        })
+        .await,
+        "the observer applies the final membership"
+    );
+    let register = |entry: Option<(u64, u64)>| {
+        let mut map = observer.promotion_epoch.lock().expect("register");
+        match entry {
+            Some(entry) => map.insert(0, entry),
+            None => map.remove(&0),
+        }
+    };
+    tokio::task::block_in_place(|| {
+        let booting = crate::promoted_lineage::marker_lock();
+        register(None);
+        let runtime = tokio::runtime::Handle::current();
+        let ticking = observer.clone();
+        let tick = std::thread::spawn(move || {
+            let _runtime = runtime.enter();
+            ticking.follow_moved_vote(0);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!tick.is_finished(), "the tick waits for boot's seeding");
+        register(Some(t.promoted[0]));
+        drop(booting);
+        tick.join().expect("the tick ends");
+    });
+    assert_eq!(
+        observer.promotion_register(0),
+        Some((t.promoted[0].0 + 1, 0))
+    );
+    let marker = crate::promoted_lineage::read_marker(t.observer_root.path());
+    let marker = marker.expect("readable").expect("p1 and p2 stay");
+    assert_eq!(marker.epoch_of(0), None, "the marker of p0 is retired");
+    t.stop().await;
+}
+
+/// Voter 0's core stops while it votes beside the observer. Recovery resumes
+/// its durable log. Red before the fix: it came back as an empty voter on a
+/// volatile log, and the vote could then move there.
+async fn a_joint_voters_core_recovers_on_its_durable_log(mode: ReplicationMode) {
+    let t = DurableHandBack::start(mode).await;
+    t.prepare(0).await;
+    assert!(applies_every_log(t.node(0), t.observer()).await);
+    set_link(&t.cluster.nodes, 0, OBSERVER, false).await;
+    let voter = t.node(0);
+    let leader = t.observer().raft_registry().get(0).expect("member");
+    let metrics = leader.raft.metrics().borrow().clone();
+    let last = metrics.last_applied.expect("applied");
+    let members: std::collections::BTreeMap<u64, _> = metrics
+        .membership_config
+        .membership()
+        .nodes()
+        .map(|(id, n)| (*id, n.clone()))
+        .collect();
+    let log_id = openraft::LogId::new(metrics.vote.leader_id, last.index + 1);
+    let joint = openraft::Entry {
+        log_id,
+        payload: openraft::EntryPayload::Membership(openraft::Membership::new(
+            vec![[u64::from(OBSERVER)].into(), [0].into()],
+            members,
+        )),
+    };
+    append_as(voter, 0, &leader, vec![joint], Some(log_id)).await;
+    let old = voter.raft_registry().get(0).expect("member");
+    assert!(
+        eventually(|| old.raft.metrics().borrow().last_applied == Some(log_id)).await,
+        "voter 0 applies the joint membership"
+    );
+    old.raft.shutdown().await.expect("stopped");
+    assert!(voter.recover_shutdown_partition(0).await, "recovered");
+    let new = voter.raft_registry().get(0).expect("member");
+    assert!(!Arc::ptr_eq(&old, &new), "a new core");
+    assert!(new.has_durable_log(), "on the log voter 0 confirmed");
+    assert_eq!(voters_of(voter, 0), vec![0, u64::from(OBSERVER)]);
+    assert!(new.proposals_held(), "held until the vote moves");
+    assert!(voter.is_adopted_receiver(0), "still follows the observer");
+    t.stop().await;
+}
+
+/// The handed-back log is resumed held, and what its restored state needs is
+/// required of the peers before anything is sent.
+async fn a_resumed_hand_off_target_is_held_until_published(mode: ReplicationMode) {
+    use nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION as LC;
+    let t = DurableHandBack::start(mode).await;
+    hand_back_to_voter_0(&t.cluster.nodes).await;
+    t.voter_0_serves(2, "after the hand-back").await;
+    let voter = t.node(0);
+    let part = voter.raft_registry().get(0).expect("member");
+    part.compact_to_applied(30_000).await.expect("a snapshot");
+    let dir = voter.raft_member_dir(0).expect("a data directory");
+    crash_members(voter).await;
+    let mut node = restart_process(voter);
+    node.replication_mode = mode;
+    set_promotion_root(&node, t.voter_root.path());
+    let engine = match node.engine.local_for_partition(0) {
+        Some(engine) => engine.clone(),
+        None => node.replica_engine_for(0).await.expect("engine"),
+    };
+    let held = node
+        .resume_handoff_target(0, engine.clone(), node.raft_transport(), dir)
+        .await
+        .expect("resumed");
+    assert!(!held.outbound_released(), "held until published");
+    let needs = engine
+        .with(|journal| journal.engine().replicated_lenient_completion())
+        .await;
+    assert!(!needs || node.peers.requires_feature(LC), "latched");
+    let part = node.publish_booted_core(0, held).await.expect("published");
+    assert!(part.outbound_released());
+    part.raft.shutdown().await.ok();
     t.stop().await;
 }
 
@@ -544,4 +717,16 @@ in_both_modes! {
     a_crash_before_the_final_membership_commits_is_finished:
         a_durable_hand_back_uncommitted_crash_quorum,
         a_durable_hand_back_uncommitted_crash_leader_durable;
+    a_crash_before_the_marker_retires_is_finished:
+        a_durable_hand_back_marker_crash_quorum,
+        a_durable_hand_back_marker_crash_leader_durable;
+    a_tick_during_boots_seeding_retires_the_marker:
+        a_durable_hand_back_boot_race_quorum,
+        a_durable_hand_back_boot_race_leader_durable;
+    a_joint_voters_core_recovers_on_its_durable_log:
+        a_durable_hand_back_joint_recovery_quorum,
+        a_durable_hand_back_joint_recovery_leader_durable;
+    a_resumed_hand_off_target_is_held_until_published:
+        a_durable_hand_back_held_resume_quorum,
+        a_durable_hand_back_held_resume_leader_durable;
 }

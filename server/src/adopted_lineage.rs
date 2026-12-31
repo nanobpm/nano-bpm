@@ -680,6 +680,30 @@ pub(crate) fn reconcile_with_promotion(
     record
 }
 
+/// The partitions of this node's promotion `marker` whose recorded adoption is
+/// newer: this node handed them back and stopped before it retired the marker
+/// (#4673). Pure. The inverse of [`reconcile_with_promotion`], which drops the
+/// adoptions a promotion superseded.
+pub(crate) fn superseded_promotions(
+    record: Option<&AdoptionRecord>,
+    marker: &crate::promoted_lineage::PromotionMarker,
+    me: u64,
+) -> Vec<u64> {
+    let Some(record) = record.filter(|r| r.node == me) else {
+        return Vec::new();
+    };
+    marker
+        .partitions
+        .iter()
+        .filter(|m| {
+            record.of(m.partition).is_some_and(|e| {
+                e.leader != me && crate::fence::wins(m.epoch, me, e.epoch, e.leader)
+            })
+        })
+        .map(|m| m.partition)
+        .collect()
+}
+
 /// The adoption token an installer may pass on (#3704 review): `observed`
 /// only when the pending adoption is durably `persisted`, else 0, which
 /// completes no adoption and leaves it pending (fenced, and retried by a

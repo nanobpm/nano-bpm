@@ -1271,9 +1271,8 @@ impl ServerImpl {
                     .raft_member_dir(p)
                     .ok_or_else(|| anyhow::anyhow!("no data directory"))?;
                 let transport = self.raft_transport_for_start().await;
-                RaftPartition::bootstrap_handoff_target_member(me, p, engine, transport, dir)
+                self.resume_handoff_target(p, engine, transport, dir)
                     .await?
-                    .into()
             }
             _ => self
                 .host_owned_from_disk(p, engine)

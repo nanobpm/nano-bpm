@@ -332,11 +332,12 @@ impl ServerImpl {
         let me = u64::from(topology.node_id);
         let is_observer = |n: u64| u32::try_from(n).is_ok_and(|n| topology.is_observer(n));
         // This node's own promotion marker, if it is the one handing back. The
-        // marker lock comes before the register's.
-        let own_marker = self
-            .promotion_register(p)
-            .filter(|(_, leader)| *leader == me && is_observer(me))
-            .and_then(|_| self.observer_promotion_root())
+        // marker lock comes before the register's, and is taken before the
+        // register is looked at: boot seeds the register under it, so the
+        // register cannot name this node without the marker being held here.
+        let own_marker = is_observer(me)
+            .then(|| self.observer_promotion_root())
+            .flatten()
             .map(|root| (crate::promoted_lineage::marker_lock(), root));
         let mut map = self
             .promotion_epoch
@@ -376,9 +377,22 @@ impl ServerImpl {
         ) else {
             return;
         };
-        // The observer that handed back stops resuming its lineage at boot
-        // before anything says it follows the new voter (#4673). Durable, and
-        // repeated by a retry even if the entry is already gone.
+        // Durable before the register moves, and repeated by a retry. The
+        // observer that handed back records whom it follows BEFORE it retires
+        // its marker (#4673): a crash in between leaves both, and boot
+        // finishes the retirement. With neither, a restart would let a stale
+        // voter refill it with the lost lineage.
+        let recorded = if voter == me {
+            self.note_assigned_promotion_epoch(p, epoch).is_ok()
+        } else if register.1 == me {
+            self.record_followed_lineage(p, epoch, voter)
+        } else {
+            // A disk-backed follower must restart following the new voter.
+            self.persist_adopted_lineage(p, epoch, voter)
+        };
+        if !recorded {
+            return;
+        }
         if register.1 == me {
             if let Some((guard, root)) = &own_marker
                 && let Err(e) = crate::promoted_lineage::retire_partition_locked(guard, root, p, me)
@@ -389,22 +403,10 @@ impl ServerImpl {
                 );
                 return;
             }
+            // After the marker, whose lineage boot checks against this epoch.
             if self.note_assigned_promotion_epoch(p, epoch).is_err() {
                 return;
             }
-        }
-        let recorded = if voter == me {
-            self.note_assigned_promotion_epoch(p, epoch).is_ok()
-        } else if register.1 == me {
-            // The marker no longer says which lineage this node holds, so a
-            // restart would let a stale voter refill it with the lost one.
-            self.record_followed_lineage(p, epoch, voter)
-        } else {
-            // A disk-backed follower must restart following the new voter.
-            self.persist_adopted_lineage(p, epoch, voter)
-        };
-        if !recorded {
-            return;
         }
         if voter != me {
             // Before the register moves, so the sender guard never lapses: an

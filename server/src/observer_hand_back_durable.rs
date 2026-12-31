@@ -10,8 +10,9 @@
 //!   marker and resumes its lineage. The voter keeps its reserved adoption
 //!   record and resumes the directory as a receiver.
 //! - After it commits, the observer's committed membership excludes it, so it
-//!   retires its marker ([`ServerImpl::follow_moved_vote`]); the voter retires
-//!   its record and resumes as the sole voter.
+//!   records that it follows the voter and then retires its marker
+//!   ([`ServerImpl::follow_moved_vote`]), so no crash leaves it without either;
+//!   the voter retires its record and resumes as the sole voter.
 //!
 //! No message is needed to finish: [`ServerImpl::settle_moved_vote`] completes
 //! either side from the replicated membership alone.
@@ -46,7 +47,8 @@ pub(crate) fn resumes_handed_back(me: u64, durable: &[u64], configured: &[u64]) 
 /// by its restart. Pure. The final membership is in its log (`votes` is false)
 /// but not proven committed, and nobody leads. The new voter may lack that
 /// entry; it then cannot win against this longer log, and openraft never
-/// campaigns for a node outside the membership.
+/// campaigns on its own for a node outside the membership. An explicit election
+/// works for as long as the committed membership still has this node voting.
 pub(crate) fn must_finish_commit(
     promoted: bool,
     votes: bool,
@@ -253,14 +255,9 @@ impl ServerImpl {
         if self.raft.get(p).is_some() || self.boot_leaves_unhosted(p, None) {
             return true;
         }
-        let part = match RaftPartition::bootstrap_handoff_target_member(
-            me,
-            p,
-            engine.clone(),
-            transport.clone(),
-            dir,
-        )
-        .await
+        let part = match self
+            .resume_handoff_target(p, engine.clone(), transport.clone(), dir)
+            .await
         {
             Ok(part) => part,
             Err(e) => refuse(&e),
@@ -271,7 +268,7 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(p, (epoch, me));
-        if let Err(e) = self.publish_booted_core(p, part.into()).await {
+        if let Err(e) = self.publish_booted_core(p, part).await {
             refuse(&e);
         }
         self.start_handed_back_lineage(p, epoch);

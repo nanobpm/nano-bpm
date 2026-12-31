@@ -438,8 +438,33 @@ impl ServerImpl {
             Ok(marker) => marker?,
             Err(e) => refuse_to_start(&e),
         };
+        let marker = self.finish_marker_retirement(&marker_guard, &root, marker, me)?;
         self.seed_promotion_register(&marker, me);
         Some(marker)
+    }
+
+    /// Finishes at boot the hand-backs a crash cut short after this node
+    /// recorded the lineage it follows and before it retired its marker
+    /// (#4673). The record is the newer of the two, so it wins. Returns what
+    /// is left of `marker`.
+    fn finish_marker_retirement(
+        &self,
+        guard: &promoted_lineage::MarkerGuard,
+        root: &std::path::Path,
+        mut marker: promoted_lineage::PromotionMarker,
+        me: u64,
+    ) -> Option<promoted_lineage::PromotionMarker> {
+        let record = adopted_lineage::read_record(root).unwrap_or_else(|e| refuse_to_start(&e));
+        for p in adopted_lineage::superseded_promotions(record.as_ref(), &marker, me) {
+            if let Err(e) = promoted_lineage::retire_partition_locked(guard, root, p, me) {
+                refuse_to_start(&format!(
+                    "partition {p}: cannot retire the promotion marker of a lineage this node \
+                     handed back: {e}"
+                ));
+            }
+            marker.partitions.retain(|e| e.partition != p);
+        }
+        (!marker.partitions.is_empty()).then_some(marker)
     }
 
     /// Seeds the promotion register from this node's committed `marker`
@@ -512,15 +537,46 @@ impl ServerImpl {
             part.raft.shutdown().await.ok();
             return Err(e);
         }
-        // Latch every requirement the restored state carries (fail closed on
-        // an unknown answer) before the publication releases replication.
-        if self.required_cluster_features().await.is_none() {
-            part.raft.shutdown().await.ok();
-            return Err(format!(
-                "partition {p}: cannot scan the restored state's feature requirements before \
-                 replicating the promoted lineage (#4229)"
-            ));
+        self.latch_restored_requirements(p, &part).await?;
+        Ok(part)
+    }
+
+    /// Latches every requirement the restored state of the held `part`
+    /// carries, before its publication releases replication. Fails closed on
+    /// an unknown answer, with the core stopped.
+    async fn latch_restored_requirements(
+        &self,
+        p: u64,
+        part: &crate::raft::HeldPartition,
+    ) -> Result<(), String> {
+        if self.required_cluster_features().await.is_some() {
+            return Ok(());
         }
+        part.raft.shutdown().await.ok();
+        Err(format!(
+            "partition {p}: cannot scan the restored state's feature requirements before \
+             replicating the restored lineage (#4229)"
+        ))
+    }
+
+    /// Resumes the hand-off target log of `p` in `dir` (#4303), still held:
+    /// every path that hosts one goes through here, so no snapshot leaves
+    /// before the features it needs are required of the peers (#4673).
+    pub(crate) async fn resume_handoff_target(
+        &self,
+        p: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn crate::raft_net::RaftTransport>,
+        dir: std::path::PathBuf,
+    ) -> anyhow::Result<crate::raft::HeldPartition> {
+        let me = u64::from(self.engine.topology().node_id);
+        let part = crate::raft::RaftPartition::bootstrap_handoff_target_member(
+            me, p, engine, transport, dir,
+        )
+        .await?;
+        self.latch_restored_requirements(p, &part)
+            .await
+            .map_err(anyhow::Error::msg)?;
         Ok(part)
     }
 
@@ -1962,12 +2018,11 @@ impl ServerImpl {
             Some(dir) => match crate::raft::probe_handoff_target_dir(&dir) {
                 Ok(crate::raft::HandoffTargetDir::Unseeded) => {
                     match crate::discard_member_dir(&dir) {
-                        Ok(()) => {
-                            crate::raft::RaftPartition::bootstrap_fresh_durable_receiver(
-                                me, p, engine, transport, dir,
-                            )
-                            .await
-                        }
+                        Ok(()) => crate::raft::RaftPartition::bootstrap_fresh_durable_receiver(
+                            me, p, engine, transport, dir,
+                        )
+                        .await
+                        .map(Into::into),
                         Err(e) => Err(anyhow::anyhow!(
                             "cannot discard the unseeded hand-off log {}: {e}",
                             dir.display()
@@ -1978,10 +2033,7 @@ impl ServerImpl {
                 // from an engine journal that may still name the old lineage
                 // (a crash between pointer publication and adoption).
                 Ok(crate::raft::HandoffTargetDir::Seeded(_)) => {
-                    crate::raft::RaftPartition::bootstrap_handoff_target_member(
-                        me, p, engine, transport, dir,
-                    )
-                    .await
+                    self.resume_handoff_target(p, engine, transport, dir).await
                 }
                 Err(e) => Err(anyhow::anyhow!(
                     "refusing to host the reserved hand-off of partition {p}: its member \
@@ -1992,27 +2044,30 @@ impl ServerImpl {
             None => {
                 crate::raft::RaftPartition::bootstrap_receiver_healing(me, p, engine, transport)
                     .await
+                    .map(Into::into)
             }
         };
-        let part = Arc::new(hosted?);
-        // #4303 review: boot finished any pending preparation (the old
-        // directory discarded) before hosting, so a receiver built on
-        // the reserved member directory IS the hand-off receiver:
-        // register it before publication, so a retry never rebuilds it.
-        if handoff_receiver {
-            self.note_durable_handoff_receiver(
-                p,
-                &part,
-                Some(adopted.leader),
-                Some(adopted.offered_handoff_epoch()),
-            );
-        }
-        // #4280 review: a reserved hand-off may complete on this
-        // replacement; it accepts no proposal until the durable
-        // retirement ([`Self::release_adoption_pin_locked`]).
-        self.install_recovered_receiver(p, part.clone(), adopted.epoch, adopted.leader);
+        let part: crate::raft::HeldPartition = hosted?;
+        let register = |part: Arc<crate::raft::RaftPartition>| {
+            // #4303 review: boot finished any pending preparation (the old
+            // directory discarded) before hosting, so a receiver built on
+            // the reserved member directory IS the hand-off receiver:
+            // register it before publication, so a retry never rebuilds it.
+            if handoff_receiver {
+                self.note_durable_handoff_receiver(
+                    p,
+                    &part,
+                    Some(adopted.leader),
+                    Some(adopted.offered_handoff_epoch()),
+                );
+            }
+            // #4280 review: a reserved hand-off may complete on this
+            // replacement; it accepts no proposal until the durable
+            // retirement ([`Self::release_adoption_pin_locked`]).
+            self.install_recovered_receiver(p, part, adopted.epoch, adopted.leader);
+        };
         // #4312: a mark the install kept is a newer adoption's.
-        part.open_or_suspend(self.peer_adoption_pending(p))
+        part.publish(register, || self.peer_adoption_pending(p))
             .await
             .map_err(anyhow::Error::msg)?;
         tracing::warn!(
@@ -2220,7 +2275,19 @@ impl ServerImpl {
             );
             return None;
         }
-        Some((adopted_receiver, disposable, voter && !volatile))
+        let durable_voter = voter && !volatile;
+        // #4673: the joint member of an observer's hand-back keeps its pin
+        // until the vote moves, but it already votes, on the log it confirmed.
+        // Resume that log: a fresh receiver would be a volatile voter.
+        let joint_target = durable_voter
+            && match self.raft.get(p) {
+                Some(old) => {
+                    self.is_durable_handoff_receiver(p, &old)
+                        && self.shares_vote_with_observer(&old).await
+                }
+                None => false,
+            };
+        Some((adopted_receiver && !joint_target, disposable, durable_voter))
     }
 }
 
@@ -2290,7 +2357,11 @@ impl ServerImpl {
         // A hand-back may have pinned `p` after the recovery classified it
         // (#4104): a volatile replacement is always a fresh receiver, so it is
         // that lineage's receiver too.
-        if adopted_fresh || (!replacement_durable && self.receiver_adopted_for(p).is_some()) {
+        // A resumed hand-off receiver still follows its pin too (#4673).
+        if adopted_fresh
+            || ((!replacement_durable || self.is_durable_handoff_receiver(p, part))
+                && self.receiver_adopted_for(p).is_some())
+        {
             // #3773: the fresh receiver of the adopted lineage is the member
             // a duplicate announcement must find live.
             self.bind_adopted_receiver(p, part);

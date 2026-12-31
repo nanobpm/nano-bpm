@@ -428,7 +428,7 @@ At every crash point at most one side can lead on its own:
 |---|---|---|
 | Before the vote moves | Resumes the marked lineage as sole voter | Resumes its reserved directory as a receiver |
 | In the joint membership | Resumes it; cannot commit without the voter | Resumes it; cannot commit without the observer |
-| After the final membership commits | Finds itself outside the membership; retires the marker | Resumes as sole voter with every acknowledged write |
+| After the final membership commits | Finds itself outside the membership; records whom it follows, then retires the marker (boot finishes a retirement cut short in between) | Resumes as sole voter with every acknowledged write |
 
 A lost completion message needs no operator: the periodic reconciliation derives it from the
 replicated membership (`settle_moved_vote`). If the observer led the joint membership again after
