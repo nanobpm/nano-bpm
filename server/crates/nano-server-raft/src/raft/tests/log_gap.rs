@@ -178,6 +178,7 @@ async fn the_store_rejects_a_gap_in_the_middle_of_a_range() {
             .expect("state machine"),
     );
     let booted = openraft::storage::StorageHelper::new(&mut store, &mut sm)
+        .with_id(0)
         .get_initial_state()
         .await;
     assert!(booted.is_err(), "the re-apply range has a gap");

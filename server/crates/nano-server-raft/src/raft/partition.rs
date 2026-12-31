@@ -705,11 +705,10 @@ impl RaftPartition {
     /// Opens a member booted by
     /// [`bootstrap_member_held`](Self::bootstrap_member_held) for replication.
     ///
-    /// Replication streams that ran while held may be wedged on RPCs that
-    /// failed or timed out across the compaction's log purge, so a leader
-    /// re-runs its election: a new term rebuilds every replication stream
-    /// from scratch, and a target behind the purged prefix is then sent the
-    /// snapshot. A non-leader has no streams to reset. No effect on a
+    /// Replication streams that ran while held are backing off from their failed
+    /// RPCs, so the backoff is reset. A target behind the compaction's log purge
+    /// is then sent the snapshot. A non-leader has no streams to reset, and
+    /// openraft ignores the request there. No effect on a
     /// [suspended](Self::suspend) member. Fails when a held member's core has
     /// stopped, unless a suspension stopped it.
     pub async fn release_outbound(&self) -> Result<(), String> {
@@ -725,11 +724,9 @@ impl RaftPartition {
         }
         let released = if self.is_shutdown() {
             Err("its raft core has stopped".to_string())
-        } else if self.raft.metrics().borrow_watched().current_leader == Some(self.node_id) {
-            let elected = self.raft.trigger().elect(false).await;
-            elected.map_err(|e| format!("re-elect after release: {e}"))
         } else {
-            Ok(())
+            let reset = self.raft.trigger().reset_backoff([]).await;
+            reset.map_err(|e| format!("reset the replication backoff: {e}"))
         };
         match released {
             Err(e) if !self.is_suspended() => Err(format!(
@@ -1955,9 +1952,27 @@ impl RaftPartition {
         // owner on every boot. Entries past the snapshot are applied on top of
         // it, so a replica that installs the snapshot never replays the legacy
         // prefix that lacked deployments.
+        //
+        // A sole voter that leads is the exception: nothing can keep its log
+        // from committing, and openraft reports it leader before its first
+        // entry commits. Taking the committed index then would find nothing to
+        // compact, and a promotion would be stamped without the snapshot that
+        // alone holds its baseline (#4156).
+        let me = self.node_id;
         let committed = self
             .raft
-            .with_raft_state(|st| st.local_committed().map(|l| l.index).unwrap_or(0))
+            .with_raft_state(move |st| {
+                let vote = st.vote_ref();
+                let leads = vote.committed && vote.leader_id.node_id == me;
+                let membership = st.membership_state.effective().membership();
+                let alone = membership.voter_ids().eq([me]);
+                let target = if leads && alone {
+                    st.log_ids.last()
+                } else {
+                    st.local_committed()
+                };
+                target.map(|l| l.index).unwrap_or(0)
+            })
             .await
             .map_err(|e| format!("read raft state: {e}"))?;
         let mut applied = self.compaction_indices().0;

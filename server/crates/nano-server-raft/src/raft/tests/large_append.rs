@@ -617,8 +617,8 @@ async fn a_membership_change_completes_after_the_leaders_slow_append_of_it() {
 }
 
 /// Slow read x membership change: a member is removed while the replication
-/// task that serves it waits for a read. The leader joins that task before it
-/// goes on, so a task that kept waiting would block the whole group.
+/// task that serves it waits for a read. The leader closes that task and goes
+/// on: it must not wait for the read, which ends the task only when it returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_is_removed_while_its_replication_read_is_held() {
     let mut group = boot_group("4793-removal").await;
@@ -652,13 +652,10 @@ async fn a_member_is_removed_while_its_replication_read_is_held() {
     changed
         .expect("the change does not wait for the removed member's read")
         .expect("the change commits");
-    let none_waiting = || reads.waiting() == 0;
-    group
-        .wait_for(
-            none_waiting,
-            "no replication task waits for the removed member's read",
-        )
-        .await;
+    // The group also commits while the closed task still waits for its read.
+    let write = group.propose(0, deploy_named("during"));
+    write.await.expect("join").expect("the new voters commit");
+    assert_eq!(reads.waiting(), 1, "the read still waits");
     drop(reads);
 
     // The removed member is decommissioned; the other two carry on.
@@ -670,7 +667,7 @@ async fn a_member_is_removed_while_its_replication_read_is_held() {
     let write = group.propose(0, deploy_named("after"));
     write.await.expect("join").expect("the new voters commit");
     group
-        .assert_same_state(&["p", "missed", "after"], &[])
+        .assert_same_state(&["p", "missed", "during", "after"], &[])
         .await;
     for part in &group.parts {
         assert_eq!(voters(part), [0, 1]);

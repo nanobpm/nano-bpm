@@ -30,13 +30,12 @@ async fn a_trigger_during_every_vote_save_does_not_restart_the_election() {
     let term = raft.metrics().borrow_watched().current_term + 1;
     let ahead = LogId::new(crate::oraft::leader_id(term, 1), 1_000);
     let deposed = || raft.metrics().borrow_watched().current_leader.is_none();
-    let vote = openraft::raft::VoteRequest::new(Vote::new(term, 1), Some(ahead));
-    let lease_over = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !deposed() {
-        assert!(std::time::Instant::now() < lease_over, "still leads");
-        raft.vote(vote.clone()).await.expect("vote");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let mut vote = openraft::raft::VoteRequest::new(Vote::new(term, 1), Some(ahead));
+    // A sole voter's lease never runs out, so the vote has to say that this
+    // leader hands over to it.
+    vote.leadership_transfer_from = Some(raft.metrics().borrow_watched().vote);
+    raft.vote(vote).await.expect("vote");
+    assert!(wait_until(10_000, deposed).await, "still leads");
 
     assert!(elect_during_vote_save.set(raft.clone()).is_ok());
     raft.trigger().elect(false).await.expect("trigger election");

@@ -1,7 +1,7 @@
-//! #4531: power loss at each step of a snapshot install. openraft purges the
-//! log an install covers before the install publishes its snapshot, so the
-//! store defers the durable purge marker until the publication is durable
-//! (#4497). A stopped member keeps every write it issued; a power loss may
+//! #4531: power loss at each step of a snapshot install. openraft 0.10 purges
+//! the log an install covers once the install has ended. 0.9 did it before the
+//! install published its snapshot, so the store also defers the durable purge
+//! marker until the publication is durable (#4497). A stopped member keeps every write it issued; a power loss may
 //! also drop the ones not yet synced. These tests recover a member from each
 //! directory such a loss can leave, and pin the openraft ordering the deferral
 //! relies on.
@@ -124,7 +124,7 @@ fn published(dir: &Path) -> Option<u64> {
 
 /// The two real directories of one install.
 struct Install {
-    /// openraft has purged the log; nothing is published.
+    /// Nothing is published, and nothing purged.
     parked: PathBuf,
     /// The snapshot is published, the marker written, the segments unlinked.
     finished: PathBuf,
@@ -145,10 +145,6 @@ async fn run_install(shape: &Shape) -> Install {
     tokio::time::timeout(TIMEOUT, barrier.reached())
         .await
         .expect("the install parks before it publishes");
-    // openraft's purge runs beside the install: wait for it, so the copy holds
-    // everything it made durable.
-    let purged = || member.raft.metrics().borrow_watched().purged == Some(lid(shape.covered));
-    assert!(wait_until(10_000, purged).await, "{}: purge", shape.name);
     let parked = unique_log_dir("4531-parked");
     copy_dir(&finished, &parked);
 
@@ -158,6 +154,9 @@ async fn run_install(shape: &Shape) -> Install {
         .expect("the released install finishes")
         .expect("join")
         .expect("install");
+    // The purge follows the install.
+    let purged = || member.raft.metrics().borrow_watched().purged == Some(lid(shape.covered));
+    assert!(wait_until(10_000, purged).await, "{}: purge", shape.name);
     member.crash().await.expect("crash");
 
     // What the two points themselves guarantee.
@@ -476,9 +475,9 @@ impl RaftStateMachine<RaftConfig> for RecordingStateMachine {
     }
 }
 
-/// Pins the openraft ordering the deferred purge relies on: between the purge
-/// of an install and the end of that install, no append, commit or truncate
-/// reaches the log store. Otherwise a power loss in that window could leave
+/// Pins the openraft ordering an install relies on: until it ends, no purge,
+/// append, commit or truncate reaches the log store, and its purge comes first
+/// afterwards. Otherwise a power loss in that window could leave
 /// entries, or a commit point, above a log whose recovery point is still the
 /// old one. An openraft upgrade that reorders its commands fails here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -563,11 +562,7 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
     // entry, so whatever it would run early has been run by then.
     let handled = || raft.metrics().borrow_watched().last_log_index == Some(end + 2);
     assert!(wait_until(10_000, handled).await, "requests handled");
-    assert_eq!(
-        calls.all(),
-        [Call::Purge(shape.covered)],
-        "while installing"
-    );
+    assert_eq!(calls.all(), [], "while installing");
 
     barrier.release();
     tokio::time::timeout(TIMEOUT, install)
@@ -588,7 +583,7 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
     let calls = calls.all();
     assert_eq!(
         calls[..2],
-        [Call::Purge(shape.covered), Call::InstallDone],
+        [Call::InstallDone, Call::Purge(shape.covered)],
         "{calls:?}"
     );
     // Everything held back then ran, with the log changes in request order.
