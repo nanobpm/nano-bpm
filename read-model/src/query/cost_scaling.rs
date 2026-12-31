@@ -1316,11 +1316,15 @@ pub fn measure_variant(
     n: usize,
     variant: usize,
 ) -> Result<CostVerdict, String> {
-    let n = match shape {
+    let n = match *shape {
         CostShape::Filter {
             op: Op::Neq | Op::NotIn | Op::Gt,
             ..
         } => n.max(TRIAL_HISTORY),
+        // Either floor variant (`> 0`, or `>= 0` over a sentinel column).
+        CostShape::Filter { field, op } if presence_floor(resource, field, op).is_some() => {
+            n.max(TRIAL_HISTORY)
+        }
         _ => n,
     };
     let small = match shape_cost(conn, resource, shape, n, variant) {

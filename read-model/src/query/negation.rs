@@ -160,7 +160,8 @@ fn least_admitted(p: &Predicate) -> Option<i64> {
 
 /// Whether the ordinary plan seeks inside the presence floor at `at` through
 /// another filter on the same field: an equality or a tighter lower bound
-/// implies the floor, and an upper bound closes its range. Of equal floors
+/// implies the floor, and an upper bound closes its range. An equal bound
+/// that is not itself a floor supersedes it in either order; of equal floors
 /// the first stands for the rest.
 fn superseded(resource: &ResourceDecl, predicates: &[Predicate], at: usize) -> bool {
     let Some(floor) = predicates.get(at) else {
@@ -179,9 +180,9 @@ fn superseded(resource: &ResourceDecl, predicates: &[Predicate], at: usize) -> b
                         .values
                         .iter()
                         .all(|v| matches!(v, Value::Int(v) if *v >= least)),
-                    Op::Gt | Op::Gte => {
-                        least_admitted(p).is_some_and(|l| l > least || (l == least && i < at))
-                    }
+                    Op::Gt | Op::Gte => least_admitted(p).is_some_and(|l| {
+                        l > least || (l == least && (i < at || !is_presence_floor(f, p)))
+                    }),
                     Op::Lt | Op::Lte => true,
                     _ => false,
                 }
@@ -939,6 +940,28 @@ mod tests {
             ("agent_instances", "creationDate", 1),
         ] {
             assert!(checked.contains_key(&want), "{want:?} in {checked:?}");
+        }
+    }
+
+    /// A bound equal to the floor but not itself a floor (`> 0` beside
+    /// `>= 1`) supersedes it in either order: the ordinary plan seeks that
+    /// bound, so neither a page nor a count probes the floor. Of two equal
+    /// floors exactly one is kept.
+    #[test]
+    fn an_equivalent_bound_supersedes_the_floor_in_either_order() {
+        let int = |op, v| Predicate::new("creationTime", op, vec![Value::Int(v)]);
+        for purpose in [Purpose::Page, Purpose::Count] {
+            for p in [
+                vec![int(Op::Gt, 0), int(Op::Gte, 1)],
+                vec![int(Op::Gte, 1), int(Op::Gt, 0)],
+            ] {
+                assert!(candidates(&JOBS, &p, purpose).is_empty(), "{p:?}");
+            }
+            let floors = vec![int(Op::Gt, 0), int(Op::Gt, 0)];
+            let kept = (0..floors.len())
+                .filter(|i| !superseded(&JOBS, &floors, *i))
+                .count();
+            assert_eq!(kept, 1);
         }
     }
 

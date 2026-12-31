@@ -201,8 +201,11 @@ fn select_page_in_batches<T>(
     let has_residual = !compile(resource, spec, None, 0)?.residual.is_empty();
     // A negated filter or presence floor with few matches is read through
     // them (#4180, #5072), once the ordinary plan has shown on some chunk that
-    // it does not find its rows cheaply. The trial and the probes are part of
-    // this read: their steps count against the same budget.
+    // it does not find its rows cheaply. The trial and the probes are capped
+    // (an eighth and a quarter of the steps left): when they choose a driver
+    // their steps count against the read's budget; when they find none the
+    // ordinary plan restarts with the steps it had before the trial, so plan
+    // selection never makes a page that fits its budget fail.
     let mut candidates = negation::candidates(resource, &spec.predicates, Purpose::Page);
     let mut driver = None;
     loop {
@@ -223,6 +226,7 @@ fn select_page_in_batches<T>(
         if opts.explain && stats.plan.is_empty() {
             stats.plan = explain(conn, &q.sql, &q.params)?;
         }
+        let before_trial = steps_left;
         let steps = if candidates.is_empty() {
             steps_left
         } else {
@@ -259,7 +263,11 @@ fn select_page_in_batches<T>(
             let probe;
             (driver, probe) = negation::choose(conn, std::mem::take(&mut candidates), steps_left)?;
             stats.vm_steps = stats.vm_steps.saturating_add(probe.vm_steps);
-            steps_left = steps_left.saturating_sub(probe.budget_steps);
+            steps_left = if driver.is_some() {
+                steps_left.saturating_sub(probe.budget_steps)
+            } else {
+                before_trial
+            };
             // Report the plan that serves the read, not the abandoned one.
             stats.plan.clear();
             continue;

@@ -1770,3 +1770,52 @@ fn reopening_an_older_store_adds_the_closed_time_indexes() {
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// #5072: when the probes find no sparse driver, the ordinary plan restarts
+/// with the whole budget. A page whose ordinary plan fits its budget must not
+/// fail because the abandoned trial and the probes spent part of it.
+#[test]
+fn a_probe_that_finds_no_driver_leaves_the_ordinary_plan_its_budget() {
+    use crate::query::step_budget::{STEP_GRANULARITY, STEPS_PER_ROW};
+    use crate::query::{ReadOptions, RowBudget, select_page};
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_split_history(c, 20_000)?;
+            let spec = QuerySpec {
+                predicates: both_sides_dense(),
+                limit: 5,
+                ..QuerySpec::default()
+            };
+            // What the ordinary plan alone spends on this page.
+            let q = compile(&JOBS, &spec, None, spec.limit + 1).unwrap();
+            let mut stmt = c.prepare(&q.sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(q.params.iter()))?;
+            let mut want = Vec::new();
+            while let Some(r) = rows.next()? {
+                want.push(r.get::<_, i64>(0)?);
+            }
+            drop(rows);
+            let ordinary = u64::try_from(stmt.get_status(rusqlite::StatementStatus::VmStep))
+                .unwrap_or(u64::MAX);
+            want.truncate(spec.limit);
+            let budget = ordinary
+                .saturating_add(2 * STEP_GRANULARITY)
+                .div_ceil(STEPS_PER_ROW);
+            let (page, _) = select_page(
+                c,
+                &JOBS,
+                &spec,
+                ReadOptions {
+                    budget: RowBudget(usize::try_from(budget).unwrap()),
+                    explain: false,
+                },
+                |_, _, _| Ok(true),
+                |_, k| Ok(k.to_vec()),
+            )
+            .unwrap();
+            assert_eq!(page.items, want, "{ordinary} ordinary steps");
+            Ok(())
+        })
+        .unwrap();
+}
