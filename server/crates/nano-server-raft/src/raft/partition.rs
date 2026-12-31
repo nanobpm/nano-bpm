@@ -2124,12 +2124,17 @@ async fn start_raft<LS>(
     node_id: NodeId,
     config: Arc<openraft::Config>,
     network: PartitionNetwork,
-    log_store: LS,
-    state_machine: Arc<PartitionStateMachine>,
+    mut log_store: LS,
+    mut state_machine: Arc<PartitionStateMachine>,
 ) -> anyhow::Result<openraft::Raft<RaftConfig, Arc<PartitionStateMachine>>>
 where
     LS: openraft::storage::RaftLogStorage<RaftConfig>,
 {
+    let vote = log_store.get_log_reader().await.read_vote().await?;
+    let (applied, _) = state_machine.applied_state().await?;
+    if let Some(floor) = vote_covering_applied(vote, applied) {
+        log_store.save_vote(&floor).await?;
+    }
     let raft = Box::pin(openraft::Raft::new(
         node_id,
         config,
@@ -2139,6 +2144,19 @@ where
     ))
     .await?;
     Ok(raft)
+}
+
+/// The vote to save before a member starts, when the stored one is older than
+/// the leader of the last entry it applied (#4156). The engine journal outlives
+/// a lost log directory, and the vote is lost with the log. Without this the
+/// member could campaign in a term whose entries it already applied, and give
+/// their log ids to other commands. The vote is not committed: the member knows
+/// that this leader existed, not that it still leads.
+pub(super) fn vote_covering_applied(vote: Option<Vote>, applied: Option<LogId>) -> Option<Vote> {
+    let leader = *applied?.committed_leader_id();
+    let covered = vote
+        .is_some_and(|v| (v.leader_id.term, v.leader_id.node_id) >= (leader.term, leader.node_id));
+    (!covered).then(|| Vote::new(leader.term, leader.node_id))
 }
 
 /// The partition's openraft config: [`raft_config`], plus the test-only

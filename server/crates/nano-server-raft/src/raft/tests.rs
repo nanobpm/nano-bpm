@@ -18,6 +18,8 @@ mod large_append;
 mod large_events;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
+/// #4156: a member that lost its log and vote, but not its engine journal.
+mod lost_vote;
 /// #4603: a voter's projection across a restart of the whole group.
 mod voter_restart;
 
