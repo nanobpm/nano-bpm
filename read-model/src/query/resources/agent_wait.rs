@@ -454,32 +454,7 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[];
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-///
-/// A `> 0` floor on a date (#4476) walks the key order up to `LIMIT`, which
-/// is the cheapest plan because every dated row matches. It grows only over
-/// rows dated `0`, and the engine dates every agent from its clock. Agents
-/// with no `completionDate` (NULL) are outside the partial index it walks.
-/// `a_date_floor_does_not_scale_with_history` pins the real case.
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
-    crate::query::cost_scaling::CostGap {
-        resource: "agent_instances",
-        shape: "filter creationDate Gt",
-        reason: "a `> 0` floor walks the key order past rows dated 0, which the engine never writes",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4476",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "agent_instances",
-        shape: "filter lastUpdatedDate Gt",
-        reason: "a `> 0` floor walks the key order past rows dated 0, which the engine never writes",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4476",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "agent_instances",
-        shape: "filter completionDate Gt",
-        reason: "a `> 0` floor walks the key order past rows dated 0, which the engine never writes",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4476",
-    },
-];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
