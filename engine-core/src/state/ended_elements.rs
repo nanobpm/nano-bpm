@@ -25,6 +25,14 @@ use crate::state::types::Key;
 /// that catches up from the snapshot falls back to what it knew without them.
 pub const ENDED_ELEMENTS_CAP: usize = 1 << 18;
 
+/// Most applied entries kept. Thinning them out leaves at most one per record
+/// plus the [`RECENT_MARKS`] newest, so it runs once in many entries.
+const MARKS_CAP: usize = 2 * ENDED_ELEMENTS_CAP;
+
+/// Newest applied entries kept whether they ended anything or not: the
+/// projecting member acknowledges the last entry it projected, by its identity.
+const RECENT_MARKS: usize = ENDED_ELEMENTS_CAP / 2;
+
 /// One ended element instance, as the read model reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -101,6 +109,7 @@ pub struct EndedElements {
     /// here on a member that keeps them.
     projected: u64,
     /// The entries applied since the oldest unprojected record, oldest first.
+    /// Past [`MARKS_CAP`], only those the records and new entries need.
     marks: SharedQueue<Mark>,
     last: Option<RaftEntryId>,
     /// Off until a Raft entry was applied: a partition that is not replicated
@@ -180,11 +189,29 @@ impl EndedElements {
             index: entry.index,
             appended,
         });
-        if self.marks.len() > ENDED_ELEMENTS_CAP {
-            if let Some(oldest) = self.marks.pop_front() {
-                self.project_to(oldest.appended, false);
+        if self.marks.len() > MARKS_CAP {
+            self.thin_marks();
+        }
+    }
+
+    /// Forgets the entries that ended none of the records here, except the
+    /// newest. Drops no record: only an exporter's acknowledgement says that
+    /// one is projected. An acknowledgement of a forgotten entry is ignored, and
+    /// a later one covers its records.
+    fn thin_marks(&mut self) {
+        let recent = self.marks.len().saturating_sub(RECENT_MARKS);
+        let mut records = self.by_position.range(self.projected..).peekable();
+        let mut kept = SharedQueue::default();
+        for (at, mark) in self.marks.iter().enumerate() {
+            let mut ended_some = false;
+            while records.next_if(|(p, _)| **p < mark.appended).is_some() {
+                ended_some = true;
+            }
+            if ended_some || at >= recent {
+                kept.push_back(*mark);
             }
         }
+        self.marks = kept;
     }
 
     /// Drops the records of the entries up to index `projected` of the current
@@ -490,17 +517,57 @@ mod tests {
         assert_eq!(q.first_pending_index(), None);
     }
 
-    /// Entries that end nothing do not pile up behind a stalled projection.
+    /// #5018 review: entries that end nothing neither pile up behind a stalled
+    /// projection nor drop what it has not projected.
     #[test]
-    fn the_applied_entries_are_bounded() {
+    fn a_stalled_projection_keeps_its_records_and_bounds_the_entries() {
         let mut q = EndedElements::default();
         q.applied(entry(1));
         q.push(ended(1));
-        for index in 2..=ENDED_ELEMENTS_CAP as u64 + 2 {
+        q.applied(entry(2));
+        let second = 2 * ENDED_ELEMENTS_CAP as u64;
+        let last = 2 * second;
+        for index in 3..=last {
+            if index == second {
+                q.push(ended(2));
+            }
             q.applied(entry(index));
+            assert!(q.marks.len() <= MARKS_CAP);
         }
-        assert!(q.is_empty());
-        assert!(q.marks.is_empty());
+        assert_eq!(keys(&q), [1, 2]);
+        assert_eq!(q.first_pending_index(), Some(2));
+        let mut other = q.clone();
+        other.projected_through(1);
+        assert_eq!(keys(&other), [1, 2]);
+        other.projected_through(second - 1);
+        assert_eq!(keys(&other), [2]);
+        assert_eq!(other.first_pending_index(), Some(second));
+        other.projected_through(second);
+        assert!(other.is_empty() && other.marks.is_empty());
+
+        q.projected_entry(entry(2), false);
+        assert_eq!(keys(&q), [2], "the entry that ended it is still known");
+        q.projected_entry(entry(last - 1), false);
+        assert!(q.is_empty() && q.marks.is_empty());
+    }
+
+    /// The entries whose records were all deleted are not needed either.
+    #[test]
+    fn entries_without_remaining_records_are_thinned_out() {
+        let mut q = EndedElements::default();
+        q.applied(entry(1));
+        q.push(ended(1));
+        q.applied(entry(2));
+        for index in 3..=MARKS_CAP as u64 + 2 {
+            q.push(EndedElement {
+                instance_key: 2,
+                ..ended(index)
+            });
+            q.applied(entry(index));
+            q.delete_instances(&[2].into());
+        }
+        assert!(q.marks.len() < MARKS_CAP);
+        assert_eq!((keys(&q), q.first_pending_index()), (vec![1], Some(2)));
     }
 
     #[test]
