@@ -3442,6 +3442,26 @@ pub(crate) mod append_gate {
         lock(&CLOSED)
     }
 
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    /// What to run once an append or read of a log directory is held.
+    static WHEN_HELD: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
+
+    /// Runs `hook` when the next append or read of `dir` is held, as part of that
+    /// I/O: a test task that notices the hold can run any time later (#5049).
+    /// It is done before the hold shows in [`Gate::reached`] or
+    /// [`HeldReads::waiting`].
+    pub(crate) fn when_held(dir: &Path, hook: impl FnOnce() + Send + 'static) {
+        lock(&WHEN_HELD).push((dir.to_path_buf(), Box::new(hook)));
+    }
+
+    fn run_hooks(dir: &Path) {
+        let hooks: Vec<_> = lock(&WHEN_HELD).extract_if(.., |(d, _)| d == dir).collect();
+        for (_, hook) in hooks {
+            hook();
+        }
+    }
+
     /// Opens again when dropped.
     pub(crate) struct Gate(PathBuf);
 
@@ -3529,6 +3549,7 @@ pub(crate) mod append_gate {
         if !is_held() {
             return;
         }
+        run_hooks(dir);
         let _waiting = Waiting::enter(dir);
         while is_held() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3538,6 +3559,7 @@ pub(crate) mod append_gate {
     pub(super) fn wait(dir: &Path) {
         let mut gates = closed();
         while let Some(gate) = gates.iter_mut().find(|(d, _)| d == dir) {
+            run_hooks(dir);
             gate.1 = true;
             gates = OPENED.wait(gates).unwrap_or_else(|e| e.into_inner());
         }
