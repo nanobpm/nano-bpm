@@ -7,9 +7,10 @@ fn candidates_of_uncollected_partitions_are_never_retire_candidates() {
     let k = |p: u64, l: u64| nanobpmn_engine_core::compose_key(p, l);
     // Partition 1's handle was unavailable: only partitions 0 and 2 collected.
     let collected: std::collections::BTreeSet<u64> = [0, 2].into_iter().collect();
-    let scoped = scope_orphan_candidates(vec![k(0, 5), k(1, 7), k(2, 9), k(3, 1)], &collected);
-    assert_eq!(scoped, vec![k(0, 5), k(2, 9)]);
-    assert!(scope_orphan_candidates(vec![k(1, 7)], &Default::default()).is_empty());
+    let mut keys = vec![k(0, 5), k(1, 7), k(2, 9), k(3, 1)];
+    keys.retain(|key| orphan_candidate_in_collected(*key, &collected));
+    assert_eq!(keys, vec![k(0, 5), k(2, 9)]);
+    assert!(!orphan_candidate_in_collected(k(1, 7), &Default::default()));
 }
 
 #[test]

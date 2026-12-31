@@ -2500,6 +2500,11 @@ pub struct ServerImpl {
     /// window in which a proposer crash used to strand them without it.
     #[cfg(test)]
     crash_before_fanout_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only (#5179): when set, the next orphan sweep takes this future and
+    /// runs it to its end right after it scanned the read model for suspects,
+    /// so a test can change the engine between the live set and the verdict.
+    #[cfg(test)]
+    after_orphan_scan_for_test: AfterOrphanScan,
     /// Test-only: fails partition 0's read barrier, so an in-request
     /// reconcile cannot run (#2252 review).
     #[cfg(test)]
@@ -3369,6 +3374,8 @@ impl ServerImpl {
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            after_orphan_scan_for_test: AfterOrphanScan::default(),
             #[cfg(test)]
             fail_reconcile_barrier_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -4882,6 +4889,12 @@ impl ReadExporterCfg {
 /// never be proven drained, so retired keys are kept.
 type RemoteInflight = (Arc<remote_sink::InflightIndex>, Option<Arc<AtomicU64>>);
 
+/// What a test runs inside an orphan sweep, see
+/// [`ServerImpl::after_orphan_scan_for_test`].
+#[cfg(test)]
+type AfterOrphanScan =
+    Arc<std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>>;
+
 /// The gauge a remote reconcile may read as a drain fence (#2634): only one
 /// the journal actually accounts exporter traffic in.
 fn drain_gauge(accounted: bool, queued: &Arc<AtomicU64>) -> Option<Arc<AtomicU64>> {
@@ -5361,17 +5374,6 @@ fn is_orphan_suspect(
 /// and with its deferred `restore_live_completed` repair already run.
 fn partition_reconcile_ready(recovering: bool, repair_pending: bool) -> bool {
     !recovering && !repair_pending
-}
-
-/// `candidates` scoped to the partitions the sweep collected (#3723).
-fn scope_orphan_candidates(
-    candidates: Vec<Key>,
-    collected: &std::collections::BTreeSet<u64>,
-) -> Vec<Key> {
-    candidates
-        .into_iter()
-        .filter(|k| orphan_candidate_in_collected(*k, collected))
-        .collect()
 }
 
 /// How long a pause request waits for the exporter's acknowledgement (#3448).
@@ -25385,7 +25387,9 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let remote_candidates: Vec<Vec<Key>> =
+        // They also mark the index's adoptions so far (#5179): a snapshot adopted
+        // after this point can make a key live again, and bars the retirement.
+        let remote_candidates: Vec<remote_sink::RetireCandidates> =
             remote_indexes.iter().map(|(i, _)| i.candidates()).collect();
         // Resident keys only matter to a remote index: skip collecting them
         // (a full B-tree per sweep, on each engine actor) in sqlite/tee mode.
@@ -25400,6 +25404,17 @@ impl ServerImpl {
         let mut sqlite_candidates = self
             .store
             .orphan_suspects(&|k| is_orphan_suspect(k, &live, &collected));
+        #[cfg(test)]
+        {
+            let hook = self
+                .after_orphan_scan_for_test
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook.await;
+            }
+        }
         // #3106: a suspect may be a row a concurrent snapshot adoption inserted
         // after that live set (a new running instance), so suspects are judged
         // only by a live set captured AFTER them. No suspect, no second capture.
@@ -25410,10 +25425,6 @@ impl ServerImpl {
         // whose terminal event the gate still holds is not an orphan.
         self.store.exclude_held_suffix(&mut collected);
         sqlite_candidates.retain(|k| orphan_candidate_in_collected(k, &collected));
-        let remote_candidates: Vec<Vec<Key>> = remote_candidates
-            .into_iter()
-            .map(|c| scope_orphan_candidates(c, &collected))
-            .collect();
         // Read each exporter queue AFTER `resident`: an empty queue then proves
         // every terminal enqueued before (incl. ones whose shell a snapshot
         // adoption evicted) has been applied to the index.
