@@ -13,6 +13,7 @@ use nanobpmn_engine_core::ExportingPhase;
 
 use super::rf3_harness::{applied_barrier, await_agreed_leaders, leader_view, shutdown};
 use super::*;
+use crate::rest::next_exporting_revision;
 
 async fn boot(
     node2: Node2Binary,
