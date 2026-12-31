@@ -544,6 +544,9 @@ struct ShardTopology {
 pub struct ExportSignals {
     held: std::sync::atomic::AtomicBool,
     paused_ack: std::sync::atomic::AtomicU64,
+    /// Held while the orphan sweep retires rows of the shard and counts them,
+    /// so no pause is acknowledged in between (#4988 review).
+    retiring: std::sync::Mutex<()>,
 }
 
 impl ExportSignals {
@@ -563,8 +566,18 @@ impl ExportSignals {
         self.paused_ack.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Acknowledges hard-pause `revision` as in effect (monotonic).
+    /// Admits the retirement of orphaned rows, unless a held suffix is
+    /// pending. A pause that comes later is acknowledged only once the guard is
+    /// dropped: the gate sets the held signal before it acknowledges.
+    pub fn admit_retirement(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let guard = self.retiring.lock().unwrap_or_else(|e| e.into_inner());
+        (!self.held_suffix_pending()).then_some(guard)
+    }
+
+    /// Acknowledges hard-pause `revision` as in effect (monotonic), after a
+    /// retirement already admitted has ended.
     pub fn ack_paused(&self, revision: u64) {
+        let _none_retiring = self.retiring.lock().unwrap_or_else(|e| e.into_inner());
         self.paused_ack
             .fetch_max(revision, std::sync::atomic::Ordering::AcqRel);
     }
@@ -2969,24 +2982,29 @@ impl ReadModel {
         // Each shard reconciles only the candidates it captured itself, so a
         // shard never runs UPDATEs for keys another shard owns (2·O, not 2·S·O).
         let scanned = candidates.per_shard.iter();
-        scanned
-            .map(|(s, keys)| s.reconcile_orphaned_active(keys, live))
-            .sum()
+        scanned.map(|s| s.retire(live, None, |_| ())).sum()
     }
 
     /// [`Self::reconcile_orphaned_active`], but the absence-strike settlement
     /// of previously sweep-retired rows is limited to keys of the `collected`
     /// partitions (#3723): an uncollected partition contributes nothing to
-    /// `live`, so its still-running rows must not accumulate strikes.
+    /// `live`, so its still-running rows must not accumulate strikes. Only the
+    /// shards that serve a `collected` partition now are visited, so a removed
+    /// one is never waited for. `count` gets each shard's number as soon as its
+    /// rows are retired, not after the wait for the next shard (#4988 review).
     pub fn reconcile_orphaned_active_scoped(
         &self,
         candidates: &OrphanCandidates,
         live: &std::collections::BTreeSet<Key>,
         collected: &std::collections::BTreeSet<u64>,
+        count: &dyn Fn(usize),
     ) -> usize {
-        let scanned = candidates.per_shard.iter();
-        scanned
-            .map(|(s, keys)| s.reconcile_orphaned_active_scoped(keys, live, Some(collected)))
+        let serving = collected
+            .iter()
+            .filter_map(|p| self.shard_for_partition(*p));
+        serving
+            .filter_map(|shard| candidates.of_shard(&shard))
+            .map(|scanned| scanned.retire(live, Some(collected), count))
             .sum()
     }
 
@@ -3040,27 +3058,31 @@ impl ReadModel {
     /// [`Self::reconcile_orphaned_active_scoped`], read in bounded pages
     /// (#4311). Capture BEFORE the live set that decides the retire (#3106).
     pub fn orphan_suspects(&self, suspect: &dyn Fn(Key) -> bool) -> OrphanCandidates {
-        OrphanCandidates {
-            per_shard: self
-                .topo()
-                .shards
-                .iter()
-                .map(|s| (Arc::clone(s), s.active_instance_keys_where(suspect)))
-                .collect(),
-        }
+        self.scan_shards(|s| s.active_instance_keys_where(suspect))
     }
 
     /// Every shard's `Active` row keys, grouped by owning shard: the
     /// unfiltered [`Self::orphan_suspects`].
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn active_instance_candidates(&self) -> OrphanCandidates {
+        self.scan_shards(ReadStore::active_instance_candidates)
+    }
+
+    /// Reads candidates from every shard with `read`.
+    fn scan_shards(&self, read: impl Fn(&ReadStore) -> Vec<Key>) -> OrphanCandidates {
+        let topo = self.topo();
+        let scan = |(p, &slot): (&u64, &usize)| {
+            let shard = Arc::clone(topo.shards.get(slot)?);
+            Some(ScannedShard {
+                signals: Arc::clone(topo.export_signals.get(p)?),
+                // Before the rows are read: a later reseed must show.
+                projections: shard.engine_state_projections(),
+                keys: read(&shard),
+                shard,
+            })
+        };
         OrphanCandidates {
-            per_shard: self
-                .topo()
-                .shards
-                .iter()
-                .map(|s| (Arc::clone(s), s.active_instance_candidates()))
-                .collect(),
+            per_shard: topo.slot_by_partition.iter().filter_map(scan).collect(),
         }
     }
 
@@ -3114,20 +3136,59 @@ impl ReadModel {
     }
 }
 
-/// Orphan-retire candidates captured by [`ReadModel::active_instance_candidates`],
-/// each group kept with the shard it was read from. A key is a suspect only in
-/// that shard: the model may swap a partition's shard before the retirement
-/// runs, and the same key may be a running instance in the successor (#4988
-/// review).
+/// Orphan-retire candidates captured by [`ReadModel::orphan_suspects`], each
+/// group kept with the shard it was read from. A key is a suspect only in that
+/// shard: the model may swap a partition's shard before the retirement runs,
+/// and the same key may be a running instance in the successor (#4988 review).
 #[derive(Clone, Default)]
 pub struct OrphanCandidates {
-    per_shard: Vec<(Arc<ReadStore>, Vec<Key>)>,
+    per_shard: Vec<ScannedShard>,
+}
+
+/// One shard's candidates, with what must still hold when they are retired:
+/// the wait for the shard may take minutes (#4988 review).
+#[derive(Clone)]
+pub struct ScannedShard {
+    shard: Arc<ReadStore>,
+    signals: Arc<ExportSignals>,
+    /// [`ReadStore::engine_state_projections`] before the candidates were read.
+    projections: u64,
+    keys: Vec<Key>,
+}
+
+impl ScannedShard {
+    /// Retires the candidates absent from `live` and passes their number to
+    /// `count`; returns it. Retires nothing if, when the shard is free at last,
+    /// it has a held suffix pending or was reconciled with an adopted snapshot
+    /// since the candidates were read: `live` no longer judges its rows then. A
+    /// hard pause is acknowledged only after `count` returned.
+    pub fn retire(
+        &self,
+        live: &std::collections::BTreeSet<Key>,
+        scope: Option<&std::collections::BTreeSet<u64>>,
+        count: impl FnOnce(usize),
+    ) -> usize {
+        let admit = || {
+            let unpaused = self.signals.admit_retirement()?;
+            (self.shard.engine_state_projections() == self.projections).then_some(unpaused)
+        };
+        let retired = self
+            .shard
+            .reconcile_orphaned_active_if(&self.keys, live, scope, admit);
+        let Some((n, _unpaused)) = retired else {
+            return 0;
+        };
+        if n > 0 {
+            count(n);
+        }
+        n
+    }
 }
 
 impl OrphanCandidates {
     /// Total captured candidates across all shards.
     pub fn len(&self) -> usize {
-        self.per_shard.iter().map(|(_, keys)| keys.len()).sum()
+        self.per_shard.iter().map(|s| s.keys.len()).sum()
     }
 
     /// Whether no candidate was captured.
@@ -3137,18 +3198,16 @@ impl OrphanCandidates {
 
     /// The candidates read from `shard`, or `None` when it was not scanned (it
     /// replaced the scanned one since): nothing is known about its rows.
-    pub fn of_shard(&self, shard: &Arc<ReadStore>) -> Option<&[Key]> {
-        let mut scanned = self.per_shard.iter();
-        let (_, keys) = scanned.find(|(s, _)| Arc::ptr_eq(s, shard))?;
-        Some(keys)
+    pub fn of_shard(&self, shard: &Arc<ReadStore>) -> Option<&ScannedShard> {
+        self.per_shard.iter().find(|s| Arc::ptr_eq(&s.shard, shard))
     }
 
     /// Keeps only the candidates `keep` accepts (#3723): the orphan sweep
     /// drops every key whose partition's live set it could not collect, so an
     /// unavailable partition can never make its running instances look orphaned.
     pub fn retain(&mut self, keep: impl Fn(Key) -> bool) {
-        for (_, keys) in &mut self.per_shard {
-            keys.retain(|k| keep(*k));
+        for scanned in &mut self.per_shard {
+            scanned.keys.retain(|k| keep(*k));
         }
     }
 }
@@ -4018,7 +4077,7 @@ mod tests {
         s1.export(&[&created(20)]).unwrap();
         let model = ReadModel::from_shards(vec![(0, s0), (1, s1)]);
         let candidates = model.active_instance_candidates();
-        let keys = candidates.per_shard.iter().map(|(_, keys)| keys.as_slice());
+        let keys = candidates.per_shard.iter().map(|s| s.keys.as_slice());
         assert_eq!(keys.collect::<Vec<_>>(), [&[10, 11][..], &[20]]);
         assert_eq!(candidates.len(), 3);
         let live = std::collections::BTreeSet::from([11]);
@@ -4060,7 +4119,7 @@ mod tests {
         assert_eq!(model.restore_live_completed(&live), 1);
         assert_eq!(model.active_instance_count(), 1);
         let active = model.active_instance_candidates();
-        let keys = active.per_shard.iter().map(|(_, keys)| keys.as_slice());
+        let keys = active.per_shard.iter().map(|s| s.keys.as_slice());
         assert_eq!(keys.collect::<Vec<_>>(), [&[][..], &[p1]]);
     }
 

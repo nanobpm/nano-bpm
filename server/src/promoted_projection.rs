@@ -365,23 +365,27 @@ impl ServerImpl {
         current.then(|| serde_json::to_value(result).ok()).flatten()
     }
 
-    /// Retires the orphaned candidates of the collected partitions; returns
-    /// (promoted, static) counts, the static ones for the caller's gauge rule.
+    /// Retires the orphaned candidates of the collected partitions and takes
+    /// them off the in-flight gauge, shard by shard; returns how many. Blocks
+    /// while a projection holds a shard: call it on the blocking pool.
+    ///
+    /// The wait for a shard may be long, so everything the sweep decided
+    /// before it is checked again once the shard is free
+    /// ([`readstore::ScannedShard::retire`], #4988 review).
     ///
     /// A promoted partition's rows are retired in the shard captured together
-    /// with its gauge fence, and counted through that fence (#3732 review).
-    /// The wait for the shard may be long, and the projection may be replaced
-    /// or removed meanwhile: its fence then drops the update, so the
-    /// successor's share is never reduced by rows it did not count (#4988
-    /// review). A promoted partition without a live projection, or whose
+    /// with its gauge fence, and counted through that fence (#3732 review): if
+    /// the projection is replaced or removed meanwhile, the fence drops the
+    /// update, so the successor's share is never reduced by rows it did not
+    /// count. A promoted partition without a live projection, or whose
     /// projection is not the one the candidates were read from, is left for a
     /// later sweep: `live` says nothing about the rows of a later backfill.
-    pub(crate) fn reconcile_orphans_split(
+    pub(crate) fn retire_orphans(
         &self,
         mut candidates: readstore::OrphanCandidates,
         live: &std::collections::BTreeSet<Key>,
         collected: &std::collections::BTreeSet<u64>,
-    ) -> (usize, usize) {
+    ) -> usize {
         let (static_scope, promoted_scope): (std::collections::BTreeSet<u64>, _) = collected
             .iter()
             .partition(|&&p| self.engine.local_for_partition(p).is_some());
@@ -390,23 +394,26 @@ impl ServerImpl {
             let Some(projection) = self.promoted.live(p) else {
                 continue;
             };
-            let Some(suspects) = candidates.of_shard(&projection.shard) else {
+            let Some(scanned) = candidates.of_shard(&projection.shard) else {
                 continue;
             };
             let scope = std::collections::BTreeSet::from([p]);
-            let shard = &projection.shard;
-            let n = shard.reconcile_orphaned_active_scoped(suspects, live, Some(&scope));
-            projection.gauge.apply(&self.inflight, -to_delta(n));
+            let count = |n| projection.gauge.apply(&self.inflight, -to_delta(n));
+            let n = scanned.retire(live, Some(&scope), count);
             promoted_reconciled = promoted_reconciled.saturating_add(n);
         }
         candidates.retain(|k| orphan_candidate_in_collected(k, &static_scope));
-        let static_reconciled = if static_scope.is_empty() {
-            0
-        } else {
-            self.store
-                .reconcile_orphaned_active_scoped(&candidates, live, &static_scope)
+        let count = |n| {
+            let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
+            crate::inflight_saturating_add_signed(
+                &self.inflight,
+                crate::reconcile_inflight_delta(adjusts, n),
+            );
         };
-        (promoted_reconciled, static_reconciled)
+        let static_reconciled =
+            self.store
+                .reconcile_orphaned_active_scoped(&candidates, live, &static_scope, &count);
+        promoted_reconciled.saturating_add(static_reconciled)
     }
 
     /// Whether by-key reads of partition `p` are served by this node's
@@ -499,6 +506,10 @@ impl PromotedProjections {
 pub(crate) struct PromotedGauge {
     /// (retired, net contribution), updated together under the lock.
     state: std::sync::Mutex<(bool, i64)>,
+    /// Run once, right after an update moved the gauge and before the fence
+    /// records it.
+    #[cfg(test)]
+    before_record: std::sync::Mutex<Option<crate::TestHook>>,
 }
 
 impl PromotedGauge {
@@ -511,6 +522,10 @@ impl PromotedGauge {
         // Record what this update moved (saturation at zero moves less), so a
         // retirement never releases more than this projection added.
         let moved = crate::inflight_saturating_add_signed(inflight, delta);
+        #[cfg(test)]
+        if let Some(hook) = self.before_record.lock().ok().and_then(|mut h| h.take()) {
+            hook();
+        }
         st.1 = st.1.saturating_add(moved);
     }
 
@@ -788,27 +803,22 @@ mod tests {
         assert_eq!(g.load(Ordering::Acquire), 1);
     }
 
-    /// #4988 review: a fence records what its own update moved, not what other
-    /// writers moved meanwhile, so retiring it releases no share but its own.
+    /// #4988 review: a fence records what its own update moved, not what
+    /// another projection moved between that update and the record, so retiring
+    /// it releases no share but its own.
     #[test]
     fn concurrent_projections_release_only_their_own_share() {
-        const OTHERS: usize = 1_000_000;
-        let g = AtomicUsize::new(OTHERS);
-        let start = std::sync::Barrier::new(4);
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(|| {
-                    let p = PromotedGauge::default();
-                    start.wait();
-                    for _ in 0..50_000 {
-                        p.apply(&g, 2);
-                        p.apply(&g, -1);
-                    }
-                    p.retire(&g);
-                });
-            }
-        });
-        assert_eq!(g.load(Ordering::Acquire), OTHERS);
+        let g = Arc::new(AtomicUsize::new(0));
+        let (one, other) = (PromotedGauge::default(), Arc::new(PromotedGauge::default()));
+        one.apply(&g, 3);
+        let (gauge, writer) = (Arc::clone(&g), Arc::clone(&other));
+        *one.before_record.lock().unwrap() = Some(Box::new(move || writer.apply(&gauge, 2)));
+        one.apply(&g, -1);
+        assert_eq!(g.load(Ordering::Acquire), 4, "both updates landed");
+        one.retire(&g);
+        assert_eq!(g.load(Ordering::Acquire), 2, "the other share is intact");
+        other.retire(&g);
+        assert_eq!(g.load(Ordering::Acquire), 0);
     }
 
     /// The gauge reports what a saturated update moved.
@@ -839,10 +849,8 @@ mod tests {
         server
     }
 
-    /// A projection of `P` holding `key` as its one Active instance, counted.
-    fn projection_of(server: &crate::ServerImpl, key: u64) -> LiveProjection {
-        let shard = Arc::new(ReadStore::open(None).unwrap());
-        let created = Event::ProcessInstanceCreated {
+    fn created(key: u64) -> Event {
+        Event::ProcessInstanceCreated {
             instance_key: key,
             process_id: "p".to_string(),
             variables: std::collections::BTreeMap::new(),
@@ -853,8 +861,13 @@ mod tests {
             version: 0,
             parent_process_instance_key: None,
             parent_element_instance_key: None,
-        };
-        shard.export(&[&created]).unwrap();
+        }
+    }
+
+    /// A projection of `P` holding `key` as its one Active instance, counted.
+    fn projection_of(server: &crate::ServerImpl, key: u64) -> LiveProjection {
+        let shard = Arc::new(ReadStore::open(None).unwrap());
+        shard.export(&[&created(key)]).unwrap();
         let gauge = Arc::new(PromotedGauge::default());
         gauge.apply(&server.inflight, 1);
         LiveProjection { shard, gauge }
@@ -935,6 +948,142 @@ mod tests {
         let retired = server.retire_orphans(candidates, &BTreeSet::new(), &BTreeSet::from([P]));
         assert_eq!(retired, 1);
         assert_eq!(server.inflight.load(Ordering::Acquire), before);
+    }
+
+    /// Runs `meanwhile` while the retirement of `key`, the one Active row of the
+    /// static partition 0, waits for its shard; returns how many rows the
+    /// retirement took.
+    fn retire_while(server: &crate::ServerImpl, key: u64, meanwhile: impl FnOnce()) -> usize {
+        let shard = server.store.shard_for_partition(0).unwrap();
+        let candidates = server.store.orphan_suspects(&|k| k == key);
+        assert_eq!(candidates.len(), 1);
+        std::thread::scope(|s| {
+            let write = shard.hold_write_lock();
+            let sweep = s.spawn(|| {
+                server.retire_orphans(candidates, &BTreeSet::new(), &BTreeSet::from([0]))
+            });
+            let started = std::time::Instant::now();
+            while shard.lock_waiters() == 0 && started.elapsed().as_secs() < 30 {
+                std::thread::yield_now();
+            }
+            let waited = shard.lock_waiters() > 0;
+            meanwhile();
+            drop(write);
+            let retired = sweep.join().unwrap();
+            assert!(waited, "the sweep never waited for the shard");
+            retired
+        })
+    }
+
+    fn counted_static_row(server: &crate::ServerImpl) -> u64 {
+        let key = nanobpmn_engine_core::compose_key(0, 1);
+        let shard = server.store.shard_for_partition(0).unwrap();
+        shard.export(&[&created(key)]).unwrap();
+        server.inflight.fetch_add(1, Ordering::AcqRel);
+        key
+    }
+
+    /// #4988 review: a hard pause that begins while the retirement waits for
+    /// its shard: the rows may lag behind events the gate now holds.
+    #[test]
+    fn a_retirement_a_hard_pause_overtakes_changes_nothing() {
+        let server = server_without_p();
+        let key = counted_static_row(&server);
+        let before = server.inflight.load(Ordering::Acquire);
+        let signals = server.store.export_signals(0).unwrap();
+        let retired = retire_while(&server, key, || {
+            signals.set_held_suffix_pending(true);
+            signals.ack_paused(1);
+        });
+        assert_eq!(retired, 0);
+        assert_eq!(server.store.active_instance_count(), 1);
+        assert_eq!(server.inflight.load(Ordering::Acquire), before);
+
+        signals.set_held_suffix_pending(false);
+        assert_eq!(retire_while(&server, key, || ()), 1);
+        assert_eq!(server.inflight.load(Ordering::Acquire), before - 1);
+    }
+
+    /// #4988 review: a hard pause is acknowledged only after the rows an
+    /// admitted retirement took are off the gauge.
+    #[test]
+    fn a_pause_is_acknowledged_after_an_admitted_retirement() {
+        let server = server_without_p();
+        let key = counted_static_row(&server);
+        let shard = server.store.shard_for_partition(0).unwrap();
+        let signals = server.store.export_signals(0).unwrap();
+        let candidates = server.store.orphan_suspects(&|k| k == key);
+        let mut acked_while_counting = None;
+        std::thread::scope(|s| {
+            let scanned = candidates.of_shard(&shard).unwrap();
+            let retired = scanned.retire(&BTreeSet::new(), None, |_| {
+                s.spawn(|| signals.ack_paused(1));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                acked_while_counting = Some(signals.paused_ack());
+            });
+            assert_eq!(retired, 1);
+        });
+        assert_eq!(acked_while_counting, Some(0));
+        assert_eq!(signals.paused_ack(), 1);
+    }
+
+    /// #4988 review: a snapshot the shard is reconciled with between the read
+    /// of the suspects and their retirement may hold one of them as running, so
+    /// a live set older than it retires nothing.
+    #[test]
+    fn a_retirement_a_reseed_overtakes_changes_nothing() {
+        let server = server_without_p();
+        let key = counted_static_row(&server);
+        let before = server.inflight.load(Ordering::Acquire);
+        let candidates = server.store.orphan_suspects(&|k| k == key);
+        let shard = server.store.shard_for_partition(0).unwrap();
+        shard
+            .reconcile_from_engine_state(&nanobpmn_engine_core::State::default())
+            .unwrap();
+        let scope = BTreeSet::from([0]);
+        assert_eq!(
+            server.retire_orphans(candidates, &BTreeSet::new(), &scope),
+            0
+        );
+        assert_eq!(server.store.active_instance_count(), 1);
+        assert_eq!(server.inflight.load(Ordering::Acquire), before);
+
+        // The next sweep reads its suspects after the reseed.
+        assert_eq!(retire_while(&server, key, || ()), 1);
+        assert_eq!(server.inflight.load(Ordering::Acquire), before - 1);
+    }
+
+    /// #4988 review: a promoted shard removed after it was scanned may still be
+    /// busy. The retirement of the static rows does not wait for it.
+    #[test]
+    fn a_removed_shard_does_not_hold_up_the_static_rows() {
+        let server = server_without_p();
+        let key = counted_static_row(&server);
+        let before = server.inflight.load(Ordering::Acquire);
+        let removed = projection_of(&server, nanobpmn_engine_core::compose_key(P, 1));
+        assert!(server.store.add_shard(P, Arc::clone(&removed.shard)));
+        let candidates = server.store.orphan_suspects(&|_| true);
+        assert_eq!(candidates.len(), 2);
+        assert!(server.store.remove_shard(P).is_some());
+        removed.gauge.retire(&server.inflight);
+
+        std::thread::scope(|s| {
+            let busy = removed.shard.hold_write_lock();
+            let (done, retired) = std::sync::mpsc::channel();
+            let server = &server;
+            s.spawn(move || {
+                let scope = BTreeSet::from([0, P]);
+                done.send(server.retire_orphans(candidates, &BTreeSet::new(), &scope))
+            });
+            let retired = retired.recv_timeout(std::time::Duration::from_secs(30));
+            drop(busy);
+            assert_eq!(retired, Ok(1), "it waited for the removed shard");
+        });
+        assert_eq!(
+            server.store.process_instance(key).map(|r| r.state),
+            Some(crate::ProcessInstanceState::Completed)
+        );
+        assert_eq!(server.inflight.load(Ordering::Acquire), before - 1);
     }
 
     /// A static exporter (no fence) updates the gauge directly.

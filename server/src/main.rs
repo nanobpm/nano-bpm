@@ -2908,8 +2908,13 @@ impl ServerImpl {
         let recovered_pending_opens =
             boot_pending_subscription_opens(&journals, topology.num_partitions, raft_enabled());
         let recovered_gate_guard = publication_gate.register(&recovered_pending_opens);
-        let reconciled =
-            store.reconcile_orphaned_active_scoped(&reconcile_candidates, &live_keys, &collected);
+        // The gauge is seeded from the reconciled rows below.
+        let reconciled = store.reconcile_orphaned_active_scoped(
+            &reconcile_candidates,
+            &live_keys,
+            &collected,
+            &|_| (),
+        );
         if reconciled > 0 {
             tracing::info!(
                 reconciled,
@@ -27707,29 +27712,6 @@ impl ServerImpl {
                 reconciled,
                 live = live_count,
                 "read-model reconcile: retired orphaned Active rows (runtime sweep)"
-            );
-        }
-        reconciled
-    }
-
-    /// Retires the orphans among `candidates` and takes them off the in-flight
-    /// gauge; returns how many.
-    fn retire_orphans(
-        &self,
-        candidates: readstore::OrphanCandidates,
-        live: &std::collections::BTreeSet<Key>,
-        collected: &std::collections::BTreeSet<u64>,
-    ) -> usize {
-        let (promoted_reconciled, static_reconciled) =
-            self.reconcile_orphans_split(candidates, live, collected);
-        let reconciled = promoted_reconciled.saturating_add(static_reconciled);
-        if reconciled > 0 {
-            let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
-            inflight_saturating_add_signed(
-                &self.inflight,
-                // Promoted retirements already went through their gauge
-                // fences in `reconcile_orphans_split` (#3732 review).
-                reconcile_inflight_delta(adjusts, static_reconciled),
             );
         }
         reconciled

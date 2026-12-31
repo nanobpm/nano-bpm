@@ -54,6 +54,7 @@ fn wrongly_retire(server: &ServerImpl, key: Key) {
         &candidates,
         &std::collections::BTreeSet::new(),
         &scope,
+        &|_| (),
     );
     assert_eq!(n, 1, "the running instance is wrongly retired");
     assert_eq!(state(server, key), Some(S::Completed));
