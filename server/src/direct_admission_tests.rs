@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
 use crate::clustered_startup_tests::{serve_router, versioned_cluster_request};
+use crate::remote_snapshot_install_tests::projected;
 
 /// Parks `engine`'s actor until the returned sender is used or dropped.
 fn stall(engine: &DeepthiHandle) -> mpsc::Sender<()> {
@@ -292,12 +293,11 @@ async fn a_stalled_owner_sheds_every_forwarded_frame_but_the_internal_one() {
     drop(release);
     let internal = internal.await.expect("the owner answers");
     assert!((200..300).contains(&internal.status), "{internal:?}");
-    let states = engine
-        .with(move |j| {
-            [internal_key, client_key, older_key]
-                .map(|key| j.state().instances.get(&key).map(|i| i.state))
-        })
-        .await;
+    // The exporter evicts an ended instance from hot state once it is projected,
+    // so read the states from the projection, behind a fence.
+    projected(&engine).await;
+    let states = [internal_key, client_key, older_key]
+        .map(|key| owner.store.process_instance(key).map(|row| row.state));
     assert_eq!(
         states,
         [
