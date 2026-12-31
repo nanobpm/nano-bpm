@@ -796,9 +796,9 @@ impl ServerImpl {
                     Ok(result)
                 }
                 Ok(Some(Err(e))) => {
-                    // A too-broad request is not a failure: the in-memory
-                    // pipeline answers and observes it.
-                    if !matches!(e, AgentLayerError::TooBroad) {
+                    // Not a failure where the in-memory pipeline answers and
+                    // observes the request.
+                    if !e.falls_back(self.store.is_split()) {
                         observe_layer_failure(started);
                     }
                     Err(e)
@@ -817,9 +817,20 @@ impl ServerImpl {
                     ));
                 }
                 Err(AgentLayerError::Store) => return Err(()),
-                // Too many associated agents to bind: the in-memory
-                // pipeline below answers it (#4422).
-                Err(AgentLayerError::TooBroad) => {}
+                Err(e @ AgentLayerError::OverBudget(budget))
+                    if !e.falls_back(self.store.is_split()) =>
+                {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                        crate::ProblemKind::InvalidArgument,
+                        format!(
+                            "this page reads too much of the history: a request may read at most \
+                             {budget} agent instances. Use a smaller limit or a narrower filter"
+                        ),
+                    )));
+                }
+                // More than the layer's bounds allow: the in-memory
+                // pipeline below answers it (#4422, #4476).
+                Err(AgentLayerError::TooBroad | AgentLayerError::OverBudget(_)) => {}
             }
         }
         // Per-route metrics + slow-query WARN for the fallback pipeline
@@ -961,12 +972,40 @@ pub(crate) struct AgentLayerPlan {
     sort_keys: Vec<nanobpmn_search::query::SortKey>,
 }
 
+#[derive(Debug)]
 pub(crate) enum AgentLayerError {
     InvalidCursor(nanobpmn_search::query::InvalidCursor),
     Store,
     /// The `elementInstanceKeys` filter matches more agents than one search
     /// binds: the in-memory pipeline answers it (#4422).
     TooBroad,
+    /// The page needs more work than its row and step budget, of this many
+    /// rows, pays for (a wide date range sorted by another field, #4476). The
+    /// in-memory pipeline answers it, but not over split stores: it would read
+    /// what their allowance refused (ADR 0075, Q4).
+    OverBudget(usize),
+}
+
+impl AgentLayerError {
+    /// Whether the in-memory pipeline answers the request instead. `split`:
+    /// the stores are split.
+    fn falls_back(&self, split: bool) -> bool {
+        match self {
+            Self::TooBroad => true,
+            Self::OverBudget(_) => !split,
+            Self::InvalidCursor(_) | Self::Store => false,
+        }
+    }
+}
+
+impl From<nanobpmn_read_model::query::ReadModelError> for AgentLayerError {
+    fn from(e: nanobpmn_read_model::query::ReadModelError) -> Self {
+        use nanobpmn_read_model::query::ReadModelError;
+        match e {
+            ReadModelError::RowBudgetExceeded { budget } => Self::OverBudget(budget),
+            _ => Self::Store,
+        }
+    }
 }
 
 /// Filter fields the layer pushes down, with their REST JSON names.
@@ -981,7 +1020,33 @@ const AGENT_LAYER_FIELDS: &[&str] = &[
     "tenantId",
     "elementId",
     "elementInstanceKeys",
+    "creationDate",
+    "lastUpdatedDate",
+    "completionDate",
 ];
+
+/// Pushes the date filters (#4476) as the matcher decides them, or `None`
+/// for a `$neq`: no index seeks it, so like every other `$neq` it stays on
+/// the in-memory pipeline.
+fn push_agent_dates(
+    f: &models::AgentInstanceFilter,
+    out: &mut Vec<nanobpmn_read_model::query::Predicate>,
+) -> Option<()> {
+    use super::jobs::{Absent, push_time};
+    for (field, prop, absent) in [
+        ("creationDate", &f.creation_date, Absent::Never),
+        ("lastUpdatedDate", &f.last_updated_date, Absent::Never),
+        ("completionDate", &f.completion_date, Absent::Null),
+    ] {
+        if let Some(models::DateTimeFilterProperty::AdvancedDateTimeFilter(a)) = prop
+            && a.dollar_neq.is_some()
+        {
+            return None;
+        }
+        push_time(out, field, prop.as_ref(), absent);
+    }
+    Some(())
+}
 
 /// The exact values of an equality form (see [`agent_filter_value_is_exact`]):
 /// a bare string, `$eq` or `$in`.
@@ -1038,8 +1103,9 @@ fn agent_filter_value_is_exact(v: &serde_json::Value, key: bool) -> bool {
 }
 
 /// The layer plan for an agent-instance search, or `None` when some part of
-/// the request (a non-equality operator, an unpushed field, a multi-field or
-/// undeclared sort, an offset) needs the in-memory pipeline.
+/// the request (a non-equality operator on a non-date field, a `$neq`, an
+/// unpushed field, a multi-field or undeclared sort, an offset) needs the
+/// in-memory pipeline.
 pub(crate) fn agent_layer_plan(
     body: Option<&models::AgentInstanceSearchQuery>,
 ) -> Option<AgentLayerPlan> {
@@ -1072,6 +1138,10 @@ pub(crate) fn agent_layer_plan(
                         .map(Value::Text)
                         .collect(),
                 ));
+                continue;
+            }
+            if name.ends_with("Date") {
+                // `push_agent_dates` below.
                 continue;
             }
             let key = name.ends_with("Key");
@@ -1130,6 +1200,7 @@ pub(crate) fn agent_layer_plan(
             &p.process_definition_ids,
         )?;
         push_text("tenantId", f.tenant_id.is_some(), &p.tenant_ids)?;
+        push_agent_dates(f, &mut predicates)?;
         // Each pushed value is one SQLite bind parameter; an oversized set
         // would hit the bind-variable limit, so it keeps the in-memory
         // pipeline, as the pre-layer pushdown does (`PUSHDOWN_MAX_IN`).
@@ -1221,15 +1292,16 @@ pub(crate) fn agent_layer_page(
     AgentLayerError,
 > {
     use nanobpmn_read_model::query::Allowance;
-    let counting = Allowance::for_files(plan.limit.saturating_add(2));
-    agent_layer_page_counting(snapshot, plan, counting)
+    let allowance = Allowance::for_files(plan.limit.saturating_add(2));
+    agent_layer_page_within(snapshot, plan, allowance, allowance)
 }
 
-/// [`agent_layer_page`], whose total over split stores (ADR 0075, Q4) is paid
-/// from `counting`, over all shards. When that runs out it is a lower bound.
-fn agent_layer_page_counting(
+/// [`agent_layer_page`], whose page over split stores (ADR 0075, Q4) is paid
+/// from `split` and whose total from `counting`, over all shards. When that runs out it is a lower bound.
+fn agent_layer_page_within(
     snapshot: &readstore::AgentSearchSnapshot<'_, '_>,
     plan: &AgentLayerPlan,
+    mut split: nanobpmn_read_model::query::Allowance,
     mut counting: nanobpmn_read_model::query::Allowance,
 ) -> Result<
     (
@@ -1240,12 +1312,10 @@ fn agent_layer_page_counting(
 > {
     use nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES;
     use nanobpmn_read_model::query::{
-        Allowance, Cursor, PageDirection, QuerySpec, ReadOptions, RowBudget, count_matching_within,
+        Cursor, PageDirection, QuerySpec, ReadOptions, RowBudget, count_matching_within,
         cursor_sort_values, merge_key_pages, select_page, validate,
     };
-    let store_err = |_| AgentLayerError::Store;
     let conns = snapshot.connections().map_err(|_| AgentLayerError::Store)?;
-    let mut split = Allowance::for_files(plan.limit.saturating_add(2));
     let (predicates, association_reads) = agent_element_key_predicates(&conns, plan, &mut split)?;
     let cursor = match plan.cursor {
         None => None,
@@ -1278,7 +1348,7 @@ fn agent_layer_page_counting(
                     &sort,
                     &mut split,
                 )
-                .map_err(store_err)?;
+                .map_err(AgentLayerError::from)?;
             }
             let sort_values = sort_values.ok_or(AgentLayerError::InvalidCursor(
                 nanobpmn_search::query::InvalidCursor { field },
@@ -1299,7 +1369,7 @@ fn agent_layer_page_counting(
         cursor: cursor.map(|c| c.0),
         limit: plan.limit,
     };
-    validate(&AGENT_INSTANCES, &spec).map_err(store_err)?;
+    validate(&AGENT_INSTANCES, &spec).map_err(AgentLayerError::from)?;
     // Every predicate is pushed (no residual), so phase 1 reads at most
     // `limit + 1` index entries per shard.
     let opts = ReadOptions {
@@ -1320,7 +1390,7 @@ fn agent_layer_page_counting(
             |_, _, _| Ok(true),
             |_, keys| Ok(keys.to_vec()),
         )
-        .map_err(store_err)?;
+        .map_err(AgentLayerError::from)?;
         split.charge(&page.1);
         pages.push(page);
     }
@@ -1350,7 +1420,7 @@ fn agent_layer_page_counting(
     let (mut total, mut capped) = (0_u64, false);
     for conn in &conns {
         let (n, over) = count_matching_within(conn, &AGENT_INSTANCES, &predicates, &mut counting)
-            .map_err(store_err)?;
+            .map_err(AgentLayerError::from)?;
         total = total.saturating_add(n);
         capped = over;
         if capped {
@@ -1402,7 +1472,7 @@ fn agent_element_key_predicates(
         let mut found = std::collections::BTreeSet::new();
         for conn in conns {
             let (keys, n) = agents_for_element_keys(conn, set, max, &plan.predicates, split)
-                .map_err(|_| AgentLayerError::Store)?;
+                .map_err(AgentLayerError::from)?;
             read = read.saturating_add(n);
             found.extend(keys.ok_or(AgentLayerError::TooBroad)?);
             if found.len() > max {
@@ -1625,8 +1695,9 @@ mod agent_layer_tests {
                          element_instance_key, element_id, process_instance_key, \
                          root_process_instance_key, process_definition_key, \
                          process_definition_id, tenant_id, status, agent_type, system_prompt, \
-                         creation_date_ms, last_updated_date_ms, element_instance_keys_json) \
-                         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'llm', 'p', ?, ?, ?)",
+                         creation_date_ms, last_updated_date_ms, completion_date_ms, \
+                         element_instance_keys_json) \
+                         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'llm', 'p', ?, ?, ?, ?)",
                         nanobpmn_read_model::query::rusqlite::params![
                             1000 + i * 7,
                             i % 3,
@@ -1639,6 +1710,8 @@ mod agent_layer_tests {
                             STATUSES[(i % 5) as usize],
                             (i * 7) % 11,
                             (i * 5) % 13,
+                            // Every third agent is still running.
+                            (i % 3 != 0).then_some((i * 3) % 17),
                             serde_json::to_string(&element_keys(i)).expect("json")
                         ],
                     )?;
@@ -1704,6 +1777,45 @@ mod agent_layer_tests {
             json!({"elementInstanceKeys": ["700"], "agentInstanceKey": {"$in": ["1000", "1007", "1014"]}}),
             json!({"elementInstanceKeys": ["500"], "status": "IDLE", "elementId": "agent"}),
         ]
+        .into_iter()
+        .chain(date_filters())
+        .collect()
+    }
+
+    /// The date filters (#4476): every pushed form on every date field,
+    /// all-rows and no-rows bounds included, and combined with others.
+    fn date_filters() -> Vec<serde_json::Value> {
+        let at = |ms: i64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+                .expect("timestamp")
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        let mut out = Vec::new();
+        for field in ["creationDate", "lastUpdatedDate", "completionDate"] {
+            for value in [
+                json!(at(6)),
+                json!({"$eq": at(3)}),
+                json!({"$in": [at(2), at(9), at(99)]}),
+                json!({"$in": []}),
+                json!({"$exists": true}),
+                json!({"$exists": false}),
+                json!({"$exists": false, "$gt": at(1)}),
+                json!({"$gte": at(3), "$lt": at(9)}),
+                json!({"$gt": at(8), "$lte": at(4)}),
+                json!({}),
+            ] {
+                out.push(json!({ field: value }));
+            }
+            for op in ["$gt", "$gte", "$lt", "$lte"] {
+                for ms in [-1, 0, 5, 99] {
+                    out.push(json!({ field: {op: at(ms)} }));
+                }
+            }
+        }
+        out.push(json!({"status": "IDLE", "creationDate": {"$gte": at(4)}}));
+        out.push(json!({"creationDate": {"$gt": at(1)}, "completionDate": {"$lt": at(12)}}));
+        out.push(json!({"elementInstanceKeys": ["700"], "lastUpdatedDate": {"$lt": at(7)}}));
+        out
     }
 
     fn sorts() -> Vec<serde_json::Value> {
@@ -1813,31 +1925,16 @@ mod agent_layer_tests {
     /// and is a lower bound when that runs out. One store counts on.
     #[test]
     fn the_total_of_split_shards_is_a_bound_when_its_allowance_runs_out() {
-        use nano_server_storage::split_history::{LogRange, SplitConfig};
         use nanobpmn_engine_core::{Event, compose_key};
         use nanobpmn_read_model::query::Allowance;
         const PER_SHARD: u64 = 4;
+        const PAGING: usize = 1_000;
         let dir =
             std::env::temp_dir().join(format!("nano-4594-agent-total-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let shards = (1..=2_u64).map(|pid| {
-            let store = readstore::ReadStore::open_split(
-                &dir.join(format!("{pid}.db")),
-                SplitConfig {
-                    partition: pid,
-                    batch_units: 1,
-                    segment_instances: 1,
-                    ..SplitConfig::default()
-                },
-                LogRange { floor: 0, end: 0 },
-                0,
-                Box::new(|| Some(u64::MAX)),
-            )
-            .expect("split store");
-            if store.split_rebuilding().expect("state") {
-                store.finish_split_rebuild().expect("rebuild");
-            }
+            let store = split_store(&dir, pid);
             let events: Vec<Event> = (1..=PER_SHARD)
                 .flat_map(|k| split_agent(compose_key(pid, k), compose_key(pid, 100 + k)))
                 .collect();
@@ -1854,7 +1951,12 @@ mod agent_layer_tests {
         let total = |store: &ReadModel, rows| {
             let read = store.with_agent_search_snapshot(|snap| {
                 let counting = Allowance::for_rows(rows);
-                Ok(super::agent_layer_page_counting(snap, &plan, counting))
+                Ok(super::agent_layer_page_within(
+                    snap,
+                    &plan,
+                    Allowance::for_rows(PAGING),
+                    counting,
+                ))
             });
             let Ok(Ok((page, _))) = read else {
                 panic!("layer page failed with {rows} rows");
@@ -1875,6 +1977,79 @@ mod agent_layer_tests {
         assert_eq!(total(&one, 0), exact);
         drop(split);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty split store of partition `pid` in `dir`, ready to serve.
+    fn split_store(dir: &std::path::Path, pid: u64) -> readstore::ReadStore {
+        use nano_server_storage::split_history::{LogRange, SplitConfig};
+        let store = readstore::ReadStore::open_split(
+            &dir.join(format!("{pid}.db")),
+            SplitConfig {
+                partition: pid,
+                batch_units: 1,
+                segment_instances: 1,
+                ..SplitConfig::default()
+            },
+            LogRange { floor: 0, end: 0 },
+            0,
+            Box::new(|| Some(u64::MAX)),
+        )
+        .expect("split store");
+        if store.split_rebuilding().expect("state") {
+            store.finish_split_rebuild().expect("rebuild");
+        }
+        store
+    }
+
+    /// ADR 0075, Q4: over split stores a page that outgrows its allowance is
+    /// refused: the in-memory pipeline would read what the allowance refused.
+    /// One store's page has no such allowance, and falls back (#4476).
+    #[test]
+    fn a_page_over_its_allowance_is_refused_over_split_stores_only() {
+        use nanobpmn_engine_core::{Event, compose_key};
+        use nanobpmn_read_model::query::Allowance;
+        let dir =
+            std::env::temp_dir().join(format!("nano-4594-agent-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let store = split_store(&dir, 1);
+        let events: Vec<Event> = (1..=8)
+            .flat_map(|k| split_agent(compose_key(1, k), compose_key(1, 100 + k)))
+            .collect();
+        store
+            .export(&events.iter().collect::<Vec<_>>())
+            .expect("export");
+        while store.move_completed().expect("move").moved > 0 {}
+        let split = ReadModel::from_shards(vec![(1, Arc::new(store))]);
+        let q = query(
+            &json!({"creationDate": {"$gte": "1970-01-01T00:00:00.001Z"}}),
+            &json!([{"field": "lastUpdatedDate", "order": "ASC"}]),
+            json!({"limit": 5}),
+        );
+        let plan = agent_layer_plan(Some(&q)).expect("layer-eligible query");
+        let page = |rows| {
+            split
+                .with_agent_search_snapshot(|snap| {
+                    let paging = Allowance::for_rows(rows);
+                    let counting = Allowance::for_rows(1_000);
+                    Ok(super::agent_layer_page_within(
+                        snap, &plan, paging, counting,
+                    ))
+                })
+                .expect("snapshot")
+        };
+        let enough = page(1_000).map(|(p, _)| p.rows.len());
+        let over = page(1).map(|(p, _)| p.rows.len());
+        assert!(split.is_split());
+        drop(split);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(enough, Ok(5)), "{enough:?}");
+        let Err(e @ super::AgentLayerError::OverBudget(1)) = over else {
+            panic!("a page over its allowance must fail: {over:?}");
+        };
+        assert!(!e.falls_back(true));
+        assert!(e.falls_back(false));
+        assert!(super::AgentLayerError::TooBroad.falls_back(true));
     }
 
     /// A completed instance with a completed agent.
@@ -1982,7 +2157,8 @@ mod agent_layer_tests {
             json!({"filter": {"elementId": {"$neq": "agent"}}}),
             json!({"filter": {"elementInstanceKeys": [{"$neq": "501"}]}}),
             json!({"filter": {"elementInstanceKeys": ["0501"]}}),
-            json!({"filter": {"creationDate": {"$gt": "2026-01-01T00:00:00Z"}}}),
+            json!({"filter": {"creationDate": {"$neq": "2026-01-01T00:00:00Z"}}}),
+            json!({"filter": {"completionDate": {"$neq": "2026-01-01T00:00:00Z"}}}),
             json!({"filter": {"agentInstanceKey": {"$neq": "1"}}}),
             json!({"filter": {"agentInstanceKey": "007"}}),
             json!({"filter": {"status": "INITIALIZING"}}),
@@ -2100,5 +2276,42 @@ mod agent_layer_tests {
             .with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan)))
             .expect("snapshot");
         assert!(matches!(got, Err(super::AgentLayerError::TooBroad)));
+    }
+
+    /// #4476: a date range that must sort more agents than the step budget
+    /// pays for is answered by the in-memory pipeline, never failed.
+    #[tokio::test]
+    async fn a_wide_date_range_sorted_by_another_field_falls_back() {
+        use crate::apis::agent_instance::SearchAgentInstancesResponse as Resp;
+        let server = ServerImpl {
+            store: Arc::new(ReadModel::from_shards(vec![(1, shard(0..20_000))])),
+            ..Default::default()
+        };
+        for (field, sort) in [
+            ("creationDate", "lastUpdatedDate"),
+            ("lastUpdatedDate", "creationDate"),
+            ("completionDate", "creationDate"),
+        ] {
+            let q = query(
+                &json!({field: {"$gt": "1970-01-01T00:00:00.001Z"}}),
+                &json!([{"field": sort, "order": "ASC"}]),
+                json!({"limit": 50}),
+            );
+            let plan = agent_layer_plan(Some(&q)).expect("layer-eligible query");
+            let got = server
+                .store
+                .with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan)))
+                .expect("snapshot");
+            assert!(
+                matches!(got, Err(super::AgentLayerError::OverBudget(_))),
+                "{field} sorted by {sort} must exceed the layer's budget"
+            );
+            let Ok(Resp::Status200_TheAgentInstanceSearchResult(page)) =
+                server.search_agent_instances_impl(&Some(q)).await
+            else {
+                panic!("{field} sorted by {sort} must be answered");
+            };
+            assert_eq!(page.items.len(), 50, "{field} sorted by {sort}");
+        }
     }
 }

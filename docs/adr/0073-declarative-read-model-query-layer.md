@@ -121,6 +121,11 @@ connection, so one whole-table read, or a prune, stalled every other search unti
   the phase-1 page (both directions) and the count stay flat. Shapes that grow sit on each
   family's `COST_GAPS` allow-list (reason + tracking issue) or `PAIR_COST_RATCHET` count; both are
   ratchets that fail when a shape regresses and when one is fixed but still listed.
+- A `LiteralGuard` marked `sole` (#4218) emits its literal term only when its predicate is the whole
+  filter and the rows are counted or read in key order. It is for the common side of a flag, whose
+  partial index holds nearly every row: without statistics SQLite would otherwise choose it over a
+  selective filter's index. The pair ratchet only counts growing pairs, so it does not see such a
+  swap; `no_retries_left_index_never_displaces_a_selective_one` pins the plans.
 - An nwf-scale CI benchmark pre-registers every search route with a latency budget.
 
 ### 8. engine-wasm parity through `source.rs`

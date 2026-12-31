@@ -168,6 +168,9 @@ https://github.com/nanobpm/nano-bpm/issues/4678.
 - Neither the source nor the standby of a go-live can have the split on. The two
   nodes could not compare their history, so the standby refuses to take over and
   the source keeps serving.
+- The split cannot be on together with `NANOBPMN_READ_MODEL_REPLICAS=voters`: each
+  node moves instances at its own pace, so voters would answer the same search
+  differently. The node refuses to start.
 - There is no way back in place. A build or a configuration without the split
   refuses a read model that has been split, and also refuses to start when only
   its history files or the old terminal archive (`<read model>.incomplete.sqlite`)

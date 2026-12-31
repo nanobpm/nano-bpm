@@ -634,8 +634,8 @@ pub(crate) fn count_matching_stats(
         return capped_count(conn, resource, predicates, u64::MAX, u64::MAX)
             .map(|(n, _, _, stats)| (n, stats));
     }
-    let (source, params, probe) = count_source(conn, resource, predicates, u64::MAX)?;
-    let mut stmt = conn.prepare(&format!("SELECT COUNT(*) FROM {source}"))?;
+    let (sql, params, probe) = count_sql(conn, resource, predicates)?;
+    let mut stmt = conn.prepare(&sql)?;
     let n: i64 = stmt.query_row(rusqlite::params_from_iter(params.iter()), |r| r.get(0))?;
     let mut stats = QueryStats {
         vm_steps: probe.vm_steps,
@@ -643,6 +643,17 @@ pub(crate) fn count_matching_stats(
     };
     stats.add_statement(&stmt, 1);
     Ok((u64::try_from(n).unwrap_or(0), stats))
+}
+
+/// The statement and parameters of [`count_matching`], and what choosing its
+/// plan cost.
+pub(crate) fn count_sql(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<(String, Vec<Value>, negation::Probe), ReadModelError> {
+    let (source, params, probe) = count_source(conn, resource, predicates, u64::MAX)?;
+    Ok((format!("SELECT COUNT(*) FROM {source}"), params, probe))
 }
 
 /// The first `spec.limit` keys the pushed predicates of `spec` admit, for a

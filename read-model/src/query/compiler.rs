@@ -186,11 +186,24 @@ pub struct WhereClauses {
 
 /// Compiles `predicates` into [`WhereClauses`]: the one predicate compiler
 /// behind [`compile`] and the layer's count and membership reads, so they
-/// can never disagree on what a predicate selects.
+/// can never disagree on what a predicate selects. For rows only counted or
+/// read in key order; [`compile`] tells [`ordered_clauses`] its own order.
 pub fn predicate_clauses(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<WhereClauses, ReadModelError> {
+    ordered_clauses(resource, predicates, true)
+}
+
+/// [`predicate_clauses`] of rows read in key order (or only counted) when
+/// `key_ordered`. The order only decides whether a `sole` [`LiteralGuard`]'s
+/// planner term is emitted, never which rows match.
+fn ordered_clauses(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    key_ordered: bool,
+) -> Result<WhereClauses, ReadModelError> {
+    let sole = key_ordered && predicates.len() == 1;
     let mut clauses: Vec<String> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
     let mut residual = Vec::new();
@@ -254,7 +267,7 @@ pub fn predicate_clauses(
         // index on the same predicate is usable (#3978; see `LiteralGuard`).
         if matches!(p.op, Op::Eq | Op::In) {
             for g in resource.guards.iter().filter(|g| g.field == f.name) {
-                if g.implied_by(&p.values) {
+                if g.implied_by(&p.values) && (sole || !g.sole) {
                     clauses.push(g.sql(c));
                 }
             }
@@ -496,11 +509,16 @@ pub(crate) fn compile_driven(
     driver: Option<&Driver>,
 ) -> Result<CompiledQuery, ReadModelError> {
     let key = resource.key_column;
+    let key_ordered = match order_criteria(resource, &spec.sort).as_slice() {
+        [] => true,
+        [s] => resource.field(&s.field).is_some_and(|f| f.column == key),
+        _ => false,
+    };
     let WhereClauses {
         mut clauses,
         mut params,
         residual,
-    } = predicate_clauses(resource, &spec.predicates)?;
+    } = ordered_clauses(resource, &spec.predicates, key_ordered)?;
     let from = drive(resource, driver, &mut clauses, &mut params);
 
     let criteria = sort_fields(resource, spec)?;
@@ -687,11 +705,6 @@ pub(crate) fn compile_driven(
     // whole: that sort's own index gives the page order, which the guards'
     // partial indexes do not, so an arm could sort all its matches. A driven
     // read already has few rows, which each arm would only read again.
-    let key_ordered = match fields.as_slice() {
-        [] => true,
-        [f] => f.column == key,
-        _ => false,
-    };
     let split = if key_ordered && driver.is_none() {
         mixed_split(resource, &spec.predicates)
     } else {
