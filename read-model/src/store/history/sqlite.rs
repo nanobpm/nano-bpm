@@ -23,6 +23,7 @@ use super::{
     Narrow, Ownership, Purge, PurgeReason, Scope, Segment, TableRows, Unit, UnitId, UnsentAnswer,
     codec,
 };
+use crate::query::step_budget::settle;
 use crate::store::{PROCESS_INSTANCE_HISTORY_TABLES, create_fresh_schema, reconcile_to_schema};
 
 /// Free bytes on the volume that holds the files; `None` when unknown.
@@ -281,7 +282,10 @@ impl SqliteHistory {
         }
         let check = || -> rusqlite::Result<(Connection, i64, i64)> {
             let conn = open_existing(&path)?;
-            let found = get(&conn, "split_meta", "segment")?;
+            let found = match get(&conn, "split_meta", SEGMENT)? {
+                0 => get(&conn, "split_meta", SEGMENT_WITH_ROWIDS)?,
+                id => id,
+            };
             let owner = get(&conn, "split_meta", "store_id")?;
             Ok((conn, found, owner))
         };
@@ -332,6 +336,17 @@ impl SqliteHistory {
 
     fn stage(&self, conn: &mut Connection, batch: &Batch) -> rusqlite::Result<()> {
         let tx = conn.transaction()?;
+        // Opening refused a file with older ones, so this holds for all of them.
+        if batch
+            .units
+            .iter()
+            .any(|u| u.rows.iter().any(|t| t.table == codec::CORRELATIONS))
+        {
+            tx.execute(
+                "UPDATE split_meta SET k = ?2 WHERE k = ?1",
+                [SEGMENT, SEGMENT_WITH_ROWIDS],
+            )?;
+        }
         for u in &batch.units {
             let (kind, key, sub) = u.id.parts();
             let current: Option<i64> = tx
@@ -379,6 +394,43 @@ impl SqliteHistory {
     }
 }
 
+/// In `split_meta`: which segment the file is. No segment is 0.
+const SEGMENT: &str = "segment";
+
+/// Takes the place of [`SEGMENT`] with the first correlation, and says that all
+/// correlations of the file kept the rowids they had in the hot store. A build
+/// that would not keep them (v0.31.0) looks only for the other name, so it
+/// cannot open the file and add some of its own.
+const SEGMENT_WITH_ROWIDS: &str = "segment_with_rowids";
+
+/// Refuses a segment whose correlations lost their rowids: an earlier build let
+/// each file count its own. Searches take two rows with one rowid for one, and
+/// nothing says in which order the rows were.
+fn check_correlation_rowids(conn: &Connection, id: u64) -> Result<(), HistoryError> {
+    if get(conn, "split_meta", SEGMENT_WITH_ROWIDS)? != 0 {
+        return Ok(());
+    }
+    let mut found: bool = conn.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM {})", codec::CORRELATIONS),
+        [],
+        |r| r.get(0),
+    )?;
+    let mut replaced = conn.prepare("SELECT body FROM split_units WHERE body IS NOT NULL")?;
+    let mut bodies = replaced.query([])?;
+    while !found && let Some(r) = bodies.next()? {
+        let rows = codec::decode(&r.get::<_, Vec<u8>>(0)?)?;
+        found = rows.iter().any(|t| t.table == codec::CORRELATIONS);
+    }
+    if found {
+        return Err(HistoryError::Blocked(format!(
+            "history file {id} holds message correlations an earlier build wrote without their \
+             order, so searches could miss some. Nothing was deleted. Go back to that build, or \
+             give this history up (see docs/history-retention.md)"
+        )));
+    }
+    Ok(())
+}
+
 /// Deletes the copies of `id` with `lo < seq <= hi`; whether there were any.
 fn delete_copies(conn: &Connection, id: UnitId, lo: i64, hi: i64) -> rusqlite::Result<bool> {
     let (kind, key, sub) = id.parts();
@@ -402,25 +454,37 @@ fn delete_copies(conn: &Connection, id: UnitId, lo: i64, hi: i64) -> rusqlite::R
     Ok(delete("split_units")? > 0)
 }
 
+/// Selects the copies of instance `?1` and of everything that descends from it.
+pub(super) const BELONGS: &str = "instance_key = ?1 OR (kind, key, sub, seq) IN \
+    (SELECT kind, key, sub, seq FROM split_unit_ancestors WHERE ancestor = ?1)";
+
+/// The newest removal version applied to this segment.
+pub(super) fn removed_version(conn: &Connection) -> rusqlite::Result<u64> {
+    get(conn, "split_meta", "removed_version").map(|v| v as u64)
+}
+
 /// Selects the copies that descend from `?1`.
 const DESCENDS: &str = "(kind, key, sub, seq) IN \
                         (SELECT kind, key, sub, seq FROM split_unit_ancestors WHERE ancestor = ?1)";
 
-fn units_where(
+pub(super) fn units_where(
     conn: &Connection,
     filter: &str,
     args: &[i64],
 ) -> rusqlite::Result<Vec<(UnitId, i64)>> {
-    conn.prepare_cached(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT kind, key, sub, seq FROM split_units WHERE {filter}"
-    ))?
-    .query_map(rusqlite::params_from_iter(args), |r| {
-        Ok((
-            UnitId::from_parts(r.get(0)?, r.get(1)?, r.get(2)?),
-            r.get(3)?,
-        ))
-    })?
-    .collect()
+    ))?;
+    let found = stmt
+        .query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                UnitId::from_parts(r.get(0)?, r.get(1)?, r.get(2)?),
+                r.get(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    settle(&stmt)?;
+    Ok(found)
 }
 
 fn create_segment_schema(conn: &Connection) -> Result<(), HistoryError> {
@@ -479,7 +543,7 @@ impl HistoryStore for SqliteHistory {
         // is synced as a whole below, before it gets its name.
         conn.pragma_update(None, "synchronous", "OFF")?;
         create_segment_schema(&conn)?;
-        put(&conn, "split_meta", "segment", id as i64)?;
+        put(&conn, "split_meta", SEGMENT, id as i64)?;
         put(&conn, "split_meta", "store_id", store_id)?;
         put(&conn, "split_meta", "opened_ms", now_ms)?;
         drop(conn);
@@ -700,11 +764,7 @@ impl HistoryStore for SqliteHistory {
             removed |= delete_copies(&tx, p.id, -1, p.upto_seq as i64)?;
         }
         for k in own.tombstones.keys() {
-            let doomed = units_where(
-                &tx,
-                &format!("instance_key = ?1 OR {DESCENDS}"),
-                &[*k as i64],
-            )?;
+            let doomed = units_where(&tx, BELONGS, &[*k as i64])?;
             for (unit, seq) in doomed {
                 removed |= delete_copies(&tx, unit, seq - 1, seq)?;
             }
@@ -740,6 +800,7 @@ impl HistoryStore for SqliteHistory {
     fn describe_segment(&self, id: u64) -> Result<Segment, HistoryError> {
         let bytes = self.segment_bytes(id)?;
         let conn = self.open_segment(id)?;
+        check_correlation_rowids(&conn, id)?;
         // An older build made the file: bring its tables up to this schema.
         reconcile_to_schema(&conn)?;
         let mut s = conn.query_row(
@@ -776,19 +837,23 @@ impl HistoryStore for SqliteHistory {
                 continue;
             }
             let conn = self.open_segment(s.id)?;
-            let pinned = (|| -> rusqlite::Result<i64> {
+            let pinned = (|| -> rusqlite::Result<u64> {
                 conn.pragma_update(None, "query_only", true)?;
                 conn.execute_batch("BEGIN")?;
                 // The first read pins the snapshot.
-                get(&conn, "split_meta", "removed_version")
+                removed_version(&conn)
             })()
             .map_err(|e| self.unreadable(s.id, e))?;
-            if pinned as u64 > own.version {
+            if pinned > own.version {
                 return Err(HistoryError::Stale);
             }
             segments.push(conn);
         }
         Ok(Box::new(SqliteView { segments }))
+    }
+
+    fn open_source(&self, id: u64) -> Result<Connection, HistoryError> {
+        self.open_segment(id)
     }
 
     fn local_files(&self, listed: &[Segment]) -> Vec<(String, PathBuf)> {

@@ -117,7 +117,9 @@ impl ReadStore {
         let config = split.limits();
         // What an earlier pass could not delete still takes space. While that
         // stays so, dropping more would lose history and free nothing.
-        self.sweep_unlisted(split)?;
+        if !self.sweep_unlisted(split)? {
+            return Ok(out);
+        }
         loop {
             if self.split_rebuilding()? {
                 return Ok(out);
@@ -200,6 +202,10 @@ impl ReadStore {
             };
             out.segments += 1;
             out.instances += instances;
+            // Until a running request ends, the file stays and takes space.
+            if !self.sweep_unlisted(split)? {
+                return Ok(out);
+            }
         }
     }
 
@@ -301,7 +307,7 @@ impl ReadStore {
     }
 
     /// Unlists a segment in both records, then deletes its file. A reader that
-    /// started before keeps its open file, or starts over and sees it expired.
+    /// started before keeps the file until it ends.
     /// Returns how many instances expired; `None` when a late change or a
     /// deletion came first and the segment stays.
     fn drop_segment(&self, split: &Split, segment: &Segment) -> Result<Option<u64>, HistoryError> {
@@ -319,6 +325,7 @@ impl ReadStore {
                     "DELETE FROM split_segments WHERE id = ?1",
                     [segment.id as i64],
                 )?;
+                super::ranges::forget(tx, segment.id)?;
                 let version = hot::bump_version(tx)?;
                 for e in &expired {
                     hot::put_expired(tx, "split_expired", &Expired { version, ..*e })?;
@@ -332,8 +339,9 @@ impl ReadStore {
         if !dropped {
             return Ok(None);
         }
-        split.store.drop_segment(segment.id)?;
-        split.step("segment file deleted")?;
+        if self.sweep_unlisted(split)? {
+            split.step("segment file deleted")?;
+        }
         let instances = expired
             .iter()
             .filter(|e| matches!(e.id, UnitId::Instance(_)));

@@ -695,6 +695,7 @@ fn walk_with_change(store: &ReadStore, spec: &QuerySpec, between: impl FnOnce())
     let opts = ReadOptions {
         budget: RowBudget(10_000),
         explain: false,
+        split: None,
     };
     let mut between = Some(between);
     let mut spec = spec.clone();
