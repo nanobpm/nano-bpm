@@ -347,16 +347,8 @@ impl ServerImpl {
                 if !residual {
                     return ei_q::count_capped(conn, &pushed, COUNT_SCAN_CAP);
                 }
-                let q = rq::compile(&ei_q::ELEMENT_INSTANCES, &pushed, None, pushed.limit)?;
-                let mut stmt = conn.prepare(&q.sql)?;
-                let keys: Vec<i64> = stmt
-                    .query_map(rq::rusqlite::params_from_iter(q.params.iter()), |r| {
-                        r.get(0)
-                    })?
-                    .collect::<Result<_, _>>()?;
+                let (keys, stats) = rq::candidate_keys(conn, &ei_q::ELEMENT_INSTANCES, &pushed)?;
                 let scanned = keys.len();
-                let mut stats = rq::QueryStats::default();
-                stats.add_statement(&stmt, scanned);
                 let mut matched = 0u64;
                 for row in ei_q::fetch(conn, &keys[..scanned.min(COUNT_SCAN_CAP)])? {
                     if filter.is_none_or(|f| match_element_instance_filter(&row, f)) {
