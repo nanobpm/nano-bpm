@@ -202,10 +202,9 @@ fn select_page_in_batches<T>(
     // A negated filter or presence floor with few matches is read through
     // them (#4180, #5072), once the ordinary plan has shown on some chunk that
     // it does not find its rows cheaply. The trial and the probes are capped
-    // (an eighth and a quarter of the steps left): when they choose a driver
-    // their steps count against the read's budget; when they find none the
-    // ordinary plan restarts with the steps it had before the trial, so plan
-    // selection never makes a page that fits its budget fail.
+    // (an eighth and a quarter of the steps left) and run at most once. They
+    // come on top of the budget: the chosen plan starts with the steps left
+    // before the trial, so choosing takes nothing from it.
     let mut candidates = negation::candidates(resource, &spec.predicates, Purpose::Page);
     let mut driver = None;
     loop {
@@ -260,14 +259,10 @@ fn select_page_in_batches<T>(
         drop(stmt);
         steps_left = steps_left.saturating_sub(spent.steps);
         if !candidates.is_empty() && spent.exhausted && matches!(&rows, Err(e) if is_interrupt(e)) {
+            steps_left = before_trial;
             let probe;
             (driver, probe) = negation::choose(conn, std::mem::take(&mut candidates), steps_left)?;
             stats.vm_steps = stats.vm_steps.saturating_add(probe.vm_steps);
-            steps_left = if driver.is_some() {
-                steps_left.saturating_sub(probe.budget_steps)
-            } else {
-                before_trial
-            };
             // Report the plan that serves the read, not the abandoned one.
             stats.plan.clear();
             continue;
@@ -515,7 +510,7 @@ pub fn count_matching_capped(
 
 /// [`count_matching_capped`] with an explicit VM step budget, also returning
 /// the steps it spent (in [`STEP_GRANULARITY`](super::step_budget::STEP_GRANULARITY)
-/// units).
+/// units), those of choosing its plan included.
 pub fn count_matching_capped_steps(
     conn: &Connection,
     resource: &ResourceDecl,
@@ -538,7 +533,9 @@ pub fn count_matching_capped_stats(
         .map(|(n, capped, _, stats)| (n, capped, stats))
 }
 
-/// The one capped count: `(count, capped, budget steps spent, stats)`.
+/// The one capped count: `(count, capped, budget steps spent, stats)`. The
+/// count itself may spend all of `steps`; choosing its plan adds at most about
+/// a quarter to that, which the spend reports.
 fn capped_count(
     conn: &Connection,
     resource: &ResourceDecl,
@@ -547,7 +544,6 @@ fn capped_count(
     steps: u64,
 ) -> Result<(u64, bool, u64, QueryStats), ReadModelError> {
     let (source, mut params, probe) = count_source(conn, resource, predicates, steps)?;
-    let steps = steps.saturating_sub(probe.budget_steps);
     let sql = format!("SELECT 1 FROM {source} LIMIT ?");
     params.push(Value::Int(
         i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX),

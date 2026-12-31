@@ -88,11 +88,16 @@ fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
         return None;
     }
     if is_presence_floor(f, predicate) {
+        let [Value::Int(cutoff)] = predicate.values.as_slice() else {
+            return None;
+        };
         let op = if predicate.op == Op::Gt { ">" } else { ">=" };
-        let term = format!("{} {op} ?", operand(f.column));
+        // A literal: the original predicate already binds the cutoff, and a
+        // second binding could pass SQLite's variable limit.
+        let term = format!("{} {op} {cutoff}", operand(f.column));
         return Some(Driver {
             sql: arm(resource, &term),
-            params: predicate.values.clone(),
+            params: Vec::new(),
         });
     }
     if !matches!(predicate.op, Op::Neq | Op::NotIn) {
@@ -303,7 +308,8 @@ pub(crate) fn trial_steps(rows: usize, steps: u64) -> u64 {
 /// The driver for a read that may spend `steps` VM instructions: the one of
 /// `candidates` with the fewest matches, when they are few enough, or `None`
 /// for the ordinary plan. Also returns the steps the probes spent, about a
-/// quarter of `steps` at most.
+/// quarter of `steps` at most. They come on top of `steps`: the caller runs
+/// the chosen plan with all of it, so choosing takes nothing from it.
 pub(crate) fn choose(
     conn: &Connection,
     candidates: Vec<Driver>,
@@ -373,7 +379,7 @@ pub(crate) struct Probe {
 mod tests {
     use super::*;
     use crate::ReadStore;
-    use crate::query::compiler::{Sort, compile};
+    use crate::query::compiler::{Sort, compile, compile_driven};
     use crate::query::field::FieldDecl;
     use crate::query::read::{exact_where, explain};
     use crate::query::resources::FAMILIES;
@@ -383,7 +389,7 @@ mod tests {
     use crate::query::step_budget::steps_for_rows;
     use crate::query::{
         PageDirection, QuerySpec, QueryStats, ReadOptions, RowBudget, candidate_keys,
-        count_matching, count_matching_capped_stats, select_page,
+        count_matching, count_matching_capped_stats, count_matching_capped_steps, select_page,
     };
 
     /// `n` jobs with ascending keys, `(type, state)` picked by `cell`.
@@ -1274,5 +1280,103 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// Choosing a plan never takes from the budget the plan runs in (#5072): a
+    /// count or page whose plan fits its budget is not cut short by the probes,
+    /// whether they find a driver or not.
+    #[test]
+    fn choosing_a_plan_leaves_its_budget_whole() {
+        let int = |f: &str, op, v| Predicate::new(f, op, vec![Value::Int(v)]);
+        // Two floors matching half the rows each and 100 together: no driver.
+        let undriven = vec![int("lastUpdateTime", Op::Gt, 0), int("deadline", Op::Gt, 0)];
+        // A floor of few rows, each costly to test, beside negations that are
+        // probed first and match more: driven.
+        let mut driven = vec![int("creationTime", Op::Gt, 0)];
+        driven.extend((0..5).map(|_| int("lastUpdateTime", Op::Neq, 7)));
+        driven.extend((0..60).map(|_| int("priority", Op::Lte, 1_000)));
+        for (n, p, matches, drives) in [(1_200, undriven, 100, false), (1_000, driven, 900, true)] {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed(c, n, |_| ("a".into(), 4));
+                    c.execute(
+                        "UPDATE jobs SET last_update_ms = key <= ?1 / 2 + 50, \
+                         deadline_ms = key > ?1 / 2 - 50, \
+                         created_at_ms = key > ?1 - 900, priority = 1",
+                        [n],
+                    )?;
+                    // In the budget's own unit; one granule more is a budget
+                    // the statement ends within.
+                    let cost = |sql: &str, params: &[Value]| {
+                        let mut stmt = c.prepare(sql).unwrap();
+                        let ((), spent) = with_step_budget(u64::MAX, || {
+                            let mut rows = stmt.query(rusqlite::params_from_iter(params)).unwrap();
+                            while rows.next().unwrap().is_some() {}
+                        });
+                        spent.steps + STEP_GRANULARITY
+                    };
+                    let (filter, params) = exact_where(&JOBS, &p)?;
+                    let steps = cost(&format!("SELECT 1 FROM jobs{filter}"), &params);
+                    let of = candidates(&JOBS, &p, Purpose::Count);
+                    let (chosen, _) = choose(c, of, steps)?;
+                    assert_eq!(chosen.is_some(), drives);
+                    let (count, capped, _) =
+                        count_matching_capped_steps(c, &JOBS, &p, 10_000, steps)?;
+                    assert_eq!((count, capped), (matches, false), "driven: {drives}");
+
+                    let s = QuerySpec {
+                        predicates: p,
+                        limit: 1_000,
+                        ..QuerySpec::default()
+                    };
+                    let q = compile_driven(&JOBS, &s, None, 1_001, chosen.as_ref())?;
+                    let rows = cost(&q.sql, &q.params).div_ceil(STEPS_PER_ROW);
+                    let opts = ReadOptions {
+                        budget: RowBudget(usize::try_from(rows).unwrap()),
+                        explain: false,
+                    };
+                    let page = select_page(
+                        c,
+                        &JOBS,
+                        &s,
+                        opts,
+                        |_, _, _| Ok(true),
+                        |_, k| Ok(k.to_vec()),
+                    );
+                    let (page, _) = page.unwrap_or_else(|e| panic!("driven: {drives}: {e}"));
+                    assert_eq!(page.items.len() as u64, matches);
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    /// A floor that drives a read binds no value of its own, so a filter at
+    /// SQLite's variable limit stays readable (#5072).
+    #[test]
+    fn a_driving_floor_leaves_the_variable_limit_alone() {
+        // SQLite's default `SQLITE_MAX_VARIABLE_NUMBER`.
+        let max = 32_766;
+        for (field, op, cutoff) in [
+            ("evaluationDate", Op::Gt, 0),
+            ("decisionDefinitionVersion", Op::Gte, 0),
+            ("evaluationDate", Op::Gte, i64::MIN),
+        ] {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    let tenants = (0..max - 1).map(|i| Value::Text(format!("t{i}")));
+                    let p = vec![
+                        Predicate::new(field, op, vec![Value::Int(cutoff)]),
+                        Predicate::new("tenantId", Op::In, tenants.collect()),
+                    ];
+                    let of = candidates(&DECISION_INSTANCES, &p, Purpose::Count);
+                    assert!(choose(c, of, u64::MAX)?.0.is_some());
+                    assert_eq!(count_matching(c, &DECISION_INSTANCES, &p)?, 0);
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 }

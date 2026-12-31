@@ -1014,9 +1014,9 @@ fn capped_count_is_exact_below_the_cap_and_flags_above_it() {
 }
 
 /// #4111: a sparse filter no index seeks (`state != COMPLETED` over a
-/// growing completed history) stays within the count's VM step budget, and a
-/// spent budget reports a lower bound with `capped`. Below the budget the
-/// count is exact.
+/// growing completed history) stays within the count's VM step budget, plus at
+/// most a quarter for choosing its plan (#5072), and a spent budget reports a
+/// lower bound with `capped`. Below the budget the count is exact.
 #[test]
 fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
     use crate::query::step_budget::{STEP_GRANULARITY, steps_for_rows};
@@ -1024,6 +1024,7 @@ fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
     let open = both_sides_dense();
     let cap = 100;
     let budget = steps_for_rows(cap);
+    let bound = budget + budget / 4 + STEP_GRANULARITY;
     let mut spent = Vec::new();
     for history in [100, 10_000, 60_000] {
         let store = ReadStore::open(None).unwrap();
@@ -1033,7 +1034,7 @@ fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
                 let exact = count_matching(c, &JOBS, &open)?;
                 assert_eq!(exact, 5);
                 let (n, capped, steps) = count_matching_capped_steps(c, &JOBS, &open, cap, budget)?;
-                assert!(steps <= budget + STEP_GRANULARITY, "{history}: {steps}");
+                assert!(steps <= bound, "{history}: {steps}");
                 if capped {
                     assert!(n <= exact, "a capped count is a lower bound");
                 } else {
@@ -1051,7 +1052,7 @@ fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
             .unwrap();
     }
     // The bound holds however much history is excluded.
-    assert!(spent[2] <= budget + STEP_GRANULARITY);
+    assert!(spent[2] <= bound);
 }
 
 /// #4111: the page read is bounded the same way: a sparse SQL filter that
