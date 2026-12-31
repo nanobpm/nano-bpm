@@ -28,6 +28,8 @@ mod promotion_crash;
 mod reelect_membership;
 /// #5052: elections triggered faster than a vote is saved.
 mod repeated_elect;
+#[path = "tests/replayed_sole_voter.rs"]
+mod replayed_sole_voter;
 /// #4797: writes still waiting when a snapshot covers them.
 mod snapshot_over_pending_write;
 
@@ -14878,12 +14880,13 @@ async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
             Some(PartialCopy { of, from: 0 }),
             "an old membership does not complete the copy"
         );
-        // Leading from that prefix does not complete it either.
+        // Nor does an election asked for there: node 1 does not lead from an
+        // old membership (#5040).
         if of.is_some() {
             prefix.raft.trigger().elect().await.expect("elect");
             assert!(
-                prefix
-                    .wait_for_self_leadership(BUDGET)
+                !prefix
+                    .wait_for_self_leadership(std::time::Duration::from_secs(2))
                     .await
                     .expect("the core runs")
             );

@@ -168,6 +168,7 @@ where
             accepted: Default::default(),
             io_state,
             purge_upto: last_purged_log_id,
+            leader_committed: None,
         })
     }
 
