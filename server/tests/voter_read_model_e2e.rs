@@ -10,6 +10,7 @@
 //! 4. an owner-only cluster restarted with the setting fills every voter;
 //! 5. a hard exporting pause stops the store of every voter until the resume;
 //! 6. a read that another node answers obeys the caller's authorizations;
+//!    1 and 6 hold for `/v2`, the console and the MCP tools (#4808);
 //! 7. with no complete store of a partition left, reads are refused until the
 //!    operator accepts the loss on its owner.
 
@@ -127,6 +128,86 @@ fn keys(rows: &[Value]) -> BTreeSet<u64> {
         .collect()
 }
 
+/// An MCP `tools/call` frame.
+fn tool_call(tool: &str, arguments: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments},
+    })
+}
+
+/// The status and the result (or problem) in the answer to a `tools/call`.
+fn tool_result(answer: &Value) -> (u64, Value) {
+    let text = answer["result"]["content"][0]["text"].as_str();
+    let text = text.unwrap_or_else(|| panic!("not a tool result: {answer}"));
+    let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    if answer["result"]["isError"] == true {
+        (value["status"].as_u64().unwrap_or(0), value)
+    } else {
+        (200, value)
+    }
+}
+
+/// The answer of `ask` once it is no `503`, an honest refusal until `deadline`.
+fn answered(what: &str, deadline: Instant, ask: impl Fn() -> Option<(u64, Value)>) -> Value {
+    loop {
+        match ask() {
+            Some((200, answer)) => return answer,
+            Some((503, _)) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+}
+
+/// Node `id`'s console and MCP tools find every instance (#4808).
+fn assert_console_and_mcp_find(c: &Cluster, step: &str, id: usize, e: &Expected) {
+    let deadline = Instant::now() + RECOVERY;
+    let port = c.port(id);
+    #[cfg(feature = "console")]
+    {
+        let get = |path: &str| {
+            answered(&format!("{step}: node {id}, {path}"), deadline, || {
+                let (status, body) = request(port, "GET", path, None)?;
+                let body = serde_json::from_str(&body).unwrap_or(Value::Null);
+                Some((u64::from(status), body))
+            })
+        };
+        let mut listed = BTreeSet::new();
+        for page in 0.. {
+            let found = get(&format!("/console/api/instances?pageSize=500&page={page}"));
+            let rows = found["items"].as_array().unwrap();
+            if rows.is_empty() {
+                break;
+            }
+            listed.extend(rows.iter().map(|r| key_of(&r["key"])));
+        }
+        let lost: Vec<_> = e.created.difference(&listed).collect();
+        assert!(lost.is_empty(), "{step}: node {id}'s console lost {lost:?}");
+        for key in &e.created {
+            let found = get(&format!("/console/api/instances/{key}"));
+            let row = &found["instance"];
+            assert_eq!(row["key"], key.to_string(), "{step}: node {id}: {found}");
+        }
+        let found = get("/console/api/process-definitions");
+        assert_eq!(found["total"], 1, "{step}: node {id}: {found}");
+    }
+    for key in &e.created {
+        let call = tool_call(
+            "getProcessInstance",
+            &json!({"processInstanceKey": key.to_string()}),
+        );
+        let what = format!("{step}: node {id}, MCP lookup of {key}");
+        let found = answered(&what, deadline, || {
+            let (status, answer) = post(port, "/mcp/cluster", &call)?;
+            assert_eq!(status, 200, "{what}: {answer}");
+            Some(tool_result(&answer))
+        });
+        assert_eq!(found["processInstanceKey"], key.to_string(), "{what}");
+    }
+}
+
 /// A `200` search must hold every expected instance; `503` is an honest
 /// refusal, tolerated until `deadline`.
 fn assert_finds(c: &Cluster, id: usize, filter: &Value, want: &BTreeSet<u64>, deadline: Instant) {
@@ -195,6 +276,7 @@ fn assert_all_found(c: &Cluster, step: &str, e: &Expected) {
             };
             assert_eq!(row["state"], state, "{step}: node {id}, {key}");
         }
+        assert_console_and_mcp_find(c, step, id, e);
     }
 }
 
@@ -706,8 +788,59 @@ fn a_forwarded_read_obeys_the_callers_authorizations_as_on_the_owner() {
             let (status, answer) = same("root", &path, None);
             assert_eq!(status, 200, "{path}: {answer}");
             assert_eq!(answer["processInstanceKey"], key.to_string());
+            // The same through MCP (#4808).
+            let call = tool_call(
+                "getProcessInstance",
+                &json!({"processInstanceKey": key.to_string()}),
+            );
+            for (user, want) in [("ann", for_ann), ("root", 200)] {
+                let (status, answer) = same(user, "/mcp/cluster", Some(&call));
+                assert_eq!(status, 200, "{user} {key}: {answer}");
+                let (status, found) = tool_result(&answer);
+                assert_eq!(status, u64::from(want), "{user} {key}: {found}");
+            }
+            // The console is for administrators; the refusal must not depend
+            // on which node answers.
+            #[cfg(feature = "console")]
+            {
+                let path = format!("/console/api/instances/{key}");
+                let (status, answer) = same("root", &path, None);
+                assert_eq!(status, 200, "{path}: {answer}");
+                same("ann", &path, None);
+            }
         }
     }
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let (status, answer) = same("root", "/mcp/processes", Some(&list));
+    assert_eq!(status, 200, "{answer}");
+    let tools = answer["result"]["tools"].as_array();
+    assert!(tools.is_some_and(|t| !t.is_empty()), "{answer}");
+    #[cfg(feature = "console")]
+    {
+        let (status, found) = same("root", "/console/api/instances?pageSize=500", None);
+        assert_eq!(status, 200, "{found}");
+        assert_eq!(found["total"], open.len() + closed.len(), "{found}");
+        same("root", "/console/api/mcp/processes", None);
+    }
     assert!(needs_a_peer(&c, asked), "node {asked} answered by itself");
+
+    // Whether MCP is served is about the asked node, whoever reads the tools.
+    #[cfg(feature = "console")]
+    {
+        c.stop(asked);
+        c.wait_converged("the node to leave");
+        c.set_env("NANOBPM_MCP_ENABLED", "false");
+        c.start(asked);
+        c.wait_converged("the node to return without MCP");
+        wait_for("the node to notice what it misses", RECOVERY, || {
+            needs_a_peer(&c, asked)
+        });
+        for (id, enabled) in [(asked, false), (0, true)] {
+            let (status, found) = ask_as(&c, id, "root", "/console/api/mcp/processes", None);
+            assert_eq!(status, 200, "node {id}: {found}");
+            assert_eq!(found["enabled"], enabled, "node {id}: {found}");
+        }
+        assert!(needs_a_peer(&c, asked), "node {asked} answered by itself");
+    }
     c.assert_running();
 }
