@@ -72,6 +72,11 @@ pub(crate) struct AdoptedPartition {
     /// written before this field (see [`Self::offered_handoff_epoch`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) handoff_offered: Option<u64>,
+    /// Where the lineage the reserved hand-off transfers began (#5007 review),
+    /// written before the member directory, which names it too, is replaced:
+    /// a crash in between must not lose it. `None`: not learned for this offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) handoff_origin: Option<u64>,
 }
 
 impl AdoptedPartition {
@@ -200,6 +205,7 @@ fn write_adoption(
         handoff_reserved: false,
         handoff_preparing: false,
         handoff_offered: None,
+        handoff_origin: None,
     };
     match record.partitions.iter_mut().find(|e| e.partition == p) {
         // An exact duplicate is readable, but not necessarily durable: a prior
@@ -214,6 +220,7 @@ fn write_adoption(
                 handoff_reserved: e.handoff_reserved,
                 handoff_preparing: e.handoff_preparing,
                 handoff_offered: e.handoff_offered,
+                handoff_origin: e.handoff_origin,
                 ..entry
             }
         }
@@ -434,6 +441,7 @@ pub(crate) fn reserve_adoption_for_handoff(
         // discard the directory, and only the replacement clears it
         // ([`complete_handoff_preparation`]).
         entry.handoff_preparing = true;
+        entry.handoff_origin = None;
     }
     entry.handoff_offered = Some(epoch.saturating_add(1));
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
@@ -477,6 +485,7 @@ fn record_handoff_intent(
         handoff_reserved: true,
         handoff_preparing: !intent.discard_old,
         handoff_offered: Some(epoch.saturating_add(1)),
+        handoff_origin: None,
     });
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
     std::fs::create_dir_all(raft_dir(root))?;
@@ -485,6 +494,37 @@ fn record_handoff_intent(
     sync_dir(root)?;
     write_atomic(&record_path(root), &bytes)?;
     Ok(true)
+}
+
+/// Durably records where the lineage of the reserved hand-off `reserved` began
+/// (#5007 review). Call it before its member directory is replaced; `Err`: do
+/// not replace it. The entry must still be bound to that offer.
+pub(crate) fn record_handoff_origin(
+    root: &Path,
+    reserved: AdoptedPartition,
+    origin: u64,
+) -> std::io::Result<()> {
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut record = read_record(root).map_err(std::io::Error::other)?;
+    let entry = record
+        .iter_mut()
+        .flat_map(|r| r.partitions.iter_mut())
+        .find(|e| {
+            e.partition == reserved.partition
+                && e.handoff_reserved
+                && e.leader == reserved.leader
+                && e.offered_handoff_epoch() == reserved.offered_handoff_epoch()
+        });
+    let Some(entry) = entry else {
+        return Err(std::io::Error::other(format!(
+            "partition {}: the reserved hand-off changed while its receiver was built",
+            reserved.partition
+        )));
+    };
+    // Written even when unchanged: an earlier write may not be durable.
+    entry.handoff_origin = Some(origin);
+    let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+    write_atomic(&record_path(root), &bytes)
 }
 
 /// Ends the preparation of node `me`'s reserved hand-off of `p` (#4303
@@ -739,6 +779,7 @@ mod tests {
                     handoff_reserved: false,
                     handoff_preparing: false,
                     handoff_offered: None,
+                    handoff_origin: None,
                 },
                 AdoptedPartition {
                     partition: 1,
@@ -747,6 +788,7 @@ mod tests {
                     handoff_reserved: false,
                     handoff_preparing: false,
                     handoff_offered: None,
+                    handoff_origin: None,
                 },
             ]
         );
@@ -1065,6 +1107,36 @@ mod tests {
         // No record: completing is a no-op.
         let root = tempfile::tempdir().expect("tempdir");
         complete_handoff_preparation(root.path(), 0, 1, (2, 11)).expect("noop");
+    }
+
+    /// #5007 review: the origin belongs to one offer. It survives a repeated
+    /// adoption, reservation and boot, never a changed offer, and a rebuild for
+    /// a superseded offer cannot write it.
+    #[test]
+    fn a_hand_off_origin_stays_with_its_offer() {
+        let keep = Some(HandoffIntent { discard_old: false });
+        let root = tempfile::tempdir().expect("tempdir");
+        let entry = || {
+            read_record(root.path())
+                .expect("read")
+                .and_then(|r| r.of(1))
+                .expect("entry")
+        };
+        record_adoption(root.path(), 0, 1, 10, 2).expect("adopted");
+        assert!(record_handoff_origin(root.path(), entry(), 7).is_err());
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("11"));
+        let first = entry();
+        assert_eq!(first.handoff_origin, None, "not learned yet");
+        record_handoff_origin(root.path(), first, 7).expect("recorded");
+        record_adoption(root.path(), 0, 1, 10, 2).expect("repeated");
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 10), keep).expect("again"));
+        recover_at_boot(root.path(), 0, 2).expect("boot");
+        assert_eq!(entry().handoff_origin, Some(7));
+
+        assert!(reserve_adoption_for_handoff(root.path(), 0, 1, (2, 12), keep).expect("13"));
+        assert_eq!(entry().handoff_origin, None, "another offer");
+        assert!(record_handoff_origin(root.path(), first, 7).is_err());
+        assert_eq!(entry().handoff_origin, None);
     }
 
     /// #4303 review: a second ACK handler that finds the preparation already

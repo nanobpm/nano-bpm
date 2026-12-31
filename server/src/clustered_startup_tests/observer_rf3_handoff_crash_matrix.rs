@@ -565,6 +565,15 @@ async fn a_crash_after_the_replacement_record_keeps_the_newer_copy() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// What the leader of the lineage at `epoch` reports of it.
+fn led(epoch: u64, origin: u64) -> serde_json::Value {
+    serde_json::json!({
+        "leads": true,
+        "history": { "epoch": epoch, "term": 1, "entries": 9 },
+        "origin": origin,
+    })
+}
+
 /// #5007: an announced lineage that began from nothing does not hold this
 /// node's older copy, so adopting it keeps the copy, though its epoch looks
 /// like that of an ordinary failover, whose predecessor is discarded.
@@ -575,7 +584,7 @@ async fn an_announced_lineage_that_began_from_nothing_keeps_the_older_copy() {
         let node = &nodes[1];
         let dir = crash_with_a_seeded_reservation(node, p).await;
         node.promotion_epoch.lock().expect("register").remove(&p);
-        nodes[OBSERVER as usize].set_lineage_origin_for_test(p, origin);
+        nodes[OBSERVER as usize].report_replica_for_test(p, led(200, origin));
 
         assert!(
             node.handle_promotion(p, 200, u64::from(OBSERVER)).await,
@@ -584,6 +593,120 @@ async fn an_announced_lineage_that_began_from_nothing_keeps_the_older_copy() {
         assert_eq!(kept_copies(&dir).len(), kept, "origin {origin}");
         shutdown_cluster(&nodes, handles).await;
     }
+}
+
+/// #5007 review: only the leader of the adopted lineage says where that began.
+/// Red before the fix: any answer counted, and this node's copy was discarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_does_not_lead_the_adopted_lineage_names_no_origin() {
+    let mut restarted_empty = led(200, 0);
+    restarted_empty["leads"] = false.into();
+    let mut forming = led(200, 0);
+    forming["forming"] = true.into();
+    for (case, answer) in [
+        ("restarted empty", restarted_empty),
+        ("leads an older lineage", led(98, 0)),
+        ("leads a newer lineage", led(400, 0)),
+        ("still forming", forming),
+    ] {
+        let (nodes, handles, p, _root) = owned_with_root().await;
+        let node = &nodes[1];
+        let incumbent = &nodes[OBSERVER as usize];
+        let dir = crash_with_a_seeded_reservation(node, p).await;
+        node.promotion_epoch.lock().expect("register").remove(&p);
+        incumbent.report_replica_for_test(p, answer.clone());
+        assert!(
+            node.handle_promotion(p, 200, u64::from(OBSERVER)).await,
+            "{case}: adopted"
+        );
+        assert_eq!(node.lineage_origin(p), 200, "{case}: unknown");
+        assert_eq!(kept_copies(&dir).len(), 1, "{case}: the copy is kept");
+
+        // What the leader said while it led that lineage still counts.
+        incumbent.report_replica_for_test(p, led(300, 150));
+        assert!(
+            node.handle_promotion(p, 300, u64::from(OBSERVER)).await,
+            "{case}: adopted"
+        );
+        assert_eq!(node.lineage_origin(p), 150, "{case}: told");
+        incumbent.report_replica_for_test(p, answer);
+        drive_to(node, p, 300, CrashPoint::DurableRebuild).await;
+        assert_eq!(node.lineage_origin(p), 150, "{case}: retained");
+        shutdown_cluster(&nodes, handles).await;
+    }
+}
+
+/// Hosts the recorded hand-off target of `p` as boot does.
+async fn boot_hand_off_target(node: &ServerImpl, p: u64, root: &std::path::Path) {
+    let entry = crate::adopted_lineage::recover_at_boot(root, ME, 3)
+        .expect("readable")
+        .and_then(|r| r.of(p))
+        .expect("on record");
+    let engine = node.replica_engine_for(p).await.expect("replica engine");
+    let transport = Arc::new(crate::raft_net::LocalCluster::default());
+    node.host_adopted_receiver(p, entry, engine, transport)
+        .await;
+}
+
+/// #5007 review: boot replaces the directory of an unseeded hand-off target,
+/// and crashes before the new one names the origin. Red before the fix: the
+/// next boot took the lineage to have no origin, registered the target, and a
+/// repeated offer then completed on it without asking again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unseeded_hand_off_target_keeps_the_origin_across_crashes() {
+    // Nothing had been learned for the offer yet at `Reservation`: the lineage
+    // is then taken to have begun at the offer, so older copies are kept.
+    for (stop, expected) in [
+        (CrashPoint::Reservation, 301),
+        (CrashPoint::DurableRebuild, 200),
+    ] {
+        let (nodes, handles, p, root) = owned_with_root().await;
+        let node = &nodes[1];
+        nodes[OBSERVER as usize].report_replica_for_test(p, led(300, 200));
+        assert!(
+            node.handle_promotion(p, 300, u64::from(OBSERVER)).await,
+            "adopted"
+        );
+        drive_to(node, p, 300, stop).await;
+        let dir = node.raft_member_dir(p).expect("dir");
+        for boot in 0..2 {
+            restart_member(node, p).await;
+            crate::self_promotion::discard(&dir).expect("the crash came after the discard");
+            node.read_lineages_at_boot(|_| false).await;
+            boot_hand_off_target(node, p, root.path()).await;
+            assert_eq!(node.lineage_origin(p), expected, "{stop:?}, boot {boot}");
+            assert_eq!(
+                crate::self_promotion::origin(&dir).expect("readable"),
+                expected,
+                "{stop:?}, boot {boot}: durable"
+            );
+        }
+        shutdown_cluster(&nodes, handles).await;
+    }
+}
+
+/// #5007 review: the same for the target that automatic recovery rebuilds.
+/// Red before the fix: that path never wrote the origin, and reading the old
+/// copy during the adoption had replaced the learned one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_auto_recovered_hand_off_target_keeps_the_origin() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    nodes[OBSERVER as usize].report_replica_for_test(p, led(300, 200));
+    assert!(
+        node.handle_promotion(p, 300, u64::from(OBSERVER)).await,
+        "adopted"
+    );
+    assert_eq!(node.lineage_origin(p), 200, "not the old copy's");
+    drive_to(node, p, 300, CrashPoint::Reservation).await;
+    let core = node.raft_registry().get(p).expect("core");
+    core.raft.shutdown().await.ok();
+    assert!(node.recover_shutdown_partition(p).await, "recovered");
+    let core = node.raft_registry().get(p).expect("core");
+    assert!(core.has_durable_log(), "on a durable log");
+    let dir = node.raft_member_dir(p).expect("dir");
+    assert_eq!(crate::self_promotion::origin(&dir).expect("readable"), 200);
+    shutdown_cluster(&nodes, handles).await;
 }
 
 /// #5007 review: a node without a copy learns the origin of the lineage it is
@@ -598,7 +721,7 @@ async fn an_empty_hand_off_target_inherits_the_origin() {
     ] {
         let (nodes, handles, p, root) = owned_with_root().await;
         let node = &nodes[1];
-        nodes[OBSERVER as usize].set_lineage_origin_for_test(p, 200);
+        nodes[OBSERVER as usize].report_replica_for_test(p, led(300, 200));
         assert!(
             node.handle_promotion(p, 300, u64::from(OBSERVER)).await,
             "adopted"
@@ -620,14 +743,7 @@ async fn an_empty_hand_off_target_inherits_the_origin() {
         node.read_lineages_at_boot(|_| false).await;
         if stop == CrashPoint::DurableRebuild {
             // Nothing in it to resume: boot hosts the hand-off target afresh.
-            let entry = crate::adopted_lineage::read_record(root.path())
-                .expect("readable")
-                .and_then(|r| r.of(p))
-                .expect("on record");
-            let engine = node.replica_engine_for(p).await.expect("replica engine");
-            let transport = Arc::new(crate::raft_net::LocalCluster::default());
-            node.host_adopted_receiver(p, entry, engine, transport)
-                .await;
+            boot_hand_off_target(node, p, root.path()).await;
             assert_eq!(
                 crate::self_promotion::origin(&dir).expect("readable"),
                 200,
@@ -649,14 +765,8 @@ async fn a_late_report_of_an_older_leader_keeps_the_newer_origin() {
     let observer = u64::from(OBSERVER);
     crash_with_a_seeded_reservation(node, p).await;
     node.promotion_epoch.lock().expect("register").remove(&p);
-    nodes[OBSERVER as usize].set_lineage_origin_for_test(p, 200);
-    let report = |epoch: u64, origin: u64| {
-        serde_json::json!({ "partitions": { p.to_string(): {
-            "leads": true,
-            "history": { "epoch": epoch, "term": 1, "entries": 9 },
-            "origin": origin,
-        }}})
-    };
+    nodes[OBSERVER as usize].report_replica_for_test(p, led(200, 200));
+    let report = |epoch: u64, origin: u64| serde_json::json!({ "partitions": { p.to_string(): led(epoch, origin) }});
     // Asked before the adoption, answered by the leader of that time.
     let late = LineageView::default().with_report(0, report(99, 0));
     assert!(node.handle_promotion(p, 200, observer).await, "adopted");

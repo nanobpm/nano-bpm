@@ -59,6 +59,9 @@ pub(crate) struct LineageState {
     unanswered: Mutex<HashMap<u32, tokio::time::Instant>>,
     disk_read: AtomicBool,
     peers_settled: AtomicBool,
+    /// What this node tells its peers about a partition instead of the truth.
+    #[cfg(test)]
+    reported: Mutex<HashMap<u64, ReportedReplica>>,
 }
 
 /// Where a lineage last began from nothing (`origin`; 0: never), and which
@@ -478,6 +481,11 @@ impl ServerImpl {
                     (p, replica)
                 });
             let held = futures_util::future::join_all(held).await;
+            #[cfg(test)]
+            let held = held
+                .into_iter()
+                .chain(locked(&self.lineage.reported).clone())
+                .collect::<Vec<_>>();
             Some(held.into_iter().collect())
         } else {
             None
@@ -736,7 +744,8 @@ impl ServerImpl {
         })
         .await
         .map_err(std::io::Error::other)??;
-        self.set_origin(
+        // An adoption may have learned the origin of a newer lineage already.
+        self.note_origin(
             p,
             LineageOrigin {
                 epoch: found.history.epoch,
@@ -766,6 +775,13 @@ impl ServerImpl {
         );
     }
 
+    /// Makes this node answer its peers with `replica` (the JSON it serves).
+    #[cfg(test)]
+    pub(crate) fn report_replica_for_test(&self, p: u64, replica: serde_json::Value) {
+        let replica = serde_json::from_value(replica).expect("a replica");
+        locked(&self.lineage.reported).insert(p, replica);
+    }
+
     /// Whether this node keeps the origins of the lineages it follows. An
     /// observer does, though the gate never applies to it: an operator may
     /// promote it, and it then tells returning nodes what its lineage holds.
@@ -781,9 +797,9 @@ impl ServerImpl {
         locked(&self.lineage.origins).insert(p, origin);
     }
 
-    /// Records a reported origin without the rebuild lock: a report about an
-    /// older lineage than the one on record arrived late and is dropped.
-    fn note_reported_origin(&self, p: u64, reported: LineageOrigin) {
+    /// Records an origin that a peer reported or the disk held: one of an
+    /// older lineage than the one on record comes late and is dropped.
+    fn note_origin(&self, p: u64, reported: LineageOrigin) {
         let mut origins = locked(&self.lineage.origins);
         let late = origins.get(&p).is_some_and(|known| {
             crate::fence::wins(reported.epoch, reported.leader, known.epoch, known.leader)
@@ -796,8 +812,10 @@ impl ServerImpl {
     /// Before a receiver of `leader`'s lineage at `epoch` replaces this node's
     /// member of `p`: asks where that lineage began. It decides whether this
     /// node's own copy is kept, and a node without one needs it just as much:
-    /// it may lead the lineage later. A leader that does not say is taken to
-    /// have begun from nothing at `unknown`, so older copies are kept. The
+    /// it may lead the lineage later. Only the leader of that very lineage can
+    /// say: a peer that restarted empty, or leads another one by now, describes
+    /// something else. Then what this node knows of it counts, else it is taken
+    /// to have begun from nothing at `unknown`, so older copies are kept. The
     /// caller records the answer with [`Self::set_origin`].
     pub(crate) async fn learn_origin(
         &self,
@@ -814,12 +832,18 @@ impl ServerImpl {
         // the leader from here can overflow the stack of an unoptimised build.
         let server = self.clone();
         let asked = tokio::spawn(async move { server.ask_lineage(node, None).await });
-        let told = match asked.await.unwrap_or(LineageAnswer::Unanswered) {
-            LineageAnswer::Legacy => Some(0),
-            LineageAnswer::Report(report) => report
-                .partitions
-                .and_then(|partitions| partitions.get(&p).map(|r| r.origin)),
-            LineageAnswer::Unanswered | LineageAnswer::Unreachable => None,
+        let (told, unknown) = match asked.await.unwrap_or(LineageAnswer::Unanswered) {
+            // Its build has no origins: nothing better will ever be known.
+            LineageAnswer::Legacy => (None, 0),
+            LineageAnswer::Report(report) => {
+                let view = LineageView {
+                    reports: HashMap::from([(node, report)]),
+                    ..LineageView::default()
+                };
+                let led = view.led_origin(node, p).filter(|o| o.epoch == epoch);
+                (led.map(|o| o.origin), unknown)
+            }
+            LineageAnswer::Unanswered | LineageAnswer::Unreachable => (None, unknown),
         };
         let known = locked(&self.lineage.origins)
             .get(&p)
@@ -864,7 +888,7 @@ impl ServerImpl {
             };
             for p in partitions {
                 if let Some(origin) = view.led_origin(leader, p) {
-                    self.note_reported_origin(p, origin);
+                    self.note_origin(p, origin);
                 }
             }
         }
@@ -894,9 +918,35 @@ impl ServerImpl {
         Ok(())
     }
 
+    /// Before the directory of a hand-off target of `p` is replaced: the origin
+    /// of the lineage it receives, durable in the reservation, which outlives
+    /// the directory. An origin known only of an older lineage does not count.
+    fn reserve_origin(&self, p: u64) -> std::io::Result<()> {
+        let reserved = self.adoption_record(p)?.filter(|e| e.handoff_reserved);
+        let (Some(entry), Some(root)) = (reserved, self.observer_promotion_root()) else {
+            return Ok(());
+        };
+        let (epoch, leader) = (entry.incumbent_epoch(), entry.leader);
+        let known = locked(&self.lineage.origins)
+            .get(&p)
+            .copied()
+            .filter(|o| !crate::fence::wins(o.epoch, o.leader, epoch, leader));
+        let origin = known.unwrap_or(LineageOrigin {
+            epoch,
+            leader,
+            origin: entry
+                .handoff_origin
+                .unwrap_or_else(|| entry.offered_handoff_epoch()),
+        });
+        crate::adopted_lineage::record_handoff_origin(&root, entry, origin.origin)?;
+        self.set_origin(p, origin);
+        Ok(())
+    }
+
     /// Replaces what `dir` holds by a fresh durable receiver of `p`, which may
     /// become the sole voter: the origin of the lineage it receives is on disk
-    /// before any entry of it. Both are retried together.
+    /// before any entry of it, and never off it meanwhile
+    /// ([`Self::reserve_origin`]). Both are retried together.
     pub(crate) async fn fresh_durable_receiver(
         &self,
         p: u64,
@@ -904,7 +954,10 @@ impl ServerImpl {
         transport: Arc<dyn crate::raft_net::RaftTransport>,
         dir: PathBuf,
     ) -> anyhow::Result<RaftPartition> {
-        crate::discard_member_dir(&dir).map_err(|e| {
+        if self.tracks_origins() {
+            self.reserve_origin(p)?;
+        }
+        crate::handoff_requester::discard_member_dir(&dir).map_err(|e| {
             anyhow::anyhow!(
                 "cannot discard the superseded member directory {}: {e}",
                 dir.display()
@@ -1549,7 +1602,7 @@ impl ServerImpl {
         locked(&self.lineage.followed).insert(p, theirs.epoch);
         let reported = u32::try_from(leader).ok();
         if let Some(origin) = reported.and_then(|node| view.led_origin(node, p)) {
-            self.note_reported_origin(p, origin);
+            self.note_origin(p, origin);
         }
         locked(&self.lineage.declined).remove(&p);
         locked(&self.lineage.promotions).remove(&p);

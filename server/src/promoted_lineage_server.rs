@@ -1858,11 +1858,6 @@ impl ServerImpl {
             None
         };
         let handoff_receiver = resume_dir.is_some() && !adopted.handoff_preparing;
-        // Before an unseeded directory is discarded: its replacement still
-        // receives the incumbent's lineage.
-        if let Some(dir) = resume_dir.as_deref().filter(|_| handoff_receiver) {
-            self.restore_origin(p, dir, adopted.incumbent_epoch(), adopted.leader)?;
-        }
         let hosted = match resume_dir {
             // #4303 review: classify the directory FALLIBLY. Only a
             // positively unseeded one (no published snapshot, no replicated
@@ -1879,6 +1874,10 @@ impl ServerImpl {
                 // from an engine journal that may still name the old lineage
                 // (a crash between pointer publication and adoption).
                 Ok(crate::raft::HandoffTargetDir::Seeded(_)) => {
+                    if handoff_receiver {
+                        let (epoch, leader) = (adopted.incumbent_epoch(), adopted.leader);
+                        self.restore_origin(p, &dir, epoch, leader)?;
+                    }
                     crate::raft::RaftPartition::bootstrap_handoff_target_member(
                         me, p, engine, transport, dir,
                     )
