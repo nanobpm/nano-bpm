@@ -6,11 +6,14 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
+use futures_util::{SinkExt as _, StreamExt as _};
 use nano_server_runtime::command_admission::{DEFAULT_MAX_QUEUE_WAIT, OVERLOADED_DETAIL};
 use nano_server_storage::caller_scope;
 use nanobpmn_engine_core::identity::IdentityCommand;
+use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
+use crate::clustered_startup_tests::{serve_router, versioned_cluster_request};
 
 /// Parks `engine`'s actor until the returned sender is used or dropped.
 fn stall(engine: &DeepthiHandle) -> mpsc::Sender<()> {
@@ -137,6 +140,22 @@ async fn a_command_the_actor_died_running_is_never_reported_retryable() {
     );
 }
 
+/// The `commandResult` that answers `corr` on a peer's socket.
+async fn next_result<S>(ws: &mut S, corr: u64) -> serde_json::Value
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        let message = ws.next().await.expect("open").expect("reads");
+        if let Message::Text(text) = message {
+            let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if frame["type"] == "commandResult" && frame["corr"] == corr {
+                return frame;
+            }
+        }
+    }
+}
+
 /// #4575 (R9356): the two marks a peer puts on a forwarded command have
 /// separate jobs on the receiver. While strict enforcement waits and the
 /// partition is stalled, a frame with only `internalOrigin` is refused, one
@@ -144,11 +163,7 @@ async fn a_command_the_actor_died_running_is_never_reported_retryable() {
 /// continuation, which carries both, is neither refused nor shed.
 #[tokio::test]
 async fn a_forwarded_continuation_is_neither_refused_nor_shed() {
-    use futures_util::{SinkExt as _, StreamExt as _};
     use nano_falcon_protocol::{ClientFrame, encode_forwarded_work};
-    use tokio_tungstenite::tungstenite::Message;
-
-    use crate::clustered_startup_tests::{serve_router, versioned_cluster_request};
 
     let server = ServerImpl::default();
     server
@@ -207,20 +222,88 @@ async fn a_forwarded_continuation_is_neither_refused_nor_shed() {
         .await
         .unwrap();
     assert_eq!(ran["status"], 404, "it still ran: {ran}");
+}
 
-    async fn next_result<S>(ws: &mut S, corr: u64) -> serde_json::Value
-    where
-        S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
-            + Unpin,
-    {
-        loop {
-            let message = ws.next().await.expect("open").expect("reads");
-            if let Message::Text(text) = message {
-                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                if frame["type"] == "commandResult" && frame["corr"] == corr {
-                    return frame;
-                }
-            }
-        }
+/// #4781: a real peer link forwards to an owner whose actor is stalled. The
+/// frame it marks `internalOrigin` waits the stall out and applies. A client's
+/// command, and the unmarked frame an older peer sends for its internal work,
+/// are answered with the retryable overload during the stall and never apply.
+#[tokio::test]
+async fn a_stalled_owner_sheds_every_forwarded_frame_but_the_internal_one() {
+    use nano_falcon_protocol::{ClientFrame, INTERNAL_MEMBER};
+    use nanobpmn_engine_core::ProcessInstanceState;
+
+    use crate::peer::PeerLink;
+
+    let owner = ServerImpl::default();
+    let mut keys = Vec::new();
+    for _ in 0..3 {
+        let created = owner.create_for_stream(Some("demo".into()), None, Default::default());
+        keys.push(created.await.expect("creates an instance").0);
     }
+    let [internal_key, client_key, older_key] = keys[..] else {
+        unreachable!("three instances")
+    };
+    let registry = crate::falcon::Registry::new();
+    let app = crate::falcon::cluster_router(owner.clone(), registry, None);
+    let (url, port) = serve_router(app).await;
+    // One connection each, as from three peers: the owner handles the frames of
+    // one connection in turn, so a waiting frame holds up those behind it.
+    let internal_link = PeerLink::connect(&url).await.expect("links to the owner");
+    let client_link = PeerLink::connect(&url).await.expect("links to the owner");
+    let request = versioned_cluster_request(&format!("ws://127.0.0.1:{port}/cluster"));
+    let (mut older_peer, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+    let engine = owner.engine.by_key(internal_key).clone();
+    let release = stall(&engine);
+    let cancel = |corr, key: u64| ClientFrame::CancelInstance {
+        corr,
+        instance_key: key.to_string(),
+        operation_reference: None,
+    };
+    let past_deadline = DEFAULT_MAX_QUEUE_WAIT * 3;
+    // Outside any client scope, so the link marks it.
+    let internal = internal_link.request_within(past_deadline, |corr| cancel(corr, internal_key));
+    tokio::pin!(internal);
+    let client = caller_scope::ingress(
+        None,
+        client_link.request_within(past_deadline, |corr| cancel(corr, client_key)),
+    );
+    let older = async {
+        let text = serde_json::to_string(&cancel(1, older_key)).unwrap();
+        assert!(!text.contains(INTERNAL_MEMBER), "{text}");
+        older_peer.send(Message::text(text)).await.unwrap();
+        tokio::time::timeout(past_deadline, next_result(&mut older_peer, 1))
+            .await
+            .expect("answered while the owner is stalled")
+    };
+    let past_budget = tokio::time::sleep(DEFAULT_MAX_QUEUE_WAIT + Duration::from_secs(1));
+    let (client, older, ()) = tokio::select! {
+        answer = &mut internal => panic!("answered during the stall: {answer:?}"),
+        shed = async { tokio::join!(client, older, past_budget) } => shed,
+    };
+    let client = client.expect("the owner answers");
+    assert_eq!(client.status, 503, "{client:?}");
+    let detail = client.body.expect("a problem detail").to_string();
+    assert!(detail.contains(OVERLOADED_DETAIL), "{detail}");
+    assert_eq!(older["status"], 503, "{older}");
+    assert!(older.to_string().contains(OVERLOADED_DETAIL), "{older}");
+
+    drop(release);
+    let internal = internal.await.expect("the owner answers");
+    assert!((200..300).contains(&internal.status), "{internal:?}");
+    let states = engine
+        .with(move |j| {
+            [internal_key, client_key, older_key]
+                .map(|key| j.state().instances.get(&key).map(|i| i.state))
+        })
+        .await;
+    assert_eq!(
+        states,
+        [
+            Some(ProcessInstanceState::Terminated),
+            Some(ProcessInstanceState::Active),
+            Some(ProcessInstanceState::Active),
+        ]
+    );
 }
