@@ -327,8 +327,47 @@ impl Topology {
                 .filter(|m| m.role == MemberRole::Observer)
                 .map(|m| m.id)
                 .collect(),
-            partitions: shared(layout.partitions),
+            partitions: shared(layout.hosted_placement()),
         }
+    }
+
+    /// The placement of a cluster that is about to grow from its first member
+    /// (#4337) before a stored layout lists the others: the first member of
+    /// `settings` has every partition, and the others host a learner of each.
+    pub fn growing(settings: ClusterSettings) -> Self {
+        let first = Self::genesis(ClusterSettings::single(settings.num_partitions));
+        let joining: Vec<u32> = (1u32..)
+            .zip(settings.peers.iter().skip(1))
+            .map(|(id, _)| id)
+            .collect();
+        let partitions = first
+            .placement()
+            .iter()
+            .cloned()
+            .map(|mut place| {
+                place.learners.clone_from(&joining);
+                place
+            })
+            .collect();
+        Self {
+            node_id: settings.node_id,
+            peers: settings.peers,
+            num_partitions: first.num_partitions,
+            replication_factor: 1,
+            observers: Vec::new(),
+            partitions: shared(partitions),
+        }
+    }
+
+    /// Whether every node hosts every partition, as a voter or as a member that
+    /// is about to be one, and none only observes.
+    pub fn every_node_hosts_every_partition(&self) -> bool {
+        let nodes = self.peers.len();
+        self.observers.is_empty()
+            && self
+                .placement()
+                .iter()
+                .all(|p| p.voters.len().saturating_add(p.learners.len()) >= nodes)
     }
 
     /// Where partition `p` is. A key can name a partition the cluster does not
@@ -614,6 +653,27 @@ mod tests {
             assert_eq!(t.check_holds_a_partition(false).is_ok(), without, "{case}");
         }
         assert!(Topology::single(1).check_holds_a_partition(false).is_ok());
+    }
+
+    /// #4337: until the new members vote, the first one decides alone, and they
+    /// host a member of every partition so that nothing has to be opened later.
+    #[test]
+    fn a_growing_cluster_keeps_the_first_node_as_the_only_voter() {
+        let nodes = Some("http://a,http://b,http://c");
+        for id in 0..3u32 {
+            let settings =
+                ClusterSettings::try_from_config(2, nodes, Some(&id.to_string()), "", Some("3"))
+                    .expect("valid");
+            let t = Topology::growing(settings);
+            assert_eq!(t.hosted_partitions(), [0, 1]);
+            assert_eq!(t.replica_partitions().is_empty(), id != 0);
+            assert_eq!((t.replicas_of(1), t.learners_of(1)), (vec![0], vec![1, 2]));
+            assert_eq!((t.leader_of(1), t.effective_rf()), (0, 1));
+            assert!(t.every_node_hosts_every_partition());
+        }
+        assert!(!from_config(2, nodes, None, "", Some("2")).every_node_hosts_every_partition());
+        assert!(from_config(2, nodes, None, "", Some("3")).every_node_hosts_every_partition());
+        assert!(!from_config(2, nodes, None, "2", Some("2")).every_node_hosts_every_partition());
     }
 
     #[test]

@@ -439,7 +439,7 @@ impl VoterReads {
             on_disk: db.is_some(),
             split_off: !nano_server_storage::split_history::enabled(),
             quorum: raft_enabled() && replication_mode_from_env() == ReplicationMode::Quorum,
-            every_node_holds_every_partition: topology.replication_factor >= topology.num_nodes(),
+            every_node_holds_every_partition: topology.every_node_hosts_every_partition(),
             retention_off: retention_from_env(0) == RetentionCfg::Off,
             local_exporter: matches!(ReadExporterCfg::from_env(), ReadExporterCfg::Sqlite),
         };

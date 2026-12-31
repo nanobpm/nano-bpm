@@ -5,6 +5,7 @@ use nano_server_runtime::cluster::ClusterSettings;
 use super::*;
 
 mod formation_model;
+mod grow;
 
 fn settings(nodes: u32, observers: &[u32], member: u32) -> LayoutSettings {
     LayoutSettings {
@@ -22,6 +23,8 @@ fn settings(nodes: u32, observers: &[u32], member: u32) -> LayoutSettings {
         }),
         differences: Vec::new(),
         blocked: Arc::new(|| None),
+        growing: false,
+        searchable: true,
     }
 }
 
@@ -114,16 +117,24 @@ impl Cluster {
 
     /// A member that answers requests, but takes no step of its own.
     fn open(&self, settings: LayoutSettings) -> Arc<LayoutGroup> {
+        self.open_with(settings, None)
+    }
+
+    fn open_with(
+        &self,
+        settings: LayoutSettings,
+        partitions: Option<Arc<dyn PartitionMembers>>,
+    ) -> Arc<LayoutGroup> {
         let member = settings.topology.node_id;
         let dir = self.root.path().join(member.to_string());
         std::fs::create_dir_all(&dir).unwrap();
         LayoutStore::create(&dir, &settings.directory_id).unwrap();
         let store = LayoutStore::open(&dir).unwrap().unwrap();
-        let group = Arc::new(LayoutGroup::new(
-            settings,
-            store,
-            Arc::new(From(self.wire.clone())),
-        ));
+        let mut group = LayoutGroup::new(settings, store, Arc::new(From(self.wire.clone())));
+        if let Some(partitions) = partitions {
+            group = group.with_partitions(partitions);
+        }
+        let group = Arc::new(group);
         self.wire.0.lock().unwrap().insert(member, group.clone());
         group
     }

@@ -275,6 +275,23 @@ pub fn may_start_on_layout(generation: u64, excluded_members: usize) -> StartDec
 }
 
 impl Layout {
+    /// Where the partitions are, with each joining member (#4337) as a learner of
+    /// every partition it does not vote in: it hosts a member of each, so that a
+    /// later step of the change opens nothing new on it.
+    pub fn hosted_placement(&self) -> Vec<PartitionPlacement> {
+        let mut partitions = self.partitions.clone();
+        let joining = || self.members.iter().filter(|m| m.state == MemberState::Joining);
+        for place in &mut partitions {
+            for m in joining() {
+                if !place.voters.contains(&m.id) && !place.learners.contains(&m.id) {
+                    place.learners.push(m.id);
+                }
+            }
+            place.learners.sort_unstable();
+        }
+        partitions
+    }
+
     /// Gathers the inputs of [`may_start_on_layout`] from this layout.
     pub fn start_decision(&self) -> StartDecision {
         let excluded = self

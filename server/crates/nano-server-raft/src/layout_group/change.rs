@@ -16,7 +16,7 @@ use super::{ClusterLayout, ClusterMember, GenesisMember, LayoutEntry};
 use crate::raft::NodeId;
 
 /// How many voting members a grow ends with.
-const GROWN_VOTERS: usize = 3;
+pub(super) const GROWN_VOTERS: usize = 3;
 
 /// The change in progress. There is at most one (C1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +31,8 @@ pub struct LayoutChange {
     /// The step that may have sent requests, until it is finished.
     pub started: Option<StartedStep>,
     pub cancelled: bool,
+    /// Whether each new member also gets a searchable copy.
+    pub searchable: bool,
 }
 
 /// The start record of a step.
@@ -90,7 +92,9 @@ impl ClusterLayout {
         let follows = per_copy(&|p, m| {
             place(p).is_some_and(|c| c.learners.contains(&m) || c.voters.contains(&m))
         });
-        let projects = per_copy(&|p, m| place(p).is_some_and(|c| c.projectors.contains(&m)));
+        let projects = per_copy(&|p, m| {
+            !change.searchable || place(p).is_some_and(|c| c.projectors.contains(&m))
+        });
         let votes: Vec<bool> = self
             .partitions
             .iter()
@@ -133,7 +137,8 @@ impl ClusterLayout {
             LayoutEntry::StartGrow {
                 base_version,
                 members,
-            } => next.start_grow(*base_version, members)?,
+                searchable,
+            } => next.start_grow(*base_version, members, *searchable)?,
             LayoutEntry::StepStarted { change, started } => {
                 self.expect_step(*change, started.step)?;
                 next.running(*change)?.started = Some(*started);
@@ -157,7 +162,14 @@ impl ClusterLayout {
         Ok(next)
     }
 
-    fn start_grow(&mut self, base_version: u64, new: &[GenesisMember]) -> Result<(), String> {
+    /// The members of a cancelled grow stay in the layout as joining ones, so a
+    /// later grow must name the same ones.
+    fn start_grow(
+        &mut self,
+        base_version: u64,
+        new: &[GenesisMember],
+        searchable: bool,
+    ) -> Result<(), String> {
         if self.change.is_some() {
             return Err("another layout change is in progress".into());
         }
@@ -166,8 +178,20 @@ impl ClusterLayout {
                 "the request is based on layout version {base_version}, and the layout is newer"
             ));
         }
+        let first = |m: &ClusterMember| m.state != MemberState::Joining;
+        let kept = self.members.split_off(self.members.partition_point(first));
         if self.members.len() != 1 || new.len().checked_add(1) != Some(GROWN_VOTERS) {
             return Err("only a cluster of one member can grow, and only to three".into());
+        }
+        let same = kept.len() == new.len()
+            && kept
+                .iter()
+                .zip(new)
+                .all(|(k, n)| k.directory_id == n.directory_id && k.address == n.address);
+        if !kept.is_empty() && !same {
+            return Err(
+                "a new try to grow needs the same members, with the same data directories".into(),
+            );
         }
         let mut ids = Vec::new();
         for member in new {
@@ -198,6 +222,7 @@ impl ClusterLayout {
             layout_followers: Vec::new(),
             started: None,
             cancelled: false,
+            searchable,
         });
         Ok(())
     }
@@ -274,10 +299,10 @@ impl ClusterLayout {
                 add(&mut place.projectors, id);
             }
             GrowStep::Close => {
-                for member in self.members.iter_mut().filter(|m| new.contains(&m.id)) {
-                    member.state = MemberState::Active;
-                }
                 if !cancelled {
+                    for member in self.members.iter_mut().filter(|m| new.contains(&m.id)) {
+                        member.state = MemberState::Active;
+                    }
                     self.replication_factor =
                         u32::try_from(GROWN_VOTERS).map_err(|e| e.to_string())?;
                 }
@@ -301,6 +326,7 @@ mod tests {
         LayoutEntry::StartGrow {
             base_version,
             members: record(3).members[1..].to_vec(),
+            searchable: true,
         }
     }
 
@@ -423,6 +449,22 @@ mod tests {
                 assert!(p.voters == [0] || p.voters == [0, 1, 2]);
             }
             ended.after(&started(2, step)).unwrap_err();
+            // The same members can try again, others cannot.
+            let mut others = record(3).members[1..].to_vec();
+            others[0].directory_id = "emptied".into();
+            let other = LayoutEntry::StartGrow {
+                base_version: ended.version,
+                members: others,
+                searchable: true,
+            };
+            ended.after(&other).unwrap_err();
+            let mut again = ended.after(&start(ended.version)).unwrap();
+            let id = again.change.as_ref().unwrap().id;
+            while let Some(step) = again.next_step() {
+                again = again.after(&started(id, step)).unwrap();
+                again = again.after(&finished(&again, step)).unwrap();
+            }
+            assert_eq!((again.members.len(), again.replication_factor), (3, 3));
             layout = layout.after(&finished(&layout, step)).unwrap();
         }
     }
