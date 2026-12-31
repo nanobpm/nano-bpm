@@ -840,9 +840,9 @@ async fn unanswered_append_requests_are_counted() {
     }
 
     let group = boot_group("4988-timeouts").await;
-    let (heartbeats, _) = openraft::append_entries_timeouts();
+    let (heartbeats, _) = crate::raft::append_timeouts::counts();
     group.cut(1, Cut::Unanswered);
-    let more_heartbeats = |than: u64| openraft::append_entries_timeouts().0 >= than + 2;
+    let more_heartbeats = |than: u64| crate::raft::append_timeouts::counts().0 >= than + 2;
     group
         .wait_for(|| more_heartbeats(heartbeats), "idle heartbeats time out")
         .await;
@@ -853,7 +853,7 @@ async fn unanswered_append_requests_are_counted() {
     group
         .wait_for(|| reads.waiting() == 2, "the replication reads are held")
         .await;
-    let (heartbeats, _) = openraft::append_entries_timeouts();
+    let (heartbeats, _) = crate::raft::append_timeouts::counts();
     group
         .wait_for(
             || more_heartbeats(heartbeats),
@@ -862,11 +862,11 @@ async fn unanswered_append_requests_are_counted() {
         .await;
 
     // No request with the entry is sent before the reads are released.
-    let (_, entries) = openraft::append_entries_timeouts();
+    let (_, entries) = crate::raft::append_timeouts::counts();
     drop(reads);
     group
         .wait_for(
-            || openraft::append_entries_timeouts().1 > entries,
+            || crate::raft::append_timeouts::counts().1 > entries,
             "a request with the entry times out",
         )
         .await;

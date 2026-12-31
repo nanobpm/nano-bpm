@@ -1004,6 +1004,24 @@ impl PartitionConnection {
 }
 
 impl PartitionConnection {
+    /// Sends one AppendEntries once this member's log progresses, and returns the
+    /// follower's answer.
+    async fn append_entries_answered(
+        &self,
+        req: AppendEntriesRequest<RaftConfig>,
+        option: &RPCOption,
+    ) -> Result<AppendResult<RaftConfig>, RPCError<RaftConfig>> {
+        let prev_log_id = req.prev_log_id;
+        let last_log_id = req.entries.last().map(|e| e.log_id).or(prev_log_id);
+        self.log_progresses(option.hard_ttl())
+            .await
+            .map_err(|e| self.failed(e))?;
+        let resp = self
+            .append_entries_capped(req, option, max_rpc_payload_bytes())
+            .await?;
+        append_result(resp, prev_log_id, last_log_id).ok_or_else(|| self.mismatch())
+    }
+
     /// Sends an AppendEntries within the decoded-RPC byte `cap` (#2302 review,
     /// #3399). openraft 0.10 removed the `PayloadTooLarge` retry, so an
     /// oversized request is shrunk here to its largest fitting prefix and ONLY
@@ -1234,15 +1252,15 @@ impl RaftNetworkV2<RaftConfig> for PartitionConnection {
         req: AppendEntriesRequest<RaftConfig>,
         option: RPCOption,
     ) -> Result<AppendResult<RaftConfig>, RPCError<RaftConfig>> {
-        let prev_log_id = req.prev_log_id;
-        let last_log_id = req.entries.last().map(|e| e.log_id).or(prev_log_id);
-        self.log_progresses(option.hard_ttl())
-            .await
-            .map_err(|e| self.failed(e))?;
-        let resp = self
-            .append_entries_capped(req, &option, max_rpc_payload_bytes())
-            .await?;
-        append_result(resp, prev_log_id, last_log_id).ok_or_else(|| self.mismatch())
+        let has_entries = !req.entries.is_empty();
+        let sent_at = tokio::time::Instant::now();
+        let result = self.append_entries_answered(req, &option).await;
+        // Measured over the whole request: the transport, the outbound gate and
+        // a hung log can each use up the deadline.
+        if sent_at.elapsed() >= option.hard_ttl() {
+            crate::raft::append_timeouts::record(has_entries);
+        }
+        result
     }
 
     async fn vote(

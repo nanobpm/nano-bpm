@@ -106,6 +106,7 @@ const LOG_TARGET: &str = module_path!();
 
 #[cfg(any(test, feature = "test-hooks"))]
 mod abort_runtime;
+pub(crate) mod append_timeouts;
 mod batch;
 mod batcher;
 mod caller_gate;
