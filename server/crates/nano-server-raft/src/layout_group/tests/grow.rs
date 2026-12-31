@@ -404,3 +404,35 @@ async fn a_member_that_was_not_started_to_join_is_not_added() {
         .await;
     assert_eq!(g.layout(0).unwrap().version, 1);
 }
+
+/// S1: a member without the shared document directory, or without room for the
+/// data, is not added, and the reason is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_that_cannot_hold_a_copy_is_not_added() {
+    let has = |documents: Option<&str>, free: Option<u64>| Resources {
+        documents: documents.map(str::to_string),
+        free_bytes: free,
+        data_bytes: 100,
+    };
+    for (first, joiner, reason) in [
+        (has(Some("a"), None), has(Some("b"), None), "document directory"),
+        (has(Some("a"), None), has(None, None), "document directory"),
+        (has(None, None), has(Some("a"), None), "document directory"),
+        (has(None, None), has(None, Some(99)), "99 bytes of free"),
+    ] {
+        let mut g = Growing::new();
+        for m in 0..3 {
+            let mut s = growing(m);
+            let own = if m == 2 { joiner.clone() } else { first.clone() };
+            s.resources = Arc::new(move || own.clone());
+            g.start(s);
+        }
+        g.cluster
+            .wait("the reason is reported", |c| {
+                c.group(0).status().to_string().contains(reason)
+            })
+            .await;
+        assert_eq!(g.layout(0).unwrap().version, 1);
+    }
+    assert_eq!(has(None, Some(100)).refusal(&has(None, None)), None);
+}

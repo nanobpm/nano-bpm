@@ -132,6 +132,9 @@ pub enum LayoutEntry {
     StepStarted {
         change: u64,
         started: StartedStep,
+        /// The start record its runner saw. Any other one belongs to a runner
+        /// that got further, and may have sent a newer request.
+        replaces: Option<StartedStep>,
     },
     /// The result of the step is committed or durable where it happened (C4).
     StepFinished {
@@ -314,6 +317,12 @@ pub struct ClusterLayout {
 }
 
 impl ClusterLayout {
+    /// Whether no grow has finished. A cancelled one leaves it so.
+    fn can_grow(&self) -> bool {
+        let joining = |m: &ClusterMember| m.state == MemberState::Joining;
+        self.members.len() == 1 || self.members.iter().any(joining)
+    }
+
     fn kernel_layout(&self) -> Layout {
         Layout {
             generation: self.generation,
@@ -361,6 +370,9 @@ impl ClusterLayout {
 /// Says why version 1 must not be made now, if so.
 pub type Blocked = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+/// What this member has for the copies of a grow.
+pub type AskResources = Arc<dyn Fn() -> Resources + Send + Sync>;
+
 /// This member and the settings version 1 is computed from.
 #[derive(Clone)]
 pub struct LayoutSettings {
@@ -376,6 +388,8 @@ pub struct LayoutSettings {
     pub growing: bool,
     /// Whether this member keeps a searchable copy of what it votes in.
     pub searchable: bool,
+    /// Asked while the cluster can still grow (S1).
+    pub resources: AskResources,
 }
 
 impl LayoutSettings {
@@ -493,7 +507,10 @@ impl LayoutSettings {
                 .iter()
                 .map(|m| (m.id, m.directory_id.clone()))
                 .collect(),
-            grow: self.growing.then_some(self.searchable),
+            grow: (self.growing && layout.is_none_or(ClusterLayout::can_grow)).then(|| GrowOffer {
+                searchable: self.searchable,
+                resources: (self.resources)(),
+            }),
         }
     }
 
@@ -554,6 +571,48 @@ impl LayoutSettings {
     }
 }
 
+/// What a member brings to a grow. Member 0 checks it before the change starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrowOffer {
+    /// See [`LayoutSettings::searchable`].
+    pub searchable: bool,
+    pub resources: Resources,
+}
+
+/// What a member has for the copies of a grow (ADR 0076, S1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resources {
+    /// The id kept in the document directory, `None` when documents are in memory.
+    pub documents: Option<String>,
+    /// Free disk space for its data, if it can be measured.
+    pub free_bytes: Option<u64>,
+    /// The size of its data.
+    pub data_bytes: u64,
+}
+
+impl Resources {
+    /// Why a member with `self` cannot get a copy of all data of `source`.
+    fn refusal(&self, source: &Self) -> Option<String> {
+        if self.documents != source.documents {
+            return Some(
+                "does not have the same document directory as member 0. Documents are not \
+                 copied: every member must mount one shared directory \
+                 (NANOBPM_DOCUMENT_STORE_PATH)"
+                    .into(),
+            );
+        }
+        match self.free_bytes {
+            Some(free) if free < source.data_bytes => Some(format!(
+                "has {free} bytes of free disk space, and the data of member 0 needs {}",
+                source.data_bytes
+            )),
+            _ => None,
+        }
+    }
+}
+
 /// What a member says about itself while the group forms.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -569,9 +628,9 @@ pub struct Hello {
     /// The members the layout has beyond the record, with their directory ids.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joined: Vec<(u32, String)>,
-    /// Set by a member of a growing cluster: whether it keeps searchable copies.
+    /// Set by a member of a cluster that can still grow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grow: Option<bool>,
+    pub grow: Option<GrowOffer>,
 }
 
 impl Hello {

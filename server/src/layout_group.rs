@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use nano_server_raft::layout_group::{
     ChangeRequest, ClusterLayout, LAYOUT_FILE, LayoutGroup, LayoutSettings, LayoutStore,
+    Resources,
 };
 use nano_server_runtime::cluster::{
     ClusterSettings, Topology, observers_header, parse_node_id, parse_nodes, parse_observers,
@@ -311,6 +312,43 @@ fn check_first_grow(root: &Path, node_id: u32) -> Result<(), String> {
     }
 }
 
+/// The size of all files below `dir`. One that vanishes meanwhile counts as empty.
+fn size_of(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let sizes = entries.flatten().map(|entry| match entry.metadata() {
+        Ok(m) if m.is_dir() => size_of(&entry.path()),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    });
+    sizes.fold(0, u64::saturating_add)
+}
+
+/// What this node has for the copies of a grow (S1).
+fn resources(dirs: &[PathBuf]) -> Resources {
+    let documents = crate::documents::store();
+    // An id that cannot be read must not look like a store in memory.
+    let documents = documents
+        .directory_id()
+        .unwrap_or_else(|e| Some(format!("unreadable: {e:?}")));
+    // One data directory may be inside another.
+    let outer = dirs.iter().map(|d| directory(d)).filter(|d| {
+        !dirs
+            .iter()
+            .any(|o| directory(o) != *d && d.starts_with(directory(o)))
+    });
+    Resources {
+        documents,
+        free_bytes: dirs
+            .iter()
+            .filter_map(|d| crate::disk_space_bytes(directory(d)))
+            .map(|(free, _)| free)
+            .min(),
+        data_bytes: outer.map(size_of).fold(0, u64::saturating_add),
+    }
+}
+
 /// Checks the identity of the data directories at start, and opens the layout
 /// file if this node takes part in the layout group. An `Err` is the reason to
 /// refuse the start.
@@ -346,6 +384,7 @@ pub(crate) fn check_data_dirs(
         return Ok(None);
     };
     let marker_root = root.to_path_buf();
+    let data_dirs = dirs.to_vec();
     Ok(Some(Start {
         store,
         settings: LayoutSettings {
@@ -357,6 +396,7 @@ pub(crate) fn check_data_dirs(
             blocked: Arc::new(move || promoted_observer(&marker_root)),
             growing: resolved.growing,
             searchable: crate::voter_read::replicas_from_env()?,
+            resources: Arc::new(move || resources(&data_dirs)),
         },
     }))
 }
@@ -582,6 +622,19 @@ mod tests {
         assert!((start.settings.blocked)().unwrap().contains("promoted"));
         std::fs::write(promoted_lineage::marker_path(dir.path()), "{").unwrap();
         assert!((start.settings.blocked)().is_some());
+    }
+
+    /// Nested directories count once, and the free space is known.
+    #[test]
+    fn the_resources_are_the_size_and_the_free_space_of_the_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(dir.path().join("a"), [0; 10]).unwrap();
+        std::fs::write(inner.join("b"), [0; 5]).unwrap();
+        let r = resources(&[inner, dir.path().to_path_buf()]);
+        assert_eq!((r.data_bytes, r.documents), (15, None));
+        assert_eq!(r.free_bytes.is_some(), cfg!(unix));
     }
 
     #[test]

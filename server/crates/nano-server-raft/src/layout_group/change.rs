@@ -139,9 +139,17 @@ impl ClusterLayout {
                 members,
                 searchable,
             } => next.start_grow(*base_version, members, *searchable)?,
-            LayoutEntry::StepStarted { change, started } => {
+            LayoutEntry::StepStarted {
+                change,
+                started,
+                replaces,
+            } => {
                 self.expect_step(*change, started.step)?;
-                next.running(*change)?.started = Some(*started);
+                let running = next.running(*change)?;
+                if running.started != *replaces {
+                    return Err("another runner started the step meanwhile".into());
+                }
+                running.started = Some(*started);
             }
             LayoutEntry::StepFinished {
                 change,
@@ -337,6 +345,7 @@ mod tests {
                 step,
                 expected: None,
             },
+            replaces: None,
         }
     }
 
@@ -427,6 +436,28 @@ mod tests {
             .unwrap_err();
     }
 
+    /// C3: a runner that was away must not put its old start record over a newer
+    /// one. A cancel would then wait for the wrong request (`BlindStart` in
+    /// formal/tla/raft/LayoutGrow.tla).
+    #[test]
+    fn a_start_record_replaces_only_the_one_its_runner_saw() {
+        let layout = single().after(&start(1)).unwrap();
+        let step = layout.next_step().unwrap();
+        let newer = StartedStep {
+            step,
+            expected: Some(LogId::new(openraft::CommittedLeaderId::new(1, 0), 4)),
+        };
+        let begun = layout
+            .after(&LayoutEntry::StepStarted {
+                change: 2,
+                started: newer,
+                replaces: None,
+            })
+            .unwrap();
+        begun.after(&started(2, step)).unwrap_err();
+        assert_eq!(begun.change.unwrap().started, Some(newer));
+    }
+
     /// From every step a cancel settles the partition of a started step first,
     /// keeps what votes, and leaves a layout from which nothing old applies.
     #[test]
@@ -440,7 +471,11 @@ mod tests {
                 assert_eq!(ended.next_step(), Some(GrowStep::Settle { partition }));
             }
             while let Some(undo) = ended.next_step() {
-                ended = ended.after(&started(2, undo)).unwrap();
+                let mut entry = started(2, undo);
+                if let LayoutEntry::StepStarted { replaces, .. } = &mut entry {
+                    *replaces = ended.change.as_ref().unwrap().started;
+                }
+                ended = ended.after(&entry).unwrap();
                 assert_eq!(ended.next_step(), Some(undo));
                 ended = ended.after(&finished(&ended, undo)).unwrap();
             }

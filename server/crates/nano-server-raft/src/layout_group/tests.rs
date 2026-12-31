@@ -25,6 +25,7 @@ fn settings(nodes: u32, observers: &[u32], member: u32) -> LayoutSettings {
         blocked: Arc::new(|| None),
         growing: false,
         searchable: true,
+        resources: Arc::new(Resources::default),
     }
 }
 
@@ -187,12 +188,27 @@ impl Cluster {
                 .is_some_and(|ms| ms < 3000)
     }
 
+    /// The newest layout version any member stored.
+    fn newest_version(&self) -> u64 {
+        let all = self.wire.0.lock().unwrap();
+        let versions = all.values().filter_map(|g| Some(g.store.layout()?.version));
+        versions.max().unwrap_or(0)
+    }
+
+    /// Fails after 30 s without a new layout version. A limit on the whole wait
+    /// would measure the disk instead: a grow syncs about 30 versions, one after
+    /// the other, while other clusters of the same test sync theirs.
     async fn wait(&self, what: &str, done: impl Fn(&Self) -> bool) {
-        for _ in 0..600 {
+        let mut newest = self.newest_version();
+        let mut idle = 0;
+        while idle < 600 {
             if done(self) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = self.newest_version();
+            idle = if now > newest { 0 } else { idle + 1 };
+            newest = newest.max(now);
         }
         let all: Vec<_> = self.wire.0.lock().unwrap().values().cloned().collect();
         let all: Vec<_> = all.iter().map(|g| g.status()).collect();

@@ -337,6 +337,27 @@ impl DocumentStore {
         }
     }
 
+    /// The id kept in the directory of the `local` store, made on the first call.
+    /// Two nodes have the same one only if they mount the same directory.
+    /// `None` for the in-memory store.
+    pub(crate) fn directory_id(&self) -> Result<Option<String>, DocumentError> {
+        let Backend::Local(dir) = &self.config.backend else {
+            return Ok(None);
+        };
+        let path = dir.join(DIRECTORY_ID_FILE);
+        // Under the lock, so that nodes that ask together agree.
+        let _lock = Self::lock_local(dir, true)?;
+        match std::fs::read_to_string(&path) {
+            Ok(id) => return Ok(Some(id)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Self::io(e)),
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        write_atomic(&path, id.as_bytes()).map_err(Self::io)?;
+        document_tail::sync_dir(dir).map_err(Self::io)?;
+        Ok(Some(id))
+    }
+
     /// The change log of the `local` store; `None` for the in-memory one,
     /// whose documents do not outlive the process and are not copied.
     pub(crate) fn tail(&self) -> Option<&DocumentTail> {
@@ -775,6 +796,10 @@ impl DocumentStore {
 }
 
 const STAGING_PREFIX: &str = ".tmp-";
+
+/// Holds [`DocumentStore::directory_id`]. It is no document: an id has no leading
+/// dot.
+const DIRECTORY_ID_FILE: &str = ".nano-directory-id";
 
 /// Whether `path` names a staging file written by [`write_atomic`].
 fn is_staging_file(path: &Path) -> bool {

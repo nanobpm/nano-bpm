@@ -65,7 +65,7 @@ impl Partitions {
             .await
             .ok()?
             .ok()?;
-        let entry = part.membership_entry();
+        let entry = part.committed_membership_entry().await?;
         let ids = |set: &BTreeSet<u64>| -> BTreeSet<u32> {
             set.iter().filter_map(|&id| u32::try_from(id).ok()).collect()
         };

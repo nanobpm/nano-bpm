@@ -45,6 +45,17 @@ pub struct MembershipEntry {
     pub learners: BTreeSet<NodeId>,
 }
 
+impl MembershipEntry {
+    fn of(stored: &openraft::StoredMembership<NodeId, BasicNode>) -> Self {
+        let membership = stored.membership();
+        Self {
+            log_id: *stored.log_id(),
+            voters: membership.get_joint_config().clone(),
+            learners: membership.learner_ids().collect(),
+        }
+    }
+}
+
 /// One membership entry of a layout change (ADR 0076 section 3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MembershipStep {
@@ -1510,14 +1521,29 @@ impl RaftPartition {
     /// (two while it is joint) and the learners. The log id is what a layout
     /// change names in [`change_membership_once`](Self::change_membership_once).
     pub fn membership_entry(&self) -> MembershipEntry {
-        let metrics = self.raft.metrics();
-        let m = metrics.borrow();
-        let membership = m.membership_config.membership();
-        MembershipEntry {
-            log_id: *m.membership_config.log_id(),
-            voters: membership.get_joint_config().clone(),
-            learners: membership.learner_ids().collect(),
-        }
+        MembershipEntry::of(&self.raft.metrics().borrow().membership_config)
+    }
+
+    /// [`membership_entry`](Self::membership_entry), or `None` while that entry is
+    /// not committed: another leader can still remove it.
+    pub async fn committed_membership_entry(&self) -> Option<MembershipEntry> {
+        // Both in one turn of the Raft core. The metrics do not have the second.
+        self.raft
+            .with_raft_state(|state| {
+                let (now, committed) = (
+                    state.membership_state.effective(),
+                    state.membership_state.committed(),
+                );
+                (now.log_id() == committed.log_id()).then(|| {
+                    MembershipEntry::of(&openraft::StoredMembership::new(
+                        *now.log_id(),
+                        now.membership().clone(),
+                    ))
+                })
+            })
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Appends **one** membership entry, and only while `expected` is the

@@ -115,7 +115,11 @@ impl Grow {
     /// A stopped single node with history and running instances, and the settings
     /// that let it grow.
     fn single_node_with_history() -> Self {
-        let mut c = Cluster::new::<3>(1, &[]);
+        Self::with_partitions(1)
+    }
+
+    fn with_partitions(partitions: u64) -> Self {
+        let mut c = Cluster::new::<3>(partitions, &[]);
         let mut single = c.command(0);
         for key in ["NANOBPMN_NODES", "NANOBPMN_NODE_ID", "NANOBPMN_RF", "NANOBPMN_RAFT"] {
             single.env_remove(key);
@@ -372,6 +376,63 @@ fn no_acknowledged_work_is_lost_when_the_second_node_is_killed_at_any_step() {
 #[test]
 fn no_acknowledged_work_is_lost_when_the_third_node_is_killed_at_any_step() {
     kill_at_every_step(2);
+}
+
+/// Growing moves no partition: all stay with the first node, whatever the list of
+/// nodes alone would give, and all three nodes vote in each.
+#[test]
+fn every_partition_of_a_grown_node_gets_three_voters_and_keeps_its_leader() {
+    let mut g = Grow::with_partitions(3);
+    g.start_all();
+    g.wait_grown("with three partitions");
+    for id in 0..3 {
+        for p in status(&g.c, id).unwrap()["layout"]["partitions"].as_array().unwrap() {
+            assert_eq!(p["voters"], json!([0, 1, 2]), "{p}");
+            assert_eq!(p["projectors"], json!([0, 1, 2]), "{p}");
+            assert_eq!(p["preferredLeader"], 0, "{p}");
+        }
+    }
+    assert_eq!(g.c.wait_converged("three partitions"), [0, 0, 0]);
+    g.work(1, 9, "with three partitions");
+    for id in 0..3 {
+        g.assert_found(id, "with three partitions");
+    }
+    g.assert_identical("with three partitions");
+    g.c.stop(0);
+    for id in [1, 2] {
+        g.work(id, 9, "without the first node");
+        g.assert_found(id, "without the first node");
+    }
+    g.c.start(0);
+    g.c.wait_converged("the first node to return");
+    for id in 0..3 {
+        g.assert_found(id, "with the first node back");
+    }
+}
+
+/// Documents are not copied, so a node with a directory of its own is not added.
+#[test]
+fn a_node_grows_only_with_a_shared_document_directory() {
+    let mut g = Grow::single_node_with_history();
+    let root = g.park.parent().unwrap().to_path_buf();
+    let dirs = ["shared", "other"].map(|d| root.join(d));
+    for d in &dirs {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    g.c.set_env("NANOBPM_DOCUMENT_STORE", "local");
+    g.c.set_env("NANOBPM_DOCUMENT_STORE_PATH", dirs[0].to_str().unwrap());
+    g.c.start(0);
+    g.c.start(1);
+    g.c.set_env("NANOBPM_DOCUMENT_STORE_PATH", dirs[1].to_str().unwrap());
+    g.c.start(2);
+    wait_for("the reason to be reported", LIMIT, || {
+        status(&g.c, 0).is_some_and(|s| s.to_string().contains("document directory"))
+    });
+    g.work(0, 2, "while it waits");
+    g.c.stop(2);
+    g.c.set_env("NANOBPM_DOCUMENT_STORE_PATH", dirs[0].to_str().unwrap());
+    g.c.start(2);
+    g.wait_grown("with the shared directory");
 }
 
 #[test]

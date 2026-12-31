@@ -113,6 +113,25 @@ async fn the_unchanged_membership_is_a_newer_entry() {
     shut_down(parts).await;
 }
 
+/// C4: a step is finished only by an entry that is committed. This one needs a
+/// majority of three, and only the leader is up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_that_is_not_committed_is_not_a_result() {
+    let parts = with_learners().await;
+    let before = parts[0].committed_membership_entry().await;
+    assert_eq!(before, Some(parts[0].membership_entry()));
+    let current = parts[0].membership_entry().log_id.expect("a formed group");
+    for part in &parts[1..] {
+        part.raft.shutdown().await.ok();
+    }
+    let change = parts[0].change_membership_once(all(), current);
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(1), change).await;
+    assert!(waited.is_err(), "no majority of the new voters is up");
+    assert_eq!(parts[0].membership_entry().voters.len(), 2);
+    assert_eq!(parts[0].committed_membership_entry().await, None);
+    shut_down(parts).await;
+}
+
 /// Taking a learner back leaves the voters alone, and never removes a voter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_a_learner_can_be_removed() {

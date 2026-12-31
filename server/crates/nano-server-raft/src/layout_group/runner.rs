@@ -225,18 +225,19 @@ impl LayoutGroup {
             .settings
             .draft()
             .ok_or("these settings describe no layout")?;
+        let source = (self.settings.resources)();
         let mut members = Vec::new();
         for (id, wanted) in draft.by_id().filter(|(id, _)| *id != 0) {
             let hello = hellos
                 .iter()
                 .find(|h| h.member == id)
                 .ok_or_else(|| format!("member {id} has not answered"))?;
-            let Some(searchable) = hello.grow else {
+            let Some(offer) = &hello.grow else {
                 return Err(Waiting::operator(format!(
                     "member {id} was not started with NANOBPMN_GROW=1, or runs a release without it"
                 )));
             };
-            if searchable != self.settings.searchable {
+            if offer.searchable != self.settings.searchable {
                 return Err(Waiting::operator(format!(
                     "member {id} has another NANOBPMN_READ_MODEL_REPLICAS"
                 )));
@@ -246,6 +247,9 @@ impl LayoutGroup {
                     "member {id} has other settings: {}",
                     draft.differences(other).join(", ")
                 )));
+            }
+            if let Some(reason) = offer.resources.refusal(&source) {
+                return Err(Waiting::operator(format!("member {id} {reason}")));
             }
             members.push(GenesisMember {
                 address: wanted.address.clone(),
@@ -281,6 +285,7 @@ impl LayoutGroup {
         let entry = LayoutEntry::StepStarted {
             change: change.id,
             started,
+            replaces: change.started,
         };
         self.propose(raft, entry).await
     }
