@@ -582,8 +582,8 @@ pub(crate) fn check_restored_copies(journal: Option<&Path>, db: Option<&Path>) {
     if let Some(crate::ArchiveTarget::Dir(dir)) = crate::archive_target_from_env() {
         // A member shares the archive with the others, so also the first one of a
         // growing cluster does: they could not start otherwise (#4337).
-        let alone = crate::layout_group::resolve_from_env()
-            .is_ok_and(|r| r.topology.is_single_node());
+        let alone =
+            crate::layout_group::resolve_from_env().is_ok_and(|r| r.topology.is_single_node());
         hold_archive(&dir, alone, &copy_dirs(journal, db));
     }
     for dir in copy_dirs(journal, db) {

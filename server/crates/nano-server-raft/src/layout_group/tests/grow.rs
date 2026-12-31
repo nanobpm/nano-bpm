@@ -57,7 +57,8 @@ impl Member {
         let down = self.0.down.lock().unwrap();
         let quorum = |set: &BTreeSet<u32>| set.difference(&down).count() * 2 > set.len();
         let voters = view.voters.iter().flatten();
-        view.voters.iter().all(quorum) && voters.filter(|m| !down.contains(m)).min() == Some(&self.1)
+        view.voters.iter().all(quorum)
+            && voters.filter(|m| !down.contains(m)).min() == Some(&self.1)
     }
 }
 
@@ -114,7 +115,13 @@ impl PartitionMembers for Member {
 
     fn store_is_complete(&self, _: u64) -> BoxFuture<'_, Result<(), String>> {
         let incomplete = self.0.incomplete.lock().unwrap().contains(&self.1);
-        Box::pin(async move { if incomplete { Err("copying".into()) } else { Ok(()) } })
+        Box::pin(async move {
+            if incomplete {
+                Err("copying".into())
+            } else {
+                Ok(())
+            }
+        })
     }
 
     fn follow(&self, layout: &ClusterLayout) {
@@ -178,7 +185,12 @@ impl Growing {
     fn assert_grown(&self, member: u32) {
         let layout = self.layout(member).unwrap();
         assert_eq!(layout.layout_voters, [0, 1, 2]);
-        assert!(layout.members.iter().all(|m| m.state == MemberState::Active));
+        assert!(
+            layout
+                .members
+                .iter()
+                .all(|m| m.state == MemberState::Active)
+        );
         for p in &layout.partitions {
             assert_eq!((&p.voters[..], &p.learners[..]), (&[0, 1, 2][..], &[][..]));
         }
@@ -304,9 +316,7 @@ async fn a_grow_survives_the_stop_of_any_member_at_any_step() {
                 g.stop(stopped).await;
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 g.start(growing(stopped));
-                g.cluster
-                    .wait("it grew", |_| g.grown(&[0, 1, 2]))
-                    .await;
+                g.cluster.wait("it grew", |_| g.grown(&[0, 1, 2])).await;
                 g.assert_grown(stopped);
             });
         }
@@ -329,7 +339,9 @@ async fn a_cancelled_grow_leaves_one_voter_and_can_start_again() {
         let step = g.layout(0).and_then(|l| l.next_step());
         matches!(step, Some(GrowStep::Follow { .. }))
     };
-    g.cluster.wait("the members follow", |_| following(&g)).await;
+    g.cluster
+        .wait("the members follow", |_| following(&g))
+        .await;
     let refused = g.cluster.group(1).request(ChangeRequest::Cancel).await;
     assert!(refused.unwrap_err().contains("member 0"));
     // The runner can have an entry in flight.
@@ -415,7 +427,11 @@ async fn a_member_that_cannot_hold_a_copy_is_not_added() {
         data_bytes: 100,
     };
     for (first, joiner, reason) in [
-        (has(Some("a"), None), has(Some("b"), None), "document directory"),
+        (
+            has(Some("a"), None),
+            has(Some("b"), None),
+            "document directory",
+        ),
         (has(Some("a"), None), has(None, None), "document directory"),
         (has(None, None), has(Some("a"), None), "document directory"),
         (has(None, None), has(None, Some(99)), "99 bytes of free"),
@@ -423,7 +439,11 @@ async fn a_member_that_cannot_hold_a_copy_is_not_added() {
         let mut g = Growing::new();
         for m in 0..3 {
             let mut s = growing(m);
-            let own = if m == 2 { joiner.clone() } else { first.clone() };
+            let own = if m == 2 {
+                joiner.clone()
+            } else {
+                first.clone()
+            };
             s.resources = Arc::new(move || own.clone());
             g.start(s);
         }

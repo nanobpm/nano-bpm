@@ -121,14 +121,22 @@ impl Grow {
     fn with_partitions(partitions: u64) -> Self {
         let mut c = Cluster::new::<3>(partitions, &[]);
         let mut single = c.command(0);
-        for key in ["NANOBPMN_NODES", "NANOBPMN_NODE_ID", "NANOBPMN_RF", "NANOBPMN_RAFT"] {
+        for key in [
+            "NANOBPMN_NODES",
+            "NANOBPMN_NODE_ID",
+            "NANOBPMN_RF",
+            "NANOBPMN_RAFT",
+        ] {
             single.env_remove(key);
         }
         c.members[0].guard = Some(ServerGuard::new(single.spawn().unwrap()));
         c.deploy(0, "demo", &service_task_bpmn("demo"));
         let mut e = Expected::default();
         for i in 0..HISTORY {
-            assert!(work_once(c.port(0), &mut e, i % 3 != 0), "the single node works");
+            assert!(
+                work_once(c.port(0), &mut e, i % 3 != 0),
+                "the single node works"
+            );
         }
         assert!(!e.finished.is_empty() && e.finished.len() < e.created.len());
         c.stop(0);
@@ -147,10 +155,14 @@ impl Grow {
 
     fn wait_grown(&self, what: &str) {
         for id in 0..3 {
-            wait_for(&format!("{what}: node {id} is in the grown cluster"), LIMIT, || {
-                self.c.assert_running();
-                is_settled(&self.c, id, &json!([0, 1, 2]))
-            });
+            wait_for(
+                &format!("{what}: node {id} is in the grown cluster"),
+                LIMIT,
+                || {
+                    self.c.assert_running();
+                    is_settled(&self.c, id, &json!([0, 1, 2]))
+                },
+            );
         }
     }
 
@@ -203,7 +215,11 @@ impl Grow {
         assert!(undone.is_empty(), "{what}: node {id} finished {undone:?}");
         let oldest = e.finished.first().unwrap();
         let body = json!({"filter": {"processInstanceKey": oldest.to_string(), "name": "answer"}});
-        assert_eq!(ask("/v2/variables/search", &body).len(), 1, "{what}: node {id}");
+        assert_eq!(
+            ask("/v2/variables/search", &body).len(),
+            1,
+            "{what}: node {id}"
+        );
     }
 
     /// All nodes answer every search from their own store, with the same rows.
@@ -237,7 +253,10 @@ impl Grow {
             for id in 1..3 {
                 let other = rows(id);
                 let diff: Vec<_> = first.symmetric_difference(&other).take(4).collect();
-                assert!(diff.is_empty(), "{what}: {kind} of node {id} differ: {diff:#?}");
+                assert!(
+                    diff.is_empty(),
+                    "{what}: {kind} of node {id} differ: {diff:#?}"
+                );
             }
         }
     }
@@ -286,7 +305,10 @@ fn a_loaded_single_node_grows_and_then_survives_the_loss_of_its_first_node() {
         grown.unwrap_or_else(|e| std::panic::resume_unwind(e));
     });
     g.e = e;
-    assert!(g.e.created.len() > before, "the node took work while it grew");
+    assert!(
+        g.e.created.len() > before,
+        "the node took work while it grew"
+    );
     for id in 0..3 {
         g.assert_found(id, "after the grow");
     }
@@ -312,15 +334,25 @@ fn kill_at_every_step(victim: usize) {
     let mut steps: Vec<GrowStep> = Vec::new();
     steps.extend([0, 1].map(|member| GrowStep::FollowLayout { member }));
     steps.push(GrowStep::VoteLayout);
-    steps.extend([0, 1].map(|member| GrowStep::Follow { partition: 0, member }));
+    steps.extend([0, 1].map(|member| GrowStep::Follow {
+        partition: 0,
+        member,
+    }));
     steps.push(GrowStep::Vote { partition: 0 });
-    steps.extend([0, 1].map(|member| GrowStep::Project { partition: 0, member }));
+    steps.extend([0, 1].map(|member| GrowStep::Project {
+        partition: 0,
+        member,
+    }));
     steps.push(GrowStep::Close);
     let points: Vec<(GrowStep, String)> = steps
         .iter()
         .flat_map(|step| {
-            ["start", "finish"]
-                .map(|point| (*step, format!("{point} {}", serde_json::to_string(step).unwrap())))
+            ["start", "finish"].map(|point| {
+                (
+                    *step,
+                    format!("{point} {}", serde_json::to_string(step).unwrap()),
+                )
+            })
         })
         .collect();
 
@@ -386,7 +418,10 @@ fn every_partition_of_a_grown_node_gets_three_voters_and_keeps_its_leader() {
     g.start_all();
     g.wait_grown("with three partitions");
     for id in 0..3 {
-        for p in status(&g.c, id).unwrap()["layout"]["partitions"].as_array().unwrap() {
+        for p in status(&g.c, id).unwrap()["layout"]["partitions"]
+            .as_array()
+            .unwrap()
+        {
             assert_eq!(p["voters"], json!([0, 1, 2]), "{p}");
             assert_eq!(p["projectors"], json!([0, 1, 2]), "{p}");
             assert_eq!(p["preferredLeader"], 0, "{p}");

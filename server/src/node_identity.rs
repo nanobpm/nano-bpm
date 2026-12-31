@@ -321,7 +321,8 @@ mod tests {
         assert!(e.contains("belongs to cluster member 1"), "{e}");
         assert!(e.contains("NANOBPMN_NODE_ID is 2"), "{e}");
         // Without peers the node would run as member 0.
-        let e = check_or_record(dir.path(), &[], &Topology::single(3), false, |_| Ok(())).unwrap_err();
+        let e =
+            check_or_record(dir.path(), &[], &Topology::single(3), false, |_| Ok(())).unwrap_err();
         assert!(e.contains("this node is member 0"), "{e}");
         assert_eq!(std::fs::read(path(dir.path())).unwrap(), before);
     }
@@ -342,10 +343,12 @@ mod tests {
         let files = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
 
         check(other.path(), NODES, "1").unwrap();
-        let e = check_or_record(root.path(), &dirs, &topology(NODES, "2"), false, |_| Ok(())).unwrap_err();
+        let e = check_or_record(root.path(), &dirs, &topology(NODES, "2"), false, |_| Ok(()))
+            .unwrap_err();
         assert!(e.contains("belongs to cluster member 1"), "{e}");
         assert!(e.contains(&other.path().display().to_string()), "{e}");
-        let e = check_or_record(root.path(), &dirs, &Topology::single(3), false, |_| Ok(())).unwrap_err();
+        let e = check_or_record(root.path(), &dirs, &Topology::single(3), false, |_| Ok(()))
+            .unwrap_err();
         assert!(e.contains("this node is member 0"), "{e}");
         std::fs::write(path(other.path()), "{").unwrap();
         check_or_record(root.path(), &dirs, &topology(NODES, "2"), false, |_| Ok(())).unwrap_err();

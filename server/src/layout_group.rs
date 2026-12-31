@@ -12,14 +12,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use axum::http::StatusCode;
 use nano_server_raft::layout_group::{
-    ChangeRequest, ClusterLayout, LAYOUT_FILE, LayoutGroup, LayoutSettings, LayoutStore,
-    Resources,
+    ChangeRequest, ClusterLayout, LAYOUT_FILE, LayoutGroup, LayoutSettings, LayoutStore, Resources,
 };
 use nano_server_runtime::cluster::{
     ClusterSettings, Topology, observers_header, parse_node_id, parse_nodes, parse_observers,
 };
-use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::{ReplicationMode, ServerImpl, grow, node_identity, promoted_lineage};
@@ -158,10 +157,7 @@ fn from_layout(
 
 /// The cluster of a node that is to grow, before the layout lists the others:
 /// node 0 has every partition, and the others only follow (#4337).
-fn growing_cluster(
-    settings: ClusterSettings,
-    mode: ReplicationMode,
-) -> Result<Resolved, String> {
+fn growing_cluster(settings: ClusterSettings, mode: ReplicationMode) -> Result<Resolved, String> {
     let refuse = |what: &str| Err(format!("{GROW_ENV} needs {what}"));
     if mode != ReplicationMode::Quorum {
         return refuse("NANOBPMN_REPLICATION=quorum");
@@ -212,8 +208,10 @@ fn resolve(
     if let Some(layout) = store.and_then(|s| s.placement()) {
         // Version 1 of a growing cluster has only the first node.
         if !growing || layout.members.len() > 1 {
-            return from_layout(&layout, var, partitions, mode)
-                .map(|resolved| Resolved { growing, ..resolved });
+            return from_layout(&layout, var, partitions, mode).map(|resolved| Resolved {
+                growing,
+                ..resolved
+            });
         }
     }
     let settings = ClusterSettings::try_from_config(
@@ -441,13 +439,22 @@ pub(crate) fn router(slot: Slot) -> axum::Router {
             };
             match result {
                 Ok(()) => (StatusCode::ACCEPTED, axum::Json(json!({}))),
-                Err(detail) => (StatusCode::CONFLICT, axum::Json(json!({ "detail": detail }))),
+                Err(detail) => (
+                    StatusCode::CONFLICT,
+                    axum::Json(json!({ "detail": detail })),
+                ),
             }
         })
     };
     axum::Router::new()
-        .route("/debug/layout/cancel", asked(slot.clone(), ChangeRequest::Cancel))
-        .route("/debug/layout/grow", asked(slot.clone(), ChangeRequest::Grow))
+        .route(
+            "/debug/layout/cancel",
+            asked(slot.clone(), ChangeRequest::Cancel),
+        )
+        .route(
+            "/debug/layout/grow",
+            asked(slot.clone(), ChangeRequest::Grow),
+        )
         .route(
             "/debug/layout",
             axum::routing::get(move || async move {

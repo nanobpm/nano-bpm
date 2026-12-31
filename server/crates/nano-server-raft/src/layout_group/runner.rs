@@ -183,7 +183,10 @@ impl LayoutGroup {
         if let Some(voters) = joint {
             self.vote_layout(raft, voters).await?;
         }
-        let layout = self.store.layout().ok_or("version 1 is not committed yet")?;
+        let layout = self
+            .store
+            .layout()
+            .ok_or("version 1 is not committed yet")?;
         if layout.change.is_none() {
             // Only version 1 grows by itself. After a cancel the operator decides.
             if !self.settings.growing || layout.version != 1 {

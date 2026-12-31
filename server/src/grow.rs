@@ -67,7 +67,9 @@ impl Partitions {
             .ok()?;
         let entry = part.committed_membership_entry().await?;
         let ids = |set: &BTreeSet<u64>| -> BTreeSet<u32> {
-            set.iter().filter_map(|&id| u32::try_from(id).ok()).collect()
+            set.iter()
+                .filter_map(|&id| u32::try_from(id).ok())
+                .collect()
         };
         let voters: Vec<BTreeSet<u32>> = entry.voters.iter().map(ids).collect();
         let learners = ids(&entry.learners);

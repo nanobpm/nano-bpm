@@ -280,7 +280,11 @@ impl Layout {
     /// later step of the change opens nothing new on it.
     pub fn hosted_placement(&self) -> Vec<PartitionPlacement> {
         let mut partitions = self.partitions.clone();
-        let joining = || self.members.iter().filter(|m| m.state == MemberState::Joining);
+        let joining = || {
+            self.members
+                .iter()
+                .filter(|m| m.state == MemberState::Joining)
+        };
         for place in &mut partitions {
             for m in joining() {
                 if !place.voters.contains(&m.id) && !place.learners.contains(&m.id) {

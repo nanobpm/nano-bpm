@@ -87,7 +87,10 @@ mod store;
 
 use change::GROWN_VOTERS;
 pub use change::{Copies, LayoutChange, StartedStep};
-pub use runner::{DEBUG_PARK_STEP_ENV, DEBUG_STEP_PARKED_LINE, ChangeRequest, PartitionMembers, PartitionStep, PartitionView};
+pub use runner::{
+    ChangeRequest, DEBUG_PARK_STEP_ENV, DEBUG_STEP_PARKED_LINE, PartitionMembers, PartitionStep,
+    PartitionView,
+};
 pub use store::{
     DEBUG_LAYOUT_PARKED_LINE, DEBUG_PARK_LAYOUT_ENV, LAYOUT_FILE, LAYOUT_MILESTONES, LayoutStore,
 };
