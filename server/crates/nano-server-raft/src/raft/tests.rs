@@ -9466,15 +9466,65 @@ fn the_orphan_sweep_counts_what_it_removes_and_spares_live_processes() {
         make("unrelated-4000000000-p0".to_string()),
     ];
 
-    let swept = sweep_orphaned_snapshot_dirs_in(temp.path());
+    let swept = sweep_orphaned_snapshot_dirs_in(temp.path(), |path| std::fs::remove_dir_all(path));
     assert_eq!((swept.removed, swept.failed), (70, 0), "{swept:?}");
     assert!(swept.first_failure.is_none(), "{swept:?}");
     assert!(kept.iter().all(|p| p.is_dir()), "a live dir was removed");
     let left = std::fs::read_dir(temp.path()).expect("list").count();
     assert_eq!(left, kept.len());
 
-    let again = sweep_orphaned_snapshot_dirs_in(temp.path());
+    let again = sweep_orphaned_snapshot_dirs_in(temp.path(), |path| std::fs::remove_dir_all(path));
     assert_eq!((again.removed, again.failed), (0, 0), "{again:?}");
+}
+
+/// #5134: a dir the boot sweep cannot remove does not stop it. It counts the
+/// failures, keeps the first, and ignores a dir another process swept first.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_orphan_sweep_carries_on_after_a_failed_removal_and_keeps_the_first() {
+    use std::io::ErrorKind;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    // Above Linux's largest pid (2^22): no live process has these.
+    let mut orphans: Vec<_> = (4_000_000_000_u32..4_000_000_008)
+        .map(|pid| {
+            let name = format!("{RAFT_SNAPSHOT_DIR_PREFIX}{pid}-p0-1-0");
+            let path = temp.path().join(name);
+            std::fs::create_dir(&path).expect("create dir");
+            path
+        })
+        .collect();
+
+    // `read_dir` order is unspecified, so outcomes go by attempt, not by path.
+    let attempts = std::cell::RefCell::new(Vec::new());
+    let swept = sweep_orphaned_snapshot_dirs_in(temp.path(), |path| {
+        let attempt = attempts.borrow().len();
+        attempts.borrow_mut().push(path.to_path_buf());
+        match attempt {
+            1 => Err(ErrorKind::NotFound.into()),
+            2 | 4 => Err(ErrorKind::PermissionDenied.into()),
+            _ => std::fs::remove_dir_all(path),
+        }
+    });
+
+    let attempts = attempts.into_inner();
+    let mut attempted = attempts.clone();
+    attempted.sort();
+    orphans.sort();
+    assert_eq!(attempted, orphans, "every orphan is attempted once");
+
+    let really_removed = orphans.iter().filter(|p| !p.exists()).count();
+    assert_eq!(really_removed, 5);
+    assert_eq!(
+        (swept.removed, swept.failed),
+        (really_removed, 2),
+        "{swept:?}"
+    );
+    let (path, error) = swept.first_failure.expect("a first failure");
+    assert_eq!(
+        (path, error.kind()),
+        (attempts[2].clone(), ErrorKind::PermissionDenied)
+    );
 }
 
 /// #1473 (defect 3): retiring a volatile member reclaims its temp snapshot

@@ -1197,7 +1197,9 @@ pub(super) fn pid_is_alive(pid: u32) -> bool {
 /// Logs one line for the whole sweep, whatever the number of dirs: a line for
 /// each pushed everything else out of a log's tail (#5134).
 pub fn sweep_orphaned_snapshot_dirs() {
-    let swept = sweep_orphaned_snapshot_dirs_in(&std::env::temp_dir());
+    let swept = sweep_orphaned_snapshot_dirs_in(&std::env::temp_dir(), |path| {
+        std::fs::remove_dir_all(path)
+    });
     if swept.removed > 0 {
         tracing::info!(
             target: super::LOG_TARGET,
@@ -1226,7 +1228,11 @@ pub(super) struct SnapshotDirSweep {
 }
 
 /// [`sweep_orphaned_snapshot_dirs`] over the directory `temp`, without logging.
-pub(super) fn sweep_orphaned_snapshot_dirs_in(temp: &Path) -> SnapshotDirSweep {
+/// `remove` deletes one dir; a test injects its failures.
+pub(super) fn sweep_orphaned_snapshot_dirs_in(
+    temp: &Path,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> SnapshotDirSweep {
     let mut swept = SnapshotDirSweep::default();
     let me = std::process::id();
     let Ok(entries) = std::fs::read_dir(temp) else {
@@ -1249,7 +1255,7 @@ pub(super) fn sweep_orphaned_snapshot_dirs_in(temp: &Path) -> SnapshotDirSweep {
             continue;
         }
         let path = entry.path();
-        match std::fs::remove_dir_all(&path) {
+        match remove(&path) {
             Ok(()) => swept.removed += 1,
             // Another process on this host swept it first.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
