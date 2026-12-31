@@ -236,8 +236,8 @@ async fn a_durable_hand_back_survives_restarts_leader_durable() {
     a_durable_hand_back_survives_restarts(ReplicationMode::LeaderDurable).await;
 }
 
-/// Voter 0 crashes after it durably reserved the hand-off and before the vote
-/// moves. The observer still holds the only vote, voter 0 comes back as its
+/// Both nodes crash after voter 0 durably reserved the hand-off and before the
+/// vote moves. The observer still holds the only vote, voter 0 comes back as its
 /// receiver, and a retried hand-back finishes.
 async fn a_voter_crash_before_the_vote_moves_loses_nothing(mode: ReplicationMode) {
     let mut t = DurableHandBack::start(mode).await;
@@ -257,8 +257,11 @@ async fn a_voter_crash_before_the_vote_moves_loses_nothing(mode: ReplicationMode
         }
         observer.release_handoff_lease(p);
     }
+    // The observer crashes at the same step: it resumes its marked lineage.
+    t.restart(OBSERVER).await;
+    t.observer_serves("after the observer's crash").await;
     t.restart(0).await;
-    t.observer_serves("after the crash").await;
+    t.observer_serves("after both crashed").await;
     assert!(
         applies_every_log(t.node(0), t.observer()).await,
         "voter 0 catches up again"
@@ -320,6 +323,63 @@ async fn a_crash_after_the_vote_moved_keeps_one_leader(mode: ReplicationMode) {
         applies_every_log(t.observer(), t.node(0)).await,
         "the observer learns from voter 0"
     );
+    t.stop().await;
+}
+
+/// The vote of p0 moves, but the observer cannot make its marker's retirement
+/// durable. It keeps the promotion, so the operator's retry finishes the
+/// retirement and hands back the rest.
+async fn a_retry_finishes_a_failed_marker_retirement(mode: ReplicationMode) {
+    use crate::promoted_lineage::faults;
+    let mut t = DurableHandBack::start(mode).await;
+    let observer = t.observer();
+    let marker = crate::promoted_lineage::marker_path(t.observer_root.path());
+    faults::arm(&marker, faults::Op::SyncAfterRename);
+    let part = observer.raft_registry().get(0).expect("member");
+    assert!(observer.lease_operator_hand_back(0));
+    let epoch = observer
+        .drive_durable_hand_back(0, &part, 0, std::time::Duration::from_secs(30))
+        .await;
+    assert_eq!(epoch, Ok(t.promoted[0].0 + 1));
+    observer.release_handoff_lease(0);
+    let voting =
+        || crate::promoted_lineage_server::voting_role_evidence(&part, u64::from(OBSERVER));
+    for _ in 0..200 {
+        if voting().await == Some(false) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(voting().await, Some(false), "the vote of p0 moved");
+    observer.follow_moved_vote(0);
+    assert_eq!(
+        observer.promotion_register(0),
+        Some(t.promoted[0]),
+        "an uncertain retirement is not taken for a finished one"
+    );
+    faults::clear(&marker);
+    let mut retried = Err(crate::observer_hand_back::ObserverHandBackError::InProgress);
+    for _ in 0..200 {
+        retried = observer.hand_back_observer_promotion().await;
+        // The voter's matched index in the observer's view may trail.
+        if !matches!(
+            retried,
+            Err(crate::observer_hand_back::ObserverHandBackError::NoCaughtUpVoter { .. })
+        ) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let handed: Vec<u64> = retried
+        .expect("the retry succeeds")
+        .iter()
+        .map(|h| h.partition)
+        .collect();
+    assert_eq!(handed, vec![1, 2], "the retry hands back only the rest");
+    t.observer_stands_down("after the retry");
+    t.restart(OBSERVER).await;
+    t.observer_stands_down("after the observer restarted");
+    t.voter_0_serves(2, "after the retry").await;
     t.stop().await;
 }
 
@@ -402,6 +462,9 @@ in_both_modes! {
     a_crash_after_the_vote_moved_keeps_one_leader:
         a_durable_hand_back_lost_completion_quorum,
         a_durable_hand_back_lost_completion_leader_durable;
+    a_retry_finishes_a_failed_marker_retirement:
+        a_durable_hand_back_failed_retirement_quorum,
+        a_durable_hand_back_failed_retirement_leader_durable;
     a_crash_in_the_joint_membership_is_finished:
         a_durable_hand_back_joint_crash_quorum,
         a_durable_hand_back_joint_crash_leader_durable;
