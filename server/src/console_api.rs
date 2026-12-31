@@ -30,6 +30,22 @@ use nanobpm_console_api::types::Nullable;
 
 use crate::ServerImpl;
 
+/// `listInstances`: the page, a 400 for one that is too deep to read, a 500
+/// for a failed read.
+fn instance_page_response(
+    page: Result<nano_server_console::InstancePage, nanobpmn_search::process_instance::PageError>,
+) -> Result<apis::instances::ListInstancesResponse, ()> {
+    use apis::instances::ListInstancesResponse as Resp;
+    match page {
+        Ok(page) => Ok(Resp::Status200_OnePageOfProcessInstances(from_dto(page))),
+        Err(e) if e.is_client_error() => Ok(Resp::Status400_InvalidRequest(e.detail())),
+        Err(e) => {
+            tracing::error!("console: reading process instances failed: {}", e.detail());
+            Err(())
+        }
+    }
+}
+
 /// Maps a console `state` filter string onto the REST state filter the shared
 /// search layer applies (#2169). Accepts exactly the spec's enum values
 /// (`Active` / `Suspended` / `Completed` / `Terminated`) — the names the
@@ -503,11 +519,7 @@ impl apis::instances::Instances for ServerImpl {
                 },
             )
             .await;
-            return Ok(
-                apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(
-                    from_dto(dto),
-                ),
-            );
+            return instance_page_response(dto);
         }
         let dto = nano_server_console::instances(page, page_size, |offset, limit| {
             nanobpmn_search::process_instance::process_instance_rows_page(
@@ -517,11 +529,7 @@ impl apis::instances::Instances for ServerImpl {
                 limit,
             )
         });
-        Ok(
-            apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(from_dto(
-                dto,
-            )),
-        )
+        instance_page_response(dto)
     }
 
     async fn list_process_definitions(
@@ -2525,6 +2533,7 @@ mod tests {
                     apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(
                         p,
                     ) => p,
+                    other => panic!("{other:?}"),
                 }
             }
         };
@@ -2572,6 +2581,7 @@ mod tests {
                     apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(
                         p,
                     ) => p.total,
+                    other => panic!("{other:?}"),
                 }
             }
         };
@@ -2695,7 +2705,10 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("no page");
+        };
         let keys: Vec<String> = page.items.iter().map(|i| i.key.clone()).collect();
         assert_eq!(keys, vec![kept.to_string()]);
         assert_eq!(page.total, 1);
@@ -2741,7 +2754,10 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("no page");
+        };
         assert!(page.items.is_empty());
         assert_eq!(page.total, 0);
         let notice = page.archive.unwrap();
@@ -2965,7 +2981,10 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("no page");
+        };
         let keys: Vec<String> = page.items.iter().map(|i| i.key.clone()).collect();
         assert_eq!(keys, vec![new.to_string()]);
         assert!(!page.archive.unwrap().complete);

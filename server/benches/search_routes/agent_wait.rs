@@ -23,6 +23,7 @@ pub const ROUTES: &[SearchRoute] = &[
             let opts = ReadOptions {
                 budget: RowBudget(PAGE as usize + 2),
                 explain: false,
+                split: None,
             };
             let (keys, stats) = s
                 .select_keys(&AGENT_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true))

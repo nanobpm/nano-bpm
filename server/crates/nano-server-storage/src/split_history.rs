@@ -2,8 +2,8 @@
 //! <https://github.com/nanobpm/nano-bpm/issues/4593>): its settings, and the
 //! one place that opens a read-model shard with or without the split.
 //!
-//! Off by default. Searches do not read the history files yet, so with the
-//! switch on a completed instance leaves the search results once it moved.
+//! Off by default. Reads answer from the read model and the history files
+//! together, so the switch changes no search result.
 
 use std::path::Path;
 

@@ -34,8 +34,9 @@ use nanobpmn_read_model::query::resources::jobs::{
     end_time_value, job_on, jobs_on, state_code,
 };
 use nanobpmn_read_model::query::{
-    Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
-    RowBudget, Sort, Value, count_matching_capped, merge_key_pages, select_page_batched, validate,
+    Allowance, Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError,
+    ReadOptions, RowBudget, Sort, Value, count_matching_capped_within, merge_key_pages,
+    select_page_batched, validate,
 };
 
 #[allow(
@@ -760,22 +761,33 @@ impl JobsReadError {
 struct SharedBudget {
     limit: usize,
     scanned: usize,
+    /// What is left where a shard reads several files (ADR 0075, Q4).
+    split: Allowance,
 }
 
 impl SharedBudget {
     fn new(limit: usize) -> Self {
-        Self { limit, scanned: 0 }
+        Self {
+            limit,
+            scanned: 0,
+            split: Allowance::for_rows(limit),
+        }
     }
 
-    /// The budget the next shard may spend.
-    fn next_shard(&self) -> RowBudget {
-        RowBudget(self.limit.saturating_sub(self.scanned))
+    /// What the next shard may spend.
+    fn next_shard(&self) -> ReadOptions {
+        ReadOptions {
+            budget: RowBudget(self.limit.saturating_sub(self.scanned)),
+            explain: false,
+            split: Some(self.split),
+        }
     }
 
-    /// Charges a shard that completed having scanned `rows`.
-    fn charge(&mut self, rows: u64) {
-        let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+    /// Charges what a completed read cost.
+    fn charge(&mut self, cost: &QueryStats) {
+        let rows = usize::try_from(cost.rows_scanned).unwrap_or(usize::MAX);
         self.scanned = self.scanned.saturating_add(rows);
+        self.split.charge(cost);
     }
 
     /// The error for a shard that exhausted its share: reported against the
@@ -969,6 +981,8 @@ impl ServerImpl {
         let mut total = 0u64;
         let mut total_capped = false;
         let mut budget = SharedBudget::new(opts.budget.0);
+        let mut counting =
+            Allowance::for_rows(count.map_or(0, |(_, c)| usize::try_from(c).unwrap_or(usize::MAX)));
         // A fallback read (`skip_rows_on_more`) caps the matches over every
         // shard, not per shard (#3904): each shard reads at most what the
         // shards before it left of `spec.limit` (one row once nothing is left,
@@ -981,8 +995,8 @@ impl ServerImpl {
                 spec.limit = cap.saturating_sub(kept).max(1);
             }
             let shard_opts = ReadOptions {
-                budget: budget.next_shard(),
-                ..opts
+                explain: opts.explain,
+                ..budget.next_shard()
             };
             let resolve = pending.take();
             let (page, shard_rows, n) = shard
@@ -1011,7 +1025,7 @@ impl ServerImpl {
                         &mut *residual,
                         |_, k| Ok(k.to_vec()),
                     )?;
-                    let cold_opts = ReadOptions {
+                    let mut cold_opts = ReadOptions {
                         budget: RowBudget(
                             shard_opts
                                 .budget
@@ -1020,6 +1034,7 @@ impl ServerImpl {
                         ),
                         ..shard_opts
                     };
+                    cold_opts.charge(&hot.1);
                     let cold = select_page_batched(
                         conn,
                         &JOBS_COLD,
@@ -1039,15 +1054,17 @@ impl ServerImpl {
                     let n = match count {
                         Some((p, cap)) => {
                             let cap = cap.saturating_sub(total);
-                            let hot = count_matching_capped(conn, &JOBS, p, cap)?;
+                            let hot =
+                                count_matching_capped_within(conn, &JOBS, p, cap, &mut counting)?;
                             if hot.1 {
-                                hot
+                                (hot.0, true)
                             } else {
-                                let cold = count_matching_capped(
+                                let cold = count_matching_capped_within(
                                     conn,
                                     &JOBS_COLD,
                                     p,
                                     cap.saturating_sub(hot.0),
+                                    &mut counting,
                                 )?;
                                 (hot.0.saturating_add(cold.0), cold.1)
                             }
@@ -1062,7 +1079,7 @@ impl ServerImpl {
                     e => JobsReadError::Store(e),
                 })?
                 .ok_or(JobsReadError::BadCursor)?;
-            budget.charge(page.1.rows_scanned);
+            budget.charge(&page.1);
             kept = kept.saturating_add(page.0.items.len());
             let overflow = skip_rows_on_more && (page.0.has_more || kept > cap);
             pages.push(page);
@@ -1164,10 +1181,7 @@ impl ServerImpl {
             for table in [&JOBS, &JOBS_COLD] {
                 spec.cursor = None;
                 loop {
-                    let opts = ReadOptions {
-                        budget: budget.next_shard(),
-                        explain: false,
-                    };
+                    let opts = budget.next_shard();
                     let ((page, stats), rows) = shard
                         .with_read_conn(|conn| {
                             let page = select_page_batched(
@@ -1185,7 +1199,7 @@ impl ServerImpl {
                             ReadModelError::RowBudgetExceeded { .. } => budget.exhausted(),
                             e => JobsReadError::Store(e),
                         })?;
-                    budget.charge(stats.rows_scanned);
+                    budget.charge(&stats);
                     let mut rows: std::collections::HashMap<u64, readstore::JobRow> =
                         rows.into_iter().map(|r| (r.key, r)).collect();
                     let is_hot = std::ptr::eq(table, &JOBS);
@@ -1408,6 +1422,7 @@ impl ServerImpl {
         let opts = ReadOptions {
             budget: RowBudget(JOB_SEARCH_ROW_BUDGET),
             explain: false,
+            split: None,
         };
 
         let Some(layer_sort) = indexed_sort(&sort) else {

@@ -23,6 +23,7 @@ fn layer_page(s: &ReadStore, resource: &ResourceDecl) -> (Vec<u64>, u64) {
     let opts = ReadOptions {
         budget: RowBudget(100_000),
         explain: false,
+        split: None,
     };
     match s.select_keys(resource, &spec, opts, &mut |_, _, _| Ok(true)) {
         // Engine keys are `u64` stored as `i64` (the bit pattern).
