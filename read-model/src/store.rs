@@ -35,6 +35,11 @@ use crate::backend;
 use crate::hold::{HeldGuard, HeldMutex};
 
 mod audit;
+#[cfg(feature = "native")]
+mod capture_worker;
+#[cfg(test)]
+#[cfg(feature = "native")]
+mod capture_worker_tests;
 #[cfg(test)]
 mod cold_jobs_latency_tests;
 #[cfg(test)]
@@ -51,6 +56,8 @@ mod projection_work_tests;
 #[cfg(test)]
 mod statement_cache_tests;
 pub use audit::{AuditLogRow, fetch_audit_logs};
+#[cfg(feature = "native")]
+pub use capture_worker::{CAPTURE_IDLE, CaptureObserver, CaptureWorker};
 #[cfg(test)]
 mod shared_wait_tests;
 pub use open_waits::{
@@ -5564,9 +5571,9 @@ const TERMINAL_CAPTURE_HOLD_ROWS: usize = 4096;
 /// of statements even when it has no rows).
 const TERMINAL_CAPTURE_HOLD_INSTANCES: usize = 64;
 
-/// Most capture holds an export runs after its projection; the locks are
-/// released between holds, and what is left continues on the next export or
-/// prune pass.
+/// Most capture holds an export (without a capture worker, #4495) or a prune
+/// pass runs; the locks are released between holds, and what is left continues
+/// on the next export or prune pass.
 const TERMINAL_CAPTURE_EXPORT_HOLDS: usize = 16;
 
 /// Most instances one eviction hold deletes (#4571). The projection waits for
@@ -5578,11 +5585,13 @@ pub const EVICT_HOLD_INSTANCES: usize = 128;
 /// Exported batches after which a paced capture ([`ReadStore::pace_terminal_captures`])
 /// runs a hold for a backlog that never filled one, so captures do not wait
 /// forever behind a steady trickle of batches (#4534).
+#[cfg(feature = "native")]
 const TERMINAL_CAPTURE_PACE_BATCHES: usize = 64;
 
 /// Most pending captures a projection that is behind leaves queued before a
 /// paced capture spends a hold on them anyway (#4534): from here on, one hold
 /// per exported batch.
+#[cfg(feature = "native")]
 const TERMINAL_CAPTURE_BACKLOG_MAX: usize = 4096;
 
 #[cfg(test)]
@@ -8817,6 +8826,8 @@ pub struct RetentionSweep {
     /// The last key visited when some candidates were kept (their capture is
     /// not complete), so the sweep moves past them instead of stopping there.
     after: Option<i64>,
+    /// Whether any candidate was kept because it is not archived yet.
+    kept: bool,
     /// Whether rows were deleted since the WAL size was last checked.
     wal_unchecked: bool,
     done: bool,
@@ -8834,6 +8845,7 @@ impl RetentionSweep {
             },
             capture_holds: capture_pass_holds(),
             after: None,
+            kept: false,
             wal_unchecked: false,
             done: false,
         }
@@ -8842,6 +8854,12 @@ impl RetentionSweep {
     /// Whether the sweep has nothing left to do.
     pub fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Whether the sweep passed over instances beyond the cap because the
+    /// archive does not hold them yet: a sweep after their capture evicts them.
+    pub fn kept_uncaptured(&self) -> bool {
+        self.kept
     }
 }
 
@@ -8869,6 +8887,17 @@ fn count_evictable_up_to(conn: &Connection, key: i64) -> rusqlite::Result<usize>
         .prepare_cached(&evictable_sql("COUNT(*)", "key <= ?1"))?
         .query_row(params![key], |r| r.get(0))?;
     Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// Takes a store lock for a capture step: callers already waiting for it go
+/// first (#4495), so repeated holds never add up for the projection.
+#[track_caller]
+fn lock_for_capture<T>(lock: &HeldMutex<T>) -> HeldGuard<'_, T> {
+    #[cfg(feature = "native")]
+    let locked = lock.lock_yielding();
+    #[cfg(not(feature = "native"))]
+    let locked = lock.lock();
+    locked.unwrap_or_else(|e| e.into_inner())
 }
 
 /// Locks the main connection whose `TEMP` counter a prune chunk reconciles.
@@ -8959,9 +8988,14 @@ pub struct ReadStore {
     /// by the first capture. Lock order: write lock, then this; never taken
     /// while holding `conn`.
     capture_conn: CaptureSlot,
-    /// Batches [`Self::export_at_deferring_capture`] projected since the last
-    /// paced capture hold ([`Self::pace_terminal_captures`], #4534).
+    /// What the projection tells the capture worker (#4495).
+    #[cfg(feature = "native")]
+    capture_signal: std::sync::Arc<capture_worker::CaptureSignal>,
+    /// Batches projected since the last paced capture hold
+    /// ([`Self::pace_terminal_captures`], #4534).
     batches_since_capture: std::sync::atomic::AtomicUsize,
+    /// Batches projected since the pending captures were last counted.
+    batches_since_count: std::sync::atomic::AtomicUsize,
     /// Estimate of the pending captures: the last count plus the instances
     /// completed since. A projection that is behind counts the queue again
     /// only when this reaches the backlog limit, or every
@@ -9308,7 +9342,10 @@ impl ReadStore {
             archive_path,
             search_conn: HeldMutex::new("agent search connection", None),
             capture_conn: CaptureSlot(HeldMutex::new("terminal capture connection", None)),
+            #[cfg(feature = "native")]
+            capture_signal: Default::default(),
             batches_since_capture: std::sync::atomic::AtomicUsize::new(0),
+            batches_since_count: std::sync::atomic::AtomicUsize::new(0),
             // Unknown until counted: a restart may have found a backlog.
             captures_pending_estimate: std::sync::atomic::AtomicUsize::new(usize::MAX),
             last_export_stages: Mutex::new(ExportStages::default()),
@@ -10737,13 +10774,16 @@ impl ReadStore {
     /// own connection ([`CaptureConnection`], #4515), so they do not expire the
     /// projection's prepared statements, and they block readers of `conn` only
     /// for the small commit of each hold's progress (#4571).
-    /// Returns whether capture work is left. A no-op without an archive.
+    ///
+    /// Callers already waiting for the write lock, a projection above all, go
+    /// before each hold. Returns whether capture work is left. A no-op without
+    /// an archive.
     pub fn drain_terminal_captures(&self, max_holds: usize) -> rusqlite::Result<bool> {
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(false);
         };
-        drain_terminal_captures_with(archive, max_holds, || {
-            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let hold = || {
+            let _write = lock_for_capture(&self.write_lock);
             // A `file:` URI may name a database only `conn` can see
             // ([`search_file_for`]): capture on `conn` itself then.
             let Some(path) = self.path.as_deref().filter(|_| self.search_file.is_some()) else {
@@ -10769,6 +10809,12 @@ impl ReadStore {
                 *slot = Some(capture);
             }
             held
+        };
+        drain_terminal_captures_with(archive, max_holds, || {
+            let held = hold()?;
+            self.batches_since_capture
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            Ok(held)
         })
     }
 
@@ -10798,55 +10844,69 @@ impl ReadStore {
 
     /// Runs one capture hold if enough work waits to be worth its fixed cost
     /// (#4534). Every hold costs an archive fsync; paying that per exported
-    /// batch halved export throughput. The exporter
-    /// calls this after each [`Self::export_at_deferring_capture`]:
+    /// batch halved export throughput. The capture worker (#4495) calls this
+    /// after projected batches:
     ///
     /// - keeping up (`behind == false`): a hold runs once it can fill itself
     ///   ([`TERMINAL_CAPTURE_HOLD_INSTANCES`] pending), or every
     ///   [`TERMINAL_CAPTURE_PACE_BATCHES`] batches for a smaller backlog;
     /// - behind (more batches wait): the projection goes first, and captures
     ///   stay queued up to [`TERMINAL_CAPTURE_BACKLOG_MAX`]. Past that, one
-    ///   hold runs per batch.
+    ///   hold runs per call.
     ///
     /// Deferring loses nothing: the queue commits in the projection's own
     /// transaction, and eviction deletes only instances whose capture is
-    /// complete, capturing the queue itself first. Returns whether a hold ran
-    /// and left work.
-    pub fn pace_terminal_captures(&self, behind: bool) -> rusqlite::Result<bool> {
+    /// complete. Returns `None` if no hold ran, else whether it left work.
+    #[cfg(feature = "native")]
+    fn pace_terminal_captures(&self, behind: bool) -> rusqlite::Result<Option<bool>> {
         use std::sync::atomic::Ordering::Relaxed;
         if self.archive_path.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         let enough = if behind {
             TERMINAL_CAPTURE_BACKLOG_MAX
         } else {
             TERMINAL_CAPTURE_HOLD_INSTANCES
         };
-        let batches = self.batches_since_capture.load(Relaxed);
         if behind
             && self.captures_pending_estimate.load(Relaxed) < enough
-            && !batches.is_multiple_of(TERMINAL_CAPTURE_PACE_BATCHES)
+            && self.batches_since_count.load(Relaxed) < TERMINAL_CAPTURE_PACE_BATCHES
         {
-            return Ok(false);
+            return Ok(None);
         }
+        let batches = self.batches_since_capture.load(Relaxed);
         let pending = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            count_pending_captures(&conn, enough)?
+            let conn = lock_for_capture(&self.conn);
+            let pending = count_pending_captures(&conn, enough)?;
+            if behind {
+                // Under `conn`, so no batch is projected between the count
+                // and this correction.
+                self.captures_pending_estimate.store(pending, Relaxed);
+                self.batches_since_count.store(0, Relaxed);
+            }
+            pending
         };
-        if behind {
-            self.captures_pending_estimate.store(pending, Relaxed);
-        }
         if pending == 0 {
             self.batches_since_capture.store(0, Relaxed);
-            return Ok(false);
+            return Ok(None);
         }
         let waited = !behind && batches >= TERMINAL_CAPTURE_PACE_BATCHES;
         if pending < enough && !waited {
-            return Ok(false);
+            return Ok(None);
         }
-        let left = self.drain_terminal_captures(1)?;
-        self.batches_since_capture.store(0, Relaxed);
-        Ok(left)
+        self.drain_terminal_captures(1).map(Some)
+    }
+
+    /// Whether a capture worker runs this store's captures (#4495).
+    fn has_capture_worker(&self) -> bool {
+        #[cfg(feature = "native")]
+        {
+            self.capture_signal.is_running()
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            false
+        }
     }
 
     /// Projects a batch of consecutive journal `events` appended at the current
@@ -10880,26 +10940,18 @@ impl ReadStore {
         self.export_at_time(base, events, now_ms())
     }
 
-    /// [`Self::export_at`] without the capture pass that follows it: newly
-    /// terminal instances are queued for the terminal archive, durably with
-    /// the projection, and copied when the caller next runs
-    /// [`Self::pace_terminal_captures`] or [`Self::drain_terminal_captures`]
-    /// (#4534). For the exporter, which must not archive before it caught up.
+    /// [`Self::export_at`] without the capture pass that follows it when no
+    /// capture worker runs: newly terminal instances are queued for the
+    /// terminal archive, durably with the projection, and copied by the
+    /// capture worker ([`Self::start_capture_worker`], #4495) or the next
+    /// [`Self::drain_terminal_captures`]. For the exporter, which never
+    /// archives itself.
     pub fn export_at_deferring_capture(
         &self,
         base: Option<u64>,
         events: &[&Event],
     ) -> rusqlite::Result<ExportOutcome> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let outcome = self.project_at_time(base, events, now_ms())?;
-        self.batches_since_capture.fetch_add(1, Relaxed);
-        // Only the exporter thread writes it; the count corrects it.
-        let estimate = self.captures_pending_estimate.load(Relaxed);
-        self.captures_pending_estimate.store(
-            estimate.saturating_add(outcome.terminal_keys.len()),
-            Relaxed,
-        );
-        Ok(outcome)
+        self.project_at_time(base, events, now_ms())
     }
 
     /// [`Self::export_at`] with the batch's projection time supplied by the
@@ -10910,6 +10962,9 @@ impl ReadStore {
     /// received from a source, stamped with the source exporter's time for
     /// that batch, writes the same dates as the source did. This is the only
     /// clock the event projection reads.
+    ///
+    /// Captures the instances the batch completed in a bounded number of holds
+    /// afterwards, unless a capture worker (#4495) does that.
     pub fn export_at_time(
         &self,
         base: Option<u64>,
@@ -10920,6 +10975,7 @@ impl ReadStore {
         // Best-effort: a capture failure must never fail the (already
         // committed) projection, so it is logged and swallowed.
         if self.archive_path.is_some()
+            && !self.has_capture_worker()
             && let Err(e) = self.drain_terminal_captures(capture_pass_holds())
         {
             tracing::warn!(
@@ -11053,8 +11109,20 @@ impl ReadStore {
             .unwrap_or_else(|e| e.into_inner()) = stages;
         // #4467: the capture of newly terminal instances (issue #831: their
         // audit history must survive a below-floor snapshot reprojection) was
-        // queued durably by the projection. The caller copies it in bounded
-        // holds; until then the eviction gate keeps the instances live.
+        // queued durably by the projection. The capture worker or the caller
+        // copies it in bounded holds; until then the eviction gate keeps the
+        // instances live.
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.batches_since_capture.fetch_add(1, Relaxed);
+            self.batches_since_count.fetch_add(1, Relaxed);
+            // Unknown (`usize::MAX`) until counted; the count corrects it.
+            let estimate = self.captures_pending_estimate.load(Relaxed);
+            self.captures_pending_estimate
+                .store(estimate.saturating_add(terminal_keys.len()), Relaxed);
+        }
+        #[cfg(feature = "native")]
+        self.capture_signal.projected();
         Ok(ExportOutcome {
             terminal_keys,
             inflight_delta,
@@ -12111,8 +12179,9 @@ impl ReadStore {
 
     /// Advances `sweep` (see [`Self::prune_terminal_instances`]) by one bounded
     /// step (#4618) and returns what it evicted. A step is one terminal-capture
-    /// hold, one eviction of at most [`EVICT_HOLD_INSTANCES`] instances, or one
-    /// size-gated WAL checkpoint, never two of them. The cap is re-evaluated in
+    /// hold (only without a capture worker, #4495), one eviction of at most
+    /// [`EVICT_HOLD_INSTANCES`] instances, or one size-gated WAL checkpoint,
+    /// never two of them. The cap is re-evaluated in
     /// every step, so events projected between the steps are accounted for. An
     /// error ends the sweep; what earlier steps evicted stays evicted.
     #[cfg(feature = "native")]
@@ -12141,8 +12210,9 @@ impl ReadStore {
         sweep: &mut RetentionSweep,
     ) -> Result<EvictionSummary, PruneError> {
         let nothing = EvictionSummary::default();
-        // #4467: advance queued terminal captures first.
-        if sweep.capture_holds > 0 && self.archive_path.is_some() {
+        // #4467: advance queued terminal captures first. #4495: not with a
+        // capture worker, since the exporter runs this and never captures.
+        if sweep.capture_holds > 0 && self.archive_path.is_some() && !self.has_capture_worker() {
             sweep.capture_holds -= 1;
             match self.drain_terminal_captures(1) {
                 Ok(true) => {}
@@ -12205,6 +12275,7 @@ impl ReadStore {
         sweep.left = sweep.left.saturating_sub(keys.len());
         if evicted.count < keys.len() {
             sweep.after = Some(last);
+            sweep.kept = true;
         }
         sweep.wal_unchecked |= evicted.count > 0;
         Ok(evicted)
@@ -12330,7 +12401,7 @@ impl ReadStore {
                 if self.retention_held() {
                     break;
                 }
-                match prune_oldest_terminal_gated(
+                let pruned = prune_oldest_terminal_gated(
                     conn,
                     want,
                     archive.as_deref_mut(),
@@ -12338,7 +12409,11 @@ impl ReadStore {
                     ARCHIVE_HOOK_MAX_BYTES,
                     self.archive_path.as_deref(),
                     Some(&self.conn),
-                ) {
+                );
+                // The gate queues candidates that have no capture yet, and
+                // makes every capture stale if the archive was recreated.
+                self.captures_queued_elsewhere();
+                match pruned {
                     Ok(evicted) => evicted,
                     // Earlier chunks of this pass are committed: report them
                     // with the error so the caller still records them.
@@ -52463,7 +52538,7 @@ mod terminal_capture_tests {
     fn export_paced(store: &ReadStore, events: &[Event], behind: bool) {
         let refs: Vec<&Event> = events.iter().collect();
         store.export_at_deferring_capture(None, &refs).unwrap();
-        while store.pace_terminal_captures(behind).unwrap() && !behind {}
+        while store.pace_terminal_captures(behind).unwrap() == Some(true) && !behind {}
     }
 
     /// The commits other connections made to `conn`'s database, as seen by

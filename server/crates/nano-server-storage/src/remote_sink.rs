@@ -1104,12 +1104,16 @@ impl ProjectionSink for TeeSink {
         Ok(outcome)
     }
 
-    fn pace_capture(&self, behind: bool) -> bool {
-        self.local.pace_capture(behind)
+    fn set_projection_behind(&self, behind: bool) {
+        self.local.set_projection_behind(behind);
     }
 
-    fn capture_when_idle(&self) -> bool {
-        self.local.capture_when_idle()
+    fn captures_pending(&self) -> bool {
+        self.local.captures_pending()
+    }
+
+    fn captures_finished(&self) -> u64 {
+        self.local.captures_finished()
     }
 
     fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
@@ -2012,11 +2016,11 @@ mod tests {
         assert_ne!(name.as_deref(), Some("nanobpmn-exporter-http"));
     }
 
-    /// #4534: exporting through a sink over a local store only queues the
-    /// archive capture. The pacing step leaves a lone one queued while the
-    /// exporter is busy, and the idle step archives it, also through a tee.
+    /// #4495: exporting through a sink over a local store only queues the
+    /// archive capture, whatever its size. The store's capture worker archives
+    /// it once the sink says that no more batches wait, also through a tee.
     #[test]
-    fn local_sinks_archive_when_paced_not_with_each_export() {
+    fn local_sinks_leave_archiving_to_the_capture_worker() {
         for teed in [false, true] {
             let dir = std::env::temp_dir().join(format!(
                 "nano-4534-paced-sink-{}-{teed}",
@@ -2040,23 +2044,31 @@ mod tests {
             } else {
                 local
             };
-            let evs = [created(5), completed(5)];
-            sink.export_at(None, &evs.iter().collect::<Vec<_>>())
-                .expect("export");
-            assert!(!sink.pace_capture(false));
-            assert_eq!(archived(), 0, "teed={teed}: archived with the export");
-            while sink.capture_when_idle() {}
-            assert_eq!(archived(), 1, "teed={teed}: not archived when idle");
-            // A full hold is worth its cost: the pacing step runs it.
             let evs: Vec<Event> = (100..200)
                 .flat_map(|k| [created(k), completed(k)])
                 .collect();
             sink.export_at(None, &evs.iter().collect::<Vec<_>>())
                 .expect("export");
-            assert!(!sink.pace_capture(true), "teed={teed}: ran while behind");
-            assert_eq!(archived(), 1);
-            assert!(sink.pace_capture(false), "teed={teed}: no hold ran");
-            assert!(archived() > 1);
+            assert_eq!(archived(), 0, "teed={teed}: archived with the export");
+            assert!(!sink.captures_pending(), "teed={teed}: no worker runs");
+
+            // The worker leaves so few to it while more batches wait.
+            sink.set_projection_behind(true);
+            let worker = store
+                .start_capture_worker(Box::new(|_| {}))
+                .unwrap()
+                .expect("the store has an archive");
+            assert!(sink.captures_pending(), "teed={teed}");
+            assert_eq!(sink.captures_finished(), 0, "teed={teed}");
+            sink.set_projection_behind(false);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while sink.captures_pending() {
+                assert!(std::time::Instant::now() < deadline, "teed={teed}: stuck");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(archived(), 100, "teed={teed}");
+            assert!(sink.captures_finished() > 0, "teed={teed}");
+            drop(worker);
             drop(sink);
             drop(store);
             let _ = std::fs::remove_dir_all(&dir);
