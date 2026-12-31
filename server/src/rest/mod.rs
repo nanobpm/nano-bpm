@@ -4,6 +4,7 @@
 //! helpers; `main.rs` keeps wiring only. Tests for an area go in a sibling
 //! `<area>_tests.rs` file, never inline.
 
+mod batch_operations;
 mod incidents;
 mod jobs;
 mod messaging;
@@ -22,6 +23,7 @@ mod tests;
 /// moved out of `main.rs` must stay under the same guards.
 #[cfg(test)]
 pub(crate) const AREA_SOURCES: &[(&str, &str)] = &[
+    ("batch_operations.rs", include_str!("batch_operations.rs")),
     ("incidents.rs", include_str!("incidents.rs")),
     ("jobs.rs", include_str!("jobs.rs")),
     ("messaging.rs", include_str!("messaging.rs")),
