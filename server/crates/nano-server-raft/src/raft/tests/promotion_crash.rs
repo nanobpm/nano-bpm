@@ -75,7 +75,7 @@ async fn promote(
     last: Stage,
     reached: impl Fn(Stage),
 ) -> Option<RaftPartition> {
-    begin(dir, EPOCH, from).expect("begin");
+    begin(dir, EPOCH, from, 0).expect("begin");
     reached(Stage::Swapped);
     if last == Stage::Swapped {
         return None;

@@ -586,6 +586,133 @@ async fn an_announced_lineage_that_began_from_nothing_keeps_the_older_copy() {
     }
 }
 
+/// #5007 review: a node without a copy learns the origin of the lineage it is
+/// handed all the same, and has it on disk wherever the hand-off is cut short.
+/// Red before the fix: it asked only to decide about a copy of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_hand_off_target_inherits_the_origin() {
+    for stop in [
+        CrashPoint::DurableRebuild,
+        CrashPoint::Confirmation,
+        CrashPoint::Released,
+    ] {
+        let (nodes, handles, p, root) = owned_with_root().await;
+        let node = &nodes[1];
+        nodes[OBSERVER as usize].set_lineage_origin_for_test(p, 200);
+        assert!(
+            node.handle_promotion(p, 300, u64::from(OBSERVER)).await,
+            "adopted"
+        );
+        drive_to(node, p, 300, stop).await;
+        assert_eq!(node.lineage_origin(p), 200, "{stop:?}: learned");
+        let dir = node.raft_member_dir(p).expect("dir");
+        if stop == CrashPoint::DurableRebuild {
+            restart_member(node, p).await;
+        } else {
+            // A real transfer starts from the incumbent's snapshot.
+            crash_seeded(node, p).await;
+        }
+        assert_eq!(
+            crate::self_promotion::origin(&dir).expect("readable"),
+            200,
+            "{stop:?}: durable"
+        );
+        node.read_lineages_at_boot(|_| false).await;
+        if stop == CrashPoint::DurableRebuild {
+            // Nothing in it to resume: boot hosts the hand-off target afresh.
+            let entry = crate::adopted_lineage::read_record(root.path())
+                .expect("readable")
+                .and_then(|r| r.of(p))
+                .expect("on record");
+            let engine = node.replica_engine_for(p).await.expect("replica engine");
+            let transport = Arc::new(crate::raft_net::LocalCluster::default());
+            node.host_adopted_receiver(p, entry, engine, transport)
+                .await;
+            assert_eq!(
+                crate::self_promotion::origin(&dir).expect("readable"),
+                200,
+                "{stop:?}: durable in the new directory"
+            );
+        }
+        assert_eq!(node.lineage_origin(p), 200, "{stop:?}: restored");
+        shutdown_cluster(&nodes, handles).await;
+    }
+}
+
+/// #5007 review: a report about the lineage this node followed before is
+/// evaluated after it adopted a newer one. Red before the fix: it replaced the
+/// newer lineage's origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_report_of_an_older_leader_keeps_the_newer_origin() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    let observer = u64::from(OBSERVER);
+    crash_with_a_seeded_reservation(node, p).await;
+    node.promotion_epoch.lock().expect("register").remove(&p);
+    nodes[OBSERVER as usize].set_lineage_origin_for_test(p, 200);
+    let report = |epoch: u64, origin: u64| {
+        serde_json::json!({ "partitions": { p.to_string(): {
+            "leads": true,
+            "history": { "epoch": epoch, "term": 1, "entries": 9 },
+            "origin": origin,
+        }}})
+    };
+    // Asked before the adoption, answered by the leader of that time.
+    let late = LineageView::default().with_report(0, report(99, 0));
+    assert!(node.handle_promotion(p, 200, observer).await, "adopted");
+    assert_eq!(node.lineage_origin(p), 200, "learned from the new leader");
+    node.track_lineage(p, Some(0), &late).await;
+    assert_eq!(node.lineage_origin(p), 200, "the late report is dropped");
+
+    let newer = LineageView::default().with_report(0, report(400, 350));
+    node.track_lineage(p, Some(0), &newer).await;
+    assert_eq!(node.lineage_origin(p), 350, "a newer lineage counts");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #5007 review: a promotion that crashed before it recorded the origin is
+/// formed again after a restart, and commits the origin of the lineage it
+/// carries. Red before the fix: it committed 0 and deleted the predecessor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retried_promotion_recovers_the_origin_it_carried() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    assert!(
+        node.handle_promotion(p, 99, u64::from(OBSERVER)).await,
+        "adopted"
+    );
+    drive_to(node, p, 99, CrashPoint::Released)
+        .await
+        .expect("the vote moved");
+    let dir = crash_seeded(node, p).await;
+    crate::self_promotion::record_origin(&dir, 200).expect("origin");
+    node.read_lineages_at_boot(|_| false).await;
+    // The promotion begins, and the process dies while the new group forms.
+    node.begin_durable_promotion(p, 300)
+        .await
+        .expect("begun")
+        .expect("durable");
+    std::fs::create_dir_all(&dir).expect("partial lineage");
+    node.restart_lineage_gate();
+
+    node.read_lineages_at_boot(|_| false).await;
+    assert_eq!(node.lineage_origin(p), 200, "recovered at boot");
+    node.settle_lineage_peers();
+    let verdict = node.resolve_lineage(p, &both_peers_empty(p)).await;
+    assert_eq!(verdict, Some(crate::lineage_gate::LineageVerdict::Lead));
+    assert!(eventually(|| node.i_lead_raft(p)).await, "it leads");
+    let view = LineageView::default();
+    node.track_lineage(p, Some(ME), &view).await;
+    let intent = dir.with_extension("forming.json");
+    assert!(!intent.exists(), "the retry committed");
+    assert_eq!(
+        crate::self_promotion::origin(&dir).expect("readable"),
+        200,
+        "with the origin it carried"
+    );
+    shutdown_cluster(&nodes, handles).await;
+}
+
 /// #4773 review: a seeded target that crashed before the vote moved holds a
 /// partial copy of the incumbent's lineage. It ranks as one, so a longer copy
 /// of that lineage leads, whatever epoch the hand-off had reserved.

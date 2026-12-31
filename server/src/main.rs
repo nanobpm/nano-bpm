@@ -25733,6 +25733,7 @@ impl ServerImpl {
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
         let view = self.lineage_view().await;
+        Box::pin(self.track_observed_origins()).await;
         for p in topology.replica_partitions() {
             if let Some(view) = &view {
                 self.unseal_finished_promotions(p, view);

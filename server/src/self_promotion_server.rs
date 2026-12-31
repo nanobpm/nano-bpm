@@ -48,7 +48,7 @@ pub(crate) struct LineageState {
     followed: Mutex<HashMap<u64, u64>>,
     /// The epoch at which the lineage this node leads or follows last began
     /// from nothing: no older copy is in it ([`must_keep`]).
-    origins: Mutex<HashMap<u64, u64>>,
+    origins: Mutex<HashMap<u64, LineageOrigin>>,
     /// Promotions from their reservation until their lineage is durable.
     promotions: Mutex<HashMap<u64, Promotion>>,
     /// The epoch each led lineage is durably stamped with.
@@ -59,6 +59,15 @@ pub(crate) struct LineageState {
     unanswered: Mutex<HashMap<u32, tokio::time::Instant>>,
     disk_read: AtomicBool,
     peers_settled: AtomicBool,
+}
+
+/// Where a lineage last began from nothing (`origin`; 0: never), and which
+/// lineage that says it of: the one `leader` leads at `epoch`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LineageOrigin {
+    epoch: u64,
+    leader: u64,
+    origin: u64,
 }
 
 /// A promotion of one partition on this node, from the moment it is reserved
@@ -174,10 +183,17 @@ impl LineageView {
         }
     }
 
-    /// The origin of the lineage of `p` that `node` reported.
-    fn origin(&self, node: u32, p: u64) -> Option<u64> {
+    /// The origin of the lineage of `p` that `node` reported to lead.
+    fn led_origin(&self, node: u32, p: u64) -> Option<LineageOrigin> {
+        let PeerLineage::Leads(theirs) = self.of(node, p) else {
+            return None;
+        };
         let partitions = self.reports.get(&node)?.partitions.as_ref()?;
-        partitions.get(&p).map(|r| r.origin)
+        partitions.get(&p).map(|r| LineageOrigin {
+            epoch: theirs.epoch,
+            leader: u64::from(node),
+            origin: r.origin,
+        })
     }
 
     /// Whether `node` may still be promoting itself for `p`.
@@ -720,42 +736,223 @@ impl ServerImpl {
         })
         .await
         .map_err(std::io::Error::other)??;
-        locked(&self.lineage.origins).insert(p, origin);
+        self.set_origin(
+            p,
+            LineageOrigin {
+                epoch: found.history.epoch,
+                leader: crate::fence::NO_LEADER,
+                origin,
+            },
+        );
         Ok(found)
     }
 
-    fn lineage_origin(&self, p: u64) -> u64 {
-        locked(&self.lineage.origins).get(&p).copied().unwrap_or(0)
+    pub(crate) fn lineage_origin(&self, p: u64) -> u64 {
+        locked(&self.lineage.origins)
+            .get(&p)
+            .map_or(0, |o| o.origin)
     }
 
     #[cfg(test)]
     pub(crate) fn set_lineage_origin_for_test(&self, p: u64, origin: u64) {
+        let (epoch, leader) = (self.current_app_epoch(p), crate::fence::NO_LEADER);
+        self.set_origin(
+            p,
+            LineageOrigin {
+                epoch,
+                leader,
+                origin,
+            },
+        );
+    }
+
+    /// Whether this node keeps the origins of the lineages it follows. An
+    /// observer does, though the gate never applies to it: an operator may
+    /// promote it, and it then tells returning nodes what its lineage holds.
+    fn tracks_origins(&self) -> bool {
+        self.lineage_gated()
+            || (self.replication_mode == ReplicationMode::LeaderDurable
+                && self.engine.topology().is_local_observer())
+    }
+
+    /// Records the origin of the lineage this node decided to follow or lead.
+    /// Only under the rebuild lock of `p`, once that decision stands.
+    pub(crate) fn set_origin(&self, p: u64, origin: LineageOrigin) {
         locked(&self.lineage.origins).insert(p, origin);
     }
 
+    /// Records a reported origin without the rebuild lock: a report about an
+    /// older lineage than the one on record arrived late and is dropped.
+    fn note_reported_origin(&self, p: u64, reported: LineageOrigin) {
+        let mut origins = locked(&self.lineage.origins);
+        let late = origins.get(&p).is_some_and(|known| {
+            crate::fence::wins(reported.epoch, reported.leader, known.epoch, known.leader)
+        });
+        if !late {
+            origins.insert(p, reported);
+        }
+    }
+
     /// Before a receiver of `leader`'s lineage at `epoch` replaces this node's
-    /// copy of `p`: learns whether that lineage descends from the copy. A
-    /// leader that does not say is taken to have begun from nothing, so the
-    /// copy is kept.
-    pub(crate) async fn learn_origin(&self, p: u64, leader: u64, epoch: u64) {
-        let copy = self.stored_history(p);
-        if !self.lineage_gated() || copy.entries == 0 || copy.epoch > epoch {
+    /// member of `p`: asks where that lineage began. It decides whether this
+    /// node's own copy is kept, and a node without one needs it just as much:
+    /// it may lead the lineage later. A leader that does not say is taken to
+    /// have begun from nothing at `unknown`, so older copies are kept. The
+    /// caller records the answer with [`Self::set_origin`].
+    pub(crate) async fn learn_origin(
+        &self,
+        p: u64,
+        leader: u64,
+        epoch: u64,
+        unknown: u64,
+    ) -> Option<LineageOrigin> {
+        if !self.tracks_origins() {
+            return None;
+        }
+        let node = u32::try_from(leader).ok()?;
+        // On its own task: this runs deep inside a rebuild, and connecting to
+        // the leader from here can overflow the stack of an unoptimised build.
+        let server = self.clone();
+        let asked = tokio::spawn(async move { server.ask_lineage(node, None).await });
+        let told = match asked.await.unwrap_or(LineageAnswer::Unanswered) {
+            LineageAnswer::Legacy => Some(0),
+            LineageAnswer::Report(report) => report
+                .partitions
+                .and_then(|partitions| partitions.get(&p).map(|r| r.origin)),
+            LineageAnswer::Unanswered | LineageAnswer::Unreachable => None,
+        };
+        let known = locked(&self.lineage.origins)
+            .get(&p)
+            .filter(|o| (o.epoch, o.leader) == (epoch, leader))
+            .map(|o| o.origin);
+        Some(LineageOrigin {
+            epoch,
+            leader,
+            origin: told.or(known).unwrap_or(unknown),
+        })
+    }
+
+    /// Recovery tick of an observer, which the gate leaves out: learns the
+    /// origin of every lineage it receives, for a later manual promotion.
+    pub(crate) async fn track_observed_origins(&self) {
+        let topology = self.engine.topology();
+        if !topology.is_local_observer() || !self.tracks_origins() {
             return;
         }
-        let Ok(node) = u32::try_from(leader) else {
-            return;
-        };
-        let origin = match self.ask_lineage(node, None).await {
-            LineageAnswer::Legacy => 0,
-            LineageAnswer::Report(report) => LineageView {
-                reports: HashMap::from([(node, report)]),
-                ..LineageView::default()
+        let me = topology.node_id;
+        let mut followed: HashMap<u32, Vec<u64>> = HashMap::new();
+        for p in topology.hosted_partitions() {
+            let leader = self
+                .raft
+                .get(p)
+                .and_then(|part| part.raft.metrics().borrow().current_leader)
+                .and_then(|leader| u32::try_from(leader).ok());
+            if let Some(leader) = leader.filter(|&leader| leader != me) {
+                followed.entry(leader).or_default().push(p);
             }
-            .origin(node, p)
-            .unwrap_or(epoch),
-            LineageAnswer::Unanswered | LineageAnswer::Unreachable => epoch,
+        }
+        let asked = followed.into_iter().map(|(leader, partitions)| async move {
+            (leader, partitions, self.ask_lineage(leader, None).await)
+        });
+        for (leader, partitions, answer) in futures_util::future::join_all(asked).await {
+            let LineageAnswer::Report(report) = answer else {
+                continue;
+            };
+            let view = LineageView {
+                reports: HashMap::from([(leader, report)]),
+                ..LineageView::default()
+            };
+            for p in partitions {
+                if let Some(origin) = view.led_origin(leader, p) {
+                    self.note_reported_origin(p, origin);
+                }
+            }
+        }
+    }
+
+    /// Before a member resumes the lineage of `p` at `epoch` from `dir`, on a
+    /// path that does not go through the gate: restores its origin.
+    pub(crate) fn restore_origin(
+        &self,
+        p: u64,
+        dir: &std::path::Path,
+        epoch: u64,
+        leader: u64,
+    ) -> std::io::Result<()> {
+        if !self.tracks_origins() || locked(&self.lineage.origins).contains_key(&p) {
+            return Ok(());
+        }
+        let origin = self_promotion::origin(dir)?;
+        self.set_origin(
+            p,
+            LineageOrigin {
+                epoch,
+                leader,
+                origin,
+            },
+        );
+        Ok(())
+    }
+
+    /// Replaces what `dir` holds by a fresh durable receiver of `p`, which may
+    /// become the sole voter: the origin of the lineage it receives is on disk
+    /// before any entry of it. Both are retried together.
+    pub(crate) async fn fresh_durable_receiver(
+        &self,
+        p: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn crate::raft_net::RaftTransport>,
+        dir: PathBuf,
+    ) -> anyhow::Result<RaftPartition> {
+        crate::discard_member_dir(&dir).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot discard the superseded member directory {}: {e}",
+                dir.display()
+            )
+        })?;
+        let me = u64::from(self.engine.topology().node_id);
+        let part =
+            RaftPartition::bootstrap_fresh_durable_receiver(me, p, engine, transport, dir.clone())
+                .await?;
+        if self.tracks_origins()
+            && let Err(e) = self_promotion::record_origin(&dir, self.lineage_origin(p))
+        {
+            retire_uninstalled_member(&part).await;
+            return Err(e.into());
+        }
+        Ok(part)
+    }
+
+    /// Before the marker of a manual observer promotion commits: the origin of
+    /// the lineage it carries over is durable beside its log. `false`: it is
+    /// not, so nothing may be published. The caller holds the rebuild lock.
+    pub(crate) fn record_promoted_origin(&self, p: u64) -> bool {
+        let Some(dir) = self.raft_member_dir(p).filter(|_| self.tracks_origins()) else {
+            return true;
         };
-        locked(&self.lineage.origins).insert(p, origin);
+        let origin = self.lineage_origin(p);
+        if let Err(e) = self_promotion::record_origin(&dir, origin) {
+            tracing::error!(
+                partition = p,
+                "observer promotion: the origin of the promoted lineage is not durable: {e}"
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Once that marker committed: this node leads the lineage at `epoch`. Not
+    /// before: a rolled-back promotion keeps following the old one.
+    pub(crate) fn note_promoted_origin(&self, p: u64, epoch: u64) {
+        let origin = self.lineage_origin(p);
+        self.set_origin(
+            p,
+            LineageOrigin {
+                epoch,
+                leader: u64::from(self.engine.topology().node_id),
+                origin,
+            },
+        );
     }
 
     /// Reads what the disk held of `p` before this process hosts its first
@@ -1030,8 +1227,8 @@ impl ServerImpl {
             LineageVerdict::Yield(i) => match peer {
                 Some(PeerLineage::Leads(theirs)) => match self.lineage_peers(p).0.get(i).copied() {
                     Some(leader) => {
-                        if let Some(origin) = view.origin(leader, p) {
-                            locked(&self.lineage.origins).insert(p, origin);
+                        if let Some(origin) = view.led_origin(leader, p) {
+                            self.set_origin(p, origin);
                         }
                         self.follow_live_leader(p, local, u64::from(leader), theirs)
                             .await;
@@ -1350,8 +1547,9 @@ impl ServerImpl {
             return;
         };
         locked(&self.lineage.followed).insert(p, theirs.epoch);
-        if let Some(origin) = u32::try_from(leader).ok().and_then(|n| view.origin(n, p)) {
-            locked(&self.lineage.origins).insert(p, origin);
+        let reported = u32::try_from(leader).ok();
+        if let Some(origin) = reported.and_then(|node| view.led_origin(node, p)) {
+            self.note_reported_origin(p, origin);
         }
         locked(&self.lineage.declined).remove(&p);
         locked(&self.lineage.promotions).remove(&p);
@@ -1728,8 +1926,9 @@ impl ServerImpl {
             return Ok(None);
         };
         let from = self.seed_history(p);
+        let origin = self.lineage_origin(p);
         let target = dir.clone();
-        tokio::task::spawn_blocking(move || self_promotion::begin(&target, epoch, from))
+        tokio::task::spawn_blocking(move || self_promotion::begin(&target, epoch, from, origin))
             .await
             .map_err(std::io::Error::other)??;
         Ok(Some(dir))
@@ -1797,7 +1996,14 @@ impl ServerImpl {
                 return false;
             }
         }
-        locked(&self.lineage.origins).insert(p, origin);
+        self.set_origin(
+            p,
+            LineageOrigin {
+                epoch,
+                leader: u64::from(self.engine.topology().node_id),
+                origin,
+            },
+        );
         let history = self.applied_history(p).unwrap_or_default();
         locked(&self.lineage.disk).insert(
             p,
@@ -1828,7 +2034,10 @@ impl ServerImpl {
         let Some(dir) = self.raft_member_dir(p).filter(|_| self.lineage_gated()) else {
             return;
         };
-        if let Err(e) = self_promotion::stamp(&dir, epoch.unwrap_or_default()) {
+        let recorded = self_promotion::record_origin(&dir, self.lineage_origin(p));
+        if let Err(e) =
+            recorded.and_then(|()| self_promotion::stamp(&dir, epoch.unwrap_or_default()))
+        {
             tracing::warn!(
                 partition = p,
                 "leader-durable: cannot stamp the hand-off receiver's lineage: {e}"
