@@ -3689,38 +3689,24 @@ async fn a_slow_election_does_not_fail_an_observer_promotion() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_seed_snapshot_does_not_fail_an_observer_promotion() {
     let (nodes, _root) = observer_ready_to_promote().await;
-    let observer = nodes[OBSERVER as usize].clone();
+    let observer = &nodes[OBSERVER as usize];
     let stall = std::time::Duration::from_millis(crate::LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS)
         + std::time::Duration::from_secs(1);
-    let arm = || {
-        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
-        *observer
-            .rebuild_depth_probe
-            .pause_promotion
-            .lock()
-            .expect("probe lock") = Some(gate.clone());
-        gate
-    };
-    let at_p0 = arm();
-    let promoting = observer.clone();
-    let promotion = tokio::spawn(async move { promoting.promote_observer(1).await });
-    at_p0.0.notified().await;
-    let at_p1 = arm();
-    at_p0.1.notify_one();
-    // Once p1 is being promoted, p0 leads and has not been snapshotted.
-    at_p1.0.notified().await;
-    let p0 = observer.raft_registry().get(0).expect("p0 is promoted");
-    assert_eq!(p0.raft.metrics().borrow().purged, None);
+    let probe = &observer.rebuild_depth_probe.stall_seed_snapshot;
+    // The stall starts with p0's snapshot wait, so how long the promotions
+    // before it take cannot shorten what that wait has to outlast.
+    *probe.lock().expect("probe lock") = Some((0, stall));
     let started = std::time::Instant::now();
-    p0.raft.external_request(move |_| {
-        tokio::task::block_in_place(|| std::thread::sleep(stall));
-    });
-    at_p1.1.notify_one();
-    let report = promotion
+    let report = observer
+        .promote_observer(1)
         .await
-        .expect("join")
         .expect("a slow snapshot only delays the promotion");
     assert!(started.elapsed() >= stall, "the snapshot was stalled");
+    assert_eq!(
+        *probe.lock().expect("probe lock"),
+        None,
+        "p0's snapshot wait took the stall"
+    );
     assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
 }
 

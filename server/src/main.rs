@@ -7554,6 +7554,9 @@ pub(crate) struct RebuildDepthProbe {
     /// Stalls the Raft core of the partition's next promoted member for the
     /// duration, before it counts its own vote (#5061).
     pub(crate) stall_election: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
+    /// Stalls the Raft core of the partition's member for the duration, from
+    /// the moment its seed-snapshot wait starts (#5061).
+    pub(crate) stall_seed_snapshot: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
@@ -25987,6 +25990,20 @@ impl ServerImpl {
         let compaction = if purged {
             None
         } else {
+            #[cfg(test)]
+            {
+                let armed = self
+                    .rebuild_depth_probe
+                    .stall_seed_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_if(|(at, _)| *at == p);
+                if let Some((_, stall)) = armed {
+                    part.raft.external_request(move |_| {
+                        tokio::task::block_in_place(|| std::thread::sleep(stall));
+                    });
+                }
+            }
             Some(part.compact_to_applied(wait_ms).await)
         };
         if let Some(Err(e)) = &compaction {
