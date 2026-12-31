@@ -45,13 +45,13 @@ pub(crate) mod wasm;
 
 #[cfg(feature = "native")]
 pub(crate) use native::{
-    keep_temp_in_memory, open_connection, size_archive_cache, size_projection_cache,
-    wal_autocheckpoint_pages,
+    init_in_memory, keep_temp_in_memory, open_connection, size_archive_cache,
+    size_projection_cache, wal_autocheckpoint_pages,
 };
 #[cfg(all(feature = "wasm", not(feature = "native")))]
 pub(crate) use wasm::{
-    keep_temp_in_memory, open_connection, size_archive_cache, size_projection_cache,
-    wal_autocheckpoint_pages,
+    init_in_memory, keep_temp_in_memory, open_connection, size_archive_cache,
+    size_projection_cache, wal_autocheckpoint_pages,
 };
 
 /// Statements each read-model connection keeps prepared (#4515).
