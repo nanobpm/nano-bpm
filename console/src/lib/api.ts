@@ -5,6 +5,7 @@ import { openLogTail, type LogTail, type LogTailHandlers } from "./logTail";
 // gateway proxy — shapes the generated fetch client can't model. Everything
 // else now goes through the generated SDK in `../gen`.
 
+import { ApiError } from "./apiError";
 import { debug } from "./debugBus";
 import { consoleFetch } from "./consoleSession";
 
@@ -43,7 +44,9 @@ async function getProjectFile(path: string): Promise<ProjectFile> {
   const res = await consoleFetch(`/console/api${path}`);
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
-    throw new Error(detail || `${path} → HTTP ${res.status}`);
+    throw new ApiError(detail || `${path} → HTTP ${res.status}`, {
+      status: res.status,
+    });
   }
   const size = Number(res.headers.get("X-File-Size") ?? "0");
   if (res.headers.get("X-File-Binary") === "true") {
@@ -70,6 +73,18 @@ export function projectFileEx(
   return getProjectFile(
     `/projects/${encodeURIComponent(name)}/file?path=${encodeURIComponent(path)}`,
   );
+}
+
+/// The text of a project's root `nano.app.json`, or null when it has none.
+/// Any other failure throws.
+export async function readAppManifest(name: string): Promise<string | null> {
+  try {
+    const file = await projectFileEx(name, "nano.app.json");
+    return file.binary ? null : file.text;
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null;
+    throw e;
+  }
 }
 
 // --- Import-by-reference filesystem browser (loopback only) ----------------
