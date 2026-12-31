@@ -123,9 +123,9 @@ lost. It was not run on three machines
 5. Remove `NANOBPMN_GROW` from the settings when you like. It has no effect any more.
    Keep all others.
 
-**A node of a grown cluster cannot yet come back with an empty data directory**, with or
-without `NANOBPMN_GROW`. The other two keep working, but the empty node gets no vote and no
-data. See [Replace a node that lost its data](#replace-a-node-that-lost-its-data).
+**A node of a grown cluster cannot yet come back with an empty data directory, or without
+one**, whatever `NANOBPMN_GROW` says. The other two keep working, but that node gets no
+vote and no data. See [Replace a node that lost its data](#replace-a-node-that-lost-its-data).
 
 **Until each partition has three voters**, the first node is still the only one
 that must not be lost: if its disk is lost before that, so is its data. Its history
@@ -141,6 +141,7 @@ take over when it is lost, but the load is not spread.
 | `member 1 has other settings: …` or `has another NANOBPMN_READ_MODEL_REPLICAS` | Give all three nodes the same values |
 | `does not have the same document directory as member 0` | Mount the shared directory on that node |
 | `has … bytes of free disk space, and the data of member 0 needs …` | Free or add disk space |
+| `needs a data directory` | Set `NANOBPMN_DATA_DIR` on that node |
 | `has no data of a single node` | Node 0 must be the existing node, with its own data directory |
 | `cannot read the id of its document directory: …` | Make the document directory readable and writable for that node. If member 0 is named, do it there |
 | `a cluster reads only …journal.jsonl, not the journal …` | The node ran with an unsegmented journal under another name. Rename that file as the message says, or move it away if it is out of date |

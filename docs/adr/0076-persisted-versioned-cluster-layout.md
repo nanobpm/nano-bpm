@@ -653,7 +653,8 @@ An existing cluster upgrades one node at a time, and no partition moves.
   the layout would then record voters that never committed. The model found this too.
 - The check of the expected entry (C3) is in the Raft core, in the turn that appends.
 - **An emptied member of a grown cluster has no vote**, also when `NANOBPMN_GROW` was unset (M3). A member without
-  the record answers a partition message only when its sender said that the cluster did not grow. In a cluster that did
+  the record answers a partition message only when its sender said that the cluster did not grow. That includes a
+  member without a data directory: it has no layout file, so it asks the others (`OriginWatch`). In a cluster that did
   not grow, an emptied voter still votes, as in section 1.
 - A new voter counts as caught up when it is at most 1000 log entries behind.
 - `formal/tla/raft/LayoutGrow.tla` checks the rules. The case of a forced recovery is left to slice 5.

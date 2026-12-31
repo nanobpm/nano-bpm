@@ -581,6 +581,37 @@ async fn a_member_of_an_ordinary_cluster_votes_before_the_layout_exists() {
     assert!(!group.admits_partitions(2), "member 2 is down");
     assert!(group.store.record().is_none());
     // A member with an older release cannot know of a growth.
-    group.note_no_layout(2);
+    group.origin.note_no_layout(2);
     assert!(group.admits_partitions(2));
+}
+
+/// M3: a member that runs in memory has no layout file, and starts without its log
+/// each time. So it has no vote in a cluster that grew, and one in any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_in_memory_votes_only_in_a_cluster_that_did_not_grow() {
+    let watch = |c: &Cluster| OriginWatch::new(1, 3, Arc::new(From(c.wire.clone())));
+    let mut g = Growing::new();
+    for m in 0..3 {
+        g.start(growing(m));
+    }
+    g.cluster
+        .wait("the cluster grew", |_| g.grown(&[0, 1, 2]))
+        .await;
+    g.stop(1).await;
+    let member = watch(&g.cluster);
+    assert!(!member.admits_partitions(2), "it has not asked yet");
+    member.step().await;
+    for sender in 0..3 {
+        assert!(!member.admits_partitions(sender));
+    }
+    // One member that knows of the growth outweighs one that does not.
+    member.origin().note_no_layout(2);
+    assert!(!member.admits_partitions(2));
+
+    let mut c = Cluster::new(3, &[]);
+    c.start(0);
+    let member = watch(&c);
+    member.step().await;
+    assert!(member.admits_partitions(0));
+    assert!(!member.admits_partitions(2), "member 2 is down");
 }

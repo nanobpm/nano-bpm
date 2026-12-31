@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use axum::http::StatusCode;
 use nano_server_raft::layout_group::{
     ChangeRequest, ClusterLayout, Documents, LAYOUT_FILE, LayoutGroup, LayoutSettings, LayoutStore,
-    NO_LAYOUT_STATUS, Resources,
+    NO_LAYOUT_STATUS, OriginWatch, Resources,
 };
 use nano_server_runtime::cluster::{
     ClusterSettings, Topology, observers_header, parse_node_id, parse_nodes, parse_observers,
@@ -27,6 +27,9 @@ use crate::{ReplicationMode, ServerImpl, grow, node_identity, promoted_lineage};
 
 /// Set once the node starts its part of the group. Empty on a single node.
 pub(crate) type Slot = Arc<OnceLock<Arc<LayoutGroup>>>;
+
+/// Set instead of [`Slot`] on a clustered node that starts without a layout file.
+pub(crate) type WatchSlot = Arc<OnceLock<Arc<OriginWatch>>>;
 
 /// The store and settings of a node that takes part.
 pub(crate) struct Start {
@@ -229,6 +232,11 @@ fn resolve(
     )
     .map_err(|(_, e)| e)?;
     if growing {
+        if root.is_none() {
+            return Err(format!(
+                "{GROW_ENV} needs a data directory: set NANOBPMN_DATA_DIR"
+            ));
+        }
         return growing_cluster(settings, mode);
     }
     Ok(Resolved {
@@ -427,12 +435,39 @@ impl ServerImpl {
     /// waits for it, so the partitions serve without its quorum (V5).
     pub(crate) fn start_layout_group(&self, start: Option<Start>) {
         let Some(Start { store, settings }) = start else {
+            self.watch_origin();
             return;
         };
         let group = LayoutGroup::new(settings, store, Arc::new(self.peers.clone()));
         let group = Arc::new(group.with_partitions(Arc::new(grow::Partitions(self.clone()))));
         if self.layout_group.set(group.clone()).is_ok() {
             tokio::spawn(async move { group.run().await });
+        }
+    }
+
+    /// A clustered node without a layout file, such as one that runs in memory,
+    /// asks the others whether the cluster grew. Until they answer it has no vote.
+    fn watch_origin(&self) {
+        let topology = self.engine.topology();
+        if topology.is_single_node() {
+            return;
+        }
+        let peers = Arc::new(self.peers.clone());
+        let watch = OriginWatch::new(topology.node_id, topology.peers.len(), peers);
+        let watch = Arc::new(watch);
+        if self.origin_watch.set(watch.clone()).is_ok() {
+            tokio::spawn(async move { watch.run().await });
+        }
+    }
+
+    /// Whether this node may answer the Raft messages that `sender` sends for a
+    /// partition (M3): an emptied member of a cluster that grew may not.
+    pub(crate) fn admits_partitions(&self, sender: Option<u32>) -> bool {
+        match (self.layout_group.get(), self.origin_watch.get()) {
+            (Some(group), _) => sender.is_some_and(|s| group.admits_partitions(s)),
+            (None, Some(watch)) => sender.is_some_and(|s| watch.admits_partitions(s)),
+            // Only a single node: a clustered one sets one of them before it serves.
+            (None, None) => true,
         }
     }
 
@@ -679,6 +714,18 @@ mod tests {
             (GROW_ENV, "1"),
             ("NANOBPMN_PARTITIONS", partitions),
         ]
+    }
+
+    /// Without a data directory nothing would be left of the growth after a restart.
+    #[test]
+    fn a_node_without_a_data_directory_does_not_grow() {
+        let var = |name: &str| {
+            let vars = grow("1");
+            let value = vars.iter().find(|(k, _)| *k == name);
+            value.map(|(_, v)| v.to_string())
+        };
+        let e = resolve(None, &var, 1, ReplicationMode::Quorum).unwrap_err();
+        assert!(e.contains("NANOBPMN_DATA_DIR"), "{e}");
     }
 
     /// A journal of two partitions.

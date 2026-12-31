@@ -1862,6 +1862,7 @@ type TestHook = Box<dyn FnOnce() + Send>;
 pub struct ServerImpl {
     engine: Partitions,
     pub(crate) layout_group: layout_group::Slot,
+    pub(crate) origin_watch: layout_group::WatchSlot,
     /// The engine enforcement setting and whether it is in force here (#4092).
     pub(crate) engine_enforcement: Arc<engine_enforcement::Status>,
     /// Leader-side outcomes of forwarded evaluations by forward id (#3692).
@@ -3229,6 +3230,7 @@ impl ServerImpl {
         let server = Self {
             engine,
             layout_group: Arc::default(),
+            origin_watch: Arc::default(),
             engine_enforcement: Arc::default(),
             forwarded_evaluations: Arc::default(),
             store,
@@ -4366,11 +4368,8 @@ impl ServerImpl {
                 }
             }))?;
         // M3 (#4337): an emptied member of a grown cluster must not vote.
-        if let Some(group) = self.layout_group.get()
-            && !crate::raft_net::sender_of(&req)
-                .and_then(|from| u32::try_from(from).ok())
-                .is_some_and(|from| group.admits_partitions(from))
-        {
+        let sender = crate::raft_net::sender_of(&req).and_then(|from| u32::try_from(from).ok());
+        if !self.admits_partitions(sender) {
             return Err((503, "this member is not in the cluster layout yet".into()));
         }
         // #4706 review: before anything queues on the core, and until it answers.

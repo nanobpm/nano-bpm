@@ -504,3 +504,67 @@ fn a_cancelled_grow_leaves_one_voter_and_can_start_again() {
     }
     g.assert_identical("after the second try");
 }
+
+/// Starts member `id` without a data directory, so it runs in memory.
+fn start_in_memory(c: &mut Cluster, id: usize) {
+    let mut cmd = c.command(id);
+    cmd.env_remove("NANOBPMN_DATA_DIR")
+        .env_remove("NANOBPMN_JOURNAL")
+        .env("NANOBPMN_READ_MODEL_REPLICAS", "owner");
+    c.members[id].guard = Some(ServerGuard::new(cmd.spawn().unwrap()));
+}
+
+/// M3: a member of a grown cluster that comes back in memory, without
+/// `NANOBPMN_GROW`, does not help a member that missed writes to a majority.
+#[test]
+fn a_member_that_comes_back_in_memory_has_no_vote() {
+    let mut g = Grow::single_node_with_history();
+    g.start_all();
+    g.wait_grown("before the outage");
+    g.c.set_env("NANOBPMN_GROW", "0");
+    g.c.stop(2);
+    g.work(0, 5, "without node 2");
+    g.c.stop(0);
+    g.c.stop(1);
+
+    start_in_memory(&mut g.c, 1);
+    g.c.start(2);
+    let told = "this member has no data directory";
+    let mut quiet_since = None;
+    let until = Instant::now() + LIMIT;
+    // Several election timeouts after it knows.
+    while quiet_since.is_none_or(|t: Instant| t.elapsed() < Duration::from_secs(10)) {
+        g.c.assert_running();
+        for id in [1, 2] {
+            let leader = g.c.leaders(id).map(|l| l[0]);
+            assert!(!matches!(leader, Some(1 | 2)), "node {id} has {leader:?}");
+        }
+        let log = std::fs::read_to_string(g.c.members[1].log_path()).unwrap();
+        if quiet_since.is_none() && log.contains(told) {
+            quiet_since = Some(Instant::now());
+        }
+        assert!(Instant::now() < until, "node 1 did not learn of the growth");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    g.c.start(0);
+    for id in [0, 2] {
+        g.work(id, 2, "with the first node back");
+        g.assert_found(id, "with the first node back");
+    }
+}
+
+/// A cluster that runs in memory from the start did not grow, and works.
+#[test]
+fn a_cluster_in_memory_still_elects_leaders() {
+    let mut c = Cluster::new::<3>(3, &[]);
+    for id in 0..3 {
+        start_in_memory(&mut c, id);
+    }
+    c.wait_converged("the cluster in memory");
+    c.deploy(0, "demo", &service_task_bpmn("demo"));
+    let mut e = Expected::default();
+    wait_for("work in memory", LIMIT, || {
+        work_once(c.port(1), &mut e, true)
+    });
+}

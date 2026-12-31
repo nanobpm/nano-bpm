@@ -82,11 +82,14 @@ use crate::raft_net::{
 };
 
 mod change;
+mod origin;
 mod runner;
 mod store;
 
 use change::GROWN_VOTERS;
 pub use change::{Copies, LayoutChange, StartedStep};
+use origin::Origin;
+pub use origin::OriginWatch;
 pub use runner::{
     ChangeRequest, DEBUG_PARK_STEP_ENV, DEBUG_STEP_PARKED_LINE, PartitionMembers, PartitionStep,
     PartitionView,
@@ -909,16 +912,6 @@ impl From<&str> for Waiting {
     }
 }
 
-/// What the other members said about how the cluster began. A member without the
-/// record needs it: it may be an emptied member of a cluster that grew.
-#[derive(Default)]
-struct Origin {
-    /// Some member knows that the cluster grew, or can.
-    grew: bool,
-    /// The members that said that they know of no growth.
-    fixed: BTreeSet<u32>,
-}
-
 /// This member's part in the layout group.
 pub struct LayoutGroup {
     settings: LayoutSettings,
@@ -932,7 +925,7 @@ pub struct LayoutGroup {
     raft: OnceCell<LayoutRaft>,
     /// The members known to hold the record.
     holders: Mutex<BTreeSet<u32>>,
-    origin: Mutex<Origin>,
+    origin: Origin,
     /// What the group waits for, for the log and the status.
     waiting: Mutex<Option<String>>,
 }
@@ -951,7 +944,7 @@ impl LayoutGroup {
             followed: Mutex::default(),
             raft: OnceCell::new(),
             holders: Mutex::default(),
-            origin: Mutex::default(),
+            origin: Origin::default(),
             waiting: Mutex::default(),
         }
     }
@@ -975,28 +968,7 @@ impl LayoutGroup {
         if self.settings.growing {
             return !self.settings.is_joining();
         }
-        let origin = self.origin.lock().unwrap_or_else(PoisonError::into_inner);
-        !origin.grew && origin.fixed.contains(&sender)
-    }
-
-    /// Remembers what `hello` says about how the cluster began.
-    fn note_origin(&self, hello: &Hello) {
-        let grew = match &hello.record {
-            // A cluster that grew keeps the record of its first member.
-            Some(record) => record.members.len() == 1,
-            None => hello.grow.is_some(),
-        };
-        let mut origin = self.origin.lock().unwrap_or_else(PoisonError::into_inner);
-        if grew {
-            origin.grew = true;
-        } else {
-            origin.fixed.insert(hello.member);
-        }
-    }
-
-    fn note_no_layout(&self, member: u32) {
-        let mut origin = self.origin.lock().unwrap_or_else(PoisonError::into_inner);
-        origin.fixed.insert(member);
+        self.origin.admits(sender)
     }
 
     /// Forms the group and keeps it complete, until the process ends.
@@ -1083,28 +1055,12 @@ impl LayoutGroup {
 
     /// Asks every other member that is not in `known`, at the same time.
     async fn ask_hellos(&self, known: &BTreeSet<u32>) -> Result<Vec<Hello>, String> {
-        let request = to_wire(&LayoutRequest::Hello(self.hello()))?;
-        let asks = (0u32..)
+        let others = (0u32..)
             .take(self.settings.topology.peers.len())
-            .filter(|id| *id != self.member() && !known.contains(id))
-            .map(|id| {
-                let request = request.clone();
-                async move {
-                    let answer = self.transport.request(id, request, HELLO_TIMEOUT).await;
-                    if let Err(AskError::NoLayout(_)) = answer {
-                        self.note_no_layout(id);
-                    }
-                    let hello: Hello = serde_json::from_value(answer.ok()?).ok()?;
-                    if hello.member != id {
-                        return None;
-                    }
-                    // At once: a member that is down holds up the other answers.
-                    self.note_origin(&hello);
-                    Some(hello)
-                }
-            });
-        let hellos = futures_util::future::join_all(asks).await;
-        Ok(hellos.into_iter().flatten().collect())
+            .filter(|id| *id != self.member() && !known.contains(id));
+        self.origin
+            .ask(&*self.transport, self.hello(), others)
+            .await
     }
 
     /// Agrees to another member's record, unless this member has one.
@@ -1284,7 +1240,7 @@ impl LayoutGroup {
         let request: LayoutRequest = serde_json::from_value(request).map_err(|e| e.to_string())?;
         let (group, message) = match request {
             LayoutRequest::Hello(hello) => {
-                self.note_origin(&hello);
+                self.origin.note(&hello);
                 // An objection is not an error here: this member still says who
                 // it is, and its own next step reports the objection.
                 let _ = self.agree(&hello).await;
