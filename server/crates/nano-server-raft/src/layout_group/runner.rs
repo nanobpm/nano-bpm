@@ -217,7 +217,9 @@ impl LayoutGroup {
         Ok(())
     }
 
-    /// Stores the change that adds the other members of the settings.
+    /// Stores the change that adds the other members of the settings. `hellos` are
+    /// of the other members. This one is any member that leads the layout group: the
+    /// data to copy is that of member 0.
     async fn start_grow(
         &self,
         raft: &LayoutRaft,
@@ -228,11 +230,14 @@ impl LayoutGroup {
             .settings
             .draft()
             .ok_or("these settings describe no layout")?;
-        let source = (self.settings.resources)();
+        let own = self.hello();
+        let mut source = None;
         let mut members = Vec::new();
-        for (id, wanted) in draft.by_id().filter(|(id, _)| *id != 0) {
+        // Member 0 comes first.
+        for (id, wanted) in draft.by_id() {
             let hello = hellos
                 .iter()
+                .chain([&own])
                 .find(|h| h.member == id)
                 .ok_or_else(|| format!("member {id} has not answered"))?;
             let Some(offer) = &hello.grow else {
@@ -251,7 +256,11 @@ impl LayoutGroup {
                     draft.differences(other).join(", ")
                 )));
             }
-            if let Some(reason) = offer.resources.refusal(&source) {
+            let Some(source) = source else {
+                source = Some(&offer.resources);
+                continue;
+            };
+            if let Some(reason) = offer.resources.refusal(source) {
                 return Err(Waiting::operator(format!("member {id} {reason}")));
             }
             members.push(GenesisMember {
@@ -425,6 +434,7 @@ impl LayoutGroup {
         self.transport
             .request(member, request, PARTITION_TIMEOUT)
             .await
+            .map_err(String::from)
     }
 
     /// Asks every member, because only the leader answers and any can lead. A
@@ -496,7 +506,8 @@ impl LayoutGroup {
             }
             (ChangeRequest::Cancel, None) => Err("no layout change is in progress".into()),
             (ChangeRequest::Grow, _) => {
-                let hellos = self.exchange_hellos().await?;
+                // All of them: a member that holds the record also has an offer.
+                let hellos = self.ask_hellos(&BTreeSet::new()).await?;
                 self.start_grow(raft, &layout, &hellos)
                     .await
                     .map_err(|w| w.reason)

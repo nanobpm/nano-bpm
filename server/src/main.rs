@@ -4490,11 +4490,6 @@ impl ServerImpl {
         // replication needs; the stage timings attribute deadline misses.
         // #4706 review: a large payload takes its slot before it queues there,
         // and keeps it until the core has answered.
-        if let Some(group) = self.layout_group.get()
-            && !group.admits_partitions()
-        {
-            return Err((503, "this member is not in the cluster layout yet".into()));
-        }
         let part = self.raft.get(partition).ok_or_else(|| {
             (
                 404u16,
@@ -4512,6 +4507,14 @@ impl ServerImpl {
                     (400u16, format!("malformed raft rpc: {e}"))
                 }
             }))?;
+        // M3 (#4337): an emptied member of a grown cluster must not vote.
+        if let Some(group) = self.layout_group.get()
+            && !crate::raft_net::sender_of(&req)
+                .and_then(|from| u32::try_from(from).ok())
+                .is_some_and(|from| group.admits_partitions(from))
+        {
+            return Err((503, "this member is not in the cluster layout yet".into()));
+        }
         // #4706 review: before anything queues on the core, and until it answers.
         let _slot = part.admit_inbound(&req).map_err(|e| (503u16, e))?;
         // #1661: lenient state can reach this node over the wire, and a later
@@ -6424,9 +6427,7 @@ fn archive_epoch_path(shard: Option<&std::path::Path>) -> std::io::Result<std::p
     let shard = shard.ok_or_else(|| {
         std::io::Error::other("an in-memory read model has no durable archive epoch")
     })?;
-    let mut p = shard.as_os_str().to_owned();
-    p.push(".archive-epoch");
-    Ok(p.into())
+    Ok(nano_server_storage::readstore::archive_epoch_path(shard))
 }
 
 /// Whether node `me` is the current raft leader of partition `p` in

@@ -11,7 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::durable_fs::sync_dir;
-use crate::readstore::{ReadStore, shard_db_path};
+use crate::readstore::{ReadStore, archive_epoch_path, shard_db_path};
 use crate::seglog;
 
 /// Converts `dir` and the read model at `db`. Returns whether there was anything
@@ -28,23 +28,25 @@ pub fn convert_single_to_multi(dir: &Path, db: Option<&Path>) -> io::Result<bool
 /// [`convert_single_to_multi`] that stops after `steps` steps, as a crash would.
 fn convert_until(dir: &Path, db: Option<&Path>, steps: usize) -> io::Result<bool> {
     let snapshots = seglog::list_checkpoints(dir)?;
-    let single_db = db.filter(|p| p.exists());
-    if snapshots.is_empty() && single_db.is_none() {
+    let files = match (db, shard_db_path(db, 0, false)) {
+        (Some(from), Some(to)) => read_model_files(from, &to)?,
+        _ => Vec::new(),
+    };
+    if snapshots.is_empty() && files.is_empty() {
         return Ok(false);
     }
-    let shard_db = shard_db_path(db, 0, false);
-    if let (Some(from), Some(to)) = (single_db, &shard_db)
-        && to.try_exists()?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "both {} and {} exist, and only one can hold this node's history; move the \
-                 one that is out of date away",
-                from.display(),
-                to.display()
-            ),
-        ));
+    for (from, to) in &files {
+        if to.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "both {} and {} exist, and only one can hold this node's history; move the \
+                     one that is out of date away",
+                    from.display(),
+                    to.display()
+                ),
+            ));
+        }
     }
 
     let mut left = steps;
@@ -73,8 +75,17 @@ fn convert_until(dir: &Path, db: Option<&Path>, steps: usize) -> io::Result<bool
     if crashed() {
         return Ok(true);
     }
-    if let (Some(from), Some(to)) = (single_db, &shard_db) {
-        move_read_model(from, to)?;
+    for (from, _) in &files {
+        merge_wal(from)?;
+    }
+    for (from, to) in &files {
+        fs::rename(from, to)?;
+        if crashed() {
+            return Ok(true);
+        }
+    }
+    if let Some((_, to)) = files.last() {
+        sync_dir(crate::basecopy::parent_dir(to))?;
     }
     if crashed() {
         return Ok(true);
@@ -90,27 +101,57 @@ fn convert_until(dir: &Path, db: Option<&Path>, steps: usize) -> io::Result<bool
     Ok(true)
 }
 
-/// Renames a closed read model. Its write-ahead log would not follow the rename,
-/// so it must be empty first: closing the last connection copies it back.
-fn move_read_model(from: &Path, to: &Path) -> io::Result<()> {
-    drop(ReadStore::open(Some(from)).map_err(io::Error::other)?);
-    let wal = PathBuf::from(format!("{}-wal", from.display()));
-    if fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
-        return Err(io::Error::other(format!(
-            "{} still has unmerged changes; is another process using the read model?",
-            from.display()
-        )));
+/// Every file of the read model at `from` that exists, with its path at `to`. A
+/// repeat after a crash finds the ones that are left.
+fn read_model_files(from: &Path, to: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    let mut files = ReadStore::files_to_move(from, to)?;
+    let epoch = archive_epoch_path(from);
+    if epoch.try_exists()? {
+        files.insert(0, (epoch, archive_epoch_path(to)));
     }
-    fs::rename(from, to)?;
-    match to.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(parent) => sync_dir(parent),
-        None => sync_dir(Path::new(".")),
+    Ok(files)
+}
+
+/// Copies the write-ahead log of a closed database back into it: the log would not
+/// follow a rename. Not with [`ReadStore::open`], which makes the files that a
+/// crash already moved again, empty.
+fn merge_wal(db: &Path) -> io::Result<()> {
+    let beside = |suffix: &str| {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let has_changes = |log: &Path| match fs::metadata(log) {
+        Ok(m) => Ok(m.len() > 0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    let logs = [beside("-wal"), beside("-journal")];
+    let mut open = false;
+    for log in &logs {
+        open |= has_changes(log)?;
     }
+    if open {
+        let conn = rusqlite::Connection::open(db).map_err(io::Error::other)?;
+        // The first read rolls an unfinished transaction back.
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .and_then(|()| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())))
+            .map_err(io::Error::other)?;
+    }
+    for log in &logs {
+        if has_changes(log)? {
+            return Err(io::Error::other(format!(
+                "{} still has unmerged changes; is another process using the read model?",
+                db.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use nanobpmn_engine_core::{Command, ProcessBuilder};
+    use nanobpmn_engine_core::{Command, Event, ProcessBuilder};
 
     use super::*;
     use crate::journal::{Journal, SharedWriter};
@@ -131,6 +172,64 @@ mod tests {
 
         fn db(&self) -> PathBuf {
             self.0.join("read-model.db")
+        }
+
+        fn archive(&self) -> PathBuf {
+            self.0.join("read-model.terminal-archive.db")
+        }
+    }
+
+    /// An instance that finished before the oldest snapshot.
+    const FINISHED: u64 = 42;
+
+    fn count(db: &Path, sql: &str) -> i64 {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let conn = rusqlite::Connection::open_with_flags(db, flags).unwrap();
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn finished_in(db: &Path) -> i64 {
+        count(
+            db,
+            &format!("SELECT count(*) FROM process_instances WHERE key = {FINISHED}"),
+        )
+    }
+
+    fn rows_in(db: &Path, table: &str) -> i64 {
+        count(db, &format!("SELECT count(*) FROM {table}"))
+    }
+
+    /// A read model with [`FINISHED`] in its archive only, and the other files that
+    /// can be beside it.
+    fn read_model(dir: &Dir) {
+        let store = ReadStore::open(Some(&dir.db())).unwrap();
+        let created = Event::ProcessInstanceCreated {
+            instance_key: FINISHED,
+            process_id: "demo".into(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let completed = Event::ProcessInstanceCompleted {
+            instance_key: FINISHED,
+        };
+        store.export(&[&created, &completed]).unwrap();
+        store.reset().unwrap();
+        store.cover_raft_index(7).unwrap();
+        drop(store);
+        assert_eq!(finished_in(&dir.archive()), 1);
+        assert_eq!(finished_in(&dir.db()), 0);
+        fs::write(archive_epoch_path(&dir.db()), b"epoch").unwrap();
+        for rest in ["history.ledger", "history.3", "incomplete"] {
+            let db = dir.0.join(format!("read-model.{rest}.sqlite"));
+            let conn = rusqlite::Connection::open(db).unwrap();
+            conn.execute_batch("CREATE TABLE t (a); INSERT INTO t VALUES (1);")
+                .unwrap();
         }
     }
 
@@ -168,10 +267,7 @@ mod tests {
         drop(journal);
         // Without the cold archive only the snapshot has the compacted prefix.
         assert!(seglog::prune_cold_archive(&dir.0, covered) > 0);
-        ReadStore::open(Some(&dir.db()))
-            .unwrap()
-            .cover_raft_index(7)
-            .unwrap();
+        read_model(dir);
 
         let (engine, recovery) = seglog::recover(&dir.0).unwrap();
         assert!(recovery.first_index > 0);
@@ -192,6 +288,19 @@ mod tests {
         );
         let shard = shard_db_path(Some(&dir.db()), 0, false).unwrap();
         assert!(!dir.db().exists());
+        assert!(!dir.archive().exists());
+        // The archive is the only place that has this instance.
+        let archive = dir.0.join("read-model.p0.terminal-archive.db");
+        assert_eq!(finished_in(&archive), 1);
+        assert_eq!(finished_in(&shard), 0);
+        assert_eq!(fs::read(archive_epoch_path(&shard)).unwrap(), b"epoch");
+        for rest in ["history.ledger", "history.3", "incomplete"] {
+            assert!(!dir.0.join(format!("read-model.{rest}.sqlite")).exists());
+            let moved = dir.0.join(format!("read-model.p0.{rest}.sqlite"));
+            assert_eq!(rows_in(&moved, "t"), 1, "{rest}");
+            // A store without the history split does not open beside them.
+            fs::remove_file(moved).unwrap();
+        }
         assert_eq!(
             ReadStore::open(Some(&shard))
                 .unwrap()
@@ -205,7 +314,7 @@ mod tests {
     /// nothing is lost and nothing is rewound.
     #[test]
     fn a_conversion_survives_a_crash_at_every_step() {
-        for steps in 0..8 {
+        for steps in 0..12 {
             let dir = Dir::new(&format!("crash-{steps}"));
             let (state, total) = single_node(&dir);
             convert_until(&dir.0, Some(&dir.db()), steps).unwrap();
@@ -237,6 +346,42 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert!(dir.db().exists());
         assert!(!dir.0.join(seglog::MULTI_SNAP_NAME).exists());
+    }
+
+    /// A process that was killed leaves its last changes in the write-ahead logs. They
+    /// move too, also when the conversion is interrupted.
+    #[test]
+    fn unmerged_changes_of_a_killed_process_move_too() {
+        for steps in 0..12 {
+            let source = Dir::new(&format!("wal-source-{steps}"));
+            single_node(&source);
+            let dir = Dir::new(&format!("wal-{steps}"));
+            let dbs = [source.db(), source.archive()];
+            let open = dbs.map(|db| {
+                let conn = rusqlite::Connection::open(db).unwrap();
+                conn.execute_batch(
+                    "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+                     CREATE TABLE late (a); INSERT INTO late VALUES (1);",
+                )
+                .unwrap();
+                conn
+            });
+            for entry in fs::read_dir(&source.0).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                if entry.file_type().unwrap().is_file() && !name.to_string_lossy().ends_with("-shm")
+                {
+                    fs::copy(entry.path(), dir.0.join(name)).unwrap();
+                }
+            }
+            drop(open);
+            assert!(fs::metadata(dir.0.join("read-model.db-wal")).unwrap().len() > 0);
+            convert_until(&dir.0, Some(&dir.db()), steps).unwrap();
+            convert_single_to_multi(&dir.0, Some(&dir.db())).unwrap();
+            for moved in ["read-model.p0.db", "read-model.p0.terminal-archive.db"] {
+                assert_eq!(rows_in(&dir.0.join(moved), "late"), 1, "{moved} {steps}");
+            }
+        }
     }
 
     /// Without the conversion the clustered start refuses the directory, so a

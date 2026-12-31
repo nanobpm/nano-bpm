@@ -583,12 +583,24 @@ pub struct GrowOffer {
     pub resources: Resources,
 }
 
+/// Where a member keeps its documents.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Documents {
+    #[default]
+    InMemory,
+    /// In the directory that holds this id.
+    Directory(String),
+    /// In a directory whose id cannot be read, for this reason. It is not known to
+    /// be the directory of any other member, not even of one with the same reason.
+    Unknown(String),
+}
+
 /// What a member has for the copies of a grow (ADR 0076, S1).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resources {
-    /// The id kept in the document directory, `None` when documents are in memory.
-    pub documents: Option<String>,
+    pub documents: Documents,
     /// Free disk space for its data, if it can be measured.
     pub free_bytes: Option<u64>,
     /// The size of its data.
@@ -598,6 +610,15 @@ pub struct Resources {
 impl Resources {
     /// Why a member with `self` cannot get a copy of all data of `source`.
     fn refusal(&self, source: &Self) -> Option<String> {
+        if let Documents::Unknown(e) = &self.documents {
+            return Some(format!("cannot read the id of its document directory: {e}"));
+        }
+        if let Documents::Unknown(e) = &source.documents {
+            return Some(format!(
+                "cannot be compared with member 0, which cannot read the id of its document \
+                 directory: {e}"
+            ));
+        }
         if self.documents != source.documents {
             return Some(
                 "does not have the same document directory as member 0. Documents are not \
@@ -687,6 +708,26 @@ fn to_wire<T: Serialize>(message: &T) -> Result<Value, String> {
     }
 }
 
+/// Why a request got no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AskError {
+    /// The member answered that it has no layout: an older release, or a node
+    /// without a durable data directory.
+    NoLayout(String),
+    Failed(String),
+}
+
+impl From<AskError> for String {
+    fn from(e: AskError) -> Self {
+        match e {
+            AskError::NoLayout(e) | AskError::Failed(e) => e,
+        }
+    }
+}
+
+/// The status of an answer that says that the member has no layout.
+pub const NO_LAYOUT_STATUS: u16 = 404;
+
 /// Carries a request to member `target` and returns its answer.
 pub trait LayoutTransport: Send + Sync + 'static {
     fn request(
@@ -694,16 +735,22 @@ pub trait LayoutTransport: Send + Sync + 'static {
         target: u32,
         request: Value,
         timeout: Duration,
-    ) -> BoxFuture<'_, Result<Value, String>>;
+    ) -> BoxFuture<'_, Result<Value, AskError>>;
 }
 
 /// The answer in a frame. The frame has no body for an answer that says nothing
 /// more than that it is done: JSON `null` and "no body" are the same there.
-fn read_answer(target: u32, answer: PeerResult) -> Result<Value, String> {
+fn read_answer(target: u32, answer: PeerResult) -> Result<Value, AskError> {
     let body = answer.body.unwrap_or_default();
     match answer.status {
         200 => Ok(body),
-        status => Err(format!("member {target} answered {status}: {body}")),
+        status => {
+            let e = format!("member {target} answered {status}: {body}");
+            Err(match status {
+                NO_LAYOUT_STATUS => AskError::NoLayout(e),
+                _ => AskError::Failed(e),
+            })
+        }
     }
 }
 
@@ -713,25 +760,29 @@ impl LayoutTransport for PeerSet {
         target: u32,
         request: Value,
         timeout: Duration,
-    ) -> BoxFuture<'_, Result<Value, String>> {
+    ) -> BoxFuture<'_, Result<Value, AskError>> {
         Box::pin(async move {
             let send = async {
-                let link = self
-                    .raft_link(target)
-                    .await
-                    .map_err(|e| format!("cannot reach member {target}: {e:?}"))?;
+                let link = self.raft_link(target).await.map_err(|e| {
+                    AskError::Failed(format!("cannot reach member {target}: {e:?}"))
+                })?;
                 if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_LAYOUT_GROUP) {
-                    return Err(format!("member {target} runs a release without a layout"));
+                    return Err(AskError::NoLayout(format!(
+                        "member {target} runs a release without a layout"
+                    )));
                 }
                 let answer = link
                     .layout_group(request, timeout)
                     .await
-                    .map_err(|e| format!("member {target}: {e:?}"))?;
+                    .map_err(|e| AskError::Failed(format!("member {target}: {e:?}")))?;
                 read_answer(target, answer)
             };
             tokio::time::timeout(timeout, send)
                 .await
-                .unwrap_or_else(|_| Err(format!("member {target} did not answer in time")))
+                .unwrap_or_else(|_| {
+                    let e = format!("member {target} did not answer in time");
+                    Err(AskError::Failed(e))
+                })
         })
     }
 }
@@ -858,6 +909,16 @@ impl From<&str> for Waiting {
     }
 }
 
+/// What the other members said about how the cluster began. A member without the
+/// record needs it: it may be an emptied member of a cluster that grew.
+#[derive(Default)]
+struct Origin {
+    /// Some member knows that the cluster grew, or can.
+    grew: bool,
+    /// The members that said that they know of no growth.
+    fixed: BTreeSet<u32>,
+}
+
 /// This member's part in the layout group.
 pub struct LayoutGroup {
     settings: LayoutSettings,
@@ -871,6 +932,7 @@ pub struct LayoutGroup {
     raft: OnceCell<LayoutRaft>,
     /// The members known to hold the record.
     holders: Mutex<BTreeSet<u32>>,
+    origin: Mutex<Origin>,
     /// What the group waits for, for the log and the status.
     waiting: Mutex<Option<String>>,
 }
@@ -889,6 +951,7 @@ impl LayoutGroup {
             followed: Mutex::default(),
             raft: OnceCell::new(),
             holders: Mutex::default(),
+            origin: Mutex::default(),
             waiting: Mutex::default(),
         }
     }
@@ -899,11 +962,41 @@ impl LayoutGroup {
         self
     }
 
-    /// Whether this member may answer the Raft messages of its partitions. A
-    /// member that joins may only once a layout named its data directory: one
-    /// whose disk was emptied could otherwise vote again without its log (M3).
-    pub fn admits_partitions(&self) -> bool {
-        !self.settings.is_joining() || self.store.record().is_some()
+    /// Whether this member may answer the Raft messages that `sender` sends for a
+    /// partition. In a cluster that grew it may only once a layout named its data
+    /// directory: one whose disk was emptied could otherwise vote again without its
+    /// log (M3). Its own settings do not say that the cluster grew, because
+    /// `NANOBPMN_GROW` can be unset afterwards. So without the record the sender
+    /// must have said that it knows of no growth.
+    pub fn admits_partitions(&self, sender: u32) -> bool {
+        if self.store.record().is_some() {
+            return true;
+        }
+        if self.settings.growing {
+            return !self.settings.is_joining();
+        }
+        let origin = self.origin.lock().unwrap_or_else(PoisonError::into_inner);
+        !origin.grew && origin.fixed.contains(&sender)
+    }
+
+    /// Remembers what `hello` says about how the cluster began.
+    fn note_origin(&self, hello: &Hello) {
+        let grew = match &hello.record {
+            // A cluster that grew keeps the record of its first member.
+            Some(record) => record.members.len() == 1,
+            None => hello.grow.is_some(),
+        };
+        let mut origin = self.origin.lock().unwrap_or_else(PoisonError::into_inner);
+        if grew {
+            origin.grew = true;
+        } else {
+            origin.fixed.insert(hello.member);
+        }
+    }
+
+    fn note_no_layout(&self, member: u32) {
+        let mut origin = self.origin.lock().unwrap_or_else(PoisonError::into_inner);
+        origin.fixed.insert(member);
     }
 
     /// Forms the group and keeps it complete, until the process ends.
@@ -980,25 +1073,34 @@ impl LayoutGroup {
 
     /// Asks every member not known to hold the record, at the same time.
     async fn exchange_hellos(&self) -> Result<Vec<Hello>, String> {
-        let request = to_wire(&LayoutRequest::Hello(self.hello()))?;
         let known = self
             .holders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        self.ask_hellos(&known).await
+    }
+
+    /// Asks every other member that is not in `known`, at the same time.
+    async fn ask_hellos(&self, known: &BTreeSet<u32>) -> Result<Vec<Hello>, String> {
+        let request = to_wire(&LayoutRequest::Hello(self.hello()))?;
         let asks = (0u32..)
             .take(self.settings.topology.peers.len())
             .filter(|id| *id != self.member() && !known.contains(id))
             .map(|id| {
                 let request = request.clone();
                 async move {
-                    let answer = self
-                        .transport
-                        .request(id, request, HELLO_TIMEOUT)
-                        .await
-                        .ok()?;
-                    let hello: Hello = serde_json::from_value(answer).ok()?;
-                    (hello.member == id).then_some(hello)
+                    let answer = self.transport.request(id, request, HELLO_TIMEOUT).await;
+                    if let Err(AskError::NoLayout(_)) = answer {
+                        self.note_no_layout(id);
+                    }
+                    let hello: Hello = serde_json::from_value(answer.ok()?).ok()?;
+                    if hello.member != id {
+                        return None;
+                    }
+                    // At once: a member that is down holds up the other answers.
+                    self.note_origin(&hello);
+                    Some(hello)
                 }
             });
         let hellos = futures_util::future::join_all(asks).await;
@@ -1013,16 +1115,15 @@ impl LayoutGroup {
         if self.store.record().is_some() {
             return Ok(());
         }
+        let named = hello.joined.iter().find(|(id, _)| *id == self.member());
+        if named.is_some_and(|(_, directory)| *directory != self.settings.directory_id) {
+            return Err(Waiting::operator(
+                "the cluster layout knows another data directory for this member".into(),
+            ));
+        }
         if self.settings.is_joining() && record.members.len() == self.settings.founders() {
-            let own = (self.member(), self.settings.directory_id.clone());
-            match hello.joined.iter().find(|(id, _)| *id == own.0) {
-                None => return Err("the cluster has not added this member yet".into()),
-                Some(named) if *named != own => {
-                    return Err(Waiting::operator(
-                        "the cluster layout knows another data directory for this member".into(),
-                    ));
-                }
-                Some(_) => {}
+            if named.is_none() {
+                return Err("the cluster has not added this member yet".into());
             }
             return self
                 .store
@@ -1183,6 +1284,7 @@ impl LayoutGroup {
         let request: LayoutRequest = serde_json::from_value(request).map_err(|e| e.to_string())?;
         let (group, message) = match request {
             LayoutRequest::Hello(hello) => {
+                self.note_origin(&hello);
                 // An objection is not an error here: this member still says who
                 // it is, and its own next step reports the objection.
                 let _ = self.agree(&hello).await;

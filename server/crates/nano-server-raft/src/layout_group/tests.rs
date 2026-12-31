@@ -56,9 +56,9 @@ impl LayoutTransport for From {
         target: u32,
         request: Value,
         timeout: Duration,
-    ) -> BoxFuture<'_, Result<Value, String>> {
+    ) -> BoxFuture<'_, Result<Value, AskError>> {
         let group = self.0.0.lock().unwrap().get(&target).cloned();
-        Box::pin(async move {
+        let send = async move {
             let group = group.ok_or("down")?;
             let fits = |message: &Value| message.to_string().len() < MIN_CLUSTER_WS_MESSAGE_BYTES;
             if !fits(&request) {
@@ -76,7 +76,8 @@ impl LayoutTransport for From {
                     .then_some(a)
                     .ok_or("the answer is too large".into())
             })
-        })
+        };
+        Box::pin(async move { send.await.map_err(AskError::Failed) })
     }
 }
 

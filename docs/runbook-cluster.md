@@ -124,6 +124,10 @@ lost. It was not run on three machines
 5. Remove `NANOBPMN_GROW` from the settings when you like. It has no effect any more.
    Keep all others.
 
+**A node of a grown cluster cannot yet come back with an empty data directory**, with or
+without `NANOBPMN_GROW`. The other two keep working, but the empty node gets no vote and no
+data. See [Replace a node that lost its data](#replace-a-node-that-lost-its-data).
+
 **Until each partition has three voters**, the first node is still the only one
 that must not be lost: if its disk is lost before that, so is its data. Its history
 is safe only when the growth is finished. Any node may be restarted at any time, and
@@ -139,6 +143,7 @@ take over when it is lost, but the load is not spread.
 | `does not have the same document directory as member 0` | Mount the shared directory on that node |
 | `has … bytes of free disk space, and the data of member 0 needs …` | Free or add disk space |
 | `has no data of a single node` | Node 0 must be the existing node, with its own data directory |
+| `cannot read the id of its document directory: …` | Make the document directory readable and writable for that node. If member 0 is named, do it there |
 | `already has data` | A new node needs an empty data directory |
 
 ### Cancel
@@ -424,6 +429,13 @@ address**.
 > other nodes had already compacted their logs, all 130 completed instances of the
 > lost node's partition were gone. To keep that history you need a backup
 > ([ADR 0075](adr/0075-hot-and-history-read-stores.md)).
+
+**This does not work in a cluster that [grew from a single node](#grow-a-single-node-to-three).**
+Its layout knows the data directory of each node, and an empty one is refused: the node
+gets no vote and no data, and its `waitingFor` in `/debug/layout` says `the cluster layout
+knows another data directory for this member`. The other two nodes keep working, but
+**must both stay up**. Replacing a node there is a later step of
+[ADR 0076](adr/0076-persisted-versioned-cluster-layout.md).
 
 1. Check that **the other two nodes are up**. Look at `/debug/raft` on one of them:
 

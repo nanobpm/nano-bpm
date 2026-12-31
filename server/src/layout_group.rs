@@ -14,7 +14,8 @@ use std::sync::{Arc, OnceLock};
 
 use axum::http::StatusCode;
 use nano_server_raft::layout_group::{
-    ChangeRequest, ClusterLayout, LAYOUT_FILE, LayoutGroup, LayoutSettings, LayoutStore, Resources,
+    ChangeRequest, ClusterLayout, Documents, LAYOUT_FILE, LayoutGroup, LayoutSettings, LayoutStore,
+    NO_LAYOUT_STATUS, Resources,
 };
 use nano_server_runtime::cluster::{
     ClusterSettings, Topology, observers_header, parse_node_id, parse_nodes, parse_observers,
@@ -323,13 +324,18 @@ fn size_of(dir: &Path) -> u64 {
     sizes.fold(0, u64::saturating_add)
 }
 
+fn documents_of(directory_id: Result<Option<String>, impl Into<String>>) -> Documents {
+    match directory_id {
+        Ok(None) => Documents::InMemory,
+        Ok(Some(id)) => Documents::Directory(id),
+        Err(e) => Documents::Unknown(e.into()),
+    }
+}
+
 /// What this node has for the copies of a grow (S1).
 fn resources(dirs: &[PathBuf]) -> Resources {
-    let documents = crate::documents::store();
-    // An id that cannot be read must not look like a store in memory.
-    let documents = documents
-        .directory_id()
-        .unwrap_or_else(|e| Some(format!("unreadable: {e:?}")));
+    let directory_id = crate::documents::store().directory_id();
+    let documents = documents_of(directory_id.map_err(|e| format!("{e:?}")));
     // One data directory may be inside another.
     let outer = dirs.iter().map(|d| directory(d)).filter(|d| {
         !dirs
@@ -417,7 +423,11 @@ impl ServerImpl {
     pub(crate) async fn answer_layout_group(&self, request: Value) -> (u16, Value) {
         let answer = match self.layout_group.get() {
             Some(group) => group.handle(request).await,
-            None => Err("this node has no cluster layout".into()),
+            // The slot is set before this node serves, so this answer is final.
+            None => {
+                let reason = "this node has no cluster layout";
+                return (NO_LAYOUT_STATUS, Value::String(reason.into()));
+            }
         };
         match answer {
             Ok(body) => (200, body),
@@ -640,8 +650,17 @@ mod tests {
         std::fs::write(dir.path().join("a"), [0; 10]).unwrap();
         std::fs::write(inner.join("b"), [0; 5]).unwrap();
         let r = resources(&[inner, dir.path().to_path_buf()]);
-        assert_eq!((r.data_bytes, r.documents), (15, None));
+        assert_eq!((r.data_bytes, r.documents), (15, Documents::InMemory));
         assert_eq!(r.free_bytes.is_some(), cfg!(unix));
+    }
+
+    /// Two nodes with the same read error must not look like two with one directory.
+    #[test]
+    fn an_unreadable_document_directory_has_no_id() {
+        let of = |id: Result<Option<&str>, &str>| documents_of(id.map(|i| i.map(String::from)));
+        assert_eq!(of(Ok(None)), Documents::InMemory);
+        assert_eq!(of(Ok(Some("a"))), Documents::Directory("a".into()));
+        assert_eq!(of(Err("denied")), Documents::Unknown("denied".into()));
     }
 
     #[test]

@@ -206,16 +206,16 @@ async fn one_node_grows_to_three() {
     g.cluster
         .wait("the first member is a cluster", |c| c.stored(&[0]))
         .await;
-    assert!(g.cluster.group(0).admits_partitions());
+    assert!(g.cluster.group(0).admits_partitions(0));
     for m in [1, 2] {
         g.start(growing(m));
-        assert!(!g.cluster.group(m).admits_partitions());
+        assert!(!g.cluster.group(m).admits_partitions(0));
     }
     g.cluster
         .wait("the cluster grew", |_| g.grown(&[0, 1, 2]))
         .await;
     g.assert_grown(2);
-    assert!(g.cluster.group(2).admits_partitions());
+    assert!(g.cluster.group(2).admits_partitions(0));
     // The learners come first, and each partition votes in two entries.
     let changes = g.world.changes.lock().unwrap().clone();
     let of_first = changes.iter().filter(|(p, _)| *p == 0).map(|(_, s)| s);
@@ -384,7 +384,7 @@ async fn a_joining_member_with_an_emptied_disk_stays_out() {
     }
     g.cluster
         .wait("member 2 was added", |_| {
-            g.cluster.group(2).admits_partitions()
+            g.cluster.group(2).admits_partitions(0)
         })
         .await;
     g.stop(2).await;
@@ -394,7 +394,7 @@ async fn a_joining_member_with_an_emptied_disk_stays_out() {
     g.start(emptied);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(g.cluster.is_out(2));
-    assert!(!g.cluster.group(2).admits_partitions());
+    assert!(!g.cluster.group(2).admits_partitions(0));
     let waiting = g.cluster.group(2).status().to_string();
     assert!(waiting.contains("another data directory"), "{waiting}");
 }
@@ -421,8 +421,13 @@ async fn a_member_that_was_not_started_to_join_is_not_added() {
 /// data, is not added, and the reason is reported.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_that_cannot_hold_a_copy_is_not_added() {
+    let unknown = |free| Resources {
+        documents: Documents::Unknown("denied".into()),
+        free_bytes: free,
+        data_bytes: 100,
+    };
     let has = |documents: Option<&str>, free: Option<u64>| Resources {
-        documents: documents.map(str::to_string),
+        documents: documents.map_or(Documents::InMemory, |id| Documents::Directory(id.into())),
         free_bytes: free,
         data_bytes: 100,
     };
@@ -435,6 +440,10 @@ async fn a_member_that_cannot_hold_a_copy_is_not_added() {
         (has(Some("a"), None), has(None, None), "document directory"),
         (has(None, None), has(Some("a"), None), "document directory"),
         (has(None, None), has(None, Some(99)), "99 bytes of free"),
+        // Two members with the same read error do not have the same directory.
+        (unknown(None), unknown(None), "cannot read the id"),
+        (has(Some("a"), None), unknown(None), "cannot read the id"),
+        (unknown(None), has(Some("a"), None), "cannot read the id"),
     ] {
         let mut g = Growing::new();
         for m in 0..3 {
@@ -455,4 +464,123 @@ async fn a_member_that_cannot_hold_a_copy_is_not_added() {
         assert_eq!(g.layout(0).unwrap().version, 1);
     }
     assert_eq!(has(None, Some(100)).refusal(&has(None, None)), None);
+}
+
+/// After a cancel another member can lead the layout group. It starts the grow
+/// again too, and the data it asks room for is still that of member 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_layout_leader_starts_a_cancelled_grow_again() {
+    let data = Arc::new(std::sync::atomic::AtomicU64::new(100));
+    let settings_of = |m: u32| {
+        let mut s = growing(m);
+        let data = data.clone();
+        s.resources = Arc::new(move || Resources {
+            documents: Documents::Directory("shared".into()),
+            free_bytes: Some(100),
+            data_bytes: match m {
+                0 => data.load(std::sync::atomic::Ordering::Relaxed),
+                _ => 0,
+            },
+        });
+        s
+    };
+    let mut g = Growing::new();
+    g.world.lagging.lock().unwrap().extend([1, 2]);
+    for m in 0..3 {
+        g.start(settings_of(m));
+    }
+    let follows = |g: &Growing| {
+        let step = g.layout(0).and_then(|l| l.next_step());
+        matches!(step, Some(GrowStep::Follow { .. }))
+    };
+    g.cluster.wait("the members follow", |_| follows(&g)).await;
+    while let Err(e) = g.cluster.group(0).request(ChangeRequest::Cancel).await {
+        assert!(e.contains("not committed yet"), "{e}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let undone = |g: &Growing| (0..3).all(|m| g.layout(m).is_some_and(|l| l.change.is_none()));
+    g.cluster.wait("it is undone", |_| undone(&g)).await;
+
+    g.stop(0).await;
+    let leader = |c: &Cluster| [1, 2].into_iter().find(|&m| c.has_quorum(m));
+    g.cluster
+        .wait("another member leads", |c| leader(c).is_some())
+        .await;
+    g.start(settings_of(0));
+    g.world.lagging.lock().unwrap().clear();
+    let first = leader(&g.cluster).unwrap();
+    data.store(101, std::sync::atomic::Ordering::Relaxed);
+    // The leader answers only when nothing is under way, and members still come back.
+    let ask = async || loop {
+        let answer = g.cluster.group(first).request(ChangeRequest::Grow).await;
+        match answer {
+            Err(e) if e.contains("not committed yet") => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            answer => return answer,
+        }
+    };
+    let refused = ask().await.unwrap_err();
+    assert!(refused.contains("member 0 needs 101"), "{refused}");
+    data.store(100, std::sync::atomic::Ordering::Relaxed);
+    ask().await.unwrap();
+    g.cluster.wait("it grew", |_| g.grown(&[0, 1, 2])).await;
+    g.assert_grown(first);
+}
+
+/// M3: once the cluster grew, `NANOBPMN_GROW` can be unset. An emptied member then
+/// starts with the settings of an ordinary one, and still has no vote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_emptied_member_without_the_grow_setting_has_no_vote() {
+    let mut g = Growing::new();
+    for m in 0..3 {
+        g.start(growing(m));
+    }
+    g.cluster
+        .wait("the cluster grew", |_| g.grown(&[0, 1, 2]))
+        .await;
+    for m in 0..3 {
+        g.stop(m).await;
+    }
+    for m in [1, 2] {
+        g.cluster.empty(m);
+        let mut emptied = settings(3, &[], m);
+        emptied.directory_id = format!("emptied-{m}");
+        // It answers, but has not asked anyone yet.
+        g.cluster.open(emptied);
+        for sender in 0..3 {
+            assert!(!g.cluster.group(m).admits_partitions(sender));
+        }
+    }
+    g.start(growing(0));
+    for m in [1, 2] {
+        g.cluster.run(m);
+        g.cluster
+            .wait("it knows that it is out", |c| {
+                let status = c.group(m).status().to_string();
+                status.contains("another data directory")
+            })
+            .await;
+        assert!(g.cluster.is_out(m));
+        for sender in 0..3 {
+            assert!(!g.cluster.group(m).admits_partitions(sender));
+        }
+    }
+}
+
+/// An ordinary cluster serves without its layout (V5). A member answers another one
+/// as soon as that one said that it knows of no growth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_of_an_ordinary_cluster_votes_before_the_layout_exists() {
+    let mut c = Cluster::new(3, &[]);
+    let group = c.open(settings(3, &[], 1));
+    assert!(!group.admits_partitions(0));
+    c.start(0);
+    c.wait("member 0 introduced itself", |_| group.admits_partitions(0))
+        .await;
+    assert!(!group.admits_partitions(2), "member 2 is down");
+    assert!(group.store.record().is_none());
+    // A member with an older release cannot know of a growth.
+    group.note_no_layout(2);
+    assert!(group.admits_partitions(2));
 }
