@@ -220,6 +220,31 @@ impl LayoutStore {
         ))
     }
 
+    /// Ends the writes of a stopped member, as the end of its process would. An
+    /// aborted task leaves its write running, which would meet the writes of the
+    /// same member once it is started again.
+    #[cfg(test)]
+    pub(super) fn end_writes(&self) {
+        let mut failed = self.0.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        *failed = true;
+    }
+
+    /// A write that waits for `turn` before it changes anything.
+    #[cfg(test)]
+    pub(super) async fn slow_write(&self, turn: std::sync::mpsc::Receiver<()>) {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = turn.recv();
+            tokio::runtime::Handle::current().block_on(store.update(|doc| {
+                doc.directory_id = "written after the stop".into();
+                true
+            }))
+        })
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    }
+
     fn doc(&self) -> Arc<Doc> {
         self.0
             .doc

@@ -148,6 +148,7 @@ impl Cluster {
         if let Some(raft) = group.raft.get() {
             raft.shutdown().await.unwrap();
         }
+        group.store.end_writes();
     }
 
     fn empty(&self, member: u32) {
@@ -228,6 +229,22 @@ impl Cluster {
                 .is_some_and(|s| s.layout().is_some())
         })
     }
+}
+
+/// A member that is started again must not meet a write of its former self.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_member_writes_no_more() {
+    let mut c = Cluster::new(1, &[]);
+    let store = c.open(settings(1, &[], 0)).store.clone();
+    let (turn, waits) = std::sync::mpsc::channel();
+    let write = tokio::spawn(async move { store.slow_write(waits).await });
+    c.stop(0).await;
+    turn.send(()).unwrap();
+    write.await.unwrap();
+    let again = LayoutStore::open(&c.root.path().join("0"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.check_owner(Some("dir-0")), Ok(()));
 }
 
 #[test]
