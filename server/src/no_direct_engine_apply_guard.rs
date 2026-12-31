@@ -34,6 +34,9 @@ const ALLOWED: &[&str] = &[
     // unconditional `apply_command_at` added inside `complete_job_impl` et al.
     // is NOT allowlisted and fails here). #1306.
     "ServerImpl::apply_job_command_direct_with",
+    // #4902: the non-Raft release of an undelivered activation; it compares the
+    // activation and ends its lock in one engine turn. Raft proposes instead.
+    "ServerImpl::end_activation_direct",
     // The single non-Raft fallback every instance-creation handler routes its
     // direct apply through (the create analogue of the job helper above): it
     // confines the create handlers' direct apply to this one helper, so a new

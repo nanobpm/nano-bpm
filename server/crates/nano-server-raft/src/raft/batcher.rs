@@ -20,6 +20,9 @@ pub(super) struct Submission {
     /// [`ProposeError::Overloaded`] instead of proposing it. `None` for
     /// engine-generated work, which is never shed.
     deadline: Option<std::time::Instant>,
+    /// The leadership term the caller made its decision in, if the command is
+    /// only valid in that term (#4902): the batcher refuses it in any other.
+    term: Option<u64>,
     /// Holds the queued command and settles, exactly once, whether the batcher
     /// proposes it or its waiter withdraws (and frees) it at the deadline
     /// (#4043).
@@ -93,6 +96,7 @@ impl Submission {
             resp,
             queued,
             deadline,
+            term: None,
             claim: Arc::new(QueueClaim::new(item)),
             lane: lane.map(LaneReservation),
         }
@@ -307,6 +311,22 @@ fn refuse_unbound(subs: Vec<Submission>) {
     for s in subs {
         s.reject(ProposeError::Leader);
     }
+}
+
+/// Refuses, retryably, every submission fenced to another leadership term than
+/// `term`, the one the batch's gates were gathered for (#4902). The rest is
+/// proposed only while still bound to `term` ([`LatchableGates::bound`]), so
+/// this one check fences a submission up to the write.
+fn refuse_other_terms(subs: Vec<Submission>, term: Option<u64>) -> Vec<Submission> {
+    let mut kept = Vec::with_capacity(subs.len());
+    for s in subs {
+        if s.term.is_some() && s.term != term {
+            s.reject(ProposeError::Leader);
+        } else {
+            kept.push(s);
+        }
+    }
+    kept
 }
 
 /// Whether any still pending command of the batch satisfies `test`.
@@ -683,6 +703,10 @@ impl Batcher {
                 // restarts or is down no longer switches it back off.
                 let latchable =
                     LatchableGates::gather(&raft, transport.as_ref(), &fence_engine).await;
+                let mut subs = refuse_other_terms(subs, latchable.term);
+                if subs.is_empty() {
+                    continue;
+                }
                 // Rolling-upgrade gate for envelope deadline stamps (#1856
                 // review): a member that does not advertise the capability
                 // would ignore them and diverge, so strip until every member
@@ -1225,13 +1249,15 @@ impl Batcher {
 
     /// The single submission boundary of the partition: every proposal,
     /// public or internal, enters the log through it, so the proposal hold is
-    /// enforced here ([`ProposeError::Leader`], retryable).
+    /// enforced here ([`ProposeError::Leader`], retryable). So is a `term`: the
+    /// command is refused the same way unless proposed in that leadership term.
     pub(super) async fn submit(
         &self,
         command: Command,
         now: u64,
         operation_reference: Option<i64>,
         caller: Option<nanobpmn_engine_core::CallerClaims>,
+        term: Option<u64>,
     ) -> Result<ReplicatedItem, ProposeError> {
         // Checked before stamping, so a held member refuses a cascading
         // command without awaiting the engine actor (a stalled or dead actor
@@ -1321,6 +1347,7 @@ impl Batcher {
         tx.send(Submission {
             queued,
             deadline,
+            term,
             claim: Arc::clone(&claim),
             lane: Some(reservation),
             resp,
@@ -1382,6 +1409,7 @@ pub(super) fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedIt
                     .to_string(),
             ),
             deployment: None,
+            job_error: None,
         });
     }
     if !item.adhoc_script_tools && item.command.carries_adhoc_script_tools() {

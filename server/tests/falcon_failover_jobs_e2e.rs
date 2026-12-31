@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use raft_cluster::{Cluster, partition_of, service_task_bpmn, wait_for};
+use raft_cluster::{Cluster, partition_of, request, service_task_bpmn, wait_for};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -55,10 +55,38 @@ fn create_on_every_partition(c: &Cluster, via: usize) -> BTreeSet<u64> {
     panic!("creates through node {via} never covered every partition: {landed:?}");
 }
 
-/// Attaches a fresh worker to `port`, one credit per subscription, and returns
-/// the instances of `expected` whose job was NOT offered within the deadline.
-/// Each offered job is completed and its credit returned, as a real worker does.
-async fn unoffered(port: u16, idle: usize, expected: &BTreeSet<u64>) -> BTreeSet<u64> {
+/// What every running node reports about the jobs of `instances`: whether a job
+/// that was not offered is leased, and to which worker (#4902).
+fn job_report(c: &Cluster, instances: &BTreeSet<u64>) -> String {
+    let mut report = String::new();
+    for node in c.running() {
+        for key in instances {
+            let body = json!({"filter": {"processInstanceKey": key.to_string()}}).to_string();
+            let answer = match request(c.port(node), "POST", "/v2/jobs/search", Some(&body)) {
+                Some((status, body)) => format!("{status} {body}"),
+                None => "no response".to_string(),
+            };
+            report.push_str(&format!("\n  node {node}, instance {key}: {answer}"));
+        }
+    }
+    report
+}
+
+/// Attaches a fresh worker named `worker` to `port`, one credit per
+/// subscription, and returns the instances of `expected` whose job was NOT
+/// offered within the deadline. Each offered job is completed and its credit
+/// returned, as a real worker does.
+///
+/// The worker is gone from the node when this returns: it closes the stream and
+/// waits for the node to end it. A job written to a socket whose worker just
+/// vanished counts as delivered and stays leased (at-least-once), so a worker
+/// that merely dropped its socket could take a job of the next round (#4902).
+async fn unoffered(
+    port: u16,
+    worker: &str,
+    idle: usize,
+    expected: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/falcon"))
         .await
         .expect("connect the worker");
@@ -71,7 +99,7 @@ async fn unoffered(port: u16, idle: usize, expected: &BTreeSet<u64>) -> BTreeSet
             "jobType": job_type,
             "jobCredits": 1,
             "timeout": 600_000,
-            "worker": "failover-worker",
+            "worker": worker,
             "withLease": true,
         });
         ws.send(Message::text(subscribe.to_string())).await.unwrap();
@@ -104,6 +132,12 @@ async fn unoffered(port: u16, idle: usize, expected: &BTreeSet<u64>) -> BTreeSet
         }
     })
     .await;
+    ws.close(None).await.expect("close the worker's stream");
+    tokio::time::timeout(OFFER_DEADLINE, async {
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await
+    .expect("the node ends the closed stream");
     missing
 }
 
@@ -129,14 +163,21 @@ fn rf3_survivor_streams_offer_every_partitions_jobs_after_a_node_loss() {
     for via in c.running() {
         for idle in IDLE_SUBSCRIPTIONS {
             let keys = create_on_every_partition(&c, via);
-            let missing = rt.block_on(unoffered(c.port(via), idle, &keys));
+            let missing = rt.block_on(unoffered(
+                c.port(via),
+                &format!("worker-node{via}-idle{idle}"),
+                idle,
+                &keys,
+            ));
             let partitions: BTreeSet<_> = missing.iter().map(|&k| partition_of(k)).collect();
             assert!(
                 missing.is_empty(),
                 "node {via}, {idle} idle subscription(s): the jobs of {} of {} instances were \
-                 never offered, on partition(s) {partitions:?} (leaders {leaders:?})",
+                 never offered, on partition(s) {partitions:?} (leaders {leaders:?}); \
+                 jobs as each running node reports them:{}",
                 missing.len(),
                 keys.len(),
+                job_report(&c, &missing),
             );
         }
     }

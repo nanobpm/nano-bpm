@@ -1730,6 +1730,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                         (
                             Arc<Vec<Event>>,
                             Option<crate::deploy_resolution::DeploymentResolution>,
+                            Option<crate::job_error::JobErrorMeta>,
                         ),
                         nanobpmn_engine_core::EngineError,
                     >;
@@ -1944,6 +1945,12 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                     crate::deploy_resolution::DeploymentRequestIds::of_command(
                                         &command,
                                     );
+                                // #4136: the job a thrown error settles, as
+                                // of this apply (which may drop it).
+                                let job_error = crate::job_error::JobErrorMeta::before(
+                                    journal.state(),
+                                    &command,
+                                );
                                 let outcome = journal.apply_command_attributed_at(
                                     command,
                                     now,
@@ -1970,8 +1977,10 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                             }
                                             _ => None,
                                         };
-                                        outcomes
-                                            .push((kind, outcome.map(|(ev, _)| (ev, resolution))))
+                                        outcomes.push((
+                                            kind,
+                                            outcome.map(|(ev, _)| (ev, resolution, job_error)),
+                                        ))
                                     }
                                 }
                             }
@@ -2018,12 +2027,13 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                     // broadcast reaps it once it is projected.
                     for outcome in outcomes {
                         match outcome {
-                            (_, Ok((events, deployment))) => {
+                            (_, Ok((events, deployment, job_error))) => {
                                 items.push(ReplicatedItem {
                                     events,
                                     error: None,
                                     error_title: None,
                                     deployment,
+                                    job_error,
                                 });
                             }
                             // A rejected command produced no events; the log entry is
