@@ -15649,7 +15649,7 @@ impl ServerImpl {
     ) -> ForwardCreateOutcome {
         let res = match self.peer_link(node).await {
             Ok(link) => {
-                link.forward_create(
+                let create = link.forward_create(
                     by_id,
                     by_key,
                     variables,
@@ -15660,8 +15660,12 @@ impl ServerImpl {
                     request_timeout,
                     protocol,
                     operation_reference,
-                )
-                .await
+                );
+                if await_completion {
+                    await_completion::forwarded_awaited_create(&link, create).await
+                } else {
+                    create.await
+                }
             }
             Err((_, m)) => return ForwardCreateOutcome::Unreachable(m),
         };

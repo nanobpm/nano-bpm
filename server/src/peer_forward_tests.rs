@@ -559,7 +559,7 @@ async fn forwarded_create_persists_operation_reference_on_the_peer() {
 
 /// Serves a real cluster node `node_id` of `topology` and returns its base URL
 /// plus a handle on its server (for asserting its partition state).
-async fn serve_cluster_node(
+pub(crate) async fn serve_cluster_node(
     mut topology: crate::cluster::Topology,
     node_id: u32,
 ) -> (String, crate::ServerImpl) {
@@ -593,7 +593,7 @@ async fn unreachable_peer() -> String {
     crate::test_peer_url::peer_url(port)
 }
 
-fn cluster_topology(peers: Vec<String>) -> crate::cluster::Topology {
+pub(crate) fn cluster_topology(peers: Vec<String>) -> crate::cluster::Topology {
     let n = peers.len() as u64;
     crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
@@ -996,11 +996,24 @@ async fn a_mixed_version_join_across_an_upgrade_boundary_is_refused() {
 /// answers partition count 1, this build's features and `version` (none when
 /// `None`) — a member running another release, without depending on the
 /// process-global version override. Returns its `http://` base URL.
+async fn raw_cluster_acceptor(version: Option<&'static str>) -> String {
+    let features = nano_falcon_protocol::cluster_join::local_features_header();
+    let (frames, _) = tokio::sync::mpsc::unbounded_channel();
+    silent_cluster_member(1, version, features, frames).await
+}
+
+/// A `/cluster` acceptor that answers the handshake as given and no frame after
+/// it. Every frame it gets goes to `frames`. Returns its `http://` base URL.
 #[allow(
     clippy::result_large_err,
     reason = "tungstenite's accept_hdr callback signature fixes the Err type"
 )]
-async fn raw_cluster_acceptor(version: Option<&'static str>) -> String {
+pub(crate) async fn silent_cluster_member(
+    partitions: u16,
+    version: Option<&'static str>,
+    features: String,
+    frames: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) -> String {
     use nano_falcon_protocol::cluster_join as cj;
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
     use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -1010,11 +1023,12 @@ async fn raw_cluster_acceptor(version: Option<&'static str>) -> String {
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let (features, frames) = (features.clone(), frames.clone());
             tokio::spawn(async move {
                 let callback = move |_req: &Request, mut resp: Response| {
                     let headers = resp.headers_mut();
-                    headers.insert(cj::CLUSTER_PARTITIONS_HEADER, HeaderValue::from(1));
-                    if let Ok(v) = HeaderValue::from_str(&cj::local_features_header()) {
+                    headers.insert(cj::CLUSTER_PARTITIONS_HEADER, HeaderValue::from(partitions));
+                    if let Ok(v) = HeaderValue::from_str(&features) {
                         headers.insert(cj::CLUSTER_FEATURES_HEADER, v);
                     }
                     if let Some(v) = version {
@@ -1024,7 +1038,9 @@ async fn raw_cluster_acceptor(version: Option<&'static str>) -> String {
                 };
                 if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await {
                     use futures_util::StreamExt as _;
-                    while let Some(Ok(_)) = ws.next().await {}
+                    while let Some(Ok(frame)) = ws.next().await {
+                        let _ = frames.send(frame.into_data().to_vec());
+                    }
                 }
             });
         }

@@ -9,8 +9,8 @@ use nanobpmn_engine_core::{Command, Key, partition_of};
 use super::*;
 use crate::{ActivationPolicy, Journal, TickPath, build_server_in_memory, cluster};
 
-const LOCK_MS: u64 = 600_000;
-const JOB_TYPE: &str = "undelivered-work";
+pub(crate) const LOCK_MS: u64 = 600_000;
+pub(crate) const JOB_TYPE: &str = "undelivered-work";
 
 const BPMN: &str = r#"
   <bpmn:definitions
@@ -52,6 +52,7 @@ fn connection(id: ConnId) -> (Arc<Connection>, mpsc::Receiver<ServerFrame>) {
         limits: FalconLimits::client_from_env(),
         closed: AtomicBool::new(false),
         disconnected: tokio::sync::watch::channel(false).0,
+        peer_stops: tokio::sync::watch::Sender::new(false),
         wants_redispatch: Arc::new(AtomicBool::new(false)),
         last_seen_ms: AtomicU64::new(0),
         reply_overflow: Arc::new(AtomicUsize::new(0)),
@@ -90,7 +91,7 @@ async fn subscribed(
     (registry, conn, rx)
 }
 
-async fn single_node() -> ServerImpl {
+pub(crate) async fn single_node() -> ServerImpl {
     let server = build_server_in_memory(
         vec![Journal::in_memory_partition(0)],
         cluster::Topology::single(1),
@@ -99,7 +100,7 @@ async fn single_node() -> ServerImpl {
     server
 }
 
-async fn deploy(server: &ServerImpl) {
+pub(crate) async fn deploy(server: &ServerImpl) {
     server
         .deploy_centralized(
             vec![("undelivered.bpmn".into(), BPMN.into())],
@@ -110,7 +111,7 @@ async fn deploy(server: &ServerImpl) {
 }
 
 /// Creates one instance on `server`; returns its key.
-async fn create(server: &ServerImpl) -> Key {
+pub(crate) async fn create(server: &ServerImpl) -> Key {
     server
         .create_for_stream(Some("undelivered".into()), None, Default::default())
         .await
@@ -244,7 +245,7 @@ async fn activated(
 }
 
 /// The deadline of the job's current lock, on its leader.
-async fn lock_deadline(owner: &ServerImpl, job_key: Key) -> Option<u64> {
+pub(crate) async fn lock_deadline(owner: &ServerImpl, job_key: Key) -> Option<u64> {
     owner
         .engine_handle_for(partition_of(job_key))
         .expect("the owner hosts the partition")
@@ -434,7 +435,7 @@ async fn assert_release_reaches_the_log_only_if_durable(
 }
 
 /// A single Raft member that leads partition 0, with the job of one instance.
-async fn raft_node_with_a_job() -> (ServerImpl, Key) {
+pub(crate) async fn raft_node_with_a_job() -> (ServerImpl, Key) {
     let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://127.0.0.1:1".into()],

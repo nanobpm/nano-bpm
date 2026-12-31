@@ -47,6 +47,11 @@ const C8CTL_STOP_GRACE: Duration = Duration::from_secs(8);
 /// counted from the signal.
 const DRAIN_LIMIT: Duration = Duration::from_millis(6_500);
 
+/// When a handler stops waiting for something that should be quick and may hang
+/// (an engine turn, a peer's answer), counted from the signal. What was committed
+/// just before the signal normally arrives sooner and is still returned.
+const ANSWER_LIMIT: Duration = Duration::from_secs(2);
+
 /// The limit for the whole exit, counted from the signal: after the drain, the
 /// runtime waits for blocking tasks (a running query, a file write).
 const EXIT_LIMIT: Duration = Duration::from_secs(7);
@@ -55,6 +60,7 @@ const EXIT_LIMIT: Duration = Duration::from_secs(7);
 const MIN_BLOCKING_WAIT: Duration = Duration::from_millis(250);
 
 const _: () = {
+    assert!(ANSWER_LIMIT.as_millis() < DRAIN_LIMIT.as_millis());
     assert!(DRAIN_LIMIT.as_millis() + MIN_BLOCKING_WAIT.as_millis() <= EXIT_LIMIT.as_millis());
     assert!(EXIT_LIMIT.as_millis() < C8CTL_STOP_GRACE.as_millis());
 };
@@ -76,7 +82,7 @@ struct OpenRequest {
 }
 
 /// The shutdown state of one process.
-struct Shutdown {
+pub(crate) struct Shutdown {
     down: watch::Sender<bool>,
     since: OnceLock<Instant>,
     open: Mutex<BTreeMap<u64, OpenRequest>>,
@@ -91,6 +97,23 @@ impl Shutdown {
             open: Mutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(0),
         }
+    }
+
+    /// Whether the shutdown has started.
+    pub(crate) fn has_started(&self) -> bool {
+        *self.down.borrow()
+    }
+
+    /// Resolves once the shutdown has started.
+    pub(crate) async fn started(&self) {
+        shutdown_wait(self.down.subscribe()).await;
+    }
+
+    /// Resolves [`ANSWER_LIMIT`] after the start of the shutdown.
+    pub(crate) async fn answer_due(&self) {
+        self.started().await;
+        let since = self.since.get().map_or(Duration::ZERO, Instant::elapsed);
+        tokio::time::sleep(ANSWER_LIMIT.saturating_sub(since)).await;
     }
 
     fn begin(&self) {
@@ -174,14 +197,41 @@ pub(crate) fn subscribe() -> watch::Receiver<bool> {
     SHUTDOWN.down.subscribe()
 }
 
+/// The shutdown that the current task belongs to: the process's, or in a test
+/// the one set by [`scope`]. Take it before handing work to another thread.
+pub(crate) fn current() -> &'static Shutdown {
+    #[cfg(test)]
+    if let Ok(state) = TEST_SHUTDOWN.try_with(|state| *state) {
+        return state;
+    }
+    &SHUTDOWN
+}
+
+/// Runs `fut` with `state` as its [`current`] shutdown. A spawned task needs
+/// this to keep its parent's; it only makes a difference in tests.
+pub(crate) async fn scope<F: Future>(state: &'static Shutdown, fut: F) -> F::Output {
+    #[cfg(test)]
+    return TEST_SHUTDOWN.scope(state, fut).await;
+    #[cfg(not(test))]
+    {
+        let _ = state;
+        fut.await
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_SHUTDOWN: &'static Shutdown;
+}
+
 /// Whether the shutdown has started.
 pub(crate) fn has_started() -> bool {
-    *SHUTDOWN.down.borrow()
+    current().has_started()
 }
 
 /// Resolves once the shutdown has started.
 pub(crate) async fn started() {
-    shutdown_wait(subscribe()).await;
+    current().started().await;
 }
 
 /// Resolves once `rx` observes the shutdown flag (or its sender is dropped),
@@ -361,3 +411,7 @@ async fn reap_supervised_projects() {
 #[cfg(test)]
 #[path = "shutdown_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "shutdown_answer_tests.rs"]
+mod answer_tests;

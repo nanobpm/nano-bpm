@@ -64,7 +64,7 @@ impl Server {
         let server = Self { guard, port, log };
         // Answered only once the server runs, with its signal handler.
         let mut ready = server.send("GET /v2/topology HTTP/1.1", "");
-        assert!(status_line(&mut ready).contains("200"));
+        assert!(next_line(&mut ready).contains("200"));
         server
     }
 
@@ -117,10 +117,19 @@ impl Server {
     }
 }
 
-fn status_line(conn: &mut BufReader<TcpStream>) -> String {
+/// The next line of a response, which must not have ended.
+fn next_line(conn: &mut impl BufRead) -> String {
     let mut line = String::new();
-    conn.read_line(&mut line).unwrap();
+    let read = conn.read_line(&mut line).unwrap();
+    assert_ne!(read, 0, "the response ended early");
     line
+}
+
+/// A loop that waits for a line must fail when the server closes first.
+#[test]
+#[should_panic(expected = "the response ended early")]
+fn a_response_that_ended_has_no_next_line() {
+    next_line(&mut std::io::empty());
 }
 
 fn rest(mut conn: BufReader<TcpStream>) -> String {
@@ -164,9 +173,9 @@ fn sigterm_answers_a_create_that_awaits_completion() {
 fn sigterm_ends_an_open_console_event_stream() {
     let server = Server::boot();
     let mut stream = server.send("GET /console/api/stream HTTP/1.1", "");
-    assert!(status_line(&mut stream).contains("200"));
+    assert!(next_line(&mut stream).contains("200"));
     // The stream is running once its first event is here.
-    while !status_line(&mut stream).starts_with("data:") {}
+    while !next_line(&mut stream).starts_with("data:") {}
     server.assert_prompt_clean_exit();
     let end = rest(stream);
     assert!(end.ends_with("0\r\n\r\n"), "a complete response: {end:?}");
