@@ -608,11 +608,12 @@ export function testSourcePath(t, repoFiles) {
 
 /**
  * A test's identity with what its failure output adds: a plain `cargo test`
- * failure panicking inside `tests/<x>.rs` is that integration test. The ONE
+ * failure panicking inside `tests/<x>.rs`, or a module below `tests/`, is that
+ * integration test (a `tests/` directory in `src/` holds unit tests). The ONE
  * inference shared by classify and the source lookup (testSourcePath).
  */
 export function inferredIdentity(t, excerpt) {
-  const panic = t.framework === "cargo" && !t.binary && !t.file ? (excerpt ?? "").match(/panicked at (?:\S+\/)?(tests\/[\w-]+\.rs):\d+/) : null;
+  const panic = t.framework === "cargo" && !t.binary && !t.file ? (excerpt ?? "").match(/panicked at (?!(?:\S+\/)?src\/)(?:\S+\/)?(tests\/(?:[\w-]+\/)*[\w-]+\.rs):\d+/) : null;
   return panic ? { ...t, file: panic[1], integration: true } : t;
 }
 

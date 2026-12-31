@@ -798,6 +798,7 @@ function publishedFixture() {
   const asset = "nanobpm-gateway-rest-server-testos-x64";
   write(".github/c8ctl-build-matrix.json", JSON.stringify([{ target: "x86_64-testos", asset }]));
   write("server/src/standby/history_check.rs", "added");
+  write("server/src/standby/handover.rs", 'const DRAIN_PATH: &str = "/standby/v1/handover/drain";\n');
   git("add", "-A");
   git("commit", "-qm", "go-live");
   git("tag", "v0.2.1");
@@ -816,8 +817,11 @@ if [ -f "$FIXTURE/files/\${1##*/}" ]; then cp "$FIXTURE/files/\${1##*/}" "$to"; 
   build) mkdir -p "$CARGO_TARGET_DIR/debug"; echo "source build" > "$CARGO_TARGET_DIR/debug/nanobpm-gateway-rest-server"
     chmod +x "$CARGO_TARGET_DIR/debug/nanobpm-gateway-rest-server"; echo built >> "$FIXTURE/builds" ;;
   test) case "$*" in
-    *--list*) echo "cross_release_one: test" ;;
-    *) [ -x "$NANO_UPGRADE_OLD_BIN" ]; echo "ran with: $(cat "$NANO_UPGRADE_OLD_BIN")" ;;
+    *--list*) [ -z "\${NO_TESTS:-}" ] || exit 0
+      echo "standby_go_live::cross_release::cross_release_one: test"
+      echo "standby_go_live::move_node::a_loaded_node_upgrades_through_a_standby: test" ;;
+    *) old="\${NANO_UPGRADE_OLD_BIN:-$NANOBPMN_PREVIOUS_RELEASE_BIN}"; [ -x "$old" ]
+      echo "ran with: $(cat "$old")"; echo "$*" >> "$FIXTURE/tests" ;;
   esac ;;
 esac`);
   const binary = "published binary";
@@ -830,12 +834,13 @@ esac`);
   };
   publish();
   const out = resolve(f.dir, "out");
-  const goLive = (refs = [], env = {}) => spawnSync("bash", [resolve(f.dir, "scripts/upgrade-harness.sh"), "go-live-run", out, ...refs], {
+  const harness = (cmd, refs = [], env = {}) => spawnSync("bash", [resolve(f.dir, "scripts/upgrade-harness.sh"), cmd, out, ...refs], {
     env: { ...process.env, PATH: `${resolve(f.dir, "tools")}:${process.env.PATH}`, FIXTURE: f.dir, NANO_UPGRADE_NEW_VERSION: "0.2.5", ...env },
     encoding: "utf8",
   });
+  const goLive = (refs, env) => harness("go-live-run", refs, env);
   const lines = (name) => existsSync(resolve(f.dir, name)) ? readFileSync(resolve(f.dir, name), "utf8").trim().split("\n") : [];
-  return { ...f, git, out, asset, sum, publish, goLive, lines };
+  return { ...f, git, out, asset, sum, publish, harness, goLive, lines };
 }
 
 test("go-live-run runs a release's published binary, checked against SHA256SUMS (#5033)", () => {
@@ -846,7 +851,7 @@ test("go-live-run runs a release's published binary, checked against SHA256SUMS 
       const r = f.goLive(refs);
       assert.equal(r.status, 0, r.stderr);
       assert.match(r.stdout, /ran with: published binary/);
-      assert.match(r.stderr, /all run with the published binary of v0\.2\.1 as the older source:\n {2}cross_release_one\n/);
+      assert.match(r.stderr, /all run with the published binary of v0\.2\.1 as the older source:\n {2}standby_go_live::cross_release::cross_release_one\n/);
     }
     assert.deepEqual(f.lines("builds"), [], "nothing is built from source");
     // Downloaded once; the checksums are read on every run.
@@ -858,6 +863,23 @@ test("go-live-run runs a release's published binary, checked against SHA256SUMS 
     const again = f.goLive();
     assert.equal(again.status, 0, again.stderr);
     assert.match(again.stdout, /ran with: published binary/);
+  } finally { f.cleanup(); }
+});
+
+test("the go-live scenarios are found in any module, and none found is an error (#4733)", () => {
+  const f = publishedFixture();
+  try {
+    const moved = f.harness("standby-run");
+    assert.equal(moved.status, 0, moved.stderr);
+    assert.match(moved.stdout, /ran with: source build/);
+    // `--exact` needs the whole path of the test.
+    assert.match(f.lines("tests").at(-1), / standby_go_live::move_node::a_loaded_node_upgrades_through_a_standby -- --exact /);
+    for (const [cmd, scenario] of [["go-live-run", "cross_release_"], ["standby-run", "a_loaded_node_upgrades_through_a_standby"]]) {
+      const none = f.harness(cmd, [], { NO_TESTS: "1" });
+      assert.notEqual(none.status, 0, cmd);
+      assert.ok(none.stderr.includes(`standby_go_live_e2e has no ${scenario} tests`), none.stderr);
+      assert.doesNotMatch(none.stdout, /ran with/, cmd);
+    }
   } finally { f.cleanup(); }
 });
 
@@ -892,7 +914,7 @@ test("go-live-run builds a commit from source and says so (#5033)", () => {
     const r = f.goLive([commit]);
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /ran with: source build/);
-    assert.ok(r.stderr.includes(`all run with a source build of ${commit} as the older source:\n  cross_release_one\n`), r.stderr);
+    assert.ok(r.stderr.includes(`all run with a source build of ${commit} as the older source:\n  standby_go_live::cross_release::cross_release_one\n`), r.stderr);
     assert.deepEqual(f.lines("requests"), []);
   } finally { f.cleanup(); }
 });
