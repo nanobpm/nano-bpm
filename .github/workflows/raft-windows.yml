@@ -1,7 +1,8 @@
 # Native Windows evidence for the Raft snapshot install path (#4059) and the
 # journal checkpoint promotion and recovery it shares its barrier with (#4610),
 # and for the directory swap and log closing of a leader-durable promotion
-# (#4828): NTFS refuses to move a directory while a file in it is open.
+# (#4828): NTFS refuses to move a directory while a file in it is open. It also
+# checks that a deliberate crash point is not taken for a real abort (#4891).
 #
 # `cargo xwin clippy` (ci.yml) only type-checks the Windows code: it cannot show
 # that NTFS accepts FlushFileBuffers on a directory handle, that FILE_ID_INFO
@@ -41,9 +42,11 @@ on:
       - 'server/tests/support/ports.rs'
       - 'server/crates/nano-server-storage/src/basecopy_transfer.rs'
       - 'server/crates/nano-server-storage/src/durable_fs.rs'
+      - 'server/crates/nano-server-storage/src/handover.rs'
       - 'server/crates/nano-server-storage/src/marker_files.rs'
       - 'server/crates/nano-server-storage/src/seglog.rs'
       - 'server/crates/nano-server-storage/src/snapstream.rs'
+      - 'server/crates/nano-server-storage/tests/crash_point.rs'
   # The jobs skip drafts: this gives a draft PR its Windows evidence (#4781).
   workflow_dispatch:
 
@@ -121,16 +124,17 @@ jobs:
           read -ra storage <<<"$STORAGE_TESTS"
           # Neither crate needs generated code: stub it (no Java / uv).
           run() {
-            local pkg=$1 log="$RUNNER_TEMP/$1.log"
-            shift
+            local pkg=$1 target=$2 log="$RUNNER_TEMP/$1.log"
+            shift 2
             scripts/with-codegen-stubs.sh cargo test --manifest-path server/Cargo.toml \
-              -p "$pkg" --lib -- --exact "$@" 2>&1 | tee "$log"
+              -p "$pkg" "$target" -- --exact "$@" 2>&1 | tee "$log"
             # A renamed test matches nothing and libtest still exits 0: count them.
             grep -qF "test result: ok. $# passed; 0 failed" "$log" ||
               { echo "::error::expected exactly $# $pkg tests to run and pass"; exit 1; }
           }
-          run nano-server-storage "${storage[@]}"
-          run nano-server-raft "${raft[@]/#/raft::tests::}" "${promotion[@]}"
+          run nano-server-storage --lib "${storage[@]}"
+          run nano-server-storage --test=crash_point a_crash_point_is_a_kill_and_an_abort_is_a_crash
+          run nano-server-raft --lib "${raft[@]/#/raft::tests::}" "${promotion[@]}"
 
       - name: Run the layout store tests on NTFS
         if: ${{ !cancelled() }}

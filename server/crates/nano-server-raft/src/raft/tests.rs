@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 mod bounded_admission;
 /// #4552: logs compacted between choosing a range to replicate and reading it.
 mod compacted_while_sending;
+/// #4891: a panic in a Raft core task fails the test run.
+mod core_panic;
 /// #4295: a leadership change between a batch's gate gather and its proposal.
 mod gate_term_race;
 /// #3133: identity replication across failover and snapshot recovery.
@@ -18,6 +20,8 @@ mod large_events;
 mod log_gap;
 
 mod promotion_crash;
+/// #4891: a leader that campaigns again while its membership changes.
+mod reelect_membership;
 /// #5052: elections triggered faster than a vote is saved.
 mod repeated_elect;
 /// #4797: writes still waiting when a snapshot covers them.

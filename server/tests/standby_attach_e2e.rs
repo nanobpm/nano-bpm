@@ -377,15 +377,17 @@ fn an_interrupted_pull_resumes_without_corruption() {
     };
 
     // 1. Kill the standby mid-copy.
-    let child = standby(&source.standby_url, &dest, &slow, &[])
-        .spawn()
-        .unwrap();
+    let child = ServerGuard::new(
+        standby(&source.standby_url, &dest, &slow, &[])
+            .spawn()
+            .unwrap(),
+    );
     let started = Instant::now();
     while !partial(&dest) {
         assert!(started.elapsed() < BUDGET, "the pull started");
         std::thread::sleep(Duration::from_millis(10));
     }
-    drop(ServerGuard::new(child));
+    drop(child);
     assert!(matches!(
         basecopy::startup_check(&dest, None),
         Err(basecopy::BaseCopyError::Incomplete)
@@ -428,6 +430,7 @@ fn an_interrupted_pull_resumes_without_corruption() {
     }
     source.kill();
     let out = child.wait_with_output().unwrap();
+    server_guard::check_exit(Ok(out.status));
     assert_ne!(
         out.status.code(),
         Some(0),
@@ -980,15 +983,17 @@ fn follows_under_load(tag: &str, env: &[(&str, &str)]) {
 
     // Follow while the source keeps taking load, then kill the follower
     // mid-stream and load more while it is down.
-    let follower = follow(&source.standby_url, &dest, &[], env)
-        .spawn()
-        .unwrap();
+    let follower = ServerGuard::new(
+        follow(&source.standby_url, &dest, &[], env)
+            .spawn()
+            .unwrap(),
+    );
     for _ in 0..4 {
         load(source.port, 10, 6);
         load_variables(source.port, 3);
     }
     std::thread::sleep(Duration::from_millis(300));
-    drop(ServerGuard::new(follower));
+    drop(follower);
     load(source.port, 10, 6);
 
     if env.iter().any(|(k, _)| *k == "NANOBPMN_VAR_SPILL") {
@@ -1833,14 +1838,16 @@ fn a_following_standby_holds_the_source_documents_under_load() {
     let dest = scratch.0.join("standby");
     let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
     assert_eq!(code, 0, "standby attach: {stderr}");
-    let follower = follow(&source.standby_url, &dest, &[], &[])
-        .spawn()
-        .unwrap();
+    let follower = ServerGuard::new(
+        follow(&source.standby_url, &dest, &[], &[])
+            .spawn()
+            .unwrap(),
+    );
     std::thread::sleep(Duration::from_secs(1));
     // Larger than one response of the document route.
     upload(port, "large", &"large ".repeat(1_500_000));
     std::thread::sleep(Duration::from_millis(500));
-    drop(ServerGuard::new(follower));
+    drop(follower);
     std::thread::sleep(Duration::from_millis(500));
     stop.store(true, Ordering::SeqCst);
     let rounds = writer.join().unwrap();
