@@ -13,18 +13,19 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+mod server_guard;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nano_server_storage::{basecopy, seglog};
 use nanobpmn_engine_core::Engine;
+use server_guard::ServerGuard;
 
 /// Time budgets: from spawn to the reported port, and to a ready router.
 const PORT_BUDGET: Duration = Duration::from_secs(30);
@@ -57,9 +58,9 @@ impl Drop for Scratch {
 }
 
 struct Server {
-    child: Child,
+    /// `None` once killed.
+    server: Option<ServerGuard>,
     port: u16,
-    reaped: bool,
 }
 
 impl Server {
@@ -82,8 +83,8 @@ impl Server {
             // No periodic checkpoint during the test: the source journal keeps
             // every event, so the reference engine at B is a plain replay.
             .env("NANOBPMN_SNAPSHOT_INTERVAL_MS", "3600000");
-        let mut child = command.spawn().expect("spawn server");
-        let stdout = child.stdout.take().unwrap();
+        let mut server = ServerGuard::new(command.spawn().expect("spawn server"));
+        let stdout = server.child_mut().stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -100,10 +101,9 @@ impl Server {
         let port = rx
             .recv_timeout(PORT_BUDGET)
             .expect("server reported a port");
-        let server = Self {
-            child,
+        let booted = Self {
+            server: Some(server),
             port,
-            reaped: false,
         };
         let started = Instant::now();
         while request(port, "GET", "/v2/process-instances/0", None).is_none() {
@@ -113,34 +113,16 @@ impl Server {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        server
+        booted
     }
 
     fn call(&self, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
         request(self.port, method, path, body).expect("request")
     }
 
-    /// Kills and reaps the server once: a second call (e.g. `Drop` after an
-    /// explicit kill) must not signal a process-group id that may be reused.
+    /// Kills and reaps the server.
     fn kill(&mut self) {
-        if self.reaped {
-            return;
-        }
-        self.reaped = true;
-        #[cfg(unix)]
-        // SAFETY: the child leads its own process group (common::server_command).
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        #[cfg(not(unix))]
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.kill();
+        drop(self.server.take());
     }
 }
 
