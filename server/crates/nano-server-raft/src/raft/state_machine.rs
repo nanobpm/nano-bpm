@@ -13,6 +13,13 @@ pub(super) struct SmMeta {
     last_membership: StoredMembership<NodeId, BasicNode>,
 }
 
+impl SmMeta {
+    /// The membership of the last applied membership entry.
+    pub(super) fn last_membership(&self) -> &StoredMembership<NodeId, BasicNode> {
+        &self.last_membership
+    }
+}
+
 #[cfg(test)]
 impl SmMeta {
     /// Test hook: the last applied entry.
@@ -45,7 +52,7 @@ pub struct PartitionStateMachine {
     /// it. Held outside the metadata `Mutex` so `apply` can `.await` the engine
     /// round-trip without holding a std lock across the await point.
     engine: DeepthiHandle,
-    inner: Mutex<SmMeta>,
+    inner: Arc<Mutex<SmMeta>>,
     snapshot_idx: AtomicU64,
     /// Monotonic sequence for uniquely naming in-flight received snapshot files
     /// (one partition can receive successive snapshots over its lifetime).
@@ -190,11 +197,11 @@ impl PartitionStateMachine {
             .unwrap_or(1);
         Ok(Self {
             engine,
-            inner: Mutex::new(SmMeta {
+            inner: Arc::new(Mutex::new(SmMeta {
                 partition_id,
                 last_applied,
                 last_membership,
-            }),
+            })),
             snapshot_idx: AtomicU64::new(0),
             recv_idx: AtomicU64::new(0),
             current_snapshot: Mutex::new(restored),
@@ -344,6 +351,11 @@ impl PartitionStateMachine {
     /// member's snapshot publication (#4497).
     pub(super) fn bind_log_store(&self, log: &crate::raft_logstore::RaftLogStore) {
         let _ = self.deferred_purge.set(log.deferred_purge());
+    }
+
+    /// The applied metadata, shared with the partition handle.
+    pub(super) fn meta_handle(&self) -> Arc<Mutex<SmMeta>> {
+        Arc::clone(&self.inner)
     }
 
     /// The halt seam shared with the partition handle (#4497).
@@ -529,15 +541,19 @@ impl PartitionStateMachine {
         // index (only Blank entries, which leave the chain unchanged, can lie
         // between that record and `meta`), so the installed replica resumes
         // the SAME chain — base included — as the replica that built it.
-        let carried_digest = captured
+        let body = captured
             .raft_applied
             .as_ref()
-            .filter(|(index, _)| meta.last_log_id.is_some_and(|l| *index <= l.index))
-            .and_then(|(_, state)| entry_digest_of(state));
+            .filter(|(index, _)| meta.last_log_id.is_some_and(|l| *index <= l.index));
+        let carried_digest = body.and_then(|(_, state)| entry_digest_of(state));
+        // For the same reason the body tells which entry was the last with
+        // anything to project (#4603). A legacy body does not: the snapshot's
+        // own index then stands for it, so a gap is never overlooked.
+        let journaled = body.map(|(index, state)| journaled_index(*index, state));
         captured.raft_applied = match meta.last_log_id {
             Some(log_id) => Some((
                 log_id.index,
-                journaled_raft_state(log_id, &meta.last_membership, carried_digest)?,
+                adopted_raft_state(log_id, &meta.last_membership, carried_digest, journaled)?,
             )),
             None => None,
         };
@@ -1307,6 +1323,64 @@ impl PartitionSnapshotBuilder {
     }
 }
 
+/// How long log cleanup waits for a voter's slow projection.
+pub const LOG_HOLD_ENV: &str = "NANOBPMN_READ_MODEL_LOG_HOLD_MS";
+const DEFAULT_LOG_HOLD_MS: u64 = 60_000;
+
+fn log_hold() -> std::time::Duration {
+    std::time::Duration::from_millis(
+        std::env::var(LOG_HOLD_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_LOG_HOLD_MS),
+    )
+}
+
+/// Waits until `tap`'s store covers `index` on disk, at most `limit`; `false` when
+/// the limit ran out, which is recorded and logged.
+pub(crate) async fn await_log_release(
+    tap: &nano_server_storage::voter_tap::VoterTap,
+    index: u64,
+    limit: std::time::Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    while tap.holds_log(index) {
+        if tokio::time::Instant::now() >= deadline {
+            tap.note_overrun();
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    true
+}
+
+impl PartitionStateMachine {
+    async fn await_voter_projection(&self, applied: Option<LogId<NodeId>>) {
+        if applied.is_none() {
+            return;
+        }
+        // The last entry that reached the journal: a blank entry past it never
+        // reaches the projection.
+        let fed = self
+            .engine
+            .try_with(|j: &mut Journal| Some((j.voter_tap()?, j.last_journaled_entry()?)))
+            .await;
+        let Some(Some((tap, index))) = fed else {
+            return;
+        };
+        let limit = log_hold();
+        if !await_log_release(&tap, index, limit).await {
+            tracing::warn!(
+                index,
+                "ALERT: this voter's read-model projection is behind, or not synced to disk, for \
+                 more than {LOG_HOLD_ENV}={} ms; its log is cleaned up without it. If the node \
+                 restarts before the projection catches up, the read model is filled from another voter",
+                limit.as_millis()
+            );
+        }
+    }
+}
+
 impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
     async fn build_snapshot(&mut self) -> Result<Snapshot<RaftConfig>, StorageError<NodeId>> {
         // Fail closed: refuse to publish a snapshot whose off-heap fold was
@@ -1363,6 +1437,10 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         // builds serialize onto the shared disk one at a time instead of piling four
         // simultaneous large fsyncs (~7x fsync amplification). Held across the
         // serialize + `sync_all` (+ the durable-pointer fsync) until this returns.
+        // A voter's projection that is behind keeps the log it still needs,
+        // up to a limit (#4603). Before the permit: a slow projection must
+        // not hold up the other partitions' snapshots.
+        self.sm.await_voter_projection(self.last_applied).await;
         let build_permits = if snapshot_recovery_engaged() {
             snapshot_build_concurrency()
         } else {
@@ -1728,6 +1806,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 budget_semantics,
                             } in batch.items
                             {
+                                journal.note_raft_entry_instant(now);
                                 // #2370: the budget semantics the leader
                                 // stamped, applied as written. Validated at
                                 // decode; an unknown stamp that got here

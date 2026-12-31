@@ -129,7 +129,7 @@ pub fn invalid_long_key_param(method: &str, path: &str) -> Option<(String, Strin
 /// Percent-decode one path segment as the router does for path parameters.
 /// Invalid escapes are kept verbatim; non-UTF-8 output is decoded lossily
 /// (it can never parse as a key either way).
-pub(crate) fn percent_decode(segment: &str) -> String {
+pub fn percent_decode(segment: &str) -> String {
     fn hex(b: u8) -> Option<u8> {
         match b {
             b'0'..=b'9' => Some(b - b'0'),

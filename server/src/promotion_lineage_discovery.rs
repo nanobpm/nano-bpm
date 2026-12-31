@@ -118,8 +118,21 @@ impl ServerImpl {
             serde_json::json!({
                 "incumbents": incumbents,
                 RESERVATION_AWARE_FIELD: true,
+                RAFT_LOG_ON_DISK_FIELD: self.observer_promotion_root().is_some(),
             }),
         )
+    }
+
+    /// Whether peer `node` keeps its Raft log on disk, as it reports itself,
+    /// or `None` when that cannot be determined: it does not answer, its boot
+    /// recovery is not finished, or it runs a version without the field.
+    pub(crate) async fn peer_raft_log_on_disk(&self, node: u64) -> Option<bool> {
+        let link = self.peers.link(u32::try_from(node).ok()?).await.ok()?;
+        let res = link.promotion_lineages().await.ok()?;
+        if res.status != 200 {
+            return None;
+        }
+        parse_raft_log_on_disk(&res.body?)
     }
 
     /// One peer observer's reported current-lineage incumbents, or `None`
@@ -139,6 +152,15 @@ impl ServerImpl {
 /// reports its own in-flight promotion, so its list cannot be trusted.
 pub(crate) const RESERVATION_AWARE_FIELD: &str = "reservationAware";
 
+/// The report field that says whether the reporting node keeps its Raft log
+/// on disk (#4104). An older node answers without it.
+pub(crate) const RAFT_LOG_ON_DISK_FIELD: &str = "raftLogOnDisk";
+
+/// Parses [`RAFT_LOG_ON_DISK_FIELD`]; `None` when absent or malformed.
+pub(crate) fn parse_raft_log_on_disk(body: &serde_json::Value) -> Option<bool> {
+    body.get(RAFT_LOG_ON_DISK_FIELD)?.as_bool()
+}
+
 /// Parses a peer's discovery report, or `None` (the peer did not report,
 /// which refuses the promotion) when it is malformed or comes from an
 /// observer that does not report promotion reservations.
@@ -156,7 +178,24 @@ pub(crate) fn parse_incumbents_report(body: &serde_json::Value) -> Option<Vec<u3
 
 #[cfg(test)]
 mod report_parse_tests {
-    use super::{RESERVATION_AWARE_FIELD, parse_incumbents_report};
+    use super::{
+        RAFT_LOG_ON_DISK_FIELD, RESERVATION_AWARE_FIELD, parse_incumbents_report,
+        parse_raft_log_on_disk,
+    };
+
+    /// #4104: an older node's report lacks the field, so its storage is
+    /// unknown, never assumed in-memory.
+    #[test]
+    fn a_report_without_the_storage_field_is_unknown() {
+        let old = serde_json::json!({ "incumbents": [], RESERVATION_AWARE_FIELD: true });
+        assert_eq!(parse_raft_log_on_disk(&old), None);
+        let bad = serde_json::json!({ RAFT_LOG_ON_DISK_FIELD: "no" });
+        assert_eq!(parse_raft_log_on_disk(&bad), None);
+        for v in [false, true] {
+            let new = serde_json::json!({ RAFT_LOG_ON_DISK_FIELD: v });
+            assert_eq!(parse_raft_log_on_disk(&new), Some(v));
+        }
+    }
 
     /// #4447: a pre-reservation observer (mixed-version rolling upgrade)
     /// answers 200 with a list but no marker; it must count as not reporting.

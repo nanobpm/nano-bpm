@@ -13,16 +13,18 @@ clippy.toml allow-unwrap-in-tests does not cover non-#[test] helper fns in tests
 )]
 
 mod common;
+mod server_guard;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::server_command;
 use serde_json::{Value, json};
+use server_guard::ServerGuard;
 
 const FIXTURE: &str = include_str!("../../engine-core/tests/fixtures/mcp-process-with-inputs.bpmn");
 
@@ -96,9 +98,8 @@ fn server_config_env_class_is_scrubbed() {
 
 /// A running server child, killed (whole process group) and reaped on drop.
 struct ServerProcess {
-    child: Child,
+    _server: ServerGuard,
     port: u16,
-    stdout_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ServerProcess {
@@ -109,12 +110,16 @@ impl ServerProcess {
         for (k, v) in env {
             command.env(k, v);
         }
-        let mut child = command.spawn().expect("spawn server binary");
-        let stdout = child.stdout.take().expect("server stdout is piped");
+        let mut server = ServerGuard::new(command.spawn().expect("spawn server binary"));
+        let stdout = server
+            .child_mut()
+            .stdout
+            .take()
+            .expect("server stdout is piped");
         let (tx, rx) = std::sync::mpsc::channel();
         // Keep draining stdout to EOF: dropping the read end would SIGPIPE the
         // child's later startup banner (console builds print one).
-        let stdout_thread = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
             while matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
@@ -127,9 +132,8 @@ impl ServerProcess {
             }
         });
         let mut server = Self {
-            child,
+            _server: server,
             port: 0,
-            stdout_thread: Some(stdout_thread),
         };
         server.port = rx
             .recv_timeout(Duration::from_secs(30))
@@ -149,23 +153,6 @@ impl ServerProcess {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("server on port {} never became ready", self.port);
-    }
-}
-
-impl Drop for ServerProcess {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        // SAFETY: the child was spawned as a process-group leader.
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        // Portable fallback (and a no-op after the group kill on unix):
-        // kept unconditional so no `#[cfg(not(unix))]` site escapes Clippy.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(t) = self.stdout_thread.take() {
-            let _ = t.join();
-        }
     }
 }
 

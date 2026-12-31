@@ -491,6 +491,7 @@ pub fn falcon_engine_checked(frame: &ClientFrame) -> bool {
         | F::AwaitPendingOpens { .. }
         | F::ConfirmLeaderQuorum { .. }
         | F::RaftReadIndex { .. }
+        | F::ReadModelPeer { .. }
         | F::ReplicaLineage { .. }
         | F::ReplicaStatus { .. }
         | F::LayoutGroup { .. }
@@ -592,6 +593,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::AwaitPendingOpens { .. }
         | F::ConfirmLeaderQuorum { .. }
         | F::RaftReadIndex { .. }
+        | F::ReadModelPeer { .. }
         | F::ReplicaLineage { .. }
         | F::ReplicaStatus { .. }
         | F::LayoutGroup { .. }

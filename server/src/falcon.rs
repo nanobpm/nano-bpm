@@ -1873,6 +1873,7 @@ async fn handle_client_frame_body(
         ClientFrame::AwaitPendingOpens { .. } => "await_pending_opens",
         ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
         ClientFrame::RaftReadIndex { .. } => "raft_read_index",
+        ClientFrame::ReadModelPeer { .. } => "read_model_peer",
         ClientFrame::ReplicaLineage { .. } => "replica_lineage",
         ClientFrame::ReplicaStatus { .. } => "replica_status",
         ClientFrame::LayoutGroup { .. } => "layout_group",
@@ -3296,6 +3297,21 @@ async fn handle_client_frame_body(
                     status: if confirmed { 200 } else { 503 },
                     body: None,
                 });
+            });
+        }
+        ClientFrame::ReadModelPeer {
+            corr,
+            request,
+            max_reply_bytes,
+        } => {
+            // Spawned: a copy or a search must not stall the reader loop.
+            // Sliced: a chunk of a copy or a page of rows can exceed the
+            // message limit of either end, which would close the connection.
+            let cap = reply_slice_cap(server.cluster_ws_cap(), max_reply_bytes);
+            let server = server.clone();
+            spawn_committed_reply(conn, corr, Some(cap), async move {
+                let (status, body) = server.answer_read_model_peer(request).await;
+                (status, Some(body))
             });
         }
         // How much of each partition this node holds (#4684). Spawned: it asks

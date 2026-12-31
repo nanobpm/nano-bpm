@@ -2026,6 +2026,20 @@ impl PeerLink {
         .await
     }
 
+    /// Sends a read-model request (#4603) and waits up to `timeout`.
+    pub async fn read_model_peer(
+        &self,
+        request: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(timeout, |corr| ClientFrame::ReadModelPeer {
+            corr,
+            request,
+            max_reply_bytes: Some(own_reply_limit()),
+        })
+        .await
+    }
+
     /// Asks this peer how much of each partition it holds (#4684), within
     /// `budget`. With `seal`, it first stops taking replication for that
     /// partition. On the Raft lane, which never queues behind app requests.

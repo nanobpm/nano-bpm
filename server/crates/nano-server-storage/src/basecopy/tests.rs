@@ -571,6 +571,51 @@ fn the_copy_is_the_state_at_the_barrier_while_the_node_keeps_writing() {
     recover_base_copy(&dest, None).unwrap();
 }
 
+/// #5039: a copy of a busy node succeeds while a command is applied but not
+/// yet written: the read model must not have its events before the journal.
+#[test]
+fn the_copy_of_a_node_with_a_write_in_flight_succeeds() {
+    let mut node = Node::loaded("in-flight", 0);
+    let (tx, exported) = std::sync::mpsc::channel();
+    node.journal.set_exporter(tx, Arc::default());
+    let project = |store: &ReadStore| {
+        while let Ok(batch) = exported.try_recv() {
+            let batch: crate::journal::ExportBatch = batch;
+            store
+                .export(&batch.events.iter().collect::<Vec<_>>())
+                .unwrap();
+        }
+    };
+    let shared = Arc::clone(&node.shared);
+    let held = shared.write_gate.pause();
+    let (events, commit) = node
+        .journal
+        .apply_command_at(Command::create_instance("demo"), 1)
+        .unwrap();
+    project(&node.store);
+    let written = node.events.len() as u64;
+    let manifest = node.copy(&temp_dir("in-flight-dest")).unwrap();
+    assert_eq!(manifest.base_position, written);
+
+    drop(held);
+    commit.blocking_wait();
+    project(&node.store);
+    let manifest = node.copy(&temp_dir("in-flight-dest-2")).unwrap();
+    assert_eq!(manifest.base_position, written + events.len() as u64);
+}
+
+/// #5039: a read model that holds events the journal does not is refused.
+#[test]
+fn a_read_model_ahead_of_the_journal_refuses_the_copy() {
+    let node = Node::loaded("ahead", 0);
+    node.store.export(&[&node.events[0]]).unwrap();
+    let err = node.copy(&temp_dir("ahead-dest")).unwrap_err();
+    assert!(
+        err.to_string().contains("past the durable journal end"),
+        "{err}"
+    );
+}
+
 /// ADR 0074 (e): a copy cut off mid-way holds the in-progress marker and is
 /// refused, by verification and by the startup check, before anything opens it.
 #[test]

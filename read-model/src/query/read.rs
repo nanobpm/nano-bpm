@@ -10,10 +10,12 @@ use rusqlite::{Connection, Statement, StatementStatus};
 
 use super::ReadModelError;
 use super::compiler::{
-    Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile, order_criteria,
-    predicate_clauses, resolved_order, row_order_resolved,
+    Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile, compile_driven,
+    drive, matching_rows_sql, order_criteria, predicate_clauses, resolved_order,
+    row_order_resolved,
 };
 use super::field::{ResourceDecl, Value};
+use super::negation;
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
 
 /// Candidate rows read per phase-1 chunk when residual predicates must be
@@ -196,6 +198,11 @@ fn select_page_in_batches<T>(
     let mut scanned = 0usize;
     let mut steps_left = steps_for_rows(u64::try_from(budget).unwrap_or(u64::MAX));
     let has_residual = !compile(resource, spec, None, 0)?.residual.is_empty();
+    // A negated filter with few matches is read through them (#4180). The
+    // probe is part of this read: its steps count against the same budget.
+    let (driver, probe) = negation::choose(conn, resource, &spec.predicates, steps_left)?;
+    stats.vm_steps = probe.vm_steps;
+    steps_left = steps_left.saturating_sub(probe.budget_steps);
     loop {
         // Conservative: a full chunk that ends exactly on the budget errors
         // even if the table happened to end there too.
@@ -209,7 +216,7 @@ fn select_page_in_batches<T>(
             want.saturating_sub(hits.len())
         };
         let fetch_n = chunk.min(left);
-        let q = compile(resource, spec, cursor.as_ref(), fetch_n)?;
+        let q = compile_driven(resource, spec, cursor.as_ref(), fetch_n, driver.as_ref())?;
         if stats.statements == 0 {
             stats.residual_predicates = q.residual.len() as u64;
             if opts.explain {
@@ -326,18 +333,23 @@ pub(crate) fn exact_where(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<(String, Vec<Value>), ReadModelError> {
-    let WhereClauses {
-        clauses,
-        params,
-        residual,
-    } = predicate_clauses(resource, predicates)?;
-    if let Some(p) = residual.first() {
+    let w = exact_clauses(resource, predicates)?;
+    Ok((where_sql(&w.clauses), w.params))
+}
+
+/// The [`WhereClauses`] behind [`exact_where`], failing closed like it.
+fn exact_clauses(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<WhereClauses, ReadModelError> {
+    let w = predicate_clauses(resource, predicates)?;
+    if let Some(p) = w.residual.first() {
         return Err(ReadModelError::InvalidValue {
             field: p.field.clone(),
             reason: "the predicate has no exact SQL form",
         });
     }
-    Ok((where_sql(&clauses), params))
+    Ok(w)
 }
 
 /// ` WHERE a AND b ...`, or nothing at all when there are no clauses: an
@@ -359,12 +371,78 @@ pub fn count_matching(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<u64, ReadModelError> {
-    let (filter, params) = exact_where(resource, predicates)?;
-    let sql = format!("SELECT COUNT(*) FROM {}{filter}", resource.table);
-    let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
-        r.get(0)
-    })?;
-    Ok(u64::try_from(n).unwrap_or(0))
+    count_matching_stats(conn, resource, predicates).map(|(n, _)| n)
+}
+
+/// [`count_matching`], also returning what the count cost.
+pub(crate) fn count_matching_stats(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<(u64, QueryStats), ReadModelError> {
+    let (sql, params, probe) = count_sql(conn, resource, predicates)?;
+    let mut stmt = conn.prepare(&sql)?;
+    let n: i64 = stmt.query_row(rusqlite::params_from_iter(params.iter()), |r| r.get(0))?;
+    let mut stats = QueryStats {
+        vm_steps: probe.vm_steps,
+        ..QueryStats::default()
+    };
+    stats.add_statement(&stmt, 1);
+    Ok((u64::try_from(n).unwrap_or(0), stats))
+}
+
+/// The statement and parameters of [`count_matching`], and what choosing its
+/// plan cost.
+pub(crate) fn count_sql(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<(String, Vec<Value>, negation::Probe), ReadModelError> {
+    let (source, params, probe) = count_source(conn, resource, predicates, u64::MAX)?;
+    Ok((format!("SELECT COUNT(*) FROM {source}"), params, probe))
+}
+
+/// The first `spec.limit` keys the pushed predicates of `spec` admit, for a
+/// caller that decides the rest itself, and what reading them cost. Chooses
+/// its plan like [`select_page`] (#4180).
+pub fn candidate_keys(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+) -> Result<(Vec<i64>, QueryStats), ReadModelError> {
+    let (driver, probe) = negation::choose(conn, resource, &spec.predicates, u64::MAX)?;
+    let q = compile_driven(resource, spec, None, spec.limit, driver.as_ref())?;
+    let mut stmt = conn.prepare(&q.sql)?;
+    let keys = stmt
+        .query_map(rusqlite::params_from_iter(q.params.iter()), |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let mut stats = QueryStats {
+        vm_steps: probe.vm_steps,
+        ..QueryStats::default()
+    };
+    stats.add_statement(&stmt, keys.len());
+    Ok((keys, stats))
+}
+
+/// The source (`FROM` body) of a count that may spend `steps` VM instructions,
+/// with its bound values: through a sparse negated filter's matches when
+/// there is one (#4180), like the page read, else split per partial index
+/// when the filter mixes guards (#4190).
+fn count_source(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    steps: u64,
+) -> Result<(String, Vec<Value>, negation::Probe), ReadModelError> {
+    let mut w = exact_clauses(resource, predicates)?;
+    let (driver, probe) = negation::choose(conn, resource, predicates, steps)?;
+    if driver.is_none()
+        && let Some(rows) = matching_rows_sql(resource, predicates, &w)
+    {
+        return Ok((format!("({rows})"), w.params, probe));
+    }
+    let from = drive(resource, driver.as_ref(), &mut w.clauses, &mut w.params);
+    Ok((format!("{from}{}", where_sql(&w.clauses)), w.params, probe))
 }
 
 /// `COUNT(*)` of `resource`'s rows matching every one of `predicates`, read
@@ -421,8 +499,9 @@ fn capped_count(
     cap: u64,
     steps: u64,
 ) -> Result<(u64, bool, u64, QueryStats), ReadModelError> {
-    let (filter, mut params) = exact_where(resource, predicates)?;
-    let sql = format!("SELECT 1 FROM {}{filter} LIMIT ?", resource.table);
+    let (source, mut params, probe) = count_source(conn, resource, predicates, steps)?;
+    let steps = steps.saturating_sub(probe.budget_steps);
+    let sql = format!("SELECT 1 FROM {source} LIMIT ?");
     params.push(Value::Int(
         i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX),
     ));
@@ -438,16 +517,20 @@ fn capped_count(
         }
         Ok(())
     });
-    let mut stats = QueryStats::default();
+    let spent_steps = probe.budget_steps.saturating_add(spent.steps);
+    let mut stats = QueryStats {
+        vm_steps: probe.vm_steps,
+        ..QueryStats::default()
+    };
     stats.add_statement(&stmt, usize::try_from(n).unwrap_or(usize::MAX));
     match r {
         Ok(()) => {}
         Err(e) if spent.exhausted && is_interrupt(&e) => {
-            return Ok((n.min(cap), true, spent.steps, stats));
+            return Ok((n.min(cap), true, spent_steps, stats));
         }
         Err(e) => return Err(e),
     }
-    Ok((n.min(cap), n > cap, spent.steps, stats))
+    Ok((n.min(cap), n > cap, spent_steps, stats))
 }
 
 /// The sort values of the row `key`, if that row exists AND matches every

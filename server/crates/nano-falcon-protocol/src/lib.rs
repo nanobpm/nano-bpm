@@ -266,6 +266,18 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #4603: the read-model peer request round-trips on the wire.
+    #[test]
+    fn read_model_peer_round_trips_on_the_wire() {
+        let wire = serde_json::json!({
+            "type": "readModelPeer", "corr": 7, "request": {"copy": {"partition": 1}}
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(frame, ClientFrame::ReadModelPeer { corr: 7, .. }));
+        assert_eq!(frame.corr(), 7);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #4684: the replica-lineage request round-trips on the wire.
     #[test]
     fn replica_lineage_round_trips_on_the_wire() {
@@ -1932,6 +1944,20 @@ pub enum ClientFrame {
         partition: u64,
         deadline_ms: u64,
     },
+    /// **Intra-cluster only.** A request about partition read models (#4603):
+    /// a chunk of a copy of a complete read model, or a client read this node
+    /// cannot answer. Local-only: the peer never forwards it. Answered by a
+    /// `CommandResult`; the gateway defines both bodies. Sent only to peers
+    /// advertising [`cluster_join::FEATURE_READ_MODEL_PEER`].
+    #[serde(rename_all = "camelCase")]
+    ReadModelPeer {
+        corr: u64,
+        request: Value,
+        /// The asking node's peer-link receive limit: a larger answer arrives
+        /// as [`ServerFrame::CommandResultSlice`]s that each fit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_reply_bytes: Option<u64>,
+    },
     /// **Intra-cluster only.** Asks the peer how much of each partition it
     /// replicates it holds (#4684), so a leader-durable node never leads from
     /// an empty or older history. Local-only. Answered by a `CommandResult`
@@ -2497,7 +2523,9 @@ pub enum ClientFrame {
     /// the partitions' CURRENT lineages, as that observer knows them, so a
     /// lineage only the peer has adopted (an earlier promoted observer) still
     /// gates the promotion. Answered by a `CommandResult`: 200 with
-    /// `{"incumbents": [node, ...], "reservationAware": true}`. Any other answer, or none from a peer
+    /// `{"incumbents": [node, ...], "reservationAware": true, "raftLogOnDisk": bool}`.
+    /// A promoted observer's hand-back (#4104) asks each returning voter for
+    /// `raftLogOnDisk` and refuses unless it is `false`. Any other answer, or none from a peer
     /// that answers the handshake, leaves the discovery inconclusive and the
     /// promotion refuses (fail closed).
     #[serde(rename_all = "camelCase")]
@@ -2619,6 +2647,7 @@ impl ClientFrame {
             Self::AwaitPendingOpens { corr, .. } => *corr,
             Self::ConfirmLeaderQuorum { corr, .. } => *corr,
             Self::RaftReadIndex { corr, .. } => *corr,
+            Self::ReadModelPeer { corr, .. } => *corr,
             Self::ReplicaLineage { corr, .. } => *corr,
             Self::ReplicaStatus { corr } => *corr,
             Self::LayoutGroup { corr, .. } => *corr,
@@ -2755,6 +2784,7 @@ impl ClientFrame {
             | F::GetByKey { .. }
             | F::AwaitPendingOpens { .. }
             | F::RaftReadIndex { .. }
+            | F::ReadModelPeer { .. }
             | F::ReplicaLineage { .. }
             | F::ReplicaStatus { .. }
             | F::LayoutGroup { .. }

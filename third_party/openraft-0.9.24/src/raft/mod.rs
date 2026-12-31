@@ -306,7 +306,10 @@ where C: RaftTypeConfig
             _p: Default::default(),
         };
 
-        let core_handle = C::AsyncRuntime::spawn(core.main(rx_shutdown).instrument(trace_span!("spawn").or_current()));
+        let core_main = core.main(rx_shutdown);
+        #[cfg(feature = "abort-on-core-panic")]
+        let core_main = abort_on_panic(core_main);
+        let core_handle = C::AsyncRuntime::spawn(core_main.instrument(trace_span!("spawn").or_current()));
 
         let inner = RaftInner {
             id,
@@ -907,5 +910,30 @@ where C: RaftTypeConfig
         // TODO(xp): API change: replace `JoinError` with `Fatal`,
         //           to let the caller know the return value of RaftCore task.
         Ok(())
+    }
+}
+
+/// nanobpmn patch (nano-bpm#4891): run `core_main`, and abort the process if it panics.
+///
+/// A panic ends only the `RaftCore` task, so a test that does not use that Raft group afterwards
+/// passes. Only test builds enable the feature.
+#[cfg(feature = "abort-on-core-panic")]
+async fn abort_on_panic<F: Future>(core_main: F) -> F::Output {
+    use std::io::Write;
+
+    use futures::FutureExt;
+
+    match std::panic::AssertUnwindSafe(core_main).catch_unwind().await {
+        Ok(output) => output,
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown");
+            // Not `eprintln!`: the test harness captures it, and the capture is lost on abort.
+            let _ = writeln!(std::io::stderr(), "abort: the RaftCore task panicked: {message}");
+            std::process::abort();
+        }
     }
 }

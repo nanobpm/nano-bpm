@@ -9,7 +9,7 @@
 //! pushed operator, and each sortable field in both directions) it seeds a
 //! fresh store with a fixed matching set plus `n` non-matching rows, runs the
 //! compiled phase-1 query (both page directions) and the count query to
-//! completion, and reads SQLite's [`StatementStatus::VmStep`]. Comparing `n`
+//! completion, and reads SQLite's VM steps ([`QueryStats::vm_steps`](super::QueryStats::vm_steps)). Comparing `n`
 //! with `4n` is deterministic: no wall clock is involved.
 //!
 //! The fixture is derived from the declarations and the table's own schema
@@ -21,12 +21,16 @@
 //! fixture decides each row's `1`/`0`, the seed writes the columns, and the
 //! guard checks the declared expression reads back exactly those values.
 
-use rusqlite::{Connection, StatementStatus};
+use rusqlite::Connection;
 
 use super::ReadModelError;
 use super::compiler::{PageDirection, Predicate, QuerySpec, ROWID, Sort, compile};
 use super::field::{ColumnType, ExprSeed, FieldDecl, Op, ResourceDecl, Value};
-use super::read::exact_where;
+use super::negation::SPARSE_ROWS;
+use super::read::{
+    ReadOptions, RowBudget, count_matching_capped_stats, count_matching_stats, exact_where,
+    select_page,
+};
 
 /// Rows every filter shape matches (the fixed matching set).
 pub const MATCHING: usize = 20;
@@ -315,6 +319,8 @@ struct Plan {
     matching: Vec<Cell>,
     non_matching: Vec<Cell>,
     predicate: Option<Predicate>,
+    /// The matching set itself grows, so the count is the capped one.
+    dense: bool,
 }
 
 /// A fixture over one or more target columns: per row, one cell per target.
@@ -322,6 +328,8 @@ struct Fixture {
     targets: Vec<Column>,
     rows: Vec<Vec<Cell>>,
     predicates: Vec<Predicate>,
+    /// See [`Plan::dense`].
+    dense: bool,
 }
 
 /// The stored codes of a field the guards partition (#3978): the matching
@@ -330,12 +338,13 @@ struct Fixture {
 /// order and deduplicated: another guard's first value (history outside the
 /// matching guard's partial index), another value of the matching guard
 /// (non-matching rows *inside* that partial index), and a value no guard
-/// covers (the other side of a single-guard field such as a boolean).
+/// covers (the other side of a single-guard field such as a boolean). A
+/// `sole` guard does not count as covering: it serves that other side.
 fn guard_codes(resource: &ResourceDecl, field: &str) -> Option<(i64, Vec<i64>)> {
     let guarded: Vec<&super::field::LiteralGuard> = resource
         .guards
         .iter()
-        .filter(|g| g.field == field)
+        .filter(|g| g.field == field && !g.sole)
         .collect();
     let first = guarded.first()?;
     let m = *first.values.first()?;
@@ -400,6 +409,7 @@ fn presence_floor(resource: &ResourceDecl, field: &str, op: Op) -> Option<Cell> 
 
 /// How many fixture variants `shape` is measured over: one per orientation
 /// of a guarded `$eq` side ([`guard_sides`]; a pair crosses both sides'),
+/// plus a dense one for a negation ([`dense_negation`]),
 /// two for a presence floor ([`presence_floor`]), two for a sort (distinct
 /// values, then two growing tie groups), one otherwise. A shape is flat only
 /// when every variant is.
@@ -410,8 +420,14 @@ pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
         CostShape::Sort { .. } => 2,
         CostShape::Filter {
             field,
-            op: Op::Eq | Op::In | Op::Neq | Op::NotIn,
+            op: Op::Eq | Op::In,
         } => guard_sides(resource, field).len().max(1),
+        // A negation is also measured over a growing matching set
+        // ([`dense_negation`]).
+        CostShape::Filter {
+            field,
+            op: Op::Neq | Op::NotIn,
+        } => guard_sides(resource, field).len().max(1).saturating_add(1),
         CostShape::Filter { field, op } if presence_floor(resource, field, op).is_some() => 2,
         CostShape::Filter { .. } => 1,
         // A seeded side is measured with each of `1` and `0` as its
@@ -541,6 +557,7 @@ fn pair_fixture(
         targets: vec![ta, tb],
         rows,
         predicates,
+        dense: false,
     })
 }
 
@@ -612,6 +629,7 @@ fn eq_range_fixture(
         targets: vec![te, tr],
         rows,
         predicates,
+        dense: false,
     })
 }
 
@@ -625,6 +643,43 @@ fn band(ty: ColumnType, lo: bool, i: usize) -> Cell {
         (ColumnType::Text, false) => Cell::Text(format!("m{i:08}")),
         (_, true) => Cell::Int(1 + i),
         (_, false) => Cell::Int(1_000_000_000 + i),
+    }
+}
+
+/// Matching rows the dense fixture holds besides those asked for, so its
+/// smallest run already exceeds [`SPARSE_ROWS`].
+const DENSE_BASE: usize = SPARSE_ROWS as usize;
+
+/// Rows a dense fixture's capped count may count.
+const DENSE_COUNT_CAP: u64 = 500;
+const _: () = assert!(DENSE_COUNT_CAP < SPARSE_ROWS);
+
+/// The dense fixture of a negated filter (#4180): a growing set of matches
+/// and a fixed excluded one. The page must stop at its `LIMIT` instead of
+/// sorting the matches, and the capped count at its cap. It is the only
+/// fixture a unique column has: at most one row can fail `!=`, so the
+/// matching set is the table and an exact count is O(table) by definition.
+fn dense_negation(resource: &ResourceDecl, f: &FieldDecl, op: Op, unique: bool, n: usize) -> Plan {
+    let n = n.saturating_add(DENSE_BASE);
+    let excluded = if unique { 1 } else { MATCHING };
+    let (hit, miss) = match guard_sides(resource, f.name).first() {
+        Some(&(m, x)) => (Cell::Int(m), Cell::Int(x)),
+        None => (band(f.ty, false, 0), band(f.ty, true, 0)),
+    };
+    let value = miss.value();
+    Plan {
+        matching: (0..n)
+            .map(|i| {
+                if unique {
+                    band(f.ty, false, i)
+                } else {
+                    hit.clone()
+                }
+            })
+            .collect(),
+        non_matching: vec![miss; excluded],
+        predicate: Some(Predicate::new(f.name, op, vec![value])),
+        dense: true,
     }
 }
 
@@ -657,6 +712,7 @@ fn shape_plan(
                     .map(|i| band(ty, i % 2 == 0, if tied { 0 } else { i }))
                     .collect(),
                 predicate: None,
+                dense: false,
             });
         }
         CostShape::Filter { field, op } => (field, op),
@@ -679,7 +735,13 @@ fn shape_plan(
             matching: (0..MATCHING).map(|_| Cell::Int(m)).collect(),
             non_matching: (0..n).map(|_| Cell::Int(1 - m)).collect(),
             predicate: Some(Predicate::new(field, op, vec![Value::Int(m)])),
+            dense: false,
         });
+    }
+    if matches!(op, Op::Neq | Op::NotIn)
+        && (unique || variant.saturating_add(1) == variant_count(resource, shape))
+    {
+        return Ok(dense_negation(resource, f, op, unique, n));
     }
     // A field with literal guards (#3978) is only ever filtered on the
     // stored codes the guards partition, one orientation per variant.
@@ -692,6 +754,7 @@ fn shape_plan(
             matching: (0..MATCHING).map(|_| Cell::Int(m)).collect(),
             non_matching: (0..n).map(|_| Cell::Int(x)).collect(),
             predicate: Some(Predicate::new(field, op, vec![Value::Int(pick)])),
+            dense: false,
         });
     }
     // The presence-floor variant: fixed present matches over growing absent
@@ -703,6 +766,7 @@ fn shape_plan(
             matching: (0..MATCHING).map(|i| band(ty, false, i)).collect(),
             non_matching: (0..n).map(|_| absent.clone()).collect(),
             predicate: Some(Predicate::new(field, op, vec![Value::Int(0)])),
+            dense: false,
         });
     }
     let same = |lo: bool, k: usize| -> Vec<Cell> {
@@ -724,13 +788,7 @@ fn shape_plan(
             same(true, n),
             vec![hi(0), hi(MATCHING + 1)],
         ),
-        Op::Neq | Op::NotIn if unique => {
-            return Err(CostError::Unseedable(
-                "only one row of a unique column can fail `!=`".into(),
-            ));
-        }
-        Op::Neq => (same(false, MATCHING), same(true, n), vec![lo(0)]),
-        Op::NotIn => (same(false, MATCHING), same(true, n), vec![lo(0)]),
+        Op::Neq | Op::NotIn => (same(false, MATCHING), same(true, n), vec![lo(0)]),
         // Low band below the threshold, high band above it.
         Op::Gt | Op::Gte => {
             let m: Vec<Cell> = (0..MATCHING).map(|i| band(ty, false, i)).collect();
@@ -796,6 +854,7 @@ fn shape_plan(
         matching,
         non_matching,
         predicate: Some(Predicate::new(field, op, values)),
+        dense: false,
     })
 }
 
@@ -1064,14 +1123,6 @@ fn check_seeded(
     Ok(())
 }
 
-fn run_steps(conn: &Connection, sql: &str, params: &[Value]) -> Result<u64, ReadModelError> {
-    let mut stmt = conn.prepare(sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
-    while rows.next()?.is_some() {}
-    drop(rows);
-    Ok(u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0))
-}
-
 /// VM steps of `shape` over a store holding its matching set plus `n`
 /// non-matching rows: the first page in both directions, plus the count
 /// query for a filter. Runs inside a transaction on `conn` that it rolls
@@ -1157,6 +1208,7 @@ pub fn shape_cost_window(
                         .map(|c| vec![c])
                         .collect(),
                     predicates: plan.predicate.into_iter().collect(),
+                    dense: plan.dense,
                 }
             }
         };
@@ -1193,15 +1245,33 @@ pub fn shape_cost_window(
                         .into(),
                 ));
             }
-            total = total.saturating_add(run_steps(conn, &q.sql, &q.params).map_err(failed)?);
+            // The read API itself, so its choice of plan is measured too.
+            let opts = ReadOptions {
+                budget: RowBudget(usize::MAX),
+                explain: false,
+            };
+            let (_, stats) = select_page(
+                conn,
+                resource,
+                &spec,
+                opts,
+                |_, _, _| Ok(true),
+                |_, keys| Ok(keys.to_vec()),
+            )
+            .map_err(failed)?;
+            total = total.saturating_add(stats.vm_steps);
         }
         // A predicate with no exact SQL form (a pushed-down superset such as
         // `$like`) has no count query: its total is decided elsewhere.
-        if !predicates.is_empty()
-            && let Ok((filter, params)) = exact_where(resource, &predicates)
-        {
-            let sql = format!("SELECT COUNT(*) FROM \"{}\"{filter}", resource.table);
-            total = total.saturating_add(run_steps(conn, &sql, &params).map_err(failed)?);
+        if !predicates.is_empty() && exact_where(resource, &predicates).is_ok() {
+            let stats = if fixture.dense {
+                count_matching_capped_stats(conn, resource, &predicates, DENSE_COUNT_CAP)
+                    .map(|(_, _, stats)| stats)
+            } else {
+                count_matching_stats(conn, resource, &predicates).map(|(_, stats)| stats)
+            }
+            .map_err(failed)?;
+            total = total.saturating_add(stats.vm_steps);
         }
         Ok(total)
     })();
@@ -1325,7 +1395,7 @@ mod tests {
 
     /// #4202 review: a guarded filter is measured with each side as the
     /// matching one, so `hasFailedWithRetriesLeft = 0` (outside the `IN (1)`
-    /// partial index) is covered, not only `= 1`.
+    /// partial index, on its own since #4218) is covered, not only `= 1`.
     #[test]
     fn guarded_filter_measures_both_matching_sides() {
         use crate::query::resources::jobs::JOBS;
