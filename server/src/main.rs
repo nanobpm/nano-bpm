@@ -38706,12 +38706,13 @@ async fn main() {
     // refused before anything below opens or changes a file in it.
     let cluster = cluster_or_refuse();
     let mut layout_start = None;
-    if let Some(root) = journal_path.as_deref().and_then(Path::parent) {
-        let mode = replication_mode_from_env();
-        layout_start = layout_group::check_data_dirs(root, &data_dirs, &cluster, mode)
+    if let Some(journal) = journal_path.as_deref()
+        && let Some(root) = journal.parent()
+    {
+        let (db, mode) = (db_path.as_deref(), replication_mode_from_env());
+        layout_start = layout_group::check_data_dirs(journal, db, &data_dirs, &cluster, mode)
             .unwrap_or_else(|e| refuse_to_start(&e));
-        grow::convert_single_node(root, db_path.as_deref(), &cluster)
-            .unwrap_or_else(|e| refuse_to_start(&e));
+        grow::convert_single_node(root, db, &cluster).unwrap_or_else(|e| refuse_to_start(&e));
     }
     let topology = cluster.topology;
     // Not before those checks: they refuse a node whose documents are gone.

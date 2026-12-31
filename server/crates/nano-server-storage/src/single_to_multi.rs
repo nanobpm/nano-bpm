@@ -14,6 +14,62 @@ use crate::durable_fs::sync_dir;
 use crate::readstore::{ReadStore, archive_epoch_path, shard_db_path};
 use crate::seglog;
 
+/// Refuses to grow a cluster from data that a clustered node with `partitions`
+/// partitions would not open completely. `journal` and `db` are the configured
+/// paths. It only reads, and also accepts converted data.
+pub fn check_source(journal: &Path, db: Option<&Path>, partitions: u64) -> io::Result<()> {
+    let refuse = |why: String| Err(io::Error::new(io::ErrorKind::InvalidData, why));
+    let dir = crate::basecopy::parent_dir(journal);
+    // The unsegmented journal can have any name, the segmented one has only this.
+    if journal
+        .file_name()
+        .is_some_and(|n| n != seglog::ACTIVE_NAME)
+    {
+        let len = match fs::metadata(journal) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+        if len > 0 {
+            return refuse(format!(
+                "a cluster reads only {}, not the journal {}. If that one has the data of this \
+                 node, rename it to {0}; if it is out of date, move it away",
+                dir.join(seglog::ACTIVE_NAME).display(),
+                journal.display()
+            ));
+        }
+    }
+
+    let (counts, events) = seglog::fewest_partitions(dir)?;
+    let mut stored = u64::try_from(counts).unwrap_or(u64::MAX);
+    let one = match db {
+        Some(db) => db.try_exists()?,
+        None => false,
+    };
+    if one || !seglog::list_checkpoints(dir)?.is_empty() {
+        stored = stored.max(1);
+    }
+    for p in 0..=nanobpmn_engine_core::MAX_PARTITION_ID {
+        if let Some(shard) = shard_db_path(db, p, false)
+            && shard.try_exists()?
+        {
+            stored = stored.max(p + 1);
+        }
+    }
+    // A partition without events is not in the journal, so that alone is only the
+    // least there can be.
+    let fits = partitions >= events && (stored == 0 || partitions == stored);
+    if !fits {
+        let stored = stored.max(events);
+        return refuse(format!(
+            "NANOBPMN_PARTITIONS is {partitions}, but the data in {} has {stored}. The number of \
+             partitions cannot change: set NANOBPMN_PARTITIONS={stored} on all nodes",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Converts `dir` and the read model at `db`. Returns whether there was anything
 /// to convert.
 ///
@@ -382,6 +438,98 @@ mod tests {
                 assert_eq!(rows_in(&dir.0.join(moved), "late"), 1, "{moved} {steps}");
             }
         }
+    }
+
+    /// The files of `dir`, with their contents.
+    fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let entries = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+        entries
+            .filter(|p| p.is_file())
+            .map(|p| (p.clone(), fs::read(p).unwrap()))
+            .collect()
+    }
+
+    /// The conversion does not read a journal with another name, so it would lose it.
+    #[test]
+    fn a_journal_with_another_name_is_refused() {
+        let dir = Dir::new("custom");
+        let custom = dir.0.join("journal.custom.jsonl");
+        let mut journal = Journal::open(&custom).unwrap();
+        let process = ProcessBuilder::new("demo")
+            .start_event("start")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .unwrap();
+        journal
+            .apply_synced(Command::DeployProcess(process))
+            .unwrap();
+        drop(journal);
+        read_model(&dir);
+        let before = files(&dir.0);
+        let e = check_source(&custom, Some(&dir.db()), 1).unwrap_err();
+        assert!(e.to_string().contains("rename it to"), "{e}");
+        assert_eq!(files(&dir.0), before);
+
+        // What the message says to do keeps the data.
+        let events = Journal::read_events(&custom).unwrap().len() as u64;
+        assert!(events > 0);
+        fs::rename(&custom, dir.0.join(seglog::ACTIVE_NAME)).unwrap();
+        check_source(&custom, Some(&dir.db()), 1).unwrap();
+        convert_single_to_multi(&dir.0, Some(&dir.db())).unwrap();
+        let (_writer, recovery) =
+            SharedWriter::open_segmented_log_deployed(&dir.0, &[0], 1, None, &[0]).unwrap();
+        assert_eq!(
+            recovery.shared.per_partition_total[0].load(std::sync::atomic::Ordering::Acquire),
+            events
+        );
+    }
+
+    #[test]
+    fn another_partition_count_is_refused_before_and_after_a_conversion() {
+        for steps in 0..12 {
+            let dir = Dir::new(&format!("one-partition-{steps}"));
+            single_node(&dir);
+            convert_until(&dir.0, Some(&dir.db()), steps).unwrap();
+            let journal = dir.0.join(seglog::ACTIVE_NAME);
+            check_source(&journal, Some(&dir.db()), 1).unwrap();
+            for other in [2, 3] {
+                let e = check_source(&journal, Some(&dir.db()), other).unwrap_err();
+                assert!(e.to_string().contains("NANOBPMN_PARTITIONS=1 "), "{e}");
+            }
+        }
+    }
+
+    /// Each trace of the second partition is enough alone: its events (tagged, or by
+    /// their keys), the saved counts, and its read model.
+    #[test]
+    fn every_trace_of_a_second_partition_refuses_one() {
+        let tagged = "1\t{\"ProcessInstanceCompleted\":{\"instance_key\":1}}\n";
+        let key = nanobpmn_engine_core::compose_key(1, 1);
+        let by_key = format!("{{\"ProcessInstanceCompleted\":{{\"instance_key\":{key}}}}}\n");
+        let sealed = seglog::pp_meta_name(4);
+        let segment = sealed.strip_suffix(seglog::PP_META_SUFFIX).unwrap();
+        for (name, content, exact) in [
+            (seglog::ACTIVE_NAME, tagged, false),
+            (seglog::ACTIVE_NAME, &by_key, false),
+            (segment, tagged, false),
+            (seglog::PPHEAD_NAME, "3,1", true),
+            ("read-model.p1.db", "", true),
+        ] {
+            let dir = Dir::new("two-partitions");
+            fs::write(dir.0.join(name), content).unwrap();
+            let check = |n| check_source(&dir.0.join("journal.jsonl"), Some(&dir.db()), n);
+            let e = check(1).unwrap_err();
+            assert!(e.to_string().contains("NANOBPMN_PARTITIONS=2 "), "{e}");
+            check(2).unwrap();
+            // A third one may have had no events yet.
+            assert_eq!(check(3).is_err(), exact, "{name}");
+        }
+        let dir = Dir::new("saved-counts");
+        fs::write(dir.0.join(segment), tagged).unwrap();
+        fs::write(dir.0.join(&sealed), "3,1,0").unwrap();
+        assert!(check_source(&dir.0.join("journal.jsonl"), None, 2).is_err());
+        check_source(&dir.0.join("journal.jsonl"), None, 3).unwrap();
     }
 
     /// Without the conversion the clustered start refuses the directory, so a

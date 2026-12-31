@@ -20,6 +20,7 @@ use nano_server_raft::layout_group::{
 use nano_server_runtime::cluster::{
     ClusterSettings, Topology, observers_header, parse_node_id, parse_nodes, parse_observers,
 };
+use nano_server_storage::{seglog, single_to_multi};
 use serde_json::{Value, json};
 
 use crate::{ReplicationMode, ServerImpl, grow, node_identity, promoted_lineage};
@@ -41,6 +42,8 @@ pub(crate) struct Resolved {
     pub(crate) differences: Vec<String>,
     /// Whether the cluster starts from node 0 alone and grows (#4337).
     pub(crate) growing: bool,
+    /// Whether the placement is from the settings, not from a stored layout.
+    pub(crate) from_settings: bool,
 }
 
 /// Asks a single node and two empty ones to become a cluster of three (#4337).
@@ -153,6 +156,7 @@ fn from_layout(
         topology,
         differences,
         growing: false,
+        from_settings: false,
     })
 }
 
@@ -173,6 +177,7 @@ fn growing_cluster(settings: ClusterSettings, mode: ReplicationMode) -> Result<R
         topology: Topology::growing(settings),
         differences: Vec::new(),
         growing: true,
+        from_settings: true,
     })
 }
 
@@ -230,6 +235,7 @@ fn resolve(
         topology: Topology::genesis(settings),
         differences: Vec::new(),
         growing: false,
+        from_settings: true,
     })
 }
 
@@ -288,9 +294,13 @@ fn check_first_grow(root: &Path, node_id: u32) -> Result<(), String> {
             for entry in entries {
                 let name = entry.map_err(unreadable)?.file_name();
                 let name = name.to_string_lossy();
-                has_data |= name.starts_with("journal.")
-                    || name.starts_with("read-model")
-                    || name.contains("snapshot");
+                has_data |= if node_id == 0 {
+                    seglog::is_journal(&name)
+                } else {
+                    name.starts_with("journal.")
+                        || name.starts_with("read-model")
+                        || name.contains("snapshot")
+                };
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -298,8 +308,8 @@ fn check_first_grow(root: &Path, node_id: u32) -> Result<(), String> {
     }
     match (node_id, has_data) {
         (0, false) => Err(format!(
-            "{GROW_ENV} is set, but {} has no data of a single node. The existing node must be \
-             the first in NANOBPMN_NODES, with NANOBPMN_NODE_ID=0 and its own data directory",
+            "{GROW_ENV} is set, but {} has no data of a single node (journal.jsonl). The existing \
+             node must be the first in NANOBPMN_NODES, with NANOBPMN_NODE_ID=0 and its own data directory",
             dir.display()
         )),
         (0, true) | (_, false) => Ok(()),
@@ -355,14 +365,16 @@ fn resources(dirs: &[PathBuf]) -> Resources {
 
 /// Checks the identity of the data directories at start, and opens the layout
 /// file if this node takes part in the layout group. An `Err` is the reason to
-/// refuse the start.
+/// refuse the start. `journal` and `db` are the configured paths.
 pub(crate) fn check_data_dirs(
-    root: &Path,
+    journal: &Path,
+    db: Option<&Path>,
     dirs: &[PathBuf],
     resolved: &Resolved,
     mode: ReplicationMode,
 ) -> Result<Option<Start>, String> {
     let topology = &resolved.topology;
+    let root = journal.parent().unwrap_or(Path::new(""));
     check_layout_file(root)?;
     match node_identity::is_growing(root)? {
         Some(true) if topology.is_single_node() => {
@@ -374,6 +386,11 @@ pub(crate) fn check_data_dirs(
         }
         None if resolved.growing => check_first_grow(root, topology.node_id)?,
         _ => {}
+    }
+    // Until the layout lists the others the settings can still change, so at each start.
+    if resolved.growing && resolved.from_settings && topology.node_id == 0 {
+        single_to_multi::check_source(journal, db, topology.num_partitions)
+            .map_err(|e| format!("cannot grow from this node: {e}"))?;
     }
     node_identity::check_or_record(root, dirs, topology, resolved.growing, |directory_id| {
         LayoutStore::create(directory(root), directory_id)
@@ -495,9 +512,21 @@ mod tests {
     }
 
     fn start(root: &Path, vars: Vars) -> Result<Option<Start>, String> {
+        start_with(&root.join("journal.jsonl"), vars)
+    }
+
+    fn start_with(journal: &Path, vars: Vars) -> Result<Option<Start>, String> {
+        let root = journal.parent().unwrap();
         let dirs = [root.to_path_buf()];
         let resolved = resolve_with(root, vars)?;
-        check_data_dirs(root, &dirs, &resolved, ReplicationMode::Quorum)
+        let db = root.join("read-model.sqlite");
+        check_data_dirs(
+            journal,
+            Some(&db),
+            &dirs,
+            &resolved,
+            ReplicationMode::Quorum,
+        )
     }
 
     const FIRST: Vars = &[
@@ -639,6 +668,58 @@ mod tests {
         assert!((start.settings.blocked)().unwrap().contains("promoted"));
         std::fs::write(promoted_lineage::marker_path(dir.path()), "{").unwrap();
         assert!((start.settings.blocked)().is_some());
+    }
+
+    /// #4337: the settings of node 0 while it grows, with this number of partitions.
+    fn grow(partitions: &str) -> Vec<(&str, &str)> {
+        vec![
+            ("NANOBPMN_NODES", NODES),
+            ("NANOBPMN_NODE_ID", "0"),
+            ("NANOBPMN_RF", "3"),
+            (GROW_ENV, "1"),
+            ("NANOBPMN_PARTITIONS", partitions),
+        ]
+    }
+
+    /// A journal of two partitions.
+    const TWO: &str = "0\t{\"ProcessInstanceCompleted\":{\"instance_key\":1}}\n\
+                       1\t{\"ProcessInstanceCompleted\":{\"instance_key\":1}}\n";
+
+    /// The layout would leave the other partitions out, so nothing is recorded.
+    #[test]
+    fn a_grow_with_another_partition_count_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal.jsonl");
+        std::fs::write(&journal, TWO).unwrap();
+        let count = || std::fs::read_dir(dir.path()).unwrap().count();
+        let e = start(dir.path(), &grow("1")).err().unwrap();
+        assert!(e.contains("set NANOBPMN_PARTITIONS=2"), "{e}");
+        assert_eq!(count(), 1);
+        start(dir.path(), &grow("2")).unwrap().unwrap();
+        // Nor may a later start change it while the settings still decide.
+        let e = start(dir.path(), &grow("1")).err().unwrap();
+        assert!(e.contains("set NANOBPMN_PARTITIONS=2"), "{e}");
+    }
+
+    #[test]
+    fn a_grow_from_a_journal_with_another_name_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("journal.custom.jsonl");
+        std::fs::write(&custom, TWO).unwrap();
+        std::fs::write(dir.path().join("read-model.p0.sqlite"), "").unwrap();
+        std::fs::write(dir.path().join("read-model.p1.sqlite"), "").unwrap();
+        // Alone, with the settings that name it and with those that do not.
+        for journal in [&custom, &dir.path().join("journal.jsonl")] {
+            let e = start_with(journal, &grow("2")).err().unwrap();
+            assert!(e.contains("no data of a single node"), "{e}");
+        }
+        // Beside the empty journal that an earlier segmented start made.
+        std::fs::write(dir.path().join("journal.jsonl"), "").unwrap();
+        let e = start_with(&custom, &grow("2")).err().unwrap();
+        assert!(e.contains("rename it to"), "{e}");
+        assert!(!dir.path().join("node-identity.json").exists());
+        std::fs::rename(&custom, dir.path().join("journal.jsonl")).unwrap();
+        start_with(&custom, &grow("2")).unwrap().unwrap();
     }
 
     /// Nested directories count once, and the free space is known.

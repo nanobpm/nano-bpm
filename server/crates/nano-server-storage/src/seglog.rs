@@ -2413,6 +2413,11 @@ pub(crate) fn is_seg_file(name: &str) -> Option<u64> {
     rest.parse::<u64>().ok()
 }
 
+/// Whether `name` is a part of the segmented journal that has events.
+pub fn is_journal(name: &str) -> bool {
+    name == ACTIVE_NAME || is_seg_file(name).is_some()
+}
+
 pub(crate) fn is_snap_file(name: &str) -> Option<u64> {
     let rest = name.strip_prefix(SNAP_PREFIX)?.strip_suffix(SNAP_SUFFIX)?;
     rest.parse::<u64>().ok()
@@ -2496,6 +2501,33 @@ pub fn read_segment_events(path: &Path) -> io::Result<Vec<Event>> {
 /// damaged final record fails closed ([`TailPolicy::Strict`]).
 fn read_sealed_segment_events(path: &Path) -> io::Result<Vec<Event>> {
     read_segment_with(path, TailPolicy::Strict, decode_journal_event).map(|(events, _)| events)
+}
+
+/// The fewest partitions that can have written what is in `dir`: by the saved
+/// per-partition counts (which name all of them), and by the partitions of the
+/// events (one without events is not seen). 0 where there is nothing.
+pub(crate) fn fewest_partitions(dir: &Path) -> io::Result<(usize, u64)> {
+    let sealed = list_sealed(dir)?;
+    let mut counts = read_pphead(&dir.join(PPHEAD_NAME))?.map_or(0, |c| c.len());
+    let mut segments = vec![(dir.join(ACTIVE_NAME), TailPolicy::DropTorn)];
+    for (start, path) in sealed {
+        let saved = read_pp_meta(&dir.join(pp_meta_name(start)))?;
+        counts = counts.max(saved.map_or(0, |c| c.len()));
+        segments.push((path, TailPolicy::Strict));
+    }
+    let mut events = 0;
+    for (path, tail) in segments {
+        let (partitions, _) = read_segment_with(&path, tail, |line| {
+            let tag = line.split_once('\t').and_then(|(tag, _)| tag.parse().ok());
+            match tag {
+                Some(tag) => Ok(tag),
+                None => decode_journal_event(line).map(|e| e.owning_partition()),
+            }
+        })?;
+        let highest = partitions.into_iter().max();
+        events = events.max(highest.map_or(0, |p: u64| p.saturating_add(1)));
+    }
+    Ok((counts, events))
 }
 
 /// Reads a segment/log file written by the shared multi-partition writer, where
