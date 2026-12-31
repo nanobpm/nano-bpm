@@ -2142,6 +2142,9 @@ fn member_killed_with_unapplied_entries_catches_up_by_snapshot_install() {
     deploy_demo(&c, 0);
     let mut keys = create_on_every_partition(&c, 0, "demo");
     assert_visible_everywhere(&mut c, &keys);
+    // An entry already on its way when the answers are held can still commit, and
+    // would pass for the one that must stay unapplied.
+    await_idle_partition_0(&c, || true);
     await_caught_up(&c, "before the answers are held");
 
     let lagging = 2;
@@ -9789,6 +9792,23 @@ impl QuietLog {
     }
 }
 
+/// Waits until partition 0's leader has written what it proposes by itself after
+/// a start, and `booted` holds. Members that merely agree on what they applied do
+/// not show that: the leader may just have proposed the next entry.
+fn await_idle_partition_0(c: &Cluster, booted: impl Fn() -> bool) {
+    let mut quiet = QuietLog::default();
+    wait_for(
+        "partition 0's leader to finish its start-up writes",
+        Duration::from_secs(90),
+        || {
+            let end = held_log_ends(&c.members[FIRST_LEADER].data)[0];
+            let applied = raft_status(c, FIRST_LEADER).map(|s| s[0].1);
+            quiet.observe(Instant::now(), end, applied) && booted()
+        },
+        c,
+    );
+}
+
 /// The failed run: entry 7 was still uncommitted when the answers were held,
 /// and the boot wrote entry 8 a second later.
 #[test]
@@ -9880,24 +9900,14 @@ impl SlowBroadcast {
         Some(s)
     }
 
-    /// Waits until partition 0's leader has written what it proposes by itself
-    /// after a start. It writes one batch of commands at a time, so a broadcast
-    /// that finds such an entry uncommitted when the answers are held stays
-    /// queued behind it and is never logged.
+    /// A broadcast that finds a start-up write uncommitted when the answers are
+    /// held stays queued behind it and is never logged.
     fn await_idle_leader(&self) {
         let c = &self.c;
-        let mut quiet = QuietLog::default();
-        wait_for(
-            "partition 0's leader to finish its start-up writes",
-            Duration::from_secs(90),
-            || {
-                let end = held_log_ends(&c.members[FIRST_LEADER].data)[0];
-                let applied = raft_status(c, FIRST_LEADER).map(|s| s[0].1);
-                let log = c.log_of_boot(FIRST_LEADER, c.last_boot(FIRST_LEADER));
-                quiet.observe(Instant::now(), end, applied) && log.contains(&observer_added_log())
-            },
-            c,
-        );
+        await_idle_partition_0(c, || {
+            c.log_of_boot(FIRST_LEADER, c.last_boot(FIRST_LEADER))
+                .contains(&observer_added_log())
+        });
     }
 
     fn broadcast(&self) -> (u16, String) {

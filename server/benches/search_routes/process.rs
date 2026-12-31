@@ -57,6 +57,7 @@ fn tail_cursor(
     let opts = ReadOptions {
         budget: RowBudget(spec.limit.saturating_add(1)),
         explain: false,
+        split: None,
     };
     let (page, _) = s
         .select_keys(resource, spec, opts, &mut |_, _, _| Ok(true))
@@ -74,6 +75,7 @@ fn one_page(
     let opts = ReadOptions {
         budget: RowBudget(spec.limit.saturating_add(1)),
         explain: false,
+        split: None,
     };
     // A query-layer error must fail the bench, never read as an empty
     // (unbenchmarked) fixture.
