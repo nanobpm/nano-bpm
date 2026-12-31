@@ -165,6 +165,13 @@ https://github.com/nanobpm/nano-bpm/issues/4678.
 - Back up and restore the read model, its history files and its ownership record
   (`<read model>.history.ledger.sqlite`) together. The node refuses to start with
   a read model that is older than its ownership record.
+- History files that v0.31.0 or another earlier build wrote with message
+  correlations in them are refused: those builds did not keep the order of the
+  correlations, so a search could miss some. The node does not start, and deletes
+  nothing. `NANOBPMN_HISTORY_SPLIT_ACCEPT_LOSS` does not change that. Go back to
+  the build that wrote them, or take a backup and remove the read model, its
+  history files and its ownership record together: the node then builds the read
+  model from the journal again, without the history the journal no longer has.
 - Neither the source nor the standby of a go-live can have the split on. The two
   nodes could not compare their history, so the standby refuses to take over and
   the source keeps serving.

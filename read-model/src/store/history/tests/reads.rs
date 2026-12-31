@@ -142,6 +142,21 @@ fn rich(k: Key) -> Vec<Event> {
     ]
 }
 
+/// The message that started instance `k`: a correlation of the instance's own.
+fn started_by_message(k: Key) -> Event {
+    Event::MessageStartEventCorrelated {
+        message_key: compose_key(0, 5_000 + k),
+        subscription_key: 0,
+        process_definition_key: 42,
+        process_id: "p".into(),
+        instance_key: k,
+        element_id: "start".into(),
+        message_name: "m".into(),
+        correlation_key: "c".into(),
+        lock_partition: None,
+    }
+}
+
 /// Every search resource whose rows can be in the history.
 fn placed_resources() -> impl Iterator<Item = &'static ResourceDecl> {
     FAMILIES.iter().flat_map(|f| f.resources).filter(|r| {
@@ -745,6 +760,129 @@ fn a_decision_and_a_correlation_that_moved_do_not_hide_the_next_one() {
     agree(&messages, "correlations moved");
 }
 
+/// Makes the segments of the closed `rig` what the build before correlations
+/// kept their rowids wrote: each file counts its own from 1.
+fn as_written_before_rowids_moved(rig: &Rig) {
+    assert!(rig.store.is_none());
+    for file in rig.files("segment") {
+        let conn = Connection::open(file).unwrap();
+        conn.execute_batch(
+            "DELETE FROM split_meta WHERE k = 'correlation_rowids';
+             CREATE TEMP TABLE old AS SELECT * FROM correlated_message_subscriptions ORDER BY rowid;
+             DELETE FROM correlated_message_subscriptions;
+             INSERT INTO correlated_message_subscriptions SELECT * FROM old ORDER BY rowid;",
+        )
+        .unwrap();
+    }
+    let conn = Connection::open(rig.path()).unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER split_correlation_rowid;
+         DELETE FROM split_control WHERE k = 'correlation_rowid';",
+    )
+    .unwrap();
+}
+
+/// Q2: files of the previous format give two correlations one rowid, and the
+/// order they had is lost. They are refused, whoever the correlations belong
+/// to, and even when the hot store or both ownership records are lost.
+#[test]
+fn files_whose_correlations_lost_their_rowids_are_refused() {
+    let remote_ones = only_correlations(SplitConfig::default(), 2);
+    let mut local_ones = Rig::with(SplitConfig {
+        batch_units: 1,
+        segment_instances: 1,
+        ..SplitConfig::default()
+    });
+    for k in [1, 200] {
+        let mut events = rich(k);
+        events.insert(1, started_by_message(k));
+        local_ones.push(events);
+        local_ones.drain();
+    }
+    for mut rig in [remote_ones, local_ones] {
+        assert!(rig.files("segment").len() > 1);
+        // What this build wrote opens again.
+        rig.open().unwrap();
+        rig.store = None;
+        as_written_before_rowids_moved(&rig);
+        rig.config.accept_loss = true;
+        for lost in ["nothing", "the hot store", "both records"] {
+            if lost == "the hot store" {
+                rig.lose_hot();
+            }
+            if lost == "both records" {
+                rig.lose_hot();
+                for f in rig.files("ledger") {
+                    std::fs::remove_file(f).unwrap();
+                }
+            }
+            let files = rig.files("segment");
+            // The second time too: a refusal does not mark a file as good.
+            for _ in 0..2 {
+                let Err(err) = rig.open() else {
+                    panic!("opened with {lost} lost");
+                };
+                assert!(
+                    matches!(&err, HistoryError::Blocked(why) if why.contains("earlier build")),
+                    "{lost}: {err}"
+                );
+            }
+            assert_eq!(rig.files("segment"), files, "{lost}: nothing is deleted");
+        }
+    }
+}
+
+/// The same for a copy that a newer one replaced in its own file.
+#[test]
+fn a_replaced_copy_whose_correlation_lost_its_rowid_is_refused() {
+    let mut rig = only_correlations(SplitConfig::default(), 1);
+    rig.store = None;
+    as_written_before_rowids_moved(&rig);
+    let conn = Connection::open(&rig.files("segment")[0]).unwrap();
+    let (m, s): (i64, i64) = conn
+        .query_row("SELECT key, sub FROM split_units", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let id = UnitId::Correlation(m as Key, s as Key);
+    let mut rows = codec::read_rows(&conn, id).unwrap();
+    for t in &mut rows {
+        assert_eq!(t.columns.remove(0), "rowid");
+        for row in &mut t.rows {
+            row.remove(0);
+        }
+    }
+    conn.execute("UPDATE split_units SET body = ?1", [codec::encode(&rows)])
+        .unwrap();
+    codec::delete_rows(&conn, id).unwrap();
+    drop(conn);
+    let err = rig.open().err().unwrap();
+    assert!(matches!(err, HistoryError::Blocked(_)), "{err}");
+}
+
+/// Files of the previous format without a correlation stay usable, and take
+/// correlations from then on.
+#[test]
+fn files_of_the_previous_format_without_correlations_are_kept() {
+    let mut rig = Rig::with(SplitConfig {
+        batch_units: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=1);
+    rig.drain();
+    rig.store = None;
+    as_written_before_rowids_moved(&rig);
+    rig.open().unwrap();
+    let mut events = rich(200);
+    events.insert(1, started_by_message(200));
+    rig.push(events);
+    rig.drain();
+    assert_eq!(rig.files("segment").len(), 1, "in the old file");
+    agree(&rig, "moved into the old file");
+    rig.open().unwrap();
+    agree(&rig, "opened again");
+}
+
 /// Q1: what one store wrote before the split keeps the order it had there.
 #[test]
 fn rows_from_before_the_split_keep_their_default_order() {
@@ -1103,7 +1241,7 @@ fn versions_put_back_for_an_older_reader_keep_their_rowids() {
     });
     for k in [1, 200, 300] {
         let mut events = rich(k);
-        events.insert(1, remote(k, compose_key(0, 5_000 + k)).1);
+        events.insert(1, started_by_message(k));
         rig.push(events);
         rig.drain();
     }
@@ -1122,6 +1260,7 @@ fn versions_put_back_for_an_older_reader_keep_their_rowids() {
     };
     let store = rig.store();
     let moved = store.with_read_conn(|c| Ok(correlations(c))).unwrap();
+    assert_eq!(moved.len(), 3);
     store
         .with_read_conn(|c| {
             // Fixes the snapshot; no segment is open yet.

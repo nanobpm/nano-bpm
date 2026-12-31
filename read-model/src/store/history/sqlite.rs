@@ -333,6 +333,14 @@ impl SqliteHistory {
 
     fn stage(&self, conn: &mut Connection, batch: &Batch) -> rusqlite::Result<()> {
         let tx = conn.transaction()?;
+        // Opening refused a file with older ones, so this holds for all of them.
+        if batch
+            .units
+            .iter()
+            .any(|u| u.rows.iter().any(|t| t.table == codec::CORRELATIONS))
+        {
+            put(&tx, "split_meta", CORRELATION_ROWIDS, 1)?;
+        }
         for u in &batch.units {
             let (kind, key, sub) = u.id.parts();
             let current: Option<i64> = tx
@@ -378,6 +386,38 @@ impl SqliteHistory {
         }
         tx.commit()
     }
+}
+
+/// In `split_meta`: the correlations of this segment kept the rowids they had in
+/// the hot store. Written with the first of them.
+const CORRELATION_ROWIDS: &str = "correlation_rowids";
+
+/// Refuses a segment whose correlations lost their rowids: an earlier build let
+/// each file count its own. Searches take two rows with one rowid for one, and
+/// nothing says in which order the rows were.
+fn check_correlation_rowids(conn: &Connection, id: u64) -> Result<(), HistoryError> {
+    if get(conn, "split_meta", CORRELATION_ROWIDS)? != 0 {
+        return Ok(());
+    }
+    let mut found: bool = conn.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM {})", codec::CORRELATIONS),
+        [],
+        |r| r.get(0),
+    )?;
+    let mut replaced = conn.prepare("SELECT body FROM split_units WHERE body IS NOT NULL")?;
+    let mut bodies = replaced.query([])?;
+    while !found && let Some(r) = bodies.next()? {
+        let rows = codec::decode(&r.get::<_, Vec<u8>>(0)?)?;
+        found = rows.iter().any(|t| t.table == codec::CORRELATIONS);
+    }
+    if found {
+        return Err(HistoryError::Blocked(format!(
+            "history file {id} holds message correlations an earlier build wrote without their \
+             order, so searches could miss some. Nothing was deleted. Go back to that build, or \
+             give this history up (see docs/history-retention.md)"
+        )));
+    }
+    Ok(())
 }
 
 /// Deletes the copies of `id` with `lo < seq <= hi`; whether there were any.
@@ -749,6 +789,7 @@ impl HistoryStore for SqliteHistory {
     fn describe_segment(&self, id: u64) -> Result<Segment, HistoryError> {
         let bytes = self.segment_bytes(id)?;
         let conn = self.open_segment(id)?;
+        check_correlation_rowids(&conn, id)?;
         // An older build made the file: bring its tables up to this schema.
         reconcile_to_schema(&conn)?;
         let mut s = conn.query_row(
