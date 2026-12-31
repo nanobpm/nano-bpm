@@ -10929,12 +10929,12 @@ pub(crate) mod tests {
         let snapshot = serde_json::from_str(&snapshot).expect("decode");
         let engine = nanobpmn_engine_core::Engine::from_snapshot(snapshot);
         let reseeded = ReadStore::open(None).expect("read store");
-        ProjectionSink::reseed_from_adopted_state(&reseeded, engine.state()).expect("reseed");
+        ProjectionSink::reseed_from_adopted_state(&reseeded, engine.state(), true).expect("reseed");
         assert_eq!(dates(&reseeded), [row("second", FIRST_DONE, None)]);
 
         // Adopting that snapshot over an existing projection keeps every date.
         let adopted = project(&all);
-        ProjectionSink::reseed_from_adopted_state(&adopted, engine.state()).expect("adopt");
+        ProjectionSink::reseed_from_adopted_state(&adopted, engine.state(), false).expect("adopt");
         assert_eq!(dates(&adopted), open, "adopted snapshot");
 
         let (mut j, _) = crate::journal::Journal::open_segmented(&dir).expect("reopen");
