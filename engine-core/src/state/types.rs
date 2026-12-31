@@ -1051,6 +1051,14 @@ pub struct ProcessInstance {
     /// drained (all its inner tokens consumed) and to terminate a scope when an
     /// error boundary interrupts it.
     pub scopes: BTreeMap<Key, Key>,
+    /// When each active element instance started, as its `ElementActivating`
+    /// recorded it (#4906): a read model seeded from a snapshot reports the
+    /// real `startDate`. An element whose record carries no instant is absent.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub element_started_at: BTreeMap<Key, u64>,
     /// Process variables (used by exclusive-gateway conditions). Shared via `Arc`
     /// so activating a job (which snapshots the instance's variables) is a cheap
     /// refcount bump rather than a deep clone of the (up to 50 KB) decoded value
@@ -4147,6 +4155,13 @@ pub struct State {
     /// [`State::rebuild_scope_teardown_announced`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub scope_teardown_announced: SharedMap<(Key, Key), u32>,
+    /// The distinct scopes under a pending [`FanoutContinuation::ScopeTeardown`]
+    /// (#4799) and how many entries (the teardown's own and its announcement
+    /// stages) name each. A teardown records a stage per chunk, so the "is
+    /// this halted?" checks read this instead of every pending entry.
+    /// Maintained and rebuilt with [`State::scope_teardown_announced`].
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub scope_teardown_targets: SharedMap<ScopeTeardownTarget, u32>,
     /// Instances on this partition holding a message-start lock (#2137),
     /// keyed by instance key: released when the instance ends. Derived from
     /// [`crate::Event::MessageStartEventCorrelated`] (with a lock partition)
@@ -5706,19 +5721,44 @@ impl State {
         out
     }
 
-    /// Derives [`State::scope_teardown_announced`] from
+    /// Derives [`State::scope_teardown_announced`]
+    /// and [`State::scope_teardown_targets`] from
     /// [`State::pending_fanouts`] (the single source of truth).
-    pub fn derive_scope_teardown_announced(&self) -> SharedMap<(Key, Key), u32> {
-        let mut out = SharedMap::new();
+    pub fn derive_scope_teardown_indexes(
+        &self,
+    ) -> (
+        SharedMap<(Key, Key), u32>,
+        SharedMap<ScopeTeardownTarget, u32>,
+    ) {
+        let mut announced = SharedMap::new();
+        let mut targets = SharedMap::new();
         for continuation in self.pending_fanouts.values() {
-            index_scope_teardown(&mut out, continuation, true);
+            index_scope_teardown(&mut announced, &mut targets, continuation, true);
         }
-        out
+        (announced, targets)
     }
 
-    /// Re-derives the serde-skipped [`State::scope_teardown_announced`].
+    /// The distinct scope teardowns pending in `instance_key` (#4799).
+    pub fn scope_teardowns_in(
+        &self,
+        instance_key: Key,
+    ) -> impl Iterator<Item = &ScopeTeardownTarget> {
+        let from = ScopeTeardownTarget {
+            instance_key,
+            scope_element_instance_key: 0,
+            subscription_key: 0,
+            signal_key: 0,
+        };
+        self.scope_teardown_targets
+            .range(from..)
+            .map(|(target, _)| target)
+            .take_while(move |target| target.instance_key == instance_key)
+    }
+
+    /// Re-derives the serde-skipped scope-teardown indexes.
     pub fn rebuild_scope_teardown_announced(&mut self) {
-        self.scope_teardown_announced = self.derive_scope_teardown_announced();
+        (self.scope_teardown_announced, self.scope_teardown_targets) =
+            self.derive_scope_teardown_indexes();
     }
 
     /// Whether a pending scope teardown has announced the
@@ -5736,9 +5776,12 @@ impl State {
     #[cfg(test)]
     pub(crate) fn assert_scope_teardown_announced_consistent(&self) {
         assert_eq!(
-            self.scope_teardown_announced,
-            self.derive_scope_teardown_announced(),
-            "scope-teardown announcement index (#3699) drifted from pending_fanouts"
+            (
+                self.scope_teardown_announced.clone(),
+                self.scope_teardown_targets.clone()
+            ),
+            self.derive_scope_teardown_indexes(),
+            "scope-teardown indexes (#3699, #4799) drifted from pending_fanouts"
         );
     }
 
@@ -7507,33 +7550,58 @@ pub(crate) fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+/// The scope one pending [`FanoutContinuation::ScopeTeardown`] tears down
+/// (#4799). Ordered by instance first, for [`State::scope_teardowns_in`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ScopeTeardownTarget {
+    pub instance_key: Key,
+    pub scope_element_instance_key: Key,
+    pub subscription_key: Key,
+    pub signal_key: Key,
+}
+
 /// Adds (`add`) or removes one count per `announced` entry of a
-/// [`FanoutContinuation::ScopeTeardown`] in the announcement index (#3699);
-/// other continuations are ignored. The count step is the pure
+/// [`FanoutContinuation::ScopeTeardown`] in the announcement index (#3699),
+/// and one for the scope it tears down in the target index (#4799); other
+/// continuations are ignored. The count step is the pure
 /// [`crate::state::announce_count::next_count`] kernel.
 pub(crate) fn index_scope_teardown(
     index: &mut SharedMap<(Key, Key), u32>,
+    targets: &mut SharedMap<ScopeTeardownTarget, u32>,
     continuation: &FanoutContinuation,
     add: bool,
 ) {
     let FanoutContinuation::ScopeTeardown {
         instance_key,
+        scope_element_instance_key,
+        subscription_key,
+        signal_key,
         announced,
         ..
     } = continuation
     else {
         return;
     };
+    let target = ScopeTeardownTarget {
+        instance_key: *instance_key,
+        scope_element_instance_key: *scope_element_instance_key,
+        subscription_key: *subscription_key,
+        signal_key: *signal_key,
+    };
+    step_count(targets, target, add);
     for eik in announced {
-        let key = (*instance_key, *eik);
-        let current = index.get(&key).copied().unwrap_or(0);
-        match crate::state::announce_count::next_count(current, add) {
-            Some(n) => {
-                index.insert(key, n);
-            }
-            None => {
-                index.remove(&key);
-            }
+        step_count(index, (*instance_key, *eik), add);
+    }
+}
+
+fn step_count<K: Ord + Clone>(index: &mut SharedMap<K, u32>, key: K, add: bool) {
+    let current = index.get(&key).copied().unwrap_or(0);
+    match crate::state::announce_count::next_count(current, add) {
+        Some(n) => {
+            index.insert(key, n);
+        }
+        None => {
+            index.remove(&key);
         }
     }
 }

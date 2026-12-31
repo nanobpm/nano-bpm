@@ -110,7 +110,8 @@ use nano_server_raft::layout_group::{
     DEBUG_LAYOUT_PARKED_LINE, DEBUG_PARK_LAYOUT_ENV, LAYOUT_MILESTONES,
 };
 use nano_server_raft::raft::{
-    DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV, FIRST_REGISTRATION_LOG, FIRST_TICK_LOG,
+    DEBUG_CORE_RELEASED_LINE, DEBUG_CORE_STALLED_LINE, DEBUG_INSTALL_PARKED_LINE,
+    DEBUG_PARK_INSTALL_ENV, DEBUG_STALL_CORE_ENV, FIRST_REGISTRATION_LOG, FIRST_TICK_LOG,
     HOLD_REGISTRATION_ENV,
 };
 
@@ -143,13 +144,14 @@ fn envelope_field() -> &'static str {
 
 /// `NANO_UPGRADE_FEATURE` values that select a scenario but name no capability
 /// latch, so the generic latch test skips them.
-const NOT_A_LATCH: [&str; 12] = [
+const NOT_A_LATCH: [&str; 13] = [
     ENFORCEMENT_FEATURE,
     DELEGATION_FEATURE,
     SEQUENCE_FLOW_IDS_FEATURE,
     STANDBY_ATTACH_FEATURE,
     LAYOUT_ADOPTION_FEATURE,
     HAND_OFF_REJOIN_FEATURE,
+    FENCED_READ_FEATURE,
     SLOW_BROADCAST_FEATURE,
     // Capabilities that gate a deployment ([`GatedModel`]), not latches: their
     // entries carry a cluster version but no envelope field.
@@ -8918,6 +8920,392 @@ fn a_former_leader_rejoins_once_the_leader_without_the_refresh_is_upgraded() {
 }
 
 // ---------------------------------------------------------------------------
+// #4834: by-key instance reads through a gateway on this build, beside members
+// of a release without `fenced-instance-read-v1` (#4706).
+// ---------------------------------------------------------------------------
+
+/// The capability a member advertises when it answers instance reads in the
+/// owner's place, always from a leader-confirmed position. Not a latch.
+const FENCED_READ_FEATURE: &str = "fenced-instance-read-v1";
+/// The only voter on this build in these scenarios; all reads go through it.
+const GATEWAY: usize = 1;
+/// The owner whose partition the stall and the promotion scenario read.
+const READ_OWNER: usize = 0;
+/// The process whose instance is completed, and the one whose suspended
+/// instance is resumed, while a member cannot follow.
+const READ_COMPLETED: &str = "read_completed";
+const READ_RESUMED: &str = "read_resumed";
+
+/// Whether this lane runs the scenarios of [`FENCED_READ_FEATURE`]; checks the
+/// two binaries when it does.
+fn fenced_read_lane() -> bool {
+    if feature() != FENCED_READ_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={FENCED_READ_FEATURE})",
+            feature()
+        );
+        return false;
+    }
+    assert_old_binary_predates_feature();
+    let new = std::fs::read(Bin::New.path()).expect("read the new binary");
+    assert!(binary_carries_feature(&new, FENCED_READ_FEATURE));
+    true
+}
+
+/// Starts [`GATEWAY`] on this build and every other member on the old release.
+fn start_beside_old_members(c: &mut Cluster) {
+    let all = 0..c.members.len();
+    for id in all.clone() {
+        c.start(id, if id == GATEWAY { Bin::New } else { Bin::Old });
+    }
+    for id in all {
+        wait_ready(c, id);
+    }
+    wait_all_partitions_led(c);
+    for process in [READ_COMPLETED, READ_RESUMED] {
+        let file = format!("{process}.bpmn");
+        deploy_resource(c, GATEWAY, &file, &parked_bpmn(process));
+    }
+}
+
+/// One active and one suspended instance of partition `p`.
+struct ReadProbes {
+    p: usize,
+    completed: String,
+    resumed: String,
+}
+
+impl ReadProbes {
+    fn create(c: &Cluster, p: usize) -> Self {
+        let on_p = |process: &str| {
+            let keys = create_on_every_partition(c, GATEWAY, process);
+            keys.into_iter()
+                .find(|k| nanobpmn_engine_core::partition_of(k.parse::<u64>().unwrap()) == p as u64)
+                .expect("an instance on every partition")
+        };
+        let probes = Self {
+            p,
+            completed: on_p(READ_COMPLETED),
+            resumed: on_p(READ_RESUMED),
+        };
+        command_until_accepted(c, GATEWAY, &probes.path("suspension"));
+        wait_for(
+            "the owner to project the suspension",
+            Duration::from_secs(60),
+            || instance_state(c, GATEWAY, &probes.resumed).as_deref() == Some("SUSPENDED"),
+            c,
+        );
+        probes
+    }
+
+    fn path(&self, command: &str) -> String {
+        format!("/v2/process-instances/{}/{command}", self.resumed)
+    }
+
+    /// Resumes the one and completes the other, both acknowledged by `via`.
+    fn change(&self, c: &Cluster, via: usize) {
+        command_until_accepted(c, via, &self.path("resumption"));
+        let body = format!(
+            r#"{{"type":"{READ_COMPLETED}-work","worker":"upgrade-harness","timeout":10000,"maxJobsToActivate":32,"requestTimeout":250}}"#
+        );
+        wait_for(
+            &format!("the job of instance {} to complete", self.completed),
+            Duration::from_secs(90),
+            || {
+                let Some((200, answer)) = post(c, via, "/v2/jobs/activation", &body) else {
+                    return false;
+                };
+                let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+                let jobs = answer["jobs"].as_array().unwrap();
+                let Some(job) = jobs
+                    .iter()
+                    .find(|j| j["processInstanceKey"] == self.completed.as_str())
+                else {
+                    return false;
+                };
+                let path = format!("/v2/jobs/{}/completion", job["jobKey"].as_str().unwrap());
+                matches!(post(c, via, &path, r#"{"variables":{}}"#), Some((204, _)))
+            },
+            c,
+        );
+    }
+
+    /// The instances with the state each has after [`change`](Self::change).
+    fn expected(&self) -> [(&str, &str); 2] {
+        [(&self.completed, "COMPLETED"), (&self.resumed, "ACTIVE")]
+    }
+
+    /// Reads both instances once through [`GATEWAY`]: whether each was
+    /// answered. Any answer but the acknowledged state or a retryable 503
+    /// (a stale state, a 404) fails the test.
+    fn read(&self, c: &Cluster, phase: &str) -> [bool; 2] {
+        self.expected().map(|(key, want)| {
+            let path = format!("/v2/process-instances/{key}");
+            match request(c.port(GATEWAY), "GET", &path, None) {
+                Some((200, body)) => {
+                    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(v["state"], want, "{phase}: stale answer for {key}: {body}");
+                    true
+                }
+                Some((503, _)) => false,
+                other => panic!(
+                    "{phase}: instance {key} ({want}) answered {other:?}\n{}",
+                    tail(&c.all_logs())
+                ),
+            }
+        })
+    }
+
+    /// Reads until both instances are answered, then a while longer.
+    fn await_current(&self, c: &Cluster, phase: &str) {
+        wait_for(
+            &format!("current answers {phase}"),
+            Duration::from_secs(90),
+            || self.read(c, phase) == [true, true],
+            c,
+        );
+        for _ in 0..20 {
+            self.read(c, phase);
+        }
+        // Only the owner can tell that a key does not exist.
+        let absent = nanobpmn_engine_core::compose_key(self.p as u64, 1 << 40);
+        let path = format!("/v2/process-instances/{absent}");
+        let answer = request(c.port(GATEWAY), "GET", &path, None);
+        assert!(
+            matches!(answer, Some((503, _))),
+            "{phase}: absent key {absent} answered {answer:?}"
+        );
+    }
+
+    /// With every voter back: each is at the same position and answers both
+    /// instances with their acknowledged states. (`assert_same_engine_states`
+    /// does not fit: each member evicts a finished instance, and its finished
+    /// jobs, on its own.)
+    fn await_same_on_every_voter(&self, c: &Cluster) {
+        await_same_position(c, &[0, 1, 2], self.p);
+        for id in 0..NODES {
+            for (key, want) in self.expected() {
+                wait_for(
+                    &format!("node {id} to serve {key} as {want}"),
+                    Duration::from_secs(90),
+                    || instance_state(c, id, key).as_deref() == Some(want),
+                    c,
+                );
+            }
+        }
+    }
+
+    /// Reads for several seconds, in which no answer may be given at all.
+    fn assert_unavailable(&self, c: &Cluster, phase: &str) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            assert_eq!(
+                self.read(c, phase),
+                [false, false],
+                "{phase}: a member that must not be asked, or cannot confirm its state, answered"
+            );
+        }
+    }
+}
+
+/// Posts an instance command through `via` until it is acknowledged.
+fn command_until_accepted(c: &Cluster, via: usize, path: &str) {
+    wait_for(
+        &format!("{path} through node {via}"),
+        Duration::from_secs(90),
+        || matches!(post(c, via, path, "{}"), Some((204, _))),
+        c,
+    );
+}
+
+/// `(leader, applied)` of partition `p` as member `id` reports it.
+fn read_partition_row(c: &Cluster, id: usize, p: usize) -> Option<(i128, i128)> {
+    raft_status(c, id)?.get(p).copied()
+}
+
+/// Waits until `members` report the same leader and applied index for `p`.
+fn await_same_position(c: &Cluster, members: &[usize], p: usize) {
+    wait_for(
+        &format!("nodes {members:?} to agree on partition {p}"),
+        Duration::from_secs(120),
+        || {
+            let mut rows = members.iter().map(|&id| read_partition_row(c, id, p));
+            rows.next()
+                .flatten()
+                .is_some_and(|first| first.0 >= 0 && rows.all(|row| row == Some(first)))
+        },
+        c,
+    );
+}
+
+/// The switch of [`DEBUG_STALL_CORE_ENV`] for [`GATEWAY`]'s member of
+/// [`READ_OWNER`]'s partition. The old release ignores it.
+struct CoreStall(PathBuf);
+
+impl CoreStall {
+    /// Arms every later boot; nothing stalls before [`stall`](Self::stall).
+    fn arm(c: &mut Cluster) -> Self {
+        let file = c.root.join("stalled-cores");
+        let value = Box::leak(file.display().to_string().into_boxed_str());
+        c.env.push((DEBUG_STALL_CORE_ENV, value));
+        Self(file)
+    }
+
+    fn await_line(c: &Cluster, line: &str) {
+        let line = format!("{line} partition={READ_OWNER}");
+        wait_for(
+            &format!("node {GATEWAY} to log {line:?}"),
+            Duration::from_secs(60),
+            || strip_ansi(&c.log_of_boot(GATEWAY, c.last_boot(GATEWAY))).contains(&line),
+            c,
+        );
+    }
+
+    fn stall(&self, c: &Cluster) {
+        std::fs::write(&self.0, READ_OWNER.to_string()).unwrap();
+        Self::await_line(c, DEBUG_CORE_STALLED_LINE);
+    }
+
+    fn release(&self, c: &Cluster) {
+        std::fs::remove_file(&self.0).unwrap();
+        Self::await_line(c, DEBUG_CORE_RELEASED_LINE);
+    }
+}
+
+/// The projecting owner, on the old release, stops. The gateway and one old
+/// member survive. A completion and a resumption acknowledged after that are
+/// read as such or answered 503. Runs once per old owner.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_gateway_beside_an_old_survivor_reads_current_instances_while_the_owner_is_down() {
+    if !fenced_read_lane() {
+        return;
+    }
+    let mut c = Cluster::new("fenced-read-owner-down");
+    start_beside_old_members(&mut c);
+    for owner in [0, 2] {
+        let probes = ReadProbes::create(&c, owner);
+        await_same_position(&c, &[0, 1, 2], owner);
+        kill_and_await_reelection(&mut c, owner);
+        probes.change(&c, GATEWAY);
+        probes.await_current(&c, &format!("with owner {owner} down"));
+
+        c.start(owner, Bin::Old);
+        wait_ready(&c, owner);
+        probes.await_same_on_every_voter(&c);
+    }
+    c.assert_no_divergence("at the end");
+}
+
+/// The gateway's Raft core stalls as a follower, so it misses a completion and
+/// a resumption the old members commit. With the owner stopped as well, it
+/// must not answer from its outdated engine. Once released it catches up from
+/// the old member and answers again.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_stalled_follower_beside_old_members_answers_only_after_it_caught_up() {
+    if !fenced_read_lane() {
+        return;
+    }
+    let mut c = Cluster::new("fenced-read-stall");
+    let core = CoreStall::arm(&mut c);
+    start_beside_old_members(&mut c);
+    let probes = ReadProbes::create(&c, READ_OWNER);
+    if partition_leader(&c, READ_OWNER as u64) == Some(GATEWAY) {
+        kill_and_await_reelection(&mut c, GATEWAY);
+        c.start(GATEWAY, Bin::New);
+        wait_ready(&c, GATEWAY);
+    }
+    await_same_position(&c, &[0, 1, 2], READ_OWNER);
+    assert_ne!(
+        partition_leader(&c, READ_OWNER as u64),
+        Some(GATEWAY),
+        "the gateway must follow"
+    );
+
+    core.stall(&c);
+    let old_survivor = 2;
+    let applied = |c: &Cluster, id| read_partition_row(c, id, READ_OWNER).map(|row| row.1);
+    let before = applied(&c, GATEWAY).expect("the gateway reports its position");
+    probes.change(&c, old_survivor);
+    wait_for(
+        "the old survivor to apply the changes",
+        Duration::from_secs(60),
+        || applied(&c, old_survivor).is_some_and(|now| now > before),
+        &c,
+    );
+    c.kill(READ_OWNER);
+    probes.assert_unavailable(&c, "with a stalled core and the owner down");
+    assert_eq!(
+        applied(&c, GATEWAY),
+        Some(before),
+        "the stalled core must not have applied anything"
+    );
+
+    core.release(&c);
+    probes.await_current(&c, "after the core was released");
+    await_same_position(&c, &[GATEWAY, old_survivor], READ_OWNER);
+
+    c.start(READ_OWNER, Bin::Old);
+    wait_ready(&c, READ_OWNER);
+    probes.await_same_on_every_voter(&c);
+    c.assert_no_divergence("at the end");
+}
+
+/// An observer on the old release is promoted after every voter was lost, and
+/// the gateway rejoins it while the owner stays down. The observer would
+/// answer an instance read from its projection, which proves nothing about
+/// freshness, so the gateway must not ask it: while its own member is stalled
+/// it answers 503, although the observer itself serves both instances.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_gateway_never_asks_a_promoted_observer_on_the_old_release() {
+    if !fenced_read_lane() {
+        return;
+    }
+    let mut c = Cluster::with_observer("fenced-read-observer");
+    let core = CoreStall::arm(&mut c);
+    start_beside_old_members(&mut c);
+    let probes = ReadProbes::create(&c, READ_OWNER);
+    await_same_position(&c, &[0, 1, 2, OBSERVER], READ_OWNER);
+
+    for id in 0..NODES {
+        c.kill(id);
+    }
+    promote_observer(&c);
+    c.start(GATEWAY, Bin::New);
+    wait_ready(&c, GATEWAY);
+    await_same_position(&c, &[GATEWAY, OBSERVER], READ_OWNER);
+    assert_eq!(
+        partition_leader_seen_by(&c, &[GATEWAY], READ_OWNER as u64),
+        Some(OBSERVER)
+    );
+    wait_for(
+        "the gateway to answer from its own member",
+        Duration::from_secs(60),
+        || instance_state(&c, GATEWAY, &probes.completed).as_deref() == Some("ACTIVE"),
+        &c,
+    );
+
+    core.stall(&c);
+    probes.change(&c, OBSERVER);
+    for (key, want) in probes.expected() {
+        wait_for(
+            &format!("the observer itself to serve {key} as {want}"),
+            Duration::from_secs(60),
+            || instance_state(&c, OBSERVER, key).as_deref() == Some(want),
+            &c,
+        );
+    }
+    probes.assert_unavailable(&c, "with only an old promoted observer to ask");
+
+    core.release(&c);
+    probes.await_current(&c, "after the core was released");
+    c.assert_no_divergence("at the end");
+}
+
+// ---------------------------------------------------------------------------
 // #4700: a signal broadcast whose first partition commits only after the
 // originator gave up on it, between an old and an upgraded member.
 // ---------------------------------------------------------------------------
@@ -8927,7 +9315,8 @@ fn a_former_leader_rejoins_once_the_leader_without_the_refresh_is_upgraded() {
 const SLOW_BROADCAST_FEATURE: &str = "signal-broadcast-slow-commit";
 /// Logged by a member that finished a broadcast in the background; only a
 /// build with that delivery contains it (`continue_signal_broadcast`).
-const BACKGROUND_DELIVERY_MARK: &str = "signal broadcast completed after its client was answered";
+const BACKGROUND_DELIVERY_MARK: &str =
+    "signal broadcast completed here after its client was answered";
 const SLOW_BROADCAST_PROCESS: &str = "upg_slow_broadcast";
 const SLOW_BROADCAST_SIGNAL: &str = "upg-slow-broadcast";
 /// The owner, and so the leader, of partition 0: the first one a broadcast

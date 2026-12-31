@@ -586,6 +586,8 @@ impl Batcher {
         let command_limit = bounds.command_limit_bytes;
         let gate_raft = raft.clone();
         let gate_transport = transport.clone();
+        let held = Arc::new(tokio::sync::watch::Sender::new(false));
+        let batch_held = held.clone();
         // #3597 review: the policy stamp is derived from the replicated fence
         // state, read from this replica's engine.
         let fence_engine = engine.clone();
@@ -1122,6 +1124,14 @@ impl Batcher {
                     refuse_unbound(subs);
                     continue;
                 }
+                // A hold taken after these submissions were queued still
+                // refuses them (#4312).
+                if *batch_held.borrow() {
+                    for s in subs {
+                        let _ = s.resp.send(Err(ProposeError::Leader));
+                    }
+                    continue;
+                }
                 // #4043: the gates above await peers and the engine, so a
                 // command may have expired since it was dequeued. Nothing
                 // awaits between this claim and the write.
@@ -1187,7 +1197,7 @@ impl Batcher {
             engine,
             gate_raft,
             gate_transport,
-            held: Arc::new(tokio::sync::watch::Sender::new(false)),
+            held,
         }
     }
 
@@ -1205,6 +1215,12 @@ impl Batcher {
     pub(super) async fn released(&self) {
         // Errs only when the sender is gone, and `self` owns it.
         let _ = self.held.subscribe().wait_for(|held| !*held).await;
+    }
+
+    /// Commands holding a slot on either lane (#4020).
+    #[cfg(test)]
+    pub(super) fn queued(&self) -> usize {
+        self.hi_lane.depth.load(Ordering::Relaxed) + self.lo_lane.depth.load(Ordering::Relaxed)
     }
 
     /// The single submission boundary of the partition: every proposal,
@@ -1352,7 +1368,7 @@ pub(super) fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedIt
         // partitions. Refuse it retryably until the cluster runs the ordered
         // semantics.
         return Some(ReplicatedItem {
-            events: Vec::new(),
+            events: Arc::default(),
             error: Some((
                 503,
                 "configuration writes need every cluster member to support \

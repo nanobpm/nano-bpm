@@ -8,11 +8,14 @@
 # identity works, or that an installed snapshot is read back after a restart.
 # The first job runs exactly those tests on a real NTFS volume. It also runs the
 # tests of the layout group's store (#4840), whose votes need the same proven
-# directory sync.
+# directory sync. And it runs the bounded command admission tests (#4781), which
+# race deadline timers against the engine actor and the Raft batcher: thread
+# wake-ups and timer resolution differ on Windows.
 #
 # The history jobs run every test of the read model's history files (#4593,
-# #4873), and the real server on them: it is killed, restarted, and loses its
-# read model. Those files are renamed and deleted while SQLite uses them, NTFS
+# #4873), including those that interrupt a hand-off, retention, a rebuild or a
+# retraction (#4899), and the real server on them: it is killed, restarted, and
+# loses its read model. Those files are renamed and deleted while SQLite uses them, NTFS
 # flushes a file only through a handle that may write, and it refuses to delete
 # a file that is open.
 #
@@ -28,6 +31,8 @@ on:
     paths:
       - '.github/workflows/raft-windows.yml'
       - 'server/crates/nano-server-raft/**'
+      - 'server/crates/nano-server-runtime/src/command_admission.rs'
+      - 'server/crates/nano-server-runtime/src/deepthi.rs'
       - 'read-model/src/store/history/**'
       - 'read-model/src/dir_sync.rs'
       - 'server/src/split_history_tasks.rs'
@@ -39,6 +44,8 @@ on:
       - 'server/crates/nano-server-storage/src/marker_files.rs'
       - 'server/crates/nano-server-storage/src/seglog.rs'
       - 'server/crates/nano-server-storage/src/snapstream.rs'
+  # The jobs skip drafts: this gives a draft PR its Windows evidence (#4781).
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -141,6 +148,32 @@ jobs:
           grep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed" "$RUNNER_TEMP/layout-store.log" ||
             { echo "::error::no layout store test ran"; exit 1; }
 
+      - name: Run the command admission tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          # Whole modules, so that a new test needs no entry here.
+          # tests/withdrawn_payload.rs is not among them: it needs jemalloc
+          # statistics, which MSVC builds do not have.
+          run() {
+            local pkg=$1 module log
+            shift
+            for module in "$@"; do
+              log="$RUNNER_TEMP/admission.log"
+              scripts/with-codegen-stubs.sh cargo test --manifest-path server/Cargo.toml \
+                -p "$pkg" --lib -- "$module" 2>&1 | tee "$log"
+              grep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed" "$log" ||
+                { echo "::error::no $pkg test of $module ran"; exit 1; }
+            done
+          }
+          run nano-server-runtime command_admission::tests:: deepthi::tests::
+          run nano-server-raft raft::tests::bounded_admission::
+
   history-windows-codegen:
     # As in publish-c8ctl-binaries.yml: the Windows runner has no reliable
     # toolchain for the codegen.
@@ -205,7 +238,8 @@ jobs:
           # All but one: `a_file_is_synced_through_a_handle_that_may_write`
           # needs a Unix file mode (see there). The count comes from the source,
           # so no other test can be left out on Windows unnoticed.
-          all=$(cat read-model/src/store/history/*.rs | grep -cE '^ *#\[test\]')
+          # Read every directory level: tests also live in `history/tests/`.
+          all=$(grep -rhE --include='*.rs' '^ *#\[test\]' read-model/src/store/history | wc -l)
           cargo test --manifest-path read-model/Cargo.toml --lib -- \
             store::history:: 2>&1 | tee "$RUNNER_TEMP/history.log"
           grep -qF "test result: ok. $((all - 1)) passed; 0 failed; 0 ignored" "$RUNNER_TEMP/history.log" ||

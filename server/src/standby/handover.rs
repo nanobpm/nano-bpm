@@ -587,10 +587,13 @@ async fn fence(req: FenceRequest) -> Result<FenceAnswer, Refusal> {
     crash_point("source-fenced");
     let paused_ms = state.since.map(|t| t.elapsed().as_millis() as u64);
     tracing::warn!(paused_ms, "{record}");
-    std::thread::spawn(|| {
-        std::thread::sleep(RESTART_DELAY);
-        restart_fenced();
-    });
+    // A unit test's process is not the node's.
+    if !cfg!(test) {
+        std::thread::spawn(|| {
+            std::thread::sleep(RESTART_DELAY);
+            restart_fenced();
+        });
+    }
     Ok(FenceAnswer::Proven { ticket })
 }
 
@@ -1521,6 +1524,9 @@ fn resume_source(dir: &Path, proof: &Path) -> Result<(), Stop> {
     println!("STANDBY_RESUMED position={}", released.position);
     Ok(())
 }
+
+#[cfg(test)]
+mod interleaving_tests;
 
 #[cfg(test)]
 mod tests {

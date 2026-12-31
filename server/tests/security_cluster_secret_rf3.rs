@@ -158,9 +158,9 @@ impl Cluster {
         self.members[id].port
     }
 
-    fn assert_running(&mut self) {
-        for (id, m) in self.members.iter_mut().enumerate() {
-            let guard = m.guard.as_mut().expect("member started");
+    fn assert_running(&self) {
+        for (id, m) in self.members.iter().enumerate() {
+            let guard = m.guard.as_ref().expect("member started");
             assert!(guard.exited().is_none(), "node {id} exited unexpectedly");
         }
     }
@@ -249,6 +249,7 @@ fn leaders(port: u16) -> Option<Vec<i64>> {
 /// Every member answers and agrees on a leader for every partition.
 fn wait_converged(c: &Cluster, what: &str) {
     wait_for(what, Duration::from_secs(90), || {
+        c.assert_running();
         let views: Option<Vec<_>> = (0..NODES).map(|id| leaders(c.port(id))).collect();
         views.is_some_and(|v| v[0].iter().all(|&l| l >= 0) && v.iter().all(|view| view == &v[0]))
     });

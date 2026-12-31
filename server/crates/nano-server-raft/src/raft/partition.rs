@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Upper bound a single-voter durable bootstrap waits for its own election
+/// Upper bound a single-voter bootstrap waits for its own election
 /// before returning (#4590): ten times the maximum election timeout.
 const SINGLE_VOTER_ELECTION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -33,6 +33,51 @@ pub(super) enum BootGate {
     /// and its `LogId` is not comparable with the new lineage's, so the
     /// snapshot always wins and openraft replays the durable log after it.
     RefuseDivergedSnapshotLineage,
+}
+
+/// A member that was built but not published, so its outbound replication may
+/// still be held (#2241, [`RaftPartition::bootstrap_member_held`]). A held
+/// leader acknowledges writes that never reach its learners, so the member
+/// cannot be taken out of this type: [`publish`](Self::publish) registers it
+/// and settles its replication in one step (#4312 review). Built from a plain
+/// member too, for a caller that hosts either.
+#[must_use = "an unpublished member replicates nothing"]
+pub struct HeldPartition(RaftPartition);
+
+impl From<RaftPartition> for HeldPartition {
+    fn from(part: RaftPartition) -> Self {
+        Self(part)
+    }
+}
+
+impl std::ops::Deref for HeldPartition {
+    type Target = RaftPartition;
+
+    fn deref(&self) -> &RaftPartition {
+        &self.0
+    }
+}
+
+impl HeldPartition {
+    /// Registers the member through `register`, then opens its replication, or
+    /// [suspends](RaftPartition::suspend) it when `must_suspend`. That is
+    /// asked after the registration: whoever decides later to suspend the
+    /// partition's member finds this one registered.
+    ///
+    /// `Err` when its replication could not be released because its core has
+    /// stopped. The dead member stays registered: whether something rebuilds
+    /// it, or the node must refuse to start, is the caller's decision.
+    pub async fn publish(
+        self,
+        register: impl FnOnce(Arc<RaftPartition>),
+        must_suspend: impl FnOnce() -> bool,
+    ) -> Result<Arc<RaftPartition>, String> {
+        let part = Arc::new(self.0);
+        register(part.clone());
+        let suspend = must_suspend();
+        part.open_or_suspend(suspend).await?;
+        Ok(part)
+    }
 }
 
 /// A Raft-managed partition: the openraft instance plus handles to its stores.
@@ -88,6 +133,9 @@ pub struct RaftPartition {
     /// Outbound replication gate shared with this member's
     /// [`PartitionNetwork`] (#2241): while `false` the member sends no RPC.
     outbound_open: Arc<AtomicBool>,
+    /// Latched by [`suspend`](Self::suspend) (#4312). Every release takes this
+    /// lock, so none can reopen a suspended member.
+    suspended: std::sync::Mutex<bool>,
     /// Count of snapshots this member's state machine BUILT and published as
     /// current (#2241): lets [`compact_to_applied`](Self::compact_to_applied)
     /// wait for a fresh capture, not just a snapshot index an older (possibly
@@ -183,8 +231,44 @@ impl RaftPartition {
     }
 
     /// Lifts [`hold_proposals`](Self::hold_proposals).
+    /// No effect on a [suspended](Self::suspend) member.
     pub fn release_proposals(&self) {
-        self.batcher.set_held(false);
+        let suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+        if !*suspended {
+            self.batcher.set_held(false);
+        }
+    }
+
+    /// Suspends this member for the rest of its life (#4312): closes its
+    /// outbound gate and proposal intake, then STOPS its Raft core and waits
+    /// for it to exit. Once this returns `Ok`, nothing the core still had
+    /// queued (a client write, a peer's reply, an inbound RPC) can append,
+    /// vote or commit. For a member whose lineage this node has already
+    /// abandoned but may not replace yet. No release lifts it: only a
+    /// replacement member resumes the partition. Nothing on disk is deleted.
+    ///
+    /// `Err` when the core did not exit within the retirement bound (wedged
+    /// storage): the latch and the stop request stand, but the caller must not
+    /// yet rely on the core being stopped.
+    pub async fn suspend(&self) -> Result<(), String> {
+        {
+            let mut suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            *suspended = true;
+            self.outbound_open.store(false, Ordering::SeqCst);
+            self.batcher.set_held(true);
+        }
+        match tokio::time::timeout(RETIRE_DRAIN_BOUND, self.raft.shutdown()).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(format!(
+                "partition {}: the suspended raft core did not stop within {RETIRE_DRAIN_BOUND:?}",
+                self.partition_id
+            )),
+        }
+    }
+
+    /// Whether this member is [suspended](Self::suspend).
+    pub fn is_suspended(&self) -> bool {
+        *self.suspended.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether proposals are currently held.
@@ -274,7 +358,7 @@ impl RaftPartition {
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
-        Ok(Self {
+        let part = Self {
             raft,
             node_id,
             partition_id,
@@ -294,11 +378,18 @@ impl RaftPartition {
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
+            suspended: std::sync::Mutex::new(false),
             published_builds,
             sm_halt,
             read_index,
             inbound: super::inbound::InboundRpcGate::default(),
-        })
+        };
+        // `initialize` answers while the sole voter's election is still in
+        // flight: wait as `bootstrap_single_durable` does, or the first
+        // proposal can be refused as leaderless (#4781).
+        part.wait_for_self_leadership(SINGLE_VOTER_ELECTION_WAIT)
+            .await?;
+        Ok(part)
     }
 
     /// Boots a single-voter (RF=1) Raft group whose **log is crash-durable**,
@@ -396,6 +487,7 @@ impl RaftPartition {
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
+            suspended: std::sync::Mutex::new(false),
             published_builds,
             sm_halt,
             read_index,
@@ -517,14 +609,16 @@ impl RaftPartition {
     /// and purged) but sends no RPC to any peer until
     /// [`release_outbound`](Self::release_outbound). Used for a legacy
     /// partition-0 owner, whose restored leader would otherwise start shipping
-    /// its legacy log to a resyncing replica before it is compacted.
+    /// its legacy log to a resyncing replica before it is compacted. The
+    /// result is a [`HeldPartition`]: only publishing it yields a member the
+    /// node can register.
     pub async fn bootstrap_member_held(
         node_id: NodeId,
         partition_id: u64,
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
         log_dir: Option<std::path::PathBuf>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<HeldPartition> {
         Self::bootstrap_member_inner(
             node_id,
             partition_id,
@@ -534,6 +628,20 @@ impl RaftPartition {
             BootGate::RefuseDivergedHeld,
         )
         .await
+        .map(HeldPartition)
+    }
+
+    /// Settles a member that has just been registered (#4312): suspends it
+    /// when `suspend`, else opens its replication. A failed suspension is only
+    /// logged, because the member stays latched. A failed release is returned.
+    pub async fn open_or_suspend(&self, suspend: bool) -> Result<(), String> {
+        if !suspend {
+            return self.release_outbound().await;
+        }
+        if let Err(e) = self.suspend().await {
+            tracing::error!(partition = self.partition_id, "raft: {e} (#4312)");
+        }
+        Ok(())
     }
 
     /// Opens a member booted by
@@ -543,17 +651,35 @@ impl RaftPartition {
     /// failed or timed out across the compaction's log purge, so a leader
     /// re-runs its election: a new term rebuilds every replication stream
     /// from scratch, and a target behind the purged prefix is then sent the
-    /// snapshot. A non-leader has no streams to reset.
+    /// snapshot. A non-leader has no streams to reset. No effect on a
+    /// [suspended](Self::suspend) member. Fails when a held member's core has
+    /// stopped, unless a suspension stopped it.
     pub async fn release_outbound(&self) -> Result<(), String> {
-        let was_held = !self.outbound_open.swap(true, Ordering::SeqCst);
-        if was_held && self.raft.metrics().borrow().current_leader == Some(self.node_id) {
-            self.raft
-                .trigger()
-                .elect()
-                .await
-                .map_err(|e| format!("re-elect after release: {e}"))?;
+        let was_held = {
+            let suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            if *suspended {
+                return Ok(());
+            }
+            !self.outbound_open.swap(true, Ordering::SeqCst)
+        };
+        if !was_held {
+            return Ok(());
         }
-        Ok(())
+        let released = if self.is_shutdown() {
+            Err("its raft core has stopped".to_string())
+        } else if self.raft.metrics().borrow().current_leader == Some(self.node_id) {
+            let elected = self.raft.trigger().elect().await;
+            elected.map_err(|e| format!("re-elect after release: {e}"))
+        } else {
+            Ok(())
+        };
+        match released {
+            Err(e) if !self.is_suspended() => Err(format!(
+                "partition {}: cannot release replication: {e}",
+                self.partition_id
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Whether this member may currently send RPCs to its peers.
@@ -703,6 +829,7 @@ impl RaftPartition {
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
+            suspended: std::sync::Mutex::new(false),
             published_builds,
             sm_halt,
             read_index,
@@ -1310,7 +1437,7 @@ impl RaftPartition {
     /// as soon as the local log write lands. Routed through the per-partition
     /// [`Batcher`], so a flood of concurrent proposes coalesces into batched
     /// entries; a lone proposer forms a batch of one.
-    pub async fn propose(&self, command: Command, now: u64) -> anyhow::Result<Vec<Event>> {
+    pub async fn propose(&self, command: Command, now: u64) -> anyhow::Result<Arc<Vec<Event>>> {
         Ok(self.propose_result_ref(command, now, None).await?.events)
     }
 

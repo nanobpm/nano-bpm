@@ -474,6 +474,19 @@ fn uninstall(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// How many of the tracker's triggers `store` has.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn installed_triggers(store: &ReadStore) -> rusqlite::Result<usize> {
+    let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+    conn.query_row(
+        "SELECT COUNT(*) FROM temp.sqlite_master \
+         WHERE type = 'trigger' AND substr(name, 1, ?1) = ?2",
+        params![TRIGGER_PREFIX.len() as i64, TRIGGER_PREFIX],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| usize::try_from(n).unwrap_or(0))
+}
+
 /// The change of each table since the install; `None` for one lost track of.
 fn read_deltas(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Option<RowSum>>> {
     let mut stmt = conn.prepare(&format!("SELECT name, nano_sum FROM temp.{DELTA_TABLE}"))?;

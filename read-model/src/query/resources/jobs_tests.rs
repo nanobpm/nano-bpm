@@ -221,14 +221,15 @@ fn every_declared_filter_uses_an_index() {
                         .iter()
                         .filter(|i| i.where_clause.is_some())
                         .any(|i| plan_uses_index(&plan, i.name));
-                    // Known gap: a mixed open/closed `state IN` implies no
-                    // guard and walks the key order (tracked in
-                    // https://github.com/nanobpm/nano-bpm/issues/4190).
-                    let mixed_state = f.name == "state"
-                        && op == Op::In
-                        && plan_uses_index(&plan, "qx_jobs_key_order");
+                    // A mixed open/closed `state IN` never walks every job
+                    // (#4190), which a partial walk in the same plan would hide.
                     assert!(
-                        !plan_scans(&plan, "jobs") || partial_walk || mixed_state,
+                        !plan_uses_index(&plan, "qx_jobs_key_order"),
+                        "{} {op:?}: {plan:?}",
+                        f.name
+                    );
+                    assert!(
+                        !plan_scans(&plan, "jobs") || partial_walk,
                         "{} {op:?}: {plan:?}",
                         f.name
                     );
@@ -637,6 +638,189 @@ fn closed_state_searches_seek_and_do_not_scale_with_history() {
     }
 }
 
+/// The mixed open/closed `state IN` searches (#4190), whose matches are a
+/// fixed set over a history of completed jobs, alone and with an instance.
+/// (`type` with a closed state is an accepted cost: see `PAIR_COST_RATCHET`.)
+fn mixed_specs() -> Vec<QuerySpec> {
+    let state = |states: &[JobState]| {
+        let values = states.iter().map(|s| Value::Int(state_code(*s))).collect();
+        Predicate::new("state", Op::In, values)
+    };
+    let instance = Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(1)]);
+    let two = state(&[JobState::Created, JobState::Failed]);
+    let many = state(&[
+        JobState::Failed,
+        JobState::Created,
+        JobState::Activated,
+        JobState::Errored,
+        JobState::Canceled,
+    ]);
+    let mut out = Vec::new();
+    for predicates in [vec![two.clone()], vec![many], vec![instance, two]] {
+        for sort in [None, Some(false), Some(true)] {
+            for direction in [PageDirection::After, PageDirection::Before] {
+                for cursor in [None, Some(1_001), Some(-5)] {
+                    out.push(QuerySpec {
+                        predicates: predicates.clone(),
+                        sort: sort
+                            .map(|descending| Sort {
+                                field: "jobKey".to_owned(),
+                                descending,
+                            })
+                            .into_iter()
+                            .collect(),
+                        cursor: cursor.map(|key| crate::query::Cursor {
+                            sort_values: vec![Value::Int(key)],
+                            key,
+                        }),
+                        direction,
+                        limit: 50,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// #4190: a `state` filter mixing open and closed codes costs work
+/// proportional to its matches, page (first or behind a cursor, both ways)
+/// and count, hot and cold. It walked the whole key-order index before.
+#[test]
+fn mixed_state_searches_do_not_scale_with_completed_history() {
+    use crate::query::read::{count_matching, count_matching_capped_stats};
+    for table in [JOBS, JOBS_COLD] {
+        let run = |completed: i64| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed_history(c, completed)?;
+                    for (i, s) in [JobState::Failed, JobState::Errored, JobState::Canceled]
+                        .into_iter()
+                        .cycle()
+                        .take(9)
+                        .enumerate()
+                    {
+                        // Spread through the key order, some in the high half.
+                        let i = i as i64;
+                        let at = completed / 10 * i * 2 + 100_002;
+                        c.execute(
+                            "INSERT INTO jobs (key, instance_key, element_instance_key, \
+                             element_id, job_type, state, retries, process_definition_id, \
+                             process_definition_key, created_at_ms) \
+                             VALUES (?1, 1, 2, 'e', 'probe', ?2, 3, 'p', '7', 0)",
+                            rusqlite::params![if i % 2 == 0 { at } else { -at }, state_code(s)],
+                        )?;
+                    }
+                    if table.table == JOBS_COLD.table {
+                        c.execute_batch("INSERT INTO jobs_cold SELECT * FROM jobs")?;
+                    }
+                    let mut costs = Vec::new();
+                    for spec in mixed_specs() {
+                        let page = vm_steps_of(c, &table, &spec);
+                        let n = count_matching(c, &table, &spec.predicates)?;
+                        let (capped, more, stats) =
+                            count_matching_capped_stats(c, &table, &spec.predicates, 100)?;
+                        assert_eq!((capped, more), (n, false), "{:?}", spec.predicates);
+                        costs.push((spec, page, stats.vm_steps));
+                    }
+                    Ok(costs)
+                })
+                .unwrap()
+        };
+        for ((spec, page, count), (_, big_page, big_count)) in
+            run(2_000).into_iter().zip(run(8_000))
+        {
+            assert!(
+                big_page <= page + page / 10 && big_count <= count + count / 10,
+                "{} {spec:?}: page {page} -> {big_page}, count {count} -> {big_count} VM steps",
+                table.name
+            );
+        }
+    }
+}
+
+/// #4190: when most jobs match a mixed filter, its page still stops at the
+/// limit in every arm: no arm sorts its matches.
+#[test]
+fn mixed_state_page_stops_at_the_limit_when_history_matches() {
+    let all = STATES.iter().map(|s| Value::Int(state_code(*s))).collect();
+    let spec = QuerySpec {
+        predicates: vec![Predicate::new("state", Op::In, all)],
+        limit: 50,
+        ..QuerySpec::default()
+    };
+    let steps = |completed| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed_history(c, completed)?;
+                Ok(vm_steps(c, &spec))
+            })
+            .unwrap()
+    };
+    let (small, large) = (steps(2_000), steps(8_000));
+    assert!(large <= small + small / 10, "{small} -> {large} VM steps");
+}
+
+/// #4190: the split arms page and count exactly as the reference does, for
+/// every mix of states, repeated values, key sort, direction and page size.
+#[test]
+fn mixed_state_filters_match_the_reference() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed(c)?;
+            let rows = all_rows(c);
+            for mask in 1u32..1 << STATES.len() {
+                let mut values: Vec<Value> = STATES
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, s)| Value::Int(state_code(*s)))
+                    .collect();
+                values.push(values[0].clone());
+                let predicates = vec![Predicate::new("state", Op::In, values)];
+                let want = rows
+                    .iter()
+                    .filter(|r| spec_matches(&JOBS, *r, &predicates, value_of))
+                    .count() as u64;
+                assert_eq!(
+                    crate::query::read::count_matching(c, &JOBS, &predicates)?,
+                    want
+                );
+                assert_eq!(
+                    crate::query::read::count_matching_capped(c, &JOBS, &predicates, 100)?,
+                    (want, false)
+                );
+                for sort in [
+                    None,
+                    Some(("jobKey", false)),
+                    Some(("jobKey", true)),
+                    Some(("type", true)),
+                ] {
+                    for limit in [1, 4, 50] {
+                        let spec = QuerySpec {
+                            predicates: predicates.clone(),
+                            sort: sort
+                                .map(|(field, descending)| Sort {
+                                    field: field.to_owned(),
+                                    descending,
+                                })
+                                .into_iter()
+                                .collect(),
+                            limit,
+                            ..QuerySpec::default()
+                        };
+                        walk(c, &rows, &spec);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// The open guard is emitted only when the bound values imply it: `=`/`IN`
 /// over open codes only. A mixed set, a negation or another field never
 /// gains it (it would wrongly narrow the result).
@@ -664,7 +848,6 @@ fn the_open_guard_is_emitted_only_when_implied() {
     );
     assert!(sql("state", Op::In, vec![created.clone(), activated.clone()]).contains(OPEN_WHERE));
     assert!(sql("state", Op::Eq, vec![activated.clone()]).contains(OPEN_WHERE));
-    assert!(!sql("state", Op::In, vec![created.clone(), completed.clone()]).contains(OPEN_WHERE));
     assert!(!sql("state", Op::Eq, vec![completed]).contains(OPEN_WHERE));
     assert!(!sql("state", Op::Neq, vec![created.clone()]).contains(OPEN_WHERE));
     assert!(!sql("state", Op::NotIn, vec![created, activated]).contains(OPEN_WHERE));
@@ -672,14 +855,20 @@ fn the_open_guard_is_emitted_only_when_implied() {
     let failed = code(JobState::Failed);
     assert!(sql("state", Op::Eq, vec![failed.clone()]).contains(CLOSED_WHERE));
     assert!(!sql("state", Op::Eq, vec![failed.clone()]).contains(OPEN_WHERE));
-    assert!(
-        !sql(
-            "state",
-            Op::In,
-            vec![failed.clone(), code(JobState::Created)]
-        )
-        .contains(CLOSED_WHERE)
+    // A mixed set is split (#4190): each guard only inside its own arm.
+    let mixed = sql(
+        "state",
+        Op::In,
+        vec![failed.clone(), code(JobState::Created), failed.clone()],
     );
+    let arms: Vec<&str> = mixed.split(" UNION ALL ").collect();
+    assert_eq!(arms.len(), 2, "{mixed}");
+    for arm in arms {
+        assert!(
+            arm.contains(OPEN_WHERE) != arm.contains(CLOSED_WHERE),
+            "{mixed}"
+        );
+    }
     assert!(!sql("state", Op::Neq, vec![failed]).contains(CLOSED_WHERE));
 }
 

@@ -231,6 +231,7 @@ impl Engine {
             event_subprocess_enclosing_compensation: true,
             listener_job_error_rejection: true,
             adhoc_cancelled_end_listeners: true,
+            element_lifecycle_instants: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
@@ -250,6 +251,9 @@ impl Engine {
             buffer_candidates: std::collections::BTreeMap::new(),
             sweep_from: 0,
             drain_watch: Default::default(),
+            scope_plans: Default::default(),
+            #[cfg(test)]
+            scope_plans_disabled: false,
             raft_applied: snapshot.raft_applied,
         }
     }
@@ -389,6 +393,7 @@ impl Engine {
     where
         I: IntoIterator<Item = Event>,
     {
+        self.forget_scope_plans();
         for event in events {
             // A Raft applied-entry record (#1405) only reseeds `raft_applied`;
             // it carries no keys and mutates no state.
@@ -795,6 +800,7 @@ impl Engine {
         }
         for key in &closed {
             self.forget_stranded(*key);
+            self.forget_scope_plans_on(*key);
         }
         self.state.purge_instance_tree(&closed);
         for key in &closed {
@@ -1505,6 +1511,7 @@ impl Engine {
 
     fn lift_instance(&mut self, key: Key) -> Option<state::InstanceSnapshot> {
         self.spill_index.forget(key);
+        self.forget_scope_plans_on(key);
         let mut jobs = Vec::new();
         if let Some(job_keys) = self.state.jobs_by_instance.remove(&key) {
             for job_key in job_keys {
@@ -1588,7 +1595,10 @@ impl Engine {
         // index so the next evaluation rebuilds it from the full state.
         self.conditional_index = None;
         let key = snapshot.instance.key;
+        // Before too: the snapshot may overwrite a resident instance.
+        self.forget_scope_plans_on(key);
         state::restore_instance_snapshot(&mut self.state, snapshot);
+        self.forget_scope_plans_on(key);
         // #3237: rehydration records tokens without an event; bound them.
         self.spill_index.bound_pending(self.state.instances.len());
         self.stranded_watch.touch(key, &self.state.instances);
@@ -2356,6 +2366,7 @@ mod decompose_scaling {
                 gateway_subscriptions: BTreeMap::new(),
                 gateway_triggers: BTreeMap::new(),
                 latched_activations: Default::default(),
+                element_started_at: Default::default(),
                 incidents: Vec::new(),
                 variables_spilled: false,
                 multi_instances: BTreeMap::new(),

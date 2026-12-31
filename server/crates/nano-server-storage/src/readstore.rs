@@ -3575,6 +3575,7 @@ mod tests {
                     instance_key: 1,
                     element_instance_key: 11,
                     element_id: "a".into(),
+                    ended_at: 0,
                 }])
                 .unwrap();
             ei_q::fetch(c, keys)

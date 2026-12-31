@@ -2360,25 +2360,58 @@ thread_local! {
     static FAIL_RECONCILE_AFTER_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Entries of a retraction queue: each one's stored `meta` key, and what was
+/// read from it.
+type QueuePage<T> = Vec<(String, T)>;
+
+/// The first `limit` entries of the retraction queue under the `meta` key
+/// `prefix`, in key order: each one's stored key, by which
+/// [`clear_retraction_entries`] removes it, and what `read` makes of `(k, v)`.
+/// Every row visited is returned, so `limit` bounds the rows visited and an
+/// entry the caller cannot read is still its to clear. A range over the `meta`
+/// index, cut by stepping the cursor (see [`rowids_page`]), so a deep queue,
+/// this one or another, costs only the entries read (#4551).
+fn retraction_queue_page<T>(
+    conn: &Connection,
+    prefix: &str,
+    limit: usize,
+    read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<QueuePage<T>> {
+    let mut stmt = conn.prepare_cached(RETRACTION_QUEUE_PAGE_SQL)?;
+    // Every entry sorts between the prefix and the prefix with its final `:`
+    // replaced by the next character.
+    let mut rows = stmt.query(params![prefix, prefix.replace(':', ";")])?;
+    let mut page = Vec::new();
+    while page.len() < limit {
+        let Some(row) = rows.next()? else { break };
+        page.push((row.get(0)?, read(row)?));
+    }
+    #[cfg(test)]
+    LARGEST_ROWIDS_PAGE.with(|m| m.set(m.get().max(page.len())));
+    Ok(page)
+}
+
+/// The query of [`retraction_queue_page`].
+const RETRACTION_QUEUE_PAGE_SQL: &str =
+    "SELECT k, v FROM main.meta WHERE k >= ?1 AND k < ?2 ORDER BY k";
+
 /// The outbox's queued archive-retraction keys (see [`ARCHIVE_RETRACTION_PREFIX`]).
 fn pending_archive_retractions(conn: &Connection) -> rusqlite::Result<Vec<Key>> {
-    let mut keys = pending_archive_retractions_page(conn, usize::MAX)?;
+    let entries = pending_archive_retractions_page(conn, usize::MAX)?;
+    let mut keys: Vec<Key> = entries.into_iter().map(|(_, key)| key).collect();
     keys.sort_unstable();
     Ok(keys)
 }
 
-/// At most `limit` of [`pending_archive_retractions`], in the order of the
-/// `meta` index, so a deep queue costs only the entries read.
-fn pending_archive_retractions_page(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Key>> {
-    // Every queued entry sorts between the prefix and the prefix with its
-    // final `:` replaced by the next character.
-    let end = ARCHIVE_RETRACTION_PREFIX.replace(':', ";");
-    let sql = format!(
-        "SELECT v FROM main.meta WHERE k >= '{ARCHIVE_RETRACTION_PREFIX}' AND k < '{end}' \
-         ORDER BY k"
-    );
-    let keys = rowids_page(conn, &sql, params![], limit)?;
-    Ok(keys.into_iter().map(|k| k as Key).collect())
+/// At most `limit` of [`pending_archive_retractions`], in queue order, each
+/// with its stored key.
+fn pending_archive_retractions_page(
+    conn: &Connection,
+    limit: usize,
+) -> rusqlite::Result<QueuePage<Key>> {
+    retraction_queue_page(conn, ARCHIVE_RETRACTION_PREFIX, limit, |r| {
+        Ok(r.get::<_, i64>(1)? as Key)
+    })
 }
 
 /// Queues `keys` in the archive-retraction outbox on `conn` (idempotent).
@@ -2454,12 +2487,13 @@ fn delete_archived_history(
     Ok((rows, keys.len()))
 }
 
-/// Removes `keys` from the archive-retraction outbox, once the archive half
-/// ([`delete_archived_history`]) has committed.
-fn clear_archive_retractions(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
+/// Removes `entries` of a [`retraction_queue_page`] from their queue, once the
+/// archive half has committed. By stored key, so an entry always leaves the
+/// queue, however its key was written.
+fn clear_retraction_entries<T>(conn: &Connection, entries: &[(String, T)]) -> rusqlite::Result<()> {
     let mut clear = conn.prepare_cached("DELETE FROM main.meta WHERE k = ?1")?;
-    for k in keys {
-        clear.execute(params![format!("{ARCHIVE_RETRACTION_PREFIX}{k}")])?;
+    for (stored_key, _) in entries {
+        clear.execute(params![stored_key])?;
     }
     Ok(())
 }
@@ -2479,16 +2513,17 @@ fn apply_history_retractions_before_capture(
     conn: &Connection,
     max_rows: usize,
 ) -> rusqlite::Result<(usize, bool)> {
-    let keys = pending_archive_retractions_page(conn, TERMINAL_CAPTURE_HOLD_INSTANCES)?;
-    if keys.is_empty() {
+    let entries = pending_archive_retractions_page(conn, TERMINAL_CAPTURE_HOLD_INSTANCES)?;
+    if entries.is_empty() {
         return Ok((0, true));
     }
+    let keys: Vec<Key> = entries.iter().map(|&(_, key)| key).collect();
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let body = delete_archived_history(conn, &keys, max_rows);
     let (rows, finished) = commit_or_rollback(conn, body)?;
-    if let Some(finished) = keys.get(..finished).filter(|f| !f.is_empty()) {
+    if let Some(finished) = entries.get(..finished).filter(|f| !f.is_empty()) {
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let body = clear_archive_retractions(conn, finished);
+        let body = clear_retraction_entries(conn, finished);
         commit_or_rollback(conn, body)?;
     }
     let done = pending_archive_retractions_page(conn, 1)?.is_empty();
@@ -2505,14 +2540,13 @@ fn apply_history_retractions_before_capture(
 /// completion removes the entry in its own transaction and re-captures.
 const ARCHIVE_PARENT_RETRACTION_PREFIX: &str = "pending_archive_parent_retraction:";
 
-/// The queued parent-row retractions (see [`ARCHIVE_PARENT_RETRACTION_PREFIX`]).
-fn pending_archive_parent_retractions(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
-    let mut stmt = conn.prepare_cached("SELECT v FROM main.meta WHERE k LIKE ?1 ORDER BY v")?;
-    let rows = stmt.query_map(
-        params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}%")],
-        |r| r.get(0),
-    )?;
-    rows.collect()
+/// At most `limit` of the queued parent-row retractions (see
+/// [`ARCHIVE_PARENT_RETRACTION_PREFIX`]), each with its stored key.
+fn pending_archive_parent_retractions(
+    conn: &Connection,
+    limit: usize,
+) -> rusqlite::Result<QueuePage<i64>> {
+    retraction_queue_page(conn, ARCHIVE_PARENT_RETRACTION_PREFIX, limit, |r| r.get(1))
 }
 
 /// `meta` key prefix of the decision-evaluation half of the archive-retraction
@@ -2741,28 +2775,24 @@ fn retract_resolved_decision_evaluation(
 /// The outbox's queued decision-evaluation retractions, as
 /// `(instance_key, decision_evaluation_key)` (see
 /// [`ARCHIVE_DECISION_RETRACTION_PREFIX`]). An entry whose key does not parse
-/// is skipped (it was never written by this binary).
+/// is skipped (it was never written by this binary); the next drain removes it.
 fn pending_archive_decision_retractions(conn: &Connection) -> rusqlite::Result<Vec<(Key, Key)>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT k FROM main.meta WHERE substr(k, 1, ?1) = ?2 ORDER BY k")?;
-    let keys = stmt
-        .query_map(
-            params![
-                ARCHIVE_DECISION_RETRACTION_PREFIX.len() as i64,
-                ARCHIVE_DECISION_RETRACTION_PREFIX
-            ],
-            |r| r.get::<_, String>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    Ok(keys
-        .iter()
-        .filter_map(|k| {
-            let (i, e) = k
-                .strip_prefix(ARCHIVE_DECISION_RETRACTION_PREFIX)?
-                .split_once(':')?;
-            Some((i.parse().ok()?, e.parse().ok()?))
-        })
-        .collect())
+    let entries = pending_archive_decision_retractions_page(conn, usize::MAX)?;
+    Ok(entries.into_iter().filter_map(|(_, pair)| pair).collect())
+}
+
+/// The first `limit` entries behind [`pending_archive_decision_retractions`],
+/// each with its stored key, and `None` for one whose key does not parse.
+fn pending_archive_decision_retractions_page(
+    conn: &Connection,
+    limit: usize,
+) -> rusqlite::Result<QueuePage<Option<(Key, Key)>>> {
+    retraction_queue_page(conn, ARCHIVE_DECISION_RETRACTION_PREFIX, limit, |r| {
+        let k: String = r.get(0)?;
+        Ok(k.strip_prefix(ARCHIVE_DECISION_RETRACTION_PREFIX)
+            .and_then(|k| k.split_once(':'))
+            .and_then(|(i, e)| Some((i.parse().ok()?, e.parse().ok()?))))
+    })
 }
 
 fn archive_decision_retraction_key(instance_key: Key, decision_evaluation_key: Key) -> String {
@@ -3306,24 +3336,38 @@ fn live_process_instance(conn: &Connection, instance_key: Key) -> rusqlite::Resu
 /// entries queued for the next drain. With no archive file, there is nothing
 /// to retract and the entries are simply cleared.
 fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
-    drain_archive_retractions_up_to(conn, archive, usize::MAX).map(|_| ())
+    drain_archive_retractions_up_to(conn, archive, usize::MAX, usize::MAX).map(|_| ())
 }
 
 /// [`drain_archive_retractions`] deleting at most `max_rows` rows of the
-/// queued whole histories, for a caller that must not hold its locks for a
-/// time proportional to them (#4534 review). Returns whether every queued
-/// history is retracted; the others stay queued for the next export or
-/// capture hold.
+/// queued whole histories (#4534 review) and handling at most `max_entries`
+/// entries of each queue (#4551), for a caller that must not hold its locks
+/// for a time proportional to either. The entries need their own limit: one
+/// with nothing archived uses no rows. Returns whether all the queues are now
+/// empty; what is left stays queued for the next export or capture hold.
+///
+/// A decision entry whose key does not parse names nothing to retract. It is
+/// removed with the others (a schema rebuild does not keep it either): left
+/// in place, it would use up every later export's limit.
 fn drain_archive_retractions_up_to(
     conn: &Connection,
     archive: Option<&Path>,
     max_rows: usize,
+    max_entries: usize,
 ) -> rusqlite::Result<bool> {
-    let keys = pending_archive_retractions(conn)?;
-    let evaluations = pending_archive_decision_retractions(conn)?;
-    let parents = pending_archive_parent_retractions(conn)?;
-    if keys.is_empty() && evaluations.is_empty() && parents.is_empty() {
+    let histories = pending_archive_retractions_page(conn, max_entries)?;
+    let evaluations = pending_archive_decision_retractions_page(conn, max_entries)?;
+    let parents = pending_archive_parent_retractions(conn, max_entries)?;
+    if histories.is_empty() && evaluations.is_empty() && parents.is_empty() {
         return Ok(true);
+    }
+    let keys: Vec<Key> = histories.iter().map(|&(_, key)| key).collect();
+    let unreadable = evaluations.iter().filter(|(_, e)| e.is_none()).count();
+    if unreadable > 0 {
+        tracing::warn!(
+            unreadable,
+            "removing queued decision retractions whose key names no evaluation (#4551)"
+        );
     }
     let mut finished = keys.len();
     let present = match archive {
@@ -3336,13 +3380,15 @@ fn drain_archive_retractions_up_to(
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let body = (|| -> rusqlite::Result<()> {
                 (_, finished) = delete_archived_history(conn, &keys, max_rows)?;
-                for &k in &parents {
+                for &(_, k) in &parents {
                     conn.execute(
                         "DELETE FROM terminal_archive.process_instances WHERE key = ?1",
                         params![k],
                     )?;
                 }
-                for &(instance_key, evaluation) in &evaluations {
+                for &(instance_key, evaluation) in
+                    evaluations.iter().filter_map(|(_, e)| e.as_ref())
+                {
                     retract_resolved_decision_evaluation(
                         conn,
                         "terminal_archive",
@@ -3361,20 +3407,12 @@ fn drain_archive_retractions_up_to(
         detach_archive(conn);
         result?;
     }
-    clear_archive_retractions(conn, keys.get(..finished).unwrap_or(&keys))?;
-    for k in &parents {
-        conn.execute(
-            "DELETE FROM main.meta WHERE k = ?1",
-            params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{k}")],
-        )?;
-    }
-    for &(instance_key, evaluation) in &evaluations {
-        conn.execute(
-            "DELETE FROM main.meta WHERE k = ?1",
-            params![archive_decision_retraction_key(instance_key, evaluation)],
-        )?;
-    }
-    Ok(finished == keys.len())
+    clear_retraction_entries(conn, histories.get(..finished).unwrap_or(&histories))?;
+    clear_retraction_entries(conn, &parents)?;
+    clear_retraction_entries(conn, &evaluations)?;
+    Ok(pending_archive_retractions_page(conn, 1)?.is_empty()
+        && pending_archive_decision_retractions_page(conn, 1)?.is_empty()
+        && pending_archive_parent_retractions(conn, 1)?.is_empty())
 }
 
 /// What [`rebuild_schema_preserving_retractions`] carries across the rebuild
@@ -3481,7 +3519,8 @@ fn rebuild_schema_queueing_retractions(
         // A meta table that cannot be read (legacy/corrupt) has no outbox to keep.
         let pending = pending_archive_retractions(conn).unwrap_or_default();
         let pending_evaluations = pending_archive_decision_retractions(conn).unwrap_or_default();
-        let pending_parents = pending_archive_parent_retractions(conn).unwrap_or_default();
+        let pending_parents =
+            pending_archive_parent_retractions(conn, usize::MAX).unwrap_or_default();
         // #2045: a consumption-time definition snapshot is an immutable fact the
         // engine state does not carry, so a reseed from the engine snapshot
         // cannot rebuild it. Its correlation row may live on (and survive in)
@@ -3685,7 +3724,7 @@ fn rebuild_schema_queueing_retractions(
         }
         enqueue_archive_retractions(conn, &pending)?;
         enqueue_archive_retractions(conn, retract)?;
-        for k in &pending_parents {
+        for (_, k) in &pending_parents {
             conn.execute(
                 "INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)",
                 params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{k}"), k],
@@ -6011,7 +6050,8 @@ const DISCARD_CHUNK_ROWS: usize = TERMINAL_CAPTURE_HOLD_ROWS;
 
 #[cfg(test)]
 thread_local! {
-    /// The longest page [`rowids_page`] built on this thread.
+    /// The longest page [`rowids_page`] or [`retraction_queue_page`] built
+    /// on this thread.
     static LARGEST_ROWIDS_PAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -6641,9 +6681,9 @@ fn element_instance_state_from(code: i64) -> ElementInstanceState {
     }
 }
 
-/// Wall-clock milliseconds since the Unix epoch, used to stamp element-instance
-/// start/end dates at projection time (the lifecycle events carry no
-/// engine-authored timestamp — see [`ElementInstanceRow`]).
+/// Wall-clock milliseconds since the Unix epoch: the projection time of an
+/// export batch, used to date what a record without an instant of its own
+/// changed (see [`record_instant`]).
 ///
 /// The clock source is per-platform: the same projection runs on the gateway
 /// server (`native`) and the in-browser test engine (`wasm`), which have
@@ -6686,7 +6726,7 @@ mod test_clock {
 ///
 /// Only with the off-by-default `test-clock` feature, for cross-crate tests
 /// that compare two independently projected stores (engine-wasm's search
-/// parity suite): end dates are stamped at projection time, so two stores
+/// parity suite): some dates fall back to the projection time, so two stores
 /// built a few milliseconds apart would otherwise disagree (#3708).
 #[cfg(all(feature = "test-clock", not(target_arch = "wasm32")))]
 pub fn set_test_projection_clock(at: Option<u64>) {
@@ -6725,7 +6765,20 @@ fn is_terminal_instance(state: ProcessInstanceState) -> bool {
 }
 
 fn terminal_instant(event_at: u64, now_ms: u64) -> u64 {
+    record_instant(event_at, now_ms)
+}
+
+/// The instant a record carries, else (`0`, unknown) the batch observation
+/// time.
+fn record_instant(event_at: u64, now_ms: u64) -> u64 {
     if event_at != 0 { event_at } else { now_ms }
+}
+
+/// [`record_instant`] as an `element_instances` date column stores it (#4906):
+/// the only way an element's start or end is written. Saturated, so an instant
+/// past `i64::MAX` never wraps to a negative value that SQL orders first.
+fn element_date(event_at: u64, now_ms: u64) -> i64 {
+    i64::try_from(record_instant(event_at, now_ms)).unwrap_or(i64::MAX)
 }
 
 /// The single backward-clock policy for a job's `creationTime` (#1494), shared
@@ -7197,9 +7250,10 @@ pub struct IncidentRow {
 /// /`ElementCompleted`) for the element-instance query API. One row per element
 /// instance the engine activates.
 ///
-/// `start_date_ms`/`end_date_ms` are stamped at projection time (the lifecycle
-/// events carry no engine-authored timestamp), so a full read-model rebuild from
-/// the journal re-dates them; engine-authored element timestamps are a follow-up.
+/// `start_date_ms`/`end_date_ms` are the instants the lifecycle events recorded
+/// (#4906), so every projection of the same log agrees. Only a record without
+/// one (written before the field existed, or before the partition activated
+/// `element-lifecycle-instants-v1`) falls back to the projection time.
 pub struct ElementInstanceRow {
     pub element_instance_key: Key,
     pub instance_key: Key,
@@ -9763,7 +9817,7 @@ impl ReadStore {
         std::fs::OpenOptions::new()
             .write(true)
             .open(wal)
-            .and_then(|f| f.sync_all())
+            .and_then(|f| crate::dir_sync::sync_file(&f))
             .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", wal.display())))?;
         #[cfg(unix)]
         if let Some(dir) = wal.parent() {
@@ -9772,7 +9826,7 @@ impl ReadStore {
             } else {
                 dir
             };
-            std::fs::File::open(dir)?.sync_all()?;
+            crate::dir_sync::sync_file(&std::fs::File::open(dir)?)?;
         }
         Ok(())
     }
@@ -10547,12 +10601,13 @@ impl ReadStore {
         // #2478 review: drained on EVERY export, not only one carrying a
         // deletion, so a retraction whose drain failed is retried promptly
         // (a no-op on an empty outbox) instead of waiting for a restart.
-        // Bounded (#4534 review): a large history is retracted over several
-        // exports and capture holds.
+        // Bounded (#4534 review, #4551): a large history or a deep queue is
+        // retracted over several exports and capture holds.
         let drained = drain_archive_retractions_up_to(
             &conn,
             self.archive_path.as_deref(),
             TERMINAL_CAPTURE_HOLD_ROWS,
+            TERMINAL_CAPTURE_HOLD_INSTANCES,
         );
         if let Err(e) = &drained {
             // The deletion is committed and queued; the outbox is drained again
@@ -10726,7 +10781,7 @@ impl ReadStore {
             let terminal = terminal_transition_key(&tx, event)?;
             let d = project(&tx, event, position, now)?;
             if let Some(batch) = split.as_mut() {
-                batch.projected(&tx, event, position)?;
+                batch.projected(&tx, event, position, now)?;
             }
             inflight_delta += d;
             if let Some(k) = terminal {
@@ -13042,6 +13097,9 @@ impl ReadStore {
         if !self.instance_history_tombstones_reclaimable()? {
             return Ok(0);
         }
+        if let Some(split) = &self.split {
+            split.step("tombstones may be reclaimed, not read")?;
+        }
         let cutoff = now_ms().saturating_sub(min_age_ms);
         // Snapshot the tombstones, then decide retention with the shard's
         // connection released: `retained` may be arbitrarily costly and must
@@ -13070,6 +13128,12 @@ impl ReadStore {
             }
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
+            // A descendant in a history file that cannot be read is still to be
+            // named, with the time of the entry of its ancestor. Checked here,
+            // so that no deletion comes between the check and the reclaim.
+            if self.split.is_some() && history::hot::removals_pending(&tx)? {
+                break;
+            }
             for key in chunk {
                 dropped += tx.execute(
                     "DELETE FROM deleted_process_instances WHERE key = ?1 AND deleted_at_ms <= ?2",
@@ -15695,10 +15759,10 @@ fn instance_def(tx: &rusqlite::Transaction, instance_key: Key) -> (String, Strin
 /// Inserts (or refreshes) an ACTIVE element-instance row, resolving its owning
 /// process definition and its `type`/`elementName` from `definition_elements`.
 /// `scope` (from `ElementActivated`) is stamped when known; a re-delivery keeps
-/// the row's terminal state (only `scope_key` is refreshed).
+/// the row's terminal state and dates (only `scope_key` is refreshed).
 fn upsert_element_instance(
     tx: &rusqlite::Transaction,
-    now_ms: u64,
+    started_ms: i64,
     instance_key: Key,
     element_instance_key: Key,
     element_id: &str,
@@ -15743,7 +15807,7 @@ fn upsert_element_instance(
             element_name,
             element_type,
             element_instance_state_code(ElementInstanceState::Active),
-            now_ms as i64,
+            started_ms,
             scope.unwrap_or(0) as i64,
             scope.is_some(),
         ],
@@ -16144,6 +16208,15 @@ fn reconcile_retained_instances(
         )?;
         settle_sweep_resolved_incidents(tx, inst.key as i64)?;
         reconcile_instance_fields(tx, state, prov, inst, known)?;
+        // An open element started when the snapshot says it did (#4906), whatever
+        // a projection of records without the instant had stamped.
+        for (eik, started_at) in &inst.element_started_at {
+            tx.cexecute(
+                "UPDATE element_instances SET start_date_ms = ?2 \
+                 WHERE element_instance_key = ?1 AND state = ?3 AND start_date_ms != ?2",
+                params![*eik as i64, element_date(*started_at, now_ms), active_el],
+            )?;
+        }
         // An element the snapshot no longer holds open ended on the leader:
         // a completed instance's elements completed, otherwise they were
         // interrupted (the snapshot cannot tell which, so Terminated).
@@ -16168,12 +16241,12 @@ fn reconcile_retained_instances(
             }
             tx.cexecute(
                 "UPDATE element_instances SET state = ?2, \
-                 end_date_ms = COALESCE(end_date_ms, ?3) \
+                 end_date_ms = COALESCE(end_date_ms, MAX(?3, start_date_ms)) \
                  WHERE element_instance_key = ?1 AND state = ?4",
                 params![
                     eik,
                     element_instance_state_code(closed),
-                    now_ms as i64,
+                    element_date(0, now_ms),
                     active_el
                 ],
             )?;
@@ -17311,9 +17384,10 @@ fn project_engine_state_rows(
             if inst.parked_joins.contains(eik) {
                 continue;
             }
+            let started_at = inst.element_started_at.get(eik).copied().unwrap_or(0);
             upsert_element_instance(
                 tx,
-                now_ms,
+                element_date(started_at, now_ms),
                 inst.key,
                 *eik,
                 element_id.as_str(),
@@ -18785,7 +18859,7 @@ fn terminal_transition_key(
         Event::ProcessInstanceCompleted { instance_key } => {
             (*instance_key, &[ProcessInstanceState::Active])
         }
-        Event::ProcessInstanceTerminated { instance_key } => (
+        Event::ProcessInstanceTerminated { instance_key, .. } => (
             *instance_key,
             &[
                 ProcessInstanceState::Active,
@@ -19095,7 +19169,10 @@ fn project_event(
             )?;
         }
 
-        Event::ProcessInstanceTerminated { instance_key } => {
+        Event::ProcessInstanceTerminated {
+            instance_key,
+            terminated_at,
+        } => {
             // #3707: an engine terminal event makes the row's terminal state
             // authoritative, so a sweep-inferred retirement is no longer
             // restorable by a later (replayed) activation. The sweep inferred
@@ -19155,12 +19232,13 @@ fn project_event(
             // transitions to TERMINATED (the engine emits no per-element terminate
             // event — termination is a process-scope event).
             tx.cexecute(
-                "UPDATE element_instances SET state = ?2, end_date_ms = ?3, has_incident = 0, \
+                "UPDATE element_instances SET state = ?2, \
+                 end_date_ms = MAX(?3, start_date_ms), has_incident = 0, \
                  incident_key = NULL WHERE instance_key = ?1 AND state = ?4",
                 params![
                     *instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Terminated),
-                    now_ms as i64,
+                    element_date(*terminated_at, now_ms),
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -19213,6 +19291,7 @@ fn project_event(
             element_instance_key,
             element_id,
             scope,
+            started_at,
             ..
         } => {
             // #3707: a brand-new element activation proves the engine is still
@@ -19248,7 +19327,7 @@ fn project_event(
             // and must not overwrite an already-known scope on replay.
             upsert_element_instance(
                 tx,
-                now_ms,
+                element_date(*started_at, now_ms),
                 *instance_key,
                 *element_instance_key,
                 element_id,
@@ -19266,7 +19345,7 @@ fn project_event(
             // (older journals); upsert so the row exists, and stamp the scope.
             upsert_element_instance(
                 tx,
-                now_ms,
+                element_date(0, now_ms),
                 *instance_key,
                 *element_instance_key,
                 element_id,
@@ -19276,17 +19355,18 @@ fn project_event(
 
         Event::ElementCompleted {
             element_instance_key,
+            ended_at,
             ..
         } => {
             // Only a genuine Active->Completed transition stamps an end date; a
             // re-delivery finds the row already terminal and is a no-op.
             tx.cexecute(
-                "UPDATE element_instances SET state = ?2, end_date_ms = ?3 \
+                "UPDATE element_instances SET state = ?2, end_date_ms = MAX(?3, start_date_ms) \
                  WHERE element_instance_key = ?1 AND state = ?4",
                 params![
                     *element_instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Completed),
-                    now_ms as i64,
+                    element_date(*ended_at, now_ms),
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -19294,17 +19374,18 @@ fn project_event(
 
         Event::ElementTerminated {
             element_instance_key,
+            ended_at,
             ..
         } => {
             // An element interrupted by a boundary / event sub-process /
             // teardown (#1535) ends TERMINATED, not COMPLETED (Camunda parity).
             tx.cexecute(
-                "UPDATE element_instances SET state = ?2, end_date_ms = ?3 \
+                "UPDATE element_instances SET state = ?2, end_date_ms = MAX(?3, start_date_ms) \
                  WHERE element_instance_key = ?1 AND state = ?4",
                 params![
                     *element_instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Terminated),
-                    now_ms as i64,
+                    element_date(*ended_at, now_ms),
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -23299,6 +23380,7 @@ pub(crate) mod writability_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -26524,6 +26606,7 @@ mod definition_xml_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -26600,6 +26683,7 @@ mod definition_xml_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -26874,6 +26958,7 @@ mod definition_xml_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -27804,6 +27889,7 @@ mod definition_xml_tests {
             element_id: "waitPoll".to_string(),
             scope: 10,
             race: None,
+            started_at: 0,
         };
         let state = |store: &ReadStore| store.process_instance(10).map(|r| r.state);
         let store = ReadStore::open(None).unwrap();
@@ -27863,6 +27949,7 @@ mod definition_xml_tests {
             element_id: "waitPoll".to_string(),
             scope: pi,
             race: None,
+            started_at: 0,
         };
         let store = ReadStore::open(None).unwrap();
         store
@@ -27870,7 +27957,10 @@ mod definition_xml_tests {
                 &created_event(10),
                 &Event::ProcessInstanceCompleted { instance_key: 10 },
                 &created_event(11),
-                &Event::ProcessInstanceTerminated { instance_key: 11 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 11,
+                    terminated_at: 0,
+                },
             ])
             .unwrap();
         // Element keys never projected: what a seed or archive recovery leaves.
@@ -27971,6 +28061,7 @@ mod definition_xml_tests {
                 element_id: "t".to_string(),
                 scope: inst,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -28077,7 +28168,10 @@ mod definition_xml_tests {
                 ProcessInstanceState::Completed,
             ),
             (
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
                 ProcessInstanceState::Terminated,
             ),
         ] {
@@ -28119,7 +28213,10 @@ mod definition_xml_tests {
         for settled in [false, true] {
             for terminal in [
                 Event::ProcessInstanceCompleted { instance_key: 10 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
             ] {
                 let store = ReadStore::open(None).unwrap();
                 store.export(&[&created_event(10)]).unwrap();
@@ -28268,6 +28365,7 @@ mod definition_xml_tests {
                 element_id: "late".to_string(),
                 scope: 23,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -28294,7 +28392,10 @@ mod definition_xml_tests {
             Some(ProcessInstanceState::Completed)
         );
         let gauge = store.active_instance_count();
-        let term = Event::ProcessInstanceTerminated { instance_key: 40 };
+        let term = Event::ProcessInstanceTerminated {
+            instance_key: 40,
+            terminated_at: 0,
+        };
         store.export(&[&term]).unwrap();
         assert_eq!(
             store.process_instance(40).map(|r| r.state),
@@ -28324,7 +28425,10 @@ mod definition_xml_tests {
         }
         let gauge = store.active_instance_count();
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 41 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 41,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert_eq!(
             store.process_instance(41).map(|r| r.state),
@@ -28351,6 +28455,7 @@ mod definition_xml_tests {
                 element_id: "late".to_string(),
                 scope: 42,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -28413,6 +28518,7 @@ mod definition_xml_tests {
                 element_id: "waitPoll".to_string(),
                 scope: 30,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -28458,6 +28564,7 @@ mod definition_xml_tests {
                 element_id: "waitPoll".to_string(),
                 scope: 10,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -28532,6 +28639,7 @@ mod definition_xml_tests {
                 element_id: "waitPoll".to_string(),
                 scope: 10,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         let row = store.process_instance(10).unwrap();
@@ -28619,7 +28727,10 @@ mod definition_xml_tests {
         let candidates = store.active_instance_candidates();
         assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            }])
             .unwrap();
         // Even a forced restore cannot reopen a settled closure.
         {
@@ -28687,7 +28798,10 @@ mod definition_xml_tests {
         store
             .export(&[
                 &Event::ProcessInstanceCompleted { instance_key: 1 },
-                &Event::ProcessInstanceTerminated { instance_key: 2 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 2,
+                    terminated_at: 0,
+                },
             ])
             .unwrap();
         let end = |k| store.process_instance(k).unwrap().end_date_ms;
@@ -28882,7 +28996,10 @@ mod definition_xml_tests {
                 None,
                 &[
                     &Event::ProcessInstanceCompleted { instance_key: 1 },
-                    &Event::ProcessInstanceTerminated { instance_key: 2 },
+                    &Event::ProcessInstanceTerminated {
+                        instance_key: 2,
+                        terminated_at: 0,
+                    },
                     &Event::ProcessInstanceCompleted { instance_key: 3 },
                 ],
                 SOURCE,
@@ -28944,12 +29061,18 @@ mod definition_xml_tests {
             .unwrap();
         let gauge = store.active_instance_count();
         let out = store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 5,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert_eq!(out.terminal_keys, vec![5], "reported as terminal");
         assert_eq!(out.inflight_delta, 0);
         let again = store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 5,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert!(again.terminal_keys.is_empty(), "re-delivery not terminal");
         let row = store.process_instance(5).unwrap();
@@ -28980,7 +29103,10 @@ mod definition_xml_tests {
                 &created_event(42),
                 &Event::ProcessInstanceCompleted { instance_key: 42 },
                 &created_event(43),
-                &Event::ProcessInstanceTerminated { instance_key: 43 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 43,
+                    terminated_at: 0,
+                },
             ])
             .unwrap();
         let recorded42 = store.process_instance(42).unwrap().end_date_ms;
@@ -29249,7 +29375,10 @@ mod definition_xml_tests {
             .unwrap();
         assert_eq!(waits(&store), vec![(13, EventWaitType::Signal)]);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 7 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 7,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert!(waits(&store).is_empty());
     }
@@ -34241,6 +34370,7 @@ mod element_instance_tests {
             element_id: "t".to_string(),
             scope,
             race: None,
+            started_at: 0,
         };
         store.export(&[&activating(77)]).unwrap();
         assert_eq!(store.element_instance(TASK_EI).unwrap().scope_key, 77);
@@ -34335,6 +34465,7 @@ mod element_instance_tests {
                     element_id: "t".to_string(),
                     scope: 0,
                     race: None,
+                    started_at: 0,
                 },
                 &Event::ElementActivated {
                     instance_key: INST,
@@ -34393,6 +34524,7 @@ mod element_instance_tests {
                 instance_key: INST,
                 element_instance_key: TASK_EI,
                 element_id: "t".to_string(),
+                ended_at: 0,
             }])
             .unwrap();
         let row = store.element_instance(TASK_EI).unwrap();
@@ -34414,7 +34546,10 @@ mod element_instance_tests {
             .unwrap();
 
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: INST }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: INST,
+                terminated_at: 0,
+            }])
             .unwrap();
         let row = store.element_instance(TASK_EI).unwrap();
         assert_eq!(row.state, ElementInstanceState::Terminated);
@@ -34446,6 +34581,7 @@ mod element_instance_tests {
                     instance_key: INST,
                     element_instance_key: TASK_EI,
                     element_id: "t".to_string(),
+                    ended_at: 0,
                 },
             ])
             .unwrap();
@@ -34678,6 +34814,7 @@ mod element_instance_tests {
                     instance_key: INST,
                     element_instance_key: TASK_EI + 1,
                     element_id: "t".to_string(),
+                    ended_at: 0,
                 },
             ])
             .unwrap();
@@ -34802,7 +34939,10 @@ mod element_instance_tests {
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: INST }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: INST,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert!(store.message_subscriptions().is_empty());
 
@@ -40922,6 +41062,181 @@ mod read_surface_tests {
         );
     }
 
+    /// #4906: an element instance's dates are the recorded instants, however
+    /// late the log is projected; a record without one (written before the
+    /// field existed) takes the projection time, and a clock that stepped back
+    /// never ends an element before it started.
+    #[test]
+    fn element_instance_dates_are_the_event_instants_not_the_wall_clock() {
+        let activating = |k: Key, started_at| Event::ElementActivating {
+            instance_key: 1,
+            element_instance_key: k,
+            element_id: "t".into(),
+            scope: 0,
+            started_at,
+            race: None,
+        };
+        let completed = |k: Key, ended_at| Event::ElementCompleted {
+            instance_key: 1,
+            element_instance_key: k,
+            element_id: "t".into(),
+            ended_at,
+        };
+        let log = [
+            activating(10, 1_000),
+            Event::ElementActivated {
+                instance_key: 1,
+                element_instance_key: 10,
+                element_id: "t".into(),
+                scope: 0,
+            },
+            completed(10, 2_000),
+            activating(11, 1_000),
+            Event::ElementTerminated {
+                instance_key: 1,
+                element_instance_key: 11,
+                element_id: "t".into(),
+                ended_at: 3_000,
+            },
+            activating(12, 5_000),
+            completed(12, 4_000),
+            activating(13, 1_000),
+            activating(14, 0),
+            Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: 6_000,
+            },
+            activating(15, 1_000),
+        ];
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        store
+            .export(&log.iter().collect::<Vec<_>>())
+            .expect("project log");
+        let dates = |k| {
+            let row = store.element_instance(k).expect("row");
+            (row.start_date_ms, row.end_date_ms)
+        };
+        assert_eq!(dates(10), (1_000, Some(2_000)));
+        assert_eq!(dates(11), (1_000, Some(3_000)));
+        assert_eq!(dates(12), (5_000, Some(5_000)));
+        assert_eq!(dates(13), (1_000, Some(6_000)));
+        let (start, end) = dates(14);
+        assert!(start > 1_000_000_000_000, "projection time: {start}");
+        assert_eq!(end, Some(start));
+        assert_eq!(dates(15), (1_000, None));
+    }
+
+    /// #4906 (PR #4958 review): an instant past `i64::MAX` is stored as
+    /// `i64::MAX`, never as a wrapped negative value that sorts first and lets
+    /// an element end before it started. Every terminal record is covered.
+    #[test]
+    fn oversized_element_instants_saturate() {
+        const OVER: u64 = 1 << 63;
+        const MAX: u64 = i64::MAX as u64;
+        let activating = |k: Key, started_at| Event::ElementActivating {
+            instance_key: 1,
+            element_instance_key: k,
+            element_id: "t".into(),
+            scope: 0,
+            started_at,
+            race: None,
+        };
+        let log = [
+            activating(10, OVER),
+            Event::ElementCompleted {
+                instance_key: 1,
+                element_instance_key: 10,
+                element_id: "t".into(),
+                ended_at: MAX,
+            },
+            activating(11, 1_000),
+            Event::ElementCompleted {
+                instance_key: 1,
+                element_instance_key: 11,
+                element_id: "t".into(),
+                ended_at: OVER,
+            },
+            activating(12, 1_000),
+            Event::ElementTerminated {
+                instance_key: 1,
+                element_instance_key: 12,
+                element_id: "t".into(),
+                ended_at: u64::MAX,
+            },
+            activating(13, 1_000),
+            Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: OVER,
+            },
+        ];
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        store
+            .export(&log.iter().collect::<Vec<_>>())
+            .expect("project log");
+        let dates = |k| {
+            let row = store.element_instance(k).expect("row");
+            (row.start_date_ms, row.end_date_ms)
+        };
+        assert_eq!(dates(10), (MAX, Some(MAX)));
+        for k in [11, 12, 13] {
+            assert_eq!(dates(k), (1_000, Some(MAX)), "{k}");
+        }
+    }
+
+    /// As [`oversized_element_instants_saturate`], for a snapshot: both a fresh
+    /// seed and a live reconcile that corrects a row already projected.
+    #[test]
+    fn oversized_element_starts_saturate_when_seeded_from_a_snapshot() {
+        let mut engine = nanobpmn_engine_core::Engine::new();
+        let def = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("start")
+            .service_task("t", "t")
+            .end_event("end")
+            .connect("start", "t")
+            .connect("t", "end")
+            .build()
+            .expect("valid process");
+        let mut log = engine
+            .apply_command_at(nanobpmn_engine_core::Command::DeployProcess(def), 1)
+            .expect("deploy");
+        log.extend(
+            engine
+                .apply_command_at(
+                    nanobpmn_engine_core::Command::create_instance("p"),
+                    u64::MAX,
+                )
+                .expect("create"),
+        );
+        // The element as a log without the instant would have projected it.
+        for event in &mut log {
+            if let Event::ElementActivating { started_at, .. } = event {
+                *started_at = 0;
+            }
+        }
+        let task = engine
+            .state()
+            .instances
+            .values()
+            .flat_map(|i| i.active.keys().copied())
+            .next()
+            .expect("the open task");
+        for projected in [false, true] {
+            let store = ReadStore::open(None).expect("in-memory read store opens");
+            if projected {
+                store
+                    .export(&log.iter().collect::<Vec<_>>())
+                    .expect("project log");
+                store
+                    .reconcile_from_engine_state(engine.state())
+                    .expect("reconcile");
+            } else {
+                store.seed_from_engine_state(engine.state()).expect("seed");
+            }
+            let row = store.element_instance(task).expect("row");
+            assert_eq!(row.start_date_ms, i64::MAX as u64, "projected={projected}");
+        }
+    }
+
     /// A terminal task created at `u64::MAX` reseeds with a saturated
     /// completion instant (as a journal replay stores), never a wrapped
     /// negative value the row mapper reads as 0 (#3878).
@@ -44287,7 +44602,10 @@ mod history_deletion_tests {
                 created(20, Some(10)),
                 created(30, None),
                 Event::ProcessInstanceCompleted { instance_key: 20 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
                 Event::ProcessInstanceCompleted { instance_key: 30 },
             ];
             store.export(&events.iter().collect::<Vec<_>>()).unwrap();
@@ -44353,7 +44671,10 @@ mod history_deletion_tests {
             assert!(store.process_instance(40).is_some());
             store
                 .export(&[
-                    &Event::ProcessInstanceTerminated { instance_key: 10 },
+                    &Event::ProcessInstanceTerminated {
+                        instance_key: 10,
+                        terminated_at: 0,
+                    },
                     &Event::ProcessInstanceHistoryDeleted { instance_key: 10 },
                 ])
                 .unwrap();
@@ -44387,7 +44708,10 @@ mod history_deletion_tests {
                 created(10, None),
                 created(20, Some(10)),
                 Event::ProcessInstanceCompleted { instance_key: 20 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
             ];
             store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
             let tail = [
@@ -44848,7 +45172,10 @@ mod history_deletion_tests {
                 created(20, Some(10)),
                 created(30, None),
                 Event::ProcessInstanceCompleted { instance_key: 20 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
                 Event::ProcessInstanceCompleted { instance_key: 30 },
             ];
             store.export(&events.iter().collect::<Vec<_>>()).unwrap();
@@ -44889,7 +45216,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         ];
         {
             let store = ReadStore::open(Some(&path)).unwrap();
@@ -44939,7 +45269,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         ];
         store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
         super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
@@ -45022,7 +45355,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         ];
         store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
         super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
@@ -45056,7 +45392,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
             Event::ProcessInstanceHistoryDeleted { instance_key: 10 },
         ];
         let refs: Vec<&Event> = journal.iter().collect();
@@ -49509,6 +49848,177 @@ mod terminal_capture_tests {
         );
     }
 
+    /// The entries left in each retraction queue: histories, parent rows,
+    /// decision evaluations.
+    fn queued_retractions(store: &ReadStore) -> [usize; 3] {
+        let conn = store.conn.lock().unwrap();
+        [
+            super::pending_archive_retractions(&conn).unwrap().len(),
+            super::pending_archive_parent_retractions(&conn, usize::MAX)
+                .unwrap()
+                .len(),
+            super::pending_archive_decision_retractions(&conn)
+                .unwrap()
+                .len(),
+        ]
+    }
+
+    /// Queues `n` retractions of each kind, of which nothing is archived.
+    fn queue_retractions(store: &ReadStore, n: [usize; 3]) {
+        let keys = |n: usize| 1_000..1_000 + n as u64;
+        let conn = store.conn.lock().unwrap();
+        super::enqueue_archive_retractions(&conn, &keys(n[0]).collect::<Vec<_>>()).unwrap();
+        for key in keys(n[1]) {
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES (?1, ?2)",
+                rusqlite::params![
+                    format!("{}{key}", super::ARCHIVE_PARENT_RETRACTION_PREFIX),
+                    key as i64
+                ],
+            )
+            .unwrap();
+        }
+        let evaluations: Vec<_> = keys(n[2]).map(|k| (k, k)).collect();
+        super::enqueue_archive_decision_retractions(&conn, &evaluations).unwrap();
+    }
+
+    /// #4551: one export reads and clears a bounded number of entries of each
+    /// retraction queue, although entries with nothing archived never use up
+    /// the row budget. Later exports finish the queues.
+    #[test]
+    fn an_export_handles_a_bounded_number_of_queued_retractions() {
+        let d = dir("bounded-retraction-entries");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        // Creates the archive, so the entries are looked up in it.
+        finish(&store);
+        let limit = super::TERMINAL_CAPTURE_HOLD_INSTANCES;
+        queue_retractions(&store, [2 * limit + 1; 3]);
+        for (key, left) in [(20, limit + 1), (21, 1), (22, 0)] {
+            super::LARGEST_ROWIDS_PAGE.with(|m| m.set(0));
+            store.export(&[&created(key)]).unwrap();
+            let read = super::LARGEST_ROWIDS_PAGE.with(std::cell::Cell::get);
+            assert!(read <= limit, "one export read {read} entries of a queue");
+            assert_eq!(queued_retractions(&store), [left; 3]);
+        }
+        assert_eq!(archived_parent(&store), 1, "unrelated history retracted");
+        assert_eq!(archived_vars(&store), VARS);
+    }
+
+    /// #4551: the correlation write-through runs only once a drain reports the
+    /// queues empty, so a limited drain must report whatever any one of them
+    /// still holds.
+    #[test]
+    fn a_limited_drain_reports_entries_left_in_any_queue() {
+        let d = dir("retraction-entries-left");
+        let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
+        store
+            .export(&completes(1).iter().collect::<Vec<_>>())
+            .unwrap();
+        let drain = || {
+            let conn = store.conn.lock().unwrap();
+            let archive = store.archive_path.as_deref();
+            super::drain_archive_retractions_up_to(&conn, archive, usize::MAX, 2).unwrap()
+        };
+        assert!(drain(), "empty queues");
+        for queue in 0..3 {
+            let mut n = [0; 3];
+            n[queue] = 5;
+            queue_retractions(&store, n);
+            for left in [3, 1, 0] {
+                assert_eq!(drain(), left == 0, "queue {queue}, {left} left");
+                n[queue] = left;
+                assert_eq!(queued_retractions(&store), n);
+            }
+        }
+    }
+
+    /// The number of `meta` rows whose key starts with `prefix`, readable or not.
+    fn stored_entries(store: &ReadStore, prefix: &str) -> usize {
+        let conn = store.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM meta WHERE substr(k, 1, length(?1)) = ?1",
+            [prefix],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap() as usize
+    }
+
+    /// #4551 review: a decision entry whose key names no evaluation costs an
+    /// export as much as any other, so it counts against the limit. The export
+    /// removes it, so it is not read again and the entries after it are reached.
+    #[test]
+    fn unreadable_queue_entries_count_against_the_limit_and_are_removed() {
+        let d = dir("unreadable-retraction-entries");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        finish(&store);
+        let prefix = super::ARCHIVE_DECISION_RETRACTION_PREFIX;
+        let limit = super::TERMINAL_CAPTURE_HOLD_INSTANCES;
+        // `!` sorts before every digit, so these come first.
+        for i in 0..2 * limit + 1 {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES (?1, 1)",
+                [format!("{prefix}!{i}")],
+            )
+            .unwrap();
+        }
+        queue_retractions(&store, [0, 0, 1]);
+        for (key, left) in [(20, limit + 2), (21, 2), (22, 0)] {
+            super::LARGEST_ROWIDS_PAGE.with(|m| m.set(0));
+            store.export(&[&created(key)]).unwrap();
+            let read = super::LARGEST_ROWIDS_PAGE.with(std::cell::Cell::get);
+            assert!(read <= limit, "one export read {read} entries of a queue");
+            assert_eq!(stored_entries(&store, prefix), left);
+        }
+    }
+
+    /// #4551 review: an entry is removed by the key it is stored under. One
+    /// written differently from how this binary writes it would otherwise stay
+    /// queued, and the drain would never report the queues empty.
+    #[test]
+    fn a_drain_removes_an_entry_by_its_stored_key() {
+        for (prefix, suffix) in [
+            (super::ARCHIVE_RETRACTION_PREFIX, "007"),
+            (super::ARCHIVE_PARENT_RETRACTION_PREFIX, "007"),
+            (super::ARCHIVE_DECISION_RETRACTION_PREFIX, "007:07"),
+        ] {
+            let store = ReadStore::open(None).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES (?1, 7)",
+                [format!("{prefix}{suffix}")],
+            )
+            .unwrap();
+            let empty =
+                super::drain_archive_retractions_up_to(&conn, None, usize::MAX, 64).unwrap();
+            drop(conn);
+            assert!(empty, "{prefix}");
+            assert_eq!(stored_entries(&store, prefix), 0, "{prefix}");
+        }
+    }
+
+    /// #4551: a page of a retraction queue is an index range, so it never
+    /// reads past its limit or through another queue.
+    #[test]
+    fn a_retraction_queue_page_is_an_index_seek() {
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", super::RETRACTION_QUEUE_PAGE_SQL);
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(["a", "b"], |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            plan[0].starts_with("SEARCH main.meta USING INDEX"),
+            "{plan:?}"
+        );
+    }
+
     /// The completion projects without copying; the copy runs in holds whose
     /// size is bounded by the row budget, whatever the history; a partial
     /// capture is never archived for the eviction gate (neither path).
@@ -50294,7 +50804,10 @@ mod terminal_capture_tests {
         assert_eq!(archived_state(&store), completed, "precondition: captured");
 
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            }])
             .unwrap();
         // A restart before the recapture drains the queued retraction.
         drop(store);
@@ -50336,7 +50849,10 @@ mod terminal_capture_tests {
         infer_completion(&store, 10);
         finish(&store);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            }])
             .unwrap();
         {
             let conn = store.conn.lock().unwrap();

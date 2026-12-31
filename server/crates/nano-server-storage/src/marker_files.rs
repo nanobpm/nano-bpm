@@ -35,9 +35,27 @@ pub fn atomic_staging_path(path: &Path) -> PathBuf {
     path.with_extension("tmp")
 }
 
+/// How far a [`write_atomic_with`] has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStage {
+    /// The staged file is written and synced; `path` is unchanged.
+    Staged,
+    /// `path` has the new bytes; its directory is not synced yet.
+    Renamed,
+}
+
 /// Writes `bytes` to `path` atomically: temp file, fsync, rename, fsync of
 /// the parent directory.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, bytes, |_| ())
+}
+
+/// [`write_atomic`]; `reached` runs at each [`WriteStage`].
+pub fn write_atomic_with(
+    path: &Path,
+    bytes: &[u8],
+    reached: impl Fn(WriteStage),
+) -> std::io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::other(format!("{} has no parent", path.display())))?;
@@ -46,10 +64,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        faults::check(path, faults::Op::SyncFile)?;
         crate::durable_fs::sync_file(&f)?;
     }
+    reached(WriteStage::Staged);
     step()?;
     std::fs::rename(&tmp, path)?;
+    reached(WriteStage::Renamed);
     #[cfg(any(test, feature = "test-hooks"))]
     faults::check(path, faults::Op::SyncAfterRename)?;
     sync_dir(dir)
@@ -99,9 +121,13 @@ fn step() -> std::io::Result<()> {
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod faults {
     use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{Receiver, Sender, channel};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Op {
+        /// [`super::write_atomic`]: the staged bytes cannot be synced, so
+        /// nothing is renamed.
+        SyncFile,
         /// [`super::write_atomic`]: the rename lands, the directory sync fails.
         SyncAfterRename,
         /// [`crate::basecopy_transfer::write_atomic_proven`] and its siblings: the
@@ -127,6 +153,59 @@ pub mod faults {
 
     pub fn clear(path: &Path) {
         armed().retain(|(p, _)| p != path);
+    }
+
+    struct Pause {
+        path: PathBuf,
+        op: Op,
+        reached: Sender<()>,
+        resume: Receiver<()>,
+    }
+
+    static PAUSES: std::sync::Mutex<Vec<Pause>> = std::sync::Mutex::new(Vec::new());
+
+    /// An operation that waits where it was told to ([`hold`]) until this is
+    /// dropped.
+    pub struct Held {
+        reached: Receiver<()>,
+        _resume: Sender<()>,
+    }
+
+    impl Held {
+        /// Whether the operation got there within `limit`.
+        pub fn reached(&self, limit: std::time::Duration) -> bool {
+            self.reached.recv_timeout(limit).is_ok()
+        }
+    }
+
+    /// Makes the next `op` on `path` wait, blocking its thread, until the
+    /// result is dropped. It then fails if [`arm`]ed, and continues otherwise.
+    pub fn hold(path: &Path, op: Op) -> Held {
+        let (reached_tx, reached) = channel();
+        let (_resume, resume) = channel();
+        PAUSES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Pause {
+                path: path.to_path_buf(),
+                op,
+                reached: reached_tx,
+                resume,
+            });
+        Held { reached, _resume }
+    }
+
+    fn wait_if_held(path: &Path, op: Op) {
+        let pause = {
+            let mut pauses = PAUSES.lock().unwrap_or_else(|e| e.into_inner());
+            let at = pauses.iter().position(|p| p.path == path && p.op == op);
+            at.map(|i| pauses.remove(i))
+        };
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            // Nothing is ever sent: this returns once `Held` is dropped.
+            let _ = pause.resume.recv();
+        }
     }
 
     thread_local! {
@@ -157,6 +236,7 @@ pub mod faults {
     }
 
     pub(crate) fn check(path: &Path, op: Op) -> std::io::Result<()> {
+        wait_if_held(path, op);
         if armed().iter().any(|(p, o)| p == path && *o == op) {
             return Err(std::io::Error::other(format!(
                 "injected {op:?} fault on {}",

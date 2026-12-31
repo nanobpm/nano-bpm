@@ -135,6 +135,7 @@ impl Engine {
             event_subprocess_enclosing_compensation: true,
             listener_job_error_rejection: true,
             adhoc_cancelled_end_listeners: true,
+            element_lifecycle_instants: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
@@ -154,6 +155,9 @@ impl Engine {
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             drain_watch: Default::default(),
+            scope_plans: Default::default(),
+            #[cfg(test)]
+            scope_plans_disabled: false,
             raft_applied: None,
         }
     }
@@ -277,6 +281,7 @@ impl Engine {
         // Arbitrary direct mutation: the spill index cannot attribute it.
         self.spill_index.invalidate();
         self.drain_watch.forget_counts();
+        self.forget_scope_plans();
         &mut self.state
     }
 
@@ -471,6 +476,15 @@ impl Engine {
     /// activation latch.
     pub fn set_adhoc_cancelled_end_listeners(&mut self, enabled: bool) {
         self.adhoc_cancelled_end_listeners = enabled;
+    }
+
+    /// Sets whether element lifecycle records carry their instant (#4906)
+    /// without the partition having activated
+    /// [`super::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so every replica switches on the
+    /// activation latch.
+    pub fn set_element_lifecycle_instants(&mut self, enabled: bool) {
+        self.element_lifecycle_instants = enabled;
     }
 
     /// Sets whether a byte-bounded broadcast may stage an oversized signal
@@ -1468,6 +1482,7 @@ impl Engine {
             event_subprocess_enclosing_compensation: true,
             listener_job_error_rejection: true,
             adhoc_cancelled_end_listeners: true,
+            element_lifecycle_instants: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
@@ -1487,6 +1502,9 @@ impl Engine {
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             drain_watch: Default::default(),
+            scope_plans: Default::default(),
+            #[cfg(test)]
+            scope_plans_disabled: false,
             raft_applied,
         }
     }

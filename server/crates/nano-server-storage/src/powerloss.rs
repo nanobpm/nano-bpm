@@ -6,17 +6,22 @@
 //! as of the directory's last fsync. A [`Recorder`] watches one directory tree
 //! and tracks exactly that, from two sources: our own barriers
 //! ([`crate::durable_fs::sync_file`]) and SQLite's, through a VFS that forwards
-//! to the default one ([`store_uri`]). A rename must stay within one directory:
-//! one across directories is seen as an unrelated creation and removal.
+//! to the default one ([`store_uri`] for one store,
+//! [`Recorder::start_with_stores`] for all of them). A rename must stay within
+//! one directory: one across directories is seen as an unrelated creation and
+//! removal.
 //!
 //! Around every barrier, and at each [`step`], it captures the disks a power
 //! loss at that moment could leave ([`Loss`]). A test boots each of them.
 //!
 //! A barrier the recorder does not see makes its model lose MORE than a real
 //! disk would, so a missing hook shows up as a failing test, never as a
-//! falsely passing one. The reverse, a sync the model assumes and SQLite does
-//! not make, could hide a defect: `sqlite_makes_the_syncs_the_model_records`
-//! compares the model with the syncs the bundled SQLite really makes.
+//! falsely passing one. [`Recorder::ignore_syncs`] uses that to prove that a
+//! test needs a barrier: it must fail without it.
+//!
+//! The reverse, a sync the model assumes and SQLite does not make, could hide a
+//! defect: `sqlite_makes_the_syncs_the_model_records` compares the model with
+//! the syncs the bundled SQLite really makes.
 //!
 //! # What the model assumes
 //!
@@ -118,6 +123,10 @@ struct Disk {
     syncs: Vec<(u64, PathBuf)>,
     /// Whether syncing the directory fails.
     broken: bool,
+    /// Whether the syncs of the SQLite files below the root are also made.
+    real_syncs: bool,
+    /// The paths below the root whose syncs are not recorded.
+    ignored: Option<fn(&str) -> bool>,
 }
 
 impl Disk {
@@ -177,8 +186,11 @@ impl Disk {
     fn synced(&mut self, ino: u64) {
         let (tree, paths) = self.listing();
         if let Some(path) = paths.get(&ino) {
-            let name = path.strip_prefix(&self.root).unwrap();
-            self.syncs.push((ino, name.to_owned()));
+            let below = path.strip_prefix(&self.root).unwrap();
+            if self.ignored.is_some_and(|f| f(&below.to_string_lossy())) {
+                return;
+            }
+            self.syncs.push((ino, below.to_owned()));
             self.capture();
             self.sync_node(&tree, path, ino);
             self.capture();
@@ -290,6 +302,10 @@ impl Recorder {
     /// Starts watching `dir`, creating it if needed. What it already holds
     /// counts as synced.
     pub fn start(dir: &Path) -> Self {
+        nanobpmn_read_model::dir_sync::watch(nanobpmn_read_model::dir_sync::Watch {
+            before: check_sync,
+            synced,
+        });
         fs::create_dir_all(dir).unwrap();
         let root = dir.canonicalize().unwrap();
         let mut disk = Disk {
@@ -302,6 +318,8 @@ impl Recorder {
             images: Vec::new(),
             syncs: Vec::new(),
             broken: false,
+            real_syncs: false,
+            ignored: None,
         };
         let (tree, paths) = disk.listing();
         for (ino, path) in &paths {
@@ -309,6 +327,34 @@ impl Recorder {
         }
         disks().push(disk);
         Self { root }
+    }
+
+    /// [`Self::start`], recording the syncs of every SQLite file opened from now
+    /// on, for code that opens its stores itself. The recording VFS stays the
+    /// default one of this process, but leaves out real syncs only below the
+    /// directory of an active recorder.
+    pub fn start_with_stores(dir: &Path) -> Self {
+        let vfs = register_vfs();
+        // SAFETY: a registered VFS, which is never freed; registering it again
+        // only makes it the default.
+        assert_eq!(unsafe { ffi::sqlite3_vfs_register(vfs, 1) }, ffi::SQLITE_OK);
+        Self::start(dir)
+    }
+
+    /// Records no sync of a path (below the directory, empty for itself) that
+    /// `ignored` names, as if the code had left it out.
+    pub fn ignore_syncs(&self, ignored: fn(&str) -> bool) {
+        let mut disks = disks();
+        let disk = disks.iter_mut().find(|d| d.root == self.root).unwrap();
+        disk.ignored = Some(ignored);
+    }
+
+    /// Also makes every later sync of a SQLite file below the directory, for a
+    /// test that compares them with the recorded ones.
+    pub fn make_real_syncs(&self) {
+        let mut disks = disks();
+        let disk = disks.iter_mut().find(|d| d.root == self.root).unwrap();
+        disk.real_syncs = true;
     }
 
     /// Makes every later sync of the directory fail, or succeed again.
@@ -348,7 +394,7 @@ impl Drop for Recorder {
 }
 
 /// Fails when `file` is a watched directory whose syncs a test broke.
-pub fn check_sync(file: &File) -> std::io::Result<()> {
+fn check_sync(file: &File) -> std::io::Result<()> {
     let disks = disks();
     if disks.iter().any(|d| d.broken) {
         let ino = file.metadata()?.ino();
@@ -360,7 +406,7 @@ pub fn check_sync(file: &File) -> std::io::Result<()> {
 }
 
 /// Records that `file`, or the directory it is a handle of, was synced.
-pub fn synced(file: &File) {
+fn synced(file: &File) {
     let mut disks = disks();
     if disks.is_empty() {
         return;
@@ -408,9 +454,9 @@ fn default_vfs() -> *mut ffi::sqlite3_vfs {
     *DEFAULT.get_or_init(find) as *mut ffi::sqlite3_vfs
 }
 
-fn register_vfs() {
-    static REGISTERED: OnceLock<()> = OnceLock::new();
-    REGISTERED.get_or_init(|| {
+fn register_vfs() -> *mut ffi::sqlite3_vfs {
+    static REGISTERED: OnceLock<usize> = OnceLock::new();
+    let vfs = *REGISTERED.get_or_init(|| {
         // SAFETY: the copy keeps every callback and the private data of the
         // default VFS, so those callbacks behave the same through it; it is
         // leaked, as SQLite keeps the pointer.
@@ -423,8 +469,10 @@ fn register_vfs() {
             vfs.xDelete = Some(vfs_delete);
             let vfs = Box::into_raw(Box::new(vfs));
             assert_eq!(ffi::sqlite3_vfs_register(vfs, 0), ffi::SQLITE_OK);
+            vfs as usize
         }
     });
+    vfs as *mut ffi::sqlite3_vfs
 }
 
 unsafe extern "C" fn vfs_open(
@@ -451,20 +499,32 @@ unsafe extern "C" fn vfs_open(
     }
 }
 
+/// Records the sync. Below the directory of an active recorder it does not do
+/// it: what survives a loss there is up to the model.
 unsafe extern "C" fn file_sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
     let (real, path, with_dir) = open_files().get(&(file as usize)).cloned().unwrap();
-    // SAFETY: the default VFS's own sync, on the file it opened.
-    let rc = unsafe { real(file, flags) };
-    if rc == ffi::SQLITE_OK {
-        synced_path(&path);
-        if with_dir {
-            synced_path(path.parent().unwrap());
-            if let Some(open) = open_files().get_mut(&(file as usize)) {
-                open.2 = false;
-            }
+    if needs_real_sync(&path) {
+        // SAFETY: the default VFS's own sync, on the file it opened.
+        let rc = unsafe { real(file, flags) };
+        if rc != ffi::SQLITE_OK {
+            return rc;
         }
     }
-    rc
+    synced_path(&path);
+    if with_dir {
+        synced_path(path.parent().unwrap());
+        if let Some(open) = open_files().get_mut(&(file as usize)) {
+            open.2 = false;
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+/// Whether SQLite must really sync `path`: a power loss is modelled only below
+/// the directory of an active [`Recorder`], every other file is on a real disk.
+fn needs_real_sync(path: &Path) -> bool {
+    let modelled = |d: &Disk| path.starts_with(&d.root) && !d.real_syncs;
+    !disks().iter().any(modelled)
 }
 
 unsafe extern "C" fn vfs_delete(
@@ -490,8 +550,14 @@ unsafe fn path_of(name: *const c_char) -> PathBuf {
 
 /// [`synced`], by path. Opens no handle: closing one would drop SQLite's locks.
 fn synced_path(path: &Path) {
-    let ino = fs::metadata(path).unwrap().ino();
-    disks().iter_mut().for_each(|d| d.synced(ino));
+    let mut disks = disks();
+    if disks.is_empty() {
+        return;
+    }
+    // A file deleted while it is open has no name to survive under.
+    let Ok(meta) = fs::metadata(path) else { return };
+    let ino = meta.ino();
+    disks.iter_mut().for_each(|d| d.synced(ino));
 }
 
 /// Observes the syncs this process really makes. SQLite calls `fsync` directly,
@@ -719,6 +785,7 @@ mod tests {
 
         let dir = temp_dir("native");
         let recorder = Recorder::start(&dir);
+        recorder.make_real_syncs();
         let db = rusqlite::Connection::open(store_uri(&dir.join("db"))).unwrap();
         let check = |sql: &str, expected: &[&str]| {
             let native = native_syncs::observe(|| db.execute_batch(sql).unwrap());
@@ -750,5 +817,49 @@ mod tests {
         drop(db);
         drop(recorder);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The recording VFS is the default of the whole process, so a store that
+    /// no recorder watches must still reach the disk through it (#4960).
+    #[test]
+    fn only_a_store_below_an_active_recorder_skips_its_real_syncs() {
+        let dir = temp_dir("scope");
+        // A sibling whose name starts like the watched directory's.
+        let other = temp_dir("scope").with_extension("other");
+        let _ = fs::remove_dir_all(&other);
+        fs::create_dir_all(&other).unwrap();
+        let recorder = Recorder::start_with_stores(&dir);
+        let open = |dir: &Path| {
+            let db = rusqlite::Connection::open(dir.join("db")).unwrap();
+            db.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE t (x)",
+            )
+            .unwrap();
+            db
+        };
+        let (inside, outside) = (open(&dir), open(&other));
+        recorder.take_syncs();
+        let insert = |db: &rusqlite::Connection| {
+            native_syncs::observe(|| db.execute_batch("INSERT INTO t VALUES (1)").unwrap())
+        };
+        let wal = |dir: &Path| fs::metadata(dir.join("db-wal")).unwrap().ino();
+
+        assert_eq!(insert(&outside), [wal(&other)], "outside the directory");
+        assert!(
+            recorder.take_syncs().is_empty(),
+            "syncs of another directory"
+        );
+
+        assert!(insert(&inside).is_empty(), "a recorded store");
+        let recorded = [(wal(&dir), PathBuf::from("db-wal"))];
+        assert_eq!(recorder.take_syncs(), recorded);
+
+        drop(recorder);
+        // SQLite still owes the directory sync of the WAL it created.
+        let owed = [wal(&dir), fs::metadata(&dir).unwrap().ino()];
+        assert_eq!(insert(&inside), owed, "after the recorder");
+        drop((inside, outside));
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&other).unwrap();
     }
 }

@@ -3038,13 +3038,7 @@ async fn handle_client_frame_body(
             let server = server.clone();
             let conn = conn.clone();
             nano_server_raft::caller::spawn(async move {
-                let crate::KeyedApply {
-                    events,
-                    applied,
-                    failed: local_failed,
-                    rejected,
-                    late,
-                } = server
+                let out = server
                     .broadcast_signal_local(
                         signal_name.clone(),
                         to_engine_vars(variables.clone()),
@@ -3053,38 +3047,30 @@ async fn handle_client_frame_body(
                         signal_key,
                     )
                     .await;
-                let signal_key = signal_key.or_else(|| crate::signal_key_of(&events));
+                let signal_key = signal_key.or_else(|| out.events.find(crate::signal_key_of));
                 // Correlation may have advanced a token onto a service task.
                 server.signal_jobs_available();
-                if !late.is_empty() {
-                    server.continue_peer_signal_broadcast(
-                        signal_name,
-                        variables,
-                        operation_reference,
-                        signal_key,
-                        !applied.is_empty(),
-                        late,
-                    );
-                }
                 conn.send(ServerFrame::CommandResult {
                     corr,
                     // A failed local apply is ambiguous: never a 200 (see
                     // `publish_peer_reply_status`); a definite rejection
                     // answers its own 4xx (#2609).
                     status: crate::signal_peer_reply_status(
-                        !local_failed.is_empty(),
-                        rejected.as_ref().map(|(status, _)| *status),
+                        !out.failed.is_empty(),
+                        out.rejected.as_ref().map(|(status, _)| *status),
                     ),
-                    body: Some(serde_json::json!({
-                        "signalKey": signal_key
-                            .filter(|_| !applied.is_empty())
-                            .map(|k| k.to_string()),
-                        "appliedPartitions": applied,
-                        // Itemised so the originator marks only these indeterminate.
-                        "failedPartitions": local_failed,
-                        (crate::SIGNAL_REJECTION_FIELD): rejected.map(|(_, detail)| detail),
-                    })),
+                    body: Some(crate::signal_broadcast::peer_reply_body(signal_key, &out)),
                 });
+                // As the reply promised (`PEER_OWNS_FAILED_FIELD`).
+                if !out.failed.is_empty() {
+                    server.continue_peer_signal_broadcast(
+                        signal_name,
+                        variables,
+                        operation_reference,
+                        signal_key,
+                        out,
+                    );
+                }
             });
         }
         ClientFrame::CancelInstance {

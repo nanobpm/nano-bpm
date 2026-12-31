@@ -1,5 +1,9 @@
 use super::*;
 use crate::mark_origin::MarkOrigin;
+use crate::rest::{
+    EXPORTING_REVISION_REMINT_ATTEMPTS, exporting_fanout_remints, next_exporting_revision,
+    parse_host_port, parse_stale_exporting_revision, unix_millis_now,
+};
 
 mod await_completion_rf3;
 #[cfg(feature = "console")]
@@ -19724,6 +19728,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION,
             nano_falcon_protocol::cluster_join::FEATURE_LISTENER_JOB_ERROR_REJECTION,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CANCELLED_END_LISTENERS,
+            nano_falcon_protocol::cluster_join::FEATURE_ELEMENT_LIFECYCLE_INSTANTS,
         ])
     );
     assert!(
@@ -24849,19 +24854,7 @@ async fn leadership_handoff_transfers_a_partition_back_to_the_returning_owner() 
         Some((2, 0)),
         "the incumbent advanced its fence to (2, owner)"
     );
-    let mut owner_fence = None;
-    for _ in 0..200 {
-        owner_fence = node0.promotion_epoch.lock().unwrap().get(&0).copied();
-        if owner_fence == Some((2, 0)) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        owner_fence,
-        Some((2, 0)),
-        "the owner adopted the (2, owner) fence from the hand-off completion"
-    );
+    assert_owner_adopts_fence(&node0, (2, 0)).await;
 
     for node in [&node0, &node1, &node2] {
         for p in 0..3u64 {
@@ -24904,6 +24897,26 @@ async fn boot_handoff_incumbent() -> (
         .expect("node 0 has an address")
         .to_string();
     (node0, node1, node2, handles, owner_addr)
+}
+
+/// Waits for `owner` to adopt `fence` for partition 0. The fence arrives in the
+/// incumbent's hand-off completion, a separate message from the replicated
+/// membership: the owner can win its election first, so leading does not imply
+/// the fence.
+async fn assert_owner_adopts_fence(owner: &ServerImpl, fence: (u64, u64)) {
+    let mut seen = None;
+    for _ in 0..200 {
+        seen = owner.promotion_epoch.lock().unwrap().get(&0).copied();
+        if seen == Some(fence) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        seen,
+        Some(fence),
+        "the owner adopts the fence from the hand-off completion"
+    );
 }
 
 async fn assert_handoff_withheld_and_shutdown(
@@ -24982,11 +24995,7 @@ async fn handoff_steps_past_a_lineage_the_requester_already_formed() {
         Some((3, 0)),
         "the incumbent fences the hand-off above the owner's formed epoch"
     );
-    assert_eq!(
-        node0.promotion_epoch.lock().unwrap().get(&0).copied(),
-        Some((3, 0)),
-        "the owner adopts the higher hand-off epoch"
-    );
+    assert_owner_adopts_fence(&node0, (3, 0)).await;
     for node in [&node0, &node1, &node2] {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {
@@ -28711,7 +28720,7 @@ async fn status_probes_remote_replicas_when_local_group_is_leaderless() {
 /// `current_leader = Some(me)` while the others elect a healthy replacement.
 #[test]
 fn status_probe_targets_include_other_replicas_beside_known_leader() {
-    use crate::status_probe_targets as t;
+    use crate::rest::status_probe_targets as t;
     assert_eq!(t(Some(0), &[0, 1, 2], 0), vec![0, 1, 2], "minority leader");
     assert_eq!(t(Some(1), &[0, 1, 2], 0), vec![1, 2], "follower");
     assert_eq!(t(None, &[0, 1, 2], 0), vec![1, 2], "leaderless local group");
@@ -28723,7 +28732,7 @@ fn status_probe_targets_include_other_replicas_beside_known_leader() {
 /// and a leader without a quorum never counts as healthy.
 #[test]
 fn status_decision_fails_closed_on_leaderless_raft() {
-    use crate::{PartitionLeaderHealth as H, cluster_status_up_decision as up};
+    use crate::rest::{PartitionLeaderHealth as H, cluster_status_up_decision as up};
     assert!(up(&[H::NotHosted], false));
     assert!(!up(&[], false));
     assert!(
@@ -28998,11 +29007,11 @@ async fn status_probe_race_returns_at_first_confirmation() {
     let confirmed = std::future::ready((2, true)).boxed();
     let got = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        crate::first_confirmed_probe([unconfirmed, hang, confirmed]),
+        crate::rest::first_confirmed_probe([unconfirmed, hang, confirmed]),
     )
     .await;
     assert_eq!(got, Ok(Some(2)), "UP without waiting on the hung probe");
-    let none = crate::first_confirmed_probe([
+    let none = crate::rest::first_confirmed_probe([
         std::future::ready((0, false)).boxed(),
         std::future::ready((1, false)).boxed(),
     ])

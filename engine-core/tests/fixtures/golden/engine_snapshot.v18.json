@@ -736,6 +736,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000024,
+        "element_started_at": {
+          "103": 1700000000024
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [
@@ -773,6 +776,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000025,
+        "element_started_at": {
+          "107": 1700000000025
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -841,6 +847,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000027,
+        "element_started_at": {
+          "112": 1700000000027
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -947,6 +956,10 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000025,
+        "element_started_at": {
+          "132": 1700000000025,
+          "135": 1700000000026
+        },
         "esp_held_payloads": {
           "135": {
             "payload": {
@@ -997,6 +1010,10 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000029,
+        "element_started_at": {
+          "144": 1700000000029,
+          "147": 1700000000029
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "gateway_subscriptions": {
@@ -1049,6 +1066,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000031,
+        "element_started_at": {
+          "154": 1700000000031
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "gateway_triggers": {
@@ -1101,6 +1121,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000004,
+        "element_started_at": {
+          "18": 1700000000004
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -1140,6 +1163,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000034,
+        "element_started_at": {
+          "165": 1700000000034
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -1217,6 +1243,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000010,
+        "element_started_at": {
+          "33": 1700000000010
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -1291,6 +1320,10 @@
           }
         },
         "created_at": 1700000000011,
+        "element_started_at": {
+          "40": 1700000000011,
+          "42": 1700000000011
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -1353,6 +1386,10 @@
           }
         },
         "created_at": 1700000000013,
+        "element_started_at": {
+          "52": 1700000000013,
+          "54": 1700000000013
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -1460,6 +1497,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000013,
+        "element_started_at": {
+          "81": 1700000000013
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [
@@ -1501,6 +1541,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000015,
+        "element_started_at": {
+          "87": 1700000000015
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [
@@ -1538,6 +1581,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000018,
+        "element_started_at": {
+          "92": 1700000000018
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [],
@@ -1591,6 +1637,9 @@
         "compensable": [],
         "compensation_waits": {},
         "created_at": 1700000000022,
+        "element_started_at": {
+          "98": 1700000000022
+        },
         "esp_held_payloads": {},
         "gateway_routes": {},
         "incidents": [

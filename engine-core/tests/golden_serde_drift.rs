@@ -1785,6 +1785,7 @@ fn build_event_witnesses() -> Vec<Event> {
             element_id: "m1".to_string(),
             scope: 0,
             race: Some(2),
+            started_at: 0,
         },
         Event::EventGatewaySubscriptionsOpened {
             instance_key: 1,

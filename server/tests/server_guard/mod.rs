@@ -27,6 +27,7 @@ non-#[test] code under tests/"
 )]
 
 use std::process::{Child, ExitStatus};
+use std::sync::Mutex;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
@@ -38,12 +39,16 @@ const GROUP_GONE_DEADLINE: Duration = Duration::from_secs(10);
 /// A server child spawned by `common::server_command()` (its own process-group
 /// leader). Killed with its group, reaped, and checked gone on drop.
 pub struct ServerGuard {
-    child: Child,
+    /// Locked only where asking for the exit status needs `&mut` (not on Unix),
+    /// so that [`exited`](Self::exited) takes `&self`.
+    child: Mutex<Child>,
 }
 
 impl ServerGuard {
     pub fn new(child: Child) -> Self {
-        Self { child }
+        Self {
+            child: Mutex::new(child),
+        }
     }
 
     /// The exit status if the server has exited, WITHOUT reaping it, so its pid
@@ -52,14 +57,14 @@ impl ServerGuard {
         dead_code,
         reason = "used by only some of the harnesses including this module"
     )]
-    pub fn exited(&mut self) -> Option<ExitStatus> {
+    pub fn exited(&self) -> Option<ExitStatus> {
         #[cfg(unix)]
         {
-            peek_exit(self.child.id()).unwrap_or_else(|e| panic!("waitid: {e}"))
+            peek_exit(self.id()).unwrap_or_else(|e| panic!("waitid: {e}"))
         }
         #[cfg(not(unix))]
         {
-            self.child.try_wait().unwrap()
+            self.lock().try_wait().unwrap()
         }
     }
 
@@ -69,7 +74,11 @@ impl ServerGuard {
         reason = "used by only some of the harnesses including this module"
     )]
     pub fn id(&self) -> u32 {
-        self.child.id()
+        self.lock().id()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Child> {
+        self.child.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The child, e.g. to take its piped stdout/stderr.
@@ -78,7 +87,7 @@ impl ServerGuard {
         reason = "used by only some of the harnesses including this module"
     )]
     pub fn child_mut(&mut self) -> &mut Child {
-        &mut self.child
+        self.child.get_mut().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -155,7 +164,7 @@ fn kill_until_ended(pid: u32, limit: Duration, mut kill: impl FnMut()) -> bool {
 impl Drop for ServerGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
-        let pid = self.child.id();
+        let pid = self.id();
         #[cfg(unix)]
         {
             // SAFETY: the server is a process-group leader (`process_group(0)`)
@@ -176,8 +185,8 @@ impl Drop for ServerGuard {
             }
         }
         #[cfg(not(unix))]
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child_mut().kill();
+        let _ = self.child_mut().wait();
         #[cfg(unix)]
         {
             let deadline = Instant::now() + GROUP_GONE_DEADLINE;

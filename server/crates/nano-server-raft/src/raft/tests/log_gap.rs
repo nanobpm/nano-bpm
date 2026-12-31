@@ -51,6 +51,14 @@ pub(super) async fn boot_member(dir: &Path) -> anyhow::Result<RaftPartition> {
     RaftPartition::bootstrap_member(0, 0, engine(), transport, Some(dir.into())).await
 }
 
+/// Boots a member whose leader the test plays by hand. It starts no election:
+/// one that raised its term during a delay would reject the next request.
+pub(super) async fn boot_follower(dir: &Path) -> anyhow::Result<RaftPartition> {
+    let member = boot_member(dir).await?;
+    member.raft.runtime_config().elect(false);
+    Ok(member)
+}
+
 /// Waits until the member's core reports the state it booted with.
 pub(super) async fn assert_boot_state(member: &RaftPartition, applied: u64, purged: Option<u64>) {
     let booted = || {
@@ -192,7 +200,7 @@ async fn entries_above_an_unpublished_install_never_reach_the_disk() {
 
     let dir = unique_log_dir("4497-gap-install");
     write_log(&dir, &[0, 1, 2], 2).await;
-    let member = Arc::new(boot_member(&dir).await.expect("boot"));
+    let member = Arc::new(boot_follower(&dir).await.expect("boot"));
     let barrier = InstallBarrier::new();
     member.arm_install_barrier_for_test(barrier.clone());
 

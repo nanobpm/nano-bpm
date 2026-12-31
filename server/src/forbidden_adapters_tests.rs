@@ -11,6 +11,7 @@ use nanobpmn_engine_core::identity::IdentityCommand;
 use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
 
 use super::*;
+use crate::rest::cluster_variable_internal;
 
 const BPMN: &str = r#"
   <bpmn:definitions

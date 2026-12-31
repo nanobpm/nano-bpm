@@ -10,6 +10,11 @@
 //!
 //! A killed process loses nothing it wrote. What a power loss would leave is
 //! tested in [`power_loss`].
+//!
+//! The `cross_release_*` tests (#4568) run the source on an older build: the
+//! published binary of a release (#5033), or a source build while no release
+//! qualifies. They are ignored unless `scripts/upgrade-harness.sh go-live-run`
+//! provides it (`upgrade-harness.yml`, nightly and on merge batches).
 
 #![cfg(unix)]
 #![allow(
@@ -33,22 +38,29 @@ mod standby_write_pause;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::os::unix::process::CommandExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use bounded_command::{COMMAND_BUDGET, run_within};
+use bounded_command::{COMMAND_BUDGET, run_watched, run_within};
 use nano_server_net::cluster_tls::{AutoTls, upgrade_plaintext_url};
 use nano_server_net::secret::CLUSTER_SECRET_HEADER;
 use nano_server_storage::handover::{self, Record};
 use nano_server_storage::{basecopy_transfer, seglog};
-use nanobpmn_engine_core::Event;
+use nanobpmn_engine_core::{Engine, Event, JobState, ProcessInstanceState, State};
 use server_guard::ServerGuard;
 
 const BUDGET: Duration = Duration::from_secs(60);
 const SECRET: &str = "go-live-e2e-secret-0123456789abcdef";
+/// How much one search or activation asks for. Small, so that a go-live under
+/// load needs many: no request then limits how much load a test may take.
+const PAGE: usize = 100;
 const LEADER: &str = "http://new.example.com";
 /// How long a drained source waits for its fence before it serves again, and
 /// a standby for the drain.
@@ -64,12 +76,22 @@ struct Pair {
     root: PathBuf,
     /// The source's internal listener, fixed so a restart is found again.
     internal: u16,
+    /// The source's public listener, fixed for its clients: while a source
+    /// restarts they reach nothing, and never another test's server.
+    public: u16,
+    /// The binary that runs the source, `None` for this build. The standby is
+    /// always this build.
+    source_bin: Option<PathBuf>,
     /// Set for every server and command of this pair.
     env: Vec<(String, String)>,
 }
 
 impl Pair {
     fn new(tag: &str) -> Self {
+        Self::with_source(tag, None)
+    }
+
+    fn with_source(tag: &str, source_bin: Option<PathBuf>) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "nanobpmn-go-live-{tag}-{}-{}",
@@ -77,33 +99,52 @@ impl Pair {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(root.join("source")).unwrap();
-        let [internal] = ports::reserve_ports::<1>();
+        let [internal, public] = ports::reserve_ports::<2>();
         Self {
             root,
             internal,
+            public,
+            source_bin,
             env: Vec::new(),
         }
     }
 
-    /// A pair whose source is written to throughout the go-live. A busy source
-    /// can outrun the standby on a slow machine, so [`Pair::go_live_under_load`]
-    /// lets no lag delay the drain. The paused source then waits for the whole
-    /// backlog, and may not give up after its default 30 s.
-    fn under_load(tag: &str) -> Self {
-        let mut pair = Self::new(tag);
+    /// A pair whose source is written to throughout the go-live. No lag delays
+    /// the drain of [`Pair::go_live_under_load`], so the paused source may not
+    /// give up on a slow machine after its default 30 s.
+    fn under_load(tag: &str, source_bin: Option<PathBuf>) -> Self {
+        let mut pair = Self::with_source(tag, source_bin);
         pair.env = vec![(DRAIN_TIMEOUT.into(), "600000".into())];
         pair
     }
 
-    /// The go-live of a pair [`Pair::under_load`].
-    fn go_live_under_load(&self) -> Command {
+    /// Runs the go-live of a pair [`Pair::under_load`] while clients write at
+    /// `pace`. Writers that do not wait for the standby outrun it on a slow
+    /// machine: each round then takes longer than the one before, and the
+    /// go-live may never end (#4755). With 8 busy loops on 2 CPUs a whole test
+    /// with a paced go-live took up to 83 s, so [`COMMAND_BUDGET`] is enough;
+    /// after it the command is killed and the test fails with its output.
+    fn go_live_under_load(&self, pace: &Pace, env: &[(&str, &str)]) -> (i32, String, String) {
+        pace.limit();
+        let done = run_watched(self.unpaced_go_live(env), COMMAND_BUDGET, |line| {
+            if line.starts_with(ROUND) {
+                pace.round();
+            }
+        });
+        pace.lift();
+        done
+    }
+
+    /// The command of [`Pair::go_live_under_load`]. Only a rehearsal, which
+    /// measures an unpaced load, runs it directly.
+    fn unpaced_go_live(&self, env: &[(&str, &str)]) -> Command {
         assert!(
             self.shared_env().any(|(k, _)| k == DRAIN_TIMEOUT),
             "an unbounded lag needs a source that waits for it: use Pair::under_load"
         );
         let mut args = vec!["--new-leader", LEADER, "--ready-ms", "50"];
         args.extend(["--max-lag-events", "100000000"]);
-        self.command("go-live", &args, &[])
+        self.command("go-live", &args, env)
     }
 
     fn source_dir(&self) -> PathBuf {
@@ -120,29 +161,23 @@ impl Pair {
 
     /// Serves `dir` at the source's address.
     fn source_on(&self, dir: &Path, env: &[(&str, &str)]) -> Node {
-        self.source_with(&common::server_bin(), dir, env)
-    }
-
-    /// [`Pair::source_on`] run by the server binary `bin`.
-    fn source_with(&self, bin: &Path, dir: &Path, env: &[(&str, &str)]) -> Node {
-        self.source_within(bin, dir, env, BUDGET)
-    }
-
-    /// [`Pair::source_with`] that may take `budget` to start.
-    fn source_within(
-        &self,
-        bin: &Path,
-        dir: &Path,
-        env: &[(&str, &str)],
-        budget: Duration,
-    ) -> Node {
-        self.with_source_env(env, |all| Node::boot_with(bin, dir, all, budget))
+        self.try_source_on(dir, env)
+            .unwrap_or_else(|why| panic!("{why}"))
     }
 
     fn try_source_on(&self, dir: &Path, env: &[(&str, &str)]) -> Result<Node, String> {
-        self.with_source_env(env, |all| {
-            Node::try_boot(&common::server_bin(), dir, all, BUDGET)
-        })
+        self.try_source_within(dir, env, BUDGET)
+    }
+
+    /// [`Pair::try_source_on`] that may take `budget` to start.
+    fn try_source_within(
+        &self,
+        dir: &Path,
+        env: &[(&str, &str)],
+        budget: Duration,
+    ) -> Result<Node, String> {
+        let bin = self.source_bin.as_deref();
+        self.with_source_env(env, |all| Node::try_boot(bin, dir, all, budget))
     }
 
     /// Calls `run` with the settings of a source, and `env`.
@@ -152,8 +187,10 @@ impl Pair {
         run: impl FnOnce(&[(&str, &str)]) -> T,
     ) -> T {
         let internal = format!("127.0.0.1:{}", self.internal);
+        let public = self.public.to_string();
         let outbox = self.root.join("outbox");
         let mut all = vec![
+            ("PORT", public.as_str()),
             ("NANOBPMN_STANDBY_SOURCE", "1"),
             ("NANOBPMN_STANDBY_OUTBOX", outbox.to_str().unwrap()),
             ("NANOBPMN_INTERNAL_ADDR", internal.as_str()),
@@ -168,7 +205,7 @@ impl Pair {
     }
 
     fn command(&self, sub: &str, extra: &[&str], env: &[(&str, &str)]) -> Command {
-        let mut command = Command::new(common::server_bin());
+        let mut command = common::server_command();
         command
             .args(["standby", sub, "--source"])
             .arg(format!("http://127.0.0.1:{}", self.internal))
@@ -178,13 +215,17 @@ impl Pair {
             .env("NANOBPMN_CLUSTER_SECRET", SECRET)
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
             .envs(self.shared_env())
-            .envs(env.iter().copied())
-            .stdin(Stdio::null());
+            .envs(env.iter().copied());
         command
     }
 
     fn attach(&self) {
-        let (code, _, err) = run(self.command("attach", &[], &[]));
+        self.attach_within(COMMAND_BUDGET);
+    }
+
+    /// [`Pair::attach`] that may take `budget`: it copies the whole source.
+    fn attach_within(&self, budget: Duration) {
+        let (code, _, err) = run_within(self.command("attach", &[], &[]), budget);
         assert_eq!(code, 0, "attach: {err}");
     }
 
@@ -193,13 +234,28 @@ impl Pair {
         run(self.command("go-live", &args, env))
     }
 
+    /// Starts a go-live that the test does not wait for at once.
+    fn start_go_live(&self, env: &[(&str, &str)]) -> ServerGuard {
+        let args = ["--new-leader", LEADER, "--ready-ms", "50"];
+        let mut command = self.command("go-live", &args, env);
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        ServerGuard::new(command.spawn().expect("start a go-live"))
+    }
+
     fn proof(&self) -> PathBuf {
         self.root.join("release.json")
     }
 
-    /// Runs one half of a rollback on `dir`.
+    /// Runs one half of a rollback on `dir`, each with its own side's binary.
     fn rollback(&self, sub: &str, dir: &Path, env: &[(&str, &str)]) -> (i32, String, String) {
-        let mut command = Command::new(common::server_bin());
+        run(self.rollback_command(sub, dir, env))
+    }
+
+    fn rollback_command(&self, sub: &str, dir: &Path, env: &[(&str, &str)]) -> Command {
+        let mut command = match &self.source_bin {
+            Some(bin) if sub == "rollback-resume" => common::server_command_for(bin),
+            _ => common::server_command(),
+        };
         command
             .args(["standby", sub, "--data-dir"])
             .arg(dir)
@@ -208,7 +264,7 @@ impl Pair {
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
             .envs(self.shared_env())
             .envs(env.iter().copied());
-        run(command)
+        command
     }
 
     fn record(&self, dir: &Path) -> Option<Record> {
@@ -235,12 +291,6 @@ impl Drop for Pair {
 /// printed (#4895).
 fn run(command: Command) -> (i32, String, String) {
     run_within(command, COMMAND_BUDGET)
-}
-
-/// [`run`] for a command that must exit although `--serve` would keep it
-/// running: one that serves instead is killed and fails the test.
-fn run_refused(command: Command) -> (i32, String, String) {
-    run_within(command, BUDGET)
 }
 
 /// A server process. A source that fences itself restarts in place and
@@ -289,11 +339,18 @@ fn watch(child: &mut ServerGuard) -> (Log, std::sync::mpsc::Receiver<u16>) {
 }
 
 impl Node {
-    fn command(data: &Path, env: &[(&str, &str)]) -> Command {
-        Self::configured(common::server_command(), data, env)
+    /// Runs `bin`, or this build for `None`.
+    fn spawn(bin: Option<&Path>, data: &Path, env: &[(&str, &str)]) -> ServerGuard {
+        let mut command = Self::command(bin, data, env);
+        ServerGuard::new(command.spawn().expect("spawn the server"))
     }
 
-    fn configured(mut command: Command, data: &Path, env: &[(&str, &str)]) -> Command {
+    /// The server command for `bin`, or this build for `None`, on `data`.
+    fn command(bin: Option<&Path>, data: &Path, env: &[(&str, &str)]) -> Command {
+        let mut command = match bin {
+            Some(bin) => common::server_command_for(bin),
+            None => common::server_command(),
+        };
         command
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
             .env("PORT", "0")
@@ -305,31 +362,25 @@ impl Node {
         command
     }
 
-    fn spawn(data: &Path, env: &[(&str, &str)]) -> ServerGuard {
-        let child = Self::command(data, env).spawn();
-        ServerGuard::new(child.expect("spawn the server"))
-    }
-
     fn boot(data: &Path, env: &[(&str, &str)]) -> Self {
-        Self::boot_with(&common::server_bin(), data, env, BUDGET)
+        Self::boot_with(None, data, env, BUDGET)
     }
 
-    /// [`Node::boot`] with another server binary `bin`, which may take
-    /// `budget` to start.
-    fn boot_with(bin: &Path, data: &Path, env: &[(&str, &str)], budget: Duration) -> Self {
+    /// [`Node::boot`] with the server binary `bin`, or this build for `None`,
+    /// which may take `budget` to start.
+    fn boot_with(bin: Option<&Path>, data: &Path, env: &[(&str, &str)], budget: Duration) -> Self {
         Self::try_boot(bin, data, env, budget).unwrap_or_else(|why| panic!("{why}"))
     }
 
     /// Starts a server and waits until it answers. The error says what the
     /// wait last saw, whether the server still runs, and what it wrote.
     fn try_boot(
-        bin: &Path,
+        bin: Option<&Path>,
         data: &Path,
         env: &[(&str, &str)],
         budget: Duration,
     ) -> Result<Self, String> {
-        let command = Self::configured(common::server_command_for(bin), data, env);
-        let mut node = Self::start(command, budget);
+        let mut node = Self::start(Self::command(bin, data, env), budget);
         node.port = node.next_port("the server listens")?;
         let started = Instant::now();
         loop {
@@ -405,7 +456,7 @@ impl Node {
         while ends && self.child.is_some() && !self.has_exited() && started.elapsed() < wait {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let state = match self.child.as_mut().map(ServerGuard::exited) {
+        let state = match self.child.as_ref().map(ServerGuard::exited) {
             None => "killed by the test".to_string(),
             Some(None) => "still running".to_string(),
             Some(Some(status)) => format!("ended with {status}"),
@@ -414,11 +465,13 @@ impl Node {
         format!("{what}: last saw: {last}; the server: {state}; its stderr:\n{stderr}")
     }
 
-    /// Waits for the restart after the fence.
+    /// Waits for the restart after the fence. It keeps its port: the clients of
+    /// the source still use it, and must not reach another test's server there.
     fn restarted(&mut self) {
-        self.port = self
+        let port = self
             .next_port("it restarts fenced")
             .unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(port, self.port, "the source moved to another port");
     }
 
     fn kill(&mut self) {
@@ -460,11 +513,69 @@ fn until_within(budget: Duration, what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// What a following standby prints once per round.
+const ROUND: &str = "STANDBY_LAG ";
+
+/// Ties the writers of a test to the standby's progress: during a go-live they
+/// make at most [`Pace::PER_ROUND`] writes per round of the standby, so its
+/// backlog stays bounded however slow the machine is (#4755).
+struct Pace(AtomicU64);
+
+impl Pace {
+    const PER_ROUND: u64 = 20;
+    const UNLIMITED: u64 = u64::MAX;
+
+    /// Without a limit, until [`Pace::limit`].
+    fn new() -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(Self::UNLIMITED)))
+    }
+
+    fn limit(&self) {
+        self.0.store(Self::PER_ROUND, Ordering::Relaxed);
+    }
+
+    /// The standby finished a round. Unused writes do not add up.
+    fn round(&self) {
+        self.limit();
+    }
+
+    fn lift(&self) {
+        self.0.store(Self::UNLIMITED, Ordering::Relaxed);
+    }
+
+    /// Whether the caller may write once now; otherwise it asks again later.
+    fn admits(&self) -> bool {
+        let take = |left: u64| match left {
+            Self::UNLIMITED => Some(left),
+            left => left.checked_sub(1),
+        };
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, take)
+            .is_ok()
+    }
+}
+
+/// A standby that makes no progress stops the writers.
+#[test]
+fn writers_wait_for_a_standby_that_falls_behind() {
+    let pace = Pace::new();
+    let admitted = || (0..1000).filter(|_| pace.admits()).count() as u64;
+    assert_eq!(admitted(), 1000, "no go-live yet");
+    pace.limit();
+    assert_eq!(admitted(), Pace::PER_ROUND);
+    assert_eq!(admitted(), 0, "no round since");
+    pace.round();
+    pace.round();
+    assert_eq!(admitted(), Pace::PER_ROUND, "rounds do not add up");
+    pace.lift();
+    assert_eq!(admitted(), 1000, "the go-live is over");
+}
+
 /// A background thread that never outlives its test: it is told to stop and
 /// joined when this is dropped, so also when an assertion of the test fails.
 struct Background<T> {
     stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<T>>,
+    thread: Option<JoinHandle<T>>,
 }
 
 impl<T: Send + 'static> Background<T> {
@@ -657,9 +768,9 @@ fn create(port: u16) -> Option<String> {
     create_of(port, "demo")
 }
 
-/// [`create`] for the process `id`.
-fn create_of(port: u16, id: &str) -> Option<String> {
-    let body = format!(r#"{{"processDefinitionId":"{id}"}}"#);
+/// [`create`] for `process`.
+fn create_of(port: u16, process: &str) -> Option<String> {
+    let body = format!(r#"{{"processDefinitionId":"{process}"}}"#);
     let (status, raw) = request(port, "POST", "/v2/process-instances", &body)?;
     (status == 200).then(|| {
         json(&raw)["processInstanceKey"]
@@ -670,18 +781,86 @@ fn create_of(port: u16, id: &str) -> Option<String> {
 }
 
 fn create_n(port: u16, n: usize) -> BTreeSet<String> {
-    (0..n)
-        .map(|_| create(port).expect("an acknowledged create"))
-        .collect()
+    let mut keys = BTreeSet::new();
+    add_new(
+        &mut keys,
+        (0..n).map(|_| create(port).expect("an acknowledged create")),
+    );
+    keys
 }
 
-/// Activates up to `max` jobs and returns their keys.
-fn activate(port: u16, max: usize, lock_ms: u64) -> BTreeSet<String> {
-    activate_of(port, "demo-work", max, lock_ms)
+/// Adds the keys of acknowledged creates to `acked`. Each must be new: a key
+/// given out twice would count two creates as one and hide a lost instance.
+fn add_new(acked: &mut BTreeSet<String>, keys: impl IntoIterator<Item = String>) {
+    for key in keys {
+        assert!(!acked.contains(&key), "key {key} was given out twice");
+        acked.insert(key);
+    }
 }
 
-/// [`activate`] for jobs of type `job_type`.
-fn activate_of(port: u16, job_type: &str, max: usize, lock_ms: u64) -> BTreeSet<String> {
+/// [`Background`] threads that create instances until they are stopped, as
+/// fast as their [`Pace`] admits.
+struct Writers {
+    created: Arc<AtomicU64>,
+    threads: Vec<Background<BTreeSet<String>>>,
+}
+
+impl Writers {
+    fn start(
+        n: usize,
+        port: u16,
+        process: &'static str,
+        pause: Duration,
+        pace: &Arc<Pace>,
+    ) -> Self {
+        let created = Arc::new(AtomicU64::new(0));
+        let threads = (0..n)
+            .map(|_| {
+                let (created, pace) = (Arc::clone(&created), Arc::clone(pace));
+                Background::start(move |stop| {
+                    let mut keys = BTreeSet::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        // No answer or a 503 is the pause, or the fence.
+                        if pace.admits()
+                            && let Some(key) = create_of(port, process)
+                        {
+                            add_new(&mut keys, [key]);
+                            created.fetch_add(1, Ordering::Relaxed);
+                        }
+                        std::thread::sleep(pause);
+                    }
+                    keys
+                })
+            })
+            .collect();
+        Self { created, threads }
+    }
+
+    /// Stops them, and returns the keys of every acknowledged create.
+    fn stop(self) -> BTreeSet<String> {
+        let mut acked = BTreeSet::new();
+        // If a writer failed, dropping the others still joins them.
+        for thread in self.threads {
+            add_new(&mut acked, thread.finish());
+        }
+        acked
+    }
+}
+
+/// Activates up to `max` jobs and returns each one's key and instance, which
+/// must be live: the server names no process for a job whose instance is gone.
+fn activate(port: u16, max: usize, lock_ms: u64) -> Vec<(String, String)> {
+    activate_of(port, "demo", "demo-work", max, lock_ms)
+}
+
+/// [`activate`] for the jobs of type `job_type`, all of them of `process`.
+fn activate_of(
+    port: u16,
+    process: &str,
+    job_type: &str,
+    max: usize,
+    lock_ms: u64,
+) -> Vec<(String, String)> {
     let body = format!(
         r#"{{"type":"{job_type}","maxJobsToActivate":{max},"timeout":{lock_ms},"requestTimeout":-1}}"#
     );
@@ -691,8 +870,127 @@ fn activate_of(port: u16, job_type: &str, max: usize, lock_ms: u64) -> BTreeSet<
         .as_array()
         .unwrap()
         .iter()
-        .map(|j| j["jobKey"].as_str().unwrap().to_string())
+        .map(|j| {
+            assert_eq!(j["processDefinitionId"], process, "no live instance: {j}");
+            let key = |name: &str| j[name].as_str().unwrap().to_string();
+            (key("jobKey"), key("processInstanceKey"))
+        })
         .collect()
+}
+
+/// Activates every job, page by page, until none is left.
+fn activate_all(port: u16) -> Vec<(String, String)> {
+    let mut jobs = Vec::new();
+    loop {
+        // Locked for longer than any test runs, so none is handed out again.
+        let page = activate(port, PAGE, 600_000);
+        if page.is_empty() {
+            return jobs;
+        }
+        jobs.extend(page);
+    }
+}
+
+/// Every acknowledged instance has one of `found` (the key of a `what`, and its
+/// instance), and no key or instance is there twice. An instance that is not
+/// in `acked` is fine: its create was committed, but the reply was lost with
+/// the source. Totals alone would let such an instance hide a lost one.
+fn one_each(what: &str, found: &[(String, String)], acked: &BTreeSet<String>) {
+    let (mut keys, mut instances) = (BTreeSet::new(), BTreeSet::new());
+    for (key, instance) in found {
+        assert!(keys.insert(key), "{what} {key} is there twice");
+        assert!(instances.insert(instance), "{instance} has two {what}s");
+    }
+    for instance in acked {
+        assert!(instances.contains(instance), "{instance} has no {what}");
+    }
+}
+
+/// What a server would recover from `dir`, read from a copy: a recovery may
+/// write (it replaces a snapshot it cannot read), and that would repair what
+/// the next server on `dir` must cope with by itself.
+fn recover_copy(dir: &Path) -> (Engine, seglog::SegRecovery) {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    // Next to `dir`, so it is removed with its `Pair`.
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let copy = dir.with_extension(format!("audit-{n}"));
+    copy_dir(dir, &copy);
+    seglog::recover(&copy).unwrap()
+}
+
+/// The durable state in `dir`, on which no server runs, is what [`audit`]
+/// asks for. The API alone does not show that: a server may answer from memory
+/// what it never wrote, and an activation leaves out a job that is still locked,
+/// so it would miss a second, locked one.
+fn holds_one_job_each(dir: &Path, acked: &BTreeSet<String>, others: Others) {
+    audit(recover_copy(dir).0.state(), acked, &[], others);
+}
+
+/// Whether instances other than the acknowledged ones may exist.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Others {
+    /// Every create was acknowledged, so another instance is a duplicate.
+    None,
+    /// A create got no key back, yet it may have been committed.
+    Unacknowledged,
+}
+
+/// Each instance in `acked` waits for work: it is active and has one job, which
+/// a worker can still do. A row alone does not show that, as a canceled job and
+/// an ended instance keep theirs for a while. Each of `done`, a completed job
+/// and its instance, has ended, so the job is not handed out again.
+fn audit(state: &State, acked: &BTreeSet<String>, done: &[(String, String)], others: Others) {
+    if others == Others::None {
+        for instance in state.instances.keys() {
+            let known = acked.contains(&instance.to_string());
+            assert!(known, "nobody created instance {instance}");
+        }
+    }
+    let mut jobs = Vec::new();
+    for job in state.jobs.values() {
+        let instance = job.instance_key;
+        let Some(owner) = state.instances.get(&instance) else {
+            panic!("job {} has no instance {instance}", job.key);
+        };
+        let (key, instance) = (job.key.to_string(), instance.to_string());
+        if acked.contains(&instance) {
+            let (at, until, of) = (job.state, job.deadline, owner.state);
+            // A lock without a deadline never ends, so no worker gets the job.
+            let usable = match at {
+                JobState::Created => true,
+                JobState::Activated => until.is_some(),
+                _ => false,
+            };
+            assert!(
+                usable && of == ProcessInstanceState::Active,
+                "job {key} is {at:?} until {until:?} and its instance {instance} {of:?}"
+            );
+        }
+        jobs.push((key, instance));
+    }
+    one_each("job", &jobs, acked);
+    for (job, instance) in done {
+        let at = state.jobs.get(&job.parse().unwrap()).map(|j| j.state);
+        let of = state.instances.get(&instance.parse().unwrap());
+        let of = of.map(|i| i.state);
+        // An ended instance is removed after a while, and its jobs with it.
+        assert!(
+            matches!(at, None | Some(JobState::Completed))
+                && matches!(of, None | Some(ProcessInstanceState::Completed)),
+            "completed job {job} is {at:?} and its instance {instance} {of:?}"
+        );
+    }
+}
+
+/// For a test whose every create was acknowledged (`create_n`): `node` hands
+/// out one job for each instance in `acked`, and no other. It is then stopped,
+/// and `dir`, which it served, holds the same.
+fn hands_out_one_job_each(node: Node, dir: &Path, acked: &BTreeSet<String>) {
+    let jobs = activate_all(node.port);
+    one_each("job", &jobs, acked);
+    assert_eq!(jobs.len(), acked.len(), "a job of an unknown instance");
+    drop(node);
+    holds_one_job_each(dir, acked, Others::None);
 }
 
 /// The answer to a job completion; `None` when there was none, for example
@@ -739,6 +1037,7 @@ fn search_instances(port: u16, filter: &serde_json::Value, limit: usize) -> Foun
         if items.is_empty() {
             break;
         }
+        assert_ne!(page["after"], *end, "the same page again: {raw}");
         page = serde_json::json!({ "limit": limit, "after": end });
     }
     found
@@ -746,7 +1045,7 @@ fn search_instances(port: u16, filter: &serde_json::Value, limit: usize) -> Foun
 
 /// The instances the search API lists, one entry per listed item.
 fn searched(port: u16) -> Vec<String> {
-    search_instances(port, &serde_json::json!({}), 5000).keys
+    search_instances(port, &serde_json::json!({}), PAGE).keys
 }
 
 /// A search helper that stopped at its first page would miss instances.
@@ -777,17 +1076,21 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
 
 /// The node on `port` holds every write in `acked`, then takes a new one. In
 /// this order: a node that lost writes may give their keys out again, and
-/// would then seem to hold them.
-fn holds_all_and_serves(port: u16, acked: &mut BTreeSet<String>) {
+/// would then seem to hold them. Returns what a create it had to repeat may
+/// have left.
+fn holds_all_and_serves(port: u16, acked: &mut BTreeSet<String>) -> Others {
     holds_all(port, acked);
+    let mut others = Others::None;
     until("it takes a new write", || {
         let Some(key) = create(port) else {
+            others = Others::Unacknowledged;
             return false;
         };
         assert!(acked.insert(key), "a key was given out twice");
         true
     });
     holds_all(port, acked);
+    others
 }
 
 /// The fenced source answers 503 and names the new leader.
@@ -802,9 +1105,175 @@ fn is_fenced(port: u16) {
 
 /// The server does not start on `dir`, and says why.
 fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
-    let mut child = Node::spawn(dir, env);
-    until("the server refuses to start", || child.exited().is_some());
-    assert_eq!(child.exited().unwrap().code(), Some(2));
+    refuses_to_serve_with(None, dir, env);
+}
+
+/// Returns what it said on stderr.
+fn refuses_to_serve_with(bin: Option<&Path>, dir: &Path, env: &[(&str, &str)]) -> String {
+    let (code, _, err) = run(Node::command(bin, dir, env));
+    assert_eq!(code, 2, "{err}");
+    err
+}
+
+/// A test that fails while the writers run does not leave them running.
+#[test]
+fn writers_end_with_a_failing_test() {
+    // A closed port: every create fails at once.
+    let [port] = ports::reserve_ports::<1>();
+    let writers = Writers::start(3, port, "demo", Duration::from_millis(5), &Pace::new());
+    let created = Arc::clone(&writers.created);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _writers = writers;
+        panic!("the test fails");
+    }));
+    assert!(failed.is_err());
+    assert_eq!(Arc::strong_count(&created), 1, "a writer still runs");
+}
+
+/// A writer that failed fails the test, and the others are still joined.
+#[test]
+fn a_failed_writer_does_not_leave_the_others_running() {
+    let running = Arc::new(());
+    let failing = || Background::start(|_| panic!("a writer fails"));
+    let slow = {
+        let running = Arc::clone(&running);
+        Background::start(move |stop| {
+            let _running = running;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Busy with its last request.
+            std::thread::sleep(Duration::from_millis(300));
+            BTreeSet::new()
+        })
+    };
+    let writers = Writers {
+        created: Arc::default(),
+        // Whichever end is joined first, a failed one comes before the slow one.
+        threads: vec![failing(), slow, failing()],
+    };
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writers.stop()));
+    assert!(failed.is_err());
+    assert_eq!(Arc::strong_count(&running), 1, "a writer still runs");
+}
+
+/// Two writers that were given one key fail the test: one create is lost.
+#[test]
+fn a_key_given_to_two_writers_is_not_counted_once() {
+    let writer = || Background::start(|_| BTreeSet::from(["1".to_string()]));
+    let writers = Writers {
+        created: Arc::default(),
+        threads: vec![writer(), writer()],
+    };
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writers.stop()));
+    let message = *failed.unwrap_err().downcast::<String>().unwrap();
+    assert!(message.contains("given out twice"), "{message}");
+}
+
+/// A create whose reply was lost may leave a job. A lost job, and a second one
+/// for the same instance or under the same key, still fail the test.
+#[test]
+fn only_acknowledged_creates_must_have_a_job() {
+    let check = |jobs: &[(&str, &str)]| {
+        let own = |(job, instance): &(&str, &str)| (job.to_string(), instance.to_string());
+        let jobs: Vec<_> = jobs.iter().map(own).collect();
+        let acked = BTreeSet::from(["a".to_string(), "b".to_string()]);
+        std::panic::catch_unwind(|| one_each("job", &jobs, &acked))
+            .map_err(|e| *e.downcast::<String>().unwrap())
+    };
+    assert_eq!(check(&[("1", "a"), ("2", "b")]), Ok(()));
+    assert_eq!(check(&[("1", "a"), ("2", "b"), ("3", "unacked")]), Ok(()));
+    // As many jobs as acknowledged creates, yet one of those has none.
+    for (jobs, why) in [
+        ([("1", "a"), ("2", "unacked")], "b has no job"),
+        ([("1", "a"), ("2", "a")], "a has two jobs"),
+        ([("1", "a"), ("1", "b")], "job 1 is there twice"),
+    ] {
+        assert_eq!(check(&jobs), Err(why.to_string()));
+    }
+}
+
+/// A row for a job is not enough: one that no worker can do any more is a lost
+/// job, and a completed one that is live again would be done twice.
+#[test]
+fn a_job_must_be_in_the_state_its_client_left_it_in() {
+    let pair = Pair::new("job-states");
+    let dir = pair.source_dir();
+    let node = Node::boot(&dir, &[]);
+    let mut acked = create_n(node.port, 2);
+    let (job, instance) = activate(node.port, 1, 600_000).remove(0);
+    drop(node);
+    let state = recover_copy(&dir).0.state().clone();
+    let (job_key, instance_key) = (job.parse().unwrap(), instance.parse().unwrap());
+    let with = |at: JobState, instance: ProcessInstanceState| {
+        let mut state = state.clone();
+        let job = state.jobs.get_mut(&job_key).unwrap();
+        job.state = at;
+        job.deadline = (at == JobState::Activated).then_some(u64::MAX);
+        state.instances.get_mut(&instance_key).unwrap().state = instance;
+        state
+    };
+    let passes_with = |state: &State, acked: &BTreeSet<String>, done: &[_], others| {
+        let audit = || audit(state, acked, done, others);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(audit)).is_ok()
+    };
+    let passes = |state: &State, acked: &BTreeSet<String>, done: &[_]| {
+        passes_with(state, acked, done, Others::Unacknowledged)
+    };
+    use ProcessInstanceState::{Active, Completed, Terminated};
+    assert!(passes(&with(JobState::Created, Active), &acked, &[]));
+    assert!(passes(&with(JobState::Activated, Active), &acked, &[]));
+    let mut endless = with(JobState::Activated, Active);
+    endless.jobs.get_mut(&job_key).unwrap().deadline = None;
+    assert!(!passes(&endless, &acked, &[]), "its lock never ends");
+    assert!(!passes(&with(JobState::Canceled, Active), &acked, &[]));
+    assert!(!passes(&with(JobState::Created, Terminated), &acked, &[]));
+
+    let locked = with(JobState::Activated, Active);
+    assert!(passes_with(&locked, &acked, &[], Others::None));
+    acked.remove(&instance);
+    // An instance nobody created, whose job is locked: a copy of another one,
+    // unless a create went without a reply.
+    assert!(passes(&locked, &acked, &[]));
+    assert!(!passes_with(&locked, &acked, &[], Others::None));
+    let done = [(job, instance)];
+    assert!(passes(&with(JobState::Completed, Completed), &acked, &done));
+    // The completion was answered with 204, then lost.
+    assert!(!passes(&with(JobState::Created, Active), &acked, &done));
+}
+
+/// A rollback command dies with the test that runs it, also when the runner
+/// kills the test, so that no guard is dropped.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_rollback_command_does_not_outlive_its_test() {
+    let mut pair = Pair::new("orphan");
+    // A source binary that hangs. A shell writes it: this process may fork
+    // another test's child while it holds the file open, and the exec would
+    // then fail with "text file busy".
+    let bin = pair.root.join("hangs");
+    let written = Command::new("sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\nexec sleep 30\n' > \"$0\" && chmod +x \"$0\"",
+        ])
+        .arg(&bin)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    pair.source_bin = Some(bin);
+    let mut command = pair.rollback_command("rollback-resume", &pair.source_dir(), &[]);
+    // The death signal is tied to the thread that spawned the command.
+    let child = std::thread::spawn(move || ServerGuard::new(command.spawn().unwrap()))
+        .join()
+        .unwrap();
+    let started = Instant::now();
+    until("the command ends", || child.exited().is_some());
+    assert_eq!(child.exited().unwrap().signal(), Some(libc::SIGKILL));
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "it ended by itself"
+    );
 }
 
 /// A source's port stays its own while the source is down: no other caller, and
@@ -837,7 +1306,6 @@ fn node_ports_are_leased_too() {
 /// a process the server left behind writes the end of it.
 #[test]
 fn a_report_waits_for_the_stderr_of_a_dead_server() {
-    use std::os::unix::process::CommandExt;
     let mut command = Command::new("sh");
     command
         .args(["-c", "(sleep 1; echo the reason >&2) & exit 2"])
@@ -950,71 +1418,79 @@ fn a_request_without_an_answer_says_why() {
 /// collide, search results match, and the old source stays fenced.
 #[test]
 fn a_go_live_under_load_moves_everything_once() {
-    let pair = Pair::under_load("load");
+    let pair = Pair::under_load("load", None);
+    go_live_under_load(&pair, true);
+}
+
+/// `same_schema`: both sides are one build, so their read models are equal
+/// row for row. A newer standby may have migrated its own.
+fn go_live_under_load(pair: &Pair, same_schema: bool) {
     let mut source = pair.source(&[WHOLE_JOURNAL]);
     let mut acked = create_n(source.port, 30);
     pair.attach();
-    let locked = activate(source.port, 10, 600_000);
-    assert_eq!(locked.len(), 10);
+    let mut jobs = activate(source.port, 10, 600_000);
+    assert_eq!(jobs.len(), 10);
+    let locked: Vec<String> = jobs.iter().map(|(job, _)| job.clone()).collect();
 
-    let writers: Vec<_> = (0..3)
-        .map(|_| {
-            let port = source.port;
-            Background::start(move |stop| {
-                let mut keys = BTreeSet::new();
-                while !stop.load(Ordering::Relaxed) {
-                    // No answer or a 503 is the pause, or the fence.
-                    if let Some(key) = create(port) {
-                        assert!(keys.insert(key));
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                keys
-            })
-        })
-        .collect();
-    let (code, out, err) = run(pair.go_live_under_load());
-    for w in writers {
-        acked.extend(w.finish());
-    }
+    let pace = Pace::new();
+    pace.limit();
+    let writers = Writers::start(3, source.port, "demo", Duration::from_millis(5), &pace);
+    // The load is real: a background create is acknowledged after the attach
+    // before the go-live starts, and the writers keep going through it.
+    until("a background create is acknowledged", || {
+        writers.created.load(Ordering::Relaxed) > 0
+    });
+    let (code, out, err) = pair.go_live_under_load(&pace, &[]);
+    add_new(&mut acked, writers.stop());
     assert_eq!(code, 0, "go-live: {err}");
     assert!(out.contains("STANDBY_LEADING"), "{out}");
     source.restarted();
     is_fenced(source.port);
     assert_eq!(pair.leaders(), (false, true));
-    // The history both sides hold at the fence is the same, row for row.
-    let history = |dir: &Path| rows(&dir.join("read-model.sqlite"));
-    let (old, new) = (history(&pair.source_dir()), history(&pair.standby_dir()));
-    assert!(old["process_instances"].len() >= acked.len());
-    for (table, rows) in &old {
-        assert_eq!(Some(rows), new.get(table), "table {table}");
+    if same_schema {
+        // The history both sides hold at the fence is the same, row for row.
+        let history = |dir: &Path| rows(&dir.join("read-model.sqlite"));
+        let (old, new) = (history(&pair.source_dir()), history(&pair.standby_dir()));
+        assert!(old["process_instances"].len() >= acked.len());
+        for (table, rows) in &old {
+            assert_eq!(Some(rows), new.get(table), "table {table}");
+        }
     }
 
+    // The writers' last creates may have gone without a reply.
+    let others = Others::Unacknowledged;
+    holds_one_job_each(&pair.standby_dir(), &acked, others);
     let leader = Node::boot(&pair.standby_dir(), &[WHOLE_JOURNAL]);
     holds_all(leader.port, &acked);
-    let others = activate(leader.port, 5000, 600_000);
-    assert!(
-        others.is_disjoint(&locked),
-        "a locked job was handed out again"
-    );
-    assert_eq!(others.len() + locked.len(), acked.len(), "one job each");
+    jobs.extend(activate_all(leader.port));
+    one_each("job", &jobs, &acked);
     for job in &locked {
         assert_eq!(complete(leader.port, job), Some(204));
         let again = complete(leader.port, job).expect("an answer");
         assert_ne!(again, 204, "completed twice");
     }
-    let new = create_n(leader.port, 5);
-    assert!(new.is_disjoint(&acked), "a key was given out twice");
-    acked.extend(new);
+    add_new(&mut acked, create_n(leader.port, 5));
     holds_all(leader.port, &acked);
+    // The jobs handed out above stay locked or are completed, so this adds
+    // only those of the new leader's own creates, or a job handed out twice.
+    jobs.extend(activate_all(leader.port));
+    one_each("job", &jobs, &acked);
 
     // The fence outlives a restart of the source.
     source.kill();
     let source = pair.source(&[WHOLE_JOURNAL]);
     is_fenced(source.port);
 
-    // In the journals: one creation per instance, one completion per job.
+    // On disk: every instance waits with one job, but the completed ones, which
+    // have ended.
     drop((source, leader));
+    jobs.retain(|(job, _)| locked.contains(job));
+    for (_, instance) in &jobs {
+        acked.remove(instance);
+    }
+    let (engine, _) = recover_copy(&pair.standby_dir());
+    audit(engine.state(), &acked, &jobs, others);
+    // In the journals: one creation per instance, one completion per job.
     let events = whole_journal(&pair.standby_dir());
     let (mut created, mut completed) = (BTreeSet::new(), BTreeSet::new());
     for e in &events {
@@ -1025,6 +1501,9 @@ fn a_go_live_under_load_moves_everything_once() {
             Event::JobCompleted { job_key, .. } => assert!(completed.insert(*job_key)),
             _ => {}
         }
+    }
+    for job in &locked {
+        assert!(completed.contains(&job.parse().unwrap()), "{job} is lost");
     }
 }
 
@@ -1105,7 +1584,7 @@ fn deploy(port: u16, name: &str, xml: &str) {
 /// checkpoint to the cold archive.
 fn whole_journal(dir: &Path) -> Vec<Event> {
     let (mut events, archived) = seglog::read_cold_prefix(dir).unwrap();
-    let (_, hot) = seglog::recover(dir).unwrap();
+    let (_, hot) = recover_copy(dir);
     let first = hot.total_events - hot.events.len() as u64;
     assert!(first <= archived || first == 0, "a gap in the journal");
     events.truncate(first as usize);
@@ -1122,45 +1601,50 @@ fn timers_around_a_go_live_fire_once() {
     deploy(source.port, "waits.bpmn", TIMER_BPMN);
     pair.attach();
 
-    let port = source.port;
-    let writer = Background::start(move |stop| {
-        let mut n = 0;
-        while !stop.load(Ordering::Relaxed) {
-            let body = r#"{"processDefinitionId":"waits"}"#;
-            if request(port, "POST", "/v2/process-instances", body).is_some_and(|(s, _)| s == 200) {
-                n += 1;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        n
-    });
+    let writers = Writers::start(
+        1,
+        source.port,
+        "waits",
+        Duration::from_millis(20),
+        &Pace::new(),
+    );
     // Long enough for the first timers to fire on the source.
     std::thread::sleep(Duration::from_millis(3000));
     let (code, _, err) = pair.go_live(&[]);
-    let acked: usize = writer.finish();
+    let acked = writers.stop();
     assert_eq!(code, 0, "{err}");
 
     let leader = Node::boot(&pair.standby_dir(), &[WHOLE_JOURNAL]);
-    until("every instance completes on the new leader", || {
-        let completed = serde_json::json!({ "state": "COMPLETED" });
-        search_instances(leader.port, &completed, 5000).keys.len() >= acked
-    });
+    until(
+        "every acknowledged instance completes on the new leader",
+        || {
+            let completed = serde_json::json!({ "state": "COMPLETED" });
+            let completed = search_instances(leader.port, &completed, PAGE).keys;
+            let completed = BTreeSet::from_iter(completed);
+            acked.is_subset(&completed)
+        },
+    );
     drop(leader);
     let fence = match pair.record(&pair.standby_dir()) {
         Some(Record::Leading { ticket, .. }) => ticket.position as usize,
         other => panic!("{other:?}"),
     };
     let events = whole_journal(&pair.standby_dir());
-    let mut fired = BTreeSet::new();
+    let mut fired = Vec::new();
     let mut before = 0;
     for (i, e) in events.iter().enumerate() {
-        if let Event::TimerTriggered { timer_key, .. } = e {
-            assert!(fired.insert(*timer_key), "a timer fired twice");
+        if let Event::TimerTriggered {
+            timer_key,
+            instance_key,
+            ..
+        } = e
+        {
+            fired.push((timer_key.to_string(), instance_key.to_string()));
             before += usize::from(i < fence);
         }
     }
     assert!(before > 0 && before < fired.len(), "timers on both sides");
-    assert!(fired.len() >= acked);
+    one_each("fired timer", &fired, &acked);
 }
 
 /// Two single nodes never write one history archive directory.
@@ -1173,7 +1657,7 @@ fn two_nodes_never_share_an_archive() {
     std::fs::create_dir_all(&one).unwrap();
     std::fs::create_dir_all(&two).unwrap();
     let first = Node::boot(&one, &env);
-    let mut second = Node::spawn(&two, &env);
+    let second = Node::spawn(None, &two, &env);
     until("the second node refuses to start", || {
         second.exited().is_some()
     });
@@ -1185,10 +1669,20 @@ fn two_nodes_never_share_an_archive() {
 /// Runs one crash and its documented recovery. `on_source` picks the side
 /// that dies at `point`; `fenced` is whether the fence was on disk by then.
 fn crash(point: &str, on_source: bool, fenced: bool) {
-    let pair = Pair::new(point);
-    let (ours, theirs) = stores(&pair);
-    let (ours, theirs) = (local(&ours), local(&theirs));
-    let mut env = ours.to_vec();
+    crash_on(&Pair::new(point), point, on_source, fenced);
+}
+
+/// With documents too, unless the source is an older build: one without #4548
+/// refuses to hand over a local document store.
+fn crash_on(pair: &Pair, point: &str, on_source: bool, fenced: bool) {
+    let documents = pair.source_bin.is_none();
+    let (ours, theirs) = stores(pair);
+    let (ours, theirs) = if documents {
+        (local(&ours).to_vec(), local(&theirs).to_vec())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut env = ours.clone();
     env.push((DRAIN_TIMEOUT, "3000"));
     if on_source {
         env.push((CRASH, point));
@@ -1196,23 +1690,21 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     let mut source = pair.source(&env);
     let mut acked = create_n(source.port, 5);
     let mut known = Known::new();
-    for id in ["kept", "gone", "reused"] {
-        put(source.port, &mut known, id, "before the copy");
+    if documents {
+        for id in ["kept", "gone", "reused"] {
+            put(source.port, &mut known, id, "before the copy");
+        }
     }
     pair.attach();
-    remove(source.port, &mut known, "gone");
-    remove(source.port, &mut known, "reused");
-    put(source.port, &mut known, "reused", "after the copy");
-    acked.extend(create_n(source.port, 5));
+    if documents {
+        remove(source.port, &mut known, "gone");
+        remove(source.port, &mut known, "reused");
+        put(source.port, &mut known, "reused", "after the copy");
+    }
+    add_new(&mut acked, create_n(source.port, 5));
 
     let first = if on_source {
-        let args = ["--new-leader", LEADER, "--ready-ms", "50"];
-        let mut command = pair.command("go-live", &args, &theirs);
-        let mut child = command
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let go_live = pair.start_go_live(&theirs);
         source.died();
         // The reply is lost with the source; the standby must not lead.
         let (_, standby) = pair.leaders();
@@ -1225,12 +1717,27 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
             fenced,
             "{point}"
         );
-        // The documented recovery: start the source again.
-        source = pair.source(&ours);
-        let status = child.wait().unwrap();
-        status.code()
+        // The standby has applied everything and only lacks the proof. The
+        // source stays down until the go-live gave up, so that no answer can
+        // hide a standby that leads once its wait is over. The other points
+        // cover a source that is back while the go-live still asks.
+        let gives_up = matches!(point, "source-before-fence" | "source-fenced");
+        if !gives_up {
+            source = pair.source(&ours);
+        }
+        until("the go-live ends", || go_live.exited().is_some());
+        let code = go_live.exited().unwrap().code();
+        if gives_up {
+            assert_eq!(code, Some(5), "{point}");
+            let record = pair.record(&pair.standby_dir());
+            assert!(matches!(record, Some(Record::Applied { .. })), "{record:?}");
+            refuses_to_serve(&pair.standby_dir(), &theirs);
+            // The documented recovery: start the source again.
+            source = pair.source(&ours);
+        }
+        code
     } else {
-        let (code, _, err) = pair.go_live(&[theirs[0], theirs[1], (CRASH, point)]);
+        let (code, _, err) = pair.go_live(&[&theirs[..], &[(CRASH, point)]].concat());
         assert_eq!(code, -1, "{point}: killed, {err}");
         None
     };
@@ -1241,20 +1748,23 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     if !on_b {
         refuses_to_serve(&pair.standby_dir(), &theirs);
     }
+    let mut others = Others::None;
     if on_a {
         // Before the fence the source returns to service by itself.
-        holds_all_and_serves(source.port, &mut acked);
-        until("the source takes documents again", || {
-            upload(source.port, "later", "after the crash").is_some_and(|(s, _)| s == 201)
-        });
-        known.insert("later".into(), Some("after the crash".into()));
+        others = holds_all_and_serves(source.port, &mut acked);
+        if documents {
+            until("the source takes documents again", || {
+                upload(source.port, "later", "after the crash").is_some_and(|(s, _)| s == 201)
+            });
+            known.insert("later".into(), Some("after the crash".into()));
+        }
     }
 
     finish_go_live(
-        &pair,
+        pair,
         &mut source,
         &theirs,
-        acked,
+        (acked, others),
         &known,
         point,
         on_source && on_a,
@@ -1263,13 +1773,13 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
 
 /// The documented recovery of an interrupted go-live, with the source running:
 /// run the command again until exactly one node leads, with every write in
-/// `acked`. `may_reattach` is whether the source restarted without a fence, so
-/// that the answer may also be a new copy.
+/// `acked` and one job for each. `may_reattach` is whether the source restarted
+/// without a fence, so that the answer may also be a new copy.
 fn finish_go_live(
     pair: &Pair,
     source: &mut Node,
     theirs: &[(&str, &str)],
-    mut acked: BTreeSet<String>,
+    (mut acked, mut others): (BTreeSet<String>, Others),
     known: &Known,
     point: &str,
     may_reattach: bool,
@@ -1317,9 +1827,17 @@ fn finish_go_live(
     is_fenced(source.port);
     let mut env: Vec<_> = pair.shared_env().collect();
     env.extend_from_slice(theirs);
+    holds_one_job_each(&pair.standby_dir(), &acked, others);
     let leader = Node::boot(&pair.standby_dir(), &env);
     serves_documents(leader.port, known);
-    holds_all_and_serves(leader.port, &mut acked);
+    if holds_all_and_serves(leader.port, &mut acked) != Others::None {
+        others = Others::Unacknowledged;
+    }
+    // Not `hands_out_one_job_each`: `holds_all_and_serves` retries a create
+    // without a reply, and that one may have left an instance with a job.
+    one_each("job", &activate_all(leader.port), &acked);
+    drop(leader);
+    holds_one_job_each(&pair.standby_dir(), &acked, others);
 }
 
 #[test]
@@ -1352,17 +1870,11 @@ fn a_fence_that_cannot_be_synced_is_not_proven() {
     let mut source = pair.source(&[(CRASH, "handover-renamed")]);
     let acked = create_n(source.port, 5);
     pair.attach();
-    let args = ["--new-leader", LEADER, "--ready-ms", "50"];
-    let mut go_live = ServerGuard::new(
-        pair.command("go-live", &args, &[])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let go_live = pair.start_go_live(&[]);
     source.died();
     let internal = format!("127.0.0.1:{}", pair.internal);
-    let mut restarted = Node::spawn(
+    let restarted = Node::spawn(
+        None,
         &pair.source_dir(),
         &[
             ("NANOBPMN_STANDBY_SOURCE", "1"),
@@ -1383,6 +1895,7 @@ fn a_fence_that_cannot_be_synced_is_not_proven() {
     is_fenced(source.port);
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
+    hands_out_one_job_each(leader, &pair.standby_dir(), &acked);
 }
 
 /// Another source knows nothing of this standby's go-live: its answer must
@@ -1395,14 +1908,7 @@ fn a_go_live_asks_only_its_own_source() {
     let _other = other.source(&[]);
     let acked = create_n(source.port, 5);
     pair.attach();
-    let args = ["--new-leader", LEADER, "--ready-ms", "50"];
-    let go_live = ServerGuard::new(
-        pair.command("go-live", &args, &[])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let go_live = pair.start_go_live(&[]);
     source.died();
     drop(go_live);
     let own = std::mem::replace(&mut pair.internal, other.internal);
@@ -1417,6 +1923,7 @@ fn a_go_live_asks_only_its_own_source() {
     assert_eq!(code, 0, "{err}");
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
+    hands_out_one_job_each(leader, &pair.standby_dir(), &acked);
 }
 
 /// The fence reply is lost, and another data directory answers at the source's
@@ -1436,14 +1943,7 @@ fn another_directory_at_the_sources_address_ends_no_go_live() {
     copy_dir(&pair.source_dir(), &backup);
     let mut source = pair.source(&[(CRASH, "source-fenced")]);
     pair.attach();
-    let args = ["--new-leader", LEADER, "--ready-ms", "50"];
-    let go_live = ServerGuard::new(
-        pair.command("go-live", &args, &[])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let go_live = pair.start_go_live(&[]);
     source.died();
     drop(go_live);
     // The fence is the only write after the drain, so without it this is a
@@ -1469,6 +1969,7 @@ fn another_directory_at_the_sources_address_ends_no_go_live() {
     assert_eq!(pair.leaders(), (false, true));
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
+    hands_out_one_job_each(leader, &pair.standby_dir(), &acked);
 }
 
 /// An abort is proven also after the source restarted: the standby drops the
@@ -1541,6 +2042,7 @@ fn a_standby_with_the_proof_leads_without_the_source() {
     assert_eq!(code, 0, "{err}");
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
+    hands_out_one_job_each(leader, &pair.standby_dir(), &acked);
 }
 
 /// `--source-unreachable` needs the confirmation and a source that is gone.
@@ -1565,6 +2067,7 @@ fn an_unreachable_source_needs_a_confirmed_stop() {
     assert_eq!(code, 0, "{err}");
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
+    hands_out_one_job_each(leader, &pair.standby_dir(), &acked);
 }
 
 /// A standby that cannot make its recovered journal durable must not count on
@@ -1575,7 +2078,7 @@ fn a_journal_that_cannot_be_synced_stops_the_go_live() {
     for unreachable in [false, true] {
         let pair = Pair::new("journal-unsynced");
         let mut source = pair.source(&[]);
-        let acked = create_n(source.port, 5);
+        let mut acked = create_n(source.port, 5);
         pair.attach();
         let mut args = vec!["--new-leader", LEADER, "--ready-ms", "50"];
         if unreachable {
@@ -1590,13 +2093,15 @@ fn a_journal_that_cannot_be_synced_stops_the_go_live() {
         assert_eq!(pair.record(&pair.standby_dir()), None);
         assert_eq!(pair.leaders(), (true, false));
         if !unreachable {
-            assert!(create(source.port).is_some(), "the source serves on");
+            // The source serves on.
+            add_new(&mut acked, create_n(source.port, 1));
         }
         let (code, _, err) = go(&[]);
         assert_eq!(code, 0, "{err}");
         assert_eq!(pair.leaders(), (unreachable, true));
         let leader = Node::boot(&pair.standby_dir(), &[]);
         holds_all(leader.port, &acked);
+        hands_out_one_job_each(leader, &pair.standby_dir(), &acked);
     }
 }
 
@@ -1644,7 +2149,7 @@ fn a_go_live_with_another_store_layout_is_refused() {
                 extra,
             ]
             .concat();
-            let (code, out, err) = run_refused(pair.command("go-live", &args, env));
+            let (code, out, err) = run(pair.command("go-live", &args, env));
             assert_eq!(code, 2, "{env:?}: {out} {err}");
             assert!(err.contains(env[0].0), "{env:?}: {err}");
             assert!(!out.contains("STANDBY_DRAINED"), "{out}");
@@ -1652,7 +2157,7 @@ fn a_go_live_with_another_store_layout_is_refused() {
         }
     };
     refused(&[]);
-    acked.extend(create_n(source.port, 1));
+    add_new(&mut acked, create_n(source.port, 1));
     assert_eq!(pair.leaders(), (true, false));
 
     // Resumed, with the source's fence unknown and then proven.
@@ -1676,7 +2181,8 @@ fn a_go_live_with_another_store_layout_is_refused() {
     is_fenced(source.port);
     let leader = Node::boot(&standby, &[]);
     holds_all(leader.port, &acked);
-    drop((source, leader));
+    hands_out_one_job_each(leader, &standby, &acked);
+    drop(source);
 
     let pair = Pair::new("layout-gone");
     let mut source = pair.source(&[]);
@@ -1686,7 +2192,7 @@ fn a_go_live_with_another_store_layout_is_refused() {
     let standby = pair.standby_dir();
     for env in OTHER_LAYOUTS {
         let args = [&["--new-leader", LEADER][..], &gone].concat();
-        let (code, _, err) = run_refused(pair.command("go-live", &args, env));
+        let (code, _, err) = run(pair.command("go-live", &args, env));
         assert_eq!(code, 2, "{env:?}: {err}");
         assert_eq!(pair.record(&standby), None);
     }
@@ -1701,7 +2207,7 @@ fn a_go_live_checks_nothing_while_an_attach_runs() {
     pair.attach();
     let attaching = basecopy_transfer::lock_data_dir(&pair.standby_dir()).unwrap();
     let args = ["--new-leader", LEADER, "--ready-ms", "50"];
-    let go_live = || run_refused(pair.command("go-live", &args, OTHER_LAYOUTS[0]));
+    let go_live = || run(pair.command("go-live", &args, OTHER_LAYOUTS[0]));
     let (code, _, err) = go_live();
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("already in use"), "{err}");
@@ -1738,12 +2244,12 @@ fn a_new_leader_starts_only_on_the_stores_it_took_over() {
     refused();
     let mut leader = Node::boot(&dir, &[]);
     holds_all(leader.port, &acked);
-    acked.extend(create_n(leader.port, 1));
+    add_new(&mut acked, create_n(leader.port, 1));
     leader.kill();
     refused();
     let leader = Node::boot(&dir, &[]);
     holds_all(leader.port, &acked);
-    assert_eq!(activate(leader.port, 5000, 600_000).len(), acked.len());
+    hands_out_one_job_each(leader, &dir, &acked);
 }
 
 /// A new leader that hands over again and gets the lead back still holds only
@@ -1762,7 +2268,7 @@ fn a_former_standby_keeps_its_stores_through_a_later_rollback() {
     let b_dir = first.standby_dir();
     let second = Pair::new("chain-next");
     let mut b = second.source_on(&b_dir, &[]);
-    acked.extend(create_n(b.port, 1));
+    add_new(&mut acked, create_n(b.port, 1));
     second.attach();
     let (code, _, err) = second.go_live(&[]);
     assert_eq!(code, 0, "{err}");
@@ -1785,7 +2291,7 @@ fn a_former_standby_keeps_its_stores_through_a_later_rollback() {
     }
     let b = Node::boot(&b_dir, &[]);
     holds_all(b.port, &acked);
-    assert_eq!(activate(b.port, 5000, 600_000).len(), acked.len());
+    hands_out_one_job_each(b, &b_dir, &acked);
 }
 
 /// #4548: a node that took over without a local document store keeps one
@@ -1892,7 +2398,7 @@ fn a_rollback_without_writes_returns_the_lead() {
     assert_eq!(pair.record(&old), resumed);
     refuses_to_serve(&new, &[]);
     let source = pair.source(&split);
-    acked.extend(create_n(source.port, 1));
+    add_new(&mut acked, create_n(source.port, 1));
     holds_all(source.port, &acked);
     assert!(!pair.source_dir().join("read-model.sqlite").exists());
 }
@@ -1908,13 +2414,7 @@ fn a_rollback_after_a_write_is_refused() {
     let mut leader = Node::boot(&pair.standby_dir(), &[]);
     create_n(leader.port, 1);
     leader.kill();
-    let mut command = Command::new(common::server_bin());
-    command
-        .args(["standby", "rollback-release", "--data-dir"])
-        .arg(pair.standby_dir())
-        .arg("--proof")
-        .arg(pair.root.join("release.json"));
-    let (code, _, err) = run(command);
+    let (code, _, err) = pair.rollback("rollback-release", &pair.standby_dir(), &[]);
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("would lose"), "{err}");
     assert_eq!(pair.leaders(), (false, true));
@@ -1961,15 +2461,9 @@ fn a_rollback_after_only_an_activation_is_refused() {
         Some(Record::Leading { ticket, .. }) => ticket.position,
         other => panic!("{other:?}"),
     };
-    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
+    let (_, end) = recover_copy(&pair.standby_dir());
     assert_eq!(end.total_events, fence, "the lock itself is not journaled");
-    let mut command = Command::new(common::server_bin());
-    command
-        .args(["standby", "rollback-release", "--data-dir"])
-        .arg(pair.standby_dir())
-        .arg("--proof")
-        .arg(pair.root.join("release.json"));
-    let (code, _, err) = run(command);
+    let (code, _, err) = pair.rollback("rollback-release", &pair.standby_dir(), &[]);
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("handed out jobs"), "{err}");
     assert_eq!(pair.leaders(), (false, true));
@@ -2045,7 +2539,7 @@ fn history_the_source_evicted_does_not_stop_the_go_live() {
     };
     let work = |n: usize| {
         create_n(source.port, n);
-        for job in activate(source.port, n, 600_000) {
+        for (job, _) in activate(source.port, n, 600_000) {
             assert_eq!(complete(source.port, &job), Some(204));
         }
     };
@@ -2076,7 +2570,7 @@ fn retention_waits_through_the_write_pause() {
     ];
     let source = pair.source(&keep);
     create_n(source.port, 5);
-    for job in activate(source.port, 5, 600_000) {
+    for (job, _) in activate(source.port, 5, 600_000) {
         assert_eq!(complete(source.port, &job), Some(204));
     }
     pair.attach();
@@ -2216,7 +2710,7 @@ fn a_stalled_journal_does_not_outlast_the_drain_timeout() {
 /// given: the standby waits for its answer as long as the source may take.
 #[test]
 fn a_slow_drain_within_its_budget_goes_live() {
-    let pair = Pair::under_load("slow-drain");
+    let pair = Pair::under_load("slow-drain", None);
     let mut source = pair.source(&[(CRASH, "source-journal-slow")]);
     create_n(source.port, 1);
     pair.attach();
@@ -2344,7 +2838,7 @@ fn stores(pair: &Pair) -> (String, String) {
 /// every acknowledged change.
 #[test]
 fn a_go_live_under_load_moves_every_document() {
-    let pair = Pair::new("documents-load");
+    let pair = Pair::under_load("documents-load", None);
     let (ours, theirs) = stores(&pair);
     let mut source = pair.source(&local(&ours));
     create_n(source.port, 2);
@@ -2354,20 +2848,36 @@ fn a_go_live_under_load_moves_every_document() {
     pair.attach();
     remove(source.port, &mut known, "gone");
     let stop = Arc::new(AtomicBool::new(false));
+    let pace = Pace::new();
+    pace.limit();
     let writers: Vec<_> = (0..3)
         .map(|w| {
-            let (port, stop) = (source.port, Arc::clone(&stop));
+            let (port, stop, pace) = (source.port, Arc::clone(&stop), Arc::clone(&pace));
+            // Written before the pace applies, so that every admitted turn of
+            // this writer replaces it, however late its first turn comes.
+            let reused = format!("reused-{w}");
+            let mut known = Known::new();
+            put(port, &mut known, &reused, "before the go-live");
             std::thread::spawn(move || {
-                let mut known = Known::new();
                 for n in 0.. {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    if !pace.admits() {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
                     // One id is reused, the others are new.
-                    for id in [format!("reused-{w}"), format!("new-{w}-{n}")] {
-                        if n > 0 && id.starts_with("reused") {
+                    for id in [reused.clone(), format!("new-{w}-{n}")] {
+                        if id == reused {
                             match delete_document(port, &id) {
                                 Some(204) => known.insert(id.clone(), None),
+                                // Only after an unanswered or refused change.
+                                Some(404) => {
+                                    let kept = matches!(known.get(&id), Some(Some(_)));
+                                    assert!(!kept, "{id} is not there to be replaced");
+                                    None
+                                }
                                 Some(_) => continue,
                                 // No answer: either may be true.
                                 None => known.remove(&id),
@@ -2386,15 +2896,7 @@ fn a_go_live_under_load_moves_every_document() {
             })
         })
         .collect();
-    let args = [
-        "--new-leader",
-        LEADER,
-        "--ready-ms",
-        "300",
-        "--max-lag-events",
-        "100000000",
-    ];
-    let (code, _, err) = run(pair.command("go-live", &args, &local(&theirs)));
+    let (code, _, err) = pair.go_live_under_load(&pace, &local(&theirs));
     stop.store(true, Ordering::Relaxed);
     for w in writers {
         known.extend(w.join().unwrap());
@@ -2642,6 +3144,147 @@ fn a_standby_without_its_document_directory_does_not_lead() {
     }
 }
 
+/// The older build that runs the source in the `cross_release_*` tests.
+fn old_bin() -> PathBuf {
+    let bin = std::env::var_os("NANO_UPGRADE_OLD_BIN")
+        .expect("NANO_UPGRADE_OLD_BIN must name an older server binary that has `standby go-live`");
+    PathBuf::from(bin)
+}
+
+/// From an older source to this build, under load: exactly one node leads and
+/// no acknowledged write is lost.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN (scripts/upgrade-harness.sh go-live-run)"]
+fn cross_release_go_live_under_load_moves_everything_once() {
+    go_live_under_load(&Pair::under_load("cross-load", Some(old_bin())), false);
+}
+
+/// The older source dies right before its fence is on disk, and right after.
+/// This build does not serve until the older one has proven the fence.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN (scripts/upgrade-harness.sh go-live-run)"]
+fn cross_release_standby_waits_for_the_older_sources_fence() {
+    for (point, fenced) in [("source-before-fence", false), ("source-fenced", true)] {
+        let pair = Pair::with_source(&format!("cross-{point}"), Some(old_bin()));
+        crash_on(&pair, point, true, fenced);
+    }
+}
+
+/// The way back from an upgrade: this build gives the lead up, the older
+/// source reads its proof, starts again and leads with every write, also after
+/// its next restart.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN (scripts/upgrade-harness.sh go-live-run)"]
+fn cross_release_rollback_returns_the_lead_to_the_older_source() {
+    let old = old_bin();
+    let pair = Pair::with_source("cross-rollback", Some(old.clone()));
+    let mut source = pair.source(&[]);
+    let mut acked = create_n(source.port, 5);
+    pair.attach();
+    add_new(&mut acked, create_n(source.port, 5));
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    is_fenced(source.port);
+    source.kill();
+
+    let new_dir = pair.standby_dir();
+    for (sub, dir) in [
+        ("rollback-release", new_dir.clone()),
+        ("rollback-resume", pair.source_dir()),
+    ] {
+        let (code, _, err) = pair.rollback(sub, &dir, &[]);
+        assert_eq!(code, 0, "{sub}: {err}");
+    }
+    assert_eq!(pair.leaders(), (true, false));
+    // Neither build leads on the directory that gave the lead back, and both
+    // say it is for that reason (an unstarted standby's attach record also
+    // refuses with the same exit code).
+    for bin in [None, Some(old.as_path())] {
+        let err = refuses_to_serve_with(bin, &new_dir, &[]);
+        assert!(
+            err.contains("it gave the lead back to its source"),
+            "{bin:?}: {err}"
+        );
+    }
+
+    // The older build's own record, before this build ever reads (and so
+    // rewrites) it.
+    let older_record = std::fs::read(pair.source_dir().join(handover::HANDOVER_NAME)).unwrap();
+    let older = record_json(&pair.source_dir());
+    let source = pair.source(&[]);
+    holds_all(source.port, &acked);
+    add_new(&mut acked, create_n(source.port, 1));
+    holds_all(source.port, &acked);
+    // The older build recovers its own new write, before this build ever opens
+    // the directory. No job was activated yet, so a lock hides none here.
+    drop(source);
+    let source = pair.source(&[]);
+    holds_all(source.port, &acked);
+    hands_out_one_job_each(source, &pair.source_dir(), &acked);
+
+    // This build reads the older one's `resumed` record, also without the
+    // field that says whether the directory took over. Booting settles the
+    // record in this build's format, so each pass restores the older bytes.
+    for strip in [false, true] {
+        restore_record(&pair.source_dir(), &older_record, strip);
+        let source = Node::boot(&pair.source_dir(), &[]);
+        holds_all(source.port, &acked);
+        // It read the record rather than ignoring it, which would also serve:
+        // what it settled names the same handover, with `took_over` explicit.
+        let settled = record_json(&pair.source_dir());
+        assert_eq!(settled["state"], "resumed", "strip {strip}: {settled}");
+        assert_eq!(settled["ticket"], older["ticket"], "strip {strip}");
+        assert_eq!(settled["took_over"], false, "strip {strip}: {settled}");
+    }
+}
+
+/// Each build keeps a source fenced that the other one fenced, also when the
+/// record lacks the `took_over` field.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN (scripts/upgrade-harness.sh go-live-run)"]
+fn cross_release_fences_hold_for_the_other_build() {
+    let old = Some(old_bin());
+    for (writer, reader) in [(&old, &None), (&None, &old)] {
+        let pair = Pair::with_source("cross-fence", writer.clone());
+        let mut source = pair.source(&[]);
+        create_n(source.port, 5);
+        pair.attach();
+        let (code, _, err) = pair.go_live(&[]);
+        assert_eq!(code, 0, "{err}");
+        source.restarted();
+        source.kill();
+        // The writer's own fence, before a reader boot settles it in the
+        // reader's format.
+        let written = std::fs::read(pair.source_dir().join(handover::HANDOVER_NAME)).unwrap();
+        for strip in [false, true] {
+            restore_record(&pair.source_dir(), &written, strip);
+            let fenced = Node::boot_with(reader.as_deref(), &pair.source_dir(), &[], BUDGET);
+            is_fenced(fenced.port);
+            drop(fenced);
+            assert_eq!(pair.leaders(), (false, true));
+        }
+    }
+}
+
+/// The record in `dir` as it is on disk, without this build's defaults.
+fn record_json(dir: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(dir.join(handover::HANDOVER_NAME)).unwrap()).unwrap()
+}
+
+/// Puts the record `raw` (as the other build wrote it) back in `dir`; with
+/// `strip`, as a build without `took_over` writes it.
+fn restore_record(dir: &Path, raw: &[u8], strip: bool) {
+    let path = dir.join(handover::HANDOVER_NAME);
+    if !strip {
+        std::fs::write(&path, raw).unwrap();
+        return;
+    }
+    let mut record: serde_json::Value = serde_json::from_slice(raw).unwrap();
+    record.as_object_mut().unwrap().remove("took_over");
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Move and upgrade of a loaded single node through a standby (#4335, ADR 0074
 // sections 1 to 6): a source with history and live job workers, user tasks,
@@ -2732,6 +3375,8 @@ struct Load {
     target: Arc<std::sync::atomic::AtomicU16>,
     /// How many creates the node on each port acknowledged so far.
     created: Arc<Mutex<BTreeMap<u16, u64>>>,
+    /// Of the writer. The workers only finish what it created.
+    pace: Arc<Pace>,
     writer: Option<Background<Acked>>,
     workers: Vec<Background<Acked>>,
 }
@@ -2742,15 +3387,20 @@ impl Load {
     fn start(port: u16) -> Self {
         let target = Arc::new(std::sync::atomic::AtomicU16::new(port));
         let created = Arc::new(Mutex::new(BTreeMap::new()));
+        let pace = Pace::new();
         let began = Instant::now();
         let writer = {
             let (target, created) = (Arc::clone(&target), Arc::clone(&created));
+            let pace = Arc::clone(&pace);
             Background::start(move |stop| {
                 let mut acked = Acked::default();
                 while !stop.load(Ordering::Relaxed) {
                     let port = target.load(Ordering::Relaxed);
                     let body = r#"{"processDefinitionId":"moves"}"#;
-                    if let Some((200, raw)) = request(port, "POST", "/v2/process-instances", body) {
+                    if pace.admits()
+                        && let Some((200, raw)) =
+                            request(port, "POST", "/v2/process-instances", body)
+                    {
                         let key = json(&raw)["processInstanceKey"]
                             .as_str()
                             .unwrap()
@@ -2821,6 +3471,7 @@ impl Load {
         Self {
             target,
             created,
+            pace,
             writer: Some(writer),
             workers: vec![users, jobs],
         }
@@ -3014,10 +3665,11 @@ fn capture_progress_is_not_part_of_the_compared_history() {
     assert_ne!(source, standby(completed, eight), "the position differs");
 }
 
-/// Moves a loaded node, served by `source_bin`, to a standby on this build.
-fn move_a_loaded_node(tag: &str, source_bin: &Path) {
-    let pair = Pair::under_load(tag);
-    let mut source = pair.source_with(source_bin, &pair.source_dir(), &[WHOLE_JOURNAL]);
+/// Moves a loaded node, served by `source_bin` (`None` for this build), to a
+/// standby on this build.
+fn move_a_loaded_node(tag: &str, source_bin: Option<PathBuf>) {
+    let pair = Pair::under_load(tag, source_bin);
+    let mut source = pair.source(&[WHOLE_JOURNAL]);
     deploy(source.port, "moves.bpmn", MOVE_BPMN);
     // History: instances that ran to the end before the standby exists.
     let mut load = Load::start(source.port);
@@ -3027,7 +3679,7 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
 
     pair.attach();
     // The load keeps running through the catch-up and the go-live.
-    let (code, out, err) = run(pair.go_live_under_load());
+    let (code, out, err) = pair.go_live_under_load(&load.pace, &[]);
     assert_eq!(code, 0, "go-live: {err}");
     assert!(out.contains("STANDBY_LEADING"), "{out}");
     source.restarted();
@@ -3189,7 +3841,7 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
 /// The same release on both sides.
 #[test]
 fn a_loaded_node_moves_through_a_standby() {
-    move_a_loaded_node("move", &common::server_bin());
+    move_a_loaded_node("move", None);
 }
 
 /// The source on the previous release, the standby on this one: an upgrade.
@@ -3202,26 +3854,50 @@ fn a_loaded_node_moves_through_a_standby() {
 fn a_loaded_node_upgrades_through_a_standby() {
     let bin = std::env::var_os(PREVIOUS_RELEASE_BIN)
         .expect("NANOBPMN_PREVIOUS_RELEASE_BIN must name the previous release's server binary");
-    move_a_loaded_node("upgrade", Path::new(&bin));
+    move_a_loaded_node("upgrade", Some(PathBuf::from(bin)));
 }
 
-/// How long one start of a node may take in the rehearsal, in seconds.
-const REHEARSAL_START_SECS: &str = "NANOBPMN_REHEARSAL_START_SECS";
+/// A budget of the manual large-data modes: the variable that sets it, in
+/// seconds, and its default.
+struct ManualBudget(&'static str, u64);
 
-/// The start budget `value` names, or an hour: a large directory can recover
-/// for many minutes (ADR 0074 measured 562 s for one first start).
-fn rehearsal_budget(value: Option<&str>) -> Duration {
-    Duration::from_secs(value.map_or(3600, |v| {
-        v.trim()
-            .parse()
-            .expect("NANOBPMN_REHEARSAL_START_SECS must be a number of seconds")
-    }))
+/// One start of a node in the rehearsal. A large directory can recover for
+/// many minutes (ADR 0074 measured 562 s for one first start).
+const REHEARSAL_START: ManualBudget = ManualBudget("NANOBPMN_REHEARSAL_START_SECS", 3600);
+/// The base copy, in the rehearsal and in the write-pause measurement. ADR
+/// 0074 measured 45 minutes for 15.9 GB.
+const MANUAL_ATTACH: ManualBudget = ManualBudget("NANOBPMN_MANUAL_ATTACH_SECS", 4 * 3600);
+
+impl ManualBudget {
+    fn get(&self) -> Duration {
+        self.of(std::env::var(self.0).ok().as_deref())
+    }
+
+    /// The budget `value` names, or the default.
+    fn of(&self, value: Option<&str>) -> Duration {
+        Duration::from_secs(value.map_or(self.1, |v| {
+            v.trim()
+                .parse()
+                .unwrap_or_else(|e| panic!("{} must be a number of seconds: {e}", self.0))
+        }))
+    }
 }
 
 #[test]
-fn a_rehearsal_may_start_for_longer_than_a_test() {
-    assert!(rehearsal_budget(None) > Duration::from_secs(562));
-    assert_eq!(rehearsal_budget(Some("7200")), Duration::from_secs(7200));
+fn a_rehearsal_may_take_longer_than_a_test() {
+    assert!(REHEARSAL_START.of(None) > Duration::from_secs(562));
+    assert!(MANUAL_ATTACH.of(None) > Duration::from_secs(45 * 60));
+    assert_eq!(MANUAL_ATTACH.of(Some("7200")), Duration::from_secs(7200));
+
+    // The attach runs under the budget it is given, not the one of a test. The
+    // source takes its connection and never answers, so it cannot end by itself.
+    let pair = Pair::new("attach-budget");
+    // port-owner: the test, to its end. The port is leased to `pair`.
+    let _silent = std::net::TcpListener::bind(("127.0.0.1", pair.internal)).unwrap();
+    let attach = std::panic::AssertUnwindSafe(|| pair.attach_within(Duration::ZERO));
+    let why = std::panic::catch_unwind(attach).unwrap_err();
+    let why = why.downcast_ref::<String>().unwrap();
+    assert!(why.contains("not done within 0ns"), "{why}");
 }
 
 /// Manual large-data mode: rehearses a move on a copy of a real data
@@ -3230,7 +3906,8 @@ fn a_rehearsal_may_start_for_longer_than_a_test() {
 /// rehearse_a_move -- --ignored --nocapture`. The directory itself is never
 /// written: the source serves a copy. Reports the copy time, the catch-up
 /// time, the source's latency during the copy, and the write pause. Each start
-/// may take an hour, or `NANOBPMN_REHEARSAL_START_SECS`.
+/// may take an hour, or `NANOBPMN_REHEARSAL_START_SECS`; the copy may take four,
+/// or `NANOBPMN_MANUAL_ATTACH_SECS`.
 #[test]
 #[ignore = "manual: needs NANOBPMN_REHEARSAL_DATA_DIR"]
 fn rehearse_a_move_on_a_copy_of_real_data() {
@@ -3238,11 +3915,12 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
         std::env::var_os("NANOBPMN_REHEARSAL_DATA_DIR")
             .expect("set NANOBPMN_REHEARSAL_DATA_DIR to the data directory to rehearse on"),
     );
-    let budget = rehearsal_budget(std::env::var(REHEARSAL_START_SECS).ok().as_deref());
-    let bin = common::server_bin();
-    let pair = Pair::under_load("rehearsal");
+    let budget = REHEARSAL_START.get();
+    let pair = Pair::under_load("rehearsal", None);
     copy_dir(&from, &pair.source_dir());
-    let mut source = pair.source_within(&bin, &pair.source_dir(), &[], budget);
+    let mut source = pair
+        .try_source_within(&pair.source_dir(), &[], budget)
+        .unwrap_or_else(|why| panic!("{why}"));
     deploy(source.port, "moves.bpmn", MOVE_BPMN);
     let load = Load::start(source.port);
     // The write gap across the switch is measured from a create on the source.
@@ -3270,13 +3948,13 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
         })
     };
     let began = Instant::now();
-    pair.attach();
+    pair.attach_within(MANUAL_ATTACH.get());
     let copy_time = began.elapsed();
     let mut latency = probe.finish();
     latency.sort();
 
     // Catch-up until the drain, then the paused handover.
-    let mut go = pair.go_live_under_load();
+    let mut go = pair.unpaced_go_live(&[]);
     go.stdout(Stdio::piped());
     let began = Instant::now();
     let mut child = go.spawn().unwrap();
@@ -3293,7 +3971,7 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
     source.restarted();
     let (drained, leading) = (drained.unwrap(), leading.unwrap());
     // The writer moves on to the new node, so the pause it sees ends there.
-    let leader = Node::boot_with(&bin, &pair.standby_dir(), &[], budget);
+    let leader = Node::boot_with(None, &pair.standby_dir(), &[], budget);
     load.moves_to(leader.port, 0, budget);
     let acked = load.finish();
     // Only this load's instances: the copied history can be any size.
@@ -3349,7 +4027,7 @@ fn a_standby_whose_key_allocator_is_behind_is_refused() {
     let pair = Pair::new("allocator");
     let mut source = pair.source(&[]);
     create_n(source.port, 2);
-    let job = activate(source.port, 1, 600_000).pop_first().unwrap();
+    let job = activate(source.port, 1, 600_000).remove(0).0;
     assert_eq!(complete(source.port, &job), Some(204));
     pair.attach();
     let again = complete(source.port, &job).unwrap();

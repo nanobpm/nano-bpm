@@ -4,6 +4,34 @@
 
 use crate::*;
 
+/// What the client is told when no partition confirmed the broadcast but one
+/// may have applied it. It promises no delivery (#4797): the continuation
+/// lives in one node's memory, and may not exist at all (a lost peer reply).
+pub(crate) const OUTCOME_UNKNOWN_DETAIL: &str = "the signal broadcast's outcome is unknown: \
+     the signal may have been applied on some partitions. Delivery to the others is attempted \
+     but not guaranteed. A retry can deliver the signal twice where it was already applied";
+
+/// The peer reply field saying that the peer finishes the `failedPartitions` it
+/// names, or logs that it gives up (#4797). An older peer omits it: it may do
+/// neither, so the ingress must not rely on it.
+pub(crate) const PEER_OWNS_FAILED_FIELD: &str = "ownsFailedPartitions";
+
+/// A peer's reply to a forwarded broadcast it applied as `out`. The caller must
+/// then hand every failed partition to
+/// [`ServerImpl::continue_peer_signal_broadcast`], which the reply promises.
+pub(crate) fn peer_reply_body(signal_key: Option<u64>, out: &KeyedApply) -> serde_json::Value {
+    serde_json::json!({
+        "signalKey": signal_key
+            .filter(|_| !out.applied.is_empty())
+            .map(|k| k.to_string()),
+        "appliedPartitions": out.applied,
+        // Itemised so the originator marks only these indeterminate.
+        "failedPartitions": out.failed,
+        (PEER_OWNS_FAILED_FIELD): !out.failed.is_empty(),
+        (SIGNAL_REJECTION_FIELD): out.rejected.as_ref().map(|(_, detail)| detail),
+    })
+}
+
 /// Classifies a signal broadcast's proposal, observed in time or late. A
 /// broadcast is never re-sent to a partition whose outcome is unknown, so a
 /// proposal admission refused, which provably never entered the log, must not
@@ -41,18 +69,19 @@ impl ServerImpl {
     /// other partition is owed by this node too. With a key, the originator
     /// keeps delivering the others and only the late partitions are.
     ///
-    /// `accepted` is whether this node applied any partition of the request.
-    /// A key alone does not prove that: it came with the request.
+    /// `out` is this node's local apply. It accepted the broadcast if it
+    /// applied any partition: a key alone does not prove that, since it came
+    /// with the request. A failed partition with no late outcome to wait for
+    /// leaves nothing to continue without a key, which is logged (#4797).
     pub(crate) fn continue_peer_signal_broadcast(
         &self,
         signal_name: String,
         variables: Option<serde_json::Map<String, serde_json::Value>>,
         operation_reference: Option<i64>,
         signal_key: Option<u64>,
-        accepted: bool,
-        late: Vec<(u64, LateApply)>,
+        out: KeyedApply,
     ) {
-        let indeterminate: std::collections::BTreeSet<u64> = late.iter().map(|(p, _)| *p).collect();
+        let indeterminate: std::collections::BTreeSet<u64> = out.failed.into_iter().collect();
         let completed = match signal_key {
             Some(_) => (0..self.engine.topology().num_partitions)
                 .filter(|p| !indeterminate.contains(p))
@@ -64,11 +93,12 @@ impl ServerImpl {
             variables,
             operation_reference,
             signal_key,
-            accepted,
+            accepted: !out.applied.is_empty(),
             completed,
             indeterminate,
             rejected: None,
-            late,
+            late: out.late,
+            peer_owned: Default::default(),
         });
     }
 
@@ -83,7 +113,8 @@ impl ServerImpl {
     /// are never re-sent, so no signal is delivered twice. Does nothing for a
     /// broadcast that is complete, refused, or confirmed undelivered (its
     /// client is told to retry). Lives in memory: a restart of this node
-    /// ends it.
+    /// ends it. Wherever it gives up it logs an error (#4797), since nothing
+    /// resumes the broadcast afterwards.
     pub(crate) fn continue_signal_broadcast(&self, mut fanout: SignalFanout) {
         /// About a minute, to ride out an election or a member restart.
         const ATTEMPTS: u32 = 120;
@@ -93,6 +124,11 @@ impl ServerImpl {
             || (fanout.late.is_empty()
                 && (fanout.signal_key.is_none() || fanout.owed(&all).is_empty()))
         {
+            // Otherwise it is complete, or its client was told that it was
+            // applied nowhere.
+            if fanout.accepted || !fanout.indeterminate.is_empty() {
+                fanout.log_given_up(&all);
+            }
             return;
         }
         let server = self.clone();
@@ -117,18 +153,13 @@ impl ServerImpl {
                 fanout.absorb_late(p, outcome);
                 server.signal_jobs_available();
             }
-            let owed = fanout.owed(&all);
-            if owed.is_empty() && fanout.indeterminate.is_empty() {
+            if !fanout.log_given_up(&all) {
                 tracing::info!(
                     signal_name = %fanout.signal_name,
-                    "signal broadcast completed after its client was answered"
-                );
-            } else {
-                tracing::error!(
-                    signal_name = %fanout.signal_name,
-                    unknown = ?fanout.indeterminate,
-                    undelivered = ?owed,
-                    "signal broadcast ended incomplete"
+                    peer_owned = ?fanout.peer_owned,
+                    // The upgrade harness looks for this text in the binary
+                    // (`BACKGROUND_DELIVERY_MARK`): change both together.
+                    "signal broadcast completed here after its client was answered"
                 );
             }
         });
@@ -282,6 +313,12 @@ pub(crate) struct SignalFanout {
     pub(crate) rejected: Option<(u16, String)>,
     /// The indeterminate partitions whose outcome is still to come.
     pub(crate) late: Vec<(u64, LateApply)>,
+    /// The indeterminate partitions a peer said it owns
+    /// ([`PEER_OWNS_FAILED_FIELD`]): that peer finishes them, or logs that it
+    /// gives up ([`ServerImpl::continue_peer_signal_broadcast`]). A partition
+    /// whose peer reply was lost, or came from an older peer, is not among
+    /// them (#4797).
+    pub(crate) peer_owned: std::collections::BTreeSet<u64>,
 }
 
 impl SignalFanout {
@@ -291,6 +328,40 @@ impl SignalFanout {
             .copied()
             .filter(|p| signal_partition_owed(*p, &self.completed, &self.indeterminate))
             .collect()
+    }
+
+    /// The partitions this node leaves for good when it stops now (#4797):
+    /// those that may or may not have applied, and those that did not. `None`
+    /// when nothing is left, here or beyond what a peer finishes.
+    pub(crate) fn given_up(&self, all: &[u64]) -> Option<(Vec<u64>, Vec<u64>)> {
+        let unknown: Vec<u64> = self
+            .indeterminate
+            .difference(&self.peer_owned)
+            .copied()
+            .collect();
+        // Without a key the reporting peer owes every other partition too.
+        let undelivered = if self.signal_key.is_none() && !self.peer_owned.is_empty() {
+            Vec::new()
+        } else {
+            self.owed(all)
+        };
+        (!unknown.is_empty() || !undelivered.is_empty()).then_some((unknown, undelivered))
+    }
+
+    /// Logs what [`Self::given_up`] leaves, and returns whether it left any.
+    pub(crate) fn log_given_up(&self, all: &[u64]) -> bool {
+        let Some((unknown, undelivered)) = self.given_up(all) else {
+            return false;
+        };
+        tracing::error!(
+            signal_name = %self.signal_name,
+            ?unknown,
+            ?undelivered,
+            rejected = ?self.rejected,
+            "signal broadcast given up incomplete: this node delivers it no further, so the \
+             undelivered partitions, and the unknown ones, may lack it"
+        );
+        true
     }
 
     /// Folds in a peer's reply for the partitions `asked`. Returns whether
@@ -310,6 +381,18 @@ impl SignalFanout {
             &mut self.indeterminate,
             &mut self.rejected,
         );
+        let owns = body
+            .and_then(|b| b.get(PEER_OWNS_FAILED_FIELD))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if unknown
+            && owns
+            && let Some(failed) = parse_signal_fanout_failed(body)
+        {
+            let named = failed.into_iter().filter(|p| asked.contains(p));
+            self.peer_owned
+                .extend(named.filter(|p| self.indeterminate.contains(p)));
+        }
         // Only owed partitions are asked for, so none was completed before.
         self.accepted |= asked.iter().any(|p| self.completed.contains(p));
         unknown
@@ -318,7 +401,7 @@ impl SignalFanout {
     /// Folds in one local apply.
     pub(crate) fn absorb_local(&mut self, out: KeyedApply) {
         if self.signal_key.is_none() {
-            self.signal_key = signal_key_of(&out.events);
+            self.signal_key = out.events.find(signal_key_of);
         }
         self.accepted |= !out.applied.is_empty();
         self.completed.extend(out.applied);
@@ -335,7 +418,7 @@ impl SignalFanout {
             RoutedApply::Applied(events) => {
                 self.indeterminate.remove(&p);
                 self.absorb_local(KeyedApply {
-                    events,
+                    events: AppliedEvents::from(events),
                     applied: vec![p],
                     ..Default::default()
                 });

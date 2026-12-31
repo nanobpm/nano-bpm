@@ -19,6 +19,9 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[path = "member_report.rs"]
+pub mod member_report;
+
 use crate::common::server_command;
 use crate::ports::reserve_node_ports;
 use crate::server_guard::{self, ServerGuard};
@@ -34,16 +37,19 @@ pub struct Member {
 /// `size` members, each owning `partitions / size` partitions, replicated to
 /// every member (RF = `size`).
 impl Member {
-    /// The file the member's stderr is appended to, across restarts.
+    /// The file the member's output is appended to, across restarts.
     pub fn log_path(&self) -> PathBuf {
-        self.data.with_file_name("stderr.log")
+        member_report::log_path(&self.data)
     }
 
-    /// The last `lines` lines of the member's stderr log.
+    /// The last `lines` lines of the member's log.
     pub fn log_tail(&self, lines: usize) -> String {
-        let text = std::fs::read_to_string(self.log_path()).unwrap_or_default();
-        let all: Vec<&str> = text.lines().collect();
-        all[all.len().saturating_sub(lines)..].join("\n")
+        member_report::log_tail(&self.data, lines)
+    }
+
+    /// Why the member stopped, if it exited: its status and its last panic.
+    fn exit_reason(&self) -> Option<String> {
+        member_report::exit_reason(self.guard.as_ref()?, &self.data)
     }
 }
 
@@ -55,20 +61,22 @@ pub struct Cluster {
     pub members: Vec<Member>,
 }
 
-/// On a failing test, report every member's exit status and stderr tail
-/// (#4633), so a timeout or an unexpected exit says why.
+/// On a failing test, report every member (#4633), so a timeout or an
+/// unexpected exit says why.
 impl Drop for Cluster {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             return;
         }
-        for (id, m) in self.members.iter_mut().enumerate() {
-            let state = match m.guard.as_mut().map(|g| g.exited()) {
-                None => "stopped".to_string(),
-                Some(None) => "running".to_string(),
-                Some(Some(status)) => format!("exited ({status})"),
+        for (id, m) in self.members.iter().enumerate() {
+            // A frozen member would only use up the request's time limit.
+            let ask = || {
+                let (_, body) =
+                    (!m.paused).then(|| request(m.port, "GET", "/debug/raft", None))??;
+                Some(body)
             };
-            eprintln!("--- node {id} ({state}), stderr tail:\n{}", m.log_tail(40));
+            let report = member_report::member_report(id, m.guard.as_ref(), &m.data, ask);
+            eprintln!("{report}");
         }
     }
 }
@@ -141,15 +149,8 @@ impl Cluster {
         let mut cmd = server_command();
         // Keep the member's output (#4633): an unexpected exit is reported
         // with its status and the log tail, not a bare "exited".
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(m.log_path())
-            .expect("open the member's stderr log");
-        let out = log.try_clone().expect("clone the member's log handle");
-        cmd.stdout(out)
-            .stderr(log)
-            .env("NANOBPMN_DATA_DIR", &m.data)
+        member_report::keep_output(&mut cmd, &m.data);
+        cmd.env("NANOBPMN_DATA_DIR", &m.data)
             .env("NANOBPMN_NODES", &self.nodes)
             .env("NANOBPMN_NODE_ID", id.to_string())
             .env("NANOBPMN_RF", size.to_string())
@@ -244,15 +245,11 @@ impl Cluster {
             .collect()
     }
 
-    pub fn assert_running(&mut self) {
-        for (id, m) in self.members.iter_mut().enumerate() {
-            if let Some(guard) = m.guard.as_mut()
-                && let Some(status) = guard.exited()
-            {
-                panic!(
-                    "node {id} exited unexpectedly ({status}); stderr tail:\n{}",
-                    m.log_tail(80)
-                );
+    /// Fails if a started member has exited by itself.
+    pub fn assert_running(&self) {
+        for (id, m) in self.members.iter().enumerate() {
+            if let Some(reason) = m.exit_reason() {
+                panic!("node {id} {reason}\nstderr tail:\n{}", m.log_tail(80));
             }
         }
     }
@@ -285,11 +282,13 @@ impl Cluster {
     }
 
     /// Every running member answers and agrees on a RUNNING leader for every
-    /// partition. Returns the agreed leader view.
+    /// partition. Returns the agreed leader view. Fails at once if a started
+    /// member has exited: it cannot answer any more.
     pub fn wait_converged(&self, what: &str) -> Vec<i64> {
         let running = self.running();
         let mut agreed = Vec::new();
         wait_for(what, Duration::from_secs(90), || {
+            self.assert_running();
             let views: Option<Vec<_>> = running.iter().map(|&id| self.leaders(id)).collect();
             let Some(v) = views else { return false };
             let ok = v[0]

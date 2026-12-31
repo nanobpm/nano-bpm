@@ -224,6 +224,8 @@ impl Engine {
         self.state.assert_scope_teardown_announced_consistent();
         #[cfg(test)]
         self.state.assert_element_resource_index_consistent();
+        #[cfg(test)]
+        self.assert_scope_plans_consistent();
     }
 
     /// Emits the `ResourceDeleted` of every deletion draining here whose
@@ -274,9 +276,13 @@ impl Engine {
     /// path (production apply and the debugger) so they cannot drift: the
     /// conditional index may have been built or absorbed during the failed
     /// plan, so it is dropped rather than carried into a later
-    /// `ContinueFanout` (#3102).
+    /// `ContinueFanout` (#3102). The scope teardown plans stay (#4799): what
+    /// the failed plan changed, it changed through [`Engine::emit`], which
+    /// keeps them in step.
     pub(super) fn discard_rejected_command_state(&mut self) {
         self.conditional_index = None;
+        #[cfg(test)]
+        self.assert_scope_plans_consistent();
     }
 
     pub(super) fn clear_command_scratch(&mut self) {
@@ -494,7 +500,9 @@ impl Engine {
         self.pending_correlation_ack = None;
         self.buffer_candidates.clear();
         self.sweep_from = 0;
-        self.drain_watch.reset();
+        let state = &self.state;
+        self.drain_watch
+            .reset(|instance| state.scope_teardowns_in(instance).next().is_some());
         // A staged install `Commit` re-emits its whole unit into ONE atomic
         // journal frame sized against `MAX_STAGED_INSTALL_BYTES` (#2387), so
         // no install command may append unbudgeted follow-on events: the
@@ -6882,6 +6890,7 @@ impl Engine {
                     instance_key,
                     element_instance_key: eik,
                     element_id: element_id.clone(),
+                    ended_at: 0,
                 },
             );
             // #901: a completing sub-process that holds compensable
@@ -8119,6 +8128,27 @@ impl Engine {
         )
     }
 
+    /// Whether element lifecycle records carry their instant (#4906): always,
+    /// unless this host defers to the partition's
+    /// [`super::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY`] latch and it is unset.
+    pub(super) fn records_element_instants(&self) -> bool {
+        self.element_lifecycle_instants
+            || self
+                .state
+                .activated_capabilities
+                .contains(super::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY)
+    }
+
+    /// The instant element lifecycle records carry (#4906): the command's
+    /// `now`, or `0` (unknown) while they carry none.
+    fn element_instant(&self) -> u64 {
+        if self.records_element_instants() {
+            self.now
+        } else {
+            0
+        }
+    }
+
     /// The record [`Self::emit`] journals for `event` — terminal deadlines,
     /// audit references and the delivery key (`delivery_key`, minted by the
     /// caller when [`Self::needs_delivery_key`]) applied. The single
@@ -8126,6 +8156,52 @@ impl Engine {
     /// before it runs (#3589), so the two cannot drift.
     pub(super) fn normalize_emission(&self, event: Event, delivery_key: Key) -> Event {
         match event {
+            // The element-instance dates (#4906). Stamped only here, so no
+            // emission site can forget or disagree on one.
+            Event::ElementActivating {
+                instance_key,
+                element_instance_key,
+                element_id,
+                scope,
+                started_at: _,
+                race,
+            } => Event::ElementActivating {
+                instance_key,
+                element_instance_key,
+                element_id,
+                scope,
+                started_at: self.element_instant(),
+                race,
+            },
+            Event::ElementCompleted {
+                instance_key,
+                element_instance_key,
+                element_id,
+                ended_at: _,
+            } => Event::ElementCompleted {
+                instance_key,
+                element_instance_key,
+                element_id,
+                ended_at: self.element_instant(),
+            },
+            Event::ElementTerminated {
+                instance_key,
+                element_instance_key,
+                element_id,
+                ended_at: _,
+            } => Event::ElementTerminated {
+                instance_key,
+                element_instance_key,
+                element_id,
+                ended_at: self.element_instant(),
+            },
+            Event::ProcessInstanceTerminated {
+                instance_key,
+                terminated_at: _,
+            } => Event::ProcessInstanceTerminated {
+                instance_key,
+                terminated_at: self.element_instant(),
+            },
             Event::JobCompleted {
                 job_key,
                 instance_key,
@@ -8262,7 +8338,7 @@ impl Engine {
             _ => None,
         };
         if let Event::ProcessInstanceCompleted { instance_key }
-        | Event::ProcessInstanceTerminated { instance_key } = &event
+        | Event::ProcessInstanceTerminated { instance_key, .. } = &event
         {
             self.cleanup_agent_instances(log, *instance_key);
         }
@@ -8307,7 +8383,7 @@ impl Engine {
                     self.forgotten_vars.remove(instance_key);
                 }
                 Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } => {
+                | Event::ProcessInstanceTerminated { instance_key, .. } => {
                     self.dirty_vars.remove(instance_key);
                     self.forgotten_vars.insert(*instance_key);
                 }
@@ -8321,7 +8397,7 @@ impl Engine {
         // Before the reducer drops the payload (ADR 0012); an `Arc` bump.
         if self.track_ended_vars {
             if let Event::ProcessInstanceCompleted { instance_key }
-            | Event::ProcessInstanceTerminated { instance_key } = &event
+            | Event::ProcessInstanceTerminated { instance_key, .. } = &event
             {
                 if let Some(instance) = self.state.instances.get(instance_key) {
                     let mut ancestors = Vec::new();
@@ -8348,10 +8424,14 @@ impl Engine {
         self.note_drain_candidate(&event, resolution.as_ref().map(|r| r.1));
         let verify_spill_index = self.spill_index_test_baseline();
         let scope_watch = self.scope_watch_before(&event);
+        let scope_plans = self.scope_plans_before(&event);
         self.stranded_before_apply(&event);
         state::apply(&mut self.state, &event);
         if let Some(before) = scope_watch {
             self.scope_watch_after(before);
+        }
+        if let Some(before) = scope_plans {
+            self.scope_plans_after(before, &event);
         }
         self.spill_index
             .note_event(&event, self.state.instances.len());
@@ -8378,6 +8458,14 @@ impl Engine {
         // scan for it in this window.
         if let Event::ProcessInstanceResumed { instance_key } = event {
             self.drain_watch.untrack(*instance_key);
+            return;
+        }
+        if let Event::FanoutContinuationCleared { key, .. } = event {
+            if let Some(state::FanoutContinuation::ScopeTeardown { instance_key, .. }) =
+                self.state.pending_fanouts.get(key)
+            {
+                self.drain_watch.release_counts(*instance_key);
+            }
             return;
         }
         let target = match (event, settled_job) {

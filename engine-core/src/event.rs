@@ -288,6 +288,14 @@ pub struct MessageStartCorrelation {
     pub lock_partition: Option<u64>,
 }
 
+/// Omits an unknown (`0`) element instant (#4906), so a record without one
+/// keeps the shape earlier builds write.
+#[cfg(feature = "serde")]
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "serde's signature")]
+pub(crate) fn is_zero_instant(at: &u64) -> bool {
+    *at == 0
+}
+
 /// A fact emitted by the engine. The ordering of a command's returned events is
 /// the order in which they occurred.
 ///
@@ -914,6 +922,18 @@ pub enum Event {
         /// `ElementActivated`, which records the scope.
         #[cfg_attr(feature = "serde", serde(default))]
         scope: Key,
+        /// The logical instant the element started (the command's `now`,
+        /// #4906), its `startDate`, so every projection of the same log
+        /// derives the same date instead of stamping its own wall clock.
+        /// Emission sites write `0`; `Engine::normalize_emission` stamps it.
+        /// `0` (omitted from the record) means unknown: the record predates
+        /// the field, or its partition had not yet activated
+        /// `element-lifecycle-instants-v1`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_zero_instant")
+        )]
+        started_at: u64,
         /// LEGACY (#1676, retired by #2004): the event-based gateway element
         /// instance whose deferred choice armed this (catch) element instance.
         /// Before the `event-gateway-runtime-v1` latch is set, this build
@@ -954,6 +974,13 @@ pub enum Event {
         instance_key: Key,
         element_instance_key: Key,
         element_id: ElementId,
+        /// The logical instant the element ended (the command's `now`, #4906),
+        /// its `endDate`. See `started_at` on [`Event::ElementActivating`].
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_zero_instant")
+        )]
+        ended_at: u64,
     },
     /// An element instance entered `TERMINATING`: it is being torn down
     /// without completing — interrupted by an interrupting boundary event or
@@ -970,6 +997,13 @@ pub enum Event {
         instance_key: Key,
         element_instance_key: Key,
         element_id: ElementId,
+        /// The logical instant the element ended (the command's `now`, #4906),
+        /// its `endDate`. See `started_at` on [`Event::ElementActivating`].
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_zero_instant")
+        )]
+        ended_at: u64,
     },
 
     /// A split gateway (exclusive, or an inclusive fork) selected its outgoing
@@ -1647,7 +1681,18 @@ pub enum Event {
     /// complete normally). The resource-cancellation events this command
     /// produced (`JobCanceled`, `TimerCanceled`, `MessageSubscriptionCanceled`)
     /// precede it; this event closes any still-active incident on the instance.
-    ProcessInstanceTerminated { instance_key: Key },
+    ProcessInstanceTerminated {
+        instance_key: Key,
+        /// The logical instant of the termination (the command's `now`,
+        /// #4906): the `endDate` of every element instance still open, which
+        /// has no terminal record of its own. See `started_at` on
+        /// [`Event::ElementActivating`].
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_zero_instant")
+        )]
+        terminated_at: u64,
+    },
 
     /// Cancellation of a process instance began, but one or more user tasks are
     /// running their `canceling` task listeners (ADR 0037 §6). The instance's
@@ -3586,7 +3631,7 @@ impl Event {
     pub fn terminal_instance_key(&self) -> Option<Key> {
         match self {
             Event::ProcessInstanceCompleted { instance_key }
-            | Event::ProcessInstanceTerminated { instance_key } => Some(*instance_key),
+            | Event::ProcessInstanceTerminated { instance_key, .. } => Some(*instance_key),
             _ => None,
         }
     }
@@ -3687,7 +3732,7 @@ impl Event {
             | Event::VariablesLostQuarantined { instance_key, .. }
             | Event::OrphanStampSuperseded { instance_key, .. }
             | Event::ProcessInstanceCompleted { instance_key }
-            | Event::ProcessInstanceTerminated { instance_key }
+            | Event::ProcessInstanceTerminated { instance_key, .. }
             | Event::ProcessInstanceHistoryDeleted { instance_key, .. } => Some(*instance_key),
             // A standalone decision evaluation (and its deletion) belongs to no
             // process instance: `0` is the "none" sentinel (Zeebe's `-1`).
@@ -5223,7 +5268,10 @@ mod event_decode_tests {
                 episode: 3,
             },
             Event::ProcessInstanceCompleted { instance_key: 1 },
-            Event::ProcessInstanceTerminated { instance_key: 1 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: 0,
+            },
             Event::DeploymentCreated {
                 deployment_key: 9,
                 reused_process_definition_key: 0,

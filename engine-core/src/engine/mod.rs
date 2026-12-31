@@ -69,6 +69,7 @@ mod multi_instance;
 mod publication_decision;
 mod resolve;
 pub mod resource_deletion;
+mod scope_plan;
 mod setup;
 mod signal_output_chunk;
 mod signal_output_stage;
@@ -88,6 +89,14 @@ mod timers_catch;
 #[cfg(any(test, kani))]
 mod token_flow;
 mod user_task;
+/// The capability (#4906) under which element lifecycle records carry the
+/// instant they happened, the element instance's `startDate`/`endDate`. The
+/// previous release writes the records without it, so replicas would journal
+/// different events. A replicated partition activates it only through the
+/// generic one-way latch (#4237). A host no other binary replicates runs it
+/// without the latch ([`Engine::set_element_lifecycle_instants`]).
+pub const ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY: &str = "element-lifecycle-instants-v1";
+
 pub use adhoc::{
     adhoc_inner_instance_id, ADHOC_CANCELLED_END_LISTENERS_CAPABILITY,
     ADHOC_COMPLETION_WAIT_CAPABILITY, ADHOC_INNER_INSTANCE_ID_POSTFIX,
@@ -602,6 +611,12 @@ pub struct Engine {
     /// replicated host turns it off, so its replicas switch only on the
     /// generic latch. Host-set, never persisted.
     adhoc_cancelled_end_listeners: bool,
+    /// Whether element lifecycle records carry their instant (#4906) although
+    /// the partition did not activate
+    /// [`ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY`]. On by default; a replicated
+    /// host turns it off, so its replicas switch only on the generic latch.
+    /// Host-set, never persisted.
+    element_lifecycle_instants: bool,
     /// Whether a byte-bounded broadcast may stage an oversized signal
     /// recipient's output across commands (#3611) instead of delivering it
     /// whole in one command (the previous release's emission). On by
@@ -716,6 +731,12 @@ pub struct Engine {
     /// instance visits what the recipient changed, not the whole instance.
     /// Per-command scratch.
     drain_watch: drain_watch::DrainWatch,
+    /// The plan of each pending staged scope teardown, by its subscription
+    /// key (#4799). Derived from the state, never journaled or snapshotted.
+    scope_plans: scope_plan::ScopePlans,
+    /// Test-only: derive every chunk's plan afresh, to compare the events.
+    #[cfg(test)]
+    scope_plans_disabled: bool,
 }
 
 /// A unit of internal work in the processing loop — one transition of the BPMN

@@ -100,6 +100,15 @@ impl ChainDigest {
         I: IntoIterator<Item = &'a Event>,
         I::IntoIter: ExactSizeIterator,
     {
+        self.sized_fold(index, start_dispatch_rr, events).0
+    }
+
+    /// [`fold`](Self::fold), plus the serialized size of `events` in bytes.
+    fn sized_fold<'a, I>(&self, index: u64, start_dispatch_rr: u64, events: I) -> (Self, u64)
+    where
+        I: IntoIterator<Item = &'a Event>,
+        I::IntoIter: ExactSizeIterator,
+    {
         self.fold_with(
             index,
             start_dispatch_rr,
@@ -123,34 +132,38 @@ impl ChainDigest {
         self.fold_with(index, start_dispatch_rr, lines.iter(), |sink, line| {
             sink.0.update(line.as_bytes());
         })
+        .0
     }
 
     /// The one definition of the chain hash; `write` hashes a record's JSON.
+    /// Also returns how many bytes `write` wrote through the sink.
     fn fold_with<R>(
         &self,
         index: u64,
         start_dispatch_rr: u64,
         records: impl ExactSizeIterator<Item = R>,
         write: impl Fn(&mut HashSink<'_>, R),
-    ) -> Self {
+    ) -> (Self, u64) {
         let mut hasher = Sha256::new();
         hasher.update(DOMAIN_V1);
         hasher.update(self.hash);
         hasher.update(index.to_le_bytes());
         hasher.update(start_dispatch_rr.to_le_bytes());
         hasher.update((records.len() as u64).to_le_bytes());
-        let mut sink = HashSink(&mut hasher);
+        let mut sink = HashSink(&mut hasher, 0);
         for record in records {
             write(&mut sink, record);
             // Compact JSON never contains a raw '\n', so the terminator is an
             // unambiguous record separator.
             sink.0.update(b"\n");
         }
-        Self {
+        let bytes = sink.1;
+        let chain = Self {
             version: self.version,
             base: self.base,
             hash: hasher.finalize().into(),
-        }
+        };
+        (chain, bytes)
     }
 
     /// The hex form of [`hash`](Self::hash) (operator-facing logs).
@@ -249,15 +262,30 @@ pub fn next_entry_digest(
     start_dispatch_rr: u64,
     events: &[Event],
 ) -> EntryDigest {
+    sized_entry_digest(prev_raft_state, index, start_dispatch_rr, events, false).0
+}
+
+/// The digest of entry `index`, a cutover entry or not, plus the serialized
+/// size of its `events` in bytes.
+pub(crate) fn sized_entry_digest(
+    prev_raft_state: Option<&str>,
+    index: u64,
+    start_dispatch_rr: u64,
+    events: &[Event],
+    cutover: bool,
+) -> (EntryDigest, u64) {
     let prev = prev_raft_state
+        .filter(|_| !cutover)
         .and_then(chain_of_raft_state)
         .filter(|c| c.version == CHAIN_VERSION)
         .unwrap_or_else(|| ChainDigest::genesis(index));
-    EntryDigest {
-        chain: prev.fold(index, start_dispatch_rr, events),
+    let (chain, bytes) = prev.sized_fold(index, start_dispatch_rr, events);
+    let digest = EntryDigest {
+        chain,
         events: events.len() as u64,
-        cutover: false,
-    }
+        cutover,
+    };
+    (digest, bytes)
 }
 
 /// The chain digest of a replicated **cutover** entry (#1692): entry `index`
@@ -267,11 +295,7 @@ pub fn next_entry_digest(
 /// resumes for replicas whose chains started at different indices (a rolling
 /// upgrade of in-place replicas) without forcing a snapshot resync.
 pub fn cutover_entry_digest(index: u64, start_dispatch_rr: u64, events: &[Event]) -> EntryDigest {
-    EntryDigest {
-        chain: ChainDigest::genesis(index).fold(index, start_dispatch_rr, events),
-        events: events.len() as u64,
-        cutover: true,
-    }
+    sized_entry_digest(None, index, start_dispatch_rr, events, true).0
 }
 
 /// A journal whose recorded chain digests do not re-derive (#1664): either the
@@ -432,12 +456,14 @@ pub fn verify_journal_chain(
     Ok((verified, prev))
 }
 
-/// An infallible `io::Write` adapter feeding a SHA-256 hasher.
-struct HashSink<'a>(&'a mut Sha256);
+/// An infallible `io::Write` adapter feeding a SHA-256 hasher: the hasher, and
+/// how many bytes were written to it through this adapter.
+struct HashSink<'a>(&'a mut Sha256, u64);
 
 impl std::io::Write for HashSink<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0.update(buf);
+        self.1 += buf.len() as u64;
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
