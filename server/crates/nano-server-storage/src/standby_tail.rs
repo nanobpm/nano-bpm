@@ -295,20 +295,19 @@ pub fn decide_hold(
 }
 
 /// Gathers [`decide_hold`]'s inputs from the live log: each sealed segment's
-/// end and size, and the active segment's size.
+/// end and size, and the size of what is not registered as sealed yet: the
+/// active segment, and one that is being sealed (#5070).
 pub fn hold_inputs(shared: &SegShared) -> (Vec<u64>, Vec<u64>, u64) {
-    let sealed = shared
-        .sealed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let (sealed, active) = {
+        let sealed = shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
+        (sealed.clone(), shared.unregistered_bytes(&sealed))
+    };
     let mut ends = Vec::with_capacity(sealed.len());
     let mut bytes = Vec::with_capacity(sealed.len());
     for s in &sealed {
         ends.push(s.end);
         bytes.push(fs::metadata(&s.path).map_or(0, |m| m.len()));
     }
-    let active = fs::metadata(&shared.active_path).map_or(0, |m| m.len());
     (ends, bytes, active)
 }
 

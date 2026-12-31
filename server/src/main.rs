@@ -4788,7 +4788,7 @@ type ShardChannel = (
 /// exporter thread per shard, so read-model projection scales with cores instead
 /// of funnelling every partition through a single thread (opening #1). Each owned
 /// journal's events are routed to its partition's shard (in the shared-writer path
-/// via the per-partition exporter cell; otherwise via `persist()`), and the
+/// via the per-partition exporter cell; otherwise via its own exporter), and the
 /// exporter must be wired before `ServerImpl::new` so a fresh journal's seed
 /// deployment is projected. Threads are spawned after so they can route hot-state
 /// eviction back to the owning partition.
