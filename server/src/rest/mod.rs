@@ -6,6 +6,7 @@
 
 mod batch_operations;
 mod cluster_admin;
+mod decisions;
 mod incidents;
 mod jobs;
 mod messaging;
@@ -34,6 +35,7 @@ mod tests;
 pub(crate) const AREA_SOURCES: &[(&str, &str)] = &[
     ("batch_operations.rs", include_str!("batch_operations.rs")),
     ("cluster_admin.rs", include_str!("cluster_admin.rs")),
+    ("decisions.rs", include_str!("decisions.rs")),
     ("incidents.rs", include_str!("incidents.rs")),
     ("jobs.rs", include_str!("jobs.rs")),
     ("messaging.rs", include_str!("messaging.rs")),
