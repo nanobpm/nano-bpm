@@ -156,6 +156,10 @@ pub const MAX_QUEUED_BOUNDED_JOBS: usize = 1024;
 /// hold (#4819).
 const MAX_QUEUED_LIVENESS_PROBES: usize = 4;
 
+/// How many [`DeepthiHandle::try_diagnostic_within`] jobs one engine mailbox
+/// may hold (#4995).
+const MAX_QUEUED_DIAGNOSTICS: usize = 8;
+
 /// The places in an engine's mailbox for jobs whose caller may give up. A job
 /// owns its permit, so it is released when the job leaves the queue, not when
 /// its caller gives up.
@@ -171,6 +175,10 @@ struct JobAllowances {
     /// [`DeepthiHandle::try_liveness_probe`] (#4819): never used up by other
     /// callers, whose abandoned jobs would make a busy engine look dead.
     liveness: Arc<Semaphore>,
+    /// [`DeepthiHandle::try_diagnostic_within`] (#4995), which waits for one.
+    /// Apart from the others, so debug requests that pile up on a busy engine
+    /// never get a client's read refused.
+    diagnostics: Arc<Semaphore>,
 }
 
 impl JobAllowances {
@@ -181,6 +189,7 @@ impl JobAllowances {
             high: of(MAX_QUEUED_BOUNDED_JOBS),
             low: of(MAX_QUEUED_BOUNDED_JOBS),
             liveness: of(MAX_QUEUED_LIVENESS_PROBES),
+            diagnostics: of(MAX_QUEUED_DIAGNOSTICS),
         }
     }
 }
@@ -800,6 +809,23 @@ impl DeepthiHandle {
         R: Send + 'static,
     {
         tokio::time::timeout(bound, self.try_with_within(bound, &Arc::new(()), f))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// A read-only `f` for a debug route (#4995): `None` when the actor is dead
+    /// or has not finished `f` within `bound`, the wait for a place included.
+    /// It has a few places of its own in the queue, so debug requests cannot
+    /// keep other reads out. Only for an `f` without effects: one that started
+    /// runs to its end, one still queued at the bound is withdrawn.
+    pub async fn try_diagnostic_within<R, F>(&self, bound: std::time::Duration, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let places = &self.mb.allowances.diagnostics;
+        tokio::time::timeout(bound, self.try_with_place(places, Priority::High, f))
             .await
             .ok()
             .flatten()
@@ -1509,6 +1535,45 @@ mod tests {
         assert_eq!(
             h.try_probe_within(Duration::from_secs(5), |_j| 7).await,
             Some(7)
+        );
+    }
+
+    /// #4995 review: debug requests given up on a stalled actor take none of the
+    /// places of the client reads, and only a few in the queue. None of them
+    /// runs late, and their places come back.
+    #[tokio::test]
+    async fn abandoned_diagnostics_do_not_keep_a_bounded_read_out() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let stats = Arc::clone(h.stats());
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_journal| {
+            let _ = in_tx.send(());
+            let _ = gate_rx.recv();
+        });
+        in_rx.recv().expect("the actor is stalled in a job");
+        let ran = Arc::new(AtomicBool::new(false));
+        for _ in 0..MAX_QUEUED_BOUNDED_JOBS + 10 {
+            let ran = Arc::clone(&ran);
+            let given_up = h.try_diagnostic_within(Duration::ZERO, move |_j| {
+                ran.store(true, Ordering::SeqCst);
+            });
+            assert_eq!(given_up.await, None);
+        }
+        let queued = stats.hi_depth.load(Ordering::Relaxed);
+        let lease = Arc::new(());
+        let mut read = std::pin::pin!(h.try_with_within(Duration::from_secs(30), &lease, |_j| 7));
+        let refused = futures_util::FutureExt::now_or_never(read.as_mut());
+        gate_tx.send(()).expect("release gate");
+        assert_eq!(refused, None, "the read is queued, not refused");
+        assert_eq!(read.await, Some(7));
+        assert_eq!(queued, MAX_QUEUED_DIAGNOSTICS);
+        assert!(!ran.load(Ordering::SeqCst), "a withdrawn one must not run");
+        assert_eq!(
+            h.try_diagnostic_within(Duration::from_secs(30), |_j| 7)
+                .await,
+            Some(7),
+            "a drained queue admits again"
         );
     }
 

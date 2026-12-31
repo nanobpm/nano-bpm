@@ -73,7 +73,7 @@ where
     F: FnOnce(&mut Journal) -> R + Send + 'static,
 {
     let asked = asked.into_iter().map(|(about, engine, f)| async move {
-        (about, engine.try_probe_within(ANSWER_BOUND, f).await)
+        (about, engine.try_diagnostic_within(ANSWER_BOUND, f).await)
     });
     futures_util::future::join_all(asked).await
 }
@@ -304,6 +304,29 @@ mod tests {
         assert_eq!(body, format!("partition=9 node=0\n    unhosted={key}\n"));
     }
 
+    /// Debug requests given up on a busy engine must not get a client's read of
+    /// that partition refused.
+    #[tokio::test]
+    async fn abandoned_dumps_do_not_keep_a_client_read_out() {
+        use futures_util::FutureExt;
+        use nano_server_runtime::deepthi::MAX_QUEUED_BOUNDED_JOBS;
+        let server = partitions(1);
+        let stalled = stall(&server, 0).await;
+        let keys = [compose_key(0, 7)];
+        for _ in 0..MAX_QUEUED_BOUNDED_JOBS {
+            let answer = named_answer(&server, &keys).now_or_never();
+            assert!(answer.is_none(), "the engine is held up");
+        }
+        let engine = server.engine_handle_for(0).expect("hosted");
+        // A new turn: the polls above may have used up this one's task budget.
+        tokio::task::yield_now().await;
+        let mut read = std::pin::pin!(crate::replica_read::bounded_engine_turn(&engine, |_| 7));
+        let refused = read.as_mut().now_or_never();
+        drop(stalled);
+        assert_eq!(refused, None, "the read is queued, not refused");
+        assert_eq!(read.await, Ok(7));
+    }
+
     /// Both routes say which partition did not answer, and still list the other.
     async fn assert_partition_0_is_unavailable(server: &ServerImpl) {
         let keys = [compose_key(0, 7), compose_key(1, 7)];
@@ -336,8 +359,6 @@ mod tests {
     }
 
     /// However many engines are stalled, the 503 comes after one [`ANSWER_BOUND`].
-    /// In real time: the bound is also kept on the std clock, which a paused
-    /// clock leaves behind, so that later waits would end at once.
     #[tokio::test]
     async fn stalled_engines_are_waited_for_together() {
         let server = partitions(3);
