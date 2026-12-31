@@ -10,8 +10,8 @@ use rusqlite::{Connection, Statement, StatementStatus};
 
 use super::ReadModelError;
 use super::compiler::{
-    Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile, order_criteria,
-    predicate_clauses, resolved_order, row_order_resolved,
+    Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile, matching_rows_sql,
+    order_criteria, predicate_clauses, resolved_order, row_order_resolved,
 };
 use super::field::{ResourceDecl, Value};
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
@@ -326,18 +326,23 @@ pub(crate) fn exact_where(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<(String, Vec<Value>), ReadModelError> {
-    let WhereClauses {
-        clauses,
-        params,
-        residual,
-    } = predicate_clauses(resource, predicates)?;
-    if let Some(p) = residual.first() {
+    let w = exact_clauses(resource, predicates)?;
+    Ok((where_sql(&w.clauses), w.params))
+}
+
+/// The [`WhereClauses`] behind [`exact_where`], failing closed like it.
+fn exact_clauses(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<WhereClauses, ReadModelError> {
+    let w = predicate_clauses(resource, predicates)?;
+    if let Some(p) = w.residual.first() {
         return Err(ReadModelError::InvalidValue {
             field: p.field.clone(),
             reason: "the predicate has no exact SQL form",
         });
     }
-    Ok((where_sql(&clauses), params))
+    Ok(w)
 }
 
 /// ` WHERE a AND b ...`, or nothing at all when there are no clauses: an
@@ -351,6 +356,24 @@ fn where_sql(clauses: &[String]) -> String {
     }
 }
 
+/// The statement and parameters of [`count_matching`] (also what the
+/// cost-scaling guard measures).
+pub(crate) fn count_sql(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<(String, Vec<Value>), ReadModelError> {
+    let w = exact_clauses(resource, predicates)?;
+    let sql = match matching_rows_sql(resource, predicates, &w) {
+        Some(rows) => format!("SELECT COUNT(*) FROM ({rows})"),
+        None => format!(
+            "SELECT COUNT(*) FROM \"{}\"{}",
+            resource.table,
+            where_sql(&w.clauses)
+        ),
+    };
+    Ok((sql, w.params))
+}
+
 /// `COUNT(*)` of `resource`'s rows matching every one of `predicates` (each
 /// must have an exact SQL form). The one count both a search handler's
 /// `totalItems` and its benchmark probe run.
@@ -359,8 +382,7 @@ pub fn count_matching(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<u64, ReadModelError> {
-    let (filter, params) = exact_where(resource, predicates)?;
-    let sql = format!("SELECT COUNT(*) FROM {}{filter}", resource.table);
+    let (sql, params) = count_sql(resource, predicates)?;
     let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
         r.get(0)
     })?;
@@ -421,8 +443,11 @@ fn capped_count(
     cap: u64,
     steps: u64,
 ) -> Result<(u64, bool, u64, QueryStats), ReadModelError> {
-    let (filter, mut params) = exact_where(resource, predicates)?;
-    let sql = format!("SELECT 1 FROM {}{filter} LIMIT ?", resource.table);
+    let w = exact_clauses(resource, predicates)?;
+    let rows = matching_rows_sql(resource, predicates, &w)
+        .unwrap_or_else(|| format!("SELECT 1 FROM {}{}", resource.table, where_sql(&w.clauses)));
+    let sql = format!("{rows} LIMIT ?");
+    let mut params = w.params;
     params.push(Value::Int(
         i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX),
     ));
