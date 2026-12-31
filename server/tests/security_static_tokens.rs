@@ -72,8 +72,8 @@ fn publish(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::io::Resul
 }
 
 struct TokensFile {
-    _dir: tempfile::TempDir,
     path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 impl TokensFile {

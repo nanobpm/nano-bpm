@@ -48,6 +48,17 @@ pub(crate) fn refuses(
     true
 }
 
+/// Whether observer `me` refuses replicated state (a snapshot, or appended
+/// entries) whose latest membership has the voters `voters` (#4104 review).
+/// Only a manual promotion, which builds its own group, makes an observer the
+/// sole voter, so another node that says so is replaying the past: after a
+/// hand-back the new voter may still hold the snapshot of the time the
+/// observer was the sole voter. Installed on an empty member it would elect
+/// itself beside the new voter. Total.
+pub(crate) fn refuses_replayed_sole_vote(is_observer: bool, me: u64, voters: &[u64]) -> bool {
+    is_observer && voters.len() == 1 && voters.first() == Some(&me)
+}
+
 /// How the sender guard fences a partition (#4312). Pure. `pinned`: a
 /// completed adoption pins the partition; `adoption_pending`: an adoption of
 /// another node's lineage was decided but not completed (its record may be
@@ -59,16 +70,25 @@ pub(crate) fn refuses(
 ///   voting membership, so its members are NOT trusted: only the admitted
 ///   leader may send Vote/AppendEntries. Without this, a failed record write
 ///   left the old core free to help an old leader commit beside the
-///   promoted lineage;
-/// - neither: not fenced.
-pub(crate) fn fence_mode(pinned: bool, adoption_pending: bool) -> (bool, bool) {
+///   promoted lineage. This holds although the register already names the
+///   promoted observer, so it is decided before the next case;
+/// - neither, but the register names a promoted observer (`names_observer`):
+///   fenced, members trusted (#4104). While a hand-back is in flight neither
+///   the old leader nor the new voter holds a pin, and the joint
+///   configuration disarms the generic lineage guard;
+/// - none of them: not fenced.
+pub(crate) fn fence_mode(
+    pinned: bool,
+    adoption_pending: bool,
+    names_observer: bool,
+) -> (bool, bool) {
     if pinned {
         return (true, true);
     }
     if adoption_pending {
         return (true, false);
     }
-    (false, false)
+    (names_observer, names_observer)
 }
 
 /// Whether a core still on the OLD lineage must be suspended (#4312): sending
@@ -312,12 +332,17 @@ mod tests {
     /// #4312: a pending (unrecorded) adoption fences the old membership.
     #[test]
     fn a_pending_adoption_distrusts_the_old_membership() {
-        assert_eq!(fence_mode(false, false), (false, false));
-        assert_eq!(fence_mode(false, true), (true, false));
-        assert_eq!(fence_mode(true, false), (true, true));
-        assert_eq!(fence_mode(true, true), (true, true));
+        assert_eq!(fence_mode(false, false, false), (false, false));
+        // #4104: a hand-back in flight fences by the register alone ...
+        assert_eq!(fence_mode(false, false, true), (true, true));
+        for names_observer in [false, true] {
+            // ... which never makes a pending adoption trust the old members.
+            assert_eq!(fence_mode(false, true, names_observer), (true, false));
+            assert_eq!(fence_mode(true, false, names_observer), (true, true));
+            assert_eq!(fence_mode(true, true, names_observer), (true, true));
+        }
         // The old leader, a member of the old core, is refused while pending.
-        let (fenced, trust) = fence_mode(false, true);
+        let (fenced, trust) = fence_mode(false, true, true);
         let members: &[u64] = if trust { &[0, 1, 2] } else { &[] };
         assert!(refuses(fenced, Some(3), members, Some(0)));
         assert!(!refuses(fenced, Some(3), members, Some(3)));
@@ -341,6 +366,16 @@ mod tests {
         recovered_core_is_handoff_receiver, recovery_rebuild, refuses, sole_voter_election_blocked,
         volatile_voter_refuses_recovery,
     };
+
+    #[test]
+    fn only_an_observer_told_it_is_the_sole_voter_refuses() {
+        use super::refuses_replayed_sole_vote;
+        assert!(refuses_replayed_sole_vote(true, 3, &[3]));
+        assert!(!refuses_replayed_sole_vote(false, 3, &[3]));
+        for voters in [&[][..], &[0][..], &[0, 3][..], &[3, 0][..]] {
+            assert!(!refuses_replayed_sole_vote(true, 3, voters), "{voters:?}");
+        }
+    }
 
     /// #4280 review: only a non-adopted disposable-mode voter whose core ran
     /// on a volatile log is left down; every other shape recovers.

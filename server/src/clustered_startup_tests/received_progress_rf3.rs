@@ -23,13 +23,13 @@ async fn pause_application(node: &ServerImpl) -> std::sync::mpsc::Sender<()> {
 }
 
 /// The indexes `node`'s member of partition 0 has received and applied up to.
-fn progress(node: &ServerImpl) -> (Option<u64>, Option<u64>) {
+pub(super) fn progress(node: &ServerImpl) -> (Option<u64>, Option<u64>) {
     let part = node.raft_registry().get(0).expect("a member");
     let m = part.raft.metrics().borrow().clone();
     (m.last_log_index, m.last_applied.map(|l| l.index))
 }
 
-async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
+pub(super) async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
     for _ in 0..1_000 {
         if cond() {
             return true;
@@ -41,7 +41,7 @@ async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
 
 /// Creates an instance on partition 0. Creates rotate over the partitions, and
 /// one for a partition whose owner is cut off fails.
-async fn create(owner: &ServerImpl) -> u64 {
+pub(super) async fn create(owner: &ServerImpl) -> u64 {
     for _ in 0..20 {
         let created = owner
             .create_for_stream(Some("intake".into()), None, Default::default())
@@ -54,7 +54,7 @@ async fn create(owner: &ServerImpl) -> u64 {
     panic!("the owner acknowledged no create on partition 0");
 }
 
-async fn holds_all(node: &ServerImpl, keys: &[u64]) -> bool {
+pub(super) async fn holds_all(node: &ServerImpl, keys: &[u64]) -> bool {
     let keys = keys.to_vec();
     node.engine_handle_for(0)
         .expect("an engine")
@@ -65,14 +65,14 @@ async fn holds_all(node: &ServerImpl, keys: &[u64]) -> bool {
         .await
 }
 
-fn leads(node: &ServerImpl, me: u64) -> bool {
+pub(super) fn leads(node: &ServerImpl, me: u64) -> bool {
     node.raft_registry()
         .get(0)
         .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(me))
 }
 
 /// Gives every node a data directory, so the lineage gate applies.
-async fn gate_lineages(nodes: [&ServerImpl; 3]) -> [tempfile::TempDir; 3] {
+pub(super) async fn gate_lineages(nodes: [&ServerImpl; 3]) -> [tempfile::TempDir; 3] {
     let roots = [(); 3].map(|()| tempfile::tempdir().expect("tempdir"));
     for (node, root) in nodes.into_iter().zip(&roots) {
         *node
@@ -87,7 +87,7 @@ async fn gate_lineages(nodes: [&ServerImpl; 3]) -> [tempfile::TempDir; 3] {
     roots
 }
 
-async fn shut_down(node: &ServerImpl) {
+pub(super) async fn shut_down(node: &ServerImpl) {
     for p in 0..3u64 {
         if let Some(part) = node.raft_registry().get(p) {
             part.raft.shutdown().await.ok();

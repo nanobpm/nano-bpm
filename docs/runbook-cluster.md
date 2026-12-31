@@ -638,12 +638,42 @@ Start the node it names. If that node never returns, either:
 - restart **one** of the waiting nodes with `NANOBPMN_LEAD_FROM_EMPTY=1`, and remove
   the setting afterwards. **Before that restart, let the other nodes catch up:** in
   `/debug/raft`, every partition that node leads must show the same `applied` on each
-  running node. After a full stop the others copy those partitions again from nothing.
-  If the leader goes down before that is done, another node takes over with an
-  incomplete copy and confirmed work is lost.
+  running node. Otherwise those partitions wait for it too, as described next.
 
-**Both give up whatever only the missing node held.** If it returns after the second
-option, it follows, and its own copy is kept as described below.
+**A leader lost while it copies a partition to the others.** After a full stop the
+other nodes copy each partition again from nothing. If its leader goes down before
+that first copy is complete, no node takes the partition over: it waits for the
+leader, and recovers by itself when the leader is back
+([#4878](https://github.com/nanobpm/nano-bpm/issues/4878)). The log and `/debug/raft`
+say how far the copy got and which node to start:
+
+```text
+lineage_gate=declined partition=1 node=0 reason="this node's first copy of it is not complete (120 of 4500 log entries) and node 1, which may hold the rest, does not answer; ..."
+```
+
+If two nodes wait, one can name the other because that one holds more: follow the one
+that says `first copy`. If the leader never returns, the most that is left is the part
+that node holds, **in memory: restarting it drops that part**. So do not restart it.
+Either:
+
+- start an empty replacement at the leader's old address. Once every other replica
+  answers, the longest part leads, without a restart of any waiting node; or
+- restart **another** replica of the partition with `NANOBPMN_LEAD_FROM_EMPTY=1`. It
+  loses its own part, but its setting also lets the node with the longest part lead.
+  Remove the setting afterwards.
+
+If only one waiting node runs, the replacement alone is not enough: the node also waits
+for the other silent replica. Bring that one back too, or start the empty replacement with
+`NANOBPMN_LEAD_FROM_EMPTY=1`, and remove the setting afterwards. The waiting node then
+leads with its part. Do not restart the waiting node with the setting: it would lead from
+nothing, and its part would be lost as well.
+
+A follower that completed its copy once takes over at once, as before. During a rolling
+upgrade, a node still on an older release can take over with an incomplete copy, so let
+the nodes catch up before you stop the next one.
+
+**These options give up whatever only the missing node held.** If that node returns
+with its disk after an override, it follows, and its own copy is kept as described below.
 
 - **Bring a missing node back at its old address.** To move it, wait until all are
   caught up and use the full stop.
