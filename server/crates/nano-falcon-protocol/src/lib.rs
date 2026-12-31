@@ -2367,6 +2367,12 @@ pub enum ClientFrame {
         node: u32,
         load: i64,
     },
+    /// The sending node is shutting down: answer every `ForwardCreate` with
+    /// `await_completion` received on this connection now, as on a timeout, so
+    /// that its client still gets the instance key (#5138). Sent only to a peer
+    /// that advertises [`cluster_join::FEATURE_END_COMPLETION_WAITS`].
+    /// Fire-and-forget (no `corr`).
+    EndCompletionWaits,
     /// Leader-durable reclaim solicitation (ADR 0003): a node that just (re)joined
     /// asks its peers to re-announce the promotion epochs they currently lead, so
     /// the rejoining owner can reclaim its statically-owned partitions at
@@ -2682,6 +2688,7 @@ impl ClientFrame {
             | Self::Promote { .. }
             | Self::SetSlaMode { .. }
             | Self::PressureReport { .. }
+            | Self::EndCompletionWaits
             | Self::SolicitPromotions { .. }
             | Self::RequestHandoff { .. }
             | Self::HandoffAck { .. }
@@ -2798,6 +2805,7 @@ impl ClientFrame {
             | F::PromoteSync { .. }
             | F::SetSlaMode { .. }
             | F::PressureReport { .. }
+            | F::EndCompletionWaits
             | F::SolicitPromotions { .. }
             | F::RequestHandoff { .. }
             | F::HandoffAck { .. }
