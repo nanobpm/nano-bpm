@@ -40,6 +40,7 @@ const fn field(
 /// The live instances: stored state 0, which REST splits into `ACTIVE` and
 /// `SUSPENDED`. A filter on it reads [`LIVE_WHERE`]'s partial index (#4182).
 pub const LIVE_GUARD: LiteralGuard = LiteralGuard {
+    seeks_both_sides: false,
     field: "state",
     values: &[0],
     mixed: MixedArms::Whole,
@@ -47,6 +48,7 @@ pub const LIVE_GUARD: LiteralGuard = LiteralGuard {
 
 /// REST `COMPLETED`: the filter reads [`COMPLETED_WHERE`]'s index.
 pub const COMPLETED_GUARD: LiteralGuard = LiteralGuard {
+    seeks_both_sides: false,
     field: "state",
     values: &[1],
     mixed: MixedArms::Whole,
@@ -54,6 +56,7 @@ pub const COMPLETED_GUARD: LiteralGuard = LiteralGuard {
 
 /// REST `TERMINATED` (terminated and terminating): [`TERMINATED_WHERE`].
 pub const TERMINATED_GUARD: LiteralGuard = LiteralGuard {
+    seeks_both_sides: false,
     field: "state",
     values: &[2, 3],
     mixed: MixedArms::Whole,
