@@ -40,7 +40,12 @@ mod cold_jobs_latency_tests;
 #[cfg(test)]
 mod cold_jobs_tests;
 mod export_window;
+pub mod history;
+#[cfg(test)]
+mod job_priority_tests;
 mod open_waits;
+#[cfg(test)]
+mod projection_work_tests;
 #[cfg(test)]
 mod statement_cache_tests;
 pub use audit::{AuditLogRow, fetch_audit_logs};
@@ -57,7 +62,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 57;
+const SCHEMA_VERSION: i64 = 60;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -149,6 +154,14 @@ const DECISION_INSTANCE_KEY_SCHEMA_VERSION: i64 = 53;
 /// The schema version that adds the projected `process_definitions.is_latest`
 /// column (#4236); its migration backfills every existing row.
 const PROCESS_DEFINITION_IS_LATEST_SCHEMA_VERSION: i64 = 54;
+/// The schema version that added `jobs.priority` (#4663). A store migrated
+/// across it holds jobs whose priority was never projected (`NULL`); those
+/// the engine can still update are filled from its state at boot
+/// ([`JOB_PRIORITY_BACKFILL_KEY`]), and the others stay `NULL`.
+const JOB_PRIORITY_SCHEMA_VERSION: i64 = 60;
+/// `meta` key flagging that the `priority` of migrated jobs awaits an engine-state
+/// backfill (see [`ReadStore::backfill_pending_event_waits`]).
+const JOB_PRIORITY_BACKFILL_KEY: &str = "job_priority_backfill_pending";
 /// v39 added `sequence_flows_taken` (#3206). A store migrated across it
 /// starts with no taken-flow history while its warm cursor keeps the
 /// already-projected `SequenceFlowTaken` events below it, so the migration
@@ -290,7 +303,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -8787337502540007373;
+const SCHEMA_FINGERPRINT: i64 = -5127032306104806817;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -336,7 +349,7 @@ fn fnv1a_64(bytes: &[u8]) -> i64 {
 /// descendant walk reads it. `history_deletion_covers_every_instance_scoped_table`
 /// pins this list to [`SCHEMA`] so a new instance-scoped table cannot be left
 /// behind.
-const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
+pub(crate) const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
     ("element_instances", "instance_key"),
     ("variables", "instance_key"),
     ("jobs", "instance_key"),
@@ -425,7 +438,10 @@ macro_rules! jobs_columns {
     -- retries > 0.
     error_message          TEXT,
     error_code             TEXT,
-    has_failed_with_retries_left INTEGER NOT NULL DEFAULT 0"
+    has_failed_with_retries_left INTEGER NOT NULL DEFAULT 0,
+    -- Activation priority (#4663). NULL for a job that ended before the
+    -- column existed: no priority was stored for it.
+    priority               INTEGER"
     };
 }
 
@@ -488,8 +504,6 @@ CREATE TABLE process_instances (
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
--- Backs the processDefinitionKey search pushdown (#1890).
-CREATE INDEX idx_process_instances_definition ON process_instances(process_definition_key);
 -- Backs the state search pushdown (#3103): an ACTIVE-only search reads the
 -- live rows instead of scanning every historical instance.
 CREATE INDEX idx_process_instances_state ON process_instances(state);
@@ -502,6 +516,12 @@ CREATE INDEX idx_process_instances_suspended ON process_instances(suspended_date
 -- reads them, and must not scan the retained terminal history to do so.
 CREATE INDEX idx_process_instances_sweep_retired ON process_instances(sweep_retired)
     WHERE sweep_retired != 0;
+-- Partial index over the evictable instances only (#4618), in key order:
+-- retention reads its oldest candidates from it, passing neither running
+-- instances nor retirements that may still be undone. The predicate is
+-- `evictable_terminal_predicate`.
+CREATE INDEX idx_process_instances_evictable ON process_instances(key)
+    WHERE state IN (1, 2) AND sweep_retired <= 0;
 CREATE TABLE jobs (
 ",
     jobs_columns!(),
@@ -759,7 +779,8 @@ CREATE TABLE element_instances (
     has_incident           INTEGER NOT NULL DEFAULT 0,
     tenant_id              TEXT NOT NULL DEFAULT '<default>'
 );
-CREATE INDEX idx_element_instances_instance ON element_instances(instance_key);
+-- One instance's elements, alone or in one `state` in page order (#4182).
+CREATE INDEX idx_element_instances_instance ON element_instances(instance_key, state, (element_instance_key < 0), element_instance_key);
 CREATE TABLE message_subscriptions (
     business_id            TEXT,
     subscription_key       INTEGER PRIMARY KEY,
@@ -776,7 +797,8 @@ CREATE TABLE message_subscriptions (
     -- overlapping or out-of-order replay never regresses the element.
     last_event_position    INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX idx_message_subscriptions_instance ON message_subscriptions(instance_key);
+-- One instance's subscriptions, alone or to one message in page order (#4182).
+CREATE INDEX idx_message_subscriptions_instance ON message_subscriptions(instance_key, message_name, (subscription_key < 0), subscription_key);
 CREATE TABLE message_start_subscriptions (
     message_name           TEXT PRIMARY KEY,
     process_definition_key INTEGER NOT NULL,
@@ -1051,9 +1073,9 @@ CREATE TABLE agent_history (
 );
 CREATE INDEX idx_agent_history_instance ON agent_history(agent_instance_key);
 -- Instance-keyed indexes backing history deletion (#1948): without them each
--- deleted instance full-scans these tables. Pinned by
+-- deleted instance full-scans these tables (`jobs` / `jobs_cold` use the query
+-- layer's `qx_jobs_instance` twins, #4182). Pinned by
 -- `history_deletion_covers_every_instance_scoped_table`.
-CREATE INDEX idx_jobs_instance ON jobs(instance_key);
 CREATE INDEX idx_incidents_instance ON incidents(instance_key);
 CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
 -- Open-row partial indexes backing the wait-states search (#3634): a JOB /
@@ -1062,8 +1084,6 @@ CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
 -- `job_state_code(Created | Activated)` / `user_task_state_code(Created)`
 -- codes; `open_wait_rows_read_the_partial_indexes` pins that the queries use
 -- these indexes (a renumbered code would turn them back into table scans).
-CREATE INDEX idx_jobs_open ON jobs(instance_key) WHERE state IN (0, 1);
-CREATE INDEX idx_jobs_cold_instance ON jobs_cold(instance_key);
 -- The archival candidates (#3979): COMPLETED / CANCELED (codes 4, 5) by end
 -- time, so `COLD_JOB_CANDIDATES_SQL` seeks the cutoff instead of scanning
 -- every retained terminal job. The expression must match that query's.
@@ -1212,13 +1232,25 @@ const ACTIVE_COUNT_SCAN: &str = "SELECT COUNT(*) FROM main.process_instances WHE
 /// also its seed and its fallback.
 const TOTAL_COUNT_SCAN: &str = "SELECT COUNT(*) FROM main.process_instances";
 
-/// Which of the two triggered counters to read.
+/// The live scan that the triggered evictable-instance counter replaces
+/// (#4618); also its seed and its fallback.
+fn evictable_count_scan() -> String {
+    format!(
+        "SELECT COUNT(*) FROM main.process_instances WHERE {}",
+        evictable_terminal_predicate("state")
+    )
+}
+
+/// Which of the triggered counters to read.
 #[derive(Clone, Copy)]
 enum InstanceCounter {
     /// `state = 0` rows ([`ACTIVE_COUNT_SCAN`]).
     Active,
     /// All rows ([`TOTAL_COUNT_SCAN`]).
     Total,
+    /// Rows retention may delete ([`evictable_count_scan`]).
+    #[cfg(feature = "native")]
+    Evictable,
 }
 
 impl InstanceCounter {
@@ -1226,13 +1258,17 @@ impl InstanceCounter {
         match self {
             Self::Active => "SELECT n FROM temp.nano_active_count",
             Self::Total => "SELECT t FROM temp.nano_active_count",
+            #[cfg(feature = "native")]
+            Self::Evictable => "SELECT e FROM temp.nano_active_count",
         }
     }
 
-    fn scan_sql(self) -> &'static str {
+    fn scan_sql(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Active => ACTIVE_COUNT_SCAN,
-            Self::Total => TOTAL_COUNT_SCAN,
+            Self::Active => ACTIVE_COUNT_SCAN.into(),
+            Self::Total => TOTAL_COUNT_SCAN.into(),
+            #[cfg(feature = "native")]
+            Self::Evictable => evictable_count_scan().into(),
         }
     }
 }
@@ -1248,7 +1284,7 @@ fn instance_count_on(conn: &Connection, which: InstanceCounter) -> usize {
             "read-model instance counter could not be (re)installed; \
              falling back to an O(instances) scan"
         );
-        conn.query_row(which.scan_sql(), [], |r| r.get::<_, i64>(0))
+        conn.query_row(&which.scan_sql(), [], |r| r.get::<_, i64>(0))
             .map(|n| n.max(0) as usize)
             .unwrap_or(0)
     })
@@ -1285,7 +1321,8 @@ fn active_counter_installed(conn: &Connection) -> rusqlite::Result<(bool, u64)> 
 /// Installs (once per connection, or again after a rebuild dropped
 /// `process_instances` and with it the triggers) the `TEMP` triggers that keep
 /// `temp.nano_active_count` equal to the number of `state = 0` rows (`n`,
-/// #2850) and to the total row count (`t`, #2921).
+/// #2850), to the total row count (`t`, #2921) and to the number of rows
+/// retention may delete (`e`, #4618).
 /// The check is a lookup in the tiny `temp` schema, so the steady state is
 /// O(1). The triggers live in `temp`, never in [`SCHEMA`], so the on-disk
 /// schema and its version are unchanged. The store never writes
@@ -1296,23 +1333,36 @@ fn ensure_active_counter(conn: &Connection) -> rusqlite::Result<()> {
     if active_counter_installed(conn)?.0 {
         return Ok(());
     }
+    let evictable_scan = evictable_count_scan();
+    let evictable = |row: &str| {
+        format!(
+            "({} AND {row}.sweep_retired <= 0)",
+            terminal_state_predicate(&format!("{row}.state"))
+        )
+    };
+    let (old_evictable, new_evictable) = (evictable("OLD"), evictable("NEW"));
     let installed = conn.execute_batch(&format!(
         "SAVEPOINT nano_active_counter;
          DROP TRIGGER IF EXISTS temp.nano_active_ins;
          DROP TRIGGER IF EXISTS temp.nano_active_del;
          DROP TRIGGER IF EXISTS temp.nano_active_upd;
          DROP TABLE IF EXISTS temp.nano_active_count;
-         CREATE TEMP TABLE nano_active_count (n INTEGER NOT NULL, t INTEGER NOT NULL);
-         INSERT INTO temp.nano_active_count (n, t)
-             SELECT ({ACTIVE_COUNT_SCAN}), ({TOTAL_COUNT_SCAN});
+         CREATE TEMP TABLE nano_active_count
+             (n INTEGER NOT NULL, t INTEGER NOT NULL, e INTEGER NOT NULL);
+         INSERT INTO temp.nano_active_count (n, t, e)
+             SELECT ({ACTIVE_COUNT_SCAN}), ({TOTAL_COUNT_SCAN}), ({evictable_scan});
          CREATE TEMP TRIGGER nano_active_ins AFTER INSERT ON main.process_instances
-             BEGIN UPDATE nano_active_count SET n = n + (NEW.state = 0), t = t + 1; END;
-         CREATE TEMP TRIGGER nano_active_del AFTER DELETE ON main.process_instances
-             BEGIN UPDATE nano_active_count SET n = n - (OLD.state = 0), t = t - 1; END;
-         CREATE TEMP TRIGGER nano_active_upd AFTER UPDATE OF state ON main.process_instances
-             WHEN (OLD.state = 0) <> (NEW.state = 0)
              BEGIN UPDATE nano_active_count
-                 SET n = n + (NEW.state = 0) - (OLD.state = 0); END;
+                 SET n = n + (NEW.state = 0), t = t + 1, e = e + {new_evictable}; END;
+         CREATE TEMP TRIGGER nano_active_del AFTER DELETE ON main.process_instances
+             BEGIN UPDATE nano_active_count
+                 SET n = n - (OLD.state = 0), t = t - 1, e = e - {old_evictable}; END;
+         CREATE TEMP TRIGGER nano_active_upd
+             AFTER UPDATE OF state, sweep_retired ON main.process_instances
+             WHEN (OLD.state = 0) <> (NEW.state = 0) OR {old_evictable} <> {new_evictable}
+             BEGIN UPDATE nano_active_count
+                 SET n = n + (NEW.state = 0) - (OLD.state = 0),
+                     e = e + {new_evictable} - {old_evictable}; END;
          RELEASE nano_active_counter;"
     ));
     if installed.is_err() {
@@ -1456,6 +1506,11 @@ fn list_user_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 fn drop_all_user_tables(conn: &Connection) -> rusqlite::Result<()> {
     let mut drop_sql = String::new();
     for name in list_user_tables(conn)? {
+        // The split's ownership record outlives the read model: no log can
+        // rebuild it (ADR 0075).
+        if name.starts_with("split_") {
+            continue;
+        }
         drop_sql.push_str(&format!(
             "DROP TABLE IF EXISTS \"{}\";",
             name.replace('"', "\"\"")
@@ -1770,7 +1825,7 @@ fn read_correlation_gc_floors(
 /// batch, for [`archive_pending_correlations`] (#2147). Being TEMP, its
 /// writes join the projection transaction and roll back with it.
 const CORRELATION_PENDING_DDL: &str = "CREATE TEMP TABLE IF NOT EXISTS _correlation_pending( \
-     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, \
+     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, position INTEGER NOT NULL, \
      PRIMARY KEY (message_key, subscription_key))";
 
 /// Writes the correlation history rows projected since the last call through
@@ -2030,7 +2085,9 @@ impl CaptureConnection {
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as NO_CKPT;
         let conn = backend::open_connection(Some(path))?;
         conn.set_db_config(NO_CKPT, true)?;
+        backend::keep_temp_in_memory(&conn)?;
         attach_archive(&conn, archive)?;
+        backend::size_archive_cache(&conn, "terminal_archive")?;
         Ok(Self {
             conn,
             archive: file_identity(archive),
@@ -2042,6 +2099,27 @@ impl CaptureConnection {
     /// be lost.
     fn is_current(&self, archive: &Path) -> bool {
         self.archive.is_some() && self.archive == file_identity(archive)
+    }
+}
+
+/// Turns `wal_autocheckpoint` off on a connection until dropped, so a small
+/// commit under the projection locks never copies the WAL back inline.
+struct AutoCheckpointOff<'a>(&'a Connection);
+
+impl<'a> AutoCheckpointOff<'a> {
+    fn new(conn: &'a Connection) -> rusqlite::Result<Self> {
+        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for AutoCheckpointOff<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.pragma_update(
+            None,
+            "wal_autocheckpoint",
+            backend::wal_autocheckpoint_pages(),
+        );
     }
 }
 
@@ -2275,25 +2353,58 @@ thread_local! {
     static FAIL_RECONCILE_AFTER_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Entries of a retraction queue: each one's stored `meta` key, and what was
+/// read from it.
+type QueuePage<T> = Vec<(String, T)>;
+
+/// The first `limit` entries of the retraction queue under the `meta` key
+/// `prefix`, in key order: each one's stored key, by which
+/// [`clear_retraction_entries`] removes it, and what `read` makes of `(k, v)`.
+/// Every row visited is returned, so `limit` bounds the rows visited and an
+/// entry the caller cannot read is still its to clear. A range over the `meta`
+/// index, cut by stepping the cursor (see [`rowids_page`]), so a deep queue,
+/// this one or another, costs only the entries read (#4551).
+fn retraction_queue_page<T>(
+    conn: &Connection,
+    prefix: &str,
+    limit: usize,
+    read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<QueuePage<T>> {
+    let mut stmt = conn.prepare_cached(RETRACTION_QUEUE_PAGE_SQL)?;
+    // Every entry sorts between the prefix and the prefix with its final `:`
+    // replaced by the next character.
+    let mut rows = stmt.query(params![prefix, prefix.replace(':', ";")])?;
+    let mut page = Vec::new();
+    while page.len() < limit {
+        let Some(row) = rows.next()? else { break };
+        page.push((row.get(0)?, read(row)?));
+    }
+    #[cfg(test)]
+    LARGEST_ROWIDS_PAGE.with(|m| m.set(m.get().max(page.len())));
+    Ok(page)
+}
+
+/// The query of [`retraction_queue_page`].
+const RETRACTION_QUEUE_PAGE_SQL: &str =
+    "SELECT k, v FROM main.meta WHERE k >= ?1 AND k < ?2 ORDER BY k";
+
 /// The outbox's queued archive-retraction keys (see [`ARCHIVE_RETRACTION_PREFIX`]).
 fn pending_archive_retractions(conn: &Connection) -> rusqlite::Result<Vec<Key>> {
-    let mut keys = pending_archive_retractions_page(conn, usize::MAX)?;
+    let entries = pending_archive_retractions_page(conn, usize::MAX)?;
+    let mut keys: Vec<Key> = entries.into_iter().map(|(_, key)| key).collect();
     keys.sort_unstable();
     Ok(keys)
 }
 
-/// At most `limit` of [`pending_archive_retractions`], in the order of the
-/// `meta` index, so a deep queue costs only the entries read.
-fn pending_archive_retractions_page(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Key>> {
-    // Every queued entry sorts between the prefix and the prefix with its
-    // final `:` replaced by the next character.
-    let end = ARCHIVE_RETRACTION_PREFIX.replace(':', ";");
-    let sql = format!(
-        "SELECT v FROM main.meta WHERE k >= '{ARCHIVE_RETRACTION_PREFIX}' AND k < '{end}' \
-         ORDER BY k"
-    );
-    let keys = rowids_page(conn, &sql, params![], limit)?;
-    Ok(keys.into_iter().map(|k| k as Key).collect())
+/// At most `limit` of [`pending_archive_retractions`], in queue order, each
+/// with its stored key.
+fn pending_archive_retractions_page(
+    conn: &Connection,
+    limit: usize,
+) -> rusqlite::Result<QueuePage<Key>> {
+    retraction_queue_page(conn, ARCHIVE_RETRACTION_PREFIX, limit, |r| {
+        Ok(r.get::<_, i64>(1)? as Key)
+    })
 }
 
 /// Queues `keys` in the archive-retraction outbox on `conn` (idempotent).
@@ -2369,12 +2480,13 @@ fn delete_archived_history(
     Ok((rows, keys.len()))
 }
 
-/// Removes `keys` from the archive-retraction outbox, once the archive half
-/// ([`delete_archived_history`]) has committed.
-fn clear_archive_retractions(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
+/// Removes `entries` of a [`retraction_queue_page`] from their queue, once the
+/// archive half has committed. By stored key, so an entry always leaves the
+/// queue, however its key was written.
+fn clear_retraction_entries<T>(conn: &Connection, entries: &[(String, T)]) -> rusqlite::Result<()> {
     let mut clear = conn.prepare_cached("DELETE FROM main.meta WHERE k = ?1")?;
-    for k in keys {
-        clear.execute(params![format!("{ARCHIVE_RETRACTION_PREFIX}{k}")])?;
+    for (stored_key, _) in entries {
+        clear.execute(params![stored_key])?;
     }
     Ok(())
 }
@@ -2394,16 +2506,17 @@ fn apply_history_retractions_before_capture(
     conn: &Connection,
     max_rows: usize,
 ) -> rusqlite::Result<(usize, bool)> {
-    let keys = pending_archive_retractions_page(conn, TERMINAL_CAPTURE_HOLD_INSTANCES)?;
-    if keys.is_empty() {
+    let entries = pending_archive_retractions_page(conn, TERMINAL_CAPTURE_HOLD_INSTANCES)?;
+    if entries.is_empty() {
         return Ok((0, true));
     }
+    let keys: Vec<Key> = entries.iter().map(|&(_, key)| key).collect();
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let body = delete_archived_history(conn, &keys, max_rows);
     let (rows, finished) = commit_or_rollback(conn, body)?;
-    if let Some(finished) = keys.get(..finished).filter(|f| !f.is_empty()) {
+    if let Some(finished) = entries.get(..finished).filter(|f| !f.is_empty()) {
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let body = clear_archive_retractions(conn, finished);
+        let body = clear_retraction_entries(conn, finished);
         commit_or_rollback(conn, body)?;
     }
     let done = pending_archive_retractions_page(conn, 1)?.is_empty();
@@ -2420,14 +2533,13 @@ fn apply_history_retractions_before_capture(
 /// completion removes the entry in its own transaction and re-captures.
 const ARCHIVE_PARENT_RETRACTION_PREFIX: &str = "pending_archive_parent_retraction:";
 
-/// The queued parent-row retractions (see [`ARCHIVE_PARENT_RETRACTION_PREFIX`]).
-fn pending_archive_parent_retractions(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
-    let mut stmt = conn.prepare_cached("SELECT v FROM main.meta WHERE k LIKE ?1 ORDER BY v")?;
-    let rows = stmt.query_map(
-        params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}%")],
-        |r| r.get(0),
-    )?;
-    rows.collect()
+/// At most `limit` of the queued parent-row retractions (see
+/// [`ARCHIVE_PARENT_RETRACTION_PREFIX`]), each with its stored key.
+fn pending_archive_parent_retractions(
+    conn: &Connection,
+    limit: usize,
+) -> rusqlite::Result<QueuePage<i64>> {
+    retraction_queue_page(conn, ARCHIVE_PARENT_RETRACTION_PREFIX, limit, |r| r.get(1))
 }
 
 /// `meta` key prefix of the decision-evaluation half of the archive-retraction
@@ -2449,6 +2561,11 @@ fn without_column(cols: &str, name: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+/// `meta` key naming a store format an older build must not write to.
+const REQUIRED_FORMAT_KEY: &str = "required_format";
+/// The format of a hot store whose completed instances are in the history.
+const SPLIT_FORMAT: i64 = 2;
 
 /// The next `decision_instance_key` of the live `decision_instances` table
 /// (#3871): one past the largest key held. An SQL expression, so projection
@@ -2651,28 +2768,24 @@ fn retract_resolved_decision_evaluation(
 /// The outbox's queued decision-evaluation retractions, as
 /// `(instance_key, decision_evaluation_key)` (see
 /// [`ARCHIVE_DECISION_RETRACTION_PREFIX`]). An entry whose key does not parse
-/// is skipped (it was never written by this binary).
+/// is skipped (it was never written by this binary); the next drain removes it.
 fn pending_archive_decision_retractions(conn: &Connection) -> rusqlite::Result<Vec<(Key, Key)>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT k FROM main.meta WHERE substr(k, 1, ?1) = ?2 ORDER BY k")?;
-    let keys = stmt
-        .query_map(
-            params![
-                ARCHIVE_DECISION_RETRACTION_PREFIX.len() as i64,
-                ARCHIVE_DECISION_RETRACTION_PREFIX
-            ],
-            |r| r.get::<_, String>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    Ok(keys
-        .iter()
-        .filter_map(|k| {
-            let (i, e) = k
-                .strip_prefix(ARCHIVE_DECISION_RETRACTION_PREFIX)?
-                .split_once(':')?;
-            Some((i.parse().ok()?, e.parse().ok()?))
-        })
-        .collect())
+    let entries = pending_archive_decision_retractions_page(conn, usize::MAX)?;
+    Ok(entries.into_iter().filter_map(|(_, pair)| pair).collect())
+}
+
+/// The first `limit` entries behind [`pending_archive_decision_retractions`],
+/// each with its stored key, and `None` for one whose key does not parse.
+fn pending_archive_decision_retractions_page(
+    conn: &Connection,
+    limit: usize,
+) -> rusqlite::Result<QueuePage<Option<(Key, Key)>>> {
+    retraction_queue_page(conn, ARCHIVE_DECISION_RETRACTION_PREFIX, limit, |r| {
+        let k: String = r.get(0)?;
+        Ok(k.strip_prefix(ARCHIVE_DECISION_RETRACTION_PREFIX)
+            .and_then(|k| k.split_once(':'))
+            .and_then(|(i, e)| Some((i.parse().ok()?, e.parse().ok()?))))
+    })
 }
 
 fn archive_decision_retraction_key(instance_key: Key, decision_evaluation_key: Key) -> String {
@@ -3216,24 +3329,38 @@ fn live_process_instance(conn: &Connection, instance_key: Key) -> rusqlite::Resu
 /// entries queued for the next drain. With no archive file, there is nothing
 /// to retract and the entries are simply cleared.
 fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
-    drain_archive_retractions_up_to(conn, archive, usize::MAX).map(|_| ())
+    drain_archive_retractions_up_to(conn, archive, usize::MAX, usize::MAX).map(|_| ())
 }
 
 /// [`drain_archive_retractions`] deleting at most `max_rows` rows of the
-/// queued whole histories, for a caller that must not hold its locks for a
-/// time proportional to them (#4534 review). Returns whether every queued
-/// history is retracted; the others stay queued for the next export or
-/// capture hold.
+/// queued whole histories (#4534 review) and handling at most `max_entries`
+/// entries of each queue (#4551), for a caller that must not hold its locks
+/// for a time proportional to either. The entries need their own limit: one
+/// with nothing archived uses no rows. Returns whether all the queues are now
+/// empty; what is left stays queued for the next export or capture hold.
+///
+/// A decision entry whose key does not parse names nothing to retract. It is
+/// removed with the others (a schema rebuild does not keep it either): left
+/// in place, it would use up every later export's limit.
 fn drain_archive_retractions_up_to(
     conn: &Connection,
     archive: Option<&Path>,
     max_rows: usize,
+    max_entries: usize,
 ) -> rusqlite::Result<bool> {
-    let keys = pending_archive_retractions(conn)?;
-    let evaluations = pending_archive_decision_retractions(conn)?;
-    let parents = pending_archive_parent_retractions(conn)?;
-    if keys.is_empty() && evaluations.is_empty() && parents.is_empty() {
+    let histories = pending_archive_retractions_page(conn, max_entries)?;
+    let evaluations = pending_archive_decision_retractions_page(conn, max_entries)?;
+    let parents = pending_archive_parent_retractions(conn, max_entries)?;
+    if histories.is_empty() && evaluations.is_empty() && parents.is_empty() {
         return Ok(true);
+    }
+    let keys: Vec<Key> = histories.iter().map(|&(_, key)| key).collect();
+    let unreadable = evaluations.iter().filter(|(_, e)| e.is_none()).count();
+    if unreadable > 0 {
+        tracing::warn!(
+            unreadable,
+            "removing queued decision retractions whose key names no evaluation (#4551)"
+        );
     }
     let mut finished = keys.len();
     let present = match archive {
@@ -3246,13 +3373,15 @@ fn drain_archive_retractions_up_to(
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let body = (|| -> rusqlite::Result<()> {
                 (_, finished) = delete_archived_history(conn, &keys, max_rows)?;
-                for &k in &parents {
+                for &(_, k) in &parents {
                     conn.execute(
                         "DELETE FROM terminal_archive.process_instances WHERE key = ?1",
                         params![k],
                     )?;
                 }
-                for &(instance_key, evaluation) in &evaluations {
+                for &(instance_key, evaluation) in
+                    evaluations.iter().filter_map(|(_, e)| e.as_ref())
+                {
                     retract_resolved_decision_evaluation(
                         conn,
                         "terminal_archive",
@@ -3271,20 +3400,12 @@ fn drain_archive_retractions_up_to(
         detach_archive(conn);
         result?;
     }
-    clear_archive_retractions(conn, keys.get(..finished).unwrap_or(&keys))?;
-    for k in &parents {
-        conn.execute(
-            "DELETE FROM main.meta WHERE k = ?1",
-            params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{k}")],
-        )?;
-    }
-    for &(instance_key, evaluation) in &evaluations {
-        conn.execute(
-            "DELETE FROM main.meta WHERE k = ?1",
-            params![archive_decision_retraction_key(instance_key, evaluation)],
-        )?;
-    }
-    Ok(finished == keys.len())
+    clear_retraction_entries(conn, histories.get(..finished).unwrap_or(&histories))?;
+    clear_retraction_entries(conn, &parents)?;
+    clear_retraction_entries(conn, &evaluations)?;
+    Ok(pending_archive_retractions_page(conn, 1)?.is_empty()
+        && pending_archive_decision_retractions_page(conn, 1)?.is_empty()
+        && pending_archive_parent_retractions(conn, 1)?.is_empty())
 }
 
 /// What [`rebuild_schema_preserving_retractions`] carries across the rebuild
@@ -3391,7 +3512,8 @@ fn rebuild_schema_queueing_retractions(
         // A meta table that cannot be read (legacy/corrupt) has no outbox to keep.
         let pending = pending_archive_retractions(conn).unwrap_or_default();
         let pending_evaluations = pending_archive_decision_retractions(conn).unwrap_or_default();
-        let pending_parents = pending_archive_parent_retractions(conn).unwrap_or_default();
+        let pending_parents =
+            pending_archive_parent_retractions(conn, usize::MAX).unwrap_or_default();
         // #2045: a consumption-time definition snapshot is an immutable fact the
         // engine state does not carry, so a reseed from the engine snapshot
         // cannot rebuild it. Its correlation row may live on (and survive in)
@@ -3513,6 +3635,7 @@ fn rebuild_schema_queueing_retractions(
         if keep == RebuildKeep::ReseedState {
             stash_opening_business_ids(conn)?;
         }
+        history::hot::before_wipe(conn)?;
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         if keep == RebuildKeep::ReseedState {
@@ -3594,13 +3717,14 @@ fn rebuild_schema_queueing_retractions(
         }
         enqueue_archive_retractions(conn, &pending)?;
         enqueue_archive_retractions(conn, retract)?;
-        for k in &pending_parents {
+        for (_, k) in &pending_parents {
             conn.execute(
                 "INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)",
                 params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{k}"), k],
             )?;
         }
-        enqueue_archive_decision_retractions(conn, &pending_evaluations)
+        enqueue_archive_decision_retractions(conn, &pending_evaluations)?;
+        history::hot::after_wipe(conn)
     })();
     commit_or_rollback(conn, body)
 }
@@ -3630,7 +3754,7 @@ fn live_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>
 /// (bound as `?1`), or nothing for an unscoped read.
 /// `SELECT` of the open (`Created`/`Activated`) jobs, optionally of one
 /// instance (`?1`). The state predicate is spelled exactly as the
-/// `idx_jobs_open` partial index's `WHERE`, so SQLite can use the index.
+/// `qx_jobs_open_*` partial index's `WHERE`, so SQLite can use the index.
 fn open_jobs_sql(scoped: bool) -> String {
     let (c, a) = (
         job_state_code(JobState::Created),
@@ -5224,6 +5348,12 @@ const TERMINAL_CAPTURE_HOLD_INSTANCES: usize = 64;
 /// prune pass.
 const TERMINAL_CAPTURE_EXPORT_HOLDS: usize = 16;
 
+/// Most instances one eviction hold deletes (#4571). The projection waits for
+/// a whole hold, so this bounds what a prune pass adds to a new row's time to
+/// become searchable, however large the pass's batch is.
+#[cfg(feature = "native")]
+pub const EVICT_HOLD_INSTANCES: usize = 128;
+
 /// Exported batches after which a paced capture ([`ReadStore::pace_terminal_captures`])
 /// runs a hold for a backlog that never filled one, so captures do not wait
 /// forever behind a steady trickle of batches (#4534).
@@ -5510,7 +5640,7 @@ fn capture_terminal_hold(
         return Ok(CaptureHold::default());
     }
     attach_archive(conn, archive)?;
-    let held = capture_attached_hold(conn, max_rows);
+    let held = capture_attached_hold(conn, None, max_rows);
     detach_archive(conn);
     held
 }
@@ -5518,7 +5648,17 @@ fn capture_terminal_hold(
 /// [`capture_terminal_hold`] on a connection that already has the archive
 /// attached ([`attach_archive`], which also turned auto-checkpointing off, so
 /// neither commit below copies a WAL back under the projection locks).
-fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result<CaptureHold> {
+///
+/// `shared` is the projection's connection when `conn` is not it. The hold's
+/// progress is then committed there: a commit by any OTHER connection makes
+/// SQLite drop a connection's whole page cache, so committing it on `conn`
+/// made the projection re-read its working set after every hold (#4571). It is
+/// locked only for that commit, so the copy itself blocks none of its readers.
+fn capture_attached_hold(
+    conn: &Connection,
+    shared: Option<&HeldMutex<Connection>>,
+    max_rows: usize,
+) -> rusqlite::Result<CaptureHold> {
     if !table_exists(conn, "terminal_capture")? || !terminal_captures_pending(conn)? {
         return Ok(CaptureHold::default());
     }
@@ -5790,15 +5930,22 @@ fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result
     if !progress.is_empty() {
         // #4467 review: this small commit runs under the projection locks, so
         // it must not copy back the main WAL inline (auto-checkpointing is off
-        // while the archive is attached); the projection's next commit does.
-        conn.execute_batch("BEGIN IMMEDIATE")?;
+        // while the archive is attached, and turned off here on the shared
+        // connection); the projection's next commit does.
+        let guard = shared.map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+        let progress_conn: &Connection = guard.as_deref().unwrap_or(conn);
+        let _no_checkpoint = match &guard {
+            Some(shared) => Some(AutoCheckpointOff::new(shared)?),
+            None => None,
+        };
+        progress_conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = (|| -> rusqlite::Result<()> {
-            let mut update = conn.prepare_cached(
+            let mut update = progress_conn.prepare_cached(
                 "UPDATE main.terminal_capture SET stage = ?2, cursor = ?3, epoch = ?4 \
                  WHERE key = ?1",
             )?;
             let mut forget =
-                conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
+                progress_conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
             for &(key, stage, cursor) in &progress {
                 match stage {
                     Some(stage) => update.execute(params![key, stage, cursor, epoch])?,
@@ -5806,16 +5953,18 @@ fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result
                 };
             }
             for &key in &retracted {
-                conn.prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
+                progress_conn
+                    .prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
                     .execute(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?;
             }
             if let Some(&(last, _, _)) = progress.last() {
-                conn.prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
+                progress_conn
+                    .prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
                     .execute(params![TERMINAL_CAPTURE_ROTOR_KEY, last])?;
             }
             Ok(())
         })();
-        commit_or_rollback(conn, body)?;
+        commit_or_rollback(progress_conn, body)?;
     }
     Ok(CaptureHold {
         rows: rows.saturating_add(cleared),
@@ -5894,7 +6043,8 @@ const DISCARD_CHUNK_ROWS: usize = TERMINAL_CAPTURE_HOLD_ROWS;
 
 #[cfg(test)]
 thread_local! {
-    /// The longest page [`rowids_page`] built on this thread.
+    /// The longest page [`rowids_page`] or [`retraction_queue_page`] built
+    /// on this thread.
     static LARGEST_ROWIDS_PAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -6172,7 +6322,7 @@ fn archive_queued_captures(conn: &Connection, archive: &Path) -> rusqlite::Resul
             invalidate_terminal_captures(conn)?;
         }
         while drain_terminal_captures_with(archive, TERMINAL_CAPTURE_EXPORT_HOLDS, || {
-            capture_attached_hold(conn, TERMINAL_CAPTURE_HOLD_ROWS)
+            capture_attached_hold(conn, None, TERMINAL_CAPTURE_HOLD_ROWS)
         })? {}
         Ok(())
     })();
@@ -6259,7 +6409,7 @@ fn drain_terminal_captures_with(
 
 // --- enum <-> integer code mappings (kept beside the engine enums) ---
 
-const fn instance_state_code(s: ProcessInstanceState) -> i64 {
+pub(crate) const fn instance_state_code(s: ProcessInstanceState) -> i64 {
     match s {
         ProcessInstanceState::Active => 0,
         ProcessInstanceState::Completed => 1,
@@ -6292,7 +6442,7 @@ const TERMINAL_INSTANCE_STATE_CODES: [i64; 2] = [
 /// Builds a `<column> IN (<terminal codes>)` SQL predicate from
 /// [`TERMINAL_INSTANCE_STATE_CODES`]. Use this instead of writing a literal
 /// `state IN (1, 2)`, so the terminal-state code set has one source of truth.
-fn terminal_state_predicate(column: &str) -> String {
+pub(crate) fn terminal_state_predicate(column: &str) -> String {
     let [completed, terminated] = TERMINAL_INSTANCE_STATE_CODES;
     format!("{column} IN ({completed}, {terminated})")
 }
@@ -6471,6 +6621,24 @@ fn endtimeless_terminal_job_predicate(column: &str) -> String {
     let [failed, errored] = ENDTIMELESS_TERMINAL_JOB_STATE_CODES;
     format!("{column} IN ({failed}, {errored})")
 }
+
+/// The job states in which the engine refuses a priority update. An `Errored`
+/// job is not one of them: its priority can still change while its instance
+/// runs, so the engine's value for it is current, never historical (#4663).
+const PRIORITY_FINAL_JOB_STATES: [JobState; 2] = [JobState::Completed, JobState::Canceled];
+
+/// The SQL that every write to an EXISTING `jobs` row uses for its `priority`:
+/// `value`, unless the row has no priority and `state` (the row's state after
+/// the write) is one of [`PRIORITY_FINAL_JOB_STATES`]. Such a job ended before
+/// the column existed (#4663) and stays unknown (`NULL`), whether a snapshot or
+/// a replayed event reaches it.
+fn known_job_priority_sql(state: &str, value: &str) -> String {
+    let [completed, canceled] = PRIORITY_FINAL_JOB_STATES.map(job_state_code);
+    format!(
+        "CASE WHEN jobs.priority IS NULL AND {state} IN ({completed}, {canceled}) \
+         THEN NULL ELSE {value} END"
+    )
+}
 fn job_state_from(code: i64) -> JobState {
     match code {
         1 => JobState::Activated,
@@ -6506,9 +6674,9 @@ fn element_instance_state_from(code: i64) -> ElementInstanceState {
     }
 }
 
-/// Wall-clock milliseconds since the Unix epoch, used to stamp element-instance
-/// start/end dates at projection time (the lifecycle events carry no
-/// engine-authored timestamp — see [`ElementInstanceRow`]).
+/// Wall-clock milliseconds since the Unix epoch: the projection time of an
+/// export batch, used to date what a record without an instant of its own
+/// changed (see [`record_instant`]).
 ///
 /// The clock source is per-platform: the same projection runs on the gateway
 /// server (`native`) and the in-browser test engine (`wasm`), which have
@@ -6551,7 +6719,7 @@ mod test_clock {
 ///
 /// Only with the off-by-default `test-clock` feature, for cross-crate tests
 /// that compare two independently projected stores (engine-wasm's search
-/// parity suite): end dates are stamped at projection time, so two stores
+/// parity suite): some dates fall back to the projection time, so two stores
 /// built a few milliseconds apart would otherwise disagree (#3708).
 #[cfg(all(feature = "test-clock", not(target_arch = "wasm32")))]
 pub fn set_test_projection_clock(at: Option<u64>) {
@@ -6590,7 +6758,20 @@ fn is_terminal_instance(state: ProcessInstanceState) -> bool {
 }
 
 fn terminal_instant(event_at: u64, now_ms: u64) -> u64 {
+    record_instant(event_at, now_ms)
+}
+
+/// The instant a record carries, else (`0`, unknown) the batch observation
+/// time.
+fn record_instant(event_at: u64, now_ms: u64) -> u64 {
     if event_at != 0 { event_at } else { now_ms }
+}
+
+/// [`record_instant`] as an `element_instances` date column stores it (#4906):
+/// the only way an element's start or end is written. Saturated, so an instant
+/// past `i64::MAX` never wraps to a negative value that SQL orders first.
+fn element_date(event_at: u64, now_ms: u64) -> i64 {
+    i64::try_from(record_instant(event_at, now_ms)).unwrap_or(i64::MAX)
 }
 
 /// The single backward-clock policy for a job's `creationTime` (#1494), shared
@@ -6723,7 +6904,7 @@ fn incident_kind_from(code: i64) -> IncidentKind {
 
 // --- denormalized read rows (carry everything a result projection needs) ---
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ProcessInstanceRow {
     pub key: Key,
     pub process_id: String,
@@ -7012,6 +7193,9 @@ pub struct JobRow {
     /// Whether the last fail / thrown error left the job with retries > 0
     /// (Zeebe exporter `jobFailedWithRetriesLeft`).
     pub has_failed_with_retries_left: bool,
+    /// The activation priority (#4663). `None` for a job that ended before
+    /// the read model stored it.
+    pub priority: Option<i32>,
 }
 
 pub struct UserTaskRow {
@@ -7059,9 +7243,10 @@ pub struct IncidentRow {
 /// /`ElementCompleted`) for the element-instance query API. One row per element
 /// instance the engine activates.
 ///
-/// `start_date_ms`/`end_date_ms` are stamped at projection time (the lifecycle
-/// events carry no engine-authored timestamp), so a full read-model rebuild from
-/// the journal re-dates them; engine-authored element timestamps are a follow-up.
+/// `start_date_ms`/`end_date_ms` are the instants the lifecycle events recorded
+/// (#4906), so every projection of the same log agrees. Only a record without
+/// one (written before the field existed, or before the partition activated
+/// `element-lifecycle-instants-v1`) falls back to the projection time.
 pub struct ElementInstanceRow {
     pub element_instance_key: Key,
     pub instance_key: Key,
@@ -7240,6 +7425,7 @@ pub struct VariableRow {
 /// A projected decision-instance record (one per evaluated decision in a
 /// `businessRuleTask`'s decision evaluation), materialized from
 /// [`Event::DecisionEvaluated`] for the DecisionInstance query API.
+#[derive(Debug)]
 pub struct DecisionInstanceRow {
     /// `<decisionEvaluationKey>-<index>`, the decision instance's unique id.
     pub eval_instance_key: String,
@@ -7381,9 +7567,7 @@ fn read_wal_truncate_bytes() -> u64 {
 /// This is the single canonical implementation of read-model space accounting.
 /// The `server` crate re-exports it as `crate::sqlite_space::page_stats` so its
 /// disk-relative retention / var-spill sizing reuse the exact same derivation
-/// (no drift surface). Native-only: it underpins the server-only pruning and
-/// disk-sizing methods below, none of which exist on the wasm (in-memory) build.
-#[cfg(feature = "native")]
+/// (no drift surface).
 pub fn page_stats(conn: &Connection) -> (u64, u64) {
     let page_count: i64 = conn
         .query_row("PRAGMA page_count", [], |r| r.get(0))
@@ -7515,7 +7699,6 @@ impl From<rusqlite::Error> for PruneError {
 
 /// Converts one SQLite cell into JSON for an archived record: integers and
 /// reals as numbers, text as a string, a blob as a lowercase hex string.
-#[cfg(feature = "native")]
 fn sql_cell_json(v: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
     use rusqlite::types::ValueRef;
     match v {
@@ -7576,14 +7759,51 @@ fn archive_line_for_instance(conn: &Connection, key: i64) -> rusqlite::Result<St
             }
         }
     }
-    Ok(serde_json::json!({
+    Ok(archive_record(key as Key, tables))
+}
+
+/// The archive line of one instance.
+fn archive_record(key: Key, tables: serde_json::Map<String, serde_json::Value>) -> String {
+    serde_json::json!({
         "format": ARCHIVE_RECORD_FORMAT,
         // SQLite stores keys as i64; a high-partition key (bit 63 set) reads
-        // back negative. Restore the public u64 identity.
-        "instanceKey": key as Key,
+        // back negative. The record carries the public u64 identity.
+        "instanceKey": key,
         "tables": tables,
     })
-    .to_string())
+    .to_string()
+}
+
+/// [`archive_line_for_instance`] for rows already read.
+fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
+    use history::Cell;
+    use rusqlite::types::ValueRef;
+    let mut tables = serde_json::Map::new();
+    for t in rows {
+        let name = if t.table == "jobs_cold" {
+            "jobs"
+        } else {
+            &t.table
+        };
+        let entry = tables
+            .entry(name)
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        for row in &t.rows {
+            let cells = row.iter().map(|c| {
+                sql_cell_json(match c {
+                    Cell::Null => ValueRef::Null,
+                    Cell::Int(v) => ValueRef::Integer(*v),
+                    Cell::Real(v) => ValueRef::Real(*v),
+                    Cell::Text(v) => ValueRef::Text(v.as_bytes()),
+                    Cell::Blob(v) => ValueRef::Blob(v),
+                })
+            });
+            if let Some(list) = entry.as_array_mut() {
+                list.push(t.columns.iter().cloned().zip(cells).collect());
+            }
+        }
+    }
+    archive_record(key, tables)
 }
 
 /// Streams the full records of `keys` to `hook` in sub-batches of at most
@@ -8100,7 +8320,9 @@ fn evict_marked_instances(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<Ev
 }
 
 /// Evicts up to `batch` of the **oldest** terminal instances (and their child
-/// rows) in a single small transaction, returning a summary of what was evicted.
+/// rows), returning a summary of what was evicted. The deletes run in
+/// transactions of at most [`EVICT_HOLD_INSTANCES`], each under its own hold of
+/// the write lock (#4571).
 ///
 /// Unlike [`ReadStore::prune_terminal_instances`] this takes no keep-count and
 /// does **no `OFFSET` scan**: `ORDER BY key ASC LIMIT batch` walks the primary
@@ -8112,7 +8334,7 @@ fn evict_marked_instances(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<Ev
 /// connection (the pruner's second connection to the shard) so it never blocks
 /// the exporter's mutex; the two serialize only at SQLite's write lock, briefly,
 /// per small batch. With `archive`, the batch is archived before it is deleted
-/// and an archive failure rolls the whole batch back (#1781).
+/// and an archive failure deletes none of it (#1781).
 ///
 /// With `terminal_archive`, only instances the durable terminal archive holds
 /// are evicted (#2291, see [`retain_archived_evictions`]).
@@ -8125,9 +8347,15 @@ fn prune_oldest_terminal_gated(
     archive_max_bytes: usize,
     terminal_archive: Option<&Path>,
     counter_conn: Option<&HeldMutex<Connection>>,
-) -> Result<EvictionSummary, PruneError> {
+) -> Result<EvictionSummary, PrunePassError> {
     if batch == 0 {
         return Ok(EvictionSummary::default());
+    }
+    fn nothing_committed(error: impl Into<PruneError>) -> PrunePassError {
+        PrunePassError {
+            committed: EvictionSummary::default(),
+            error: error.into(),
+        }
     }
     // #4467: advance queued terminal captures in bounded holds (the write lock
     // is taken per hold and released between them) before choosing what to
@@ -8135,7 +8363,9 @@ fn prune_oldest_terminal_gated(
     if let Some(archive) = terminal_archive {
         let conn: &Connection = conn;
         if let Err(e) = drain_terminal_captures_with(archive, capture_pass_holds(), || {
-            let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _write = write_lock
+                .lock_yielding()
+                .unwrap_or_else(|e| e.into_inner());
             capture_terminal_hold(conn, archive, TERMINAL_CAPTURE_HOLD_ROWS)
         }) {
             tracing::warn!(
@@ -8145,67 +8375,111 @@ fn prune_oldest_terminal_gated(
             );
         }
     }
-    let select = format!(
-        "SELECT key FROM process_instances WHERE {} ORDER BY key ASC LIMIT ?1",
-        evictable_terminal_predicate("state")
-    );
-    // #2291 / #4467: the capture-state gate runs under the SAME write-lock
-    // critical section as the eviction that relies on it, so no exporter write
-    // (e.g. `VariablesUpdated` on a terminal instance, which resets the
-    // capture) can land between the check and the delete.
-    let Some(hook) = archive else {
-        let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let recaptured = recapture_candidates(conn, terminal_archive, &select, batch)?;
-        // Lock order write lock → `conn` → SQLite write lock: take the main
-        // connection BEFORE opening the write transaction (#2921 review).
-        let counter = lock_counter_conn(counter_conn);
-        let tx = conn.transaction()?;
-        tx.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
-             DELETE FROM _evict;",
-        )?;
-        tx.execute(
-            &format!("INSERT INTO _evict(key) {select}"),
-            params![batch as i64],
-        )?;
-        retain_archived_evictions(&tx, terminal_archive, recaptured)?;
-        let summary = evict_marked_instances(&tx)?;
-        commit_reconciling_counter(tx, summary.count, counter.as_deref())?;
-        return Ok(summary);
+    let keys: Vec<i64> = {
+        let mut stmt = conn
+            .prepare(&oldest_evictable_sql())
+            .map_err(nothing_committed)?;
+        let rows = stmt
+            .query_map(params![i64::MIN, batch as i64], |r| r.get::<_, i64>(0))
+            .map_err(nothing_committed)?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()
+            .map_err(nothing_committed)?
     };
     // Phase 1 — archive, WITHOUT the write lock (#1781): the archive's gzip +
     // fsync I/O must never stall the projection, and each capture's read
     // transaction closes before archive I/O so it never pins the WAL. Terminal instances are NOT immutable
     // (e.g. `SetVariables` still projects onto them), so phase 1 also records a
     // digest of each archived record for phase 2 to revalidate.
-    let keys: Vec<i64> = {
-        let mut stmt = conn.prepare(&select)?;
-        let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
-        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    let (keys, digests) = match archive {
+        None => (keys, None),
+        Some(hook) => {
+            // #4467: only a candidate whose terminal capture is complete can pass the
+            // phase-2 gate, so never serialize and append the history of one that
+            // cannot (it is queued here, and archived by a later pass once captured).
+            // It writes the queue, so it takes the write lock (an unlocked write would
+            // fail the exporter's open transaction with `SQLITE_BUSY_SNAPSHOT`), and
+            // releases it before the history is serialized and handed to the hook.
+            let mut complete = Vec::with_capacity(keys.len());
+            for chunk in keys.chunks(EVICT_HOLD_INSTANCES) {
+                let _write = write_lock
+                    .lock_yielding()
+                    .unwrap_or_else(|e| e.into_inner());
+                complete.extend(
+                    complete_capture_candidates(conn, terminal_archive, chunk.to_vec())
+                        .map_err(nothing_committed)?,
+                );
+            }
+            if complete.is_empty() {
+                return Ok(EvictionSummary::default());
+            }
+            let digests = stream_archive_records(conn, &complete, archive_max_bytes, hook)
+                .map_err(nothing_committed)?;
+            (complete, Some(digests))
+        }
     };
-    // #4467: only a candidate whose terminal capture is complete can pass the
-    // phase-2 gate, so never serialize and append the history of one that
-    // cannot (it is queued here, and archived by a later pass once captured).
-    // It writes the queue, so it takes the write lock (an unlocked write would
-    // fail the exporter's open transaction with `SQLITE_BUSY_SNAPSHOT`), and
-    // releases it before the history is serialized and handed to the hook.
-    let keys = {
-        let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        complete_capture_candidates(conn, terminal_archive, keys)?
-    };
-    if keys.is_empty() {
-        return Ok(EvictionSummary::default());
+    // Phase 2 — delete, one bounded hold at a time (#4571): the projection
+    // waits for at most one of them.
+    let mut committed = EvictionSummary::default();
+    for (i, chunk) in keys.chunks(EVICT_HOLD_INSTANCES).enumerate() {
+        let digests = digests
+            .as_deref()
+            .and_then(|d| d.chunks(EVICT_HOLD_INSTANCES).nth(i));
+        match evict_hold(
+            conn,
+            chunk,
+            digests,
+            write_lock,
+            terminal_archive,
+            counter_conn,
+        ) {
+            Ok(evicted) => committed.merge(evicted),
+            Err(error) => return Err(PrunePassError { committed, error }),
+        }
     }
-    let digests = stream_archive_records(conn, &keys, archive_max_bytes, hook)?;
-    // Phase 2 — delete under the write lock, only keys still present, terminal
-    // AND whose current record is byte-identical to what phase 1 archived. A key
-    // evicted meanwhile is skipped (the archive may then hold a duplicate, which
-    // consumers dedupe); a key updated during archive I/O is kept for the next
-    // sweep, which archives its new state — never a delete of unarchived data.
-    let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-    // Re-capture exactly the phase-1 keys (the only ones phase 2 may evict).
-    let phase1: Vec<Key> = keys.iter().map(|k| *k as Key).collect();
-    let recaptured = rearchive_eviction_candidates(conn, terminal_archive, &phase1);
+    Ok(committed)
+}
+
+/// One write-lock hold of [`prune_oldest_terminal_gated`]: deletes, in one
+/// transaction, those of `keys` that are still present and evictable and, with
+/// `digests`, whose current record is byte-identical to what phase 1 archived.
+/// A key evicted meanwhile is skipped (the archive may then hold a duplicate,
+/// which consumers dedupe); a key updated during archive I/O is kept for the
+/// next sweep, which archives its new state — never a delete of unarchived data.
+///
+/// #2291 / #4467: the capture-state gate runs under the SAME write-lock
+/// critical section as the eviction that relies on it, so no exporter write
+/// (e.g. `VariablesUpdated` on a terminal instance, which resets the
+/// capture) can land between the check and the delete.
+#[cfg(feature = "native")]
+fn evict_hold(
+    conn: &mut Connection,
+    keys: &[i64],
+    digests: Option<&[u64]>,
+    write_lock: &HeldMutex<()>,
+    terminal_archive: Option<&Path>,
+    counter_conn: Option<&HeldMutex<Connection>>,
+) -> Result<EvictionSummary, PruneError> {
+    let _write = write_lock
+        .lock_yielding()
+        .unwrap_or_else(|e| e.into_inner());
+    evict_locked(conn, keys, digests, terminal_archive, counter_conn)
+}
+
+/// The body of an eviction hold ([`evict_hold`],
+/// [`ReadStore::prune_terminal_step`]). The caller holds the write lock.
+/// `counter_conn` is the main connection when `conn` is not it.
+#[cfg(feature = "native")]
+fn evict_locked(
+    conn: &mut Connection,
+    keys: &[i64],
+    digests: Option<&[u64]>,
+    terminal_archive: Option<&Path>,
+    counter_conn: Option<&HeldMutex<Connection>>,
+) -> Result<EvictionSummary, PruneError> {
+    let candidates: Vec<Key> = keys.iter().map(|k| *k as Key).collect();
+    let recaptured = rearchive_eviction_candidates(conn, terminal_archive, &candidates);
+    // Lock order write lock → `conn` → SQLite write lock: take the main
+    // connection BEFORE opening the write transaction (#2921 review).
     let counter = lock_counter_conn(counter_conn);
     let tx = conn.transaction()?;
     tx.execute_batch(
@@ -8218,8 +8492,14 @@ fn prune_oldest_terminal_gated(
              WHERE key = ?1 AND {}",
             evictable_terminal_predicate("state")
         ))?;
-        for (k, digest) in keys.iter().zip(&digests) {
-            if archive_line_digest(&archive_line_for_instance(&tx, *k)?) == *digest {
+        for (i, k) in keys.iter().enumerate() {
+            let unchanged = match digests {
+                None => true,
+                Some(d) => {
+                    d.get(i) == Some(&archive_line_digest(&archive_line_for_instance(&tx, *k)?))
+                }
+            };
+            if unchanged {
                 ins.execute(params![k])?;
             }
         }
@@ -8233,8 +8513,9 @@ fn prune_oldest_terminal_gated(
 /// Commits a prune chunk and, atomically with respect to readers of the main
 /// connection's `TEMP` instance counter (#2921), applies its delta. The
 /// pruner's connection does not fire the main connection's `TEMP` triggers,
-/// so the delta is applied here: `t -= evicted`. `n` (active) is unchanged
-/// because eviction only selects terminal rows ([`terminal_state_predicate`]).
+/// so the delta is applied here: `t -= evicted` and `e -= evicted`. `n`
+/// (active) is unchanged because eviction only selects evictable rows
+/// ([`evictable_terminal_predicate`]).
 /// The caller holds `counter`'s lock (via [`lock_counter_conn`]) from BEFORE
 /// opening `tx` through commit + update, so a concurrent count never observes
 /// the committed delete with the stale counter, and the pruner never holds
@@ -8254,7 +8535,7 @@ fn commit_reconciling_counter(
         && evicted > 0
         && conn
             .execute(
-                "UPDATE temp.nano_active_count SET t = t - ?1",
+                "UPDATE temp.nano_active_count SET t = t - ?1, e = e - ?1",
                 params![evicted as i64],
             )
             .is_err()
@@ -8268,6 +8549,73 @@ fn commit_reconciling_counter(
     Ok(())
 }
 
+/// The progress of one fixed-count retention sweep, which
+/// [`ReadStore::prune_terminal_step`] advances one bounded step at a time
+/// (#4618), so its caller can project between the steps.
+#[cfg(feature = "native")]
+#[derive(Debug)]
+pub struct RetentionSweep {
+    /// Most candidates the rest of the sweep may still visit.
+    left: usize,
+    /// Terminal-capture holds still to run before the first eviction.
+    capture_holds: usize,
+    /// The last key visited when some candidates were kept (their capture is
+    /// not complete), so the sweep moves past them instead of stopping there.
+    after: Option<i64>,
+    /// Whether rows were deleted since the WAL size was last checked.
+    wal_unchecked: bool,
+    done: bool,
+}
+
+#[cfg(feature = "native")]
+impl RetentionSweep {
+    /// A sweep that visits at most `max_delete` instances (0 = unbounded).
+    pub fn new(max_delete: usize) -> Self {
+        Self {
+            left: if max_delete == 0 {
+                usize::MAX
+            } else {
+                max_delete
+            },
+            capture_holds: capture_pass_holds(),
+            after: None,
+            wal_unchecked: false,
+            done: false,
+        }
+    }
+
+    /// Whether the sweep has nothing left to do.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+/// `SELECT {cols}` over the evictable instances, read from their partial index
+/// in key order, so a bounded read visits no other instance (#4618).
+#[cfg(feature = "native")]
+fn evictable_sql(cols: &str, and: &str) -> String {
+    format!(
+        "SELECT {cols} FROM process_instances INDEXED BY idx_process_instances_evictable \
+         WHERE {} AND {and}",
+        evictable_terminal_predicate("state")
+    )
+}
+
+/// Selects the oldest `?2` evictable instances with a key above `?1`.
+#[cfg(feature = "native")]
+fn oldest_evictable_sql() -> String {
+    evictable_sql("key", "key > ?1 ORDER BY key ASC LIMIT ?2")
+}
+
+/// How many evictable instances have a key of at most `key`.
+#[cfg(feature = "native")]
+fn count_evictable_up_to(conn: &Connection, key: i64) -> rusqlite::Result<usize> {
+    let n: i64 = conn
+        .prepare_cached(&evictable_sql("COUNT(*)", "key <= ?1"))?
+        .query_row(params![key], |r| r.get(0))?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
 /// Locks the main connection whose `TEMP` counter a prune chunk reconciles.
 /// Must be called BEFORE the prune opens its write transaction.
 #[cfg(feature = "native")]
@@ -8277,37 +8625,12 @@ fn lock_counter_conn(
     counter_conn.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Re-captures the current `select` eviction candidates into the terminal
-/// archive (#2291). The caller MUST hold the shard write lock and keep holding
-/// it through the gated eviction, so the archive copy is current at delete
-/// time. Returns `true` when no archive is configured.
-#[cfg(feature = "native")]
-fn recapture_candidates(
-    conn: &Connection,
-    terminal_archive: Option<&Path>,
-    select: &str,
-    batch: usize,
-) -> rusqlite::Result<bool> {
-    if terminal_archive.is_none() {
-        return Ok(true);
-    }
-    let candidates: Vec<Key> = {
-        let mut stmt = conn.prepare(select)?;
-        let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
-        rows.map(|r| r.map(|k| k as Key))
-            .collect::<rusqlite::Result<Vec<Key>>>()?
-    };
-    Ok(rearchive_eviction_candidates(
-        conn,
-        terminal_archive,
-        &candidates,
-    ))
-}
-
 /// The guard [`ReadStore::copy_barrier`] returns.
 pub struct CopyBarrier<'a> {
     _write: HeldGuard<'a, ()>,
     _gate: std::sync::RwLockWriteGuard<'a, ()>,
+    /// Released last, as it is taken first.
+    _mover: Option<std::sync::MutexGuard<'a, ()>>,
 }
 
 /// The guard of a try-lock, `None` when the lock is held. A poisoned lock is
@@ -8338,6 +8661,7 @@ fn prune_oldest_terminal(
         None,
         None,
     )
+    .map_err(|e| e.error)
 }
 
 /// Backs `POST /v2/process-definitions/search`: every deployed version with
@@ -8389,6 +8713,9 @@ pub struct ReadStore {
     /// [`TERMINAL_CAPTURE_PACE_BATCHES`] batches, so a deep backlog is not
     /// walked after every batch (#4534).
     captures_pending_estimate: std::sync::atomic::AtomicUsize,
+    /// Where the last projected batch spent its time (#4571), read by the
+    /// exporter after each batch ([`Self::last_export_stages`]).
+    last_export_stages: Mutex<ExportStages>,
     pub(crate) conn: HeldMutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
@@ -8408,6 +8735,10 @@ pub struct ReadStore {
     /// sees a chunk half done, with rows in the history archive that the read
     /// model still holds, or deleted from the read model and not archived yet.
     prune_gate: std::sync::RwLock<()>,
+    /// The history hold in place, 0 for none (#4542): while it is set,
+    /// nothing outside the projection deletes history. Changed only under
+    /// [`Self::copy_barrier`]; read under the write lock or the prune gate.
+    pub(crate) history_hold: std::sync::atomic::AtomicU64,
     /// Engine deletions whose reconcile boot catch-up deferred (#3448): the
     /// boot tail was handed to the exporting-phase gate, so the suffix the
     /// engine state reflects has not replayed yet. Applied by
@@ -8433,6 +8764,8 @@ pub struct ReadStore {
     /// path, so the field is inert there.
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     path: Option<PathBuf>,
+    /// The history side (ADR 0075), when the split is on.
+    split: Option<history::split::Split>,
     /// Path of the co-located **durable terminal-audit archive** (issue #831), or
     /// `None` for `:memory:` stores and for the archive store itself (which never
     /// nests an archive). Completed/terminal instances are copied here as they
@@ -8447,6 +8780,9 @@ pub struct ReadStore {
     /// no path), which SQLite reports with an empty file name. Captured once
     /// so opening the search connection never takes the shared `conn` mutex.
     search_file: Option<String>,
+    /// The `-wal` file SQLite keeps for the shared connection ([`wal_file_for`]).
+    #[cfg(feature = "native")]
+    wal_file: Option<PathBuf>,
 }
 
 /// [`ReadStore::export_clock_tail`]'s snapshot (#4331).
@@ -8500,6 +8836,35 @@ fn prune_export_clock(tx: &rusqlite::Transaction<'_>, inserted: i64) -> rusqlite
     Ok(())
 }
 
+/// Where one projected batch spent its time (#4571), so a partition whose
+/// projection lags names the stage that grew. Read with
+/// [`ReadStore::last_export_stages`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportStages {
+    /// Waiting for the write lock and the shared connection (a prune or
+    /// capture hold, or a reader of the shared connection, holds them).
+    pub lock_wait: std::time::Duration,
+    /// Projecting the events inside the transaction.
+    pub apply: std::time::Duration,
+    /// Committing, including any WAL auto-checkpoint the commit runs.
+    pub commit: std::time::Duration,
+    /// The work after the commit: archive retractions, correlation
+    /// write-through and the published counters.
+    pub after: std::time::Duration,
+    /// Events in the batch.
+    pub events: usize,
+}
+
+/// The sizes of a store's write-ahead logs in bytes (#4571): a WAL that keeps
+/// growing makes every page lookup and checkpoint dearer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalBytes {
+    /// The read model's WAL.
+    pub read_model: u64,
+    /// The terminal archive's WAL.
+    pub archive: u64,
+}
+
 /// Result of projecting a batch of events into the read model.
 pub struct ExportOutcome {
     /// Keys of instances that made a *genuine* Active->terminal transition in
@@ -8527,6 +8892,28 @@ fn search_file_for(path: Option<&Path>, resolved: Option<&str>) -> Option<String
     resolved.filter(|file| !file.is_empty()).map(str::to_owned)
 }
 
+/// The `-wal` file of a store opened at `path`, or `None` when it is in
+/// memory. It lies beside the file SQLite `resolved`, which a `file:` URI only
+/// names (#4537). SQLite's name is absent when it is not UTF-8; `path` is then
+/// the name itself, unless it is a URI.
+#[cfg(feature = "native")]
+fn wal_file_for(path: Option<&Path>, resolved: Option<&str>) -> rusqlite::Result<Option<PathBuf>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let file = match resolved {
+        Some("") => return Ok(None),
+        Some(file) => Path::new(file),
+        None if path.to_string_lossy().starts_with("file:") => {
+            return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
+        }
+        None => path,
+    };
+    let mut wal = file.as_os_str().to_owned();
+    wal.push("-wal");
+    Ok(Some(wal.into()))
+}
+
 impl ReadStore {
     /// Opens the read store at `path`, or an in-memory database when `path` is
     /// `None`. A persistent database whose schema version lags is brought current
@@ -8536,7 +8923,41 @@ impl ReadStore {
     /// with an additive migration (or cannot be read); a subsequent rebuild from
     /// the journal then repopulates it.
     pub fn open(path: Option<&Path>) -> rusqlite::Result<Self> {
-        Self::open_inner(path, true)
+        if let Some(p) = path
+            && p.exists()
+        {
+            // Opened without the split, a split store would show half of the
+            // instances and hand off nothing (ADR 0075, L5).
+            let conn = backend::open_connection(path)?;
+            if history::hot::is_split(&conn)? {
+                return Err(history::HistoryError::Blocked(format!(
+                    "{} was split into a hot and a history store; switch the split on again, \
+                     or rebuild the read model (see docs/history-retention.md)",
+                    p.display()
+                ))
+                .into());
+            }
+        }
+        // The hot store may be gone or replaced while its history is still
+        // there: a store without the split would silently ignore that.
+        if let Some(p) = path
+            && let Some(left) = history::sqlite::SqliteHistory::left_beside(p)?
+        {
+            return Err(history::HistoryError::Blocked(format!(
+                "{} holds history of the read model {}; switch the split on again, or remove \
+                 the history files to give that history up (see docs/history-retention.md)",
+                left.display(),
+                p.display()
+            ))
+            .into());
+        }
+        Self::open_inner(path, true, None)
+    }
+
+    /// Opens the hot store of a split: without the terminal archive, whose
+    /// place the history takes.
+    fn open_for_split(path: &Path, split: history::split::Split) -> rusqlite::Result<Self> {
+        Self::open_inner(Some(path), false, Some(split))
     }
 
     /// Co-located durable terminal-audit archive path for a read-model file:
@@ -8557,15 +8978,24 @@ impl ReadStore {
     /// co-located durable terminal-audit archive is opened once (creating/migrating
     /// its schema — it shares [`SCHEMA`], so it benefits from the same additive
     /// migrations and is never destructively wiped) and its path is retained.
-    fn open_inner(path: Option<&Path>, with_archive: bool) -> rusqlite::Result<Self> {
+    fn open_inner(
+        path: Option<&Path>,
+        with_archive: bool,
+        split: Option<history::split::Split>,
+    ) -> rusqlite::Result<Self> {
         let conn = backend::open_connection(path)?;
+        if path.is_some() {
+            backend::size_projection_cache(&conn)?;
+        }
         let search_file = search_file_for(path, conn.path());
+        #[cfg(feature = "native")]
+        let wal_file = wal_file_for(path, conn.path())?;
         let archive_path = match (with_archive, path) {
             (true, Some(p)) => {
                 let ap = Self::terminal_archive_path(p);
                 // Open once to create/migrate the archive schema and prove it is
                 // writable, then drop the connection — capture/replay re-attach it.
-                Self::open_inner(Some(&ap), false)?;
+                Self::open_inner(Some(&ap), false, None)?;
                 Some(ap)
             }
             _ => None,
@@ -8574,17 +9004,20 @@ impl ReadStore {
             conn: HeldMutex::new("shared connection", conn),
             write_lock: HeldMutex::new("write lock", ()),
             prune_gate: std::sync::RwLock::new(()),
+            history_hold: std::sync::atomic::AtomicU64::new(0),
             deferred_deletions: Mutex::new(None),
             coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             total_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
+            split,
             archive_path,
             search_conn: HeldMutex::new("agent search connection", None),
             capture_conn: CaptureSlot(HeldMutex::new("terminal capture connection", None)),
             batches_since_capture: std::sync::atomic::AtomicUsize::new(0),
             // Unknown until counted: a restart may have found a backlog.
             captures_pending_estimate: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            last_export_stages: Mutex::new(ExportStages::default()),
             read_pool: search_file.clone().map(|file| {
                 crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
             }),
@@ -8596,6 +9029,8 @@ impl ReadStore {
                 )
             }),
             search_file,
+            #[cfg(feature = "native")]
+            wal_file,
         };
         store.ensure_schema()?;
         // A persistent store whose schema already matched is opened without any
@@ -8611,6 +9046,7 @@ impl ReadStore {
         {
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             crate::query::resources::apply_indexes(&conn)?;
+            audit::adopt_journaled_at_open(&conn)?;
         }
         // One-time capture of any terminal history that predates the archive, so
         // it is durable from the first boot of this fix (issue #831).
@@ -8619,6 +9055,8 @@ impl ReadStore {
             store.backfill_fail_entries_from_archive();
             // #1948: finish any archive retraction a crash left queued.
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+            // Before the TEMP triggers below, which the change would drop.
+            backend::keep_temp_in_memory(&conn)?;
             // #4467: queue captures from the first write after open.
             if let Err(e) = ensure_terminal_capture(&conn) {
                 tracing::warn!(
@@ -8811,7 +9249,9 @@ impl ReadStore {
 
     fn ensure_schema(&self) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Self::ensure_schema_on(&conn, self.archive_path.as_deref())
+        Self::ensure_schema_guarded(&conn, self.archive_path.as_deref(), &|conn| {
+            Ok(self.check_schema_wipe(conn)?)
+        })
     }
 
     /// Brings the database at `conn` up to [`SCHEMA`] **non-destructively**
@@ -8829,7 +9269,13 @@ impl ReadStore {
     ///
     /// `archive` is the store's terminal archive, if it has one: the
     /// destructive fallback archives the queued captures into it first.
-    fn ensure_schema_on(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
+    ///
+    /// `may_wipe` can refuse that fallback, before anything is dropped.
+    fn ensure_schema_guarded(
+        conn: &Connection,
+        archive: Option<&Path>,
+        may_wipe: &dyn Fn(&Connection) -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<()> {
         let user_tables = list_user_tables(conn)?;
         if user_tables.is_empty() {
             create_fresh_schema(conn)?;
@@ -8914,6 +9360,7 @@ impl ReadStore {
                  version; rebuilding from scratch (live instances are recovered by the \
                  engine-snapshot reprojection, issue #732/#831)"
             );
+            may_wipe(conn)?;
             // #4534 review: completed instances may still be queued for the
             // archive, and the compacted journal cannot replay them. Old
             // tables that cannot supply them must not keep the store from
@@ -8995,6 +9442,12 @@ impl ReadStore {
                 params![MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY],
             )?;
             rekey_legacy_start_correlations(conn)?;
+        }
+        if stored_version.is_none_or(|v| v < JOB_PRIORITY_SCHEMA_VERSION) {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+                params![JOB_PRIORITY_BACKFILL_KEY],
+            )?;
         }
         if stored_version.is_none_or(|v| v < JOB_REPLAY_FLOOR_SCHEMA_VERSION) {
             conn.execute(
@@ -9163,6 +9616,24 @@ impl ReadStore {
         Ok(())
     }
 
+    /// Brings the schema of the file at `path` up to date before anything opens
+    /// it as a store. `may_wipe` can refuse the destructive fallback.
+    fn migrate_schema(
+        path: &Path,
+        archive: Option<&Path>,
+        may_wipe: &dyn Fn(&Connection) -> Result<(), history::HistoryError>,
+    ) -> Result<(), history::HistoryError> {
+        let conn = backend::open_connection(Some(path))?;
+        Ok(Self::ensure_schema_guarded(&conn, archive, &|conn| {
+            Ok(may_wipe(conn)?)
+        })?)
+    }
+
+    #[cfg(test)]
+    fn ensure_schema_on(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
+        Self::ensure_schema_guarded(conn, archive, &|_| Ok(()))
+    }
+
     /// How many journal events have already been durably projected. A boot
     /// catch-up replays only events at or after this offset.
     pub fn exported_position(&self) -> usize {
@@ -9184,6 +9655,81 @@ impl ReadStore {
             )
             .unwrap_or(0);
         v.max(0) as usize
+    }
+
+    /// [`Self::exported_position`], once everything projected up to it would
+    /// survive a power loss. The store commits without a sync
+    /// (`synchronous=NORMAL`), because a rewound projection is rebuilt from the
+    /// journal. Before the journal is compacted, use this position: the events
+    /// before it are gone afterwards (#4537). When the history is in separate
+    /// files it is lower: capped by what those need after the loss of this
+    /// store (ADR 0075, H5).
+    #[cfg(feature = "native")]
+    pub fn sync_exported_position(&self) -> std::io::Result<usize> {
+        // The position first: the sync covers every commit before it.
+        let position = self.exported_position();
+        Ok(self.sync_releasable(position as u64)? as usize)
+    }
+
+    /// How far the journal may be compacted for this store's sake:
+    /// [`Self::sync_exported_position`], capped by the exporting-pause hold
+    /// (#3276). A power loss can take back neither the position nor the resume
+    /// that lifted a hold (#4694).
+    #[cfg(feature = "native")]
+    pub fn sync_compaction_watermark(&self) -> std::io::Result<u64> {
+        // Both from one moment: a pause after it holds at this position or a
+        // later one, and a resume before it is covered by the sync.
+        let (position, record) = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                Self::exported_position_on(&conn),
+                Self::read_exporting_record(&conn).map_err(std::io::Error::other)?,
+            )
+        };
+        let position = self.sync_releasable(position as u64)?;
+        Ok(nanobpmn_engine_core::exporting_compaction_watermark(
+            position,
+            record.hold,
+        ))
+    }
+
+    /// Syncs the store, which has projected up to `position`, and returns how
+    /// much of the journal it can do without. An error if the history files'
+    /// share of that cannot be read.
+    #[cfg(feature = "native")]
+    fn sync_releasable(&self, position: u64) -> std::io::Result<u64> {
+        let bound = self.split_log_bound().map_err(|e| {
+            std::io::Error::other(format!("the history files' log bound cannot be read: {e}"))
+        })?;
+        self.sync_commits()?;
+        Ok(bound.map_or(position, |bound| position.min(bound)))
+    }
+
+    /// Makes every commit so far survive a power loss.
+    #[cfg(feature = "native")]
+    fn sync_commits(&self) -> std::io::Result<()> {
+        let Some(wal) = &self.wal_file else {
+            return Ok(());
+        };
+        // A commit is in the WAL until a checkpoint, which syncs both files,
+        // has copied it. Only the WAL is opened here: closing a descriptor of
+        // the database file would drop this process's locks on it. The open
+        // connection keeps the WAL in place, so a missing one is an error.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(wal)
+            .and_then(|f| crate::dir_sync::sync_file(&f))
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", wal.display())))?;
+        #[cfg(unix)]
+        if let Some(dir) = wal.parent() {
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            crate::dir_sync::sync_file(&std::fs::File::open(dir)?)?;
+        }
+        Ok(())
     }
 
     /// The recorded export batches ending after journal position `after`, in
@@ -9576,6 +10122,7 @@ impl ReadStore {
         &self,
         replayed: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<()> {
+        self.drain_before_wipe()?;
         let retract = match &self.archive_path {
             Some(_) => created_instances(replayed),
             None => Vec::new(),
@@ -9647,6 +10194,7 @@ impl ReadStore {
     /// no journal replay re-derives them. Never use it before a replay from the
     /// journal start — see [`ReadStore::reset`].
     pub fn reset_for_reseed(&self) -> rusqlite::Result<()> {
+        self.drain_before_wipe()?;
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // #2147: archive every correlation history row first, so write-through
@@ -9679,8 +10227,9 @@ impl ReadStore {
     /// Runs up to `max_holds` bounded terminal-capture holds (#4467), taking
     /// and releasing the write lock around each one, so a large instance
     /// history never holds it for longer than one hold. The holds run on their
-    /// own connection ([`CaptureConnection`], #4515), so they neither block
-    /// readers of `conn` nor expire the projection's prepared statements.
+    /// own connection ([`CaptureConnection`], #4515), so they do not expire the
+    /// projection's prepared statements, and they block readers of `conn` only
+    /// for the small commit of each hold's progress (#4571).
     /// Returns whether capture work is left. A no-op without an archive.
     pub fn drain_terminal_captures(&self, max_holds: usize) -> rusqlite::Result<bool> {
         let Some(archive) = self.archive_path.as_deref() else {
@@ -9704,7 +10253,9 @@ impl ReadStore {
                 Some(c) => c,
                 None => CaptureConnection::open(path, archive)?,
             };
-            let held = capture_attached_hold(&capture.conn, TERMINAL_CAPTURE_HOLD_ROWS);
+            // Lock order: write lock, capture connection, shared connection.
+            let held =
+                capture_attached_hold(&capture.conn, Some(&self.conn), TERMINAL_CAPTURE_HOLD_ROWS);
             // Keep the connection only while it is known good: after an error
             // the next hold starts from a fresh one.
             if held.is_ok() {
@@ -9714,10 +10265,33 @@ impl ReadStore {
         })
     }
 
+    /// Where the last projected batch spent its time (#4571).
+    pub fn last_export_stages(&self) -> ExportStages {
+        *self
+            .last_export_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The current sizes of the store's write-ahead logs (#4571): one `stat`
+    /// per file, `0` for a file that is absent or for an in-memory store.
+    pub fn wal_bytes(&self) -> WalBytes {
+        let wal = |db: Option<&Path>| {
+            db.map_or(0, |db| {
+                let mut wal = db.as_os_str().to_owned();
+                wal.push("-wal");
+                std::fs::metadata(wal).map_or(0, |m| m.len())
+            })
+        };
+        WalBytes {
+            read_model: wal(self.path.as_deref()),
+            archive: wal(self.archive_path.as_deref()),
+        }
+    }
+
     /// Runs one capture hold if enough work waits to be worth its fixed cost
-    /// (#4534). Every hold costs an archive fsync and, because it commits on
-    /// its own connection, empties the projection connection's page cache;
-    /// paying that per exported batch halved export throughput. The exporter
+    /// (#4534). Every hold costs an archive fsync; paying that per exported
+    /// batch halved export throughput. The exporter
     /// calls this after each [`Self::export_at_deferring_capture`]:
     ///
     /// - keeping up (`behind == false`): a hold runs once it can fill itself
@@ -9865,8 +10439,12 @@ impl ReadStore {
         // (see `write_lock`) so the two WAL writers never race SQLite's lock and
         // trip `database is locked`; this is a cheap uncontended lock on the
         // common path (pruner idle) and a short wait when the pruner is active.
+        let started = crate::hold::Timer::start();
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_wait = started.elapsed();
+        let locked = crate::hold::Timer::start();
+        let mut commit = std::time::Duration::ZERO;
         // #1948: a deletion removes the live rows at its own LOG POSITION (so a
         // descendant projected earlier in this batch is reached through its
         // still-present parent) and queues the resolved tree in the
@@ -9894,8 +10472,19 @@ impl ReadStore {
         // would leave a `DONE` capture stale, and eviction would accept it.
         let result = match enqueue.then(|| ensure_terminal_capture(&conn)) {
             Some(Err(e)) => Err(e),
-            _ => Self::export_in(&mut conn, base, events, archived, enqueue, now_ms),
+            _ => Self::export_in(
+                &mut conn,
+                base,
+                events,
+                archived,
+                enqueue,
+                now_ms,
+                self.split.as_ref(),
+                &mut commit,
+            ),
         };
+        let apply = locked.elapsed().saturating_sub(commit);
+        let projected = crate::hold::Timer::start();
         if archived {
             detach_archive(&conn);
         }
@@ -9913,12 +10502,13 @@ impl ReadStore {
         // #2478 review: drained on EVERY export, not only one carrying a
         // deletion, so a retraction whose drain failed is retried promptly
         // (a no-op on an empty outbox) instead of waiting for a restart.
-        // Bounded (#4534 review): a large history is retracted over several
-        // exports and capture holds.
+        // Bounded (#4534 review, #4551): a large history or a deep queue is
+        // retracted over several exports and capture holds.
         let drained = drain_archive_retractions_up_to(
             &conn,
             self.archive_path.as_deref(),
             TERMINAL_CAPTURE_HOLD_ROWS,
+            TERMINAL_CAPTURE_HOLD_INSTANCES,
         );
         if let Err(e) = &drained {
             // The deletion is committed and queued; the outbox is drained again
@@ -9943,6 +10533,17 @@ impl ReadStore {
                  (#2147); retried on the next export"
             );
         }
+        let stages = ExportStages {
+            lock_wait,
+            apply,
+            commit,
+            after: projected.elapsed(),
+            events: events.len(),
+        };
+        *self
+            .last_export_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = stages;
         // #4467: the capture of newly terminal instances (issue #831: their
         // audit history must survive a below-floor snapshot reprojection) was
         // queued durably by the projection. The caller copies it in bounded
@@ -9958,6 +10559,7 @@ impl ReadStore {
     /// tree from the live store at its own log position (walking the archive
     /// too when `archived`) and, when `enqueue`, queues it in the
     /// archive-retraction outbox — inside the same transaction (#1948).
+    #[allow(clippy::too_many_arguments)]
     fn export_in(
         conn: &mut Connection,
         base_hint: Option<u64>,
@@ -9965,8 +10567,13 @@ impl ReadStore {
         archived: bool,
         enqueue: bool,
         now: u64,
+        split: Option<&history::split::Split>,
+        commit_time: &mut std::time::Duration,
     ) -> rusqlite::Result<(Vec<Key>, i64)> {
         let tx = conn.transaction()?;
+        let mut split = split
+            .map(|s| history::projection::SplitBatch::begin(&tx, s))
+            .transpose()?;
         let mut terminal_keys = Vec::new();
         let mut inflight_delta: i64 = 0;
         // #1347: each event's durable identity is its absolute, 1-based journal
@@ -10006,6 +10613,15 @@ impl ReadStore {
         };
         for (i, &event) in events.iter().enumerate() {
             let position = base.max(0) as u64 + i as u64 + 1;
+            if let Some(batch) = split.as_mut()
+                && batch.route(&tx, event, position, now)? == history::projection::Route::Skip
+            {
+                // The history has it. The audit trail is this store's own, and
+                // the engine may still hold the instance.
+                audit::project_audit(&tx, event, position, now)?;
+                terminal_keys.extend(event.terminal_instance_key());
+                continue;
+            }
             if (archived || enqueue)
                 && let Event::ProcessInstanceHistoryDeleted { instance_key } = event
             {
@@ -10061,6 +10677,9 @@ impl ReadStore {
             // gauge (#3708).
             let terminal = terminal_transition_key(&tx, event)?;
             let d = project(&tx, event, position, now)?;
+            if let Some(batch) = split.as_mut() {
+                batch.projected(&tx, event, position, now)?;
+            }
             inflight_delta += d;
             if let Some(k) = terminal {
                 terminal_keys.push(k);
@@ -10074,6 +10693,9 @@ impl ReadStore {
             "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position'",
             params![events.len() as i64],
         )?;
+        if let Some(batch) = split {
+            batch.finish(&tx, base.max(0) as u64 + events.len() as u64)?;
+        }
         // #4331: the batch's projection time at the cursor it ends at, for a
         // standby tail. An overlap that moved no cursor keeps the first time.
         if !events.is_empty() {
@@ -10086,7 +10708,9 @@ impl ReadStore {
                 prune_export_clock(&tx, inserted as i64)?;
             }
         }
+        let committing = crate::hold::Timer::start();
         tx.commit()?;
+        *commit_time = committing.elapsed();
         Ok((terminal_keys, inflight_delta))
     }
 
@@ -10680,7 +11304,8 @@ impl ReadStore {
         Ok(true)
     }
 
-    /// Backfills `event_waits` (and, independently, `message_start_subscriptions`)
+    /// Backfills `event_waits` (and, independently, `message_start_subscriptions`
+    /// and the `priority` of jobs that can still be updated)
     /// from the boot engine `state` if this store was migrated from a schema
     /// predating it (see [`Self::ensure_schema_on`]), then clears the pending
     /// flag(s). Call it BEFORE replaying the journal tail
@@ -10735,8 +11360,25 @@ impl ReadStore {
                 params![MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY],
             )?;
         }
+        let priority_pending = tx.execute(
+            "DELETE FROM meta WHERE k = ?1",
+            params![JOB_PRIORITY_BACKFILL_KEY],
+        )? > 0;
+        if priority_pending {
+            // A running instance keeps its ended jobs too; those stay unknown.
+            for job in state
+                .jobs
+                .values()
+                .filter(|j| !PRIORITY_FINAL_JOB_STATES.contains(&j.state))
+            {
+                tx.cexecute(
+                    "UPDATE jobs SET priority = ?2 WHERE key = ?1 AND priority IS NULL",
+                    params![job.key as i64, job.priority],
+                )?;
+            }
+        }
         tx.commit()?;
-        Ok(pending || start_pending)
+        Ok(pending || start_pending || priority_pending)
     }
 
     /// Restores the process definitions an adopted snapshot retains (#2589
@@ -10792,6 +11434,25 @@ impl ReadStore {
         audit::backfill_all_fail_entries(&tx)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Projects only the definitions of [`ReadStore::seed_from_engine_state`].
+    /// For a rebuild that replays a tail before it seeds the rest: events copy
+    /// names from definitions deployed below the journal floor. Those the state
+    /// deleted come too; the seed of the rest removes them again.
+    pub fn seed_definitions_from_engine_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        project_engine_definitions(&tx, state)?;
+        // The tail may still migrate an instance to one it deletes later.
+        for deployed in state.deleted_resource_archive.processes.values() {
+            project_process_definition(&tx, state, deployed)?;
+        }
+        tx.commit()
     }
 
     /// Reconciles this LIVE shard with an engine [`State`] adopted from a
@@ -10870,6 +11531,13 @@ impl ReadStore {
         if FAIL_RECONCILE_AFTER_COUNT.with(|f| f.get()) {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        // What the history or a deletion already owns does not come back. A
+        // rebuild settles once, when it ends.
+        if let Some(split) = &self.split
+            && history::hot::control(&tx, "rebuilding")? == 0
+        {
+            history::recovery::settle_seeded(&tx, split)?;
+        }
         let after = count_active(&tx)?;
         tx.commit()?;
         // #2836: republish the scrape snapshot after the Active rows moved.
@@ -10893,36 +11561,6 @@ impl ReadStore {
         stamp_message_subscription_positions_to_cursor(&conn)
     }
 
-    /// Caps retained *terminal* (Completed/Terminated) process instances at
-    /// `max_keep`, deleting the oldest beyond the cap together with all their
-    /// dependent rows (variables, jobs, incidents, user tasks). Active instances
-    /// are never touched. Returns the number of instances evicted.
-    ///
-    /// This bounds read-model memory to the working set instead of letting it
-    /// grow without limit with cumulative throughput: without it, every
-    /// completed instance — and its full variable payload — is retained forever,
-    /// so a long-running engine's memory climbs indefinitely even with no active
-    /// processes. An in-memory (`:memory:`) store never returns freed pages to
-    /// the OS, so the win is *prevention* — pruning continuously keeps the page
-    /// arena from ballooning in the first place (freed pages are reused by new
-    /// instances). `max_keep == 0` disables pruning (unbounded history, the
-    /// default — see `NANOBPMN_HISTORY_MAX_INSTANCES`).
-    ///
-    /// Terminal instances are ordered by `key`, which is monotonic in creation
-    /// order, so the most recently created terminal instances are retained.
-    ///
-    /// `max_delete` bounds a single sweep to the *oldest* `max_delete` terminal
-    /// instances beyond `max_keep` (0 = unbounded). This is essential when a
-    /// store that has grown well past budget first crosses the retention
-    /// watermark: pruning the entire backlog in one transaction would build a
-    /// multi-gigabyte WAL and block this shard's single exporter thread for
-    /// seconds, during which the unbounded exporter channel backs up with events
-    /// and process RSS explodes. Bounding each sweep keeps every prune transaction
-    /// small and quick so the exporter stays responsive; a backlog is worked down
-    /// gently across successive sweeps, while steady-state sweeps (only a
-    /// prune-threshold's worth of new completions exceed `max_keep`) delete a
-    /// small batch and the store holds flat. After a non-empty sweep the WAL is
-    /// checkpoint-truncated so it does not accumulate the freed pages.
     /// Stops this store's writers for a base copy (#4329, ADR 0074): while
     /// the guard lives no projection, prune chunk, cold-jobs move or terminal
     /// archive write runs, so the read model, its terminal archive and a
@@ -10930,105 +11568,169 @@ impl ReadStore {
     /// state. Hold it only to pin that state (open read transactions, record
     /// file lengths), never for the copy itself.
     pub fn copy_barrier(&self) -> CopyBarrier<'_> {
-        // Lock order: the prune gate, then the write lock (a prune chunk takes
-        // them in the same order).
+        // Lock order: the split's mover, the prune gate, then the write lock (a
+        // move and a prune chunk take them in the same order).
+        let mover = self
+            .split
+            .as_ref()
+            .map(|s| s.mover.lock().unwrap_or_else(|e| e.into_inner()));
         let gate = self.prune_gate.write().unwrap_or_else(|e| e.into_inner());
         let write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         CopyBarrier {
             _write: write,
             _gate: gate,
+            _mover: mover,
         }
     }
 
     /// [`Self::copy_barrier`] without waiting: `None` while one of the writers
     /// it stops is running.
     pub fn try_copy_barrier(&self) -> Option<CopyBarrier<'_>> {
+        let mover = match self.split.as_ref() {
+            Some(s) => Some(try_guard(s.mover.try_lock())?),
+            None => None,
+        };
         let gate = try_guard(self.prune_gate.try_write())?;
         let write = try_guard(self.write_lock.try_lock())?;
         Some(CopyBarrier {
             _write: write,
             _gate: gate,
+            _mover: mover,
         })
     }
 
+    /// Caps retained *terminal* (Completed/Terminated) process instances at
+    /// `max_keep`, deleting the oldest beyond the cap together with all their
+    /// dependent rows (variables, jobs, incidents, user tasks). Active instances
+    /// are never touched. Returns a summary of the instances evicted.
+    ///
+    /// This bounds the read model to the working set instead of letting it
+    /// grow with cumulative throughput. An in-memory (`:memory:`) store never
+    /// returns freed pages to the OS, so there the win is *prevention*: freed
+    /// pages are reused by new instances. `max_keep == 0` disables pruning
+    /// (unbounded history, the default; see `NANOBPMN_HISTORY_MAX_INSTANCES`).
+    ///
+    /// Terminal instances are ordered by `key`, which is monotonic in creation
+    /// order, so the most recently created terminal instances are retained.
+    /// `max_delete` bounds the sweep to the oldest `max_delete` instances
+    /// beyond the cap (0 = unbounded).
+    ///
+    /// Runs the whole sweep, each step under its own hold of the locks. The
+    /// exporter thread must not call this: it would project nothing until the
+    /// sweep ends. It runs [`Self::prune_terminal_step`] between batches.
     #[cfg(feature = "native")]
     pub fn prune_terminal_instances(
         &self,
         max_keep: usize,
         max_delete: usize,
-    ) -> rusqlite::Result<EvictionSummary> {
+    ) -> Result<EvictionSummary, PruneError> {
+        let mut sweep = RetentionSweep::new(max_delete);
+        let mut total = EvictionSummary::default();
+        while !sweep.is_done() {
+            total.merge(self.prune_terminal_step(max_keep, &mut sweep)?);
+        }
+        Ok(total)
+    }
+
+    /// Advances `sweep` (see [`Self::prune_terminal_instances`]) by one bounded
+    /// step (#4618) and returns what it evicted. A step is one terminal-capture
+    /// hold, one eviction of at most [`EVICT_HOLD_INSTANCES`] instances, or one
+    /// size-gated WAL checkpoint, never two of them. The cap is re-evaluated in
+    /// every step, so events projected between the steps are accounted for. An
+    /// error ends the sweep; what earlier steps evicted stays evicted.
+    #[cfg(feature = "native")]
+    pub fn prune_terminal_step(
+        &self,
+        max_keep: usize,
+        sweep: &mut RetentionSweep,
+    ) -> Result<EvictionSummary, PruneError> {
         if max_keep == 0 {
+            sweep.done = true;
+        }
+        if sweep.done {
             return Ok(EvictionSummary::default());
         }
-        // #4467: advance queued terminal captures in bounded holds first.
-        if let Err(e) = self.drain_terminal_captures(capture_pass_holds()) {
-            tracing::warn!(
-                error = %e,
-                "failed to advance terminal-archive captures before eviction (#4467); \
-                 uncaptured instances are kept live"
-            );
+        let stepped = self.prune_terminal_step_inner(max_keep, sweep);
+        if stepped.is_err() {
+            sweep.done = true;
+        }
+        stepped
+    }
+
+    #[cfg(feature = "native")]
+    fn prune_terminal_step_inner(
+        &self,
+        max_keep: usize,
+        sweep: &mut RetentionSweep,
+    ) -> Result<EvictionSummary, PruneError> {
+        let nothing = EvictionSummary::default();
+        // #4467: advance queued terminal captures first.
+        if sweep.capture_holds > 0 && self.archive_path.is_some() {
+            sweep.capture_holds -= 1;
+            match self.drain_terminal_captures(1) {
+                Ok(true) => {}
+                Ok(false) => sweep.capture_holds = 0,
+                Err(e) => {
+                    sweep.capture_holds = 0;
+                    tracing::warn!(
+                        error = %e,
+                        "failed to advance terminal-archive captures before eviction (#4467); \
+                         uncaptured instances are kept live"
+                    );
+                }
+            }
+            return Ok(nothing);
         }
         // Main-connection writers serialize through `write_lock` before
         // `conn` (#2921 review), so they never contend with the pruner.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let del_limit: i64 = if max_delete == 0 {
-            -1
-        } else {
-            max_delete as i64
-        };
-        let select = format!(
-            "SELECT key FROM ( \
-               SELECT key FROM process_instances WHERE {} \
-               ORDER BY key DESC LIMIT -1 OFFSET ?1 \
-             ) ORDER BY key ASC LIMIT ?2",
-            evictable_terminal_predicate("state")
-        );
-        // #2291: re-capture the candidates into the terminal archive before the
-        // gated delete (outside the transaction: it ATTACHes).
-        let mut recaptured = true;
-        if self.archive_path.is_some() {
-            let candidates: Vec<Key> = {
-                let mut stmt = conn.prepare(&select)?;
-                let rows =
-                    stmt.query_map(params![max_keep as i64, del_limit], |r| r.get::<_, i64>(0))?;
-                rows.map(|r| r.map(|k| k as Key))
-                    .collect::<rusqlite::Result<Vec<Key>>>()?
-            };
-            recaptured =
-                rearchive_eviction_candidates(&conn, self.archive_path.as_deref(), &candidates);
-        }
-        let tx = conn.transaction()?;
-        // Materialize the keys to evict: of the terminal instances beyond the most
-        // recent `max_keep` (inner `LIMIT -1 OFFSET max_keep` = "all but the newest
-        // max_keep"), take the OLDEST `max_delete` of them (outer `ORDER BY key ASC
-        // LIMIT`). `max_delete == 0` => `LIMIT -1` (unbounded).
-        tx.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
-             DELETE FROM _evict;",
-        )?;
-        tx.execute(
-            &format!("INSERT INTO _evict(key) {select}"),
-            params![max_keep as i64, del_limit],
-        )?;
-        retain_archived_evictions(&tx, self.archive_path.as_deref(), recaptured)?;
-        let summary = evict_marked_instances(&tx)?;
-        if summary.count == 0 {
-            tx.commit()?;
-            return Ok(summary);
-        }
-        tx.commit()?;
-        // Return the WAL's freed pages to a bounded size — but only once it has
-        // grown meaningfully. TRUNCATE-ing after every sweep copies the whole WAL
-        // back into the random-access main DB and was a dominant write-amplifier;
-        // size-gating it (default 32 MiB) keeps the WAL bounded via the raised
-        // autocheckpoint and reclaims file space only occasionally. TRUNCATE is
-        // best-effort: a concurrent reader can hold it back, and that is fine —
-        // the next sweep retries.
-        if self.wal_len_bytes() >= read_wal_truncate_bytes() {
+        // Return the WAL's freed pages to a bounded size, but only once it has
+        // grown meaningfully: TRUNCATE-ing after every eviction copies the
+        // whole WAL back into the random-access main DB and was a dominant
+        // write-amplifier. Best-effort: a concurrent reader can hold it back,
+        // and a later eviction retries.
+        if std::mem::take(&mut sweep.wal_unchecked)
+            && self.wal_len_bytes() >= read_wal_truncate_bytes()
+        {
             truncate_wal_fail_fast(&conn);
+            return Ok(nothing);
         }
-        Ok(summary)
+        if self.retention_held() {
+            sweep.done = true;
+            return Ok(nothing);
+        }
+        let passed = match sweep.after {
+            Some(key) => count_evictable_up_to(&conn, key)?,
+            None => 0,
+        };
+        // An error ends the sweep: a count of 0 or a full scan would be wrong here.
+        let excess = counter_on(&conn, InstanceCounter::Evictable)?
+            .0
+            .saturating_sub(max_keep)
+            .saturating_sub(passed);
+        let want = excess.min(sweep.left).min(EVICT_HOLD_INSTANCES);
+        let keys: Vec<i64> = if want == 0 {
+            Vec::new()
+        } else {
+            let mut stmt = conn.prepare_cached(&oldest_evictable_sql())?;
+            let rows = stmt
+                .query_map(params![sweep.after.unwrap_or(i64::MIN), want as i64], |r| {
+                    r.get::<_, i64>(0)
+                })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let Some(&last) = keys.last() else {
+            sweep.done = true;
+            return Ok(nothing);
+        };
+        let evicted = evict_locked(&mut conn, &keys, None, self.archive_path.as_deref(), None)?;
+        sweep.left = sweep.left.saturating_sub(keys.len());
+        if evicted.count < keys.len() {
+            sweep.after = Some(last);
+        }
+        sweep.wal_unchecked |= evicted.count > 0;
+        Ok(evicted)
     }
 
     // --- queries used by the search/get handlers ---
@@ -11063,6 +11765,11 @@ impl ReadStore {
             .iter()
             .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
             .fold(0u64, u64::saturating_add)
+    }
+
+    /// Whether a history hold keeps retention from deleting (#4542).
+    fn retention_held(&self) -> bool {
+        self.history_hold.load(std::sync::atomic::Ordering::Acquire) != 0
     }
 
     /// The shard's database file (`None` for an in-memory store).
@@ -11143,6 +11850,9 @@ impl ReadStore {
             // runs outside it so it never blocks the exporter (#1781).
             let evicted = {
                 let _gate = self.prune_gate.read().unwrap_or_else(|e| e.into_inner());
+                if self.retention_held() {
+                    break;
+                }
                 match prune_oldest_terminal_gated(
                     conn,
                     want,
@@ -11155,7 +11865,8 @@ impl ReadStore {
                     Ok(evicted) => evicted,
                     // Earlier chunks of this pass are committed: report them
                     // with the error so the caller still records them.
-                    Err(error) => {
+                    Err(PrunePassError { committed, error }) => {
+                        total.merge(committed);
                         return Err(PrunePassError {
                             committed: total,
                             error,
@@ -11179,14 +11890,10 @@ impl ReadStore {
     /// An O(1) `stat`; cheap enough for the pruner's per-wake gate.
     #[cfg(feature = "native")]
     fn wal_len_bytes(&self) -> u64 {
-        let Some(path) = self.path.as_ref() else {
+        let Some(wal) = &self.wal_file else {
             return 0;
         };
-        let mut wal = path.clone().into_os_string();
-        wal.push("-wal");
-        std::fs::metadata(std::path::PathBuf::from(wal))
-            .map(|m| m.len())
-            .unwrap_or(0)
+        std::fs::metadata(wal).map_or(0, |m| m.len())
     }
 
     /// Size-gated WAL checkpoint, run once per pruner wake on the pruner's own
@@ -11213,7 +11920,10 @@ impl ReadStore {
         if self.wal_len_bytes() < threshold {
             return false;
         }
-        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _write = self
+            .write_lock
+            .lock_yielding()
+            .unwrap_or_else(|e| e.into_inner());
         truncate_wal_fail_fast(conn);
         true
     }
@@ -11655,6 +12365,10 @@ impl ReadStore {
         if let Some(parent) = live {
             return Ok(parent.map(|p| p as Key));
         }
+        if self.is_split() {
+            let row = self.split_process_instance(key)?;
+            return Ok(row.and_then(|r| r.parent_process_instance_key));
+        }
         let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
             return Ok(None);
         };
@@ -11677,6 +12391,9 @@ impl ReadStore {
     ) -> rusqlite::Result<Option<ProcessInstanceRow>> {
         if let Some(row) = self.try_process_instance(key)? {
             return Ok(Some(row));
+        }
+        if self.is_split() {
+            return Ok(self.split_process_instance(key)?);
         }
         let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
             return Ok(None);
@@ -11708,6 +12425,9 @@ impl ReadStore {
         &self,
         pushdown: &RowPushdown,
     ) -> rusqlite::Result<Vec<ProcessInstanceRow>> {
+        if self.is_split() {
+            return Ok(self.split_process_instances(pushdown)?);
+        }
         let mut rows = self.process_instances_matching(pushdown);
         if pushdown.is_empty_result() {
             return Ok(rows);
@@ -11975,6 +12695,11 @@ impl ReadStore {
             CorrelationGcStore::Archive => "terminal_archive",
         };
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(store, CorrelationGcStore::Live) && self.retention_held() {
+            // Collected by a later cycle; the live copy vetoes the archived
+            // delete until then.
+            return Ok((0, 0, after));
+        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // #4467 review: attaching the archive turns automatic checkpoints off
         // on the whole connection, so attach it only for the archive pass; the
@@ -12261,6 +12986,9 @@ impl ReadStore {
         if !self.instance_history_tombstones_reclaimable()? {
             return Ok(0);
         }
+        if let Some(split) = &self.split {
+            split.step("tombstones may be reclaimed, not read")?;
+        }
         let cutoff = now_ms().saturating_sub(min_age_ms);
         // Snapshot the tombstones, then decide retention with the shard's
         // connection released: `retained` may be arbitrarily costly and must
@@ -12284,8 +13012,17 @@ impl ReadStore {
             // Lock order: write_lock -> conn -> SQLite, like every other
             // main-connection writer (#2921).
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.retention_held() {
+                break;
+            }
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
+            // A descendant in a history file that cannot be read is still to be
+            // named, with the time of the entry of its ancestor. Checked here,
+            // so that no deletion comes between the check and the reclaim.
+            if self.split.is_some() && history::hot::removals_pending(&tx)? {
+                break;
+            }
             for key in chunk {
                 dropped += tx.execute(
                     "DELETE FROM deleted_process_instances WHERE key = ?1 AND deleted_at_ms <= ?2",
@@ -12369,7 +13106,7 @@ impl ReadStore {
     }
 
     /// The OPEN (`Created`/`Activated`) jobs — every one, or one process
-    /// instance's — read through the `idx_jobs_open` partial index, so the
+    /// instance's — read through a `qx_jobs_open_*` partial index, so the
     /// wait-states search never loads the retained terminal history (#3634).
     pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
         // Unscoped, it reads every open row: a scan connection, so it never
@@ -12884,6 +13621,13 @@ impl ReadStore {
         // share a root-definition-keyed evaluation key, and each owning
         // instance must be deleted. Archived rows queued for retraction are
         // excluded per (instance, key), not per key alone.
+        if self.is_split() {
+            let mut rows = Vec::new();
+            let of = ("decision_evaluation_key", decision_evaluation_key);
+            self.split_decision_instances(Some(of), &mut |r| rows.push(r))?;
+            rows.sort_by_key(|r| r.idx);
+            return Ok(rows);
+        }
         let mut live =
             self.try_decision_instances_by_evaluation_key_live(decision_evaluation_key)?;
         let Some(archive) = self.archive_path.as_deref() else {
@@ -12953,6 +13697,9 @@ impl ReadStore {
         &self,
         visit: &mut dyn FnMut(DecisionInstanceRow),
     ) -> rusqlite::Result<()> {
+        if self.is_split() {
+            return Ok(self.split_decision_instances(None, visit)?);
+        }
         let mut live_pairs: std::collections::HashSet<(Key, Key)> =
             std::collections::HashSet::new();
         {
@@ -13011,6 +13758,14 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
+        if self.is_split() {
+            let mut keys = std::collections::BTreeSet::new();
+            let of = ("decision_requirements_key", decision_requirements_key);
+            self.split_decision_instances(Some(of), &mut |r| {
+                keys.insert(r.decision_evaluation_key);
+            })?;
+            return Ok(keys.into_iter().collect());
+        }
         let mut keys: std::collections::BTreeSet<Key> = self
             .try_decision_evaluation_keys_by_requirements_live(decision_requirements_key)?
             .into_iter()
@@ -13462,7 +14217,7 @@ impl ReadStore {
 
     /// The process-instance rows admitted by the indexed predicates of
     /// `pushdown` (#1890): `keys` → primary key, `definition_keys` →
-    /// `idx_process_instances_definition`. A superset-safe candidate set — the
+    /// an index leading with it. A superset-safe candidate set — the
     /// caller still applies the full filter. Unconstrained = every row.
     pub fn process_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ProcessInstanceRow> {
         self.rows_matching(PushdownTable::ProcessInstances, pushdown, map_instance)
@@ -13489,7 +14244,7 @@ impl ReadStore {
     }
 
     /// The job rows admitted by `pushdown` (#1890): `keys` → primary key,
-    /// `instance_keys` → `idx_jobs_instance`. Superset-safe.
+    /// `instance_keys` → `qx_jobs_instance`. Superset-safe.
     pub fn jobs_matching(&self, pushdown: &RowPushdown) -> Vec<JobRow> {
         self.rows_matching(PushdownTable::Jobs, pushdown, map_job)
     }
@@ -13683,10 +14438,14 @@ pub struct RowPushdown {
     /// the table indexes it.
     pub definition_keys: Option<Vec<String>>,
     /// Process-instance states (#3103). Only pushed for
-    /// [`PushdownTable::ProcessInstances`] (its `state` column); `Suspended`
-    /// maps to its stored `Active` base code, so the candidate set is a
+    /// [`PushdownTable::ProcessInstances`] (its `state` column). `Active`
+    /// and `Suspended` share a stored code: alone, either also pushes the
+    /// suspension flag (#4182); among several states the candidate set is a
     /// superset the matcher still narrows.
     pub states: Option<Vec<ProcessInstanceState>>,
+    /// Element ids within `instance_keys` (#4182). Only pushed for
+    /// [`PushdownTable::ElementInstances`].
+    pub element_ids: Option<Vec<String>>,
     /// Element-instance states (#4485). Only pushed for
     /// [`PushdownTable::ElementInstances`].
     pub element_states: Option<Vec<ElementInstanceState>>,
@@ -13713,6 +14472,7 @@ impl RowPushdown {
             || self.instance_keys.as_ref().is_some_and(Vec::is_empty)
             || self.definition_keys.as_ref().is_some_and(Vec::is_empty)
             || self.states.as_ref().is_some_and(Vec::is_empty)
+            || self.element_ids.as_ref().is_some_and(Vec::is_empty)
             || self.element_states.as_ref().is_some_and(Vec::is_empty)
     }
 
@@ -13740,8 +14500,28 @@ impl RowPushdown {
                 codes
             });
             push_key_predicate(&mut clauses, &mut args, "state", &codes);
+            // The literal term that makes the partial indexes usable (#4182).
+            let codes: Vec<crate::query::Value> = codes
+                .into_iter()
+                .flatten()
+                .map(|c| crate::query::Value::Int(c as i64))
+                .collect();
+            for guard in crate::query::resources::process::PROCESS_INSTANCES.guards {
+                if guard.field == "state" && guard.implied_by(&codes) {
+                    clauses.push(guard.sql("state"));
+                }
+            }
+            // `ACTIVE` and `SUSPENDED` share a stored code; the flag is the
+            // third column of the live index.
+            use nanobpmn_engine_core::ProcessInstanceState as S;
+            match self.states.as_deref() {
+                Some([S::Active]) => clauses.push("(suspended_date_ms IS NOT NULL) = 0".into()),
+                Some([S::Suspended]) => clauses.push("(suspended_date_ms IS NOT NULL) = 1".into()),
+                _ => {}
+            }
         }
         if table == PushdownTable::ElementInstances {
+            push_text_predicate(&mut clauses, &mut args, "element_id", &self.element_ids);
             let codes: Option<Vec<Key>> = self.element_states.as_ref().map(|states| {
                 states
                     .iter()
@@ -13750,7 +14530,14 @@ impl RowPushdown {
             });
             push_key_predicate(&mut clauses, &mut args, "state", &codes);
         }
-        finish_pushdown_sql(&mut sql, &clauses, key_col);
+        // Every admitted row is read, so take the most selective index and
+        // sort: a plain `ORDER BY key` makes the planner prefer the state
+        // index, whose entries are in key order, over definition and state.
+        let order_by = match (&self.definition_keys, &self.states) {
+            (Some(_), Some(_)) => format!("+{key_col}"),
+            _ => key_col.to_string(),
+        };
+        finish_pushdown_sql(&mut sql, &clauses, &order_by);
         (sql, args)
     }
 }
@@ -13782,7 +14569,8 @@ pub(crate) const JOB_COLS: &str = "key, instance_key, element_instance_key, elem
      retries, worker, deadline_ms, process_definition_id, process_definition_key, \
      job_kind, listener_event_type, created_at_ms, read_set, CAST(lease_token AS TEXT), \
      business_id, error_message, error_code, has_failed_with_retries_left, \
-     last_update_ms, end_ms, last_event_identity_ms, last_event_position";
+     last_update_ms, end_ms, last_event_identity_ms, last_event_position, \
+     priority";
 /// Column list for `incidents` selects, in the order `map_incident` reads.
 const INCIDENT_COLS: &str = "key, instance_key, element_instance_key, element_id, kind, state, \
      reason, job_key, created_at_ms, process_definition_id, process_definition_key";
@@ -13914,6 +14702,7 @@ pub(crate) fn map_job(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
         end_ms: r.get::<_, Option<i64>>(21)?.map(|v| v.max(0) as u64),
         last_event_identity_ms: r.get::<_, i64>(22)?.max(0) as u64,
         last_event_position: r.get::<_, i64>(23)?.max(0) as u64,
+        priority: r.get(24)?,
     })
 }
 
@@ -14397,6 +15186,10 @@ fn definition_element_rows(
                 nanobpmn_engine_core::AdHocToolKind::ScriptTask { .. } => "SCRIPT_TASK",
                 nanobpmn_engine_core::AdHocToolKind::CallActivity { .. } => "CALL_ACTIVITY",
                 nanobpmn_engine_core::AdHocToolKind::SubProcess { .. } => "SUB_PROCESS",
+                // An end event cannot be a tool, so the throw is intermediate.
+                nanobpmn_engine_core::AdHocToolKind::CompensationThrow { .. } => {
+                    "INTERMEDIATE_THROW_EVENT"
+                }
                 nanobpmn_engine_core::AdHocToolKind::Other => "UNKNOWN",
             };
             let name = (!tool.name.is_empty()).then(|| tool.name.clone());
@@ -14420,7 +15213,7 @@ fn definition_element_rows(
 /// `element_type` column moves: keys, states, dates and `exported_position`
 /// are untouched, so no reprojection is needed.
 fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
-    let started = std::time::Instant::now();
+    let started = crate::hold::Timer::start();
     tracing::info!("read-model migration: retyping legacy ad-hoc containers (schema v37)");
     let postfix = nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX;
     let definitions = conn.execute(
@@ -14855,10 +15648,10 @@ fn instance_def(tx: &rusqlite::Transaction, instance_key: Key) -> (String, Strin
 /// Inserts (or refreshes) an ACTIVE element-instance row, resolving its owning
 /// process definition and its `type`/`elementName` from `definition_elements`.
 /// `scope` (from `ElementActivated`) is stamped when known; a re-delivery keeps
-/// the row's terminal state (only `scope_key` is refreshed).
+/// the row's terminal state and dates (only `scope_key` is refreshed).
 fn upsert_element_instance(
     tx: &rusqlite::Transaction,
-    now_ms: u64,
+    started_ms: i64,
     instance_key: Key,
     element_instance_key: Key,
     element_id: &str,
@@ -14903,7 +15696,7 @@ fn upsert_element_instance(
             element_name,
             element_type,
             element_instance_state_code(ElementInstanceState::Active),
-            now_ms as i64,
+            started_ms,
             scope.unwrap_or(0) as i64,
             scope.is_some(),
         ],
@@ -15304,6 +16097,15 @@ fn reconcile_retained_instances(
         )?;
         settle_sweep_resolved_incidents(tx, inst.key as i64)?;
         reconcile_instance_fields(tx, state, prov, inst, known)?;
+        // An open element started when the snapshot says it did (#4906), whatever
+        // a projection of records without the instant had stamped.
+        for (eik, started_at) in &inst.element_started_at {
+            tx.cexecute(
+                "UPDATE element_instances SET start_date_ms = ?2 \
+                 WHERE element_instance_key = ?1 AND state = ?3 AND start_date_ms != ?2",
+                params![*eik as i64, element_date(*started_at, now_ms), active_el],
+            )?;
+        }
         // An element the snapshot no longer holds open ended on the leader:
         // a completed instance's elements completed, otherwise they were
         // interrupted (the snapshot cannot tell which, so Terminated).
@@ -15328,12 +16130,12 @@ fn reconcile_retained_instances(
             }
             tx.cexecute(
                 "UPDATE element_instances SET state = ?2, \
-                 end_date_ms = COALESCE(end_date_ms, ?3) \
+                 end_date_ms = COALESCE(end_date_ms, MAX(?3, start_date_ms)) \
                  WHERE element_instance_key = ?1 AND state = ?4",
                 params![
                     eik,
                     element_instance_state_code(closed),
-                    now_ms as i64,
+                    element_date(0, now_ms),
                     active_el
                 ],
             )?;
@@ -16242,59 +17044,18 @@ fn project_engine_state(
     // [`stash_opening_business_ids`]); empty outside a reseed.
     tx.execute_batch(OPENING_BUSINESS_ID_STASH)?;
     project_engine_state_rows(tx, state, now_ms)?;
+    if history::hot::is_split(tx)? {
+        history::hot::adopt_rows(tx)?;
+    }
     tx.execute_batch("DROP TABLE main.reseed_business_ids")
 }
 
-fn project_engine_state_rows(
+/// Projects every definition the engine `state` holds: processes, decision
+/// requirements, decisions, forms and resources. Idempotent.
+fn project_engine_definitions(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
-    now_ms: u64,
 ) -> rusqlite::Result<()> {
-    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
-    //    reseed cannot resurrect a version the engine already deleted.
-    insert_deletion_tombstones(tx, state.deleted_resources.keys().copied())?;
-    // 0a) Tokens parked at a join (#4207).
-    reconcile_join_waiting_flows(tx, state)?;
-    // 0b) A marker-published unit still staging (#2423): its records project
-    //     on the commit marker the journal tail may still carry. The snapshot's
-    //     buffer is the whole unit, so it REPLACES any rows this store already
-    //     staged from earlier batches: keeping them would collide with the
-    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
-    //     earlier batches twice. Cleared even when not marked, so stale rows
-    //     never survive a reseed.
-    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
-    if state.staged_deployment_install_marked {
-        stage_install_records(
-            tx,
-            state.staged_deployment_install_unit,
-            state.staged_deployment_install_seq,
-            &state.staged_deployment_install,
-        )?;
-    }
-    // 0c) Staged signal recipient outputs (#3611), likewise replaced by the
-    //     snapshot's buffers: they project on a commit the tail may carry.
-    tx.cexecute("DELETE FROM staged_signal_output", [])?;
-    tx.cexecute("DELETE FROM staged_signal_generation", [])?;
-    // The snapshot fence (#3611 review): the adopted state reflects every
-    // event at or below the cursor, so a replay of any staged-output event
-    // there (of any generation, any subscription) is stale. A boot reseed
-    // plants its cursor afterwards and raises the fence with it
-    // ([`stamp_staged_signal_fence_to_cursor`]).
-    stamp_staged_signal_fence_to_cursor(tx)?;
-    for (subscription, staged) in &state.staged_signal_outputs {
-        stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
-        // The snapshot replay floor: the buffer above already holds chunks
-        // [0, chunks), so an overlapping replay of any of them is rejected.
-        tx.cexecute(
-            "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
-             VALUES (?1, ?2, 0, ?3)",
-            params![
-                *subscription as i64,
-                staged.signal_key as i64,
-                i64::try_from(staged.chunks).unwrap_or(i64::MAX)
-            ],
-        )?;
-    }
     // 1) Process definitions + their element metadata.
     project_process_definitions(tx, state)?;
 
@@ -16388,6 +17149,61 @@ fn project_engine_state_rows(
             ],
         )?;
     }
+    Ok(())
+}
+
+fn project_engine_state_rows(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
+    //    reseed cannot resurrect a version the engine already deleted.
+    insert_deletion_tombstones(tx, state.deleted_resources.keys().copied())?;
+    // 0a) Tokens parked at a join (#4207).
+    reconcile_join_waiting_flows(tx, state)?;
+    // 0b) A marker-published unit still staging (#2423): its records project
+    //     on the commit marker the journal tail may still carry. The snapshot's
+    //     buffer is the whole unit, so it REPLACES any rows this store already
+    //     staged from earlier batches: keeping them would collide with the
+    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
+    //     earlier batches twice. Cleared even when not marked, so stale rows
+    //     never survive a reseed.
+    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
+    if state.staged_deployment_install_marked {
+        stage_install_records(
+            tx,
+            state.staged_deployment_install_unit,
+            state.staged_deployment_install_seq,
+            &state.staged_deployment_install,
+        )?;
+    }
+    // 0c) Staged signal recipient outputs (#3611), likewise replaced by the
+    //     snapshot's buffers: they project on a commit the tail may carry.
+    tx.cexecute("DELETE FROM staged_signal_output", [])?;
+    tx.cexecute("DELETE FROM staged_signal_generation", [])?;
+    // The snapshot fence (#3611 review): the adopted state reflects every
+    // event at or below the cursor, so a replay of any staged-output event
+    // there (of any generation, any subscription) is stale. A boot reseed
+    // plants its cursor afterwards and raises the fence with it
+    // ([`stamp_staged_signal_fence_to_cursor`]).
+    stamp_staged_signal_fence_to_cursor(tx)?;
+    for (subscription, staged) in &state.staged_signal_outputs {
+        stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
+        // The snapshot replay floor: the buffer above already holds chunks
+        // [0, chunks), so an overlapping replay of any of them is rejected.
+        tx.cexecute(
+            "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
+             VALUES (?1, ?2, 0, ?3)",
+            params![
+                *subscription as i64,
+                staged.signal_key as i64,
+                i64::try_from(staged.chunks).unwrap_or(i64::MAX)
+            ],
+        )?;
+    }
+    // 1) - 4b) What is deployed.
+    project_engine_definitions(tx, state)?;
 
     // 5) Process instances (+ their variables). Resolve the deployed identity the
     //    same way the create projection does: the version the instance is
@@ -16457,9 +17273,10 @@ fn project_engine_state_rows(
             if inst.parked_joins.contains(eik) {
                 continue;
             }
+            let started_at = inst.element_started_at.get(eik).copied().unwrap_or(0);
             upsert_element_instance(
                 tx,
-                now_ms,
+                element_date(started_at, now_ms),
                 inst.key,
                 *eik,
                 element_id.as_str(),
@@ -16469,6 +17286,7 @@ fn project_engine_state_rows(
     }
 
     // 7) Jobs (carry their current state/worker/deadline/kind directly).
+    let known_priority = known_job_priority_sql("excluded.state", "excluded.priority");
     for job in state.jobs.values() {
         // A cold job (#3979) is final: re-seeding it would duplicate it in
         // the hot table.
@@ -16547,14 +17365,15 @@ fn project_engine_state_rows(
         let deadline = job.deadline.or(terminal_end.and_then(|t| t.deadline));
         let replay_floor = job.created_at.max(job.activated_at.unwrap_or(0));
         tx.cexecute(
-            "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
+            &format!("INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
              state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
              job_kind, listener_event_type, lease_token, error_message, error_code, \
              has_failed_with_retries_left, created_at_ms, last_update_ms, business_id, \
-             last_event_identity_ms, end_ms) \
+             last_event_identity_ms, end_ms, priority) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, (SELECT business_id FROM process_instances WHERE key = ?2), ?20, ?21) \
+             ?18, ?19, (SELECT business_id FROM process_instances WHERE key = ?2), ?20, ?21, ?23) \
              ON CONFLICT(key) DO UPDATE SET state = excluded.state, retries = excluded.retries, \
+             priority = {known_priority}, \
              worker = CASE WHEN excluded.state = ?22 \
                  THEN COALESCE(excluded.worker, jobs.worker) ELSE excluded.worker END, \
              deadline_ms = excluded.deadline_ms, \
@@ -16569,7 +17388,7 @@ fn project_engine_state_rows(
                  ELSE jobs.created_at_ms END, \
              last_update_ms = CASE WHEN jobs.end_ms IS NULL AND excluded.end_ms IS NOT NULL \
                  THEN excluded.last_update_ms ELSE jobs.last_update_ms END, \
-             last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), excluded.last_event_identity_ms)",
+             last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), excluded.last_event_identity_ms)"),
             params![
                 job.key as i64,
                 job.instance_key as i64,
@@ -16619,6 +17438,7 @@ fn project_engine_state_rows(
                 // while any other state takes the snapshot's (possibly NULL)
                 // owner so a canceled/released job sheds stale ownership.
                 job_state_code(JobState::Completed),
+                job.priority,
             ],
         )?;
     }
@@ -17094,7 +17914,8 @@ fn job_lifecycle_event_key(event: &Event) -> Option<Key> {
         | Event::JobCompleted { job_key, .. }
         | Event::JobCanceled { job_key, .. }
         | Event::JobRetriesUpdated { job_key, .. }
-        | Event::JobTimeoutUpdated { job_key, .. } => Some(*job_key),
+        | Event::JobTimeoutUpdated { job_key, .. }
+        | Event::JobPriorityUpdated { job_key, .. } => Some(*job_key),
         _ => None,
     }
 }
@@ -17316,6 +18137,8 @@ type PacedCapture = (i64, i64, String, String, String, Option<String>, bool);
 
 /// One instance-scoped `correlated_message_subscriptions` history row.
 struct CorrelationHistory<'a> {
+    /// The journal position of the event that made the correlation.
+    position: u64,
     subscription_key: Key,
     message_key: Key,
     host_key: Key,
@@ -17407,9 +18230,13 @@ fn insert_correlation_history(
     // #2147: queue the row for the post-commit write-through to the archive.
     tx.cexecute(CORRELATION_PENDING_DDL, [])?;
     tx.cexecute(
-        "INSERT OR IGNORE INTO temp._correlation_pending (message_key, subscription_key) \
-         VALUES (?1, ?2)",
-        params![h.message_key as i64, h.subscription_key as i64],
+        "INSERT OR IGNORE INTO temp._correlation_pending (message_key, subscription_key, position) \
+         VALUES (?1, ?2, ?3)",
+        params![
+            h.message_key as i64,
+            h.subscription_key as i64,
+            h.position as i64
+        ],
     )?;
     Ok(())
 }
@@ -17417,9 +18244,11 @@ fn insert_correlation_history(
 /// Records a message correlation's history row and settles its open wait
 /// row (kept for a non-interrupting boundary, which can correlate again).
 /// `host_key` is the wait's [`wait_host_key`].
+#[allow(clippy::too_many_arguments)]
 fn project_message_correlation(
     tx: &rusqlite::Transaction,
     now_ms: u64,
+    position: u64,
     subscription_key: Key,
     message_key: Key,
     host_key: Key,
@@ -17452,6 +18281,7 @@ fn project_message_correlation(
                 tx,
                 now_ms,
                 CorrelationHistory {
+                    position,
                     subscription_key,
                     message_key,
                     host_key,
@@ -17918,7 +18748,7 @@ fn terminal_transition_key(
         Event::ProcessInstanceCompleted { instance_key } => {
             (*instance_key, &[ProcessInstanceState::Active])
         }
-        Event::ProcessInstanceTerminated { instance_key } => (
+        Event::ProcessInstanceTerminated { instance_key, .. } => (
             *instance_key,
             &[
                 ProcessInstanceState::Active,
@@ -18228,7 +19058,10 @@ fn project_event(
             )?;
         }
 
-        Event::ProcessInstanceTerminated { instance_key } => {
+        Event::ProcessInstanceTerminated {
+            instance_key,
+            terminated_at,
+        } => {
             // #3707: an engine terminal event makes the row's terminal state
             // authoritative, so a sweep-inferred retirement is no longer
             // restorable by a later (replayed) activation. The sweep inferred
@@ -18288,12 +19121,13 @@ fn project_event(
             // transitions to TERMINATED (the engine emits no per-element terminate
             // event — termination is a process-scope event).
             tx.cexecute(
-                "UPDATE element_instances SET state = ?2, end_date_ms = ?3, has_incident = 0, \
+                "UPDATE element_instances SET state = ?2, \
+                 end_date_ms = MAX(?3, start_date_ms), has_incident = 0, \
                  incident_key = NULL WHERE instance_key = ?1 AND state = ?4",
                 params![
                     *instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Terminated),
-                    now_ms as i64,
+                    element_date(*terminated_at, now_ms),
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -18346,6 +19180,7 @@ fn project_event(
             element_instance_key,
             element_id,
             scope,
+            started_at,
             ..
         } => {
             // #3707: a brand-new element activation proves the engine is still
@@ -18381,7 +19216,7 @@ fn project_event(
             // and must not overwrite an already-known scope on replay.
             upsert_element_instance(
                 tx,
-                now_ms,
+                element_date(*started_at, now_ms),
                 *instance_key,
                 *element_instance_key,
                 element_id,
@@ -18399,7 +19234,7 @@ fn project_event(
             // (older journals); upsert so the row exists, and stamp the scope.
             upsert_element_instance(
                 tx,
-                now_ms,
+                element_date(0, now_ms),
                 *instance_key,
                 *element_instance_key,
                 element_id,
@@ -18409,17 +19244,18 @@ fn project_event(
 
         Event::ElementCompleted {
             element_instance_key,
+            ended_at,
             ..
         } => {
             // Only a genuine Active->Completed transition stamps an end date; a
             // re-delivery finds the row already terminal and is a no-op.
             tx.cexecute(
-                "UPDATE element_instances SET state = ?2, end_date_ms = ?3 \
+                "UPDATE element_instances SET state = ?2, end_date_ms = MAX(?3, start_date_ms) \
                  WHERE element_instance_key = ?1 AND state = ?4",
                 params![
                     *element_instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Completed),
-                    now_ms as i64,
+                    element_date(*ended_at, now_ms),
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -18427,17 +19263,18 @@ fn project_event(
 
         Event::ElementTerminated {
             element_instance_key,
+            ended_at,
             ..
         } => {
             // An element interrupted by a boundary / event sub-process /
             // teardown (#1535) ends TERMINATED, not COMPLETED (Camunda parity).
             tx.cexecute(
-                "UPDATE element_instances SET state = ?2, end_date_ms = ?3 \
+                "UPDATE element_instances SET state = ?2, end_date_ms = MAX(?3, start_date_ms) \
                  WHERE element_instance_key = ?1 AND state = ?4",
                 params![
                     *element_instance_key as i64,
                     element_instance_state_code(ElementInstanceState::Terminated),
-                    now_ms as i64,
+                    element_date(*ended_at, now_ms),
                     element_instance_state_code(ElementInstanceState::Active),
                 ],
             )?;
@@ -18631,6 +19468,7 @@ fn project_event(
             project_message_correlation(
                 tx,
                 now_ms,
+                position,
                 *subscription_key,
                 *message_key,
                 wait_host_key(*instance_key, *element_instance_key),
@@ -18650,6 +19488,7 @@ fn project_event(
             project_message_correlation(
                 tx,
                 now_ms,
+                position,
                 *subscription_key,
                 *message_key,
                 wait_host_key(*instance_key, *element_instance_key),
@@ -18753,6 +19592,7 @@ fn project_event(
                         tx,
                         now_ms,
                         CorrelationHistory {
+                            position,
                             subscription_key: *subscription_key,
                             message_key: *message_key,
                             host_key: *host_key as Key,
@@ -18860,6 +19700,7 @@ fn project_event(
             job_type,
             retries,
             created_at,
+            priority,
             ..
         } => {
             let (def_id, def_key) = instance_def(tx, *instance_key);
@@ -18924,12 +19765,13 @@ fn project_event(
                 &format!(
                     "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
                  state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
-                 created_at_ms, last_update_ms, business_id, last_event_identity_ms) \
+                 created_at_ms, last_update_ms, business_id, last_event_identity_ms, priority) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, \
-                 (SELECT business_id FROM process_instances WHERE key = ?2), ?12) \
+                 (SELECT business_id FROM process_instances WHERE key = ?2), ?12, ?13) \
                  ON CONFLICT(key) DO UPDATE SET \
                  state = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.state ELSE jobs.state END, \
                  retries = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.retries ELSE jobs.retries END, \
+                 priority = {known_priority}, \
                  worker = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.worker END, \
                  deadline_ms = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.deadline_ms END, \
                  created_at_ms = CASE WHEN ?12 <> 0 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.created_at_ms ELSE jobs.created_at_ms END, \
@@ -18940,6 +19782,13 @@ fn project_event(
                      ELSE jobs.last_update_ms END, \
                  last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), ?12)",
                     freeze_jobs = endtimeless_terminal_job_predicate("jobs.state"),
+                    known_priority = known_job_priority_sql(
+                        "jobs.state",
+                        "CASE WHEN jobs.state = ?6 \
+                         AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) \
+                         THEN excluded.priority \
+                         ELSE COALESCE(jobs.priority, excluded.priority) END",
+                    ),
                 ),
                 params![
                     *job_key as i64,
@@ -18954,6 +19803,7 @@ fn project_event(
                     creation_ms as i64,
                     last_update as i64,
                     *created_at as i64,
+                    *priority,
                 ],
             )?;
         }
@@ -18967,6 +19817,7 @@ fn project_event(
             event_type,
             retries,
             created_at,
+            priority,
             ..
         } => {
             let (def_id, def_key) = instance_def(tx, *instance_key);
@@ -18992,12 +19843,13 @@ fn project_event(
                 &format!(
                     "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
                  state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
-                 job_kind, listener_event_type, created_at_ms, last_update_ms, business_id, last_event_identity_ms) \
+                 job_kind, listener_event_type, created_at_ms, last_update_ms, business_id, last_event_identity_ms, priority) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, ?12, ?13, \
-                 (SELECT business_id FROM process_instances WHERE key = ?2), ?14) \
+                 (SELECT business_id FROM process_instances WHERE key = ?2), ?14, ?15) \
                  ON CONFLICT(key) DO UPDATE SET \
                  state = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.state ELSE jobs.state END, \
                  retries = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.retries ELSE jobs.retries END, \
+                 priority = {known_priority}, \
                  worker = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.worker END, \
                  deadline_ms = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.deadline_ms END, \
                  created_at_ms = CASE WHEN ?14 <> 0 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.created_at_ms ELSE jobs.created_at_ms END, \
@@ -19008,6 +19860,13 @@ fn project_event(
                      ELSE jobs.last_update_ms END, \
                  last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), ?14)",
                     freeze_jobs = endtimeless_terminal_job_predicate("jobs.state"),
+                    known_priority = known_job_priority_sql(
+                        "jobs.state",
+                        "CASE WHEN jobs.state = ?6 \
+                         AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) \
+                         THEN excluded.priority \
+                         ELSE COALESCE(jobs.priority, excluded.priority) END",
+                    ),
                 ),
                 params![
                     *job_key as i64,
@@ -19024,6 +19883,7 @@ fn project_event(
                     creation_ms as i64,
                     last_update as i64,
                     *created_at as i64,
+                    *priority,
                 ],
             )?;
         }
@@ -19037,6 +19897,7 @@ fn project_event(
             event_type,
             retries,
             created_at,
+            priority,
             ..
         } => {
             let (def_id, def_key) = instance_def(tx, *instance_key);
@@ -19062,12 +19923,13 @@ fn project_event(
                 &format!(
                     "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
                  state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
-                 job_kind, listener_event_type, created_at_ms, last_update_ms, business_id, last_event_identity_ms) \
+                 job_kind, listener_event_type, created_at_ms, last_update_ms, business_id, last_event_identity_ms, priority) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, ?12, ?13, \
-                 (SELECT business_id FROM process_instances WHERE key = ?2), ?14) \
+                 (SELECT business_id FROM process_instances WHERE key = ?2), ?14, ?15) \
                  ON CONFLICT(key) DO UPDATE SET \
                  state = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.state ELSE jobs.state END, \
                  retries = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.retries ELSE jobs.retries END, \
+                 priority = {known_priority}, \
                  worker = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.worker END, \
                  deadline_ms = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.deadline_ms END, \
                  created_at_ms = CASE WHEN ?14 <> 0 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.created_at_ms ELSE jobs.created_at_ms END, \
@@ -19078,6 +19940,13 @@ fn project_event(
                      ELSE jobs.last_update_ms END, \
                  last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), ?14)",
                     freeze_jobs = endtimeless_terminal_job_predicate("jobs.state"),
+                    known_priority = known_job_priority_sql(
+                        "jobs.state",
+                        "CASE WHEN jobs.state = ?6 \
+                         AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) \
+                         THEN excluded.priority \
+                         ELSE COALESCE(jobs.priority, excluded.priority) END",
+                    ),
                 ),
                 params![
                     *job_key as i64,
@@ -19094,6 +19963,7 @@ fn project_event(
                     creation_ms as i64,
                     last_update as i64,
                     *created_at as i64,
+                    *priority,
                 ],
             )?;
         }
@@ -19492,6 +20362,23 @@ fn project_event(
                     job_state_code(JobState::Failed),
                     job_state_code(JobState::Errored),
                 ],
+            )?;
+        }
+
+        Event::JobPriorityUpdated {
+            job_key, priority, ..
+        } => {
+            // PRIORITY_UPDATED is a projected job event (#4663). Like a retries
+            // update it is allowed on a parked job, so only `end_ms` freezes
+            // `lastUpdateTime`.
+            tx.cexecute(
+                &format!(
+                    "UPDATE jobs SET priority = {known_priority}, \
+                     last_update_ms = CASE WHEN end_ms IS NOT NULL THEN end_ms ELSE ?3 END \
+                     WHERE key = ?1",
+                    known_priority = known_job_priority_sql("jobs.state", "?2"),
+                ),
+                params![*job_key as i64, *priority, now_ms as i64],
             )?;
         }
 
@@ -20412,6 +21299,8 @@ fn project_event(
         Event::AdHocActivated { .. }
         | Event::AdHocCompleted { .. }
         | Event::AdHocCompletionConditionFulfilled { .. }
+        | Event::AdHocInterrupted { .. }
+        | Event::AdHocCompletionDeferred { .. }
         | Event::AdHocIterated { .. }
         | Event::AdHocToolActivated { .. }
         | Event::AdHocToolCompleted { .. }
@@ -21912,7 +22801,7 @@ pub(crate) mod writability_tests {
             conn.execute("UPDATE meta SET v = 500 WHERE k = 'exported_position'", [])
                 .unwrap();
             conn.execute_batch(
-                "DROP INDEX idx_process_instances_definition;
+                "DROP INDEX idx_process_instances_parent;
                  DELETE FROM meta WHERE k = 'schema_version';",
             )
             .unwrap();
@@ -22380,6 +23269,7 @@ pub(crate) mod writability_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -25605,6 +26495,7 @@ mod definition_xml_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -25681,6 +26572,7 @@ mod definition_xml_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -25955,6 +26847,7 @@ mod definition_xml_tests {
             gateway_subscriptions: Default::default(),
             gateway_triggers: Default::default(),
             latched_activations: Default::default(),
+            element_started_at: Default::default(),
             incidents: Vec::new(),
             variables_spilled: false,
             multi_instances: Default::default(),
@@ -26885,6 +27778,7 @@ mod definition_xml_tests {
             element_id: "waitPoll".to_string(),
             scope: 10,
             race: None,
+            started_at: 0,
         };
         let state = |store: &ReadStore| store.process_instance(10).map(|r| r.state);
         let store = ReadStore::open(None).unwrap();
@@ -26944,6 +27838,7 @@ mod definition_xml_tests {
             element_id: "waitPoll".to_string(),
             scope: pi,
             race: None,
+            started_at: 0,
         };
         let store = ReadStore::open(None).unwrap();
         store
@@ -26951,7 +27846,10 @@ mod definition_xml_tests {
                 &created_event(10),
                 &Event::ProcessInstanceCompleted { instance_key: 10 },
                 &created_event(11),
-                &Event::ProcessInstanceTerminated { instance_key: 11 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 11,
+                    terminated_at: 0,
+                },
             ])
             .unwrap();
         // Element keys never projected: what a seed or archive recovery leaves.
@@ -27052,6 +27950,7 @@ mod definition_xml_tests {
                 element_id: "t".to_string(),
                 scope: inst,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -27158,7 +28057,10 @@ mod definition_xml_tests {
                 ProcessInstanceState::Completed,
             ),
             (
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
                 ProcessInstanceState::Terminated,
             ),
         ] {
@@ -27200,7 +28102,10 @@ mod definition_xml_tests {
         for settled in [false, true] {
             for terminal in [
                 Event::ProcessInstanceCompleted { instance_key: 10 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
             ] {
                 let store = ReadStore::open(None).unwrap();
                 store.export(&[&created_event(10)]).unwrap();
@@ -27349,6 +28254,7 @@ mod definition_xml_tests {
                 element_id: "late".to_string(),
                 scope: 23,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -27375,7 +28281,10 @@ mod definition_xml_tests {
             Some(ProcessInstanceState::Completed)
         );
         let gauge = store.active_instance_count();
-        let term = Event::ProcessInstanceTerminated { instance_key: 40 };
+        let term = Event::ProcessInstanceTerminated {
+            instance_key: 40,
+            terminated_at: 0,
+        };
         store.export(&[&term]).unwrap();
         assert_eq!(
             store.process_instance(40).map(|r| r.state),
@@ -27405,7 +28314,10 @@ mod definition_xml_tests {
         }
         let gauge = store.active_instance_count();
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 41 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 41,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert_eq!(
             store.process_instance(41).map(|r| r.state),
@@ -27432,6 +28344,7 @@ mod definition_xml_tests {
                 element_id: "late".to_string(),
                 scope: 42,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -27494,6 +28407,7 @@ mod definition_xml_tests {
                 element_id: "waitPoll".to_string(),
                 scope: 30,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -27539,6 +28453,7 @@ mod definition_xml_tests {
                 element_id: "waitPoll".to_string(),
                 scope: 10,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         assert_eq!(
@@ -27613,6 +28528,7 @@ mod definition_xml_tests {
                 element_id: "waitPoll".to_string(),
                 scope: 10,
                 race: None,
+                started_at: 0,
             }])
             .unwrap();
         let row = store.process_instance(10).unwrap();
@@ -27700,7 +28616,10 @@ mod definition_xml_tests {
         let candidates = store.active_instance_candidates();
         assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            }])
             .unwrap();
         // Even a forced restore cannot reopen a settled closure.
         {
@@ -27768,7 +28687,10 @@ mod definition_xml_tests {
         store
             .export(&[
                 &Event::ProcessInstanceCompleted { instance_key: 1 },
-                &Event::ProcessInstanceTerminated { instance_key: 2 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 2,
+                    terminated_at: 0,
+                },
             ])
             .unwrap();
         let end = |k| store.process_instance(k).unwrap().end_date_ms;
@@ -27963,7 +28885,10 @@ mod definition_xml_tests {
                 None,
                 &[
                     &Event::ProcessInstanceCompleted { instance_key: 1 },
-                    &Event::ProcessInstanceTerminated { instance_key: 2 },
+                    &Event::ProcessInstanceTerminated {
+                        instance_key: 2,
+                        terminated_at: 0,
+                    },
                     &Event::ProcessInstanceCompleted { instance_key: 3 },
                 ],
                 SOURCE,
@@ -28025,12 +28950,18 @@ mod definition_xml_tests {
             .unwrap();
         let gauge = store.active_instance_count();
         let out = store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 5,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert_eq!(out.terminal_keys, vec![5], "reported as terminal");
         assert_eq!(out.inflight_delta, 0);
         let again = store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 5,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert!(again.terminal_keys.is_empty(), "re-delivery not terminal");
         let row = store.process_instance(5).unwrap();
@@ -28061,7 +28992,10 @@ mod definition_xml_tests {
                 &created_event(42),
                 &Event::ProcessInstanceCompleted { instance_key: 42 },
                 &created_event(43),
-                &Event::ProcessInstanceTerminated { instance_key: 43 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 43,
+                    terminated_at: 0,
+                },
             ])
             .unwrap();
         let recorded42 = store.process_instance(42).unwrap().end_date_ms;
@@ -28330,7 +29264,10 @@ mod definition_xml_tests {
             .unwrap();
         assert_eq!(waits(&store), vec![(13, EventWaitType::Signal)]);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 7 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 7,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert!(waits(&store).is_empty());
     }
@@ -29115,6 +30052,181 @@ mod definition_xml_tests {
         assert_eq!(store.prune_terminal_instances(2, 0).unwrap().count, 0);
     }
 
+    /// #4618: a fixed-count sweep is split into bounded steps, and what is
+    /// projected between them counts toward the cap.
+    #[test]
+    fn a_fixed_count_sweep_evicts_one_bounded_chunk_per_step() {
+        const HOLD: u64 = super::EVICT_HOLD_INSTANCES as u64;
+        let store = ReadStore::open(None).unwrap();
+        let complete = |k: u64| {
+            let done = Event::ProcessInstanceCompleted { instance_key: k };
+            store.export(&[&created_event(k), &done]).unwrap();
+        };
+        // A long-running instance older than the whole history stays.
+        store.export(&[&created_event(1)]).unwrap();
+        (2..2 + 3 * HOLD).for_each(complete);
+        let keep = 10;
+        let mut sweep = super::RetentionSweep::new(0);
+        let mut evicted = Vec::new();
+        while !sweep.is_done() {
+            let step = store.prune_terminal_step(keep, &mut sweep).unwrap();
+            if step.count > 0 {
+                evicted.push(step.count as u64);
+            }
+            if evicted.len() == 1 && step.count > 0 {
+                (1000..1005).for_each(complete);
+            }
+        }
+        assert_eq!(evicted, [HOLD, HOLD, HOLD - 5]);
+        assert_eq!(store.instance_count(), keep + 1);
+        assert!(store.process_instance(1).is_some());
+        // The newest 10 are the 5 late ones and the last 5 of the first run.
+        assert!(store.process_instance(2 + 3 * HOLD - 5).is_some());
+        assert!(store.process_instance(2 + 3 * HOLD - 6).is_none());
+
+        // `max_delete` bounds the sweep, not only a step.
+        let evicted = store.prune_terminal_instances(1, 3).unwrap();
+        assert_eq!(evicted.count, 3);
+    }
+
+    /// #4618: candidates the archive gate keeps are passed over, but still
+    /// count as beyond the cap: the sweep must not evict one of the newest
+    /// `max_keep` instances in their place.
+    #[test]
+    fn a_sweep_passes_kept_candidates_without_evicting_the_newest() {
+        const HOLD: u64 = super::EVICT_HOLD_INSTANCES as u64;
+        let dir = std::env::temp_dir().join(format!(
+            "rm-4618-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+        for k in 1..=2 * HOLD + 5 {
+            let done = Event::ProcessInstanceCompleted { instance_key: k };
+            store.export(&[&created_event(k), &done]).unwrap();
+        }
+        while store.drain_terminal_captures(16).unwrap() {}
+        // The oldest three are not captured, and this sweep captures nothing.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE terminal_capture SET stage = 0 WHERE key <= 3", [])
+            .unwrap();
+        let mut sweep = super::RetentionSweep::new(0);
+        sweep.capture_holds = 0;
+        let mut evicted = super::EvictionSummary::default();
+        while !sweep.is_done() {
+            evicted.merge(store.prune_terminal_step(5, &mut sweep).unwrap());
+        }
+        assert_eq!(evicted.count as u64, 2 * HOLD - 3);
+        assert_eq!((evicted.min_key, evicted.max_key), (4, 2 * HOLD));
+        assert_eq!(store.instance_count(), 5 + 3);
+        // The next sweep captures them first, then evicts them.
+        assert_eq!(store.prune_terminal_instances(5, 0).unwrap().count, 3);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4618: the work of a sweep step does not grow with the rows it must not
+    /// evict: running instances, and retirements an activation may still undo.
+    #[test]
+    fn a_sweep_step_costs_the_same_with_a_large_restorable_backlog() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let steps = |restorable: u64| {
+            let store = ReadStore::open(None).unwrap();
+            // Older than every evictable instance, so in front of the sweep.
+            for k in 1..=restorable {
+                store.export(&[&created_event(k)]).unwrap();
+            }
+            let candidates = store.active_instance_candidates();
+            let none = std::collections::BTreeSet::new();
+            let retired = store.reconcile_orphaned_active(&candidates, &none);
+            assert_eq!(retired as u64, restorable);
+            for k in 100_000..100_020u64 {
+                let done = Event::ProcessInstanceCompleted { instance_key: k };
+                store.export(&[&created_event(k), &done]).unwrap();
+            }
+            let ticks = std::sync::Arc::new(AtomicU64::new(0));
+            let seen = ticks.clone();
+            let tick = move || {
+                seen.fetch_add(1, Ordering::Relaxed);
+                false
+            };
+            let mut conn = store.conn.lock().unwrap();
+            conn.progress_handler(10, Some(tick)).unwrap();
+            drop(conn);
+            let mut sweep = super::RetentionSweep::new(0);
+            assert_eq!(store.prune_terminal_step(10, &mut sweep).unwrap().count, 10);
+            assert_eq!(store.instance_count() as u64, restorable + 10);
+            ticks.load(Ordering::Relaxed)
+        };
+        let (small, large) = (steps(10), steps(5_000));
+        assert!(
+            large <= small + small / 4,
+            "a step took {small} ticks with 10 restorable rows and {large} with 5000"
+        );
+    }
+
+    /// #4618: a sweep step reads neither the retained history nor the running
+    /// instances, and its counter-based count equals the canonical predicate.
+    #[test]
+    fn a_sweep_step_finds_its_candidates_without_a_history_scan() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=12u64 {
+            store.export(&[&created_event(k)]).unwrap();
+        }
+        let _ = store.instance_count(); // install the counters
+        let conn = store.conn.lock().unwrap();
+        // Every state code, each authoritative, settled and restorable.
+        conn.execute_batch(
+            "UPDATE process_instances SET state = (key - 1) % 4, \
+             sweep_retired = (key - 1) / 4 - 1;",
+        )
+        .unwrap();
+        let scanned: i64 = conn
+            .query_row(&super::evictable_count_scan(), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(scanned, 4);
+        let counted = || {
+            super::counter_on(&conn, super::InstanceCounter::Evictable)
+                .unwrap()
+                .0
+        };
+        assert_eq!(counted(), 4);
+        assert_eq!(super::count_evictable_up_to(&conn, 6).unwrap(), 3);
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::oldest_evictable_sql()
+            ))
+            .unwrap()
+            .query_map(rusqlite::params![0, 3], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(plan.len(), 1, "{plan:#?}");
+        assert!(
+            plan[0].contains("idx_process_instances_evictable (key>?)")
+                || plan[0].contains("idx_process_instances_evictable (rowid>?)"),
+            "{plan:#?}"
+        );
+        // The counter follows a settlement, a reopening and a deletion.
+        for (sql, left) in [
+            (
+                "UPDATE process_instances SET sweep_retired = -1 WHERE key = 10",
+                5,
+            ),
+            ("UPDATE process_instances SET state = 0 WHERE key = 10", 4),
+            ("DELETE FROM process_instances WHERE key = 2", 3),
+        ] {
+            assert_eq!(conn.execute(sql, []).unwrap(), 1);
+            assert_eq!(counted(), left, "{sql}");
+        }
+    }
+
     /// A terminal instance with a variable and a raw element-instance row, so
     /// both an event-projected child table and a table the old hand-written
     /// eviction lists skipped are populated.
@@ -29352,6 +30464,74 @@ mod definition_xml_tests {
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
     }
 
+    /// #4571: one batch deletes in several holds, each its own transaction. A
+    /// failure in a later hold must report the evictions of the earlier ones:
+    /// their rows are gone for good.
+    #[test]
+    fn a_failed_eviction_hold_reports_the_holds_already_committed() {
+        const HOLD: u64 = super::EVICT_HOLD_INSTANCES as u64;
+        const INSTANCES: u64 = 2 * HOLD + 1;
+        for archived in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "rm-4571-partial-{archived}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+            for k in 1..=INSTANCES {
+                seed_terminal_with_children(&store, k);
+            }
+            // Seeds the counter, so the prune has to reconcile it.
+            assert_eq!(store.instance_count(), INSTANCES as usize);
+            let mut conn = store.prune_connection().unwrap().expect("file-backed");
+            // Fails the DELETE of an instance in the middle of the second hold.
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_evict BEFORE DELETE ON main.process_instances \
+                 WHEN OLD.key = {} BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                HOLD + HOLD / 2
+            ))
+            .unwrap();
+            let mut hook = |_: &[String]| -> std::io::Result<()> { Ok(()) };
+            let hook: Option<super::ArchiveHook<'_, '_>> =
+                if archived { Some(&mut hook) } else { None };
+            let batch = INSTANCES as usize;
+            let err = store
+                .adaptive_prune_once(&mut conn, 1, 1, batch, batch, hook)
+                .unwrap_err();
+            assert!(err.to_string().contains("injected"), "{err}");
+            assert_eq!(err.committed.count, HOLD as usize, "archived: {archived}");
+            assert_eq!((err.committed.min_key, err.committed.max_key), (1, HOLD));
+
+            // The failed hold rolled back whole, and the third never ran.
+            let left: (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), MIN(key), MAX(key) FROM process_instances",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let kept = (INSTANCES - HOLD) as i64;
+            assert_eq!(left, (kept, HOLD as i64 + 1, INSTANCES as i64));
+            assert!(rows_left_for(&store, HOLD).is_empty());
+            assert!(rows_left_for(&store, HOLD + 1).contains(&"variables"));
+            let counted: (i64, i64, i64) = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT n, t, e FROM temp.nano_active_count", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+            assert_eq!(counted, (0, kept, kept), "archived: {archived}");
+            assert_eq!(store.instance_count(), kept as usize);
+            drop(conn);
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn archive_records_stream_in_byte_capped_sub_batches() {
         // #1781: an eviction batch must not materialise all its records at
@@ -29390,6 +30570,127 @@ mod definition_xml_tests {
             assert!(calls.iter().all(|(_, b)| *b <= cap), "{calls:?}");
         }
         assert_eq!(calls.len(), 2);
+    }
+
+    /// #4571: the projection waits for at most one bounded eviction hold, not
+    /// for the pruner's whole batch. A deep batch held the write lock for over
+    /// a second, and one partition's new tasks were not searchable meanwhile.
+    #[test]
+    fn a_waiting_projection_goes_before_the_rest_of_a_prune_batch() {
+        const INSTANCES: usize = 3 * super::EVICT_HOLD_INSTANCES;
+        for archived in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "rm-4571-{archived}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+            for k in 1..=INSTANCES as u64 {
+                seed_terminal_with_children(&store, k);
+            }
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            let left = std::thread::scope(|s| {
+                let blocked_on = |n: usize, lock: &dyn Fn() -> usize| {
+                    while lock() < n {
+                        std::thread::yield_now();
+                    }
+                };
+                let conn_blocked = store.conn.blocked();
+                let write_blocked = store.write_lock.blocked();
+                // An eviction hold takes the write lock, then `conn`: holding
+                // `conn` stops the pruner inside its first hold.
+                let held = store.conn.lock().unwrap();
+                let (store, conn) = (&store, &mut conn);
+                let pruner = s.spawn(move || {
+                    let mut hook = |_: &[String]| -> std::io::Result<()> { Ok(()) };
+                    let hook: Option<super::ArchiveHook<'_, '_>> =
+                        if archived { Some(&mut hook) } else { None };
+                    super::prune_oldest_terminal_gated(
+                        conn,
+                        INSTANCES,
+                        hook,
+                        &store.write_lock,
+                        usize::MAX,
+                        None,
+                        Some(&store.conn),
+                    )
+                    .unwrap()
+                });
+                blocked_on(conn_blocked + 1, &|| store.conn.blocked());
+                let projection = s.spawn(move || {
+                    let _write = store.write_lock.lock().unwrap();
+                    store.instance_count()
+                });
+                blocked_on(write_blocked + 1, &|| store.write_lock.blocked());
+                drop(held);
+                let left = projection.join().unwrap();
+                assert_eq!(pruner.join().unwrap().count, INSTANCES);
+                left
+            });
+            assert!(
+                left >= INSTANCES - super::EVICT_HOLD_INSTANCES,
+                "the projection waited until only {left} of {INSTANCES} were left \
+                 (archived: {archived})"
+            );
+            drop(conn);
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4571: each batch reports where its projection spent its time, so a
+    /// lagging partition names the stage: here a held write lock shows up as
+    /// lock wait, and the batch's events and WAL are reported.
+    #[test]
+    fn an_export_reports_its_stages_and_wal_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "rm-4571-stages-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+        let held = std::time::Duration::from_millis(60);
+        let created = |instance_key| Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 1,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 1,
+            version: 1,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let events = [created(1), created(2)];
+        let refs: Vec<&Event> = events.iter().collect();
+        std::thread::scope(|s| {
+            let write = store.write_lock.lock().unwrap();
+            let before = store.write_lock.blocked();
+            let export = s.spawn(|| store.export_at_deferring_capture(None, &refs).unwrap());
+            while store.write_lock.blocked() == before {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(held);
+            drop(write);
+            export.join().unwrap();
+        });
+        let stages = store.last_export_stages();
+        assert_eq!(stages.events, 2);
+        assert!(
+            stages.lock_wait >= held,
+            "the held write lock is lock wait: {stages:?}"
+        );
+        assert!(
+            store.wal_bytes().read_model > 0,
+            "the projection wrote the WAL"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -32958,6 +34259,7 @@ mod element_instance_tests {
             element_id: "t".to_string(),
             scope,
             race: None,
+            started_at: 0,
         };
         store.export(&[&activating(77)]).unwrap();
         assert_eq!(store.element_instance(TASK_EI).unwrap().scope_key, 77);
@@ -33052,6 +34354,7 @@ mod element_instance_tests {
                     element_id: "t".to_string(),
                     scope: 0,
                     race: None,
+                    started_at: 0,
                 },
                 &Event::ElementActivated {
                     instance_key: INST,
@@ -33110,6 +34413,7 @@ mod element_instance_tests {
                 instance_key: INST,
                 element_instance_key: TASK_EI,
                 element_id: "t".to_string(),
+                ended_at: 0,
             }])
             .unwrap();
         let row = store.element_instance(TASK_EI).unwrap();
@@ -33131,7 +34435,10 @@ mod element_instance_tests {
             .unwrap();
 
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: INST }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: INST,
+                terminated_at: 0,
+            }])
             .unwrap();
         let row = store.element_instance(TASK_EI).unwrap();
         assert_eq!(row.state, ElementInstanceState::Terminated);
@@ -33163,6 +34470,7 @@ mod element_instance_tests {
                     instance_key: INST,
                     element_instance_key: TASK_EI,
                     element_id: "t".to_string(),
+                    ended_at: 0,
                 },
             ])
             .unwrap();
@@ -33278,6 +34586,29 @@ mod element_instance_tests {
         );
     }
 
+    /// #633: a compensation throw run as an ad-hoc tool is pruned from the
+    /// executable graph, so its type comes from the container's catalog.
+    #[test]
+    fn an_adhoc_compensation_throw_tool_is_an_intermediate_throw_event() {
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+              <bpmn:process id="p">
+                <bpmn:startEvent id="s" />
+                <bpmn:adHocSubProcess id="host">
+                  <bpmn:userTask id="A" />
+                  <bpmn:intermediateThrowEvent id="T"><bpmn:compensateEventDefinition /></bpmn:intermediateThrowEvent>
+                </bpmn:adHocSubProcess>
+                <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" />
+              </bpmn:process>
+            </bpmn:definitions>"#,
+        )
+        .unwrap()
+        .remove(0);
+        let rows = super::definition_element_rows(&def);
+        let throw = rows.iter().find(|(id, ..)| id == "T").unwrap();
+        assert_eq!(throw.1, "INTERMEDIATE_THROW_EVENT");
+    }
+
     /// #1173: `ElementKind::EscalationThrowEvent` likewise covers both the
     /// `<intermediateThrowEvent>` and `<endEvent>` escalation-throw flavours,
     /// disambiguated purely by outgoing-flow emptiness. The read model must
@@ -33372,6 +34703,7 @@ mod element_instance_tests {
                     instance_key: INST,
                     element_instance_key: TASK_EI + 1,
                     element_id: "t".to_string(),
+                    ended_at: 0,
                 },
             ])
             .unwrap();
@@ -33496,7 +34828,10 @@ mod element_instance_tests {
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: INST }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: INST,
+                terminated_at: 0,
+            }])
             .unwrap();
         assert!(store.message_subscriptions().is_empty());
 
@@ -38328,6 +39663,7 @@ mod element_instance_tests {
         use nanobpmn_engine_core::TaskListenerEventType;
         let store = ReadStore::open(None).unwrap();
         let created = || Event::TaskListenerJobCreated {
+            priority: 0,
             job_key: 8151,
             instance_key: INST,
             element_instance_key: TASK_EI,
@@ -39613,6 +40949,181 @@ mod read_surface_tests {
             reseeded.user_task(101).unwrap().completion_date_ms,
             Some(7_000)
         );
+    }
+
+    /// #4906: an element instance's dates are the recorded instants, however
+    /// late the log is projected; a record without one (written before the
+    /// field existed) takes the projection time, and a clock that stepped back
+    /// never ends an element before it started.
+    #[test]
+    fn element_instance_dates_are_the_event_instants_not_the_wall_clock() {
+        let activating = |k: Key, started_at| Event::ElementActivating {
+            instance_key: 1,
+            element_instance_key: k,
+            element_id: "t".into(),
+            scope: 0,
+            started_at,
+            race: None,
+        };
+        let completed = |k: Key, ended_at| Event::ElementCompleted {
+            instance_key: 1,
+            element_instance_key: k,
+            element_id: "t".into(),
+            ended_at,
+        };
+        let log = [
+            activating(10, 1_000),
+            Event::ElementActivated {
+                instance_key: 1,
+                element_instance_key: 10,
+                element_id: "t".into(),
+                scope: 0,
+            },
+            completed(10, 2_000),
+            activating(11, 1_000),
+            Event::ElementTerminated {
+                instance_key: 1,
+                element_instance_key: 11,
+                element_id: "t".into(),
+                ended_at: 3_000,
+            },
+            activating(12, 5_000),
+            completed(12, 4_000),
+            activating(13, 1_000),
+            activating(14, 0),
+            Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: 6_000,
+            },
+            activating(15, 1_000),
+        ];
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        store
+            .export(&log.iter().collect::<Vec<_>>())
+            .expect("project log");
+        let dates = |k| {
+            let row = store.element_instance(k).expect("row");
+            (row.start_date_ms, row.end_date_ms)
+        };
+        assert_eq!(dates(10), (1_000, Some(2_000)));
+        assert_eq!(dates(11), (1_000, Some(3_000)));
+        assert_eq!(dates(12), (5_000, Some(5_000)));
+        assert_eq!(dates(13), (1_000, Some(6_000)));
+        let (start, end) = dates(14);
+        assert!(start > 1_000_000_000_000, "projection time: {start}");
+        assert_eq!(end, Some(start));
+        assert_eq!(dates(15), (1_000, None));
+    }
+
+    /// #4906 (PR #4958 review): an instant past `i64::MAX` is stored as
+    /// `i64::MAX`, never as a wrapped negative value that sorts first and lets
+    /// an element end before it started. Every terminal record is covered.
+    #[test]
+    fn oversized_element_instants_saturate() {
+        const OVER: u64 = 1 << 63;
+        const MAX: u64 = i64::MAX as u64;
+        let activating = |k: Key, started_at| Event::ElementActivating {
+            instance_key: 1,
+            element_instance_key: k,
+            element_id: "t".into(),
+            scope: 0,
+            started_at,
+            race: None,
+        };
+        let log = [
+            activating(10, OVER),
+            Event::ElementCompleted {
+                instance_key: 1,
+                element_instance_key: 10,
+                element_id: "t".into(),
+                ended_at: MAX,
+            },
+            activating(11, 1_000),
+            Event::ElementCompleted {
+                instance_key: 1,
+                element_instance_key: 11,
+                element_id: "t".into(),
+                ended_at: OVER,
+            },
+            activating(12, 1_000),
+            Event::ElementTerminated {
+                instance_key: 1,
+                element_instance_key: 12,
+                element_id: "t".into(),
+                ended_at: u64::MAX,
+            },
+            activating(13, 1_000),
+            Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: OVER,
+            },
+        ];
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        store
+            .export(&log.iter().collect::<Vec<_>>())
+            .expect("project log");
+        let dates = |k| {
+            let row = store.element_instance(k).expect("row");
+            (row.start_date_ms, row.end_date_ms)
+        };
+        assert_eq!(dates(10), (MAX, Some(MAX)));
+        for k in [11, 12, 13] {
+            assert_eq!(dates(k), (1_000, Some(MAX)), "{k}");
+        }
+    }
+
+    /// As [`oversized_element_instants_saturate`], for a snapshot: both a fresh
+    /// seed and a live reconcile that corrects a row already projected.
+    #[test]
+    fn oversized_element_starts_saturate_when_seeded_from_a_snapshot() {
+        let mut engine = nanobpmn_engine_core::Engine::new();
+        let def = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("start")
+            .service_task("t", "t")
+            .end_event("end")
+            .connect("start", "t")
+            .connect("t", "end")
+            .build()
+            .expect("valid process");
+        let mut log = engine
+            .apply_command_at(nanobpmn_engine_core::Command::DeployProcess(def), 1)
+            .expect("deploy");
+        log.extend(
+            engine
+                .apply_command_at(
+                    nanobpmn_engine_core::Command::create_instance("p"),
+                    u64::MAX,
+                )
+                .expect("create"),
+        );
+        // The element as a log without the instant would have projected it.
+        for event in &mut log {
+            if let Event::ElementActivating { started_at, .. } = event {
+                *started_at = 0;
+            }
+        }
+        let task = engine
+            .state()
+            .instances
+            .values()
+            .flat_map(|i| i.active.keys().copied())
+            .next()
+            .expect("the open task");
+        for projected in [false, true] {
+            let store = ReadStore::open(None).expect("in-memory read store opens");
+            if projected {
+                store
+                    .export(&log.iter().collect::<Vec<_>>())
+                    .expect("project log");
+                store
+                    .reconcile_from_engine_state(engine.state())
+                    .expect("reconcile");
+            } else {
+                store.seed_from_engine_state(engine.state()).expect("seed");
+            }
+            let row = store.element_instance(task).expect("row");
+            assert_eq!(row.start_date_ms, i64::MAX as u64, "projected={projected}");
+        }
     }
 
     /// A terminal task created at `u64::MAX` reseeds with a saturated
@@ -41946,6 +43457,56 @@ mod row_pushdown_tests {
         }
     }
 
+    /// #4182: one version's instances in one state read that state's partial
+    /// index, and one instance's elements their `elementId` or `state` index.
+    #[test]
+    fn two_field_searches_seek_both_fields() {
+        use nanobpmn_engine_core::ProcessInstanceState as S;
+        let store = fixture();
+        for (states, index) in [
+            (vec![S::Active], "qx_process_instances_definition_key_live"),
+            (
+                vec![S::Suspended],
+                "qx_process_instances_definition_key_live",
+            ),
+            (
+                vec![S::Completed],
+                "qx_process_instances_definition_key_completed",
+            ),
+            (
+                vec![S::Terminated, S::Terminating],
+                "qx_process_instances_definition_key_terminated",
+            ),
+        ] {
+            let p = RowPushdown {
+                definition_keys: Some(vec!["103".to_string()]),
+                states: Some(states.clone()),
+                ..Default::default()
+            };
+            let plan = plan(&store, PushdownTable::ProcessInstances, &p);
+            assert!(plan.contains(index), "{states:?}: {plan}");
+        }
+        let instance = RowPushdown {
+            instance_keys: Some(vec![7]),
+            ..Default::default()
+        };
+        let by_id = RowPushdown {
+            element_ids: Some(vec!["e".to_string()]),
+            ..instance.clone()
+        };
+        let by_state = RowPushdown {
+            element_states: Some(vec![super::ElementInstanceState::Active]),
+            ..instance
+        };
+        for (p, seek) in [
+            (by_id, "(instance_key=? AND element_id=?"),
+            (by_state, "(instance_key=? AND state=?"),
+        ] {
+            let plan = plan(&store, PushdownTable::ElementInstances, &p);
+            assert!(plan.contains(seek), "{plan}");
+        }
+    }
+
     #[test]
     fn pushdown_returns_exactly_the_admitted_rows() {
         let store = fixture();
@@ -42186,7 +43747,7 @@ mod history_deletion_tests {
 
     use nanobpmn_engine_core::{Command, Engine, Event, ProcessBuilder, Value};
 
-    use super::{PROCESS_INSTANCE_HISTORY_TABLES, ReadStore, SCHEMA};
+    use super::{PROCESS_INSTANCE_HISTORY_TABLES, ReadStore};
 
     fn rows(store: &ReadStore, table: &str, column: &str, key: u64) -> i64 {
         let conn = store.conn.lock().unwrap();
@@ -42680,8 +44241,9 @@ mod history_deletion_tests {
     /// [`PROCESS_INSTANCE_HISTORY_TABLES`] fails here instead of leaking rows.
     #[test]
     fn history_deletion_covers_every_instance_scoped_table() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
+        // An opened store: `jobs` seeks a query-layer index (#4182).
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
             .unwrap();
@@ -42929,7 +44491,10 @@ mod history_deletion_tests {
                 created(20, Some(10)),
                 created(30, None),
                 Event::ProcessInstanceCompleted { instance_key: 20 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
                 Event::ProcessInstanceCompleted { instance_key: 30 },
             ];
             store.export(&events.iter().collect::<Vec<_>>()).unwrap();
@@ -42995,7 +44560,10 @@ mod history_deletion_tests {
             assert!(store.process_instance(40).is_some());
             store
                 .export(&[
-                    &Event::ProcessInstanceTerminated { instance_key: 10 },
+                    &Event::ProcessInstanceTerminated {
+                        instance_key: 10,
+                        terminated_at: 0,
+                    },
                     &Event::ProcessInstanceHistoryDeleted { instance_key: 10 },
                 ])
                 .unwrap();
@@ -43029,7 +44597,10 @@ mod history_deletion_tests {
                 created(10, None),
                 created(20, Some(10)),
                 Event::ProcessInstanceCompleted { instance_key: 20 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
             ];
             store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
             let tail = [
@@ -43490,7 +45061,10 @@ mod history_deletion_tests {
                 created(20, Some(10)),
                 created(30, None),
                 Event::ProcessInstanceCompleted { instance_key: 20 },
-                Event::ProcessInstanceTerminated { instance_key: 10 },
+                Event::ProcessInstanceTerminated {
+                    instance_key: 10,
+                    terminated_at: 0,
+                },
                 Event::ProcessInstanceCompleted { instance_key: 30 },
             ];
             store.export(&events.iter().collect::<Vec<_>>()).unwrap();
@@ -43531,7 +45105,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         ];
         {
             let store = ReadStore::open(Some(&path)).unwrap();
@@ -43581,7 +45158,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         ];
         store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
         super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
@@ -43664,7 +45244,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         ];
         store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
         super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
@@ -43698,7 +45281,10 @@ mod history_deletion_tests {
             created(10, None),
             created(20, Some(10)),
             Event::ProcessInstanceCompleted { instance_key: 20 },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
             Event::ProcessInstanceHistoryDeleted { instance_key: 10 },
         ];
         let refs: Vec<&Event> = journal.iter().collect();
@@ -45066,8 +46652,17 @@ mod instance_state_pushdown_tests {
         let store = store();
         assert_eq!(keys(&store, Some(vec![S::Completed])), vec![2, 5]);
         assert_eq!(keys(&store, Some(vec![S::Active])), vec![1, 3, 4, 6]);
-        // Suspended shares the Active base code: a superset the matcher narrows.
-        assert_eq!(keys(&store, Some(vec![S::Suspended])), vec![1, 3, 4, 6]);
+        // Suspended shares the Active base code; alone, the flag tells them
+        // apart (#4182), together the matcher does.
+        assert_eq!(keys(&store, Some(vec![S::Suspended])), Vec::<Key>::new());
+        store
+            .export(&[&Event::ProcessInstanceSuspended {
+                instance_key: 3,
+                at: 1,
+            }])
+            .unwrap();
+        assert_eq!(keys(&store, Some(vec![S::Suspended])), vec![3]);
+        assert_eq!(keys(&store, Some(vec![S::Active])), vec![1, 4, 6]);
         assert_eq!(
             keys(&store, Some(vec![S::Completed, S::Active])),
             vec![1, 2, 3, 4, 5, 6]
@@ -45769,7 +47364,8 @@ mod agent_instance_search_tests {
     /// (a second, empty database that would return no rows).
     #[test]
     fn agent_search_on_a_memory_path_reads_the_same_database() {
-        let store = ReadStore::open_inner(Some(std::path::Path::new(":memory:")), false).unwrap();
+        let store =
+            ReadStore::open_inner(Some(std::path::Path::new(":memory:")), false, None).unwrap();
         let event = Event::AgentInstanceCreated {
             instance_key: 1_001,
             agent_instance: agent(1, 16),
@@ -46179,12 +47775,9 @@ mod open_wait_rows_tests {
         let store = fixture();
         for scoped in [false, true] {
             let jobs = plan(&store, &open_jobs_sql(scoped), scoped);
-            // Any open-rows partial index serves it (`idx_jobs_open`, or a
-            // query-layer `qx_jobs_open_*` one, all `WHERE state IN (0, 1)`).
-            assert!(
-                jobs.contains("idx_jobs_open") || jobs.contains("qx_jobs_open_"),
-                "jobs plan: {jobs}"
-            );
+            // Any open-rows partial index serves it (the query
+            // layer's `qx_jobs_open_*`, all `WHERE state IN (0, 1)`).
+            assert!(jobs.contains("qx_jobs_open_"), "jobs plan: {jobs}");
             // A scan of the (open-rows-only) partial index is fine; a bare
             // table scan is the #3634 defect.
             assert!(
@@ -46482,6 +48075,54 @@ mod exporting_state_tests {
         )))
     }
 
+    /// #4537: the position that compaction may rely on is the projected one,
+    /// with or without a WAL file, and in memory.
+    #[cfg(feature = "native")]
+    #[test]
+    fn sync_exported_position_reports_the_projected_position() {
+        let memory = ReadStore::open(None).unwrap();
+        memory.advance_exported(2).unwrap();
+        assert_eq!(memory.sync_exported_position().unwrap(), 2);
+
+        let db = tmp_db("sync");
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        s.advance_exported(5).unwrap();
+        assert_eq!(s.sync_exported_position().unwrap(), 5);
+        drop(s);
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(s.sync_exported_position().unwrap(), 5);
+    }
+
+    /// #4537: the WAL is found beside the database file, not beside the
+    /// configured URI, and a missing one is an error, never a durable position.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn sync_exported_position_syncs_the_wal_of_a_uri_path() {
+        for uri in [false, true] {
+            let db = tmp_db(if uri { "sync-uri" } else { "sync-path" });
+            let path = if uri {
+                format!("file:{}?mode=rwc", db.0.display()).into()
+            } else {
+                db.0.clone()
+            };
+            let s = ReadStore::open(Some(&path)).unwrap();
+            s.advance_exported(5).unwrap();
+            assert_eq!(s.sync_exported_position().unwrap(), 5, "uri: {uri}");
+            assert!(s.wal_len_bytes() > 0, "uri: {uri}");
+
+            let mut wal = db.0.clone().into_os_string();
+            wal.push("-wal");
+            std::fs::remove_file(wal).unwrap();
+            assert!(s.sync_exported_position().is_err(), "uri: {uri}");
+            assert!(s.sync_compaction_watermark().is_err(), "uri: {uri}");
+        }
+        let wal_file = |path: &str, resolved| super::wal_file_for(Some(path.as_ref()), resolved);
+        assert_eq!(wal_file("file::memory:", Some("")).unwrap(), None);
+        // SQLite's name is not UTF-8.
+        assert_eq!(wal_file("a.db", None).unwrap(), Some("a.db-wal".into()));
+        assert!(wal_file("file:a.db", None).is_err());
+    }
+
     /// A pause and its compaction hold survive a reopen; a resume is durably
     /// lifted across the next reopen.
     #[test]
@@ -46507,11 +48148,15 @@ mod exporting_state_tests {
                 5,
                 "the hold caps compaction below the advanced cursor"
             );
+            #[cfg(feature = "native")]
+            assert_eq!(s.sync_compaction_watermark().unwrap(), 5);
             s.record_exporting_state(ExportingPhase::Exporting, None, 0)
                 .unwrap();
         }
         let s = ReadStore::open(Some(&db.0)).unwrap();
         assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+        #[cfg(feature = "native")]
+        assert_eq!(s.sync_compaction_watermark().unwrap(), 8);
     }
 
     /// Upgrading a store written before #3971 (no `exporting_revision` row):
@@ -48092,6 +49737,177 @@ mod terminal_capture_tests {
         );
     }
 
+    /// The entries left in each retraction queue: histories, parent rows,
+    /// decision evaluations.
+    fn queued_retractions(store: &ReadStore) -> [usize; 3] {
+        let conn = store.conn.lock().unwrap();
+        [
+            super::pending_archive_retractions(&conn).unwrap().len(),
+            super::pending_archive_parent_retractions(&conn, usize::MAX)
+                .unwrap()
+                .len(),
+            super::pending_archive_decision_retractions(&conn)
+                .unwrap()
+                .len(),
+        ]
+    }
+
+    /// Queues `n` retractions of each kind, of which nothing is archived.
+    fn queue_retractions(store: &ReadStore, n: [usize; 3]) {
+        let keys = |n: usize| 1_000..1_000 + n as u64;
+        let conn = store.conn.lock().unwrap();
+        super::enqueue_archive_retractions(&conn, &keys(n[0]).collect::<Vec<_>>()).unwrap();
+        for key in keys(n[1]) {
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES (?1, ?2)",
+                rusqlite::params![
+                    format!("{}{key}", super::ARCHIVE_PARENT_RETRACTION_PREFIX),
+                    key as i64
+                ],
+            )
+            .unwrap();
+        }
+        let evaluations: Vec<_> = keys(n[2]).map(|k| (k, k)).collect();
+        super::enqueue_archive_decision_retractions(&conn, &evaluations).unwrap();
+    }
+
+    /// #4551: one export reads and clears a bounded number of entries of each
+    /// retraction queue, although entries with nothing archived never use up
+    /// the row budget. Later exports finish the queues.
+    #[test]
+    fn an_export_handles_a_bounded_number_of_queued_retractions() {
+        let d = dir("bounded-retraction-entries");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        // Creates the archive, so the entries are looked up in it.
+        finish(&store);
+        let limit = super::TERMINAL_CAPTURE_HOLD_INSTANCES;
+        queue_retractions(&store, [2 * limit + 1; 3]);
+        for (key, left) in [(20, limit + 1), (21, 1), (22, 0)] {
+            super::LARGEST_ROWIDS_PAGE.with(|m| m.set(0));
+            store.export(&[&created(key)]).unwrap();
+            let read = super::LARGEST_ROWIDS_PAGE.with(std::cell::Cell::get);
+            assert!(read <= limit, "one export read {read} entries of a queue");
+            assert_eq!(queued_retractions(&store), [left; 3]);
+        }
+        assert_eq!(archived_parent(&store), 1, "unrelated history retracted");
+        assert_eq!(archived_vars(&store), VARS);
+    }
+
+    /// #4551: the correlation write-through runs only once a drain reports the
+    /// queues empty, so a limited drain must report whatever any one of them
+    /// still holds.
+    #[test]
+    fn a_limited_drain_reports_entries_left_in_any_queue() {
+        let d = dir("retraction-entries-left");
+        let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
+        store
+            .export(&completes(1).iter().collect::<Vec<_>>())
+            .unwrap();
+        let drain = || {
+            let conn = store.conn.lock().unwrap();
+            let archive = store.archive_path.as_deref();
+            super::drain_archive_retractions_up_to(&conn, archive, usize::MAX, 2).unwrap()
+        };
+        assert!(drain(), "empty queues");
+        for queue in 0..3 {
+            let mut n = [0; 3];
+            n[queue] = 5;
+            queue_retractions(&store, n);
+            for left in [3, 1, 0] {
+                assert_eq!(drain(), left == 0, "queue {queue}, {left} left");
+                n[queue] = left;
+                assert_eq!(queued_retractions(&store), n);
+            }
+        }
+    }
+
+    /// The number of `meta` rows whose key starts with `prefix`, readable or not.
+    fn stored_entries(store: &ReadStore, prefix: &str) -> usize {
+        let conn = store.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM meta WHERE substr(k, 1, length(?1)) = ?1",
+            [prefix],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap() as usize
+    }
+
+    /// #4551 review: a decision entry whose key names no evaluation costs an
+    /// export as much as any other, so it counts against the limit. The export
+    /// removes it, so it is not read again and the entries after it are reached.
+    #[test]
+    fn unreadable_queue_entries_count_against_the_limit_and_are_removed() {
+        let d = dir("unreadable-retraction-entries");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        finish(&store);
+        let prefix = super::ARCHIVE_DECISION_RETRACTION_PREFIX;
+        let limit = super::TERMINAL_CAPTURE_HOLD_INSTANCES;
+        // `!` sorts before every digit, so these come first.
+        for i in 0..2 * limit + 1 {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES (?1, 1)",
+                [format!("{prefix}!{i}")],
+            )
+            .unwrap();
+        }
+        queue_retractions(&store, [0, 0, 1]);
+        for (key, left) in [(20, limit + 2), (21, 2), (22, 0)] {
+            super::LARGEST_ROWIDS_PAGE.with(|m| m.set(0));
+            store.export(&[&created(key)]).unwrap();
+            let read = super::LARGEST_ROWIDS_PAGE.with(std::cell::Cell::get);
+            assert!(read <= limit, "one export read {read} entries of a queue");
+            assert_eq!(stored_entries(&store, prefix), left);
+        }
+    }
+
+    /// #4551 review: an entry is removed by the key it is stored under. One
+    /// written differently from how this binary writes it would otherwise stay
+    /// queued, and the drain would never report the queues empty.
+    #[test]
+    fn a_drain_removes_an_entry_by_its_stored_key() {
+        for (prefix, suffix) in [
+            (super::ARCHIVE_RETRACTION_PREFIX, "007"),
+            (super::ARCHIVE_PARENT_RETRACTION_PREFIX, "007"),
+            (super::ARCHIVE_DECISION_RETRACTION_PREFIX, "007:07"),
+        ] {
+            let store = ReadStore::open(None).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES (?1, 7)",
+                [format!("{prefix}{suffix}")],
+            )
+            .unwrap();
+            let empty =
+                super::drain_archive_retractions_up_to(&conn, None, usize::MAX, 64).unwrap();
+            drop(conn);
+            assert!(empty, "{prefix}");
+            assert_eq!(stored_entries(&store, prefix), 0, "{prefix}");
+        }
+    }
+
+    /// #4551: a page of a retraction queue is an index range, so it never
+    /// reads past its limit or through another queue.
+    #[test]
+    fn a_retraction_queue_page_is_an_index_seek() {
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", super::RETRACTION_QUEUE_PAGE_SQL);
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(["a", "b"], |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            plan[0].starts_with("SEARCH main.meta USING INDEX"),
+            "{plan:?}"
+        );
+    }
+
     /// The completion projects without copying; the copy runs in holds whose
     /// size is bounded by the row budget, whatever the history; a partial
     /// capture is never archived for the eviction gate (neither path).
@@ -48877,7 +50693,10 @@ mod terminal_capture_tests {
         assert_eq!(archived_state(&store), completed, "precondition: captured");
 
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            }])
             .unwrap();
         // A restart before the recapture drains the queued retraction.
         drop(store);
@@ -48919,7 +50738,10 @@ mod terminal_capture_tests {
         infer_completion(&store, 10);
         finish(&store);
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            }])
             .unwrap();
         {
             let conn = store.conn.lock().unwrap();
@@ -49197,14 +51019,11 @@ mod terminal_capture_tests {
         wal.push("-wal");
         assert!(std::fs::metadata(&wal).unwrap().len() > 0, "no WAL frames");
         let before = std::fs::read(&archive).unwrap();
+        // The projection's connection commits the hold's progress (#4571).
         store
-            .capture_conn
-            .0
+            .conn
             .lock()
             .unwrap()
-            .as_ref()
-            .unwrap()
-            .conn
             .execute_batch(
                 "CREATE TEMP TRIGGER fail_hold BEFORE UPDATE ON main.terminal_capture \
                  BEGIN SELECT RAISE(ABORT, 'injected'); END;",
@@ -49224,7 +51043,15 @@ mod terminal_capture_tests {
             std::fs::read(&archive).unwrap() == before,
             "closing the failed connection checkpointed the archive"
         );
-        // Nothing is lost: the next holds finish the capture.
+        // The archive rows committed first, so the failed progress only makes
+        // the next hold copy them again.
+        assert_eq!(stage(&store, 30), Some(0));
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER temp.fail_hold")
+            .unwrap();
         while store.drain_terminal_captures(8).unwrap() {}
         assert_eq!(archived_vars(&store), VARS);
         assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
@@ -49404,14 +51231,14 @@ mod terminal_capture_tests {
     }
 
     /// #4534: the fixed cost of a capture hold (an archive commit with its
-    /// fsync, and a commit that empties the projection connection's page
-    /// cache) is paid once per full hold, not once per exported batch.
+    /// fsync) is paid once per full hold, not once per exported batch. #4571:
+    /// no hold empties the projection connection's page cache.
     #[test]
     fn paced_captures_commit_once_per_full_hold_not_per_batch() {
         let d = dir("paced-commits");
         let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
         let hold = super::TERMINAL_CAPTURE_HOLD_INSTANCES as u64;
-        // The eager export pays both on every batch: the counters see them.
+        // The eager export pays the fsync on every batch: the counter sees it.
         // Its first batch also creates the archive.
         store
             .export(&completes(1).iter().collect::<Vec<_>>())
@@ -49419,11 +51246,12 @@ mod terminal_capture_tests {
         let eager = capture_commits(&store, 2..12, |s, e| {
             s.export(&e.iter().collect::<Vec<_>>()).unwrap();
         });
-        assert_eq!(eager, (10, 10));
+        // #4571: but none costs the projection its page cache.
+        assert_eq!(eager, (0, 10));
         let paced = capture_commits(&store, 100..100 + 2 * hold, |s, e| {
             export_paced(s, e, false);
         });
-        assert_eq!(paced, (2, 2), "holds in {} batches", 2 * hold);
+        assert_eq!(paced, (0, 2), "holds in {} batches", 2 * hold);
         assert_eq!(
             archived(&store, "SELECT COUNT(*) FROM process_instances"),
             11 + 2 * hold as i64
@@ -49448,7 +51276,7 @@ mod terminal_capture_tests {
         let captured = || archived(&store, "SELECT COUNT(*) FROM process_instances");
         let hold = super::TERMINAL_CAPTURE_HOLD_INSTANCES as i64;
         assert_eq!(captured(), 1 + hold);
-        assert_eq!(capture_commits(&store, 1_000..1_002, behind), (2, 2));
+        assert_eq!(capture_commits(&store, 1_000..1_002, behind), (0, 2));
         assert_eq!(captured(), 1 + 3 * hold);
     }
 

@@ -20,19 +20,25 @@ pub mod caller_scope;
 pub mod coldspill;
 pub mod digest;
 pub mod disk_pressure;
+pub mod durable_fs;
+pub mod ended_watch;
 pub mod handover;
 pub mod history_archive;
 pub mod history_archive_s3;
 pub mod history_cold;
 pub mod history_cold_remote;
+#[cfg(test)]
+#[cfg(unix)]
+mod history_power_loss_tests;
 pub mod history_seal;
 pub mod journal;
+pub mod marker_files;
 pub mod memory;
 pub mod metrics;
 pub mod migration_progress;
 pub mod offheap_validation;
-#[cfg(all(test, unix))]
-mod powerloss;
+#[cfg(all(any(test, feature = "test-hooks"), unix))]
+pub mod powerloss;
 pub mod projection_ledger;
 pub mod readstore;
 pub mod reclaim_pace;
@@ -40,6 +46,7 @@ pub mod remote_sink;
 pub mod seglog;
 pub mod snapshot_health;
 pub mod snapstream;
+pub mod split_history;
 pub mod sqlite_space;
 pub mod standby_attach;
 pub mod standby_tail;

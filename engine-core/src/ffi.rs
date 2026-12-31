@@ -728,7 +728,7 @@ mod tests {
                 json.contains("\"processDefinitionVersion\":1"),
                 "no processDefinitionVersion: {json}"
             );
-            assert!(json.contains("\"priority\":50"), "no priority: {json}");
+            assert!(json.contains("\"priority\":0"), "no priority: {json}");
             assert!(json.contains("\"tags\":["), "no tags: {json}");
             // `businessId` is always emitted (null when absent) so this surface
             // matches the wasm `TestEngine` job shape.

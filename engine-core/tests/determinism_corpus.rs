@@ -3624,3 +3624,85 @@ fn prev_release_gate_variable_pattern_scopes_to_one_write() {
         "a variable pattern must not ratify an unnamed variable bundled in the same write",
     );
 }
+
+/// The behaviour switches `src` sets on its engine from the runtime envelope.
+fn envelope_switches(src: &str) -> BTreeSet<String> {
+    src.lines()
+        .filter_map(|l| l.trim_start().strip_prefix("engine.set_"))
+        .filter(|l| l.contains("event_gateway_runtime"))
+        .filter_map(|l| l.split('(').next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The generator harvests keys from an engine that must behave as the one the
+/// runner replays on, so both set the same switches.
+#[test]
+fn generator_and_runner_set_the_same_switches() {
+    let generator = envelope_switches(include_str!("../examples/determinism/corpus.rs"));
+    let runner = envelope_switches(include_str!("../examples/determinism/runner.rs"));
+    assert!(generator.len() > 4, "switch parser broke: {generator:?}");
+    assert_eq!(generator, runner);
+}
+
+/// #4663 (review): the pre-latch corpus stands for a mixed-version cluster, so
+/// a job that declares no priority gets the previous release's default there
+/// and Camunda's only post-latch.
+#[test]
+fn undeclared_job_priority_follows_the_runtime_envelope() {
+    let jsonl = corpus_jsonl();
+    for (event_gateway_runtime, expected) in [(false, 50), (true, 0)] {
+        let opts = runner::RunOptions {
+            event_gateway_runtime,
+            ..Default::default()
+        };
+        let records_text = run(&jsonl, &opts, &mut Engine::new());
+        let first = records(&records_text)
+            .iter()
+            .filter_map(|r| r.get("events")?.as_array().cloned())
+            .flatten()
+            .find_map(|e| e.get("JobCreated")?.get("priority")?.as_i64());
+        assert_eq!(first, Some(expected), "post-latch: {event_gateway_runtime}");
+    }
+}
+
+/// #4663 (review): a previous release ignores `UpdateJob.priority`, so the
+/// cross-release gate drops an entry that sets it. Only the post-latch corpus
+/// sets it; both still update retries and timeout in one command.
+#[test]
+fn job_priority_update_is_post_latch_only() {
+    for (runtime, priority) in [
+        (corpus::Runtime::PreLatch, None),
+        (corpus::Runtime::PostLatch, Some(9)),
+    ] {
+        let (entries, labels) = corpus::build_labeled_with(RANDOM, runtime);
+        let updates: Vec<_> = entries
+            .iter()
+            .filter_map(|(_, c)| match c {
+                Command::UpdateJob {
+                    retries,
+                    timeout,
+                    priority,
+                    ..
+                } => Some((*retries, *timeout, *priority)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(updates, [(Some(2), Some(45_000), priority)], "{runtime:?}");
+
+        let opts = runner::RunOptions {
+            event_gateway_runtime: runtime.event_gateway_runtime(),
+            ..Default::default()
+        };
+        let replay = run(
+            &corpus::to_jsonl(&entries, &labels),
+            &opts,
+            &mut Engine::new(),
+        );
+        assert_eq!(
+            replay.contains("\"JobPriorityUpdated\""),
+            priority.is_some(),
+            "{runtime:?}"
+        );
+    }
+}

@@ -101,6 +101,7 @@ impl Engine {
         job_key: Key,
         retries: Option<i32>,
         timeout: Option<i64>,
+        priority: Option<i32>,
         lease_token: Option<&str>,
     ) -> Result<(), EngineError> {
         let job = self
@@ -152,6 +153,17 @@ impl Engine {
                     job_key,
                     instance_key,
                     deadline: self.now.saturating_add_signed(timeout),
+                    operation_reference: None,
+                },
+            );
+        }
+        if let Some(priority) = priority {
+            self.emit(
+                log,
+                Event::JobPriorityUpdated {
+                    job_key,
+                    instance_key,
+                    priority,
                     operation_reference: None,
                 },
             );

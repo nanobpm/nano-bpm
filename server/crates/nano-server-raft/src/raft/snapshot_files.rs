@@ -13,12 +13,11 @@ use super::*;
 /// state machine can persist / reopen the exact file openraft hands back through
 /// [`install_snapshot`](RaftStateMachine::install_snapshot).
 ///
-/// A body opened for reading delegates to a tokio file. A body being received is
-/// a [`GatedFile`], whose writes the owning member can refuse and drain at
-/// retirement (#4497). Both are `Unpin`, so the wrapper is `Unpin` too and can be
-/// pin-projected with [`Pin::new`].
+/// The body is a [`GatedFile`], whose operations the owning member can refuse and
+/// drain, and whose file it can close, at retirement (#4497, #4828). It is
+/// `Unpin`, so the wrapper is too.
 pub struct SnapshotFile {
-    body: SnapshotBody,
+    body: GatedFile,
     path: PathBuf,
     /// Set on the RECEIVE path only (#1488 review): the in-flight registration
     /// for this `incoming-*.tmp` file, taken by `install_snapshot` so the file
@@ -27,37 +26,30 @@ pub struct SnapshotFile {
     in_flight: Option<InFlightSnapshot>,
 }
 
-enum SnapshotBody {
-    /// Build/serve path: read-only.
-    Serving(tokio::fs::File),
-    /// Receive path: write-only, through the member's receive gate.
-    Receiving(GatedFile),
-}
-
 impl SnapshotFile {
     /// A snapshot body opened for reading (build/serve path): never in flight.
-    pub(crate) fn open(file: tokio::fs::File, path: PathBuf) -> Self {
+    pub(crate) async fn open(
+        file: tokio::fs::File,
+        path: PathBuf,
+        gate: &super::halt::SnapshotGate,
+    ) -> Self {
         Self {
-            body: SnapshotBody::Serving(file),
+            body: GatedFile::new(file.into_std().await, gate),
             path,
             in_flight: None,
         }
     }
 
     /// A receive-path `incoming-*.tmp` body, registered in flight from its
-    /// creation until its promotion rename, and written only through `gate`.
+    /// creation until its promotion rename.
     pub(super) fn receiving(
         file: std::fs::File,
         path: PathBuf,
         in_flight: InFlightSnapshot,
-        gate: Arc<super::halt::ReceiveGate>,
+        gate: &super::halt::SnapshotGate,
     ) -> Self {
         Self {
-            body: SnapshotBody::Receiving(GatedFile {
-                file: Arc::new(file),
-                gate,
-                pending: None,
-            }),
+            body: GatedFile::new(file, gate),
             path,
             in_flight: Some(in_flight),
         }
@@ -69,177 +61,154 @@ impl SnapshotFile {
         &self.path
     }
 
+    /// Test-only: the body's file, as an operation under way holds it.
+    #[cfg(test)]
+    pub(super) fn handle(&self) -> Arc<super::halt::GatedHandle> {
+        Arc::clone(&self.body.file)
+    }
+
     /// Splits into `(file, path, in_flight)` by value once every acknowledged
     /// write has landed, keeping the in-flight registration alive in the
-    /// caller until it drops it. Fails if the last write did.
+    /// caller until it drops it. Fails if the last write did. The file leaves
+    /// the gate, so the caller must hold the member's lifecycle lock.
     pub(super) async fn into_parts(
-        self,
+        mut self,
     ) -> std::io::Result<(std::fs::File, PathBuf, Option<InFlightSnapshot>)> {
-        let file = match self.body {
-            SnapshotBody::Serving(file) => file.into_std().await,
-            SnapshotBody::Receiving(mut file) => {
-                std::future::poll_fn(|cx| file.poll_drain(cx)).await?;
-                Arc::try_unwrap(file.file).or_else(|shared| shared.try_clone())?
-            }
-        };
-        Ok((file, self.path, self.in_flight))
+        std::future::poll_fn(|cx| self.body.poll_drain(cx)).await?;
+        Ok((self.body.file.take()?, self.path, self.in_flight))
     }
 }
 
-/// The largest single write a [`GatedFile`] buffers.
-const MAX_GATED_WRITE: usize = 2 * 1024 * 1024;
+/// The largest single read or write a [`GatedFile`] buffers.
+const MAX_GATED_IO: usize = 2 * 1024 * 1024;
 
-/// A received snapshot body whose every write runs under the member's
-/// [`ReceiveGate`](super::halt::ReceiveGate) (#4497).
+/// A snapshot body whose file belongs to the member's
+/// [`SnapshotGate`](super::halt::SnapshotGate) (#4497, #4828).
 ///
-/// openraft writes the chunks of an inbound snapshot from the RPC task, outside
-/// the engine lifecycle lock, and `tokio::fs::File` acknowledges a write before
-/// its detached blocking operation has run. So neither the lifecycle lock nor
-/// the handle can tell a retirement that the last write is over. Here the
-/// blocking operation itself holds the gate: closing the gate waits for a
-/// started write, and one that starts later is refused.
+/// openraft moves snapshot chunks on tasks outside the engine lifecycle lock,
+/// and `tokio::fs::File` acknowledges a write before its detached blocking
+/// operation has run. So neither the lifecycle lock nor the handle can tell a
+/// retirement that the last operation is over. Here the blocking operation
+/// itself holds the file's lock: closing the gate waits for a started one, and
+/// one that starts later is refused.
 ///
 /// Like the tokio file, a write is acknowledged once it is handed to the
 /// blocking pool; its error surfaces on the next operation.
 struct GatedFile {
-    file: Arc<std::fs::File>,
-    gate: Arc<super::halt::ReceiveGate>,
-    pending: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    file: Arc<super::halt::GatedHandle>,
+    /// The outstanding operation: the bytes a read returned, none for a write.
+    pending: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
+    /// Whether `pending` is a read.
+    reading: bool,
+    /// Bytes read from the file and not handed out yet.
+    unread: std::io::Cursor<Vec<u8>>,
 }
 
 impl GatedFile {
-    /// Resolves once the outstanding write, if any, is over.
+    fn new(file: std::fs::File, gate: &super::halt::SnapshotGate) -> Self {
+        Self {
+            file: gate.adopt(file),
+            pending: None,
+            reading: false,
+            unread: std::io::Cursor::default(),
+        }
+    }
+
+    /// How far the file's cursor is ahead of the reader's.
+    fn read_ahead(&self) -> u64 {
+        (self.unread.get_ref().len() as u64).saturating_sub(self.unread.position())
+    }
+
+    /// Resolves once the outstanding operation, if any, is over.
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let Some(pending) = self.pending.as_mut() else {
             return Poll::Ready(Ok(()));
         };
         let done = std::task::ready!(Pin::new(pending).poll(cx));
         self.pending = None;
-        Poll::Ready(done.map_err(std::io::Error::other).flatten())
+        self.reading = false;
+        let read = done.map_err(std::io::Error::other).flatten()?;
+        self.unread = std::io::Cursor::new(read);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        use std::io::Read as _;
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if self.read_ahead() == 0 {
+            if !self.reading {
+                std::task::ready!(self.poll_drain(cx))?;
+                let len = buf.remaining().min(MAX_GATED_IO);
+                let file = Arc::clone(&self.file);
+                self.reading = true;
+                self.pending = Some(tokio::task::spawn_blocking(move || {
+                    file.with(|file| {
+                        let mut read = Vec::with_capacity(len);
+                        file.take(len as u64).read_to_end(&mut read)?;
+                        Ok(read)
+                    })
+                }));
+            }
+            std::task::ready!(self.poll_drain(cx))?;
+        }
+        // Nothing here is the end of the file.
+        let n = self.unread.read(buf.initialize_unfilled())?;
+        buf.advance(n);
+        Poll::Ready(Ok(()))
     }
 
     fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        use std::io::Seek as _;
         std::task::ready!(self.poll_drain(cx))?;
-        let chunk = buf.get(..MAX_GATED_WRITE).unwrap_or(buf).to_vec();
+        let ahead = self.read_ahead() as i64;
+        self.unread = std::io::Cursor::default();
+        let chunk = buf.get(..MAX_GATED_IO).unwrap_or(buf).to_vec();
         let len = chunk.len();
-        let (file, gate) = (Arc::clone(&self.file), Arc::clone(&self.gate));
+        let file = Arc::clone(&self.file);
         self.pending = Some(tokio::task::spawn_blocking(move || {
-            gate.write(|| (&*file).write_all(&chunk))
+            file.with(|mut file| {
+                if ahead > 0 {
+                    file.seek_relative(-ahead)?;
+                }
+                file.write_all(&chunk)?;
+                Ok(Vec::new())
+            })
         }));
         Poll::Ready(Ok(len))
     }
-}
 
-/// The on-disk identity of an open file, read from the HANDLE (never from a
-/// pathname lookup): `(dev, ino)` on Unix, `(volume serial, file index)` on
-/// Windows (volume serial + 128-bit `FILE_ID_INFO`). Used to prove a path still names
-/// the file a handle was opened on (#3925 review, #4059). There is no
-/// size/mtime fallback: a same-size replacement written within one timestamp
-/// tick would be indistinguishable, so an unreadable ID fails closed. A target
-/// that is neither Unix nor Windows has no implementation and does not compile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FileIdentity {
-    device: u64,
-    file: u128,
-}
-
-impl FileIdentity {
-    /// The identity of the file `handle` is open on.
-    #[cfg(unix)]
-    pub(super) fn of(handle: &std::fs::File) -> std::io::Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = handle.metadata()?;
-        Ok(Self {
-            device: meta.dev(),
-            file: u128::from(meta.ino()),
-        })
-    }
-
-    /// The identity of the file `handle` is open on: the volume serial plus
-    /// the full 128-bit `FILE_ID_INFO` id (`GetFileInformationByHandleEx`).
-    /// The legacy 64-bit index of `GetFileInformationByHandle` is not unique
-    /// on ReFS, so it is never used; a failed query fails the check closed.
-    #[cfg(windows)]
-    pub(super) fn of(handle: &std::fs::File) -> std::io::Result<Self> {
-        use std::os::windows::io::AsRawHandle;
-
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-        };
-        let mut info = FILE_ID_INFO::default();
-        let size =
-            u32::try_from(std::mem::size_of::<FILE_ID_INFO>()).map_err(std::io::Error::other)?;
-        // SAFETY: the handle is open for the duration of the call (borrowed
-        // from `handle`) and `info` is a valid out-buffer of `size` bytes.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
-                handle.as_raw_handle(),
-                FileIdInfo,
-                std::ptr::from_mut(&mut info).cast(),
-                size,
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::other(format!(
-                "file identity unproven: FILE_ID_INFO unavailable ({})",
-                std::io::Error::last_os_error()
-            )));
+    fn start_seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<()> {
+        use std::io::{Seek as _, SeekFrom};
+        // As for the tokio file: the caller drains with `poll_complete`
+        // first, so a seek can never move an outstanding operation.
+        if self.pending.is_some() {
+            return Err(std::io::Error::other(
+                "an operation is outstanding; call poll_complete before start_seek",
+            ));
         }
-        Ok(Self {
-            device: info.VolumeSerialNumber,
-            file: u128::from_le_bytes(info.FileId.Identifier),
-        })
+        let position = match position {
+            SeekFrom::Current(by) => {
+                SeekFrom::Current(by.saturating_sub_unsigned(self.read_ahead()))
+            }
+            absolute => absolute,
+        };
+        self.file.with(|mut file| file.seek(position))?;
+        self.unread = std::io::Cursor::default();
+        Ok(())
     }
-}
 
-/// Opens `path` itself — never following a final reparse point — so its
-/// identity can be read from a handle (Windows has no `lstat` identity).
-#[cfg(windows)]
-fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-    std::fs::OpenOptions::new()
-        .access_mode(0)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
-}
-
-/// The identity of the regular file `path` names (not following a symlink),
-/// or an error when it is missing, not a regular file or unreadable.
-#[cfg(unix)]
-fn identity_at_path(path: &Path) -> std::io::Result<Option<FileIdentity>> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path)?;
-    Ok(meta.file_type().is_file().then(|| FileIdentity {
-        device: meta.dev(),
-        file: u128::from(meta.ino()),
-    }))
-}
-
-#[cfg(windows)]
-fn identity_at_path(path: &Path) -> std::io::Result<Option<FileIdentity>> {
-    let at_path = open_no_follow(path)?;
-    if !at_path.metadata()?.file_type().is_file() {
-        return Ok(None);
+    fn poll_complete(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
+        use std::io::Seek as _;
+        std::task::ready!(self.poll_drain(cx))?;
+        let at = self.file.with(|mut file| file.stream_position())?;
+        Poll::Ready(Ok(at.saturating_sub(self.read_ahead())))
     }
-    FileIdentity::of(&at_path).map(Some)
-}
-
-/// Refuses (fails closed) unless `path` — not following a symlink — names
-/// the same regular file as `handle`. A missing path, or one whose identity
-/// cannot be read, is a mismatch too.
-pub(super) fn ensure_path_names_handle(path: &Path, handle: FileIdentity) -> std::io::Result<()> {
-    if identity_at_path(path)? != Some(handle) {
-        return Err(std::io::Error::other(format!(
-            "refusing to promote {path:?}: the path no longer names the snapshot file that was read"
-        )));
-    }
-    Ok(())
 }
 
 impl tokio::io::AsyncRead for SnapshotFile {
@@ -248,14 +217,7 @@ impl tokio::io::AsyncRead for SnapshotFile {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        match &mut self.get_mut().body {
-            SnapshotBody::Serving(file) => Pin::new(file).poll_read(cx, buf),
-            // The install reads the body back through `into_parts`.
-            SnapshotBody::Receiving(_) => Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "a snapshot being received is write-only",
-            ))),
-        }
+        self.get_mut().body.poll_read(cx, buf)
     }
 }
 
@@ -265,50 +227,25 @@ impl tokio::io::AsyncWrite for SnapshotFile {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match &mut self.get_mut().body {
-            SnapshotBody::Serving(file) => Pin::new(file).poll_write(cx, buf),
-            SnapshotBody::Receiving(file) => file.poll_write(cx, buf),
-        }
+        self.get_mut().body.poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match &mut self.get_mut().body {
-            SnapshotBody::Serving(file) => Pin::new(file).poll_flush(cx),
-            SnapshotBody::Receiving(file) => file.poll_drain(cx),
-        }
+        self.get_mut().body.poll_drain(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match &mut self.get_mut().body {
-            SnapshotBody::Serving(file) => Pin::new(file).poll_shutdown(cx),
-            SnapshotBody::Receiving(file) => file.poll_drain(cx),
-        }
+        self.get_mut().body.poll_drain(cx)
     }
 }
 
 impl tokio::io::AsyncSeek for SnapshotFile {
     fn start_seek(self: Pin<&mut Self>, position: std::io::SeekFrom) -> std::io::Result<()> {
-        use std::io::Seek as _;
-        match &mut self.get_mut().body {
-            SnapshotBody::Serving(file) => Pin::new(file).start_seek(position),
-            // As for the tokio file: the caller drains with `poll_complete`
-            // first, so a seek can never move an outstanding write.
-            SnapshotBody::Receiving(file) if file.pending.is_some() => Err(std::io::Error::other(
-                "a write is outstanding; call poll_complete before start_seek",
-            )),
-            SnapshotBody::Receiving(file) => (&*file.file).seek(position).map(drop),
-        }
+        self.get_mut().body.start_seek(position)
     }
 
     fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
-        use std::io::Seek as _;
-        match &mut self.get_mut().body {
-            SnapshotBody::Serving(file) => Pin::new(file).poll_complete(cx),
-            SnapshotBody::Receiving(file) => {
-                std::task::ready!(file.poll_drain(cx))?;
-                Poll::Ready((&*file.file).stream_position())
-            }
-        }
+        self.get_mut().body.poll_complete(cx)
     }
 }
 
@@ -499,7 +436,7 @@ pub(super) fn write_divergence_marker(marker: &Path, d: &Divergence) -> std::io:
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
-        f.sync_all()?;
+        nano_server_storage::durable_fs::sync_file(&f)?;
     }
     std::fs::rename(&tmp, marker)?;
     sync_dir(dir)
@@ -515,134 +452,11 @@ pub(super) fn divergence_marker_staging_path(marker: &Path) -> PathBuf {
 
 /// Fsyncs `dir` so a rename/unlink in it is durable; failures propagate (a
 /// swallowed directory fsync would report a non-durable fence as durable).
-/// The crate's one directory barrier: the Raft log store uses it too (a plain
-/// `File::open` of a directory fails on Windows).
-///
-/// Unix: `fsync` on a directory handle. Windows (#4059): `FlushFileBuffers`
-/// on a writable directory handle opened with `FILE_FLAG_BACKUP_SEMANTICS`,
-/// which flushes the directory's metadata. A successful flush only proves
-/// directory persistence on NTFS (MS-FSA Appendix A), so the filesystem is
-/// checked through the opened handle and any other filesystem (ReFS, FAT,
-/// exFAT, network shares, ...) is refused with an error: the log is never
-/// purged on an unproven publication. Supported: Unix filesystems honouring
-/// directory `fsync`, and NTFS on Windows. Never a silent no-op.
+/// The crate's one directory barrier: the Raft log store uses it too. On
+/// Windows it refuses a filesystem not proven to persist directory entries, so
+/// the log is never purged on an unproven publication (#4059).
 pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if sync_fault::armed(dir) {
-        return Err(std::io::Error::other(format!(
-            "injected directory sync failure for {dir:?}"
-        )));
-    }
-    let handle = open_dir_for_sync(dir)?;
-    #[cfg(windows)]
-    ensure_directory_persisting_fs(&handle, dir)?;
-    handle.sync_all()
-}
-
-/// The filesystem name (e.g. `NTFS`) of the volume `handle` is open on.
-#[cfg(windows)]
-fn filesystem_name(handle: &std::fs::File) -> std::io::Result<String> {
-    use std::os::windows::io::AsRawHandle;
-
-    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
-    let mut fs_name = [0u16; 64];
-    let len = u32::try_from(fs_name.len()).map_err(std::io::Error::other)?;
-    // SAFETY: the handle is open for the call; `fs_name` is a valid buffer of
-    // `len` UTF-16 units and every other out-pointer is null (not requested).
-    let ok = unsafe {
-        GetVolumeInformationByHandleW(
-            handle.as_raw_handle(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            fs_name.as_mut_ptr(),
-            len,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let end = fs_name
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(fs_name.len());
-    Ok(String::from_utf16_lossy(fs_name.get(..end).unwrap_or(&[])))
-}
-
-/// Refuses a directory on a filesystem not known to persist directory
-/// entries on `FlushFileBuffers` (only NTFS is).
-#[cfg(windows)]
-fn ensure_directory_persisting_fs(handle: &std::fs::File, dir: &Path) -> std::io::Result<()> {
-    let fs = filesystem_name(handle).map_err(|e| {
-        std::io::Error::other(format!(
-            "directory sync of {dir:?} unproven: cannot read its filesystem ({e})"
-        ))
-    })?;
-    if !fs.eq_ignore_ascii_case("NTFS") {
-        return Err(std::io::Error::other(format!(
-            "directory sync of {dir:?} unproven: filesystem {fs:?} is not known to persist \
-             directory entries (only NTFS is supported on Windows)"
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(dir)
-}
-
-#[cfg(windows)]
-fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
-}
-
-/// Test-only fault injection for [`sync_dir`] (#4059): a sync of an armed
-/// directory fails, so tests can prove a failed barrier never reports a
-/// successful publication.
-#[cfg(test)]
-pub(super) mod sync_fault {
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-
-    static ARMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-
-    /// Fails every [`super::sync_dir`] of `dir` until the guard drops.
-    pub(in crate::raft) fn arm(dir: &Path) -> Guard {
-        ARMED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(dir.to_path_buf());
-        Guard(dir.to_path_buf())
-    }
-
-    pub(super) fn armed(dir: &Path) -> bool {
-        ARMED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|d| d == dir)
-    }
-
-    pub(in crate::raft) struct Guard(PathBuf);
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            ARMED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|d| d != &self.0);
-        }
-    }
+    nano_server_storage::durable_fs::sync_dir_proven(dir)
 }
 
 /// Makes a (re)created member directory durable: fsyncs `dir` itself and
@@ -669,12 +483,12 @@ pub(super) fn persist_divergence_fence(marker: &Path, d: &Divergence) -> std::io
         return Ok(());
     };
     let fallback = (|| {
-        std::fs::OpenOptions::new()
+        let marker_file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(marker)?
-            .sync_all()?;
+            .open(marker)?;
+        nano_server_storage::durable_fs::sync_file(&marker_file)?;
         sync_dir(marker_parent(marker)?)
     })();
     match fallback {
@@ -851,7 +665,7 @@ pub(super) fn write_snapshot_ptr(dir: &Path, stored: &StoredSnapshot) -> std::io
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
-        f.sync_all()?;
+        nano_server_storage::durable_fs::sync_file(&f)?;
     }
     std::fs::rename(&tmp, snapshot_ptr_path(dir))?;
     // fsync the directory so the rename is durable. Failures propagate: the
@@ -1081,6 +895,41 @@ pub fn durable_log_has_purge_hole(log_dir: &Path) -> bool {
     last_purged
         .map(|p| p.index >= needed_first)
         .unwrap_or(false)
+}
+
+/// The last log id the member directory `log_dir` holds on disk, in its log or
+/// its published snapshot (#4684); `None` when it holds nothing. Read before
+/// the member is hosted, so a node can tell its peers what it has.
+pub fn durable_log_tip(log_dir: &Path) -> std::io::Result<Option<LogId<NodeId>>> {
+    if !log_dir.try_exists()? {
+        return Ok(None);
+    }
+    let snapshot = read_snapshot_ptr(&snapshot_dir_of(log_dir)).and_then(|s| s.meta.last_log_id);
+    let log = crate::raft_logstore::RaftLogStore::open(log_dir)?.last_log_id();
+    Ok(snapshot.max(log))
+}
+
+/// Whether the member directory `log_dir` proves that a hand-off moved the
+/// vote to `me` (#4684): its newest membership, in the log or the published
+/// snapshot, names `me` as the only voter. A leader appends that membership
+/// only once the joint one before it committed, and nothing commits without
+/// `me` from there on. A learner's or a joint membership proves nothing.
+pub fn durable_sole_voter(log_dir: &Path, me: NodeId) -> std::io::Result<bool> {
+    if !log_dir.try_exists()? {
+        return Ok(false);
+    }
+    let sole = |m: &StoredMembership<NodeId, BasicNode>| {
+        let configs = m.membership().get_joint_config();
+        configs.len() == 1 && configs.iter().all(|c| c.len() == 1 && c.contains(&me))
+    };
+    // An installed snapshot may be newer than the membership the log retains.
+    let log = crate::raft_logstore::RaftLogStore::open(log_dir)?.last_membership()?;
+    let snapshot = read_snapshot_ptr(&snapshot_dir_of(log_dir)).map(|s| s.meta.last_membership);
+    Ok(match (log, snapshot) {
+        (Some(l), Some(s)) => sole(if l.log_id() >= s.log_id() { &l } else { &s }),
+        (Some(m), None) | (None, Some(m)) => sole(&m),
+        (None, None) => false,
+    })
 }
 
 /// The replication state journaled in each [`Event::RaftEntryApplied`] record

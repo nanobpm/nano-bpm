@@ -158,6 +158,9 @@ impl ServerImpl {
     /// The BPMN process id of instance `instance_key`: from the local read
     /// model, else from the peer that holds it. `Ok(None)` = no such
     /// instance; `Err` = the owning peer could not answer (not a denial).
+    /// Only the owner is asked, never a survivor (#4706 review): the reads this
+    /// authorizes serve projected rows only the owner has, so passing it from
+    /// a replica would turn an outage into an empty `200`.
     async fn instance_process_id(&self, instance_key: u64) -> Result<Option<String>, String> {
         if let Some(i) = self.store.process_instance(instance_key) {
             return Ok(Some(i.process_id));

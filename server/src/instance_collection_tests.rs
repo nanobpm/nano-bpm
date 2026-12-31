@@ -260,7 +260,7 @@ async fn collection_rejects_an_older_peer() {
 /// closed instead of returning a partial answer.
 #[tokio::test]
 async fn collection_fails_closed() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -269,7 +269,7 @@ async fn collection_fails_closed() {
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -492,7 +492,7 @@ async fn statistics_metadata_is_cluster_wide() {
         );
         let body: models::IncidentProcessInstanceStatisticsByDefinitionQuery =
             serde_json::from_value(serde_json::json!({
-                "filter": {"errorHashCode": java_string_hash(&incident_message)}
+                "filter": {"errorHashCode": crate::rest::java_string_hash(&incident_message)}
             }))
             .expect("valid query");
         let apis::incident::GetProcessInstanceStatisticsByDefinitionResponse::Status200_TheProcessInstanceIncidentStatisticsGroupedByProcessDefinitionAreSuccessfullyReturned(r) = gateway

@@ -30,9 +30,10 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::promoted_lineage::{
-    member_dir, raft_dir, remove_dir_if_present, sync_dir, sync_dir_if_present, write_atomic,
-};
+use nano_server_storage::handover::crash_point;
+use nano_server_storage::marker_files::{WriteStage, write_atomic_with};
+
+use crate::promoted_lineage::{member_dir, raft_dir, sync_dir, sync_dir_if_present, write_atomic};
 
 /// File name of the adoption record under `<data_dir>/raft`.
 const RECORD_FILE: &str = "adopted-lineage.json";
@@ -80,6 +81,12 @@ impl AdoptedPartition {
     pub(crate) fn offered_handoff_epoch(&self) -> u64 {
         self.handoff_offered
             .unwrap_or_else(|| self.epoch.saturating_add(1))
+    }
+
+    /// The epoch the incumbent of a reserved hand-off leads: the one before
+    /// its offer. A renewed offer moves it past the adopted `epoch`.
+    pub(crate) fn incumbent_epoch(&self) -> u64 {
+        self.offered_handoff_epoch().saturating_sub(1)
     }
 }
 
@@ -148,6 +155,30 @@ pub(crate) fn record_adoption(
     epoch: u64,
     leader: u64,
 ) -> std::io::Result<()> {
+    write_adoption(root, me, p, epoch, leader, false)
+}
+
+/// Like [`record_adoption`], for the live leader the lineage gate selected
+/// (#4684): the recorded lineage is gone, so its entry, reserved or not, is
+/// replaced even when it names a newer epoch.
+pub(crate) fn record_live_leader(
+    root: &Path,
+    me: u64,
+    p: u64,
+    epoch: u64,
+    leader: u64,
+) -> std::io::Result<()> {
+    write_adoption(root, me, p, epoch, leader, true)
+}
+
+fn write_adoption(
+    root: &Path,
+    me: u64,
+    p: u64,
+    epoch: u64,
+    leader: u64,
+    replace: bool,
+) -> std::io::Result<()> {
     let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut record = read_record(root)
         .map_err(std::io::Error::other)?
@@ -178,7 +209,7 @@ pub(crate) fn record_adoption(
         // member directory may already hold the transferred lineage, and the
         // reservation is what keeps boot from discarding it and replacements
         // from accepting proposals before the durable retirement.
-        Some(e) if (e.epoch, e.leader) == (epoch, leader) => {
+        Some(e) if !replace && (e.epoch, e.leader) == (epoch, leader) => {
             *e = AdoptedPartition {
                 handoff_reserved: e.handoff_reserved,
                 handoff_preparing: e.handoff_preparing,
@@ -189,7 +220,7 @@ pub(crate) fn record_adoption(
         // Never regress (#4246 review): a stale or tie-losing announcement
         // (e.g. one that beat boot recovery to an empty in-memory register)
         // must not replace a newer durable adoption.
-        Some(e) if !crate::fence::wins(e.epoch, e.leader, epoch, leader) => {
+        Some(e) if !replace && !crate::fence::wins(e.epoch, e.leader, epoch, leader) => {
             return Err(std::io::Error::other(format!(
                 "partition {p}: refusing to replace the recorded adoption of node {}'s \
                  lineage (epoch {}) with the older or tie-losing node {leader} (epoch {epoch})",
@@ -207,12 +238,18 @@ pub(crate) fn record_adoption(
     // The `raft` entry itself must survive power loss with the record.
     sync_dir(root)?;
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
-    write_atomic(&record_path(root), &bytes)
+    write_atomic_with(&record_path(root), &bytes, |stage| {
+        crash_point(match stage {
+            WriteStage::Staged => "adoption-record-staged",
+            WriteStage::Renamed => "adoption-record-renamed",
+        })
+    })
 }
 
-/// Removes `p`'s old voting log and makes the removal durable.
+/// Removes `p`'s old voting log and makes the removal durable. A copy marked
+/// to be kept (#4684) is moved aside instead.
 pub(crate) fn discard_voting_log(root: &Path, p: u64) -> std::io::Result<()> {
-    remove_dir_if_present(&member_dir(root, p))?;
+    crate::self_promotion::discard_or_keep(&member_dir(root, p))?;
     sync_dir(&raft_dir(root))
 }
 

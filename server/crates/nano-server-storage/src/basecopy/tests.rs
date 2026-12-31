@@ -5,8 +5,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use nanobpmn_engine_core::{Command, Event, ProcessBuilder, ProcessDefinition};
+use nanobpmn_engine_core::{Command, Event, ProcessBuilder, ProcessDefinition, Value};
 use nanobpmn_read_model::ReadStore;
+use nanobpmn_read_model::history::Scope;
+use nanobpmn_read_model::history::copy::digest_files;
+use nanobpmn_read_model::history::split::{LogRange, RetentionLimits, RetentionMode, SplitConfig};
 
 use super::*;
 use crate::journal::Journal;
@@ -47,10 +50,16 @@ pub(crate) struct Node {
 
 impl Node {
     pub(crate) fn loaded(tag: &str, unexported: usize) -> Self {
+        Self::loaded_with(tag, unexported, |path| {
+            ReadStore::open(Some(path)).expect("read model")
+        })
+    }
+
+    fn loaded_with(tag: &str, unexported: usize, open: impl Fn(&Path) -> ReadStore) -> Self {
         let dir = temp_dir(tag);
         let (journal, recovery) = Journal::open_segmented(&dir).expect("open segmented");
         let shared = Arc::clone(&recovery.shared);
-        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).expect("read model");
+        let store = open(&dir.join("read-model.sqlite"));
         let mut node = Node {
             dir,
             journal,
@@ -783,6 +792,33 @@ fn a_wal_past_the_budget_aborts_the_copy() {
     ));
 }
 
+/// #4537: the budget is for what a WAL grows while the copy pins it. SQLite
+/// keeps a WAL file at its largest size, so an old burst must not refuse
+/// every later copy.
+#[test]
+fn a_wal_that_was_large_before_the_copy_does_not_abort_it() {
+    let node = Node::loaded("wal-old", 0);
+    let spill = node.dir.join("var-spill.sqlite");
+    let writer = Connection::open(&spill).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v BLOB);")
+        .unwrap();
+    for _ in 0..64 {
+        writer
+            .execute("INSERT INTO t VALUES (zeroblob(16384))", [])
+            .unwrap();
+    }
+    let dest = temp_dir("wal-old-dest");
+    let sources = BaseCopySources {
+        sqlite: vec![("var-spill.sqlite".into(), spill.clone())],
+        wal_budget_bytes: 256 * 1024,
+        ..node.sources()
+    };
+    assert!(fs::metadata(wal_path(&spill)).unwrap().len() > sources.wal_budget_bytes);
+    node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    verify_base_copy(&dest).unwrap();
+}
+
 /// ADR 0074 (a), (d): the history archive is copied as it stood at the
 /// barrier: bytes appended after it are not in the copy.
 #[test]
@@ -1422,7 +1458,11 @@ thread_local! {
     static CRASH_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Persisted steps passed since [`crash_at`].
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Called at every persisted step, before a crash there.
+    static ON_STEP: std::cell::RefCell<Option<StepHook>> = const { std::cell::RefCell::new(None) };
 }
+
+type StepHook = Box<dyn FnMut(&'static str)>;
 
 /// Arms (or with `None` disarms) the crash at the n-th persisted step.
 pub(super) fn crash_at(n: Option<usize>) {
@@ -1431,6 +1471,11 @@ pub(super) fn crash_at(n: Option<usize>) {
 }
 
 pub(super) fn persisted_step(step: &'static str) -> io::Result<()> {
+    ON_STEP.with(|h| {
+        if let Some(hook) = h.borrow_mut().as_mut() {
+            hook(step);
+        }
+    });
     let n = STEPS.with(|s| {
         let n = s.get();
         s.set(n + 1);
@@ -1548,6 +1593,65 @@ fn a_removal_cut_off_anywhere_leaves_a_removable_copy() {
         node.copy_with(&dir, &sources, &|_| {}).unwrap();
     }
     assert!(steps > 5, "the removal has {steps} steps");
+}
+
+/// A removal holds no handle of its marker at any step: on Windows a deleted
+/// file can keep its name until its last handle closes, and the directory
+/// could then not go. Unix is where a test can list the open handles.
+#[cfg(unix)]
+#[test]
+fn a_removal_keeps_no_handle_of_its_marker() {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Mutex;
+
+    let dir = temp_dir("remove-handle");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(MANIFEST_NAME), b"{}").unwrap();
+    // A second name keeps the inode number from being reused.
+    let marker = dir.join(IN_PROGRESS_NAME);
+    let kept = temp_dir("remove-handle-kept");
+    fs::write(&marker, b"").unwrap();
+    fs::hard_link(&marker, &kept).unwrap();
+    let id = fs::metadata(&kept).map(|m| (m.dev(), m.ino())).unwrap();
+    let is_open = move || {
+        let fds: Vec<i32> = fs::read_dir("/dev/fd")
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().to_str()?.parse().ok())
+            .collect();
+        fds.into_iter().any(|fd| {
+            // SAFETY: `fstat` only writes to `stat`, and is read only if it
+            // succeeded; a descriptor closed meanwhile is an error.
+            let stat = unsafe {
+                let mut stat = std::mem::zeroed::<libc::stat>();
+                (libc::fstat(fd, &mut stat) == 0).then_some(stat)
+            };
+            #[allow(clippy::unnecessary_cast, reason = "the types differ per platform")]
+            stat.is_some_and(|s| (s.st_dev as u64, s.st_ino as u64) == id)
+        })
+    };
+    let held = fs::File::open(&marker).unwrap();
+    assert!(is_open(), "the check sees an open handle");
+    drop(held);
+
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let seen = steps.clone();
+    let hook: StepHook = Box::new(move |step| seen.lock().unwrap().push((step, is_open())));
+    ON_STEP.with(|h| *h.borrow_mut() = Some(hook));
+    let out = remove_base_copy(&dir);
+    ON_STEP.with(|h| *h.borrow_mut() = None);
+    out.unwrap();
+    assert!(!dir.exists());
+    fs::remove_file(&kept).unwrap();
+    assert_eq!(
+        *steps.lock().unwrap(),
+        [
+            ("stale copy marked", false),
+            ("stale entry removed", false),
+            ("stale copy emptied", false),
+            ("stale copy unmarked", false),
+        ],
+        "(step, marker still open)"
+    );
 }
 
 /// A removal never writes or deletes through a link: a linked directory (its
@@ -2149,4 +2253,315 @@ fn the_copy_holds_the_documents_settled_at_its_position() {
     let refused = documents(std::sync::Arc::new(|_| Err(io::Error::other("ended"))));
     let dest = temp_dir("documents-refused");
     assert!(node.copy_with(&dest, &refused, &|_| {}).is_err());
+}
+
+fn open_split(path: &Path, end: u64) -> ReadStore {
+    open_split_shard(path, 0, end)
+}
+
+pub(super) fn open_split_shard(path: &Path, partition: u64, end: u64) -> ReadStore {
+    let config = SplitConfig {
+        partition,
+        segment_instances: 2,
+        batch_units: 2,
+        ..SplitConfig::default()
+    };
+    let log = LogRange { floor: 0, end };
+    ReadStore::open_split(path, config, log, 0, Box::new(|| None)).expect("split read model")
+}
+
+/// ADR 0075 (L3): a copy taken while instances move, and change after they
+/// moved, holds each of them once and as they were at the barrier; the files
+/// of the history are listed and verified like every other store.
+#[test]
+fn the_copy_of_a_split_read_model_fits_together_while_instances_move() {
+    let mut node = Node::loaded_with("split", 0, |path| open_split(path, 0));
+    let keys: Vec<u64> = node
+        .store
+        .split_view(Scope::All)
+        .unwrap()
+        .instances()
+        .unwrap()
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    let total = keys.len();
+    assert_eq!(total, 40);
+    for key in &keys[..9] {
+        node.apply(Command::cancel_instance(*key));
+    }
+    node.export_up_to(node.events.len());
+    // Some have moved when the copy starts; the rest move while it runs.
+    for _ in 0..2 {
+        assert_eq!(node.store.move_completed().unwrap().moved, 2);
+    }
+    assert_eq!(unclassified(&node.dir).unwrap(), Vec::<String>::new());
+    let places = |store: &ReadStore| {
+        let mut list = store.split_view(Scope::All).unwrap().instances().unwrap();
+        list.sort_by_key(|(key, _)| *key);
+        list
+    };
+    let at_barrier = places(&node.store);
+
+    let dest = temp_dir("split-dest");
+    let manifest = node
+        .copy_with(&dest, &node.sources(), &|stage| {
+            if stage == CopyStage::Copying {
+                while node.store.move_completed().unwrap().moved > 0 {}
+            }
+        })
+        .unwrap();
+    assert_ne!(places(&node.store), at_barrier, "the source moved on");
+    let names: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    for name in [
+        "read-model.history.ledger.sqlite",
+        "read-model.history.1.sqlite",
+    ] {
+        assert!(names.contains(&name), "{name} is not in {names:?}");
+    }
+    verify_base_copy(&dest).unwrap();
+
+    let copied = open_split(&dest.join("read-model.sqlite"), manifest.base_position);
+    assert_eq!(places(&copied), at_barrier);
+    while copied.move_completed().unwrap().moved > 0 {}
+    assert_eq!(places(&copied).len(), total);
+    drop(copied);
+
+    // A copy whose history file is missing or changed is refused.
+    let dest = temp_dir("split-tampered");
+    node.copy(&dest).unwrap();
+    let segment = dest.join("read-model.history.1.sqlite");
+    fs::write(&segment, b"tampered").unwrap();
+    assert!(verify_base_copy(&dest).is_err());
+    fs::remove_file(&segment).unwrap();
+    assert!(verify_base_copy(&dest).is_err());
+}
+
+/// #4899: a power loss while a split read model is copied leaves a copy that
+/// is refused, or a whole one. Without the sync of a history file or of the
+/// names in the copy, one of the disks is neither.
+#[cfg(unix)]
+#[test]
+fn a_power_loss_while_a_split_read_model_is_copied_leaves_no_partial_copy() {
+    use crate::powerloss::{Loss, Recorder};
+    let mut node = Node::loaded_with("split-loss", 0, |path| open_split(path, 0));
+    let instances = |store: &ReadStore| {
+        let mut list = store.split_view(Scope::All).unwrap().instances().unwrap();
+        list.sort_by_key(|(key, _)| *key);
+        list
+    };
+    let keys: Vec<u64> = instances(&node.store).into_iter().map(|(k, _)| k).collect();
+    for key in &keys[..5] {
+        node.apply(Command::cancel_instance(*key));
+    }
+    node.export_up_to(node.events.len());
+    while node.store.move_completed().unwrap().moved > 0 {}
+    let want = instances(&node.store);
+
+    let restored = temp_dir("split-loss-restored");
+    let check = |ignored: Option<fn(&str) -> bool>| -> Result<(), String> {
+        let dest = temp_dir("split-loss-dest");
+        fs::create_dir_all(&dest).unwrap();
+        let recorder = Recorder::start_with_stores(&dest);
+        if let Some(ignored) = ignored {
+            recorder.ignore_syncs(ignored);
+        }
+        let position = node.copy(&dest).unwrap().base_position;
+        let images = recorder.take_images();
+        drop(recorder);
+        let last = images.iter().rposition(|i| i.loss == Loss::Everything);
+        let (mut refused, mut whole) = (0, 0);
+        for (n, image) in images.iter().enumerate() {
+            image.restore(&restored);
+            let at = format!(
+                "image {n}, {:?} lost, left {:?}",
+                image.loss,
+                image.files.keys()
+            );
+            if image.files.is_empty() {
+                continue;
+            }
+            // What the server asks before it opens a store.
+            match startup_check(&restored, None) {
+                Err(e) if Some(n) == last => return Err(format!("finished, but {e}: {at}")),
+                Err(_) => {
+                    assert!(verify_base_copy(&restored).is_err(), "{at}");
+                    refused += 1;
+                }
+                Ok(()) => {
+                    if !image.files.contains_key(MANIFEST_NAME) {
+                        return Err(format!("a partial copy is started: {at}"));
+                    }
+                    let copied = open_split(&restored.join(READ_MODEL_NAME), position);
+                    if instances(&copied) != want {
+                        return Err(format!("the copy differs: {at}"));
+                    }
+                    whole += 1;
+                }
+            }
+        }
+        assert!(refused > 0 && whole > 0, "{refused} refused, {whole} whole");
+        Ok(())
+    };
+    check(None).unwrap();
+    let without_a_file = check(Some(|p| p.contains(".history.")));
+    println!("{}", without_a_file.expect_err("a history file"));
+    let without_the_names = check(Some(str::is_empty));
+    println!("{}", without_the_names.expect_err("the names in the copy"));
+}
+
+/// A node with a split read model whose `keys` completed: 20 of 40, 12 moved.
+fn split_node(tag: &str) -> (Node, Vec<u64>) {
+    let mut node = Node::loaded_with(tag, 0, |path| open_split(path, 0));
+    let keys: Vec<u64> = shown(&node.store).into_iter().take(20).collect();
+    for key in &keys {
+        node.apply(Command::cancel_instance(*key));
+    }
+    node.export_up_to(node.events.len());
+    for _ in 0..6 {
+        assert_eq!(node.store.move_completed().unwrap().moved, 2);
+    }
+    (node, keys)
+}
+
+fn shown(store: &ReadStore) -> Vec<u64> {
+    let view = store.split_view(Scope::All).unwrap();
+    let mut keys: Vec<u64> = view.instances().unwrap().iter().map(|i| i.0).collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn digest(path: &Path) -> nanobpmn_read_model::digest::HistoryDigest {
+    let conn = Connection::open(path).unwrap();
+    let schema = nanobpmn_read_model::digest::schema_info(&conn).unwrap();
+    let plan = nanobpmn_read_model::digest::DigestPlan::full(&schema);
+    digest_files(path, &plan).unwrap()
+}
+
+/// Copies `node` while `meanwhile` runs, after the hot store was copied and
+/// before the history files are, and checks that the copy is the state at the
+/// barrier.
+fn copy_split_during(node: &Node, tag: &str, meanwhile: impl Fn(&ReadStore)) -> PathBuf {
+    let source = node.dir.join("read-model.sqlite");
+    let before = (shown(&node.store), digest(&source));
+    let dest = temp_dir(tag);
+    let manifest = node
+        .copy_with(&dest, &node.sources(), &|stage| {
+            if stage == CopyStage::Copying {
+                meanwhile(&node.store);
+            }
+        })
+        .unwrap();
+    verify_base_copy(&dest).unwrap();
+    let copy = dest.join("read-model.sqlite");
+    assert_ne!(digest(&source), before.1, "the source did not change");
+    assert_eq!(digest(&copy), before.1);
+    let copied = open_split(&copy, manifest.base_position);
+    assert_eq!(shown(&copied), before.0);
+    drop(copied);
+    dest
+}
+
+/// ADR 0075 (L3): late changes, deletions, retention and new files during the
+/// copy. The files are pinned with the hot store, so none of it reaches the
+/// copy, not even in a file that is copied after it.
+#[test]
+fn every_writer_of_a_split_read_model_may_run_during_the_copy() {
+    let (node, keys) = split_node("split-writers");
+    let segments = || {
+        let names = fs::read_dir(&node.dir).unwrap();
+        names
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("read-model.history.") && n.ends_with(".sqlite"))
+            .collect::<BTreeSet<_>>()
+    };
+    let before = segments();
+    copy_split_during(&node, "split-writers-dest", |store| {
+        let late = Event::VariablesUpdated {
+            instance_key: keys[0],
+            variables: std::collections::BTreeMap::from([("late".to_string(), Value::Int(1))]),
+        };
+        let deletion = Event::ProcessInstanceHistoryDeleted {
+            instance_key: keys[2],
+        };
+        store.export(&[&late, &deletion]).unwrap();
+        while store.move_completed().unwrap().moved > 0 {}
+        store.set_split_limits(RetentionLimits {
+            mode: RetentionMode::Off,
+            max_bytes: 0,
+            max_instances: 6,
+        });
+        assert!(store.enforce_retention(None).unwrap().segments > 0);
+    });
+    let after = segments();
+    assert!(before.difference(&after).next().is_some(), "none dropped");
+    assert!(after.difference(&before).next().is_some(), "none created");
+}
+
+/// A wipe and the retraction of lost events during the copy leave it alone. A
+/// copy that starts before the rebuild ended is refused.
+#[test]
+fn a_wipe_and_a_retraction_during_the_copy_do_not_reach_it() {
+    let (node, keys) = split_node("split-wipe");
+    // The log loses the last cancellations.
+    let end = node.events.len() - 30;
+    let log: Vec<&Event> = node.events[..end].iter().collect();
+    let begin = |store: &ReadStore| {
+        store.set_split_log_range(LogRange {
+            floor: 0,
+            end: end as u64,
+        });
+        store.reset().unwrap();
+        store.begin_split_rebuild().unwrap();
+    };
+    copy_split_during(&node, "split-wipe-dest", |store| {
+        begin(store);
+        store.export(&log).unwrap();
+        store.finish_split_rebuild().unwrap();
+        while store.move_completed().unwrap().moved > 0 {}
+    });
+    assert_eq!(shown(&node.store).len(), 40);
+    let moved = node.store.split_view(Scope::Instance(keys[19])).unwrap();
+    assert!(
+        moved
+            .instances()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| *k == keys[19]),
+        "the withdrawn completion hid its instance"
+    );
+
+    begin(&node.store);
+    let dest = temp_dir("split-wipe-refused");
+    let refused = node.copy(&dest).unwrap_err().to_string();
+    assert!(refused.contains("rebuil"), "{refused}");
+    assert!(verify_base_copy(&dest).is_err());
+}
+
+/// Retention deletes what is left of the terminal archive during the copy.
+#[test]
+fn the_incomplete_records_expire_during_the_copy_and_stay_in_it() {
+    let (mut node, _) = split_node("split-incomplete");
+    let path = node.dir.join("read-model.sqlite");
+    let records = |dir: &Path| dir.join("read-model.incomplete.sqlite");
+    let conn = Connection::open(records(&node.dir)).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE process_instances (key INTEGER); \
+         INSERT INTO process_instances VALUES (8), (9);",
+    )
+    .unwrap();
+    drop(conn);
+    node.store = ReadStore::open(None).unwrap();
+    node.store = open_split(&path, node.events.len() as u64);
+    assert_eq!(node.store.incomplete_records().unwrap().0, 2);
+    let dest = copy_split_during(&node, "split-incomplete-dest", |store| {
+        store.set_split_limits(RetentionLimits {
+            mode: RetentionMode::Drop,
+            max_bytes: 0,
+            max_instances: 0,
+        });
+        assert_eq!(store.enforce_retention(None).unwrap().incomplete, 2);
+    });
+    assert!(!records(&node.dir).exists());
+    assert_eq!(dump_tables(&records(&dest))[0].1.len(), 2);
 }

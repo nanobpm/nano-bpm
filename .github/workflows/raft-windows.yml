@@ -1,9 +1,23 @@
-# Native Windows evidence for the Raft snapshot install path (#4059).
+# Native Windows evidence for the Raft snapshot install path (#4059) and the
+# journal checkpoint promotion and recovery it shares its barrier with (#4610),
+# and for the directory swap and log closing of a leader-durable promotion
+# (#4828): NTFS refuses to move a directory while a file in it is open.
 #
 # `cargo xwin clippy` (ci.yml) only type-checks the Windows code: it cannot show
 # that NTFS accepts FlushFileBuffers on a directory handle, that FILE_ID_INFO
 # identity works, or that an installed snapshot is read back after a restart.
-# This job runs exactly those tests on a real NTFS volume, and nothing else.
+# The first job runs exactly those tests on a real NTFS volume. It also runs the
+# tests of the layout group's store (#4840), whose votes need the same proven
+# directory sync. And it runs the bounded command admission tests (#4781), which
+# race deadline timers against the engine actor and the Raft batcher: thread
+# wake-ups and timer resolution differ on Windows.
+#
+# The history jobs run every test of the read model's history files (#4593,
+# #4873), including those that interrupt a hand-off, retention, a rebuild or a
+# retraction (#4899), and the real server on them: it is killed, restarted, and
+# loses its read model. Those files are renamed and deleted while SQLite uses them, NTFS
+# flushes a file only through a handle that may write, and it refuses to delete
+# a file that is open.
 #
 # NOT a required gate (see `optionalChecks` in AGENTS.md). No retries.
 
@@ -17,6 +31,21 @@ on:
     paths:
       - '.github/workflows/raft-windows.yml'
       - 'server/crates/nano-server-raft/**'
+      - 'server/crates/nano-server-runtime/src/command_admission.rs'
+      - 'server/crates/nano-server-runtime/src/deepthi.rs'
+      - 'read-model/src/store/history/**'
+      - 'read-model/src/dir_sync.rs'
+      - 'server/src/split_history_tasks.rs'
+      - 'server/tests/history_split_e2e.rs'
+      - 'server/tests/server_guard/**'
+      - 'server/tests/support/ports.rs'
+      - 'server/crates/nano-server-storage/src/basecopy_transfer.rs'
+      - 'server/crates/nano-server-storage/src/durable_fs.rs'
+      - 'server/crates/nano-server-storage/src/marker_files.rs'
+      - 'server/crates/nano-server-storage/src/seglog.rs'
+      - 'server/crates/nano-server-storage/src/snapstream.rs'
+  # The jobs skip drafts: this gives a draft PR its Windows evidence (#4781).
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -55,12 +84,177 @@ jobs:
             snapshot_captures_compact_state_and_installs_into_a_fresh_replica
             an_installed_snapshot_is_read_back_after_a_restart
             durable_log_survives_restart_and_replays
+            promotion_crash::a_promotion_killed_at_any_stage_restarts_on_one_copy
+            promotion_crash::a_retired_member_with_late_owners_leaves_a_movable_directory
+          PROMOTION_TESTS: >-
+            self_promotion::tests::a_begin_stopped_anywhere_leaves_the_old_copy
+            self_promotion::tests::an_owner_stopped_anywhere_in_begin_still_has_the_old_copy
+            self_promotion::tests::a_commit_stopped_anywhere_leaves_the_old_or_the_new_copy
+            self_promotion::tests::a_copy_being_set_aside_survives_a_stop_anywhere
+            self_promotion::tests::a_marked_copy_survives_a_discard_stopped_anywhere
+            self_promotion::tests::marking_a_copy_stopped_anywhere_leaves_it_in_place
+            self_promotion::tests::a_discard_stopped_anywhere_is_finished_by_the_next
+            raft_logstore::tests::a_closed_store_flushes_once_and_never_writes_to_a_successor
+            raft_logstore::tests::a_closed_store_drains_its_reads_and_opens_no_file_again
+            raft_logstore::tests::closing_a_dropped_store_keeps_its_last_flush
+          STORAGE_TESTS: >-
+            snapstream::tests::sync_dir_of_maps_bare_filename_to_current_dir
+            snapstream::tests::swapped_staging_path_is_not_promoted
+            snapstream::tests::failed_dir_barrier_keeps_the_promoted_file
+            snapstream::tests::a_durable_checkpoint_survives_every_barrier_failure_sequence
+            seglog::tests::recovery_falls_back_to_the_older_single_checkpoint
+            seglog::tests::recovery_falls_back_to_the_preserved_multi_checkpoint_unless_the_floor_forbids_it
+            seglog::tests::repeated_dir_sync_failures_do_not_accumulate_checkpoints
+            seglog::tests::an_overwrite_then_an_advance_keep_at_most_two_checkpoints
+            seglog::tests::recover_reports_the_os_cause_for_an_unreadable_snapshot
+            seglog::tests::load_multi_snapshot_reports_the_os_cause_for_an_unreadable_file
+            seglog::tests::a_failed_checkpoint_read_is_reported_and_changes_nothing
+            seglog::tests::a_failed_boundary_read_is_reported
+            seglog::tests::a_hole_in_the_shared_journal_is_never_skipped
+            snapstream::tests::an_unidentifiable_staging_file_is_removed_before_it_has_a_body
+            marker_files::tests::a_member_directory_needs_a_proven_directory_sync
+            marker_files::tests::the_directory_barrier_is_never_skipped
         run: |
           set -euo pipefail
-          read -ra names <<<"$TESTS"
-          # nano-server-raft needs no generated code: stub it (no Java / uv).
+          read -ra raft <<<"$TESTS"
+          read -ra promotion <<<"$PROMOTION_TESTS"
+          read -ra storage <<<"$STORAGE_TESTS"
+          # Neither crate needs generated code: stub it (no Java / uv).
+          run() {
+            local pkg=$1 log="$RUNNER_TEMP/$1.log"
+            shift
+            scripts/with-codegen-stubs.sh cargo test --manifest-path server/Cargo.toml \
+              -p "$pkg" --lib -- --exact "$@" 2>&1 | tee "$log"
+            # A renamed test matches nothing and libtest still exits 0: count them.
+            grep -qF "test result: ok. $# passed; 0 failed" "$log" ||
+              { echo "::error::expected exactly $# $pkg tests to run and pass"; exit 1; }
+          }
+          run nano-server-storage "${storage[@]}"
+          run nano-server-raft "${raft[@]/#/raft::tests::}" "${promotion[@]}"
+
+      - name: Run the layout store tests on NTFS
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          # The whole module, so that a new test needs no entry here.
           scripts/with-codegen-stubs.sh cargo test --manifest-path server/Cargo.toml \
-            -p nano-server-raft --lib -- --exact "${names[@]/#/raft::tests::}" 2>&1 | tee "$RUNNER_TEMP/raft.log"
-          # A renamed test matches nothing and libtest still exits 0: count them.
-          grep -qF "test result: ok. ${#names[@]} passed; 0 failed" "$RUNNER_TEMP/raft.log" ||
-            { echo "::error::expected exactly ${#names[@]} tests to run and pass"; exit 1; }
+            -p nano-server-raft --lib -- layout_group::store::tests:: 2>&1 |
+            tee "$RUNNER_TEMP/layout-store.log"
+          grep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed" "$RUNNER_TEMP/layout-store.log" ||
+            { echo "::error::no layout store test ran"; exit 1; }
+
+      - name: Run the command admission tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          # Whole modules, so that a new test needs no entry here.
+          # tests/withdrawn_payload.rs is not among them: it needs jemalloc
+          # statistics, which MSVC builds do not have.
+          run() {
+            local pkg=$1 module log
+            shift
+            for module in "$@"; do
+              log="$RUNNER_TEMP/admission.log"
+              scripts/with-codegen-stubs.sh cargo test --manifest-path server/Cargo.toml \
+                -p "$pkg" --lib -- "$module" 2>&1 | tee "$log"
+              grep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed" "$log" ||
+                { echo "::error::no $pkg test of $module ran"; exit 1; }
+            done
+          }
+          run nano-server-runtime command_admission::tests:: deepthi::tests::
+          run nano-server-raft raft::tests::bounded_admission::
+
+  history-windows-codegen:
+    # As in publish-c8ctl-binaries.yml: the Windows runner has no reliable
+    # toolchain for the codegen.
+    name: REST codegen for the native Windows history tests
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rest-codegen
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate the console API and check the server's inputs
+        run: |
+          set -euo pipefail
+          ./scripts/generate-console.sh
+          for f in server/src/stub_impls.rs server/src/response_contract_schema.json; do
+            test -f "$f" || { echo "::error::the codegen did not produce $f"; exit 1; }
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: history-windows-generated
+          include-hidden-files: true
+          retention-days: 1
+          path: |
+            generated/
+            generated-console/
+            server/src/stub_impls.rs
+            server/src/response_contract_schema.json
+
+  history-windows:
+    name: split history files (native Windows)
+    needs: history-windows-codegen
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: history-windows-generated
+          path: .
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+
+      - name: Run all history file tests on NTFS
+        shell: bash
+        run: |
+          set -euo pipefail
+          # All but one: `a_file_is_synced_through_a_handle_that_may_write`
+          # needs a Unix file mode (see there). The count comes from the source,
+          # so no other test can be left out on Windows unnoticed.
+          # Read every directory level: tests also live in `history/tests/`.
+          all=$(grep -rhE --include='*.rs' '^ *#\[test\]' read-model/src/store/history | wc -l)
+          cargo test --manifest-path read-model/Cargo.toml --lib -- \
+            store::history:: 2>&1 | tee "$RUNNER_TEMP/history.log"
+          grep -qF "test result: ok. $((all - 1)) passed; 0 failed; 0 ignored" "$RUNNER_TEMP/history.log" ||
+            { echo "::error::expected exactly $((all - 1)) tests to run and pass"; exit 1; }
+
+      - name: Kill, restart and rebuild the real server on NTFS
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The server guard's own unit tests are compiled into the harness too.
+          # Those marked `#[cfg(unix)]` do not exist on Windows.
+          all=$(awk '/^#\[test\]/ && prev !~ /^#\[cfg\(unix\)\]/ { n++ } { prev = $0 } END { print n + 0 }' \
+            server/tests/history_split_e2e.rs server/tests/server_guard/mod.rs)
+          cargo test --manifest-path server/Cargo.toml -p nanobpm-gateway-rest-server \
+            --test history_split_e2e 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+          grep -qF "test result: ok. $all passed; 0 failed; 0 ignored" "$RUNNER_TEMP/e2e.log" ||
+            { echo "::error::expected exactly $all tests to run and pass"; exit 1; }

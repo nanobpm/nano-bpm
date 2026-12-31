@@ -85,6 +85,13 @@ tracked with its red scenario in
 [#2137](https://github.com/nanobpm/nano-bpm/issues/2137). Every BPMN carries DI (repo rule: all BPMN models need DI for
 human rendering).
 
+Every BPMN must also be valid against the BPMN schema, or Camunda refuses to
+deploy it. The usual mistake is element order: artifacts (`association`,
+`textAnnotation`) come after **all** flow elements of their scope. Nano's parser
+does not check this. `node formal/parity/schema/check-schema.mjs` does, without a
+Camunda, and the required `formal (tlc)` job runs it over every model under
+`formal/`. It needs a JDK, and downloads the pinned model jars on first use.
+
 The seed corpus is a small MC-derived sample — a linear service task, an
 exclusive-gateway route, and a parallel diamond — enough to exercise the spine —
 plus three timer-cycle scenarios (#1916; Zeebe `timeCycle` semantics from #1878):
@@ -109,6 +116,11 @@ follow-ups before the next, so the first arrival is held by the still-live
 path and the join fires **once** (confirmed on `camunda/camunda:8.10.11`). It
 declares its readiness barrier in `timersArmedBy` (a job activated in the
 creation batch that arms both timers, completed before the tick).
+Two ad-hoc sub-process scenarios (#633) cover compensation of dynamically
+activated tools: `adhoc-compensation-after-completion` (a throw in the enclosing
+scope undoes every tool of the completed container, including the start of a path
+that ends in a non-compensable tool) and `adhoc-compensation-inside-path` (a throw
+on a tool's own path undoes only that path).
 The **single-source corpus generator** ([#1258], `formal/corpus/`) has since
 landed; wiring this runner to its output (pointing `--corpus` at the generated
 directory) is a follow-up, with the scenario schema above as the contract.
@@ -142,6 +154,13 @@ CAMUNDA_REST_ADDRESS=http://localhost:8080/v2 \
 # unit tests (nano + oracle logic):
 node --test formal/parity/runtime/*.test.mjs
 ```
+
+A failing scenario, including one an engine refuses to deploy, does not stop the
+run. The remaining scenarios still run, all failures are listed at the end, and
+the exit code is non-zero. Only a failed backend cleanup stops the run, because
+later scenarios would no longer be isolated. On Camunda that includes a scenario
+that failed after its start when the runner cannot confirm that its instance is
+gone, for example because no job was activated and the instance key is unknown.
 
 Env for the Camunda backend: `CAMUNDA_REST_ADDRESS` (required to run it — unset
 ⇒ skip-tolerant skip), optional `CAMUNDA_AUTH_TOKEN` (Bearer) or
@@ -180,6 +199,12 @@ the live runtime: root resolution when the first activated job belongs to a
 called child, and final-variable readiness (variables are reported only after the
 root completed). Its fixtures are in `live/`. Without `CAMUNDA_REST_ADDRESS` it
 skips; the daily job sets `CAMUNDA_LIVE_REQUIRED=1` so it cannot skip there.
+
+It also runs `job-priority.live.test.mjs` (#4663): job priority resolution,
+activation order, and single and batch updates. The scenario is data
+(`live/job-priority.json`), and `server/tests/job_priority_e2e.rs` runs the same
+data against the real Nano server on every PR. Set `NANO_REST_ADDRESS` to run
+the file against a Nano server directly.
 
 Run it locally the same way:
 

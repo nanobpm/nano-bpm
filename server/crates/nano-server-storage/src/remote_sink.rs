@@ -261,7 +261,7 @@ impl InflightIndex {
                     }
                 }
                 Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } => {
+                | Event::ProcessInstanceTerminated { instance_key, .. } => {
                     if active.remove(instance_key) {
                         inflight_delta -= 1;
                         terminal_keys.push(*instance_key);
@@ -861,7 +861,7 @@ pub fn active_at_watermark(live: &BTreeSet<Key>, tail: &[Event]) -> BTreeSet<Key
                 created_in_tail.insert(*instance_key);
             }
             Event::ProcessInstanceCompleted { instance_key }
-            | Event::ProcessInstanceTerminated { instance_key }
+            | Event::ProcessInstanceTerminated { instance_key, .. }
                 if !created_in_tail.contains(instance_key) =>
             {
                 seed.insert(*instance_key);
@@ -1003,7 +1003,7 @@ impl ProjectionSink for RemoteSink {
         Ok(outcome)
     }
 
-    // `prune_terminal` keeps the default no-op: the remote target owns retention
+    // `prune_terminal_step` keeps the default no-op: the remote target owns retention
     // of its own store; this node holds no projected history to prune.
 }
 
@@ -1063,14 +1063,31 @@ impl ProjectionSink for TeeSink {
         self.local.capture_when_idle()
     }
 
-    fn prune_terminal(
+    fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
+        self.local.last_export_stages()
+    }
+
+    fn wal_bytes(&self) -> Option<nanobpmn_read_model::WalBytes> {
+        self.local.wal_bytes()
+    }
+
+    fn acknowledged_watermark(&self) -> Option<u64> {
+        // The local sink owns the watermark; the mirror never moves it.
+        self.local.acknowledged_watermark()
+    }
+
+    fn outcome_published(&self) {
+        self.local.outcome_published()
+    }
+
+    fn prune_terminal_step(
         &self,
         max_keep: usize,
-        max_delete: usize,
-    ) -> anyhow::Result<nanobpmn_read_model::EvictionSummary> {
+        sweep: &mut nanobpmn_read_model::RetentionSweep,
+    ) -> anyhow::Result<Option<nanobpmn_read_model::EvictionSummary>> {
         // Retention applies to the local authoritative store; the remote target
         // manages its own history.
-        self.local.prune_terminal(max_keep, max_delete)
+        self.local.prune_terminal_step(max_keep, sweep)
     }
 
     fn disable_correlation_gc(&self) -> anyhow::Result<()> {
@@ -1176,7 +1193,10 @@ mod tests {
     }
 
     fn terminated(key: Key) -> Event {
-        Event::ProcessInstanceTerminated { instance_key: key }
+        Event::ProcessInstanceTerminated {
+            instance_key: key,
+            terminated_at: 0,
+        }
     }
 
     /// The engine's authoritative live set after replaying `journal`.
@@ -1188,7 +1208,7 @@ mod tests {
                     live.insert(*instance_key);
                 }
                 Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } => {
+                | Event::ProcessInstanceTerminated { instance_key, .. } => {
                     live.remove(instance_key);
                 }
                 _ => {}
@@ -1954,6 +1974,55 @@ mod tests {
         assert_eq!(local.exported_position(), 1);
         // Batch mirrored to the transport exactly once.
         assert_eq!(transport.dropped(), 1);
+    }
+
+    /// #4619 review: a tee projects into the same local store as the default
+    /// sink, so it reports that store's export stages and WAL sizes.
+    #[test]
+    fn tee_reports_the_local_stages_and_wal() {
+        let dir = std::env::temp_dir().join(format!("nano-4619-tee-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = Arc::new(ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap());
+        let tee = TeeSink::new(
+            0,
+            local.clone() as Arc<dyn ProjectionSink>,
+            Arc::new(NullTransport::default()),
+        );
+        let evs = [created(5), created(6)];
+        tee.export_at(None, &evs.iter().collect::<Vec<_>>())
+            .expect("tee export");
+        assert_eq!(tee.last_export_stages().map(|s| s.events), Some(2));
+        assert!(tee.wal_bytes().is_some_and(|w| w.read_model > 0));
+        drop(tee);
+        drop(local);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4619 review, the defect class: a defaulted [`ProjectionSink`] method
+    /// the tee does not define silently answers for the local store. So the
+    /// tee must define every method of the trait.
+    #[test]
+    fn tee_defines_every_projection_sink_method() {
+        // The names of the methods directly inside the block opened by `head`.
+        fn methods<'a>(source: &'a str, head: &str) -> Vec<&'a str> {
+            let (_, body) = source.split_once(head).expect("the block exists");
+            let (body, _) = body.split_once("\n}\n").expect("the block ends");
+            body.lines()
+                .filter_map(|l| l.strip_prefix("    fn ")?.split('(').next())
+                .collect()
+        }
+        let declared = methods(
+            include_str!("readstore.rs"),
+            "\npub trait ProjectionSink: Send + Sync {",
+        );
+        let defined = methods(
+            include_str!("remote_sink.rs"),
+            "\nimpl ProjectionSink for TeeSink {",
+        );
+        assert!(declared.contains(&"export_at") && declared.contains(&"wal_bytes"));
+        let missing: Vec<_> = declared.iter().filter(|m| !defined.contains(m)).collect();
+        assert!(missing.is_empty(), "TeeSink does not forward {missing:?}");
     }
 
     /// #3611: the tee hands the batch's journal position to its local store,

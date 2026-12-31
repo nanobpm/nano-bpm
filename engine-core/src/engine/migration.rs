@@ -156,6 +156,12 @@ pub(crate) fn is_adhoc_container(def: &ProcessDefinition, id: &str) -> bool {
     def.adhoc.iter().any(|ad| ad.container_id == id)
 }
 
+/// Whether the instances of `id` are scopes event sub-processes arm in: a
+/// (sub-)process body or an ad-hoc container (#4717).
+fn owns_event_subprocess_scope(def: &ProcessDefinition, id: &str) -> bool {
+    is_adhoc_container(def, id) || def.element(id).is_some_and(|e| e.kind.owns_token_scope())
+}
+
 /// The direct flow scope of a migrated active element id (`None` = the
 /// process): an ad-hoc tool and a container's `#innerInstance` both sit in
 /// their container (#1630); any other element in its enclosing sub-process.
@@ -236,9 +242,7 @@ impl Engine {
         let mut scopes: Vec<(Option<&str>, Option<&str>)> = vec![(None, None)];
         let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for (_, source_id) in active {
-            let owns = source
-                .element(source_id)
-                .is_some_and(|e| e.kind.owns_token_scope());
+            let owns = owns_event_subprocess_scope(source, source_id);
             if owns && seen.insert(source_id.as_str()) {
                 if let Some(t) = mapped.get(source_id) {
                     scopes.push((Some(source_id.as_str()), Some(t.as_str())));
@@ -805,7 +809,14 @@ impl Engine {
         // per-element loop below is a lookup, not a partition-wide scan.
         let hosts: BTreeMap<Key, ElementId> = active.iter().cloned().collect();
         let mut armed_by_host = self.armed_triggers_on(instance_key, &hosts, source);
-        let not_armable = self.hosts_not_armable_now(instance_key, &hosts);
+        let mut not_armable = self.hosts_not_armable_now(instance_key, &hosts);
+        not_armable.extend(self.adhoc_event_hosts_outside_active_phase(
+            instance_key,
+            &hosts,
+            source,
+            target,
+            mapped,
+        ));
         let call_eiks: std::collections::BTreeSet<Key> = active
             .iter()
             .filter(|(_, e)| {
@@ -1087,9 +1098,7 @@ impl Engine {
         // instance (embedded / event sub-process) with its mapped target.
         let mut scopes: Vec<(Key, Option<ElementId>, Option<ElementId>)> = vec![(0, None, None)];
         for (eik, source_id) in active {
-            let owns = source
-                .element(source_id)
-                .is_some_and(|e| e.kind.owns_token_scope());
+            let owns = owns_event_subprocess_scope(source, source_id);
             if !owns {
                 continue;
             }
@@ -1342,15 +1351,7 @@ impl Engine {
             }
             // New target event sub-processes (no source counterpart) arm only
             // in a steady, not-yet-interrupted scope.
-            let interrupted = active.iter().any(|(eik, id)| {
-                matches!(
-                    source.element(id).map(|e| &e.kind),
-                    Some(ElementKind::EventSubProcess {
-                        interrupting: true,
-                        ..
-                    })
-                ) && self.scope_of(instance_key, *eik) == scope_eik
-            });
+            let interrupted = self.scope_interrupted_by_event_subprocess(instance_key, scope_eik);
             if !interrupted
                 && !not_armable.contains(&scope_eik)
                 && !self.root_pending(instance_key, scope_eik, source, active)
@@ -1629,6 +1630,51 @@ impl Engine {
         }
         blocked
     }
+
+    /// The ad-hoc containers among `hosts` whose own execution listeners keep them
+    /// out of their active phase without a live listener job (#4717), so a
+    /// migration must arm nothing on them: an uncaught error parks one where its
+    /// `start` listener ran, before its activation body, and from its `end`
+    /// listeners on its triggers are cancelled, however those listeners ended.
+    ///
+    /// Only for a container that hosts an event sub-process in the source or the
+    /// target. Any other host keeps the released behaviour: no model capability
+    /// holds its migration back in a rolling upgrade, so an older replica would
+    /// journal other events for the same command.
+    fn adhoc_event_hosts_outside_active_phase(
+        &self,
+        instance_key: Key,
+        hosts: &BTreeMap<Key, ElementId>,
+        source: &ProcessDefinition,
+        target: &ProcessDefinition,
+        mapped: &BTreeMap<String, String>,
+    ) -> BTreeSet<Key> {
+        let is_event_host = |def: &ProcessDefinition, id: &str| {
+            is_adhoc_container(def, id) && def.hosts_event_subprocess(id)
+        };
+        let unhandled_errors: BTreeSet<Key> = self
+            .state
+            .live_incidents_of(instance_key)
+            .filter(|inc| inc.kind == state::IncidentKind::UnhandledError)
+            .map(|inc| inc.element_instance_key)
+            .collect();
+        hosts
+            .iter()
+            .filter(|(_, id)| {
+                is_event_host(source, id)
+                    || mapped.get(*id).is_some_and(|t| is_event_host(target, t))
+            })
+            .map(|(&host, _)| host)
+            .filter(|&host| {
+                // A failed listener expression is in `hosts_not_armable_now`.
+                self.end_listener_job_created(host)
+                    || (unhandled_errors.contains(&host)
+                        && self.job_behind_unhandled_error(host).is_some_and(|j| {
+                            matches!(j.kind, state::JobKind::ExecutionListener { .. })
+                        }))
+            })
+            .collect()
+    }
 }
 
 /// The BPMN event type of a boundary event kind (Zeebe `BpmnEventType`), or
@@ -1661,6 +1707,27 @@ pub(crate) fn compensation_boundary_type_change(
         }
         _ => None,
     }
+}
+
+/// The flow scopes a compensation subscription of `activity_id` is nested in,
+/// **innermost first**: its model flow-scope chain plus the `#innerInstance`
+/// level between an ad-hoc container and its activities, which records a scope
+/// subscription of its own (#633).
+fn compensation_scope_chain(def: &ProcessDefinition, activity_id: &str) -> Vec<ElementId> {
+    let mut chain: Vec<ElementId> = Vec::new();
+    let mut inside = activity_id.to_string();
+    for scope in super::flow_scope::element_flow_scope_chain(def, activity_id) {
+        // An event sub-process runs in the container itself (#4717).
+        let in_container = def
+            .element(&inside)
+            .is_some_and(|e| matches!(e.kind, ElementKind::EventSubProcess { .. }));
+        if !in_container && is_adhoc_container(def, &scope) {
+            chain.push(super::adhoc::adhoc_inner_instance_id(&scope));
+        }
+        chain.push(scope.clone());
+        inside = scope;
+    }
+    chain
 }
 
 /// The compensation boundary events attached to `activity_id` (sorted by id).
@@ -1793,8 +1860,8 @@ pub(crate) fn plan_compensation_migration(
                     .is_some_and(|e| e.multi_instance.is_some())
             })),
         });
-        let source_chain = super::flow_scope::element_flow_scope_chain(source_def, &sub.element_id);
-        let target_chain = super::flow_scope::element_flow_scope_chain(target_def, target_activity);
+        let source_chain = compensation_scope_chain(source_def, &sub.element_id);
+        let target_chain = compensation_scope_chain(target_def, target_activity);
         for level in 0..source_chain.len().max(target_chain.len()) {
             match (source_chain.get(level), target_chain.get(level)) {
                 (Some(s), Some(t)) => {

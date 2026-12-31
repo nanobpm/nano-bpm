@@ -1805,24 +1805,6 @@ pub fn open_subscription_by_key(
     with_instances(conn, rows)
 }
 
-/// The `(definition key, element id)` pairs whose definition, projected on
-/// this shard, declares the element.
-pub fn declared_elements(
-    conn: &Connection,
-    pairs: &std::collections::BTreeSet<(u64, String)>,
-) -> Result<std::collections::BTreeSet<(u64, String)>, ReadModelError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT 1 FROM definition_elements WHERE process_definition_key = ? AND element_id = ?",
-    )?;
-    let mut out = std::collections::BTreeSet::new();
-    for (key, element_id) in pairs {
-        if stmt.exists(rusqlite::params![*key as i64, element_id])? {
-            out.insert((*key, element_id.clone()));
-        }
-    }
-    Ok(out)
-}
-
 /// The correlation `(message_key, subscription_key)` on this shard, by
 /// primary key (the row a correlated-search cursor names).
 pub fn correlation_by_key(
@@ -2087,7 +2069,7 @@ pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     (
         "messageSubscriptions",
-        43,
+        42,
         "https://github.com/nanobpm/nano-bpm/issues/3995",
     ),
     (
@@ -2128,6 +2110,12 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+///
+/// #4182 serves `processInstanceKey` with `messageName`, also with a
+/// `correlationKey` (7 to 6); `messageName` with `state` was flat. Accepted
+/// as residual cost: any other filter beside an instance, element-instance,
+/// message or subscription key (costs that key's few rows), and `elementId`
+/// with `messageName` (an element waits for one message name).
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     (
         "correlatedMessageSubscriptions",
@@ -2136,7 +2124,7 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "messageSubscriptions",
-        7,
+        6,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
     ),
 ];

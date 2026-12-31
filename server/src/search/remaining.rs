@@ -81,16 +81,18 @@ impl ServerImpl {
             body.as_ref().and_then(|q| q.sort.as_ref()),
             |r: &models::ClusterVariableSearchQuerySortRequest| (r.field.clone(), r.order),
         );
-        let sort_val = |v: &StoredClusterVariable, field: &str| match field {
-            "name" => query::SortVal::Str(v.name.clone()),
-            "value" => query::SortVal::Str(cluster_variable_value_string(&v.value)),
-            "tenantId" => query::opt_str_sort_val(v.tenant_id.as_deref()),
-            "scope" => {
-                let (scope_enum, _) = cluster_variable_scope(&v.tenant_id);
-                query::SortVal::Str(scope_enum.to_string())
+        let sort_field = |field: &str| -> query::SortField<StoredClusterVariable> {
+            match field {
+                "name" => query::SortField::Text(|v| v.name.clone()),
+                "value" => query::SortField::Text(|v| cluster_variable_value_string(&v.value)),
+                "tenantId" => query::SortField::OptText(|v| v.tenant_id.as_deref()),
+                "scope" => {
+                    query::SortField::Text(|v| cluster_variable_scope(&v.tenant_id).0.to_string())
+                }
+                _ => query::SortField::Num(|v| v.id as i128),
             }
-            _ => query::SortVal::Num(v.id as i128),
         };
+        let sort_val = |row: &StoredClusterVariable, field: &str| sort_field(field).value(row);
         query::sort_items(&mut matched, &sort, sort_val, |v| v.id);
 
         let sorted: Vec<(u64, StoredClusterVariable)> =
@@ -101,7 +103,7 @@ impl ServerImpl {
                 body.as_ref().and_then(|q| q.page.as_ref()),
                 &sort,
                 "",
-                sort_val
+                sort_field
             ),
             Resp
         );
@@ -674,18 +676,21 @@ impl ServerImpl {
             body.as_ref().and_then(|q| q.sort.as_ref()),
             |r: &models::BatchOperationSearchQuerySortRequest| (r.field.clone(), r.order),
         );
-        let sort_val = |rec: &BatchOperationRecord, field: &str| match field {
-            "state" => query::SortVal::Str(rec.state.to_string()),
-            "operationType" => query::SortVal::Str(rec.op_type.to_string()),
-            "startDate" => query::SortVal::Num(rec.start_date_ms as i128),
-            "endDate" => query::opt_num_sort_val(rec.end_date_ms.map(|v| v as i128)),
-            // Constant in Nano: `batch_operation_response` always projects
-            // `actorId` / `actorType` as null (no identity layer), so every
-            // row ties and the batch-key tiebreak orders them.
-            "actorId" | "actorType" => query::SortVal::Num(0),
-            "batchOperationKey" => query::SortVal::Num(rec.key as i128),
-            _ => query::SortVal::Num(rec.key as i128),
+        let sort_field = |field: &str| -> query::SortField<BatchOperationRecord> {
+            match field {
+                "state" => query::SortField::Text(|rec| rec.state.to_string()),
+                "operationType" => query::SortField::Text(|rec| rec.op_type.to_string()),
+                "startDate" => query::SortField::Num(|rec| rec.start_date_ms as i128),
+                "endDate" => query::SortField::OptNum(|rec| rec.end_date_ms.map(|v| v as i128)),
+                // Constant in Nano: `batch_operation_response` always projects
+                // `actorId` / `actorType` as null (no identity layer), so every
+                // row ties and the batch-key tiebreak orders them.
+                "actorId" | "actorType" => query::SortField::Num(|_| 0),
+                "batchOperationKey" => query::SortField::Num(|rec| rec.key as i128),
+                _ => query::SortField::Num(|rec| rec.key as i128),
+            }
         };
+        let sort_val = |row: &BatchOperationRecord, field: &str| sort_field(field).value(row);
         query::sort_items(&mut matched, &sort, sort_val, |rec| rec.key);
 
         let sorted: Vec<(u64, BatchOperationRecord)> =
@@ -696,7 +701,7 @@ impl ServerImpl {
                 body.as_ref().and_then(|q| q.page.as_ref()),
                 &sort,
                 "batchOperationKey",
-                sort_val
+                sort_field
             ),
             Resp
         );
@@ -762,22 +767,29 @@ impl ServerImpl {
             body.as_ref().and_then(|q| q.sort.as_ref()),
             |r: &models::BatchOperationItemSearchQuerySortRequest| (r.field.clone(), r.order),
         );
-        let sort_val = |(batch_key, op_type, item): &(
+        type Row = (
             u64,
             models::BatchOperationTypeEnum,
             BatchOperationItemRecord,
-        ),
-                        field: &str| match field {
-            "state" => query::SortVal::Str(item.state.to_string()),
-            "batchOperationKey" => query::SortVal::Num(*batch_key as i128),
-            "processedDate" => query::opt_num_sort_val(item.processed_date_ms.map(|ms| ms as i128)),
-            "operationType" => query::SortVal::Str(op_type.to_string()),
-            "processInstanceKey" => {
-                query::opt_num_sort_val(item.process_instance_key.map(|v| v as i128))
+        );
+        let sort_field = |field: &str| -> query::SortField<Row> {
+            match field {
+                "state" => query::SortField::Text(|(_, _, item)| item.state.to_string()),
+                "batchOperationKey" => {
+                    query::SortField::Num(|(batch_key, _, _)| *batch_key as i128)
+                }
+                "processedDate" => query::SortField::OptNum(|(_, _, item)| {
+                    item.processed_date_ms.map(|ms| ms as i128)
+                }),
+                "operationType" => query::SortField::Text(|(_, op_type, _)| op_type.to_string()),
+                "processInstanceKey" => query::SortField::OptNum(|(_, _, item)| {
+                    item.process_instance_key.map(|v| v as i128)
+                }),
+                "itemKey" => query::SortField::Num(|(_, _, item)| item.item_key as i128),
+                _ => query::SortField::Num(|(_, _, item)| item.item_key as i128),
             }
-            "itemKey" => query::SortVal::Num(item.item_key as i128),
-            _ => query::SortVal::Num(item.item_key as i128),
         };
+        let sort_val = |row: &Row, field: &str| sort_field(field).value(row);
         query::sort_items(
             &mut matched,
             &sort,
@@ -797,7 +809,7 @@ impl ServerImpl {
                 body.as_ref().and_then(|q| q.page.as_ref()),
                 &sort,
                 "",
-                sort_val
+                sort_field
             ),
             Resp
         );
@@ -1523,7 +1535,11 @@ pub(crate) mod incidents_layer {
                 predicates,
                 sort,
                 after,
-                pinned: query::pinned_values(body.and_then(|q| q.page.as_ref()), &keys),
+                pinned: query::pinned_values(
+                    body.and_then(|q| q.page.as_ref()),
+                    &keys,
+                    incident::incident_sort_field,
+                ),
                 limit,
                 fetch: &|keys| fetch(store, keys),
                 keep: &|r| filter.is_none_or(|f| incident::match_incident_filter(r, f)),
@@ -1747,7 +1763,11 @@ pub(crate) mod user_tasks_layer {
                 predicates,
                 sort,
                 after,
-                pinned: query::pinned_values(body.and_then(|q| q.page.as_ref()), &keys),
+                pinned: query::pinned_values(
+                    body.and_then(|q| q.page.as_ref()),
+                    &keys,
+                    nanobpmn_search::user_task::user_task_sort_field,
+                ),
                 limit,
                 fetch: &|keys| fetch(store, keys),
                 keep: &|r| filter.is_none_or(|f| match_user_task_filter(r, f, &vars)),
@@ -2099,7 +2119,8 @@ pub(crate) mod variables_layer {
             return None;
         };
         let key = Value::Int(*key as i64);
-        let values = query::pinned_values(page, keys)?;
+        let values =
+            query::pinned_values(page, keys, nanobpmn_search::variable::variable_sort_field)?;
         if sort.is_empty() {
             return Some(vec![key]);
         }

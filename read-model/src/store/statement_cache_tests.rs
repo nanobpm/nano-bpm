@@ -21,19 +21,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use nanobpmn_engine_core::{Command, Engine, Event, ProcessBuilder, Value};
-use rusqlite::hooks::Authorization;
+use rusqlite::hooks::{AuthAction, Authorization};
 
 use super::ReadStore;
 
 /// The steady-load shape: service-task instances worked to completion, and
 /// user-task instances whose tasks are assigned and completed with variables.
-struct Load {
+pub(super) struct Load {
     engine: Engine,
     now: u64,
 }
 
 impl Load {
-    fn new() -> (Self, Vec<Event>) {
+    pub(super) fn new() -> (Self, Vec<Event>) {
         let mut engine = Engine::new();
         let svc = ProcessBuilder::new("svc")
             .start_event("s")
@@ -58,7 +58,7 @@ impl Load {
 
     /// One round: `services` service-task instances run to completion and one
     /// user-task instance created, assigned and completed.
-    fn round(&mut self, services: usize) -> Vec<Event> {
+    pub(super) fn round(&mut self, services: usize) -> Vec<Event> {
         let e = &mut self.engine;
         let mut events = Vec::new();
         let vars = BTreeMap::from([
@@ -110,7 +110,7 @@ impl Load {
     }
 }
 
-fn export(store: &ReadStore, events: &[Event]) {
+pub(super) fn export(store: &ReadStore, events: &[Event]) {
     let refs: Vec<&Event> = events.iter().collect();
     store.export(&refs).unwrap();
 }
@@ -206,8 +206,19 @@ fn capturing_a_completed_instance_expires_no_projection_statement() {
             .conn
             .lock()
             .unwrap()
-            .authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
-                seen.fetch_add(1, Ordering::Relaxed);
+            .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                // A capture's progress commits on this connection (#4571).
+                // Its BEGIN, COMMIT and checkpoint pragmas are compiled each
+                // time but expire no statement, so they are not counted.
+                let control = matches!(
+                    ctx.action,
+                    AuthAction::Transaction { .. }
+                        | AuthAction::Pragma {
+                            pragma_name: "wal_autocheckpoint",
+                            ..
+                        }
+                );
+                seen.fetch_add(usize::from(!control), Ordering::Relaxed);
                 Authorization::Allow
             }))
             .unwrap();

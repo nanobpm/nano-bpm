@@ -890,11 +890,11 @@ cases even work it had already replicated.
   its own disk — no loss. Only if the leader is lost **permanently and
   simultaneously** (disk failure, or the VM destroyed) *before* followers catch up
   is the un-replicated tail — acks the client already saw — lost, and a follower
-  is promoted from the most complete log it holds. Known exceptions lose more:
-  some restarts during an outage
-  ([#4684](https://github.com/nanobpm/nano-bpm/issues/4684)) and a network
-  split. The [cluster runbook](docs/runbook-cluster.md#if-the-cluster-runs-leader-durable)
-  says how to avoid them.
+  is promoted from the most complete log it can reach. A network split can lose
+  more. So could some restarts during an outage up to server 0.30.1
+  ([#4684](https://github.com/nanobpm/nano-bpm/issues/4684)). The
+  [cluster runbook](docs/runbook-cluster.md#if-the-cluster-runs-leader-durable)
+  has the details.
 
 **What relaxed trades for latency.** Nano is at-least-once
 end to end. A dropped completion just means the job's lease expires and it is
@@ -902,8 +902,8 @@ redelivered — and completion is keyed, so an idempotent worker already tolerat
 it. A dropped **create** is different: the client already has its ack, so nothing
 retries it, and the instance is gone unless the producer can detect that and send it
 again. When only the leader is lost, this affects a short tail of the most recent
-writes. In the known exceptions above it can affect everything a partition accepted
-during an outage or a network split, including replicated work. Choose relaxed only
+writes. In a network split it can affect everything one side accepted, including
+replicated work. Choose relaxed only
 if you can accept or repair that loss, in exchange for taking the quorum round-trip
 off every ack.
 
@@ -928,6 +928,9 @@ reconstruct state exactly.
   — the standard at-least-once BPMN contract.)
 - **Where it lives:** set `NANOBPMN_DATA_DIR` to a stable path. With neither a data
   dir nor a journal configured, Nano runs **fully in-memory and persists nothing**.
+- **Moving or upgrading a single node:** a standby can take over with its state
+  and history after a short pause in writes; see
+  [the guide](docs/upgrading/standby-go-live.md).
 - **Your authoring assets are separate:** models and workers live in the
   `NANOBPMN_WORKSPACE_DIR` workspace, which survives deleting the engine data dir.
 

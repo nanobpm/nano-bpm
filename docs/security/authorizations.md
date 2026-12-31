@@ -312,27 +312,24 @@ process-instance search still loads every instance before filtering
   the query-layer fast path, which has no restriction predicate). With
   enforcement off, or a wildcard grant, every read is unchanged and keeps the
   fast path.
-- **Correlated message subscriptions across partitions (accepted limit).**
-  A correlation's process is resolved on the partition that holds its
-  history row, from the consumption-time definition snapshot or the owning
-  instance. In a multi-partition cluster, a caller limited to certain
-  processes may see fewer rows and lower counts when the message and the
-  instance are on different partitions: such a row cannot be attributed
-  there and is hidden. Nothing leaks, and a caller who may read every
-  process sees every row. Follow-up:
-  https://github.com/nanobpm/nano-bpm/issues/4692.
-- **Open message subscriptions and migration.** Each row is judged and
-  reported by the process its instance ran in the snapshot the row was read
-  in. In a multi-partition cluster a subscription held on another partition
-  than its instance keeps its element id when the instance migrates: a caller
-  limited to certain processes sees such a row only if the instance's current
-  process declares that element.
-- **Message wait states across partitions.** The wait-state search and
-  statistics take the process and element of a message wait from the partition
-  that holds its instance. If that partition holds no such element instance,
-  the rule above applies. A wait whose instance no partition on the answering
-  node holds is hidden from a caller limited to certain processes, and not
-  counted.
+- **Message subscriptions across partitions (accepted limit).** In a
+  multi-partition cluster, a message subscription can be held on another
+  partition than its process instance. The two partitions commit independently,
+  so after a migration the process known for the instance can be out of date.
+  A caller limited to certain processes therefore never sees such a row in the
+  open or correlated message subscription searches, and it is not counted, so
+  they may see fewer rows and lower counts. Rows held on the instance's own
+  partition, and callers who may read every process, are unaffected.
+  Follow-up for correlations: https://github.com/nanobpm/nano-bpm/issues/4692.
+- **Message wait states across partitions (accepted limit).** The wait-state
+  search and statistics take the process and element of a message wait from the
+  partition that holds its instance. If that partition holds no such element
+  instance, or no partition on the answering node holds the instance, the wait
+  is hidden from a caller limited to certain processes and not counted. If it
+  does hold the element instance, the wait is shown under the process recorded
+  there. Until that partition has applied a migration, this is the source
+  process, so a caller who may read only the source process can briefly see the
+  message name and correlation key of a wait opened under the target process.
 - **Gets** of a row the caller cannot read answer `403` with Camunda's
   `Unauthorized to perform operation '<PERMISSION>' on resource '<TYPE>'`
   detail, as Camunda does (`ResourceAccessDeniedException`). A row forwarded

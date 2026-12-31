@@ -17,8 +17,10 @@ non-#[test] code under tests/; each harness uses a subset of the helpers"
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::{Duration, Instant};
+
+#[path = "member_report.rs"]
+pub mod member_report;
 
 use crate::common::server_command;
 use crate::ports::reserve_node_ports;
@@ -34,12 +36,49 @@ pub struct Member {
 
 /// `size` members, each owning `partitions / size` partitions, replicated to
 /// every member (RF = `size`).
+impl Member {
+    /// The file the member's output is appended to, across restarts.
+    pub fn log_path(&self) -> PathBuf {
+        member_report::log_path(&self.data)
+    }
+
+    /// The last `lines` lines of the member's log.
+    pub fn log_tail(&self, lines: usize) -> String {
+        member_report::log_tail(&self.data, lines)
+    }
+
+    /// Why the member stopped, if it exited: its status and its last panic.
+    fn exit_reason(&self) -> Option<String> {
+        member_report::exit_reason(self.guard.as_ref()?, &self.data)
+    }
+}
+
 pub struct Cluster {
     _dir: tempfile::TempDir,
     nodes: String,
     partitions: u64,
     env: Vec<(String, String)>,
     pub members: Vec<Member>,
+}
+
+/// On a failing test, report every member (#4633), so a timeout or an
+/// unexpected exit says why.
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        for (id, m) in self.members.iter().enumerate() {
+            // A frozen member would only use up the request's time limit.
+            let ask = || {
+                let (_, body) =
+                    (!m.paused).then(|| request(m.port, "GET", "/debug/raft", None))??;
+                Some(body)
+            };
+            let report = member_report::member_report(id, m.guard.as_ref(), &m.data, ask);
+            eprintln!("{report}");
+        }
+    }
 }
 
 impl Cluster {
@@ -88,12 +127,24 @@ impl Cluster {
     }
 
     pub fn start(&mut self, id: usize) {
+        assert!(
+            self.members[id].guard.is_none(),
+            "node {id} already running"
+        );
+        let mut cmd = self.command(id);
+        self.members[id].guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
+    }
+
+    /// The command [`start`](Self::start) runs for member `id`, for harnesses
+    /// that start one with a changed setting.
+    pub fn command(&self, id: usize) -> std::process::Command {
         let size = self.size();
-        let m = &mut self.members[id];
-        assert!(m.guard.is_none(), "node {id} already running");
+        let m = &self.members[id];
         let mut cmd = server_command();
-        cmd.stdout(Stdio::null())
-            .env("NANOBPMN_DATA_DIR", &m.data)
+        // Keep the member's output (#4633): an unexpected exit is reported
+        // with its status and the log tail, not a bare "exited".
+        member_report::keep_output(&mut cmd, &m.data);
+        cmd.env("NANOBPMN_DATA_DIR", &m.data)
             .env("NANOBPMN_NODES", &self.nodes)
             .env("NANOBPMN_NODE_ID", id.to_string())
             .env("NANOBPMN_RF", size.to_string())
@@ -106,6 +157,10 @@ impl Cluster {
             // fsync guard would shed creates on the one healthy member during
             // recovery (#3592). Admission control is not under test here.
             .env("NANOBPMN_TIER1", "0")
+            // Likewise the #1781 history reserve: on a host whose shared disk
+            // is below it, every create is refused for disk pressure and the
+            // harness times out on its first create (#4633).
+            .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
             // Non-weighted, leader-aware placement: the default `balanced`
             // mode weights by gossiped load, so skewed or stale gossip could
             // starve a partition within the bounded coverage window.
@@ -120,7 +175,21 @@ impl Cluster {
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
-        m.guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
+        cmd
+    }
+
+    /// The identity file in member `id`'s data directory.
+    pub fn identity(&self, id: usize) -> serde_json::Value {
+        let path = self.members[id].data.join("node-identity.json");
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Stops member `id` and deletes everything in its data directory.
+    pub fn empty_data_dir(&mut self, id: usize) {
+        self.stop(id);
+        let data = &self.members[id].data;
+        std::fs::remove_dir_all(data).unwrap();
+        std::fs::create_dir_all(data).unwrap();
     }
 
     pub fn stop(&mut self, id: usize) {
@@ -170,10 +239,11 @@ impl Cluster {
             .collect()
     }
 
-    pub fn assert_running(&mut self) {
-        for (id, m) in self.members.iter_mut().enumerate() {
-            if let Some(guard) = m.guard.as_mut() {
-                assert!(guard.exited().is_none(), "node {id} exited unexpectedly");
+    /// Fails if a started member has exited by itself.
+    pub fn assert_running(&self) {
+        for (id, m) in self.members.iter().enumerate() {
+            if let Some(reason) = m.exit_reason() {
+                panic!("node {id} {reason}\nstderr tail:\n{}", m.log_tail(80));
             }
         }
     }
@@ -206,11 +276,13 @@ impl Cluster {
     }
 
     /// Every running member answers and agrees on a RUNNING leader for every
-    /// partition. Returns the agreed leader view.
+    /// partition. Returns the agreed leader view. Fails at once if a started
+    /// member has exited: it cannot answer any more.
     pub fn wait_converged(&self, what: &str) -> Vec<i64> {
         let running = self.running();
         let mut agreed = Vec::new();
         wait_for(what, Duration::from_secs(90), || {
+            self.assert_running();
             let views: Option<Vec<_>> = running.iter().map(|&id| self.leaders(id)).collect();
             let Some(v) = views else { return false };
             let ok = v[0]
@@ -223,6 +295,20 @@ impl Cluster {
             ok
         });
         agreed
+    }
+
+    /// The active instances member `id` holds in its own engines (at most 20
+    /// per partition), whichever member owns or leads the partition. A read
+    /// over the API does not show this: a member forwards it to the owner.
+    pub fn held_instances(&self, id: usize) -> Option<Vec<u64>> {
+        let (200, body) = request(self.port(id), "GET", "/debug/instances", None)? else {
+            return None;
+        };
+        let keys = body.split_whitespace();
+        Some(
+            keys.filter_map(|kv| kv.strip_prefix("inst=")?.parse().ok())
+                .collect(),
+        )
     }
 
     /// Deploys `bpmn` (named `name`) through `via` (multipart), retrying until
@@ -274,7 +360,17 @@ impl Cluster {
 }
 
 pub fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
-    let bound = Duration::from_secs(15);
+    request_within(Duration::from_secs(15), port, method, path, body)
+}
+
+/// [`request`] that waits up to `bound` for the answer.
+pub fn request_within(
+    bound: Duration,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = TcpStream::connect_timeout(&addr, bound).ok()?;
     s.set_read_timeout(Some(bound)).ok()?;

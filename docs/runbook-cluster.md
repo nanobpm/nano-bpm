@@ -114,8 +114,26 @@ Two other views are easy to misread:
 
 - `/v2/topology` reports the version of **the node you ask** for every member.
   To check versions, ask each node itself.
+- `/v2/topology` lists only the nodes that the node you ask hears from. A node that
+  stops disappears from it after about 5 seconds, and one that starts appears within
+  about a second of its first answer. It does not show whether a node has caught up.
 - A process-instance search counts only the partitions of the node you ask. In
   one drill the three nodes reported 33, 30 and 27 of 90 instances. Add them up.
+  With fewer partitions than nodes, a node that is the preferred leader of none
+  reports 0, although it holds a full copy and can take over
+  ([#4603](https://github.com/nanobpm/nano-bpm/issues/4603)).
+- When a client reconnects to such a node to await an instance, the node asks the
+  preferred leader first, and again at least every 2 s, because its own copy may
+  have stopped following the partition. While the preferred leader does not
+  answer, it uses the ends it keeps itself until the preferred leader has
+  projected them. It keeps about 64 MiB of unprojected ends per partition. If the
+  preferred leader stays away for longer than that covers, or is down when an older
+  end is asked for, the await times out with `processCompleted: false`: ask again
+  once the preferred leader is back. A node without a copy of the instance's
+  partition asks the preferred leader, and the other copies while that is down.
+- A node that would hold no copy of any partition refuses to start, because nothing
+  would ever reach it. With one partition and `NANOBPMN_RF=3`, that is every voting
+  node after the third. Without Raft, a node must own a partition.
 
 ## Take one node down and up
 
@@ -186,6 +204,10 @@ have not checked.
    you expect with `c8ctl nano status` on that machine.
 5. Repeat steps 2 to 4 on the next machine.
 
+If the cluster has [observers](adr/0072-observer-nodes.md), upgrade them first. Once
+all voting nodes run the new release, they can refuse an observer that runs the old
+one. It then answers with old data, and creates sent to it fail, until you upgrade it.
+
 To go up several releases, finish all three machines on one release before you start
 the next. Repeat the whole procedure, including the checks, for each release.
 
@@ -228,6 +250,11 @@ address**.
 
    Between them, the two nodes must lead all three partitions (`state=Leader`).
    Do not start the empty node before that.
+
+   **Nothing stops you if you do.** The empty node votes like any other. If one of
+   the other two was down and missed writes, it and the empty node form a majority
+   without those writes: they are lost, and their keys are given out again
+   ([#4713](https://github.com/nanobpm/nano-bpm/issues/4713)).
 2. On the damaged machine, delete what is left of the data. This keeps the
    cluster settings and the secret:
 
@@ -249,6 +276,80 @@ or job was lost. A large data set takes longer.
 **Do not restore only this node from an old backup.** It would return with a log
 that lacks writes it had already confirmed. Let it copy the current state from
 the others.
+
+### The stored cluster layout
+
+The nodes of a cluster agree on a cluster layout: the members, and which of them
+hold each partition. Each node stores it in its data directory, in `layout.json`.
+**From then on the layout alone decides where the partitions are.** The settings
+no longer do.
+
+The nodes make the layout once, when all of them run a release with this feature
+and have the same settings. A new cluster does so on its first start. **An existing
+cluster does so after you have upgraded its last node.** It stores the placement it
+already has, so no partition moves. Until then it works as before.
+
+Ask a node for the layout with:
+
+```bash
+curl -s -H "Authorization: Bearer $NANOBPM_API_TOKEN" http://a.example.com:8080/debug/layout
+```
+
+| Field | Meaning |
+|---|---|
+| `layout` | The stored layout, or `null` until the nodes have agreed |
+| `waitingFor` | What the layout still waits for, or `null` |
+| `settingsDiffer` | Settings of this node that differ from the layout |
+| `leader` | `null` on a node that sees no leader of the layout group |
+| `millisSinceQuorumAck` | Keeps growing on a leader that lost the majority of the `voters` |
+
+The answer is `null` on a single node, which has no layout. **The partitions do not
+wait for the layout**: they start and keep serving without it.
+
+If `layout` stays `null`, read `waitingFor` on the first voting node (normally node
+0). The log has the same text:
+
+| Reason | What to do |
+|---|---|
+| `members [2] have not answered` | Start that node, or upgrade it |
+| `member 2 has other settings: NANOBPMN_RF is 3 here and 2 there` | Find out which value is right, correct the other node and restart it. If the cluster already has data, the nodes placed its partitions differently until now. [Back up](#backup-and-restore) first |
+| `member 3: this observer was promoted …` | Hand the votes back to the voting nodes first |
+
+After the layout is stored, the settings mean this:
+
+| Setting | Effect |
+|---|---|
+| `NANOBPMN_NODES` | Only finds the other nodes. A new address in the place of a member's old one is used. Any other difference is reported and has no effect |
+| `NANOBPMN_NODE_ID` | Must be the id of the data directory, or the node refuses to start |
+| `NANOBPMN_PARTITIONS`, `NANOBPMN_REPLICATION` | Must match the layout, or the node refuses to start |
+| `NANOBPMN_RF`, `NANOBPMN_OBSERVERS` | Ignored, with a warning if they differ |
+
+**Do not delete or edit `layout.json`, or copy it from another node.** It also holds
+the votes of its node. A node whose file is missing, unreadable or from another node
+refuses to start. Restore the whole data directory from a backup of this node, or
+empty it as in [Replace a node that lost its data](#replace-a-node-that-lost-its-data).
+A node also refuses a layout that a later release has changed. Start it with that
+release.
+
+### The node refuses to start: wrong data directory
+
+Each node records its node id in its data directory on its first start, in
+`node-identity.json`. If the id in the settings is another one, it stops with:
+
+```text
+nanobpm: refusing to start: the data directory … belongs to cluster member 1, but NANOBPMN_NODE_ID is 2. …
+```
+
+The node checks every directory it opens store files in. The directory in the
+message can therefore also be the one of `NANOBPMN_READ_DB`, or the target of a
+symlink. A separate `NANOBPMN_READ_DB` directory gets no file of its own, so the
+node cannot see that such a directory was used by another member.
+
+Correct `--node-id` (`NANOBPMN_NODE_ID`) or the data directory. **Do not delete or
+edit the file.** With the wrong id, the node would vote as another member, with
+that member's place in the cluster but not its data. A changed address does not
+matter here. `c8ctl nano clean` removes the file with the rest of the data, so an
+emptied node starts as a new directory of the same member.
 
 ## Change a machine's address
 
@@ -485,19 +586,72 @@ workers keep files there and pass references in process variables.
 ## If the cluster runs leader-durable
 
 `leader-durable` is the plugin's default. A single node confirms each write, which
-changes several rules above. The drills **permanently lost confirmed work** in
-these cases ([#4684](https://github.com/nanobpm/nano-bpm/issues/4684)):
+changes several rules above.
 
-| Do not | Result in the drill |
-|---|---|
-| Restart a node that took over a partition while the partition's owner is still down | All 154 writes made to that partition during the outage lost |
-| Start an emptied node before another node leads its partition | 111 of 333 instances lost |
-| Start two emptied nodes while the remaining node is off | 197 of 298 instances lost |
-| Give a lost machine a new address by restarting the other two | 97 of 282 instances lost |
+A node does not lead a partition while a node it can reach holds more of it, and a
+node that took a partition over still has it after its own restart
+([#4684](https://github.com/nanobpm/nano-bpm/issues/4684)). Up to server 0.30.1
+neither was true, and the drills **permanently lost confirmed work**. If you run
+one of those versions, upgrade, or avoid all four of these:
 
-- **While any node is down, do not restart the other two.** Bring the missing node
-  back first, at its **old** address. To move it, wait until all are caught up and
-  use the full stop.
+| Do not | Result in the drill, up to 0.30.1 | Now |
+|---|---|---|
+| Restart a node that took over a partition while the partition's owner is still down | All 154 writes made to that partition during the outage lost | Kept |
+| Start an emptied node before another node leads its partition | 111 of 333 instances lost | Kept, if they had been replicated |
+| Start two emptied nodes while the remaining node is off | 197 of 298 instances lost | Kept: the emptied nodes wait for the remaining one |
+| Give a lost machine a new address by restarting the other two | 97 of 282 instances lost | Not tested again: still avoid it |
+
+**Upgrading from 0.30.1 or older with `NANOBPMN_RECLAIM_HANDOFF=1`.** An upgraded
+node can stay without a copy of one partition while that partition's leader still
+runs the old release. Pause writes for about 10 seconds. Do not stop that leader
+before you have read the [upgrade note](upgrading/leader-durable-hand-off-rejoin.md):
+if another node's copy is behind, confirmed work is lost.
+
+**A partition that no node leads.** A node that holds nothing of a partition
+refuses to lead it while a node that may hold the data does not answer. This applies
+to an emptied node, to the first start of a new cluster (start all its nodes), and to
+a full stop: only the node that led a partition has it on disk, the others keep their
+copy in memory. So if you stop all nodes and start them without one:
+
+- Partitions the missing node did not lead come back by themselves, 30 to 40 seconds
+  after the start.
+- Partitions it led have no leader until it is back, however long that takes.
+  Requests for the instances they hold answer 503; new instances start on the other
+  partitions. They recover by themselves within seconds of its return, with
+  everything they held.
+
+`/v2/topology` shows this: the missing node is not in `brokers`, although `clusterSize`
+still counts it, and no node has the role `leader` for the partition. (Up to server
+0.30.1 it still reported the missing node as a healthy leader.) `/health` does not show
+it, on purpose: a probe that restarted the waiting nodes would not help. From about 30
+seconds after the start, the log and `/debug/raft` on the waiting nodes name the node
+they wait for:
+
+```text
+lineage_gate=held partition=1 node=1 reason="this node holds no data for it and node 2, which may, does not answer; ..."
+```
+
+Start the node it names. If that node never returns, either:
+
+- start an empty replacement at its old address. It leads the partition once every
+  other node answers that it holds nothing; or
+- restart **one** of the waiting nodes with `NANOBPMN_LEAD_FROM_EMPTY=1`, and remove
+  the setting afterwards. **Before that restart, let the other nodes catch up:** in
+  `/debug/raft`, every partition that node leads must show the same `applied` on each
+  running node. After a full stop the others copy those partitions again from nothing.
+  If the leader goes down before that is done, another node takes over with an
+  incomplete copy and confirmed work is lost.
+
+**Both give up whatever only the missing node held.** If it returns after the second
+option, it follows, and its own copy is kept as described below.
+
+- **Bring a missing node back at its old address.** To move it, wait until all are
+  caught up and use the full stop.
+- **A node that is off cannot be asked.** An owner with older data of its own still
+  starts leading when every node that holds more is off. When such a node returns
+  it follows the current leader, and its own copy is kept in its data directory as
+  `raft/p<N>.diverged-<epoch>-<n>`, not deleted. Start the nodes that were
+  running last first.
 - **After two nodes fail, the last one keeps confirming writes.** Those writes have
   a single copy until another node returns.
 - **A network split can confirm writes on both sides.** When it heals, one side's

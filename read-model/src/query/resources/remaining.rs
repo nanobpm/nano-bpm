@@ -1467,6 +1467,11 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+///
+/// Accepted as residual cost (#4182): the `incidents` and `user_tasks` pairs
+/// each hold an instance or element-instance key, so they cost that
+/// instance's rows. `processInstanceKey` with `state` is flat on both.
+/// `resources` and `variables` are tracked by their own issues.
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     (
         "incidents",

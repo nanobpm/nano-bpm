@@ -398,6 +398,7 @@ pub const INSTANCE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("gateway_subscriptions", FieldRule::KeyedMap),
     ("gateway_triggers", FieldRule::KeyedMap),
     ("latched_activations", FieldRule::KeySet),
+    ("element_started_at", FieldRule::KeyedMap),
     ("incidents", FieldRule::KeyList),
     ("variables_spilled", FieldRule::Exact),
     (
@@ -446,6 +447,12 @@ pub const ADHOC_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("iterations", FieldRule::Exact),
     ("completion_condition_fulfilled", FieldRule::Exact),
     ("path_seeds", FieldRule::KeyedMap),
+    ("path_roots", FieldRule::KeyToKeyMap),
+    ("path_ends", FieldRule::KeyRef),
+    ("completing", FieldRule::Exact),
+    ("interrupted", FieldRule::Exact),
+    ("cancelled", FieldRule::Exact),
+    ("outputs_applied", FieldRule::Exact),
 ];
 
 /// Every serialized field of `CompensationWait` (`src/state/types.rs`). The
@@ -1518,6 +1525,9 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     // `ScopeChildren::counts` (#3075), per-command scratch; not serialized,
     // listed so the map-field coverage guard stays a superset.
     include_str!("../../src/engine/drain_watch.rs"),
+    // `ScopePlan::parents` (#4799), a leader-local cache; not serialized,
+    // listed so the map-field coverage guard stays a superset.
+    include_str!("../../src/engine/scope_plan.rs"),
     // `SharedSet::map` / `SharedQueue::items` (#3220, #3376): internal
     // backing maps of the shared collections, which serialize as sequences;
     // listed so the map-field coverage guard stays a superset.

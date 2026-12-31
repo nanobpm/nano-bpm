@@ -15,6 +15,7 @@
 //! cut here. [`attach`] does the same for the base copy (#4438).
 
 mod attach;
+mod compaction;
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -76,7 +77,7 @@ impl Moment {
 const CUT: &str = "PL_CUT";
 /// The smallest segment size; one [`create_large`] fills it.
 const SEAL: (&str, &str) = ("NANOBPMN_JOURNAL_SEGMENT_BYTES", "1048576");
-const DRAIN: (&str, &str) = ("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "3000");
+const DRAIN: (&str, &str) = (DRAIN_TIMEOUT, "3000");
 
 /// A [`Pair`] on two hosts that can lose power.
 struct Hosts {
@@ -104,15 +105,24 @@ fn create_large(port: u16) -> String {
 
 /// Whether the journal in `dir` has a sealed segment.
 fn has_sealed(dir: &Path) -> bool {
+    has_file(dir, "journal.seg.")
+}
+
+/// Whether the journal in `dir` has a compacted segment in its cold archive.
+fn has_archived(dir: &Path) -> bool {
+    has_file(dir, "journal.cold.")
+}
+
+fn has_file(dir: &Path, prefix: &str) -> bool {
     tree(dir).keys().any(|p| {
         let name = p.file_name().unwrap().to_string_lossy();
-        name.starts_with("journal.seg.")
+        name.starts_with(prefix)
     })
 }
 
 /// Those of `acked` that the journal in `dir` does not recover.
 fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
-    let (engine, _) = seglog::recover(dir).unwrap();
+    let (engine, _) = recover_copy(dir);
     let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
     acked.iter().filter(lost).cloned().collect()
 }
@@ -243,15 +253,24 @@ impl Hosts {
         let lost = lost_writes(&self.source_dir(), &acked);
         assert!(lost.is_empty(), "{at}: the source lost {lost:?}");
         let mut source = self.source(&[]);
+        let mut others = Others::None;
         if on_a {
-            holds_all_and_serves(source.port, &mut acked);
+            others = holds_all_and_serves(source.port, &mut acked);
         } else {
             is_fenced(source.port);
         }
         if !on_b {
             self.standby_refuses_to_serve();
         }
-        finish_go_live(self, &mut source, &[], acked, &Known::new(), at, on_a);
+        finish_go_live(
+            self,
+            &mut source,
+            &[],
+            (acked, others),
+            &Known::new(),
+            at,
+            on_a,
+        );
     }
 
     fn standby_refuses_to_serve(&self) {
@@ -274,7 +293,7 @@ impl Hosts {
 
     /// Starts a node that dies before it listens.
     fn dies_at_start(&self, dir: &Path, env: &[(&str, &str)]) {
-        let mut child = self.with_source_env(env, |all| Node::spawn(dir, all));
+        let child = self.with_source_env(env, |all| Node::spawn(None, dir, all));
         until("the power is cut", || child.exited().is_some());
     }
 
@@ -323,7 +342,10 @@ fn cut_go_live(moment: Moment, n: usize, old: &str, new: &str) {
     let left = hosts.record(&hosts.standby_dir());
     let expected = if moment.durable() { new } else { old };
     assert!(is_state(left.as_ref(), expected), "{at}: {left:?}");
-    assert_eq!(has_sealed(&hosts.standby_dir()), fenced, "{at}");
+    // The checkpoint before the drain archives what it sealed (#4537).
+    if fenced {
+        assert!(has_archived(&hosts.standby_dir()), "{at}");
+    }
     // The source's fence is durable before the standby hears of it.
     assert_eq!(hosts.leaders().0, !fenced, "{at}");
     hosts.recover_go_live(acked, &at);
@@ -543,7 +565,7 @@ fn cut_journal(lost: Lost, inherited: bool, step: &str, appended: bool, sealed: 
     if sealed.is_some() {
         acked.insert(create_large(source.port));
     }
-    let end = |dir: &Path| seglog::recover(dir).unwrap().1.total_events;
+    let end = |dir: &Path| recover_copy(dir).1.total_events;
     let copied = end(&hosts.standby_dir());
     if inherited {
         // Only the process dies here, so its unsynced records stay readable.
@@ -575,6 +597,7 @@ fn cut_journal(lost: Lost, inherited: bool, step: &str, appended: bool, sealed: 
     } else {
         // The source still knows the standby, which goes on from its journal.
         hosts.standby_refuses_to_serve();
+        let acked = (acked, Others::None);
         finish_go_live(&hosts, &mut source, &[], acked, &Known::new(), &at, false);
     }
 }
@@ -719,7 +742,7 @@ fn a_real_second_hard_link_is_still_refused() {
         assert_eq!(links(), 2, "{name}: itself and its pin");
         fs::hard_link(&file, &other).unwrap();
         assert_eq!(links(), 3, "{name}");
-        let (code, _, err) = run_refused(Node::command(&copy, &env));
+        let (code, _, err) = run(Node::command(None, &copy, &env));
         assert_eq!(code, 2, "{name}: {err}");
         let expected = format!("{name} has more than one hard link");
         assert!(err.contains(&expected), "{name}: {err}");

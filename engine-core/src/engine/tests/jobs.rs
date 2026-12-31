@@ -131,7 +131,7 @@ fn adjacent_minimum_priorities_do_not_collide_in_the_activation_index() {
 
 #[test]
 fn equal_priority_jobs_activate_oldest_first() {
-    // Same priority (default 50) => FIFO by creation (key) is preserved.
+    // Same priority (default 0) => FIFO by creation (key) is preserved.
     let mut engine = Engine::new();
     engine
         .apply_command(Command::DeployProcess(linear_with_task()))
@@ -164,9 +164,8 @@ fn job_created_at_and_default_priority_are_stamped() {
         "created_at carries the command clock"
     );
     assert_eq!(
-        job.priority,
-        state::DEFAULT_JOB_PRIORITY,
-        "no priorityDefinition => default priority"
+        job.priority, 0,
+        "no priority definition => 0, as in Camunda"
     );
 }
 
@@ -534,8 +533,8 @@ fn activated_job_carries_custom_headers_and_process_identity() {
     // Instance metadata.
     assert_eq!(job.tags, vec!["vip".to_string(), "eu".to_string()]);
     assert_eq!(job.business_id, Some("order-42".to_string()));
-    // Priority defaults to the standard 50 when undeclared.
-    assert_eq!(job.priority, state::DEFAULT_JOB_PRIORITY);
+    // Priority defaults to 0 when undeclared.
+    assert_eq!(job.priority, 0);
 
     // The read-back projection (activated_job) must agree with activate_jobs.
     let projected = engine.activated_job(job.key).unwrap();
@@ -1545,7 +1544,10 @@ fn cancel_terminates_instance_and_cancels_its_job() {
         canceled_at: 0,
         deadline: None,
     }));
-    assert!(events.contains(&Event::ProcessInstanceTerminated { instance_key }));
+    assert!(events.contains(&Event::ProcessInstanceTerminated {
+        instance_key,
+        terminated_at: 0
+    }));
     assert!(!events
         .iter()
         .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. })));

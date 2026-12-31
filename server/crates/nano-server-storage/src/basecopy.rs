@@ -64,7 +64,8 @@
 //! cursor. Each shard is backed up like the single read model; the combined
 //! snapshot (`msnapshot.bin`), the per-partition segment counts (`*.ppmeta`,
 //! `journal.pphead`) and the per-partition floors are copied with the
-//! journal. [`recover_multi`](crate::seglog::recover_multi) opens the result.
+//! journal. The history files of a split shard (ADR 0075) are pinned with it.
+//! [`recover_multi`](crate::seglog::recover_multi) opens the result.
 //!
 //! Scope: a single node on the segmented journal. A cluster node holds only
 //! some of the partitions and is not a source.
@@ -76,11 +77,13 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::Engine;
+use nanobpmn_read_model::history::copy::{SplitFile, split_file};
 use nanobpmn_read_model::{CopyBarrier, ReadStore};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::durable_fs::sync_file;
 use crate::readstore::shard_db_path;
 use crate::seglog::{
     self, ACTIVE_NAME, CheckpointPermit, HEAD_NAME, INCARNATION_NAME, MULTI_SNAP_NAME,
@@ -232,11 +235,14 @@ pub fn classify(name: &str) -> Option<Disposition> {
     }
     for suffix in ["-wal", "-shm", "-journal"] {
         if let Some(db) = name.strip_suffix(suffix) {
-            return is_sqlite_store(db).then_some(Transient);
+            return (is_sqlite_store(db) || own_split_file(db).is_some()).then_some(Transient);
         }
     }
     if is_sqlite_store(name) {
         return Some(Sqlite);
+    }
+    if let Some((_, file)) = own_split_file(name) {
+        return Some(split_disposition(file));
     }
     // `external/` is the managed layout a restored copy carries (its stores
     // are copied from their configured locations, not from here).
@@ -266,15 +272,31 @@ fn is_sqlite_store(name: &str) -> bool {
     ) || is_shard_store(name)
 }
 
+/// The read-model shard a file named `read-model.p<partition>.…` belongs to.
+fn shard_of(name: &str) -> Option<String> {
+    let (p, _) = name.strip_prefix("read-model.p")?.split_once('.')?;
+    p.parse().ok().map(shard_file)
+}
+
 /// A read-model shard, or a shard's terminal archive.
 fn is_shard_store(name: &str) -> bool {
-    name.strip_prefix("read-model.p")
-        .and_then(|rest| rest.split_once('.'))
-        .and_then(|(p, _)| p.parse::<u64>().ok())
-        .is_some_and(|p| {
-            let shard = shard_file(p);
-            name == shard || name == terminal_archive_file(&shard)
-        })
+    shard_of(name).is_some_and(|shard| name == shard || name == terminal_archive_file(&shard))
+}
+
+/// Which file of the history split (ADR 0075) `name` is, beside a read model
+/// with its default name, and whether that is a shard of several partitions.
+fn own_split_file(name: &str) -> Option<(bool, SplitFile)> {
+    if let Some(file) = split_file(Path::new(READ_MODEL_NAME), name) {
+        return Some((false, file));
+    }
+    split_file(Path::new(&shard_of(name)?), name).map(|file| (true, file))
+}
+
+fn split_disposition(file: SplitFile) -> Disposition {
+    match file {
+        SplitFile::Segment(_) | SplitFile::Other => Disposition::Sqlite,
+        SplitFile::Transient => Disposition::Transient,
+    }
 }
 
 /// A file only the other layout writes: such a directory was run both with
@@ -285,6 +307,9 @@ fn is_other_layout(name: &str, partitioned: bool) -> bool {
         .iter()
         .find_map(|suffix| name.strip_suffix(suffix))
         .unwrap_or(name);
+    if let Some((of_shard, _)) = own_split_file(name) {
+        return of_shard != partitioned;
+    }
     if partitioned {
         return seglog::is_snap_file(name).is_some()
             || name == "journal.rebase-floor"
@@ -520,8 +545,9 @@ pub fn latest_snapshot_covered(dir: &Path) -> io::Result<u64> {
 /// or compaction) and `store`'s [`copy_barrier`](ReadStore::copy_barrier)
 /// held (no projection, prune or cold-jobs move), it reads the read model's
 /// cursor as the base position `B`, opens a read transaction on every SQLite
-/// store, opens every journal file the copy needs and records the length of
-/// every file of the external directories. Both are released before any byte
+/// store (the history files of a split read model included), opens every
+/// journal file the copy needs and records the length of every file of the
+/// external directories. Both are released before any byte
 /// is copied; the copy then reads only what it pinned. A store whose WAL grows
 /// past the budget while pinned aborts the copy.
 ///
@@ -647,14 +673,17 @@ fn create(
                 .iter()
                 .find(|(_, d)| crate::history_archive::in_flight_appends(d) > 0)
                 .map(|(label, _)| format!("an append to the {label} archive is still in flight"));
-            let busy = if barriers.is_some() {
-                appending
-            } else {
-                Some("the read model is busy or has not projected the whole journal".to_string())
+            let ready = match (barriers, appending) {
+                (Some(barriers), None) => Ok(barriers),
+                (Some(_), Some(why)) => Err(why),
+                (None, _) => {
+                    Err("the read model is busy or has not projected the whole journal".to_string())
+                }
             };
-            match busy {
-                None => {
-                    let pinned = pin(shared, read_models, sources)?;
+            match ready {
+                Ok(barriers) => {
+                    let history = history_files(stores, read_models, &barriers)?;
+                    let pinned = pin(shared, read_models, sources, &history)?;
                     stage(CopyStage::Pinned);
                     if shared.partitions() > 0 {
                         tracing::info!(
@@ -664,12 +693,12 @@ fn create(
                     }
                     break pinned;
                 }
-                Some(why) if Instant::now() >= deadline => {
+                Err(why) if Instant::now() >= deadline => {
                     return Err(io::Error::other(format!(
                         "base copy refused: {why}; retry later"
                     )));
                 }
-                Some(_) => {}
+                Err(_) => {}
             }
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -710,6 +739,28 @@ fn stop_stores<'a>(shared: &SegShared, stores: &[&'a ReadStore]) -> Option<Vec<C
         .collect()
 }
 
+/// The history files of every split read model (ADR 0075), held still by
+/// `barriers`: the name each has in the copy, and its path.
+fn history_files(
+    stores: &[&ReadStore],
+    read_models: &[(String, PathBuf)],
+    barriers: &[CopyBarrier<'_>],
+) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::new();
+    for ((store, (name, _)), barrier) in stores.iter().zip(read_models).zip(barriers) {
+        let files = store.split_files(barrier).map_err(|e| {
+            io::Error::other(format!("base copy refused: the history of {name}: {e}"))
+        })?;
+        let stem = name.strip_suffix(".sqlite").unwrap_or(name);
+        out.extend(
+            files
+                .into_iter()
+                .map(|(part, path)| (format!("{stem}{part}"), path)),
+        );
+    }
+    Ok(out)
+}
+
 /// Polls `ready` until it returns a value, or `None` once `give_up` passed.
 fn poll_until<T>(give_up: Instant, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
     loop {
@@ -723,19 +774,31 @@ fn poll_until<T>(give_up: Instant, mut ready: impl FnMut() -> Option<T>) -> Opti
     }
 }
 
-/// Fails when the WAL of any store still pinned grew past `budget`.
-fn check_wals(wals: &[PathBuf], budget: u64) -> io::Result<()> {
+/// The WAL of a pinned store, and its size when the copy pinned the store.
+/// SQLite keeps the file at its largest size, so only growth counts (#4537).
+#[derive(Clone)]
+struct PinnedWal {
+    path: PathBuf,
+    pinned_bytes: u64,
+}
+
+/// Fails when the WAL of any store still pinned grew by more than `budget`.
+fn check_wals(wals: &[PinnedWal], budget: u64) -> io::Result<()> {
     for wal in wals {
-        let wal_bytes = fs::metadata(wal).map_or(0, |m| m.len());
-        if wal_bytes > budget {
+        let grown = file_bytes(&wal.path).saturating_sub(wal.pinned_bytes);
+        if grown > budget {
             return Err(io::Error::other(format!(
-                "base copy aborted: the WAL {} grew to {wal_bytes} bytes while the copy held it, \
+                "base copy aborted: the WAL {} grew by {grown} bytes while the copy held it, \
                  past the budget of {budget} bytes",
-                wal.display()
+                wal.path.display()
             )));
         }
     }
     Ok(())
+}
+
+fn file_bytes(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |m| m.len())
 }
 
 fn wal_path(db: &Path) -> PathBuf {
@@ -745,6 +808,7 @@ fn wal_path(db: &Path) -> PathBuf {
 /// A SQLite store held at one committed state by an open read transaction.
 struct PinnedDb {
     src: PathBuf,
+    wal: PinnedWal,
     conn: Connection,
 }
 
@@ -764,8 +828,17 @@ impl PinnedDb {
             r.get::<_, i64>(0)
         })
         .map_err(to_io)?;
+        // Sample the WAL only once the snapshot is pinned: a checkpoint before
+        // the pin may truncate it, and a baseline taken earlier would then hide
+        // the growth the pin causes.
+        let wal = wal_path(src);
+        let wal = PinnedWal {
+            pinned_bytes: file_bytes(&wal),
+            path: wal,
+        };
         Ok(Self {
             src: src.to_path_buf(),
+            wal,
             conn,
         })
     }
@@ -776,9 +849,9 @@ impl PinnedDb {
     }
 
     /// Writes the pinned state to `dst`, a page batch at a time, aborting when
-    /// the WAL of any still-pinned store (`wals`) grows past `budget` bytes: a
+    /// the WAL of any still-pinned store (`wals`) grows by over `budget` bytes: a
     /// pinned read keeps every later commit in its WAL until it is released.
-    fn backup_to(&self, dst: &Path, budget: u64, wals: &[PathBuf]) -> io::Result<()> {
+    fn backup_to(&self, dst: &Path, budget: u64, wals: &[PinnedWal]) -> io::Result<()> {
         let src = &self.src;
         let to_io = |e: rusqlite::Error| io::Error::other(format!("{}: {e}", src.display()));
         let mut to = Connection::open(dst).map_err(to_io)?;
@@ -801,7 +874,7 @@ impl PinnedDb {
             .map_err(to_io)?;
         drop(to);
         // A writable handle: Windows refuses `sync_all` on a read-only one.
-        OpenOptions::new().write(true).open(dst)?.sync_all()
+        sync_file(&OpenOptions::new().write(true).open(dst)?)
     }
 }
 
@@ -951,10 +1024,13 @@ struct Pinned {
 }
 
 /// Pins the copy's state. Runs under the barrier: keep it to opening handles.
+/// `history` are the files [`ReadStore::split_files`] names, by their names in
+/// the copy.
 fn pin(
     shared: &SegShared,
     read_models: &[(String, PathBuf)],
     sources: &BaseCopySources,
+    history: &[(String, PathBuf)],
 ) -> io::Result<Pinned> {
     let src = shared.dir.as_path();
     let partitioned = shared.partitions() > 0;
@@ -989,6 +1065,12 @@ fn pin(
     for name in &names {
         let kind = classify(name)
             .or_else(|| classify_configured(name, &configured))
+            .or_else(|| {
+                read_models
+                    .iter()
+                    .find_map(|(_, path)| split_file(path, name))
+                    .map(split_disposition)
+            })
             .or_else(|| {
                 external_here
                     .iter()
@@ -1052,6 +1134,9 @@ fn pin(
     let base: u64 = cursors.iter().sum();
     let mut sqlite = Vec::new();
     for (name, path) in &sources.sqlite {
+        sqlite.push((name.clone(), PinnedDb::open(path)?));
+    }
+    for (name, path) in history {
         sqlite.push((name.clone(), PinnedDb::open(path)?));
     }
 
@@ -1181,7 +1266,7 @@ fn pin_partitions(
         None => active.clone(),
         Some(seg) => {
             let name = seglog::pp_meta_name(seg.start);
-            seglog::read_pp_meta(&shared.dir.join(&name))
+            seglog::read_pp_meta(&shared.dir.join(&name))?
                 .filter(|v| v.len() == cursors.len() && v.iter().sum::<u64>() == seg.start)
                 .ok_or_else(|| {
                     invalid(format!(
@@ -1263,7 +1348,7 @@ fn write(
         first_retained,
         mut read_models,
         partitions,
-        sqlite,
+        mut sqlite,
         snapshot,
         cold,
         sealed,
@@ -1287,15 +1372,25 @@ fn write(
     // (an early error drops, and so releases, every remaining pin).
     // The full history digest of the pinned snapshot the backup writes. The
     // scan keeps every store pinned, so it checks every WAL as it goes.
-    let wals: Vec<PathBuf> = read_models
+    let wals: Vec<PinnedWal> = read_models
         .iter()
         .chain(&sqlite)
-        .map(|(_, db)| wal_path(&db.src))
+        .map(|(_, db)| db.wal.clone())
         .collect();
     let mut digests = Vec::with_capacity(read_models.len());
-    for (_, db) in &mut read_models {
+    for (read_model, db) in &mut read_models {
         let scan_wals = wals.clone();
-        let digest = history_digest::digest_pinned(&mut db.conn, move || {
+        // This read model's own history: every shard numbers its files from 1.
+        let mut segments = sqlite
+            .iter_mut()
+            .filter_map(
+                |(name, db)| match split_file(Path::new(read_model), name)? {
+                    SplitFile::Segment(id) => Some((id, &mut db.conn)),
+                    SplitFile::Other | SplitFile::Transient => None,
+                },
+            )
+            .collect();
+        let digest = history_digest::digest_pinned(&mut db.conn, &mut segments, move || {
             check_wals(&scan_wals, budget).err().map(|e| e.to_string())
         })
         .map_err(|e| {
@@ -1450,7 +1545,7 @@ fn copy_pinned(file: PinnedFile, dest: &Path) -> io::Result<ManifestFile> {
             file.name, file.len
         )));
     }
-    to.sync_all()?;
+    sync_file(&to)?;
     drop(to);
     fs::set_permissions(&target, file.file.metadata()?.permissions())?;
     manifest_entry(dest, &file.name)
@@ -1522,7 +1617,7 @@ fn copy_journal(
                 tail_file.name
             )));
         }
-        to.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        sync_file(&to.into_inner().map_err(|e| e.into_error())?)?;
         files.push(manifest_entry(dest, ACTIVE_NAME)?);
     }
     write_synced(&dest.join(HEAD_NAME), tail_start.to_string().as_bytes())?;
@@ -1630,7 +1725,7 @@ fn claim_dest(dest: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(not_empty()),
         Err(e) => return Err(e),
     };
-    f.sync_all()?;
+    sync_file(&f)?;
     drop(f);
     seglog::fsync_dir(dest)?;
     let mut others = false;
@@ -1667,12 +1762,15 @@ pub fn remove_base_copy(dir: &Path) -> io::Result<()> {
         return seglog::fsync_dir(parent_dir_of(dir));
     }
     let marker = dir.join(IN_PROGRESS_NAME);
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&marker)?
-        .sync_all()?;
+    // The handle closes here: on Windows one still open could keep the deleted
+    // marker's name, and so the directory, in place.
+    sync_file(
+        &fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&marker)?,
+    )?;
     seglog::fsync_dir(dir)?;
     persisted("stale copy marked")?;
     for entry in fs::read_dir(dir)? {
@@ -1714,7 +1812,7 @@ fn restrict_dest(_dest: &Path) -> io::Result<()> {
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = File::create(path)?;
     f.write_all(bytes)?;
-    f.sync_all()
+    sync_file(&f)
 }
 
 fn sha256_file(path: &Path) -> io::Result<(u64, String)> {
@@ -1756,7 +1854,7 @@ fn write_manifest(dest: &Path, manifest: &Manifest) -> io::Result<()> {
     {
         let mut w = BufWriter::new(File::create(&tmp)?);
         w.write_all(&json)?;
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        sync_file(&w.into_inner().map_err(|e| e.into_error())?)?;
     }
     fs::rename(&tmp, dest.join(MANIFEST_NAME))?;
     seglog::fsync_dir(dest)
@@ -1863,7 +1961,9 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
     } else {
         // The copied journal knows how many partitions it has, so a manifest
         // that lists fewer (even one that stood at 0) is caught here.
-        let counts = seglog::read_pphead(&dir.join(PPHEAD_NAME)).map(|c| c.len());
+        let counts = seglog::read_pphead(&dir.join(PPHEAD_NAME))
+            .map_err(BaseCopyError::Io)?
+            .map(|c| c.len());
         if counts != Some(manifest.partitions.len()) {
             return Err(BaseCopyError::Corrupt(format!(
                 "the manifest lists {} partitions, {PPHEAD_NAME} holds the counts of {}",

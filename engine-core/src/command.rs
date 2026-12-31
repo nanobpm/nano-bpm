@@ -664,6 +664,14 @@ pub enum Command {
         retries: Option<i32>,
         #[cfg_attr(feature = "serde", serde(default))]
         timeout: Option<i64>,
+        /// New activation priority, any 32-bit integer (#4663). An older peer
+        /// would ignore it, so the entry needs
+        /// [`crate::model_capability::JOB_PRIORITY_CAPABILITY`].
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        priority: Option<i32>,
         #[cfg_attr(feature = "serde", serde(default))]
         lease_token: Option<String>,
     },

@@ -22,8 +22,8 @@ pub const HANDOVER_NAME: &str = "handover.json";
 /// The source's list of every drain attempt it ended unfenced ([`note_abort`]).
 pub const ABORTS_NAME: &str = "handover-aborts.json";
 
-/// Enables the test hooks of the base copy, the handover and an observer's
-/// promotion marker (`1` or `true`).
+/// Enables the test hooks of the base copy, the handover, an observer's
+/// promotion marker and a voter's adoption record (`1` or `true`).
 pub const DEBUG_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY";
 /// Test hook, honoured only with [`DEBUG_ENV`]: the named point is where the
 /// process is killed, or where the named fault happens.
@@ -392,8 +392,7 @@ pub fn lock_archive(dir: &Path, exclusive: bool) -> io::Result<fs::File> {
 pub fn forget_applied(dir: &Path) -> io::Result<()> {
     if matches!(load(dir)?, Some(Record::Applied { .. })) {
         fs::remove_file(dir.join(HANDOVER_NAME))?;
-        #[cfg(unix)]
-        fs::File::open(dir)?.sync_all()?;
+        crate::durable_fs::sync_dir(dir)?;
     }
     Ok(())
 }

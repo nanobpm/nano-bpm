@@ -2718,33 +2718,20 @@ async fn a_migration_during_a_subscription_search_never_reveals_the_source_eleme
     }
 }
 
-/// #4136 review: a subscription on the message partition has its instance on
-/// another shard, which no snapshot covers, and a migration leaves its
-/// element id alone. A `pa`-only caller sees it only if `pa` declares the
-/// element, whenever the migration lands; a caller who may read every process
-/// sees every row.
-#[tokio::test]
-async fn a_migrated_subscription_on_the_message_partition_hides_its_source_element() {
-    use nanobpmn_engine_core::Event;
-
-    use crate::search::agent_wait::interleave::{self, Point};
-
+/// A multi-partition node with `models` deployed as `pa` and `pb`, and one
+/// projected instance of each process in `started`.
+async fn multi_partition_instances(
+    models: Vec<nanobpmn_engine_core::ProcessDefinition>,
+    started: &[&str],
+) -> (ServerImpl, Vec<u64>) {
     let server = crate::subscription_placement_tests::single_node_multi_partition();
-    let secret = ProcessBuilder::new("pb")
-        .start_event("s")
-        .service_task("secret", "w")
-        .end_event("e")
-        .connect("s", "secret")
-        .connect("secret", "e")
-        .build()
-        .expect("valid model");
     let names = ["pa", "pb"]
         .map(|id| (id.to_string(), format!("{id}.bpmn")))
         .into_iter()
         .collect();
     server
         .deploy_resources_locally(
-            vec![service("pa"), secret],
+            models,
             &names,
             Vec::new(),
             &std::collections::HashMap::new(),
@@ -2753,47 +2740,67 @@ async fn a_migrated_subscription_on_the_message_partition_hides_its_source_eleme
         .await
         .expect("deploy succeeds");
     let mut instances = Vec::new();
-    for id in ["pa", "pb"] {
+    for id in started {
         let (key, _) = server
-            .create_for_stream(Some(id.into()), None, Default::default())
+            .create_for_stream(Some((*id).into()), None, Default::default())
             .await
             .expect("instance starts");
         instances.push(key);
     }
     let mut projected = false;
     for _ in 0..500 {
-        if instances
-            .iter()
-            .all(|k| server.store.process_instance(*k).is_some())
-        {
-            projected = true;
+        projected = instances.iter().all(|k| {
+            server.store.process_instance(*k).is_some()
+                && !server.store.element_instances_of_instance(*k).is_empty()
+        });
+        if projected {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(projected, "the read model projects the instances");
-    for (n, (instance, element)) in instances.iter().zip(["work", "secret"]).enumerate() {
-        let owner = server.store.shard_for(*instance).expect("an owner");
-        let (_, message_shard) = server
-            .store
-            .shards()
-            .into_iter()
-            .find(|(_, s)| !Arc::ptr_eq(s, &owner))
-            .expect("another shard");
-        message_shard
-            .export(&[&Event::MessageSubscriptionCreated {
-                subscription_key: 9_200_001 + n as u64,
-                instance_key: *instance,
-                element_instance_key: *instance + 1,
-                element_id: element.to_string(),
-                message_name: "m".to_string(),
-                correlation_key: "k".to_string(),
-                kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
-                start_message_key: None,
-                process_id: None,
-            }])
-            .expect("subscription projects");
+    (server, instances)
+}
+
+/// The shard holding `instance` and one that does not.
+fn owner_and_message_shard(
+    server: &ServerImpl,
+    instance: u64,
+) -> (
+    Arc<crate::readstore::ReadStore>,
+    Arc<crate::readstore::ReadStore>,
+) {
+    let owner = server.store.shard_for(instance).expect("an owner");
+    let (_, other) = server
+        .store
+        .shards()
+        .into_iter()
+        .find(|(_, s)| !Arc::ptr_eq(s, &owner))
+        .expect("another shard");
+    (owner, other)
+}
+
+fn subscription_event(
+    subscription_key: u64,
+    instance: u64,
+    host: u64,
+    element: &str,
+) -> nanobpmn_engine_core::Event {
+    nanobpmn_engine_core::Event::MessageSubscriptionCreated {
+        subscription_key,
+        instance_key: instance,
+        element_instance_key: host,
+        element_id: element.to_string(),
+        message_name: "m".to_string(),
+        correlation_key: "k".to_string(),
+        kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+        start_message_key: None,
+        process_id: None,
     }
+}
+
+/// `server` with authorizations enforced and `alice` limited to `pa`.
+async fn limited_to_pa(server: ServerImpl) -> Fixture {
     server
         .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
             authorizations_enabled: true,
@@ -2811,39 +2818,107 @@ async fn a_migrated_subscription_on_the_message_partition_hides_its_source_eleme
         PermissionType::ReadProcessInstance,
     )
     .await;
-    let s = &f.server;
-    let row = |p: &str, e: &str| (p.to_string(), e.to_string());
-    let bodies = [
-        serde_json::json!({}),
-        serde_json::json!({ "sort": [{ "field": "messageName" }] }),
-    ];
+    f
+}
 
-    // Migrated after the first read, then already migrated.
-    let owner = s.store.shard_for(instances[1]).expect("an owner");
-    let migrated = migration_event(s, instances[1], "pa", ("secret", "work"));
-    // This in-memory cluster projects a deployment on the deploying shard only;
-    // the migration projects against its own shard's copy.
-    let target = s
+/// Makes `target` known to `instance`'s own shard: this in-memory cluster
+/// projects a deployment on the deploying shard only, and a migration projects
+/// against its own shard's copy.
+fn project_target(s: &ServerImpl, instance: u64, target: &str) {
+    let key = s
         .store
         .process_definitions()
         .into_iter()
-        .find(|d| d.process_id == "pa")
-        .expect("pa is deployed")
+        .find(|d| d.process_id == target)
+        .expect("the target is deployed")
         .key as i64;
-    owner
+    s.store
+        .shard_for(instance)
+        .expect("an owner")
         .with_read_conn(|c| {
             c.execute(
                 "INSERT OR IGNORE INTO process_definitions (process_id, key, version, xml) \
-                 VALUES ('pa', ?1, 1, '')",
-                [target],
+                 VALUES (?1, ?2, 1, '')",
+                rusqlite::params![target, key],
             )?;
             c.execute(
                 "INSERT OR IGNORE INTO definition_elements VALUES (?1, 'work', 'SERVICE_TASK', NULL)",
-                [target],
+                [key],
             )?;
             Ok(())
         })
         .expect("target definition");
+}
+
+/// The active subscriptions the definition statistics count.
+async fn active_subscriptions(s: &ServerImpl) -> i64 {
+    use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as Stats;
+    let r = ok!(
+        s.get_process_definition_message_subscription_statistics_impl(&None),
+        Stats::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult
+    );
+    let r = serde_json::to_value(r).expect("json");
+    r["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|i| i["activeSubscriptions"].as_i64().expect("a count"))
+        .sum()
+}
+
+/// The walked and the in-memory subscription search.
+fn subscription_searches() -> [serde_json::Value; 2] {
+    [
+        serde_json::json!({}),
+        serde_json::json!({ "sort": [{ "field": "messageName" }, { "field": "elementId" }] }),
+    ]
+}
+
+/// #4136 review: a subscription on the message partition has its instance on
+/// another shard, which no snapshot covers. A `pa`-only caller never sees it,
+/// whenever a migration lands, but still sees the row its instance's own shard
+/// holds; a caller who may read every process sees every row.
+#[tokio::test]
+async fn a_subscription_off_its_instances_partition_is_hidden_from_a_limited_caller() {
+    use crate::search::agent_wait::interleave::{self, Point};
+
+    let secret = ProcessBuilder::new("pb")
+        .start_event("s")
+        .service_task("secret", "w")
+        .end_event("e")
+        .connect("s", "secret")
+        .connect("secret", "e")
+        .build()
+        .expect("valid model");
+    let (server, instances) =
+        multi_partition_instances(vec![service("pa"), secret], &["pa", "pb"]).await;
+    for (n, (instance, element)) in instances.iter().zip(["work", "secret"]).enumerate() {
+        let (_, message_shard) = owner_and_message_shard(&server, *instance);
+        message_shard
+            .export(&[&subscription_event(
+                9_200_001 + n as u64,
+                *instance,
+                *instance + 1,
+                element,
+            )])
+            .expect("subscription projects");
+    }
+    let (own, _) = owner_and_message_shard(&server, instances[0]);
+    own.export(&[&subscription_event(
+        9_200_003,
+        instances[0],
+        instances[0] + 2,
+        "own",
+    )])
+    .expect("subscription projects");
+    let f = limited_to_pa(server).await;
+    let s = &f.server;
+    let row = |p: &str, e: &str| (p.to_string(), e.to_string());
+
+    // Migrated after the first read, then already migrated.
+    let migrated = migration_event(s, instances[1], "pa", ("secret", "work"));
+    project_target(s, instances[1], "pa");
+    let owner = s.store.shard_for(instances[1]).expect("an owner");
     let reached = std::rc::Rc::new(std::cell::Cell::new(false));
     let seen = std::rc::Rc::clone(&reached);
     let hook = interleave::install(move |point| {
@@ -2851,13 +2926,14 @@ async fn a_migrated_subscription_on_the_message_partition_hides_its_source_eleme
             owner.export(&[&migrated]).expect("migration projects");
         }
     });
-    for body in &bodies {
+    for body in &subscription_searches() {
         let r = as_alice(open_subscription_search(s, body)).await;
-        assert_eq!(open_rows(&r), [row("pa", "work")], "{body}");
+        assert_eq!(open_rows(&r), [row("pa", "own")], "{body}");
         assert_eq!(r["page"]["totalItems"], 1, "{body}");
     }
     assert!(reached.get(), "the migration was interleaved");
     drop(hook);
+    assert_eq!(as_alice(active_subscriptions(s)).await, 1);
 
     process_grant(
         &f,
@@ -2865,13 +2941,102 @@ async fn a_migrated_subscription_on_the_message_partition_hides_its_source_eleme
         PermissionType::ReadProcessInstance,
     )
     .await;
-    for body in &bodies {
+    for body in &subscription_searches() {
         let r = as_alice(open_subscription_search(s, body)).await;
         assert_eq!(
             open_rows(&r),
-            [row("pa", "secret"), row("pa", "work")],
+            [row("pa", "own"), row("pa", "secret"), row("pa", "work")],
             "{body}"
         );
+    }
+    assert_eq!(as_alice(active_subscriptions(s)).await, 3);
+}
+
+/// R9358: an instance migrates from `pa` to `pb`, both declaring `work`, and
+/// the message partition projects the subscription it opened under `pb` before
+/// the instance's partition projects the migration. A `pa`-only caller sees
+/// neither the row nor its count, open or once correlated, and no message wait
+/// that only the declared element would tie to `pa`.
+#[tokio::test]
+async fn a_subscription_projected_before_its_migration_never_leaks_to_the_source_reader() {
+    let (server, instances) =
+        multi_partition_instances(vec![service("pa"), service("pb")], &["pa"]).await;
+    let instance = instances[0];
+    let (owner, message_shard) = owner_and_message_shard(&server, instance);
+    let subscription = 9_400_001;
+    // Hosted on the process scope, which has no element instance row.
+    message_shard
+        .export(&[&subscription_event(
+            subscription,
+            instance,
+            instance,
+            "work",
+        )])
+        .expect("subscription projects");
+    let f = limited_to_pa(server).await;
+    let s = &f.server;
+    let row = |p: &str, e: &str| (p.to_string(), e.to_string());
+
+    let hidden = || async {
+        for body in &subscription_searches() {
+            let r = as_alice(open_subscription_search(s, body)).await;
+            assert_eq!(r["items"], serde_json::json!([]), "{body}");
+            assert_eq!(r["page"]["totalItems"], 0, "{body}");
+        }
+        assert_eq!(as_alice(active_subscriptions(s)).await, 0);
+        for sorted in [false, true] {
+            assert_eq!(as_alice(message_waits(s, sorted)).await, []);
+        }
+    };
+    assert_eq!(
+        s.store
+            .process_instance(instance)
+            .expect("projected")
+            .process_definition_id,
+        "pa",
+        "the instance's partition lags"
+    );
+    hidden().await;
+    // Only the job's wait on the element instance is counted.
+    assert_eq!(
+        as_alice(wait_statistics(s, instance)).await,
+        Ok(vec![("work".to_string(), 1)])
+    );
+
+    // Correlated while the instance's partition still lags.
+    message_shard
+        .export(&[&nanobpmn_engine_core::Event::MessageCorrelated {
+            subscription_key: subscription,
+            message_key: 9_400_002,
+            instance_key: instance,
+            element_instance_key: instance,
+            element_id: "work".to_string(),
+            variables: Default::default(),
+            boundary_element_id: None,
+        }])
+        .expect("correlation projects");
+    hidden().await;
+
+    // The migration lands: the instance is `pb`'s, so nothing appears.
+    let second = subscription_event(subscription + 2, instance, instance, "work");
+    message_shard
+        .export(&[&second])
+        .expect("subscription projects");
+    let migrated = migration_event(s, instance, "pb", ("work", "work"));
+    project_target(s, instance, "pb");
+    owner.export(&[&migrated]).expect("migration projects");
+    hidden().await;
+
+    process_grant(
+        &f,
+        ResourceMatcher::Any,
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    for body in &subscription_searches() {
+        let r = as_alice(open_subscription_search(s, body)).await;
+        assert_eq!(open_rows(&r), [row("pb", "work")], "{body}");
+        assert_eq!(r["page"]["totalItems"], 2, "open and correlated: {body}");
     }
 }
 
@@ -2943,36 +3108,12 @@ async fn wait_statistics(s: &ServerImpl, instance: u64) -> Result<Vec<(String, i
 
 /// #4136 review: a MESSAGE wait on the message partition takes its process
 /// and element from its instance's shard, in the paged and the sorted search
-/// and in the statistics. A wait on an element that shard does not hold is
-/// attributed only if the instance's process declares the element: otherwise
-/// only a caller who may read every process sees it.
+/// and in the statistics. Only a caller who may read every process sees a wait
+/// on an element that shard does not hold.
 #[tokio::test]
 async fn cross_partition_message_waits_follow_their_instance() {
-    use nanobpmn_engine_core::Event;
-
-    let server = crate::subscription_placement_tests::single_node_multi_partition();
-    let names = ["pa", "pb"]
-        .map(|id| (id.to_string(), format!("{id}.bpmn")))
-        .into_iter()
-        .collect();
-    server
-        .deploy_resources_locally(
-            vec![service("pa"), service("pb")],
-            &names,
-            Vec::new(),
-            &std::collections::HashMap::new(),
-            "<default>",
-        )
-        .await
-        .expect("deploy succeeds");
-    let mut instances = Vec::new();
-    for id in ["pa", "pb"] {
-        let (key, _) = server
-            .create_for_stream(Some(id.into()), None, Default::default())
-            .await
-            .expect("instance starts");
-        instances.push(key);
-    }
+    let (server, instances) =
+        multi_partition_instances(vec![service("pa"), service("pb")], &["pa", "pb"]).await;
     let work_of = |instance: u64| {
         server
             .store
@@ -2990,25 +3131,14 @@ async fn cross_partition_message_waits_follow_their_instance() {
     }
     assert_eq!(work.len(), 2, "the read model projects the elements");
     let seed = |subscription_key: u64, instance: u64, host: u64, element: &str| {
-        let owner = server.store.shard_for(instance).expect("an owner");
-        let (_, message_shard) = server
-            .store
-            .shards()
-            .into_iter()
-            .find(|(_, s)| !Arc::ptr_eq(s, &owner))
-            .expect("another shard");
+        let (_, message_shard) = owner_and_message_shard(&server, instance);
         message_shard
-            .export(&[&Event::MessageSubscriptionCreated {
+            .export(&[&subscription_event(
                 subscription_key,
-                instance_key: instance,
-                element_instance_key: host,
-                element_id: element.to_string(),
-                message_name: "m".to_string(),
-                correlation_key: "k".to_string(),
-                kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
-                start_message_key: None,
-                process_id: None,
-            }])
+                instance,
+                host,
+                element,
+            )])
             .expect("subscription projects");
     };
     // The subscription keeps the id its element had before a migration.
@@ -3040,23 +3170,7 @@ async fn cross_partition_message_waits_follow_their_instance() {
             })
             .expect("element types");
     }
-    server
-        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
-            authorizations_enabled: true,
-            multi_tenancy_checks_enabled: false,
-        }))
-        .await
-        .expect("policy applies");
-    let f = Fixture {
-        server,
-        instances: Default::default(),
-    };
-    process_grant(
-        &f,
-        ResourceMatcher::Id("pa".into()),
-        PermissionType::ReadProcessInstance,
-    )
-    .await;
+    let f = limited_to_pa(server).await;
     let s = &f.server;
     let elements = |rows: &[(String, String, String)]| -> Vec<(String, String)> {
         rows.iter().map(|r| (r.0.clone(), r.1.clone())).collect()
@@ -3066,13 +3180,13 @@ async fn cross_partition_message_waits_follow_their_instance() {
 
     for sorted in [false, true] {
         let rows = as_alice(message_waits(s, sorted)).await;
-        assert_eq!(elements(&rows), [row("pa", "s"), row("pa", "work")]);
-        assert_eq!(rows[1].2, work_type);
+        assert_eq!(elements(&rows), [row("pa", "work")]);
+        assert_eq!(rows[0].2, work_type);
     }
     // The job and the message wait park on the one element instance.
     assert_eq!(
         as_alice(wait_statistics(s, instances[0])).await,
-        Ok(vec![count("s", 1), count("work", 1)])
+        Ok(vec![count("work", 1)])
     );
     assert_eq!(as_alice(wait_statistics(s, instances[1])).await, Err(403));
 

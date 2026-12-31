@@ -1745,6 +1745,8 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
+ "tikv-jemalloc-ctl",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -1759,6 +1761,7 @@ dependencies = [
  "futures-util",
  "nano-server-storage",
  "nanobpmn-engine-core",
+ "serde",
  "serde_yaml",
  "tikv-jemalloc-ctl",
  "tokio",
@@ -1788,6 +1791,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 
@@ -1865,7 +1869,7 @@ dependencies = [
 
 [[package]]
 name = "nanobpm-gateway-rest-server"
-version = "0.30.1"
+version = "0.31.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1986,9 +1990,11 @@ dependencies = [
  "js-sys",
  "nanobpmn-engine-core",
  "rusqlite",
+ "serde",
  "serde_json",
  "sqlite-wasm-rs",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

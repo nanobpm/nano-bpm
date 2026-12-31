@@ -56,10 +56,11 @@ const filters = Object.keys(workflow.jobs.changes.outputs)
 
 /**
  * Run ci.yml for an event with every path filter matching (unless `changed`
- * narrows it) and every job that runs succeeding (unless listed in `failing`).
+ * narrows it) and every job that runs succeeding, unless listed in `failing`
+ * or given another result in `results`.
  * Returns job id -> `{ name, result }`.
  */
-function runCi(github, { changed = filters, failing = [] } = {}) {
+function runCi(github, { changed = filters, failing = [], results = {} } = {}) {
   const done = {};
   const outcome = (id) => {
     if (done[id]) return done[id];
@@ -75,13 +76,21 @@ function runCi(github, { changed = filters, failing = [] } = {}) {
       Boolean(evaluate(condition, context));
     let result = runs ? "success" : "skipped";
     if (runs && failing.includes(id)) result = "failure";
-    if (runs && id === "merge-gates") {
-      const step = job.steps.find((s) => /ci-needs-gate/.test(s.run ?? ""));
+    result = results[id] ?? result;
+    const step = job.steps?.find((s) =>
+      /node scripts\/ci-needs-gate\.mjs/.test(s.run ?? ""),
+    );
+    if (runs && step) {
       assert.equal(step.env.NEEDS, "${{ toJSON(needs) }}");
       const args = step.run.trim().split(/\s+/).slice(2);
       if (gateFailures(JSON.stringify(needs), args).length)
         result = "failure";
     }
+    // An inline guard on a needed job's result (`determinism`).
+    const guard = (s) =>
+      /\bneeds\./.test(s.if ?? "") && /^exit 1\s*$/m.test(s.run ?? "");
+    if (runs && job.steps?.some((s) => guard(s) && evaluate(s.if, context)))
+      result = "failure";
     const name = String(job.name ?? id);
     done[id] = {
       result,
@@ -152,12 +161,13 @@ function blocking(...runs) {
     .map((c) => c.name);
 }
 
-// `schemas` and `website-snippet` have no `if`: always-on guards.
+// `schemas`, `nano-coder-docs-live` and `website-snippet` have no `if`: always-on.
 const QUICK = [
   "changes",
   "fmt",
   "intermittent-tests-gate",
   "merge-gates",
+  "nano-coder-docs-live",
   "schemas",
   "server-build",
   "server-clippy",
@@ -262,6 +272,44 @@ test("the gate fails when any required job, the guards or `changes` fails", () =
   // `changes` dying before the tier is known fails under the required name.
   const context = { needs: { changes: { result: "failure", outputs: {} } } };
   assert.equal(evaluate(gate.name, context), GATE);
+});
+
+// Jobs that may fail without blocking a merge. Both depend on something outside
+// the repository; optionalChecks in AGENTS.md gives each reason.
+const NON_BLOCKING = ["nano-coder-docs-live", "parity-runtime"];
+
+test("every ci.yml job fails the gate when it fails, unless exempt (#5021)", () => {
+  const passing = Object.keys(workflow.jobs).filter(
+    (id) =>
+      runCi(batch, { failing: [id] })["merge-gates"].result !== "failure",
+  );
+  assert.deepEqual(passing.sort(), NON_BLOCKING);
+});
+
+test("no blocking job fetches the live nano-coder docs (#5021)", () => {
+  const live = Object.entries(workflow.jobs)
+    .filter(([, job]) =>
+      job.steps?.some(
+        (s) =>
+          (/website\/build\.mjs/.test(s.run ?? "") &&
+            s.env?.NANO_CODER_DOCS_OFFLINE !== "1") ||
+          (s.uses === "./.github/actions/site-build" &&
+            s.with?.["nano-coder-docs-offline"] !== "true"),
+      ),
+    )
+    .map(([id]) => id);
+  assert.deepEqual(live, ["nano-coder-docs-live"]);
+});
+
+test("the server gates fail unless every test shard succeeds (#4882)", () => {
+  // A matrix job's result covers all its legs: one leg that fails or times out
+  // makes it `failure`, one that is cancelled makes it `cancelled`.
+  for (const event of [pr("ready_for_review"), batch, push])
+    for (const result of ["failure", "cancelled", "skipped"]) {
+      const jobs = runCi(event, { results: { "server-test": result } });
+      assert.equal(jobs.server.result, "failure", result);
+      assert.equal(jobs["merge-gates"].result, "failure", result);
+    }
 });
 
 test("a failing upgrade harness blocks a batch; its absence does not block a PR", () => {

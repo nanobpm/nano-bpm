@@ -1508,20 +1508,31 @@ async fn reader_loop(
                 // `caller` member a client sends is never read. On the
                 // authenticated cluster channel it is the ORIGINAL caller the
                 // forwarding peer carried on the frame, never the peer.
-                let caller = match channel {
-                    Channel::Client => principal.and_then(crate::security_gate::caller_of),
-                    _ => match nano_falcon_protocol::decode_frame_caller(&text) {
-                        Ok(caller) => caller,
+                //
+                // #4043: a peer's internal frames (routing, partition copies)
+                // are not a client's command and must never be shed here.
+                let (caller, client) = match channel {
+                    Channel::Client => (principal.and_then(crate::security_gate::caller_of), true),
+                    _ => match nano_falcon_protocol::decode_frame_origin(&text) {
+                        Ok(origin) => {
+                            let client = origin.is_client_command(&frame);
+                            (origin.caller, client)
+                        }
                         Err(e) => {
                             conn.send(reject_frame(&frame, &e));
                             continue;
                         }
                     },
                 };
-                // #4020: a frame is a client's inbound command, so every
-                // queue in front of the engine bounds its wait.
-                nano_server_raft::caller::ingress(
+                // #4020: every queue in front of the engine bounds the wait
+                // of a client's inbound command. #4575: a peer can also mark a
+                // frame as the continuation of an accepted request, which only
+                // exempts it from strict enforcement, never from shedding.
+                let continuation = frame_is_internal_work(channel, &text, &frame);
+                nano_server_raft::caller::forwarded(
                     caller,
+                    client,
+                    continuation,
                     handle_client_frame(server, registry, conn, default_worker, frame, channel),
                 )
                 .await;
@@ -1647,7 +1658,7 @@ fn finish_rest_create(
     conn: &Arc<Connection>,
     corr: u64,
     outcome: Result<(nanobpmn_engine_core::Key, bool), (u16, String)>,
-    await_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    await_slot: Option<AwaitSlot>,
     fetch_variables: Option<Vec<String>>,
     request_timeout: Option<i64>,
 ) {
@@ -1661,9 +1672,9 @@ fn finish_rest_create(
                     "processCompleted": sync_completed,
                 })),
             });
-            if let Some(permit) = await_permit {
+            if let Some(slot) = await_slot {
                 spawn_await_completion(
-                    permit,
+                    slot,
                     server.clone(),
                     conn.clone(),
                     corr,
@@ -1817,6 +1828,9 @@ async fn handle_client_frame_body(
         ClientFrame::AwaitPendingOpens { .. } => "await_pending_opens",
         ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
         ClientFrame::RaftReadIndex { .. } => "raft_read_index",
+        ClientFrame::ReplicaLineage { .. } => "replica_lineage",
+        ClientFrame::ReplicaStatus { .. } => "replica_status",
+        ClientFrame::LayoutGroup { .. } => "layout_group",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
         ClientFrame::UpdateJob { .. } => "update_job",
@@ -1826,6 +1840,7 @@ async fn handle_client_frame_body(
         ClientFrame::ExportingPhase { .. } => "exporting_phase",
         ClientFrame::ExportingReplicaPhase { .. } => "exporting_replica_phase",
         ClientFrame::PromotionLineages { .. } => "promotion_lineages",
+        ClientFrame::HistoryExchange { .. } => "history_exchange",
         ClientFrame::ApplyIdentityCommand { .. } => "apply_identity_command",
         ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::ApplyResourceDeletionFence { .. } => "apply_resource_deletion_fence",
@@ -1851,6 +1866,19 @@ async fn handle_client_frame_body(
         ClientFrame::HandoffFailed { .. } => "handoff_failed",
     };
     crate::metrics::record_stream_frame(frame_type);
+    #[cfg(test)]
+    if let Some(probe) = server
+        .frame_work_kind_for_test
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        let _ = probe.send((
+            frame_type,
+            nano_server_storage::caller_scope::is_client_command(),
+            nano_server_storage::caller_scope::is_continuation(),
+        ));
+    }
 
     match frame {
         ClientFrame::Subscribe {
@@ -1987,9 +2015,9 @@ async fn handle_client_frame_body(
             // Reserve the completion-wait permit BEFORE creating or acknowledging
             // the instance (#2302): rejecting after a 200 would send a second,
             // ignored result and leave the client's await pending forever.
-            let await_permit = if awaiting {
-                match reserve_await_slot(conn, corr) {
-                    Some(permit) => Some(permit),
+            let await_slot = if awaiting {
+                match reserve_await_slot(server, conn, corr, true) {
+                    Some(slot) => Some(slot),
                     None => {
                         // The consumed submission credit produced no create: hand
                         // it back so the window does not shrink.
@@ -2040,7 +2068,7 @@ async fn handle_client_frame_body(
                             &conn,
                             corr,
                             outcome,
-                            await_permit,
+                            await_slot,
                             fetch_variables,
                             request_timeout,
                         );
@@ -2251,11 +2279,11 @@ async fn handle_client_frame_body(
                             "processCompleted": sync_completed,
                         })),
                     });
-                    if let Some(permit) = await_permit {
+                    if let Some(slot) = await_slot {
                         // Emit completion asynchronously (the task returns
                         // immediately if the instance is already terminal).
                         spawn_await_completion(
-                            permit,
+                            slot,
                             server.clone(),
                             conn.clone(),
                             corr,
@@ -2512,11 +2540,11 @@ async fn handle_client_frame_body(
                 // Reuse the same async await path as `CreateInstance{awaitCompletion}`:
                 // it resolves immediately for an already-terminal (possibly evicted)
                 // instance, since the read model is durable history.
-                let Some(permit) = reserve_await_slot(conn, corr) else {
+                let Some(slot) = reserve_await_slot(server, conn, corr, false) else {
                     return;
                 };
                 spawn_await_completion(
-                    permit,
+                    slot,
                     server.clone(),
                     conn.clone(),
                     corr,
@@ -3009,21 +3037,16 @@ async fn handle_client_frame_body(
             let server = server.clone();
             let conn = conn.clone();
             nano_server_raft::caller::spawn(async move {
-                let crate::KeyedApply {
-                    events,
-                    applied,
-                    failed: local_failed,
-                    rejected,
-                } = server
+                let out = server
                     .broadcast_signal_local(
-                        signal_name,
-                        to_engine_vars(variables),
+                        signal_name.clone(),
+                        to_engine_vars(variables.clone()),
                         only_partitions,
                         operation_reference,
                         signal_key,
                     )
                     .await;
-                let signal_key = signal_key.or_else(|| crate::signal_key_of(&events));
+                let signal_key = signal_key.or_else(|| out.events.find(crate::signal_key_of));
                 // Correlation may have advanced a token onto a service task.
                 server.signal_jobs_available();
                 conn.send(ServerFrame::CommandResult {
@@ -3032,19 +3055,21 @@ async fn handle_client_frame_body(
                     // `publish_peer_reply_status`); a definite rejection
                     // answers its own 4xx (#2609).
                     status: crate::signal_peer_reply_status(
-                        !local_failed.is_empty(),
-                        rejected.as_ref().map(|(status, _)| *status),
+                        !out.failed.is_empty(),
+                        out.rejected.as_ref().map(|(status, _)| *status),
                     ),
-                    body: Some(serde_json::json!({
-                        "signalKey": signal_key
-                            .filter(|_| !applied.is_empty())
-                            .map(|k| k.to_string()),
-                        "appliedPartitions": applied,
-                        // Itemised so the originator marks only these indeterminate.
-                        "failedPartitions": local_failed,
-                        (crate::SIGNAL_REJECTION_FIELD): rejected.map(|(_, detail)| detail),
-                    })),
+                    body: Some(crate::signal_broadcast::peer_reply_body(signal_key, &out)),
                 });
+                // As the reply promised (`PEER_OWNS_FAILED_FIELD`).
+                if !out.failed.is_empty() {
+                    server.continue_peer_signal_broadcast(
+                        signal_name,
+                        variables,
+                        operation_reference,
+                        signal_key,
+                        out,
+                    );
+                }
             });
         }
         ClientFrame::CancelInstance {
@@ -3224,6 +3249,34 @@ async fn handle_client_frame_body(
                     corr,
                     status: if confirmed { 200 } else { 503 },
                     body: None,
+                });
+            });
+        }
+        // How much of each partition this node holds (#4684). Spawned: it asks
+        // each Raft core, bounded, which must not stall the reader loop.
+        ClientFrame::ReplicaLineage { corr, seal } => {
+            let server = server.clone();
+            spawn_partition_report(conn, corr, async move {
+                server.replica_lineage_report(seal).await
+            });
+        }
+        // The state of this node's own replicas (#4888): reads memory only.
+        ClientFrame::ReplicaStatus { corr } => {
+            let server = server.clone();
+            spawn_partition_report(conn, corr, async move {
+                serde_json::to_value(server.own_replica_status()).unwrap_or(Value::Null)
+            });
+        }
+        ClientFrame::LayoutGroup { corr, rpc } => {
+            // Spawned like `Raft` below: it may wait for a disk write.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let (status, body) = server.answer_layout_group(rpc).await;
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(body),
                 });
             });
         }
@@ -3421,6 +3474,23 @@ async fn handle_client_frame_body(
                 }
             });
         }
+        ClientFrame::HistoryExchange {
+            corr,
+            partition,
+            from: _,
+            update,
+        } => {
+            // Spawned: the write waits for the mover, which retention can hold
+            // for a whole archive upload, and awaiting it inline would stall
+            // every other frame multiplexed on this peer connection.
+            let store = server.store.clone();
+            spawn_committed_reply(conn, corr, None, async move {
+                match crate::split_history_tasks::receive(store, partition, update).await {
+                    Ok(()) => (204, None),
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
+            });
+        }
         ClientFrame::PromotionLineages { corr } => {
             // #3782: what this node knows of the partitions' current
             // lineages, read from in-memory state only (no engine actor).
@@ -3566,6 +3636,7 @@ async fn handle_client_frame_body(
             job_key,
             retries,
             timeout,
+            priority,
             operation_reference,
             lease_token,
             job_lease_token,
@@ -3583,8 +3654,11 @@ async fn handle_client_frame_body(
                         server
                             .update_job_core(
                                 key,
-                                retries,
-                                timeout,
+                                crate::rest::JobChanges {
+                                    retries,
+                                    timeout,
+                                    priority,
+                                },
                                 operation_reference,
                                 lease_token,
                             )
@@ -4230,6 +4304,22 @@ where
     });
 }
 
+/// Answers a peer with a report that has an entry per partition, so it grows
+/// with the cluster. A message over the peer's limit would close the Raft lane
+/// it shares, so the report is sliced to the smallest limit a peer can have.
+fn spawn_partition_report<F>(conn: &Arc<Connection>, corr: u64, report: F)
+where
+    F: std::future::Future<Output = Value> + Send + 'static,
+{
+    let cap = nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES;
+    spawn_committed_reply(
+        conn,
+        corr,
+        Some(cap),
+        async move { (200, Some(report.await)) },
+    );
+}
+
 /// Sends a committed reply (see [`spawn_committed_reply`]); every frame,
 /// including each slice of a sliced reply, waits for writer capacity (never
 /// dropped). Only a closed connection loses them.
@@ -4308,7 +4398,7 @@ pub(crate) fn to_engine_vars(
 /// and emits an `InstanceCompleted` frame correlated by `corr`. Far cheaper than
 /// holding an HTTP request: just a `Notify` await plus a read-model lookup.
 fn spawn_await_completion(
-    permit: tokio::sync::OwnedSemaphorePermit,
+    slot: AwaitSlot,
     server: ServerImpl,
     conn: Arc<Connection>,
     corr: u64,
@@ -4318,6 +4408,7 @@ fn spawn_await_completion(
 ) {
     let mut disconnected = conn.disconnected.subscribe();
     tokio::spawn(async move {
+        let AwaitSlot { permit, held } = slot;
         let _permit = permit;
         // Connection-owned (#2302): a disconnect cancels the wait, so a client
         // cannot park waits past its own lifetime and accumulate tasks by
@@ -4326,6 +4417,7 @@ fn spawn_await_completion(
             instance_key,
             fetch_variables.as_ref(),
             request_timeout,
+            held,
         );
         let (variables, completed) = tokio::select! {
             out = wait => out,
@@ -4341,11 +4433,28 @@ fn spawn_await_completion(
     });
 }
 
+/// What one completion wait reserves before its instance is created.
+struct AwaitSlot {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    /// Keeps an end that precedes the wait (#4716).
+    held: crate::HeldEnds,
+}
+
 /// Reserves one per-connection in-flight wait slot (#2302), or sends the single
 /// 429 result for `corr` and returns `None` when the cap is reached.
-fn reserve_await_slot(conn: &Connection, corr: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
+///
+/// `creates` when the wait is for an instance that this frame creates.
+fn reserve_await_slot(
+    server: &ServerImpl,
+    conn: &Connection,
+    corr: u64,
+    creates: bool,
+) -> Option<AwaitSlot> {
     match conn.await_slots.clone().try_acquire_owned() {
-        Ok(permit) => Some(permit),
+        Ok(permit) => Some(AwaitSlot {
+            permit,
+            held: server.hold_instance_ends(creates),
+        }),
         Err(_) => {
             crate::metrics::record_stream_frame("rejected_await_cap");
             conn.send(ServerFrame::CommandResult {
@@ -4438,7 +4547,38 @@ pub(crate) fn strict_admits_on(
     }
     let operator =
         matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_operator(text);
-    operator || strict_admits(server, frame)
+    // #4575: the continuation of a request this cluster already accepted
+    // (marked `internalWork` by a peer on `/cluster`) is not a new client
+    // write. `internalOrigin` only stops shedding and earns nothing here.
+    operator || frame_is_internal_work(channel, text, frame) || strict_admits(server, frame)
+}
+
+/// Whether a frame received on `channel` runs as the continuation of an
+/// accepted request, exempt from strict enforcement (#4575): only
+/// a peer on the authenticated cluster channel can mark it
+/// ([`nano_falcon_protocol::INTERNAL_WORK_MEMBER`]); a client never can.
+///
+/// A Raft frame never carries the mark (`encode_forwarded_work` never marks
+/// one), so it is answered without parsing the text again: replication RPCs
+/// pay no extra JSON parse.
+pub(crate) fn frame_is_internal_work(channel: Channel, text: &str, frame: &ClientFrame) -> bool {
+    frame_is_internal_work_with(
+        channel,
+        text,
+        frame,
+        nano_falcon_protocol::decode_frame_internal_work,
+    )
+}
+
+/// [`frame_is_internal_work`] with the text probe injected, so a test can
+/// prove the probe is never called for a frame that cannot carry the mark.
+pub(crate) fn frame_is_internal_work_with(
+    channel: Channel,
+    text: &str,
+    frame: &ClientFrame,
+    probe: impl FnOnce(&str) -> bool,
+) -> bool {
+    matches!(channel, Channel::Cluster) && !matches!(frame, ClientFrame::Raft { .. }) && probe(text)
 }
 
 /// Refuses a frame before it runs, handing back a create's submission credit
@@ -4711,7 +4851,7 @@ async fn dispatch_to_connection(
     // Remote nodes to draw jobs from once the local pool is drained (job
     // aggregation). Empty on a single-node cluster ⇒ the peer-pull loop never
     // runs and this pass is byte-identical to the pre-cluster dispatcher.
-    let peers = server.peer_nodes();
+    let peers = server.job_peers();
     for (job_type, sub) in work {
         // #2800: activate as the subscriber, not as no one.
         nano_server_raft::caller::scope(
@@ -5470,6 +5610,67 @@ mod registry_tests {
         };
         assert!(count > 4);
         assert_eq!(done, (200, Some(expected)));
+    }
+
+    /// #4888: a report with an entry per partition reaches a peer on the
+    /// smallest message limit. One frame over it closes the peer's Raft lane,
+    /// and the next report closes it again.
+    #[tokio::test]
+    async fn a_report_of_many_partitions_fits_the_smallest_peer_limit() {
+        const PARTITIONS: u64 = 4096;
+        let cap = nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES;
+        // A replica of every partition that leads only a few of them.
+        let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
+            node_id: 0,
+            peers: (0..64).map(|n| format!("http://n{n}")).collect(),
+            num_partitions: PARTITIONS,
+            replication_factor: 64,
+            observers: Vec::new(),
+        });
+        let journals = topology
+            .local_partitions()
+            .iter()
+            .map(|p| crate::Journal::in_memory_partition(*p))
+            .collect();
+        let server = crate::build_server_in_memory(journals, topology);
+        let registry = Registry::new();
+
+        for frame in [
+            ClientFrame::ReplicaStatus { corr: 9 },
+            ClientFrame::ReplicaLineage {
+                corr: 9,
+                seal: None,
+            },
+        ] {
+            let name = format!("{frame:?}");
+            let (conn, mut rx) = reply_test_connection(1);
+            handle_client_frame(&server, &registry, &conn, "w", frame, Channel::Cluster).await;
+            let mut slices = nano_falcon_protocol::reply_transfer::ReplyReassembly::new(usize::MAX);
+            let (status, body) = loop {
+                let frame = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let len = serde_json::to_string(&frame).unwrap().len();
+                assert!(len <= cap, "{name}: a {len}-byte frame, the limit is {cap}");
+                let ServerFrame::CommandResultSlice {
+                    corr,
+                    seq,
+                    bytes,
+                    last,
+                } = frame
+                else {
+                    panic!("{name}: the report is too small to test the limit");
+                };
+                assert_eq!(corr, 9);
+                if let Some(done) = slices.accept(corr, seq, &bytes, last).unwrap() {
+                    break done;
+                }
+            };
+            assert_eq!(status, 200);
+            let reported = body.unwrap()["partitions"].as_object().unwrap().len();
+            assert_eq!(reported as u64, PARTITIONS, "{name}");
+        }
     }
 
     fn test_connection(id: ConnId) -> Arc<Connection> {

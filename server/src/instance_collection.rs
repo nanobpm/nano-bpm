@@ -613,8 +613,8 @@ impl ServerImpl {
 
     /// The keys of the instances of `process_definition_keys` in state `from`
     /// that THIS node's read model projects (its own partitions), sorted.
-    /// Keyed by definition (`idx_process_instances_definition`) and state
-    /// (#4308), never a scan of every instance.
+    /// Keyed by definition and state
+    /// (`qx_process_instances_definition_key_live` and its siblings, #4308), never a scan of every instance.
     pub(crate) fn local_definition_instance_keys(
         &self,
         process_definition_keys: &[u64],
@@ -693,7 +693,9 @@ impl ServerImpl {
         query: InstanceFactQuery,
     ) -> Result<Vec<T>, (u16, String)> {
         let peers = self.engine.peer_nodes();
-        let local = if peers.is_empty() {
+        // Not `peers.is_empty()` (#4716): the only owner in a cluster has no
+        // peer to ask, but it may lag behind another leader.
+        let local = if self.engine.topology().is_single_node() {
             self.local_instance_facts_blocking(&query).await?
         } else {
             self.local_instance_facts_with(

@@ -26,7 +26,7 @@ use rusqlite::{Connection, StatementStatus};
 use super::ReadModelError;
 use super::compiler::{PageDirection, Predicate, QuerySpec, ROWID, Sort, compile};
 use super::field::{ColumnType, ExprSeed, FieldDecl, Op, ResourceDecl, Value};
-use super::read::exact_where;
+use super::read::count_sql;
 
 /// Rows every filter shape matches (the fixed matching set).
 pub const MATCHING: usize = 20;
@@ -1198,9 +1198,8 @@ pub fn shape_cost_window(
         // A predicate with no exact SQL form (a pushed-down superset such as
         // `$like`) has no count query: its total is decided elsewhere.
         if !predicates.is_empty()
-            && let Ok((filter, params)) = exact_where(resource, &predicates)
+            && let Ok((sql, params)) = count_sql(resource, &predicates)
         {
-            let sql = format!("SELECT COUNT(*) FROM \"{}\"{filter}", resource.table);
             total = total.saturating_add(run_steps(conn, &sql, &params).map_err(failed)?);
         }
         Ok(total)

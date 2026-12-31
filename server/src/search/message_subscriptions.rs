@@ -553,7 +553,7 @@ impl ServerImpl {
             } else {
                 OpenMembership::Lookup
             };
-            let history = self.settled_history(&pushed, membership, budget)?;
+            let history = self.settled_history(&pushed, membership, budget, restricted)?;
             entries.extend(history);
         }
         entries.extend(self.start_entries(start_subs)?);
@@ -590,6 +590,29 @@ impl ServerImpl {
         Ok(start)
     }
 
+    /// The `rows` read on `shard` whose process a `restricted` caller (one
+    /// who may not read every process, #4136) can be judged by: those whose
+    /// instance `shard` itself holds. Any other instance is on a shard that
+    /// commits independently, so its process may be the one it ran before a
+    /// migration the row already reflects: such a row is hidden, open or
+    /// settled (rulings R9316 and R9358). An unrestricted caller sees all.
+    fn attributable<T>(
+        &self,
+        shard: &ReadStore,
+        mut rows: Vec<T>,
+        instance: impl Fn(&T) -> u64,
+        restricted: bool,
+    ) -> Vec<T> {
+        if restricted {
+            rows.retain(|r| {
+                self.store
+                    .shard_for(instance(r))
+                    .is_some_and(|owner| std::ptr::eq(Arc::as_ptr(&owner), shard))
+            });
+        }
+        rows
+    }
+
     /// The open (`CREATED`, `PROCESS_EVENT`) entries of `open`, read on
     /// `shard`, in row order, each labelled with the process its instance ran
     /// in the snapshot its row was read in (#4136 review).
@@ -601,11 +624,8 @@ impl ServerImpl {
     /// join resolves keeps definition attributes and the subscription atomic,
     /// so a partially-populated row can never escape.
     ///
-    /// A subscription routed to the message partition has its instance on
-    /// another shard, which no snapshot covers, and a migration does not
-    /// rewrite its element id. A `restricted` caller sees such a row only if
-    /// the process it is labelled with declares the element, so an id of a
-    /// process it may not read never escapes.
+    /// A `restricted` caller sees no row whose instance is on another shard
+    /// ([`Self::attributable`]).
     fn open_entries(
         &self,
         shard: &ReadStore,
@@ -620,6 +640,7 @@ impl ServerImpl {
             rows,
             mut instances,
         } = open;
+        let rows = self.attributable(shard, rows, |r| r.instance_key, restricted);
         // Rows whose instance this shard does not hold. An instance this shard
         // owns but did not yet project stays absent: re-reading it would pair
         // the row with a later snapshot.
@@ -638,33 +659,10 @@ impl ServerImpl {
             foreign.extend(keys);
         }
         instances.extend(instances_by_key(&self.store, foreign.iter().copied())?);
-        let declaration = |sub: &readstore::MessageSubscriptionRow| {
-            let inst = instances.get(&sub.instance_key)?;
-            let definition = inst.process_definition_key.parse::<u64>().ok()?;
-            Some((definition, sub.element_id.clone()))
-        };
-        let declared = if restricted {
-            self.store
-                .declared_elements(
-                    rows.iter()
-                        .filter(|r| foreign.contains(&r.instance_key))
-                        .filter_map(declaration)
-                        .collect(),
-                )
-                .map_err(narrow)?
-        } else {
-            std::collections::BTreeSet::new()
-        };
         Ok(rows
             .into_iter()
             .filter_map(|sub| {
                 let inst = instances.get(&sub.instance_key)?;
-                if restricted
-                    && foreign.contains(&sub.instance_key)
-                    && !declaration(&sub).is_some_and(|d| declared.contains(&d))
-                {
-                    return None;
-                }
                 Some(MsgSubEntry {
                     subscription_key: sub.subscription_key,
                     process_definition_id: inst.process_definition_id.clone(),
@@ -725,7 +723,8 @@ impl ServerImpl {
     }
 
     /// The correlation rows matching `pushed` on every shard, in shard then
-    /// projection (`rowid`) order, under `budget` per shard.
+    /// projection (`rowid`) order, under `budget` per shard, less the ones
+    /// [`Self::attributable`] hides from a `restricted` caller.
     fn correlation_rows(
         &self,
         pushed: &Pushed,
@@ -733,25 +732,25 @@ impl ServerImpl {
         budget: usize,
         instance_scoped_only: bool,
         visible: Option<&[String]>,
+        restricted: bool,
     ) -> Result<Vec<readstore::CorrelatedMessageSubscriptionRow>, NarrowFilter> {
         let Some(preds) = pushed.predicates("subscriptionKey", with_message_key) else {
             return Ok(Vec::new());
         };
         let mut rows = Vec::new();
         for (_, shard) in self.store.shards() {
-            rows.extend(
-                shard
-                    .with_read_conn(|c| {
-                        layer::correlations_visible(
-                            c,
-                            preds.clone(),
-                            budget,
-                            instance_scoped_only,
-                            visible,
-                        )
-                    })
-                    .map_err(narrow)?,
-            );
+            let read = shard
+                .with_read_conn(|c| {
+                    layer::correlations_visible(
+                        c,
+                        preds.clone(),
+                        budget,
+                        instance_scoped_only,
+                        visible,
+                    )
+                })
+                .map_err(narrow)?;
+            rows.extend(self.attributable(&shard, read, |r| r.instance_key, restricted));
         }
         Ok(rows)
     }
@@ -778,8 +777,9 @@ impl ServerImpl {
         pushed: &Pushed,
         membership: OpenMembership<'_>,
         budget: usize,
+        restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        let rows = self.correlation_rows(pushed, false, budget, true, None)?;
+        let rows = self.correlation_rows(pushed, false, budget, true, None, restricted)?;
         let looked_up;
         let open_keys = match membership {
             OpenMembership::Read(keys) => keys,
@@ -929,7 +929,12 @@ impl ServerImpl {
             crate::read_authz::string_filter_admits_nothing(&f.process_definition_id)
         }) {
             let response = page_or_400!(
-                empty_page::<u64>(page_request, &sort, "messageSubscriptionKey"),
+                empty_page::<u64, _>(
+                    page_request,
+                    &sort,
+                    "messageSubscriptionKey",
+                    msg_sub_sort_field
+                ),
                 Resp
             );
             return Ok(Resp::Status200_TheMessageSubscriptionSearchResult(
@@ -1078,7 +1083,10 @@ impl ServerImpl {
         if filter.is_some_and(|f| {
             crate::read_authz::string_filter_admits_nothing(&f.process_definition_id)
         }) {
-            let response = page_or_400!(empty_page::<(u64, u64)>(page_request, &sort, ""), Resp);
+            let response = page_or_400!(
+                empty_page::<(u64, u64), _>(page_request, &sort, "", corr_sort_field),
+                Resp
+            );
             return Ok(
                 Resp::Status200_TheCorrelatedMessageSubscriptionsSearchResult(
                     models::CorrelatedMessageSubscriptionSearchQueryResult::new(
@@ -1155,34 +1163,42 @@ impl ServerImpl {
 
 /// The reference sort value of `field` for a `searchMessageSubscriptions`
 /// entry.
-fn msg_sub_sort_val(e: &MsgSubEntry, field: &str) -> query::SortVal {
-    let type_str = msg_sub_type_str;
+fn msg_sub_sort_field(field: &str) -> query::SortField<MsgSubEntry> {
     match field {
-        "processDefinitionId" => query::SortVal::Str(e.process_definition_id.clone()),
+        "processDefinitionId" => query::SortField::Text(|e| e.process_definition_id.clone()),
         "processDefinitionKey" => {
-            query::key_sort_val(e.process_definition_key.as_deref().unwrap_or(""))
+            query::SortField::Key(|e| e.process_definition_key.as_deref().unwrap_or(""))
         }
         "processDefinitionVersion" => {
-            query::opt_num_sort_val(e.process_definition_version.map(|v| v as i128))
+            query::SortField::OptNum(|e| e.process_definition_version.map(|v| v as i128))
         }
-        "processInstanceKey" => query::opt_num_sort_val(e.process_instance_key.map(|v| v as i128)),
-        "elementId" => query::SortVal::Str(e.element_id.clone()),
-        "elementInstanceKey" => query::opt_num_sort_val(e.element_instance_key.map(|v| v as i128)),
-        "messageName" => query::SortVal::Str(e.message_name.clone()),
-        "correlationKey" => query::opt_str_sort_val(e.correlation_key.as_deref()),
-        "lastUpdatedDate" => query::SortVal::Num(e.last_updated_ms as i128),
-        "businessId" => query::opt_str_sort_val(e.business_id.as_deref()),
-        "toolName" => query::opt_str_sort_val(e.tool_name.as_deref()),
-        "messageSubscriptionType" => query::SortVal::Str(type_str(e)),
-        "messageSubscriptionState" => query::SortVal::Str(e.state.to_string()),
+        "processInstanceKey" => {
+            query::SortField::OptNum(|e| e.process_instance_key.map(|v| v as i128))
+        }
+        "elementId" => query::SortField::Text(|e| e.element_id.clone()),
+        "elementInstanceKey" => {
+            query::SortField::OptNum(|e| e.element_instance_key.map(|v| v as i128))
+        }
+        "messageName" => query::SortField::Text(|e| e.message_name.clone()),
+        "correlationKey" => query::SortField::OptText(|e| e.correlation_key.as_deref()),
+        "lastUpdatedDate" => query::SortField::Num(|e| e.last_updated_ms as i128),
+        "businessId" => query::SortField::OptText(|e| e.business_id.as_deref()),
+        "toolName" => query::SortField::OptText(|e| e.tool_name.as_deref()),
+        "messageSubscriptionType" => query::SortField::Text(msg_sub_type_str),
+        "messageSubscriptionState" => query::SortField::Text(|e| e.state.to_string()),
         // `processDefinitionName` / `inboundConnectorType` are never
         // projected (null), so all rows tie and the subscription-key
         // tiebreak orders them.
-        "processDefinitionName" | "inboundConnectorType" => query::SortVal::Num(0),
-        "messageSubscriptionKey" => query::SortVal::Num(e.subscription_key as i128),
-        "tenantId" => query::SortVal::Str("<default>".to_string()),
-        _ => query::SortVal::Num(e.subscription_key as i128),
+        "processDefinitionName" | "inboundConnectorType" => query::SortField::Num(|_| 0),
+        "messageSubscriptionKey" => query::SortField::Num(|e| e.subscription_key as i128),
+        "tenantId" => query::SortField::Text(|_| "<default>".to_string()),
+        _ => query::SortField::Num(|e| e.subscription_key as i128),
     }
+}
+
+/// The value of `e` on `field` (see [`msg_sub_sort_field`]).
+fn msg_sub_sort_val(e: &MsgSubEntry, field: &str) -> query::SortVal {
+    msg_sub_sort_field(field).value(e)
 }
 
 /// Sorts `entries` in the reference order (the single order both
@@ -1268,25 +1284,30 @@ fn filter_needs_definition(filter: Option<&models::CorrelatedMessageSubscription
 }
 
 /// The reference sort value of `field` for `e`.
-fn corr_sort_val(e: &CorrEntry, field: &str) -> query::SortVal {
+fn corr_sort_field(field: &str) -> query::SortField<CorrEntry> {
     match field {
-        "correlationKey" => query::SortVal::Str(e.correlation_key.clone()),
-        "correlationTime" => query::SortVal::Num(e.correlation_time_ms as i128),
-        "elementId" => query::SortVal::Str(e.element_id.clone()),
-        "elementInstanceKey" => query::SortVal::Num(e.element_instance_key as i128),
-        "messageName" => query::SortVal::Str(e.message_name.clone()),
-        "partitionId" => query::SortVal::Num(e.partition_id as i128),
-        "processDefinitionId" => query::SortVal::Str(e.process_definition_id.clone()),
+        "correlationKey" => query::SortField::Text(|e| e.correlation_key.clone()),
+        "correlationTime" => query::SortField::Num(|e| e.correlation_time_ms as i128),
+        "elementId" => query::SortField::Text(|e| e.element_id.clone()),
+        "elementInstanceKey" => query::SortField::Num(|e| e.element_instance_key as i128),
+        "messageName" => query::SortField::Text(|e| e.message_name.clone()),
+        "partitionId" => query::SortField::Num(|e| e.partition_id as i128),
+        "processDefinitionId" => query::SortField::Text(|e| e.process_definition_id.clone()),
         "processDefinitionKey" => {
-            query::key_sort_val(e.process_definition_key.as_deref().unwrap_or(""))
+            query::SortField::Key(|e| e.process_definition_key.as_deref().unwrap_or(""))
         }
-        "processInstanceKey" => query::SortVal::Num(e.process_instance_key as i128),
-        "subscriptionKey" => query::SortVal::Num(e.subscription_key as i128),
-        "tenantId" => query::SortVal::Str("<default>".to_string()),
-        "businessId" => query::opt_str_sort_val(e.business_id.as_deref()),
-        "messageKey" => query::SortVal::Num(e.message_key as i128),
-        _ => query::SortVal::Num(e.message_key as i128),
+        "processInstanceKey" => query::SortField::Num(|e| e.process_instance_key as i128),
+        "subscriptionKey" => query::SortField::Num(|e| e.subscription_key as i128),
+        "tenantId" => query::SortField::Text(|_| "<default>".to_string()),
+        "businessId" => query::SortField::OptText(|e| e.business_id.as_deref()),
+        "messageKey" => query::SortField::Num(|e| e.message_key as i128),
+        _ => query::SortField::Num(|e| e.message_key as i128),
     }
+}
+
+/// The value of `e` on `field` (see [`corr_sort_field`]).
+fn corr_sort_val(e: &CorrEntry, field: &str) -> query::SortVal {
+    corr_sort_field(field).value(e)
 }
 
 /// Sorts `entries` in the reference order (the single order both read paths
@@ -1304,7 +1325,7 @@ fn page_correlations(
     sort_corr_entries(&mut matched, sort);
     let sorted: Vec<((u64, u64), CorrEntry)> =
         matched.into_iter().map(|e| (corr_key(&e), e)).collect();
-    let page = query::paginate_pinned(sorted, page, sort, "", corr_sort_val)
+    let page = query::paginate_pinned(sorted, page, sort, "", corr_sort_field)
         .map_err(CorrPageError::Cursor)?;
     Ok(CorrPage {
         items: page.items,
@@ -1577,7 +1598,7 @@ impl ServerImpl {
         page: Option<&models::SearchQueryPageRequest>,
         visible: Option<&[String]>,
     ) -> Result<CorrPage, CorrPageError> {
-        let rows = self.correlation_rows(pushed, true, CANDIDATE_BUDGET, false, visible)?;
+        let rows = self.correlation_rows(pushed, true, CANDIDATE_BUDGET, false, visible, false)?;
         let matched: Vec<CorrEntry> = self
             .correlated_entries(rows)?
             .into_iter()
@@ -1724,7 +1745,7 @@ impl ServerImpl {
             PageWindow::Backward { before, .. } => Some(before),
         }
         .and_then(|key| {
-            let values = query::pinned_position::<(u64, u64)>(page, sort)?;
+            let values = query::pinned_position::<(u64, u64), _>(page, sort, corr_sort_field)?;
             order.pos(query::value_of_sort_val(values.first()?)?, key)
         });
         let Some(predicates) = pushed.predicates("subscriptionKey", true) else {
@@ -1904,15 +1925,15 @@ struct MsgSubPage {
 
 /// The page of a search whose scope admits no process (#4136): no row, after
 /// checking the cursor as the search itself would, over its own key type `K`,
-/// `sort` and `key_field` ([`query::paginate_pinned`]).
-pub(super) fn empty_page<K: query::CursorKey + Ord>(
+/// `sort`, `key_field` and `sort_field` ([`query::paginate_pinned`]).
+pub(super) fn empty_page<K: query::CursorKey + Ord, R>(
     page: Option<&models::SearchQueryPageRequest>,
     sort: &[query::SortKey],
     key_field: &str,
+    sort_field: impl Fn(&str) -> query::SortField<R>,
 ) -> Result<models::SearchQueryPageResponse, query::InvalidCursor> {
-    let none = Vec::<(K, ())>::new();
-    query::paginate_pinned(none, page, sort, key_field, |(), _| query::SortVal::Null)
-        .map(|p| p.response)
+    let none = Vec::<(K, R)>::new();
+    query::paginate_pinned::<R, R, K>(none, page, sort, key_field, sort_field).map(|p| p.response)
 }
 
 /// Sorts the `matched` subscriptions in the reference order and pages them.
@@ -1931,7 +1952,7 @@ fn page_subscriptions(
         page,
         sort,
         "messageSubscriptionKey",
-        msg_sub_sort_val,
+        msg_sub_sort_field,
     )
     .map_err(CorrPageError::Cursor)?;
     Ok(MsgSubPage {
@@ -2219,7 +2240,12 @@ impl ServerImpl {
                     read: returned,
                     kept_rows: rows.len(),
                     last,
-                    entries: self.settled_entries(latest)?,
+                    entries: self.settled_entries(self.attributable(
+                        shard,
+                        latest,
+                        |r| r.instance_key,
+                        walk.restricted,
+                    ))?,
                 })
             }
         }
@@ -2353,7 +2379,12 @@ impl ServerImpl {
                 .map_err(narrow)?;
             if let Some(row) = row {
                 return self
-                    .settled_entries(vec![row])?
+                    .settled_entries(self.attributable(
+                        &shard,
+                        vec![row],
+                        |r| r.instance_key,
+                        restricted,
+                    ))?
                     .into_iter()
                     .find(|e| msg_sub_matches(filter, e))
                     .ok_or_else(invalid);
@@ -2707,6 +2738,7 @@ mod tests {
             CANDIDATE_BUDGET,
             false,
             None,
+            false,
         ) else {
             panic!("rows");
         };

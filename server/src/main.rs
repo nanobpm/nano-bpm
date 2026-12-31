@@ -25,6 +25,7 @@ macro_rules! page_or_400 {
     };
 }
 
+mod applied_events;
 mod archive_target;
 mod backlog_shed;
 mod base_copy_trigger;
@@ -32,6 +33,7 @@ mod capability_latches;
 mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
+mod deploy_resources;
 mod ended_instances;
 mod engine_enforcement;
 mod exporting_gate;
@@ -43,12 +45,19 @@ mod instance_collection;
 #[cfg(test)]
 mod instance_collection_tests;
 mod instance_statistics;
+mod journal_compaction;
+mod json_size;
 mod keep_alive;
+mod layout_group;
+mod live_topology;
 #[cfg(any(test, feature = "console"))]
 mod owner_incident_lookup;
 #[cfg(test)]
 mod owner_incident_lookup_tests;
+mod raft_debug;
 mod read_authz;
+mod signal_broadcast;
+use signal_broadcast::SignalFanout;
 mod standby;
 #[cfg(test)]
 use instance_statistics::{MessageSubscriptionStatistics, element_statistics};
@@ -91,12 +100,14 @@ mod falcon_rest_field_guard;
 mod free_text_input_tests;
 mod mark_origin;
 mod mcp;
+mod node_identity;
 #[cfg(test)]
 mod optional_body_guard;
 mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
 mod promotion_lineage_discovery;
+mod self_promotion_server;
 use mark_origin::{PromotionRegister, promotion_lineage};
 use promoted_projection::{
     PromotedGauge, PromotedProjections, apply_inflight, retire_terminal_keys,
@@ -121,6 +132,7 @@ mod security_gate;
 mod security_mapping;
 mod sequence_flows_read;
 mod serving_lock_dirs;
+mod split_history_tasks;
 mod stub_impls;
 
 // Cross-crate peer-uplink integration tests. `peer` moved into
@@ -174,7 +186,10 @@ use nano_server_raft::job_error::JobErrorMeta;
 // `crate::deepthi::…` / `crate::raft::…` path in this binary keeps resolving
 // unchanged. (The falcon wire frames live in `nano-falcon-protocol` and are
 // re-exported inside `falcon.rs` itself.)
-pub(crate) use nano_server_raft::{fence, peer, raft, raft_logstore, raft_net};
+pub(crate) use nano_server_raft::{
+    fence, lineage_gate, peer, raft, raft_logstore, raft_net, self_promotion,
+};
+use nano_server_runtime::command_admission::OVERLOADED_DETAIL;
 pub(crate) use nano_server_runtime::{
     backlog_cap, backpressure, cluster, cmd_profile, deepthi, drain_guard, partition, placement,
     recovery_throttle, runtime_config,
@@ -191,6 +206,7 @@ pub(crate) use nano_server_storage::readstore;
 pub(crate) use nano_server_storage::remote_sink;
 pub(crate) use nano_server_storage::seglog;
 pub(crate) use nano_server_storage::snapshot_health;
+pub(crate) use nano_server_storage::split_history;
 pub(crate) use nano_server_storage::varspill;
 pub(crate) use nano_server_storage::varstore;
 use nanobpm_gateway_rest::{apis, models, types};
@@ -207,6 +223,7 @@ use nanobpmn_agent_command::{
 #[cfg(test)]
 use nanobpmn_engine_core as agent_model;
 use nanobpmn_engine_core::ProblemKind;
+#[cfg(test)]
 use nanobpmn_engine_core::bpmn::parse_bpmn;
 use nanobpmn_engine_core::{
     ActivatedJob, AdHocActivateElement, AdHocJobResult, Command, EngineError, Event, IncidentKind,
@@ -222,6 +239,7 @@ use nanobpmn_search::user_task::user_task_result;
 use nanobpmn_search::variable::{truncate_value, variable_result};
 use nanobpmn_search::{convert::epoch, incident::incident_result, query};
 
+use crate::applied_events::AppliedEvents;
 use crate::archive_target::{ArchiveTarget, archive_target_from_env, resolve_archive_target};
 use crate::backpressure::{
     AdaptiveController, BacklogGovernor, Backpressure, BackpressureSetting, GlobalGuard,
@@ -229,7 +247,7 @@ use crate::backpressure::{
     parse_backpressure_setting, parse_sla_mode, parse_tier2_enabled,
 };
 use crate::capability_latches::{CapabilityLatches, capability_activation_due};
-use crate::deepthi::DeepthiHandle;
+use crate::deepthi::{Admitted, DeepthiHandle};
 use crate::journal::{Commit, ExportBatch, Journal, SharedWriter};
 use crate::partition::Partitions;
 use crate::read_authz::ReadFamily;
@@ -734,32 +752,41 @@ impl ServerImpl {
     /// The engine actor whose replicated state serves cluster-wide reads
     /// (cluster variables, identity, deployed definitions): the authoritative
     /// partition 0 when owned or replicated here, else any owned partition
-    /// (each holds the fanned-out copy), else a lazily built partition-0
-    /// Raft replica. An
-    /// observer (ADR 0072) owns no partition, so it always lands on the
+    /// (each holds the fanned-out copy), else the Raft replica of the
+    /// [lowest hosted partition](Self::lowest_raft_partition). An
+    /// observer (ADR 0072) owns no partition, so it always lands on a
     /// replica; during its boot window the replica may not be built yet, so
     /// this retries (building it lazily) instead of indexing an empty owned
     /// set. The single canonical resolver: never index `engine.all()[0]`.
     pub(crate) async fn state_read_handle(&self) -> DeepthiHandle {
         let mut warned = false;
         loop {
-            if let Some(h) = self.engine_handle_for(0) {
+            if self.engine.all().is_empty() {
+                let hosted = self.lowest_raft_partition();
+                if let Some(h) = self.replica_engine_for(hosted).await {
+                    return h;
+                }
+            } else if let Some(h) = self.engine_handle_for(0) {
                 return h;
-            }
-            if let Some(h) = self.engine.all().first() {
+            } else if let Some(h) = self.engine.all().first() {
                 return h.clone();
             }
-            if let Some(h) = self.replica_engine_for(0).await {
-                return h;
-            }
             if !warned {
-                tracing::warn!(
-                    "cluster-wide read waiting for the partition-0 replica engine (boot window)"
-                );
+                tracing::warn!("cluster-wide read waiting for a replica engine (boot window)");
                 warned = true;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+    }
+
+    /// The lowest partition with a Raft member on this node; 0 while none is
+    /// registered yet (boot). Asks the registry, not `raft_replicas`: a replica
+    /// built for a partition this node does not host is fed by no log and stays
+    /// empty (#4716).
+    fn lowest_raft_partition(&self) -> u64 {
+        (0..self.engine.topology().num_partitions)
+            .find(|&p| self.raft.get(p).is_some())
+            .unwrap_or(0)
     }
 
     /// The cluster-wide process-definition metadata for statistics responses
@@ -1772,14 +1799,39 @@ impl std::fmt::Display for CorrelateError {
 /// from there.
 /// Outcome of [`ServerImpl::apply_routed_command`] (#1307).
 enum RoutedApply {
-    /// Applied (replicated, under Raft) on this node; carries the produced events.
-    Applied(Vec<Event>),
+    /// Applied (replicated, under Raft) on this node; carries the produced
+    /// events, shared with the apply so an async worker never copies nor frees
+    /// an oversized command's (#4789).
+    Applied(Arc<Vec<Event>>),
     /// This node does not accept writes for the target partition (not the owner,
     /// or — under Raft — not its current leader); route to the writer instead.
     NotHere,
     /// The write path rejected or failed the command.
     Failed(u16, String),
+    /// A signal broadcast's local proposal was not observed in time (#4575).
+    /// Its outcome is unknown now but not lost: [`LateApply`] yields it.
+    Unobserved(String, LateApply),
 }
+
+/// The pending outcome of a proposal whose observation timed out (#4575).
+/// The detached proposer still owns the write and answers here.
+#[derive(Debug)]
+pub(crate) struct LateApply(
+    tokio::sync::oneshot::Receiver<Result<crate::raft::ReplicatedItem, crate::raft::ProposeError>>,
+);
+
+impl LateApply {
+    /// Waits for the proposal's outcome, however long the commit takes.
+    async fn outcome(self) -> RoutedApply {
+        match self.0.await {
+            Ok(result) => signal_broadcast::classify_broadcast(result),
+            Err(_) => RoutedApply::Failed(500, "raft proposal task ended".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod late_apply_tests;
 
 /// Why [`ServerImpl::route_with_redrive`] did not deliver a follow-up (#1866).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2309,12 +2361,18 @@ pub(crate) fn raft_group_missing(p: u64) -> (u16, String) {
     (503, format!("partition {p} has no Raft group; retry"))
 }
 
+/// Test-only (#4020) probe: (frame type, runs as a client command, runs as the
+/// continuation of an accepted request (#4575)).
+#[cfg(test)]
+type FrameWorkKindProbe =
+    Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<(&'static str, bool, bool)>>>>;
+
 /// Test-only (#2181) rendezvous: (reached-notifier, release-waiter).
 #[cfg(test)]
-type BroadcastRoutingGate = Arc<
+type BroadcastRoutingGate<T = ()> = Arc<
     std::sync::Mutex<
         Option<(
-            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Sender<T>,
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
@@ -2332,9 +2390,14 @@ type DurableHandoffReceivers = std::collections::HashMap<
     ),
 >;
 
+/// A closure a test seam runs once.
+#[cfg(test)]
+type TestHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
+    pub(crate) layout_group: layout_group::Slot,
     /// The engine enforcement setting and whether it is in force here (#4092).
     pub(crate) engine_enforcement: Arc<engine_enforcement::Status>,
     /// Leader-side outcomes of forwarded evaluations by forward id (#3692).
@@ -2630,6 +2693,10 @@ pub struct ServerImpl {
     /// production `deleteHistory` path's use of the fence is pinned.
     #[cfg(test)]
     owned_partitions_raft_fence_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test seam (#4706 review): runs once, on the engine thread, inside the next
+    /// feature probe an engine starts ([`Self::required_cluster_features`]).
+    #[cfg(test)]
+    feature_probe_hook: Arc<std::sync::Mutex<Option<TestHook>>>,
     /// Test seam (#3626 review): when set, [`Self::owned_partitions_raft_fence`]
     /// never completes, modelling a stalled owner, so the statistics deadline
     /// over the clustered fact-collection wait is pinned.
@@ -2836,14 +2903,19 @@ pub struct ServerImpl {
     /// indices, so it must never reuse an epoch an earlier fresh log already
     /// carried: see [`self_promotion_epoch`].
     promotion_formed_epoch: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
-    /// Opt-in (`NANOBPMN_RECLAIM_HANDOFF=1`): on rejoin, reclaim a statically-owned
+    /// `NANOBPMN_RECLAIM_HANDOFF`: on rejoin, reclaim a statically-owned
     /// partition led by a reachable failover incumbent by REQUESTING an openraft
     /// leadership hand-off (the incumbent adds us as a learner, catches us up, then
     /// `change_membership`s leadership to us and steps down) instead of forming a
     /// competing fresh single-voter group. One raft lineage throughout, so there is
-    /// no two-group election war (the term storm) under sustained load. Off by
-    /// default -> byte-identical to the legacy self-promote reclaim.
+    /// no two-group election war (the term storm) under sustained load. On by
+    /// default in `leader-durable` with a data directory (#4684); off, the owner
+    /// reclaims by the legacy self-promotion.
     reclaim_via_handoff: bool,
+    /// The leader-durable lineage gate (#4684), see [`self_promotion_server`].
+    lineage: Arc<self_promotion_server::LineageState>,
+    /// What each peer last reported about its replicas, for `/v2/topology`.
+    peer_statuses: live_topology::SharedPeerStatuses,
     /// Incumbent side of an in-flight leadership hand-off: the partitions for which
     /// THIS node (the failover leader) is currently executing a hand-off to a
     /// returning owner, each mapped to its completion-pause deadline (ADR 0019).
@@ -2933,6 +3005,16 @@ pub struct ServerImpl {
     /// cancel the submitter at exactly that point.
     #[cfg(test)]
     broadcast_routing_gate_for_test: BroadcastRoutingGate,
+    /// Test-only (#4575): when set, the next observation-bounded signal
+    /// broadcast proposal on this node reports whether it runs as a client
+    /// command, then waits for the release before it is proposed, as if its
+    /// quorum were slow.
+    #[cfg(test)]
+    broadcast_proposal_gate_for_test: BroadcastRoutingGate<bool>,
+    /// Test-only (#4020): when set, the Falcon frame handler reports every
+    /// frame it runs (see [`FrameWorkKindProbe`]).
+    #[cfg(test)]
+    frame_work_kind_for_test: FrameWorkKindProbe,
     /// Test-only pause point inside [`ServerImpl::replica_engine_for`] (#2275):
     /// when set, the builder notifies the first `Notify` after it has read its
     /// deployment seed but BEFORE it registers the replica, then waits on the
@@ -3159,10 +3241,11 @@ impl ServerImpl {
         store: Arc<ReadModel>,
         topology: cluster::Topology,
     ) -> Self {
-        // An observer (ADR 0072) owns no partition, so it runs with no local
-        // journal: its engines are the Raft replica engines it hosts.
+        // A cluster member may own no partition: an observer (ADR 0072), or a
+        // voter that only follows (ADR 0076). It runs with no local journal: its
+        // engines are the Raft replica engines it hosts.
         assert!(
-            !journals.is_empty() || topology.is_local_observer(),
+            !journals.is_empty() || !topology.is_single_node(),
             "at least one partition is required"
         );
         // Teach every owned partition the cluster-wide partition count so the
@@ -3668,6 +3751,7 @@ impl ServerImpl {
         );
         let server = Self {
             engine,
+            layout_group: Arc::default(),
             engine_enforcement: Arc::default(),
             forwarded_evaluations: Arc::default(),
             store,
@@ -3715,6 +3799,8 @@ impl ServerImpl {
             )),
             #[cfg(test)]
             owned_partitions_raft_fence_fault: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            feature_probe_hook: Arc::default(),
             #[cfg(test)]
             owned_partitions_raft_fence_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -3764,11 +3850,11 @@ impl ServerImpl {
             promotion_formed_epoch: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
-            reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
-                .ok()
-                .as_deref()
-                .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
-                .unwrap_or(false),
+            reclaim_via_handoff: self_promotion_server::reclaim_via_handoff_from_env(
+                replication_mode,
+            ),
+            lineage: Arc::default(),
+            peer_statuses: Arc::default(),
             handoff_gated: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             handoff_reserved: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             handoff_reservation: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -3796,6 +3882,10 @@ impl ServerImpl {
             fail_routing_cascade_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             broadcast_routing_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            broadcast_proposal_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            frame_work_kind_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -4471,21 +4561,28 @@ fn identity_sync_limit_bytes(command_limit: u64) -> usize {
     })
 }
 
-/// Serialized size of the largest event among `state`'s sync records, as
-/// [`identity_sync_events`] ships them (#3169).
-fn identity_sync_event_bytes(state: &nanobpmn_engine_core::identity::IdentityState) -> usize {
+/// `state`'s sync records as the events [`identity_sync_events`] ships, at
+/// their widest revision, for sizing (#3169).
+fn identity_sync_sizing_events(
+    state: &nanobpmn_engine_core::identity::IdentityState,
+) -> impl Iterator<Item = Event> {
     state
         .sync_records()
         .into_iter()
-        .map(|record| {
-            serde_json::to_vec(&Event::IdentityChanged {
-                record,
-                revision: u64::MAX,
-            })
-            .map_or(usize::MAX, |v| v.len())
+        .map(|record| Event::IdentityChanged {
+            record,
+            revision: u64::MAX,
         })
-        .max()
-        .unwrap_or(0)
+}
+
+/// `Some` when an event of `state`'s whole-state sync is over `limit` bytes
+/// (#3169). Decided from the unescaped sizes where they suffice (#4632), so a
+/// refusal does not serialize megabytes on the partition-0 actor.
+fn identity_sync_oversize(
+    state: &nanobpmn_engine_core::identity::IdentityState,
+    limit: usize,
+) -> Option<json_size::Oversize> {
+    identity_sync_sizing_events(state).find_map(|event| json_size::oversize(&event, limit))
 }
 
 /// The #3169 admission decision: `Err` with an actionable message when
@@ -4500,13 +4597,13 @@ fn check_identity_sync_size(
     let Ok(projected) = state.project(command, false) else {
         return Ok(());
     };
-    let size = identity_sync_event_bytes(&projected);
-    if size > limit {
+    if let Some(over) = identity_sync_oversize(&projected, limit) {
         return Err(format!(
             "Identity state is too large: after this {} its replicated form would be \
-             {size} bytes, over the {limit}-byte limit for one replicated event. \
+             at least {} bytes, over the {limit}-byte limit for one replicated event. \
              Delete or shorten existing identity entities first.",
-            command.name()
+            command.name(),
+            over.at_least()
         ));
     }
     Ok(())
@@ -4800,145 +4897,6 @@ fn release_ack_confirmed(events: &[Event], resource_key: Key, target: u64) -> bo
 /// Pause between passes of the detached resource-deletion retry loop.
 const RESOURCE_DELETION_BACKGROUND_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The parsed content of a deploy request: BPMN process definitions and DMN
-/// decision requirements graphs, each with a map from its id back to the
-/// originating resource file name (for the deployment response).
-struct ParsedDeploy {
-    processes: Vec<ProcessDefinition>,
-    process_resource_names: std::collections::HashMap<String, String>,
-    decisions: Vec<nanobpmn_engine_core::dmn::DecisionRequirementsGraph>,
-    /// DRG id -> resource name.
-    drg_resource_names: std::collections::HashMap<String, String>,
-    /// Forms (`form-js` `.form` resources) to register. The engine stores them
-    /// so `GetFormByKey` can serve the schema; it does not execute forms.
-    forms: Vec<nanobpmn_engine_core::FormResource>,
-    /// Generic resources (any deployed file that is not a BPMN/DMN/form — e.g. a
-    /// Markdown agent prompt). The engine stores them so `GetResourceByKey` /
-    /// `searchResources` can serve the content; it does not execute them. For a
-    /// generic resource the `resource_id` is its filename (Zeebe parity).
-    generic_resources: Vec<nanobpmn_engine_core::GenericResource>,
-}
-
-/// Parses every deployment resource up front so a deploy is all-or-nothing.
-/// A resource whose file name ends in `.dmn` is parsed as a DMN decision
-/// requirements graph; a `.form` resource (form-js JSON) is registered as a form
-/// (stored, not executed); everything else is parsed as BPMN (`.bpmn` or
-/// unnamed). `Err` is `(title, detail)` for a 400 response.
-///
-/// Collecting (rather than rejecting) forms matters because clients deploy a
-/// mixed resource set: `@nanobpm/urban`'s runtime batches processes, decisions
-/// and forms into ONE createDeployment call, so BPMN-parsing a form there would
-/// abort the whole deploy, the process included. This also matches Camunda/Zeebe,
-/// whose createDeployment accepts and stores form resources.
-fn parse_deploy_resources(
-    resources: &[(String, String)],
-) -> Result<ParsedDeploy, (&'static str, String)> {
-    let mut processes = Vec::new();
-    let mut process_resource_names: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    let mut decisions = Vec::new();
-    let mut drg_resource_names: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    let mut forms = Vec::new();
-    let mut generic_resources = Vec::new();
-    for (resource_name, xml) in resources {
-        let lower = resource_name.to_ascii_lowercase();
-        if lower.ends_with(".dmn") {
-            match nanobpmn_engine_core::dmn::parse_dmn(xml) {
-                Ok(drg) => {
-                    drg_resource_names.insert(drg.id.clone(), resource_name.clone());
-                    decisions.push(drg);
-                }
-                Err(e) => {
-                    return Err((
-                        "Invalid DMN",
-                        format!("Failed to parse '{resource_name}': {e}."),
-                    ));
-                }
-            }
-            continue;
-        }
-        // Forms (form-js `.form` JSON) are stored, not executed. Extract the
-        // form-js document's `id` for versioning/lookup; a form without a string
-        // `id` is a client error (mirrors Zeebe, which requires a form id).
-        if lower.ends_with(".form") {
-            match nanobpmn_engine_core::form_id_of(xml) {
-                Some(id) => forms.push(nanobpmn_engine_core::FormResource {
-                    id,
-                    resource_name: resource_name.clone(),
-                    schema: xml.clone(),
-                    // The form-js document's optional `versionTag` is matched by
-                    // a `versionTag`-bound user-task form (#1193).
-                    version_tag: nanobpmn_engine_core::form_version_tag_of(xml),
-                }),
-                None => {
-                    return Err((
-                        "Invalid form",
-                        format!(
-                            "Failed to parse '{resource_name}': not a valid form-js document \
-                             (expected a JSON object with a string \"id\")."
-                        ),
-                    ));
-                }
-            }
-            continue;
-        }
-        // Resource-type dispatch mirrors Zeebe's transformer order (see
-        // `DeploymentTransformer`):
-        //   * `.bpmn`  → always BPMN (a parse failure is a client error);
-        //   * `.xml`   → BPMN iff it parses as valid BPMN, else a generic resource;
-        //   * anything else → a generic resource, whose `resource_id` is its
-        //     filename (Zeebe's default resource transformer). The engine stores
-        //     generic resources verbatim and serves them by key / `resourceId`.
-        if lower.ends_with(".bpmn") {
-            match parse_bpmn(xml) {
-                Ok(defs) => {
-                    for def in defs {
-                        process_resource_names.insert(def.id.clone(), resource_name.clone());
-                        processes.push(def);
-                    }
-                }
-                Err(e) => {
-                    return Err((
-                        "Invalid BPMN",
-                        format!("Failed to parse '{resource_name}': {e}."),
-                    ));
-                }
-            }
-            continue;
-        }
-        // `.xml` is BPMN iff it parses as valid BPMN; otherwise it falls through
-        // to generic-resource handling below.
-        if lower.ends_with(".xml")
-            && let Ok(defs) = parse_bpmn(xml)
-        {
-            for def in defs {
-                process_resource_names.insert(def.id.clone(), resource_name.clone());
-                processes.push(def);
-            }
-            continue;
-        }
-        // Generic resource: the filename is the resource id (Zeebe parity).
-        generic_resources.push(nanobpmn_engine_core::GenericResource {
-            resource_id: resource_name.clone(),
-            resource_name: resource_name.clone(),
-            content: xml.clone(),
-            // The HTTP deploy envelope carries no per-resource `versionTag`
-            // metadata yet, so a generic resource deploys untagged (#1193
-            // wires the engine-side tag storage a future API field populates).
-            version_tag: None,
-        });
-    }
-    Ok(ParsedDeploy {
-        processes,
-        process_resource_names,
-        decisions,
-        drg_resource_names,
-        forms,
-        generic_resources,
-    })
-}
-
 impl Default for ServerImpl {
     fn default() -> Self {
         build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1))
@@ -5007,18 +4965,27 @@ impl ServerImpl {
         // #1933: inflate + parse runs on the blocking pool for large payloads so
         // the codec CPU never stalls the async workers other partitions'
         // replication needs; the stage timings attribute deadline misses.
-        let decode_timer = crate::metrics::RaftRpcStageTimer::start("follower", "decode");
-        let req = decode_timer.finish(
-            crate::raft_net::decode_request_offloaded(rpc.to_owned(), zip)
-                .await
-                .map_err(|e| (400u16, format!("malformed raft rpc: {e}"))),
-        )?;
+        // #4706 review: a large payload takes its slot before it queues there,
+        // and keeps it until the core has answered.
         let part = self.raft.get(partition).ok_or_else(|| {
             (
                 404u16,
                 format!("no raft group for partition {partition} on this node"),
             )
         })?;
+        let decode_timer = crate::metrics::RaftRpcStageTimer::start("follower", "decode");
+        let (req, _large_slot) =
+            decode_timer.finish(part.decode_inbound(rpc, zip).await.map_err(|e| match e {
+                crate::raft_net::DecodeError::Refused => (
+                    503u16,
+                    "too many large inbound raft rpcs are outstanding".to_string(),
+                ),
+                crate::raft_net::DecodeError::Malformed(e) => {
+                    (400u16, format!("malformed raft rpc: {e}"))
+                }
+            }))?;
+        // #4706 review: before anything queues on the core, and until it answers.
+        let _slot = part.admit_inbound(&req).map_err(|e| (503u16, e))?;
         // #1661: lenient state can reach this node over the wire, and a later
         // leadership change could ship it onward (AppendEntries or, once the
         // enabling entry is compacted, InstallSnapshot) before the periodic
@@ -5043,10 +5010,23 @@ impl ServerImpl {
                 .await
                 .map_err(|e| (500u16, format!("raft dispatch failed: {e}"))),
         )?;
-        part.observe_leader_commit(leader_commit, &resp);
         if is_snapshot {
             let _required = self.required_cluster_features().await;
         }
+        // #4312: admitted before the member was suspended, answered after: the
+        // abandoned lineage's leader must not count this acknowledgement. This
+        // is the LAST await-free step before the answer: any await after it
+        // (e.g. the snapshot feature sync above, which can block on another
+        // partition's engine probe) would reopen the window. Guarded by
+        // `the_suspension_gate_is_the_last_step_before_a_raft_answer` and
+        // `a_snapshot_installed_before_the_adoption_is_not_acknowledged_after_it`.
+        if part.is_suspended() {
+            return Err((
+                500u16,
+                format!("partition {partition}: this member's lineage is abandoned (#4312)"),
+            ));
+        }
+        part.observe_leader_commit(leader_commit, &resp);
         serde_json::to_value(resp).map_err(|e| (500u16, format!("encode raft response: {e}")))
     }
 }
@@ -5275,12 +5255,35 @@ fn open_sharded_read_model(
     db_path: Option<&Path>,
     owned: &[u64],
     single: bool,
+    log: impl Fn(u64) -> Option<split_history::LogRange>,
 ) -> (Arc<ReadModel>, Vec<(u64, Arc<ReadStore>)>) {
+    if split_history::enabled()
+        && matches!(ReadExporterCfg::from_env(), ReadExporterCfg::Remote { .. })
+    {
+        refuse_to_start(&format!(
+            "{} needs the local read model, but NANOBPMN_READ_EXPORTER=remote turns it off",
+            split_history::ENV_SPLIT
+        ));
+    }
+    // The history files grow only while this much of the disk stays free.
+    let reserve = if split_history::enabled() {
+        history_reserve_bytes(&history_disk_inputs(0, 0))
+    } else {
+        0
+    };
     let shards: Vec<(u64, Arc<ReadStore>)> = owned
         .iter()
         .map(|&p| {
             let path = shard_db_path(db_path, p, single);
-            let store = ReadStore::open(path.as_deref()).unwrap_or_else(|e| {
+            let volume = path.as_deref().map(volume_dir_of);
+            let store = split_history::open_store(
+                path.as_deref(),
+                p,
+                log(p),
+                reserve,
+                Box::new(move || Some(disk_space_bytes(volume.as_deref()?)?.0)),
+            )
+            .unwrap_or_else(|e| {
                 let at = path
                     .as_deref()
                     .map(|p| format!(" at {}", p.display()))
@@ -5588,19 +5591,16 @@ fn build_server(
     // Read-model retention (#1781): measure the disk, derive the reserve and the
     // budget from FREE space (not capacity alone), resolve the mode, and split
     // the budget across shards so the TOTAL retained history stays bounded.
-    let read_model_bytes: u64 = pending
-        .iter()
-        .map(|(_, shard, _, _)| shard.db_page_stats().0)
-        .sum();
-    // #2274: the terminal-audit archive is never pruned, so it is accounted
-    // separately — in the budget (deducted from the share) and the gauges.
-    let terminal_archive_bytes: u64 = pending
-        .iter()
-        .map(|(_, shard, _, _)| shard.terminal_archive_bytes())
-        .sum();
+    // The mode decides what retention can reclaim, and does not depend on the
+    // budget, which is set below.
+    let retention = retention_from_env(0);
+    let (read_model_bytes, terminal_archive_bytes) = split_history_tasks::history_footprint(
+        pending.iter().map(|(_, shard, _, _)| shard.as_ref()),
+        matches!(retention, RetentionCfg::Drop { .. }),
+    );
     let disk_inputs = history_disk_inputs(read_model_bytes, terminal_archive_bytes);
     let history_reserve = history_reserve_bytes(&disk_inputs);
-    let retention = retention_from_env(adaptive_history_high_bytes_from_env(
+    let retention = retention.with_budget(adaptive_history_high_bytes_from_env(
         &disk_inputs,
         history_reserve,
     ));
@@ -5787,7 +5787,23 @@ fn build_server(
         // Adaptive (disk-pressure) retention prunes in a dedicated per-shard
         // thread so eviction does not compete for CPU with projection inside the
         // saturated exporter thread. `Off`/`Fixed` need no such thread.
-        if let ShardRetention::Adaptive { high_bytes } = shard_retention {
+        if shard.is_split() {
+            // The history files have their own retention: whole files.
+            shard.set_split_limits(split_history_tasks::limits(
+                shard_retention,
+                archive_target.is_some(),
+            ));
+            let raft = server.raft.clone();
+            let me = server.engine.topology().node_id as u64;
+            let owner_check: nano_server_storage::history_archive::OwnerCheck =
+                Box::new(move || !raft_enabled() || raft_leads(&raft, me, pid));
+            let archive = archive_target.as_ref().and_then(|target| {
+                split_history_tasks::open_history_archive(&shard, pid, target, owner_check)
+            });
+            if let Err(e) = split_history_tasks::spawn_worker(shard.clone(), pid, archive) {
+                refuse_to_start(&format!("cannot start the history thread: {e}"));
+            }
+        } else if let ShardRetention::Adaptive { high_bytes } = shard_retention {
             // #3507: after a 409 the archive re-confirms that this node still
             // leads the partition before it reserves another writer epoch.
             let raft = server.raft.clone();
@@ -5828,7 +5844,12 @@ fn build_server(
             rx,
             sink,
             queued,
-            shard_retention,
+            // Whole history files expire instead, in their own thread.
+            if split_history::enabled() {
+                ShardRetention::Off
+            } else {
+                shard_retention
+            },
             server.engine.clone(),
             server.instances_changed.clone(),
             server.inflight.clone(),
@@ -5848,6 +5869,9 @@ fn build_server(
         );
     }
     read_model_maintenance::spawn(Arc::downgrade(&server.store));
+    if split_history::enabled() {
+        split_history_tasks::spawn_exchange(server.clone());
+    }
     server
 }
 
@@ -6372,6 +6396,39 @@ fn spawn_exporter(
             // carried into the NEXT batch, so the events queued ahead of it are
             // projected before the reseed and the ones after it on top of it.
             let mut carried: Option<ExportBatch> = None;
+            // #4571: per-stage projection timings, so one failing run names
+            // the stage a lagging partition waits in.
+            use crate::metrics::ProjectionStage;
+            let record_stage = |stage, took| {
+                crate::metrics::record_projection_stage(partition, stage, took);
+            };
+            // One turn of fixed-count retention: continues the running sweep,
+            // or starts one once enough instances completed. Completions during
+            // a sweep count toward the next, so a restart never discards the
+            // progress of a sweep that load has spread over many batches.
+            let mut sweep = None;
+            let mut fixed_retention = |gate: &mut exporting_gate::ExportingGate,
+                                       carried: bool,
+                                       since_prune: &mut usize| {
+                let ShardRetention::Fixed(cap) = retention else {
+                    return;
+                };
+                if sweep.is_none() && *since_prune >= prune_threshold {
+                    *since_prune = 0;
+                    sweep = Some(nanobpmn_read_model::RetentionSweep::new(PRUNE_SWEEP_MAX));
+                }
+                if sweep.is_none() {
+                    return;
+                }
+                let before_prune = std::time::Instant::now();
+                let evicted = gate.pace_prune(&rx, store.as_ref(), carried, cap, &mut sweep);
+                record_history_eviction(partition, &evicted, false);
+                record_stage(ProjectionStage::Prune, before_prune.elapsed());
+            };
+            // A sink whose target acknowledges later (remote) only queues a
+            // batch in `export_at`: its return says nothing about when the
+            // events are searchable. Fixed per sink, so read once.
+            let projects_synchronously = store.acknowledged_watermark().is_none();
             loop {
                 let before_recv = std::time::Instant::now();
                 let first = match carried.take() {
@@ -6384,6 +6441,8 @@ fn spawn_exporter(
                                 boot_guard = false;
                                 store.boot_redelivered();
                             }
+                            // A sweep may have paused for this segment.
+                            fixed_retention(&mut gate, false, &mut since_prune);
                             continue;
                         }
                         None => break,
@@ -6400,6 +6459,11 @@ fn spawn_exporter(
                         break;
                     }
                     batch.push(next);
+                }
+                // #4571: how long each command's events waited to be taken.
+                let taken = std::time::Instant::now();
+                for at in batch.iter().filter_map(|b| b.queued_at) {
+                    record_stage(ProjectionStage::Queue, taken.saturating_duration_since(at));
                 }
                 // #2589: only `batch[0]` can be a reseed marker (see above), so
                 // the reseed runs after every earlier batch was projected and
@@ -6495,6 +6559,7 @@ fn spawn_exporter(
                 // position when the journal stamps one, so a replayed
                 // staged signal output is fenced by position exactly as in
                 // the read model; an unstamped batch continues the cursor.
+                let before_trace = std::time::Instant::now();
                 #[cfg(feature = "console")]
                 {
                     let now = now_millis();
@@ -6511,6 +6576,7 @@ fn spawn_exporter(
                         }
                     }
                 }
+                record_stage(ProjectionStage::TraceIngest, before_trace.elapsed());
                 let before_export = std::time::Instant::now();
                 // The exporter is the single writer of this shard's read model,
                 // so it derives the exact in-flight delta from genuine state
@@ -6554,6 +6620,23 @@ fn spawn_exporter(
                     },
                     std::thread::sleep,
                 );
+                if projects_synchronously {
+                    // #4571: the events are searchable from here on.
+                    crate::metrics::record_projection_latency(
+                        partition,
+                        batch.iter().filter_map(|b| b.queued_at),
+                    );
+                }
+                crate::metrics::record_projection_batch_events(partition, refs.len());
+                if let Some(stages) = store.last_export_stages() {
+                    record_stage(ProjectionStage::LockWait, stages.lock_wait);
+                    record_stage(ProjectionStage::Apply, stages.apply);
+                    record_stage(ProjectionStage::Commit, stages.commit);
+                    record_stage(ProjectionStage::After, stages.after);
+                }
+                if let Some(wal) = store.wal_bytes() {
+                    crate::metrics::set_read_model_wal_bytes(partition, wal.read_model, wal.archive);
+                }
                 // Projected: this batch no longer occupies the exporter queue, so
                 // release its bytes from the create-admission backpressure gauge.
                 if batch_bytes > 0 {
@@ -6595,25 +6678,17 @@ fn spawn_exporter(
                 );
                 // #4534: archive what the export queued, but only when that is
                 // worth its fixed cost and never ahead of waiting batches.
+                let before_capture = std::time::Instant::now();
                 gate.pace_capture(&rx, store.as_ref(), carried.is_some());
-                // History retention: for the count-capped `Fixed` policy this
-                // runs inline (low volume, small cap, cheap). The disk-pressure
-                // `Adaptive` policy is pruned by a dedicated per-shard thread
-                // (see `spawn_adaptive_pruner`) so its eviction never competes for
-                // CPU with projection inside this saturated writer thread.
-                if since_prune >= prune_threshold {
-                    since_prune = 0;
-                    let target_keep = match retention {
-                        ShardRetention::Off | ShardRetention::Adaptive { .. } => 0,
-                        ShardRetention::Fixed(cap) => cap,
-                    };
-                    if target_keep != 0 {
-                        match store.prune_terminal(target_keep, PRUNE_BATCH_MAX) {
-                            Ok(summary) => record_history_eviction(partition, &summary, false),
-                            Err(e) => tracing::warn!("history retention prune failed: {e}"),
-                        }
-                    }
-                }
+                record_stage(ProjectionStage::Capture, before_capture.elapsed());
+                // History retention: the count-capped `Fixed` policy runs here,
+                // in bounded steps with projection between them (#4618): a
+                // sweep that finds batches waiting continues after the next
+                // one. The disk-pressure `Adaptive` policy is pruned by a
+                // dedicated per-shard thread (see `spawn_adaptive_pruner`) so
+                // its eviction never competes for CPU with projection inside
+                // this saturated writer thread.
+                fixed_retention(&mut gate, carried.is_some(), &mut since_prune);
                 if profile {
                     p_busy += before_batch.elapsed();
                     let window = p_window.elapsed();
@@ -6938,9 +7013,6 @@ fn spawn_adaptive_pruner(
     archive_target: Option<&ArchiveTarget>,
     owner_check: nano_server_storage::history_archive::OwnerCheck,
 ) {
-    use nano_server_storage::history_archive::{
-        BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive, ExporterArchive, GenerationSource,
-    };
     // Hold live data between `low_bytes` and `high_bytes` (7/8 hysteresis, matching
     // the former keep-target). Small per-batch/per-wake bounds keep each write-lock
     // acquisition short so the exporter is never starved; the wake cadence lets the
@@ -6951,50 +7023,15 @@ fn spawn_adaptive_pruner(
     let interval = std::time::Duration::from_millis(200);
     let mut archive = match archive_target {
         None => None,
-        Some(target) => match match target {
-            ArchiveTarget::Dir(dir) => DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
-                .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
-            ArchiveTarget::S3(cfg) => nano_server_storage::history_archive_s3::S3Archive::new(
-                cfg.clone(),
-                partition,
-                history_archive_timeout(),
-            )
-            .and_then(|a| BoundedArchive::s3(a, history_archive_timeout(), unix_now_ms)),
-            ArchiveTarget::Exporter(endpoint) => archive_epoch_path(store.path())
-                .and_then(|p| GenerationSource::open(&p))
-                .and_then(|generations| {
-                    ExporterArchive::new(
-                        endpoint.clone(),
-                        ReadExporterCfg::transport_secret(
-                            endpoint,
-                            "history archive",
-                            "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
-                        ),
-                        partition,
-                        history_archive_timeout(),
-                        generations,
-                    )
-                })
-                .map(|a| {
-                    a.with_max_body(history_archive_max_body())
-                        .with_owner_check(owner_check)
-                        .with_boundary_sink(exporter_deletion_coverage_sink(&store, partition))
-                })
-                .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
-        } {
-            Ok(a) => Some(a),
-            Err(e) => {
-                // Fail closed: no archive, no pruning. Disk-pressure degradation
-                // bounds growth instead.
-                tracing::error!(
-                    partition,
-                    target = %target,
-                    "history archive unavailable ({e}); retention disabled for this shard — \
-                     nothing will be deleted"
-                );
-                return;
+        // Fail closed: no archive, no pruning. Disk-pressure degradation
+        // bounds growth instead.
+        Some(target) => {
+            match split_history_tasks::open_history_archive(&store, partition, target, owner_check)
+            {
+                Some(a) => Some(a),
+                None => return,
             }
-        },
+        }
     };
     // #3046: a shard whose deletion coverage started in this build awaits
     // its append-order boundary. This pruner holds the directory archive's
@@ -7287,9 +7324,9 @@ type DirectJobOutcome = Result<(Arc<Vec<Event>>, Commit), nanobpmn_engine_core::
 ///
 /// A round trip that yields `Admitted::Overloaded` never applied the command:
 /// bounded command admission refused or shed it (#4020), so the caller gets
-/// the retryable overload `503` at once. `Admitted::Dead` (the actor died,
-/// possibly mid-apply) promises nothing about application, so it answers the
-/// same round-trip failure as an owner that died.
+/// the retryable overload `503` at once. A dead actor (`Admitted::Dead`, or
+/// `Admitted::DiedRunning` mid-apply) answers the same round-trip failure as
+/// an owner that died.
 async fn bound_direct_job_round_trip(
     round_trip: impl std::future::Future<
         Output = nano_server_runtime::deepthi::Admitted<DirectJobOutcome>,
@@ -7318,9 +7355,13 @@ async fn bound_direct_job_round_trip(
         Ok(Ok(nano_server_runtime::deepthi::Admitted::Overloaded)) => {
             Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
         }
-        Ok(Ok(nano_server_runtime::deepthi::Admitted::Dead) | Err(_)) => {
-            Err(JOB_COMMAND_ROUND_TRIP_FAILED)
-        }
+        Ok(
+            Ok(
+                nano_server_runtime::deepthi::Admitted::Dead
+                | nano_server_runtime::deepthi::Admitted::DiedRunning,
+            )
+            | Err(_),
+        ) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
         Err(_) => {
             // Close first so a racing send fails back to the owner (which then
             // settles it); an outcome that landed before the close is used.
@@ -7330,9 +7371,10 @@ async fn bound_direct_job_round_trip(
                 Ok(nano_server_runtime::deepthi::Admitted::Overloaded) => {
                     Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
                 }
-                Ok(nano_server_runtime::deepthi::Admitted::Dead) => {
-                    Err(JOB_COMMAND_ROUND_TRIP_FAILED)
-                }
+                Ok(
+                    nano_server_runtime::deepthi::Admitted::Dead
+                    | nano_server_runtime::deepthi::Admitted::DiedRunning,
+                ) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
                 Err(_) => Err(crate::falcon::note_job_ack_timeout(
                     crate::falcon::JobAckStage::ActorRoundTrip,
                     limit,
@@ -7523,6 +7565,56 @@ const DEPLOY_MODEL_CAPABILITY_UNAVAILABLE: &str = "Deployment model capability u
 
 /// Default cap on queued + running deploy owners (#1932).
 const DEFAULT_DEPLOY_OWNER_CAP: usize = 64;
+
+/// The detail of a [`DEPLOY_MODEL_CAPABILITY_UNAVAILABLE`] refusal.
+fn model_capability_unavailable_detail(cap: &str) -> String {
+    format!(
+        "the deployment uses a model element that needs cluster capability `{cap}`, which a \
+         peer does not support yet (rolling upgrade in progress) or is unreachable; retry once \
+         every node is upgraded"
+    )
+}
+
+/// Whether a gateway may forward `resources` to a deploy owner with the
+/// capabilities `supports` names (#4850). An owner that has every model
+/// capability runs the whole admission itself, so nothing is parsed for it.
+/// An older one may deploy a shape it does not know as something else, also
+/// where this release's parser rejects it, so what it is sent must parse here
+/// and need no capability it lacks. `Err` is `(title, detail)`, see
+/// [`deploy_error_status`].
+fn admit_deploy_forward(
+    resources: &[(String, String)],
+    supports: impl Fn(&str) -> bool,
+) -> Result<(), (&'static str, String)> {
+    use nanobpmn_engine_core::model_capability::{
+        MODEL_CAPABILITIES, definitions_capabilities, element_kind_capability,
+    };
+    if MODEL_CAPABILITIES.iter().all(|cap| supports(cap)) {
+        return Ok(());
+    }
+    let parsed = deploy_resources::parse_deploy_resources(resources)?;
+    if let Some(cap) = definitions_capabilities(&parsed.processes, element_kind_capability)
+        .into_iter()
+        .find(|cap| !supports(cap))
+    {
+        return Err((
+            DEPLOY_MODEL_CAPABILITY_UNAVAILABLE,
+            model_capability_unavailable_detail(cap),
+        ));
+    }
+    // A generic resource here, but the older owner may deploy it as a process.
+    if let Some(rejected) = parsed.rejected_xml_models.first() {
+        return Err((
+            DEPLOY_MODEL_CAPABILITY_UNAVAILABLE,
+            format!(
+                "this release does not accept a resource as a process model ({rejected}), but the \
+                 deployment leader runs an older release that may (rolling upgrade in progress); \
+                 retry once every node is upgraded"
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// HTTP status for a local deploy error title: owner saturation is a
 /// retryable 503, every other local deploy failure is a client 400.
@@ -8029,6 +8121,11 @@ pub(crate) struct RebuildDepthProbe {
     /// (#4443): its dispatcher cannot decode the frame and answers the way an
     /// older binary does, with an uncorrelated `malformed frame` 400.
     pub(crate) pre_promotion_lineages_peer: Arc<std::sync::atomic::AtomicBool>,
+    /// The disk refuses to commit a promoted lineage (#4684).
+    pub(crate) fail_lineage_commit: Arc<std::sync::atomic::AtomicBool>,
+    /// `(reached, release)` pause point of a self-promotion that retired its
+    /// predecessor and has no new member yet (#4684).
+    pub(crate) pause_promotion: ReplicaSeedGate,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
@@ -9104,7 +9201,8 @@ struct HistoryDiskInputs {
     capacity: Option<u64>,
     /// Free bytes an unprivileged writer can use, if measurable.
     free: Option<u64>,
-    /// On-disk size of the read model already (reusable by eviction).
+    /// On-disk size of the read model already (reusable by eviction), with its
+    /// history files: see [`split_history_tasks::history_footprint`].
     read_model_bytes: u64,
     /// On-disk size of the co-located terminal-audit archives (#831/#2274):
     /// history that eviction never reclaims.
@@ -9187,6 +9285,18 @@ enum RetentionCfg {
 }
 
 impl RetentionCfg {
+    /// The same policy with `high_bytes` as its byte budget, if it has one.
+    fn with_budget(mut self, high_bytes: u64) -> Self {
+        match &mut self {
+            RetentionCfg::Off | RetentionCfg::Fixed(_) => {}
+            RetentionCfg::Drop { total_high_bytes }
+            | RetentionCfg::Archive {
+                total_high_bytes, ..
+            } => *total_high_bytes = high_bytes,
+        }
+        self
+    }
+
     /// The mode label used in logs and the `nanobpm_history_retention_mode`
     /// metric.
     fn mode_label(&self) -> &'static str {
@@ -9208,13 +9318,12 @@ enum ShardRetention {
     Adaptive { high_bytes: u64 },
 }
 
-/// Upper bound on terminal instances evicted per prune sweep (per shard). Keeps
-/// each prune transaction small and quick so the exporter thread never blocks
-/// long enough for its unbounded event channel to back up (which manifested as a
-/// multi-gigabyte RSS spike when a store first crossed budget with a large
-/// backlog). A backlog is worked down across successive sweeps; steady-state
-/// sweeps delete far fewer than this cap.
-const PRUNE_BATCH_MAX: usize = 16_384;
+/// Upper bound on terminal instances one fixed-count retention sweep visits
+/// (per shard). A larger backlog is worked down across successive sweeps. It
+/// does not bound how long projection waits: the exporter runs a sweep in steps
+/// of at most `nanobpmn_read_model::EVICT_HOLD_INSTANCES` instances and
+/// projects between them (#4618).
+const PRUNE_SWEEP_MAX: usize = 16_384;
 
 /// Resolves the read-model retention policy from the environment (#1781).
 ///
@@ -9777,45 +9886,6 @@ fn cold_spill_from_env() -> Option<(u64, u64)> {
     let low = high / 8 * 7;
     Some((high, low))
 }
-
-/// Chooses the surviving successor for a leaderless partition, given the
-/// partition's ordered replica set (`replicas`, owner first), a parallel
-/// `reachable` mask, the cluster `num_nodes`, and the partition id `p`.
-///
-/// Rules:
-/// - A reachable owner (replica-set head) is always the successor — a live owner
-///   re-assumes leadership; it is never displaced.
-/// - When the owner is down, the orphaned partition is assigned by round-robin
-///   across the *reachable* remaining replicas, keyed by the partition's index
-///   within its owner's set (`p / num_nodes`), so a dead owner's partitions fan
-///   out evenly over the survivors instead of all landing on the first reachable
-///   one (which would leave one survivor carrying the entire failover load).
-/// - Returns `None` if no replica is reachable.
-///
-/// Pure and deterministic: `replicas`, `reachable`, and `num_nodes` are identical
-/// on every node, so all survivors independently agree on the same successor with
-/// no coordination — at most one node promotes.
-fn pick_successor(replicas: &[u32], reachable: &[bool], num_nodes: u32, p: u64) -> Option<u32> {
-    // A reachable owner (replica-set head) always re-assumes leadership.
-    if let (Some(&owner), Some(&true)) = (replicas.first(), reachable.first()) {
-        return Some(owner);
-    }
-    // Owner down (or absent): reachable remaining replicas, in replica order.
-    let candidates: Vec<u32> = replicas
-        .iter()
-        .zip(reachable.iter())
-        .skip(1)
-        .filter_map(|(&n, &up)| up.then_some(n))
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    let part_index = (p / num_nodes.max(1) as u64) as usize;
-    Some(candidates[part_index % candidates.len()])
-}
-
-#[cfg(test)]
-mod successor_balance_tests;
 
 /// Resolves a create request's `(by_id, by_key, by_version)` selector against
 /// the engine state to `(process_id, selector_key, selector_version)` for a
@@ -10496,8 +10566,14 @@ impl ServerImpl {
         // 200 with the instance key and processCompleted=false (a deliberate
         // deviation from Camunda's 504, so callers can poll by key).
         let (variables_out, process_completed) = if await_completion {
-            self.await_process_completion(instance_key, fetch_variables, request_timeout)
-                .await
+            // Not replicated: this node's own shard shows the end.
+            self.await_process_completion(
+                instance_key,
+                fetch_variables,
+                request_timeout,
+                HeldEnds::default(),
+            )
+            .await
         } else {
             (std::collections::HashMap::new(), sync_completed)
         };
@@ -10516,85 +10592,6 @@ impl ServerImpl {
             process_completed,
         );
         Ok(Resp::Status200_TheProcessInstanceWasCreated(result))
-    }
-
-    /// Waits for a created instance to reach a terminal state, returning its
-    /// root-scope variables (filtered by `fetch_variables` when non-empty) and
-    /// whether it completed. Never holds the engine lock: it observes the read
-    /// model and is woken by the exporter via `instances_changed`. On timeout it
-    /// returns `(empty, false)` — the caller still gets a 200 with the key.
-    async fn await_process_completion(
-        &self,
-        instance_key: nanobpmn_engine_core::Key,
-        fetch_variables: Option<&Vec<String>>,
-        request_timeout: Option<i64>,
-    ) -> (std::collections::HashMap<String, types::Object>, bool) {
-        // requestTimeout is in ms; 0 / absent / negative => server default.
-        let timeout_ms = match request_timeout {
-            Some(ms) if ms > 0 => ms as u64,
-            _ => DEFAULT_AWAIT_COMPLETION_TIMEOUT_MS,
-        };
-
-        let wait = async {
-            loop {
-                // Register the wake intent *before* reading, so a completion that
-                // lands between the read and the await is not lost.
-                let notified = self.instances_changed.notified();
-                if let Some(row) = self.store.process_instance(instance_key) {
-                    match row.state {
-                        ProcessInstanceState::Completed => return true,
-                        // Terminated/canceled instances never complete; stop
-                        // waiting and report not-completed. A `Terminating`
-                        // instance (a canceling task-listener chain draining) is
-                        // on its way to `Terminated`, so it won't complete either.
-                        ProcessInstanceState::Terminated | ProcessInstanceState::Terminating => {
-                            return false;
-                        }
-                        // A suspended instance is still in-flight — it may resume
-                        // and complete later — so keep waiting, exactly as Active.
-                        ProcessInstanceState::Active | ProcessInstanceState::Suspended => {}
-                    }
-                }
-                notified.await;
-            }
-        };
-
-        let completed = matches!(
-            tokio::time::timeout(Duration::from_millis(timeout_ms), wait).await,
-            Ok(true)
-        );
-
-        let variables = if completed {
-            self.root_scope_variables(instance_key, fetch_variables)
-        } else {
-            std::collections::HashMap::new()
-        };
-        (variables, completed)
-    }
-
-    /// Builds the root-scope variable map for an instance from the read model,
-    /// optionally restricted to the names in `fetch_variables` (when non-empty).
-    fn root_scope_variables(
-        &self,
-        instance_key: nanobpmn_engine_core::Key,
-        fetch_variables: Option<&Vec<String>>,
-    ) -> std::collections::HashMap<String, types::Object> {
-        let wanted: Option<std::collections::HashSet<&str>> = match fetch_variables {
-            Some(names) if !names.is_empty() => Some(names.iter().map(String::as_str).collect()),
-            _ => None,
-        };
-        self.store
-            .instance_variables(instance_key)
-            .into_iter()
-            // Only the root scope (scope == the instance itself) is "visible in
-            // the root scope" per the API contract.
-            .filter(|v| v.scope_key == instance_key)
-            .filter(|v| wanted.as_ref().is_none_or(|w| w.contains(v.name.as_str())))
-            .map(|v| {
-                let value = serde_json::from_str(&v.value).unwrap_or(serde_json::Value::Null);
-                (v.name, types::Object(value))
-            })
-            .collect()
     }
 
     /// `POST /v2/process-instances/{processInstanceKey}/cancellation` — cancel a
@@ -11685,71 +11682,6 @@ impl ServerImpl {
         }
     }
 
-    pub(crate) async fn resolve_incident_impl(
-        &self,
-        path_params: &models::ResolveIncidentPathParams,
-        body: &Option<models::IncidentResolutionRequest>,
-    ) -> Result<apis::incident::ResolveIncidentResponse, ()> {
-        use apis::incident::ResolveIncidentResponse as Resp;
-
-        let incident_key: u64 = match path_params.incident_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheIncidentWithTheIncidentKeyIsNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "Incident key '{}' is not a valid key.",
-                            path_params.incident_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        let operation_reference = body.as_ref().and_then(|b| b.operation_reference);
-
-        Ok(
-            match self
-                .resolve_incident_core(incident_key, operation_reference)
-                .await
-            {
-                ResolveIncidentOutcome::Resolved => Resp::Status204_TheIncidentIsMarkedAsResolved,
-                ResolveIncidentOutcome::NotFound(detail) => {
-                    Resp::Status404_TheIncidentWithTheIncidentKeyIsNotFound(rejection(
-                        ProblemKind::NotFound,
-                        detail,
-                    ))
-                }
-                ResolveIncidentOutcome::NotResolvable(detail) => {
-                    Resp::Status409_TheIncidentCannotBeResolvedDueToAnInvalidState(rejection(
-                        ProblemKind::InvalidState,
-                        detail,
-                    ))
-                }
-                ResolveIncidentOutcome::Unavailable(detail) => {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                        ProblemKind::Unavailable,
-                        detail,
-                    ))
-                }
-                ResolveIncidentOutcome::Forbidden(detail) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                        ProblemKind::Forbidden,
-                        detail,
-                    ))
-                }
-                ResolveIncidentOutcome::Internal(detail) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Internal error",
-                        500,
-                        detail,
-                    ))
-                }
-            },
-        )
-    }
-
     /// `PUT /v2/element-instances/{elementInstanceKey}/variables` — merge
     /// variables into a scope so an operator can correct the data behind an
     /// incident before resolving it. The path key addresses the target scope:
@@ -11846,9 +11778,8 @@ impl ServerImpl {
         if result.is_none()
             && let Some(node) = self.read_route(key)
         {
-            let (status, body) = self
-                .forward_get(node, crate::falcon::ReadKind::ProcessInstance, key)
-                .await;
+            // The owner, or a survivor while it is unreachable (#4165, #4616).
+            let (status, body) = self.forward_instance_get(node, key).await;
             return Ok(match (status, body) {
                 (200, Some(b)) => match decode_peer_body::<models::ProcessInstanceResult>(b) {
                     Ok(r) if !visible.admits(&r.process_definition_id) => forbidden(),
@@ -11863,36 +11794,15 @@ impl ServerImpl {
                         format!("No process instance with key {key}."),
                     ))
                 }
-                (s, _) => match self.process_instance_from_replica(key).await {
-                    // #2704: the replica row is authorized like a local one.
-                    Some(chain) if !visible.admits(&chain[0].process_definition_id) => forbidden(),
-                    // The projecting owner is unreachable (a failover, #4165):
-                    // serve the instance from this node's Raft replica engine.
-                    // Ancestors come from the same replica engine (the read
-                    // model has none of the partition's rows), falling back to
-                    // the local store for a cross-partition parent.
-                    Some(chain) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
-                        process_instance_result(
-                            &chain[0],
-                            &readstore::RootResolver::new(|k| {
-                                chain
-                                    .iter()
-                                    .find(|r| r.key == k)
-                                    .cloned()
-                                    .or_else(|| self.store.process_instance(k))
-                            }),
-                        ),
-                    ),
-                    // No replica copy to answer from: the instance may exist on
-                    // the unreachable owner, so the answer is a retryable 503
-                    // (lifted from the 500 variant by `engine_forbidden::guard`).
-                    None => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                            ProblemKind::Unavailable,
-                            format!("peer node {node} returned status {s}"),
-                        ))
-                    }
-                },
+                // No member could answer: the instance may exist on the
+                // unreachable owner, so the answer is a retryable 503
+                // (lifted from the 500 variant by `engine_forbidden::guard`).
+                (s, _) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Unavailable,
+                        format!("peer node {node} returned status {s}"),
+                    ))
+                }
             });
         }
         // #3732: a local miss on a promoted partition asks its engine.
@@ -11903,22 +11813,17 @@ impl ServerImpl {
         }
         match result {
             Some(instance) if !visible.admits(&instance.process_id) => Ok(forbidden()),
-            // #4502: an ACTIVE row the hosted Raft member does not confirm may
-            // lag a completion a survivor already served: unavailable, not stale.
-            Some(instance)
-                if instance.state == ProcessInstanceState::Active
-                    && !self.owner_active_row_current(key).await =>
-            {
-                Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                        ProblemKind::Unavailable,
-                        format!(
-                            "process instance {key}: this node's read model is catching up \
+            // #4502, #4919: a live row the hosted Raft member does not confirm
+            // may lag a change a survivor already served: unavailable, not stale.
+            Some(instance) if !self.owner_row_current(key, instance.state).await => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                    ProblemKind::Unavailable,
+                    format!(
+                        "process instance {key}: this node's read model is catching up \
                              with its partition; retry"
-                        ),
-                    )),
-                )
-            }
+                    ),
+                )),
+            ),
             Some(instance) => Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
                 process_instance_result(
                     &instance,
@@ -12136,7 +12041,7 @@ impl ServerImpl {
     /// rebuild lock was taken) is still the pending adoption. A rebuild that
     /// started before a newer adoption leaves that adoption marked.
     fn install_raft_group(&self, p: u64, part: Arc<crate::raft::RaftPartition>, observed: u64) {
-        self.raft.insert(part.clone());
+        self.install_member(part.clone());
         let mut pending = self
             .promotion_adoption_pending
             .lock()
@@ -12245,7 +12150,7 @@ impl ServerImpl {
         if map.get(&p).copied() != Some((epoch, me)) {
             return false;
         }
-        self.raft.insert(part);
+        self.install_member(part);
         self.promotion_adoption_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -12326,7 +12231,7 @@ impl ServerImpl {
             return false;
         }
         matches!(
-            tokio::time::timeout(budget, part.raft.ensure_linearizable()).await,
+            tokio::time::timeout(budget, part.ensure_linearizable()).await,
             Ok(Ok(_))
         )
     }
@@ -12342,14 +12247,15 @@ impl ServerImpl {
         )
     }
 
-    /// Reports the real cluster topology: one broker per node, each advertising
+    /// Reports the cluster as this gateway knows it now ([`live_topology`],
+    /// #4888): one broker per node it hears from, each advertising
     /// every partition it is a replica of (deterministic `replicas_of` placement).
     /// Partition ids are surfaced 1-based (Camunda convention) over nano's 0-based
-    /// internal partitions. The replica that leads a partition (`leader_of`, the
-    /// replica-set head today) is reported as `leader`; the other replicas under
-    /// RF>1 are reported as `follower`. `replication_factor` is the cluster's
-    /// `effective_rf()`. A single-node cluster reports one broker leading every
-    /// partition at RF=1.
+    /// internal partitions. A partition's `leader` is the node that reports to
+    /// lead it; none is reported when no node does. `replication_factor` is the
+    /// cluster's `effective_rf()`. A single-node cluster reports one broker
+    /// leading every partition at RF=1. It never waits for a peer: clients call
+    /// it to detect Nano.
     pub(crate) async fn get_topology_impl(&self) -> Result<apis::cluster::GetTopologyResponse, ()> {
         use apis::cluster::GetTopologyResponse as Resp;
 
@@ -12377,30 +12283,27 @@ impl ServerImpl {
             parse_host_port(url).unwrap_or(("0.0.0.0".to_string(), self_port))
         };
 
+        let live = self.live_topology();
         let brokers: Vec<models::BrokerInfo> = (0..num_nodes)
+            .filter(|&node| live.is_listed(node))
             .map(|node| {
                 // Every partition this node is a replica of (leader OR follower),
-                // not just the ones it owns. `leader_of` (== owner today) marks the
-                // leader; the other replicas in `replicas_of(p)` are followers. This
-                // makes replication visible in the topology under RF>1 instead of
-                // the old owner-only, all-"leader" view.
+                // not just the ones it owns.
                 // An observer (ADR 0072) is a learner of every partition: it
-                // lists them all as `follower` (never `leader`; the upstream
-                // role enum has no `learner`) with its lag when this gateway
-                // leads the partition.
+                // lists them all as `follower` (the upstream role enum has no
+                // `learner`) with its lag when this gateway leads the
+                // partition. It leads only after a promotion.
                 let observer = topology.is_observer(node);
                 let partitions: Vec<models::Partition> = (0..num_partitions)
                     .filter(|p| observer || topology.replicas_of(*p).contains(&node))
-                    .map(|p| models::Partition {
+                    .map(|p| (p, live.replica(node, p)))
+                    .map(|(p, replica)| models::Partition {
                         // 1-based partition id (Camunda convention).
                         partition_id: (p + 1) as i32,
-                        role: if !observer && topology.leader_of(p) == node {
-                            "leader".to_string()
-                        } else {
-                            "follower".to_string()
-                        },
-                        health: "healthy".to_string(),
-                        // Every replica Nano reports is serving; there is no
+                        role: replica.role.to_string(),
+                        health: replica.health.to_string(),
+                        // The state in the cluster configuration, not the live
+                        // one: every replica is a permanent member, there is no
                         // joining/leaving/learner phase to advertise.
                         state: "active".to_string(),
                         nano_replication_lag: if observer {
@@ -12509,7 +12412,7 @@ impl ServerImpl {
             &MessageBuffering::default(),
         )
         .await
-        .map(|outcome| outcome.events)
+        .map(|outcome| outcome.events.iter().cloned().collect())
     }
 
     /// [`Self::correlate_message_everywhere`], additionally reporting which
@@ -12620,13 +12523,18 @@ impl ServerImpl {
                 return Err(error);
             }
         }
-        let all_events = &outcome.events;
         // Drive the token advance for any subscription whose instance lives on
         // another partition (the publish settled it here via
         // `RemoteMessageCorrelation`), plus any start-instance dispatch a
         // message-start fan-out produced. A no-op single-partition.
-        if Self::has_routable_subscription_events(all_events) {
-            self.drive_subscription_routing(Self::routable_events(all_events), operation_reference)
+        let follow_ups: Vec<Event> = outcome
+            .events
+            .iter()
+            .filter(|e| Self::is_routable_event(e))
+            .cloned()
+            .collect();
+        if !follow_ups.is_empty() {
+            self.drive_subscription_routing(follow_ups, operation_reference)
                 .await;
         }
         Ok(outcome)
@@ -12792,17 +12700,17 @@ impl ServerImpl {
         // A resumed delivery (#1943) that partition 0 applied reuses the
         // existing key, so it is the publication's key.
         let message_key = applied_publication_key(
-            message_key_of(events),
+            events.find(message_key_of),
             !outcome.applied.is_empty(),
             outcome.resumed_key,
             message_key,
         );
-        let instance = correlated_instance_of(events);
+        let instance = events.find(correlated_instance_of);
         Ok(LocalPublish {
             message_key,
             instance,
-            correlated: correlation_delivered(events),
-            deadline: buffered_deadline_of(events),
+            correlated: events.any(correlation_delivered),
+            deadline: events.find(buffered_deadline_of),
             applied: outcome.applied,
             failed: outcome.failed,
             resumed_key: outcome.resumed_key,
@@ -13669,14 +13577,16 @@ impl ServerImpl {
     /// committed, and `BroadcastSignal` does not deduplicate by key, so it is
     /// never re-sent — not even after a leadership move. Returns the signal
     /// key and whether any partition's outcome is unknown.
+    ///
+    /// Partitions still owed when the bounded rounds end are not dropped
+    /// (#4575): see [`Self::continue_signal_broadcast`].
     async fn broadcast_signal_cluster(
         &self,
         signal_name: String,
         variables: Option<serde_json::Map<String, serde_json::Value>>,
         operation_reference: Option<i64>,
     ) -> SignalBroadcastOutcome {
-        let topology = self.engine.topology();
-        let all: Vec<u64> = (0..topology.num_partitions).collect();
+        let all: Vec<u64> = (0..self.engine.topology().num_partitions).collect();
         let local = self
             .broadcast_signal_local(
                 signal_name.clone(),
@@ -13686,148 +13596,35 @@ impl ServerImpl {
                 None,
             )
             .await;
-        let mut signal_key = signal_key_of(&local.events);
-        let mut completed: std::collections::BTreeSet<u64> = local.applied.into_iter().collect();
-        let mut indeterminate: std::collections::BTreeSet<u64> = local.failed.into_iter().collect();
-        // The first definite refusal (a 4xx) anywhere (#2609): the same
-        // command would be refused on every partition, so the fan-out stops.
-        let mut rejected: Option<(u16, String)> = local.rejected;
-        if !self.peers.has_peers() || rejected.is_some() {
-            return SignalBroadcastOutcome {
-                signal_key,
-                indeterminate: !indeterminate.is_empty(),
-                rejected,
-            };
+        let mut fanout = SignalFanout {
+            signal_name,
+            variables,
+            operation_reference,
+            signal_key: None,
+            accepted: false,
+            completed: Default::default(),
+            indeterminate: Default::default(),
+            rejected: None,
+            late: Vec::new(),
+            peer_owned: Default::default(),
+        };
+        fanout.absorb_local(local);
+        if self.peers.has_peers() {
+            const SIGNAL_FANOUT_ATTEMPTS: u32 = 8;
+            self.signal_fanout_rounds(
+                &mut fanout,
+                SIGNAL_FANOUT_ATTEMPTS,
+                std::time::Duration::from_millis(50),
+            )
+            .await;
         }
-
-        const SIGNAL_FANOUT_ATTEMPTS: u32 = 8;
-        let mut attempt: u32 = 0;
-        loop {
-            attempt += 1;
-            // The partitions each write node still owes this attempt.
-            let mut sends: std::collections::BTreeMap<u32, Vec<u64>> =
-                std::collections::BTreeMap::new();
-            for &p in &all {
-                if !signal_partition_owed(p, &completed, &indeterminate) {
-                    continue;
-                }
-                // Rotates through `p`'s replicas when this node hosts none, so
-                // retries reach a re-elected leader (#1582).
-                let node = self.route_forward_candidate(p, attempt - 1);
-                if node != topology.node_id {
-                    sends.entry(node).or_default().push(p);
-                }
-            }
-            for (node, partitions) in &sends {
-                if rejected.is_some()
-                    || !publish_fanout_may_send(signal_key, !indeterminate.is_empty())
-                {
-                    break;
-                }
-                match self.peers.link(*node).await {
-                    Ok(link) => match link
-                        .broadcast_signal(
-                            signal_name.clone(),
-                            variables.clone(),
-                            partitions.clone(),
-                            operation_reference,
-                            signal_key,
-                        )
-                        .await
-                    {
-                        Ok(res) => {
-                            if absorb_signal_fanout_reply(
-                                res.status,
-                                res.body.as_ref(),
-                                partitions,
-                                &mut signal_key,
-                                &mut completed,
-                                &mut indeterminate,
-                                &mut rejected,
-                            ) {
-                                tracing::warn!(
-                                    "signal fan-out to node {node}: status {}",
-                                    res.status
-                                )
-                            }
-                        }
-                        Err(e) => {
-                            // A pre-send failure (`NotSent`) never reached the
-                            // peer, so it is safe to retry; only an outcome
-                            // that may have committed is ambiguous.
-                            if e.outcome_unknown() {
-                                mark_indeterminate(partitions, &completed, &mut indeterminate);
-                            }
-                            tracing::warn!("signal fan-out to node {node} failed: {e}")
-                        }
-                    },
-                    Err(e) => {
-                        tracing::warn!("signal fan-out: node {node} unreachable: {e}")
-                    }
-                }
-            }
-            // A partition this node writes itself but did not apply (a
-            // leadership gap) is owed too: retry until every partition is
-            // applied somewhere, the fan-out turns ambiguous with no key
-            // known, or attempts run out (best-effort, matching the no-buffer correlate-and-drop model).
-            let owed: Vec<u64> = all
-                .iter()
-                .copied()
-                .filter(|p| signal_partition_owed(*p, &completed, &indeterminate))
-                .collect();
-            let ambiguous = !indeterminate.is_empty();
-            if rejected.is_some()
-                || !signal_fanout_should_retry(
-                    owed.len(),
-                    signal_key.is_some(),
-                    ambiguous,
-                    attempt,
-                    SIGNAL_FANOUT_ATTEMPTS,
-                )
-            {
-                if !owed.is_empty() {
-                    tracing::warn!(
-                        signal_name = %signal_name,
-                        "signal broadcast did not reach partitions {owed:?}"
-                    );
-                }
-                break;
-            }
-            for &node in sends.keys() {
-                self.peers.drop_link(node).await;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            // Owed partitions this node now leads apply locally, keyed.
-            let local: Vec<u64> = owed
-                .iter()
-                .copied()
-                .filter(|p| self.partition_write_node(*p) == topology.node_id)
-                .collect();
-            if !local.is_empty() && publish_fanout_may_send(signal_key, ambiguous) {
-                let out = self
-                    .broadcast_signal_local(
-                        signal_name.clone(),
-                        falcon::to_engine_vars(variables.clone()),
-                        local,
-                        operation_reference,
-                        signal_key,
-                    )
-                    .await;
-                if signal_key.is_none() {
-                    signal_key = signal_key_of(&out.events);
-                }
-                completed.extend(out.applied);
-                indeterminate.extend(out.failed);
-                if rejected.is_none() {
-                    rejected = out.rejected;
-                }
-            }
-        }
-        SignalBroadcastOutcome {
-            signal_key,
-            indeterminate: !indeterminate.is_empty(),
-            rejected,
-        }
+        let outcome = SignalBroadcastOutcome {
+            signal_key: fanout.signal_key,
+            indeterminate: !fanout.indeterminate.is_empty(),
+            rejected: fanout.rejected.clone(),
+        };
+        self.continue_signal_broadcast(fanout);
+        outcome
     }
 
     // ---- Cross-partition subscription routing (stage 2, s2-subindex) -------
@@ -14238,7 +14035,7 @@ impl ServerImpl {
                         panic!("injected mid-cascade routing pump failure (test)");
                     }
                     release(&event);
-                    for follow_up in produced.into_iter().rev() {
+                    for follow_up in Self::routable_events(&produced).into_iter().rev() {
                         work.push_front(follow_up);
                     }
                 }
@@ -14425,7 +14222,7 @@ impl ServerImpl {
         command: Command,
         event: Event,
         operation_reference: Option<i64>,
-    ) -> Result<Vec<Event>, RouteFailure> {
+    ) -> Result<Arc<Vec<Event>>, RouteFailure> {
         let mut last = String::new();
         // An unkeyed (zero / legacy) routed command has no dedup, so a retry
         // after an ambiguous outcome could apply it twice: deliver it at most
@@ -14441,7 +14238,7 @@ impl ServerImpl {
             // target may unpin and evict its dedup entry, so a stale queued
             // retry or a late-finishing pump must not deliver it again.
             if self.start_dispatch_acknowledged(&event).await {
-                return Ok(Vec::new());
+                return Ok(Arc::default());
             }
             let outcome = match self
                 .apply_routed_command(target, command.clone(), operation_reference)
@@ -14449,6 +14246,7 @@ impl ServerImpl {
             {
                 RoutedApply::Applied(produced) => return Ok(produced),
                 RoutedApply::Failed(status, message) => RouteAttempt::from_status(status, message),
+                RoutedApply::Unobserved(message, _) => RouteAttempt::from_status(503, message),
                 // Led by a peer (or a leadership gap): forward to the current
                 // writer, re-resolved on every attempt.
                 RoutedApply::NotHere => {
@@ -14457,7 +14255,7 @@ impl ServerImpl {
                 }
             };
             match outcome {
-                RouteAttempt::Delivered => return Ok(Vec::new()),
+                RouteAttempt::Delivered => return Ok(Arc::default()),
                 RouteAttempt::Rejected(status, message) => {
                     tracing::warn!(
                         "subscription routing on partition {target} rejected ({status}): {message}"
@@ -14878,15 +14676,29 @@ impl ServerImpl {
         }
     }
 
-    /// Removes the routable follow-ups from a proposal result whose detached
-    /// proposer owns their routing (#1582), so the observer never re-routes them.
-    fn strip_routable(
-        result: Result<crate::raft::ReplicatedItem, crate::raft::ProposeError>,
-    ) -> Result<crate::raft::ReplicatedItem, crate::raft::ProposeError> {
-        result.map(|mut item| {
-            item.events.retain(|e| !Self::is_routable_event(e));
-            item
+    /// Splits applied events whose detached applier owns the routing (#1582):
+    /// what its observer gets, without the routable follow-ups so it never
+    /// re-routes them, and those follow-ups. Events shared with the journal or
+    /// the apply may be oversized, so what is kept of them is copied, and
+    /// later freed, on the blocking pool (#4789).
+    async fn split_routable(mut events: Arc<Vec<Event>>) -> (Arc<Vec<Event>>, Vec<Event>) {
+        if !Self::has_routable_subscription_events(&events) {
+            return (events, Vec::new());
+        }
+        if let Some(owned) = Arc::get_mut(&mut events) {
+            let follow_ups = Self::routable_events(owned);
+            owned.retain(|e| !Self::is_routable_event(e));
+            return (events, follow_ups);
+        }
+        let (rest, follow_ups) = tokio::task::spawn_blocking(move || {
+            let (follow_ups, rest): (Vec<_>, Vec<_>) =
+                events.iter().cloned().partition(Self::is_routable_event);
+            (Arc::new(rest), follow_ups)
         })
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+        crate::raft::free_off_worker(vec![Arc::clone(&rest)]);
+        (rest, follow_ups)
     }
 
     /// Classifies a Raft proposal result into a [`RoutedApply`].
@@ -14952,8 +14764,9 @@ impl ServerImpl {
             // only caller (`apply_keyed_targets`) reads a `Failed` as
             // AMBIGUOUS — never retried blindly, no unkeyed send after it — so
             // its observation may be bounded too: a quorum-lost local leader
-            // must not stall delivery to the healthy partitions. The detached
-            // task still routes the late commit's follow-ups.
+            // must not stall the client. The detached task still routes the
+            // late commit's follow-ups, and `LateApply` hands its outcome to
+            // the fan-out, which then finishes the broadcast (#4575).
             if !Self::routed_observation_is_bounded(&command) {
                 return Self::classify_proposal(
                     part.propose_result_ref(command, now_millis(), operation_reference)
@@ -14976,7 +14789,7 @@ impl ServerImpl {
             // first frees the proposal, so the chained open commits and the pump
             // completes (#1582). A routed follow-up is keyed and deduped (#1568),
             // so a later publish re-driving it is an exactly-once no-op.
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
             // A signal broadcast confirms delivery to its client, so it must
             // not answer before its follow-up subscription opens are routed
             // (#2168 review): else an immediate publish can miss the catch.
@@ -14989,14 +14802,28 @@ impl ServerImpl {
             // A signal broadcast is the client's command: keep its caller (#2801);
             // a routed command from the pump runs with none, so carries none.
             nano_server_storage::caller_scope::spawn(async move {
-                let result = part
+                #[cfg(test)]
+                if wants_barrier {
+                    let gate = server
+                        .broadcast_proposal_gate_for_test
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some((reached, release)) = gate {
+                        let _ =
+                            reached.send(nano_server_storage::caller_scope::is_client_command());
+                        let _ = release.await;
+                    }
+                }
+                let mut result = part
                     .propose_result_ref(command, now_millis(), operation_reference)
                     .await;
-                let follow_ups = match &result {
-                    Ok(item) if item.error.is_none() => Self::routable_events(&item.events),
-                    _ => Vec::new(),
-                };
-                let _ = tx.send(Self::strip_routable(result));
+                let mut follow_ups = Vec::new();
+                if let Ok(item) = &mut result {
+                    let events = std::mem::take(&mut item.events);
+                    (item.events, follow_ups) = Self::split_routable(events).await;
+                }
+                let _ = tx.send(result);
                 if !follow_ups.is_empty() {
                     server
                         .route_late_follow_ups(follow_ups, operation_reference)
@@ -15005,22 +14832,32 @@ impl ServerImpl {
                 }
                 let _ = done_tx.send(());
             });
-            return match tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, rx).await {
+            return match tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, &mut rx).await {
                 Ok(Ok(result)) => {
-                    let applied = Self::classify_proposal(result);
+                    let applied = if wants_barrier {
+                        signal_broadcast::classify_broadcast(result)
+                    } else {
+                        Self::classify_proposal(result)
+                    };
                     if wants_barrier && matches!(applied, RoutedApply::Applied(_)) {
                         Self::await_routing_barrier(target, done_rx).await;
                     }
                     applied
                 }
                 Ok(Err(_)) => RoutedApply::Failed(500, "raft proposal task ended".into()),
-                Err(_) => RoutedApply::Failed(
-                    503,
-                    format!(
+                Err(_) => {
+                    let message = format!(
                         "partition {target} local proposal not observed within {:?}",
                         ROUTE_ATTEMPT_OBSERVE
-                    ),
-                ),
+                    );
+                    // A keyed follow-up is simply re-driven. A broadcast must
+                    // not be, so its caller needs the eventual outcome (#4575).
+                    if wants_barrier {
+                        RoutedApply::Unobserved(message, LateApply(rx))
+                    } else {
+                        RoutedApply::Failed(503, message)
+                    }
+                }
             };
         }
         let Some(handle) = self.engine.local_for_partition(target).cloned() else {
@@ -15045,9 +14882,8 @@ impl ServerImpl {
         nano_server_storage::caller_scope::spawn(async move {
             let applied = Self::apply_direct(&handle, target, command, operation_reference).await;
             let (applied, follow_ups) = match applied {
-                RoutedApply::Applied(mut events) => {
-                    let follow_ups = Self::routable_events(&events);
-                    events.retain(|e| !Self::is_routable_event(e));
+                RoutedApply::Applied(events) => {
+                    let (events, follow_ups) = Self::split_routable(events).await;
                     (RoutedApply::Applied(events), follow_ups)
                 }
                 other => (other, Vec::new()),
@@ -15092,21 +14928,26 @@ impl ServerImpl {
         command: Command,
         operation_reference: Option<i64>,
     ) -> RoutedApply {
-        let (result, commit) = handle
-            .with(move |journal| {
+        let applied = handle
+            .try_with_admitted(move |journal| {
                 match journal.apply_command_ref_at(command, now_millis(), operation_reference) {
                     Ok((events, commit)) => (Ok(events), commit),
                     Err(error) => (Err(error), Commit::ready()),
                 }
             })
-            .await;
+            .await
+            .ran_or_unavailable();
+        let (result, commit) = match applied {
+            Ok(applied) => applied,
+            Err((status, message)) => return RoutedApply::Failed(status, message),
+        };
         // Only a durable apply counts as delivered: its follow-ups are routed
         // onward with keys peers dedup on, so they must never outrun it (#1582).
         if !commit.wait_durable().await {
             return RoutedApply::Failed(503, format!("partition {target} write not durable"));
         }
         match result {
-            Ok(events) => RoutedApply::Applied(events.iter().cloned().collect()),
+            Ok(events) => RoutedApply::Applied(events),
             Err(error) => {
                 let (status, message) = crate::raft::engine_error_status(&error);
                 RoutedApply::Failed(status, message)
@@ -15202,13 +15043,16 @@ impl ServerImpl {
             .await
         {
             RoutedApply::Applied(produced) => {
-                self.drive_subscription_routing(produced, operation_reference)
+                let follow_ups = Self::routable_events(&produced);
+                drop(produced);
+                self.drive_subscription_routing(follow_ups, operation_reference)
                     .await;
                 self.signal_jobs_available();
                 (200, String::new())
             }
             RoutedApply::NotHere => (503, format!("not the leader of partition {target}; retry")),
             RoutedApply::Failed(status, message) => (status, message),
+            RoutedApply::Unobserved(message, _) => (503, message),
         }
     }
 
@@ -15327,12 +15171,22 @@ impl ServerImpl {
         T: CreateOutcome + Send + 'static,
         E: From<(u16, String)> + Send + 'static,
     {
-        let engine = self.engine.for_create().clone();
+        // A node that owns no partition has no actor to create on: placement sends
+        // its creates to an owner, and only a cluster that refused them all
+        // falls through to here (#4716).
+        let Some(engine) = self.engine.try_for_create().cloned() else {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(Err(E::from((
+                503,
+                "this node owns no partition and no owner accepted the create; retry".to_string(),
+            ))));
+            return rx;
+        };
         self.submit_create_detached_on(accounting, engine, apply, operation_reference)
     }
 
     /// [`Self::submit_create_detached`] onto a caller-chosen create actor.
-    /// Production picks the actor via `for_create()` (round-robin); the
+    /// Production picks the actor via `try_for_create()` (round-robin); the
     /// partition-pinned form exists so a test can park a barrier on the SAME
     /// partition the create will land on, deterministically ordering the create
     /// behind the barrier on that actor's queue.
@@ -15351,7 +15205,17 @@ impl ServerImpl {
         let server = self.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         nano_server_storage::caller_scope::spawn(async move {
-            let mut outcome = engine.with_low(apply).await;
+            // #4043: bounded admission on the create lane. A create that was
+            // refused or shed never ran, so it is safe to retry.
+            let mut outcome = match engine
+                .try_with_admitted_priority(crate::deepthi::Priority::Low, apply)
+                .await
+            {
+                Admitted::Ran(outcome) => outcome,
+                Admitted::Overloaded => Err(E::from((503, OVERLOADED_DETAIL.to_string()))),
+                // Dropping `tx` tells the observer the actor died.
+                Admitted::Dead | Admitted::DiedRunning => return,
+            };
             // The actor has finished with the create (applied or rejected), so
             // its payload is no longer resident in the creation mailbox: the
             // admission charge is released here, not when the caller leaves.
@@ -15642,6 +15506,8 @@ impl ServerImpl {
     /// re-elected (#2130). A follower owner keeps projecting the committed
     /// entries it applies, so its read model stays current; while the owner
     /// is down the forward fails rather than claiming the instance is absent.
+    /// A process-instance read then falls back to the surviving members
+    /// ([`Self::forward_instance_get`]).
     /// The one exception is a manually promoted observer (#3732), which
     /// projects every partition it leads into its own shard
     /// ([`Self::projects_promoted_partition`]).
@@ -15657,12 +15523,27 @@ impl ServerImpl {
         self.remote_owner_of(key)
     }
 
-    /// Remote node ids this gateway forwards to (every peer that owns at least one
-    /// partition this node does not). Empty on a single-node cluster, so the
-    /// dispatcher's job-aggregation fan-out is a no-op and the hot path is
-    /// byte-identical to the pre-cluster build.
-    pub(crate) fn peer_nodes(&self) -> Vec<u32> {
-        self.engine.peer_nodes()
+    /// The peers this gateway asks for jobs: every peer that owns a partition,
+    /// and every peer that may lead one (#4716). A partition is led by a voter
+    /// that owns none once its owner is gone, and then only that voter hands
+    /// out its jobs. A partition with no member here has no leader known here,
+    /// so all its voters are asked. Empty on a single-node cluster, so the
+    /// dispatcher's job-aggregation fan-out is a no-op there.
+    pub(crate) fn job_peers(&self) -> Vec<u32> {
+        let topology = self.engine.topology();
+        let mut nodes = self.engine.peer_nodes();
+        if self.raft_replicated() {
+            for p in 0..topology.num_partitions {
+                match self.raft.get(p) {
+                    Some(_) => nodes.push(self.partition_write_node(p)),
+                    None => nodes.extend(topology.replicas_of(p)),
+                }
+            }
+            nodes.retain(|&n| n != topology.node_id);
+            nodes.sort_unstable();
+            nodes.dedup();
+        }
+        nodes
     }
 
     /// Acquires the uplink to peer `node`, mapping a connect failure to its canonical `PeerError::http_status` (503, #1931).
@@ -15678,22 +15559,30 @@ impl ServerImpl {
     /// Peer-side of query forwarding: answers a GET-by-key read for a key this
     /// node owns from its local read model. Returns `(200, entity-json)` or
     /// `(404, None)` (or `(500, None)` on a serialization error). The gateway
-    /// reconstructs the typed REST response from the status + body.
+    /// reconstructs the typed REST response from the status + body. `state`
+    /// receives the state of the instance row an instance read answered from:
+    /// the body names it as REST does, where a cancelling instance is already
+    /// TERMINATED.
     pub(crate) fn read_by_key_local(
         &self,
         kind: crate::falcon::ReadKind,
         key: u64,
+        state: &mut Option<ProcessInstanceState>,
     ) -> (u16, Option<serde_json::Value>) {
         use crate::falcon::ReadKind;
         let body = match kind {
             ReadKind::ProcessInstance => self.store.process_instance(key).map(|x| {
+                *state = Some(x.state);
                 serde_json::to_value(process_instance_result(
                     &x,
                     &readstore::RootResolver::new(|k| self.store.process_instance(k)),
                 ))
             }),
             ReadKind::ProcessInstanceHistory => match self.store.try_process_instance_any(key) {
-                Ok(row) => row.map(|x| Ok(history_state_body(x.state))),
+                Ok(row) => row.map(|x| {
+                    *state = Some(x.state);
+                    Ok(history_state_body(x.state))
+                }),
                 Err(_) => return (500, None),
             },
             ReadKind::Incident => self
@@ -16537,6 +16426,7 @@ impl ServerImpl {
         // instance would not survive this node's failure. Route it through the
         // shared Raft create core (durability is awaited inside the propose, so
         // the returned commit is already ready).
+        let held = self.hold_instance_ends(await_completion);
         let (process_id, created) = if self.raft_replicated() {
             let (process_id, version, definition_key, instance_key, sync_completed, routable) =
                 self.raft_create_core(
@@ -16621,8 +16511,13 @@ impl ServerImpl {
         // correlates.
         self.signal_jobs_available();
         let (variables_out, process_completed) = if await_completion {
-            self.await_process_completion(instance_key, fetch_variables.as_ref(), request_timeout)
-                .await
+            self.await_process_completion(
+                instance_key,
+                fetch_variables.as_ref(),
+                request_timeout,
+                held,
+            )
+            .await
         } else {
             (std::collections::HashMap::new(), sync_completed)
         };
@@ -16852,7 +16747,13 @@ impl ServerImpl {
     fn next_create_placement_weighted(&self, tried: &[u32]) -> Option<u32> {
         let n = self.engine.partition_count();
         if n <= 1 {
-            return None;
+            // One partition leaves nothing to weigh. Under Raft the local path
+            // finds its leader; without it, the owner takes the create (#4716).
+            return if self.raft_replicated() {
+                None
+            } else {
+                self.engine.next_create_placement_avoiding(tried)
+            };
         }
         let owners: Vec<Option<u32>> = (0..n as u64).map(|p| self.create_target_of(p)).collect();
         let local_weight = crate::placement::placement_weight(self.create_load_index());
@@ -17097,406 +16998,6 @@ impl ServerImpl {
         ))
     }
 
-    /// Publishes a message and correlates it to any matching open subscriptions.
-    /// nanobpmn does not buffer messages (no TTL/dedup): the message is minted,
-    /// correlated to every matching open subscription, then dropped. Always
-    /// returns 200 with the minted message key.
-    async fn publish_message_impl(
-        &self,
-        body: &models::MessagePublicationRequest,
-    ) -> Result<apis::message::PublishMessageResponse, ()> {
-        use apis::message::PublishMessageResponse as Resp;
-        if let Some(detail) = self
-            .reject_tenant_when_multi_tenancy_disabled(body.tenant_id.as_deref(), "Publish Message")
-            .await
-        {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            )));
-        }
-
-        let correlation_key = body.correlation_key.clone().unwrap_or_default();
-        let variables = wire_variables(body.variables.as_ref());
-
-        let body_name = body.name.clone();
-        // Zeebe buffering (#1943): `timeToLive` (REST default 0 — never
-        // buffer) and `messageId` ride every publish hop to the engine.
-        let time_to_live = match body.time_to_live.map(u64::try_from).transpose() {
-            Ok(ttl) => ttl,
-            Err(_) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    "timeToLive must not be negative".to_string(),
-                )));
-            }
-        };
-        let buffering = MessageBuffering {
-            synchronous_correlation: false,
-            time_to_live,
-            message_id: body.message_id.clone(),
-            deadline: None,
-        };
-        // The synced spec's `MessagePublicationRequest` has no
-        // `operationReference` yet (it arrives with the camunda#67491
-        // re-sync); the request-mapping seam passes `None` until then.
-        let (message_key, _instance) = match self
-            .publish_message_cluster(
-                body_name,
-                correlation_key,
-                variables,
-                body.business_id.clone(),
-                None,
-                buffering,
-            )
-            .await
-        {
-            Ok(correlated) => correlated,
-            // A `messageId` still buffered for this name + correlation key
-            // (Zeebe ALREADY_EXISTS).
-            Err(CorrelateError::Engine(
-                e @ (EngineError::MessageAlreadyExists { .. }
-                | EngineError::MessageRetryMismatch { .. }),
-            )) => {
-                return Ok(Resp::Status409_AMessageWithTheSameMessageIdIsStillBuffered(
-                    rejection(ProblemKind::AlreadyExists, e.to_string()),
-                ));
-            }
-            Err(CorrelateError::Rejected(409, detail)) => {
-                return Ok(Resp::Status409_AMessageWithTheSameMessageIdIsStillBuffered(
-                    rejection(ProblemKind::AlreadyExists, detail),
-                ));
-            }
-            // The engine's authorization refusal (#4084). No typed 403
-            // variant: the FORBIDDEN problem in the 500 variant is answered
-            // as 403 by the `engine_forbidden` layer (#2828).
-            Err(CorrelateError::Rejected(403, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                        ProblemKind::Forbidden,
-                        detail,
-                    )),
-                );
-            }
-            // A definite refusal by a partition that applied nothing (#2609).
-            Err(CorrelateError::Rejected(status, detail)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
-                    correlate_rejection(status, detail),
-                ));
-            }
-            Err(
-                e @ (CorrelateError::SubscriptionOpenPending
-                | CorrelateError::CorrelationUndelivered),
-            ) => {
-                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    e.to_string(),
-                )));
-            }
-            // A target refused or failed after another may have correlated
-            // (#3454 review): an unknown outcome, never a 200 or a 404.
-            Err(e @ CorrelateError::PartialCorrelation) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Unknown correlation outcome",
-                        500,
-                        e.to_string(),
-                    )),
-                );
-            }
-            // An out-of-range businessId (the only engine correlation failure).
-            // An authorization denial keeps its 403 (#3440).
-            Err(CorrelateError::Engine(e)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
-                    correlate_rejection(
-                        engine_forbidden::engine_status(&e).unwrap_or(400),
-                        e.to_string(),
-                    ),
-                ));
-            }
-        };
-
-        // No key means this node owns no target partition and every owning peer
-        // was unreachable, so the publish reached nowhere: report 503 rather
-        // than fabricating a key for a publication that did not happen.
-        let Some(message_key) = message_key else {
-            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                "could not reach a node owning a target partition for the message; retry"
-                    .to_string(),
-            )));
-        };
-
-        // Correlation may have advanced a token onto a service task, creating a
-        // new activatable job: wake any long-pollers.
-        self.signal_jobs_available();
-
-        let result = models::MessagePublicationResult::new(
-            "<default>".to_string(),
-            models::MessageKey(message_key.to_string()),
-        );
-        Ok(Resp::Status200_TheMessageWasPublished(result))
-    }
-
-    /// `POST /v2/signals/broadcast` (#2168): broadcasts a signal to every open
-    /// signal subscription on every partition of the cluster and returns the
-    /// broadcast's one signal key. Signals are not buffered: a broadcast with
-    /// no matching subscription is accepted and dropped. 503 when no
-    /// partition could be reached to apply it.
-    async fn broadcast_signal_impl(
-        &self,
-        body: &models::SignalBroadcastRequest,
-    ) -> Result<apis::signal::BroadcastSignalResponse, ()> {
-        use apis::signal::BroadcastSignalResponse as Resp;
-        if let Some(detail) = self
-            .reject_tenant_when_multi_tenancy_disabled(
-                body.tenant_id.as_deref(),
-                "Broadcast Signal",
-            )
-            .await
-        {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            )));
-        }
-        // Nano is single-tenant: a broadcast scoped to any other tenant cannot
-        // be honoured, and signal start events CREATE instances, so reject it
-        // rather than broadcast unscoped across `<default>` (#932 class).
-        if let Some(other) = body.tenant_id.as_deref().filter(|t| *t != "<default>") {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                format!(
-                    "Tenant '{other}' is not supported: this engine is single-tenant \
-                     and only broadcasts signals for tenant '<default>'."
-                ),
-            )));
-        }
-        let variables = wire_variables(body.variables.as_ref());
-        // A payload nested past the stored-depth bound is a definite
-        // validation rejection on every partition (#2390): refuse it here with
-        // a 400 before the fan-out, which would otherwise read the first
-        // partition's refusal as an ambiguous apply and answer 500
-        // "outcome unknown" although nothing was applied (#2390 review). The
-        // check is the engine's own (`Command::payload_value_too_deep`), on
-        // the same keyless command the fan-out's first apply carries.
-        let first_apply = nanobpmn_engine_core::Command::BroadcastSignal {
-            signal_name: body.signal_name.clone(),
-            variables: falcon::to_engine_vars(variables.clone()),
-            signal_key: None,
-        };
-        if first_apply.payload_value_too_deep() {
-            let e = EngineError::ValueTooDeep {
-                max: nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH,
-            };
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                e.to_string(),
-            )));
-        }
-        let outcome = self
-            .broadcast_signal_cluster(body.signal_name.clone(), variables, None)
-            .await;
-        let signal_key = match outcome.reply() {
-            SignalBroadcastReply::Delivered(key) => key,
-            // Confirmed non-delivery: nothing committed, a retry is safe.
-            SignalBroadcastReply::NotDelivered => {
-                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    "could not reach a node leading any partition for the signal; retry"
-                        .to_string(),
-                )));
-            }
-            // A partition may have committed under a key it never returned: a
-            // retry could fire an already-delivered boundary again, so report
-            // the unknown outcome without advising one (mirrors the create
-            // path, #1582).
-            // A definite refusal applied nothing anywhere (#2609).
-            // The engine's authorization refusal (#4084): no typed 403
-            // variant, so the FORBIDDEN problem rides the 500 variant and the
-            // `engine_forbidden` layer answers it as 403 (#2828).
-            SignalBroadcastReply::Rejected(403, detail) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                        ProblemKind::Forbidden,
-                        detail,
-                    )),
-                );
-            }
-            SignalBroadcastReply::Rejected(_, detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )));
-            }
-            SignalBroadcastReply::Unknown => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Signal outcome unknown",
-                        500,
-                        "the signal broadcast's outcome is unknown: a partition may have \
-                         applied it; it was not retried, so no signal is delivered twice"
-                            .to_string(),
-                    )),
-                );
-            }
-        };
-        // Correlation may have advanced a token onto a service task, creating a
-        // new activatable job: wake any long-pollers.
-        self.signal_jobs_available();
-        Ok(Resp::Status200_TheSignalWasBroadcast(
-            models::SignalBroadcastResult {
-                tenant_id: nanobpmn_engine_core::DEFAULT_TENANT.to_string(),
-                signal_key: models::SignalKey(signal_key.to_string()),
-            },
-        ))
-    }
-
-    /// Rolling-upgrade gate of correlation authorization (#3454): a
-    /// synchronous correlation always carries
-    /// `CorrelateMessage::synchronous_correlation`, which a peer without
-    /// [`FEATURE_MESSAGE_CORRELATION_AUTHZ`](nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ)
-    /// would authorize as a publication. Until every peer advertises it the
-    /// correlation is refused 503 (retryable), whatever the policy: deciding
-    /// from a policy read here would race an enforcement change landing
-    /// before the command applies, so it is never sent without the flag.
-    async fn correlation_authz_ready(&self) -> Result<(), String> {
-        if self
-            .peers
-            .all_peers_support(
-                nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ,
-            )
-            .await
-        {
-            return Ok(());
-        }
-        Err(
-            "message correlation unavailable: a peer does not support correlation \
-             authorization yet (rolling upgrade in progress) or is unreachable"
-                .to_string(),
-        )
-    }
-
-    /// Correlates a message to a matching open subscription. Unlike
-    /// [`Self::publish_message_impl`], returns 404 when nothing correlates, and
-    /// reports the first correlated process instance.
-    async fn correlate_message_impl(
-        &self,
-        body: &models::MessageCorrelationRequest,
-    ) -> Result<apis::message::CorrelateMessageResponse, ()> {
-        use apis::message::CorrelateMessageResponse as Resp;
-
-        let correlation_key = body.correlation_key.clone().unwrap_or_default();
-        let variables = wire_variables(body.variables.as_ref());
-
-        let body_name = body.name.clone();
-        // `MessageCorrelationRequest` has no `operationReference` in the synced
-        // spec yet (it arrives with the camunda#67491 re-sync) — `None` here.
-        // #3454: authorized against the matched process, not
-        // `MESSAGE:CREATE`.
-        if let Err(detail) = self.correlation_authz_ready().await {
-            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                detail,
-            )));
-        }
-        let (message_key, correlated_instance) = match self
-            .publish_message_cluster(
-                body_name,
-                correlation_key,
-                variables,
-                body.business_id.clone(),
-                None,
-                MessageBuffering {
-                    synchronous_correlation: true,
-                    ..MessageBuffering::default()
-                },
-            )
-            .await
-        {
-            Ok(correlated) => correlated,
-            // The caller lacks the matched process's permission (#3454),
-            // refused by a partition that applied nothing.
-            Err(CorrelateError::Rejected(403, detail)) => {
-                return Ok(Resp::Status403_Forbidden(rejection(
-                    ProblemKind::Forbidden,
-                    detail,
-                )));
-            }
-            // A definite refusal by a partition that applied nothing (#2609).
-            Err(CorrelateError::Rejected(status, detail)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
-                    correlate_rejection(status, detail),
-                ));
-            }
-            Err(
-                e @ (CorrelateError::SubscriptionOpenPending
-                | CorrelateError::CorrelationUndelivered),
-            ) => {
-                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    e.to_string(),
-                )));
-            }
-            // A target refused or failed after another may have correlated
-            // (#3454 review): an unknown outcome, never a 200 or a 404.
-            Err(e @ CorrelateError::PartialCorrelation) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Unknown correlation outcome",
-                        500,
-                        e.to_string(),
-                    )),
-                );
-            }
-            // An out-of-range businessId (the only engine correlation failure).
-            // An authorization denial keeps its 403 (#3440).
-            Err(CorrelateError::Engine(e)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
-                    correlate_rejection(
-                        engine_forbidden::engine_status(&e).unwrap_or(400),
-                        e.to_string(),
-                    ),
-                ));
-            }
-        };
-        // No key means this node owns no target partition and every owning peer
-        // was unreachable, so the correlation reached nowhere: report 503 rather
-        // than a 404 (which would wrongly claim nothing matched).
-        let Some(message_key) = message_key else {
-            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                "could not reach a node owning a target partition for the message; retry"
-                    .to_string(),
-            )));
-        };
-        // A message correlates either to an existing instance's open subscription
-        // (MessageCorrelated) or, via a message start event, by creating a new
-        // instance (ProcessInstanceCreated). Either way it correlated to an
-        // instance; report the first matched instance key.
-
-        match correlated_instance {
-            Some(instance_key) => {
-                // Correlation may have advanced a token onto a service task,
-                // creating a new activatable job: wake any long-pollers.
-                self.signal_jobs_available();
-                let result = models::MessageCorrelationResult::new(
-                    "<default>".to_string(),
-                    models::MessageKey(message_key.to_string()),
-                    models::ProcessInstanceKey(instance_key.to_string()),
-                );
-                Ok(Resp::Status200_TheMessageIsCorrelatedToOneOrMoreProcessInstances(result))
-            }
-            None => Ok(Resp::Status404_NotFound(rejection(
-                ProblemKind::NotFound,
-                format!(
-                    "No open subscription matched message '{}' with the given correlation key.",
-                    body.name
-                ),
-            ))),
-        }
-    }
-
     /// `GET /v2/audit-logs/{auditLogKey}` (#2705): one entry of the
     /// user-operations audit log, from this node's read model.
     pub(crate) async fn get_audit_log_impl(
@@ -17523,72 +17024,6 @@ impl ServerImpl {
                 format!("Audit log with key '{raw}' not found"),
             )),
         })
-    }
-
-    pub(crate) async fn get_incident_impl(
-        &self,
-        path_params: &models::GetIncidentPathParams,
-    ) -> Result<apis::incident::GetIncidentResponse, ()> {
-        use apis::incident::GetIncidentResponse as Resp;
-
-        let key: u64 = match path_params.incident_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheIncidentWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "Incident key '{}' is not a valid key.",
-                            path_params.incident_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        // #2704: a get of an incident the caller cannot read is `403`.
-        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
-        let forbidden = || Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden());
-        let result = self.store.incident(key);
-        if result.is_none()
-            && let Some(node) = self.read_route(key)
-        {
-            let (status, body) = self
-                .forward_get(node, crate::falcon::ReadKind::Incident, key)
-                .await;
-            return Ok(match (status, body) {
-                (200, Some(b)) => match decode_peer_body::<models::IncidentResult>(b) {
-                    Ok(r) if !visible.admits(&r.process_definition_id) => forbidden(),
-                    Ok(r) => Resp::Status200_TheIncidentIsSuccessfullyReturned(r),
-                    Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        problem("Peer error", 500, e.to_string()),
-                    ),
-                },
-                (404, _) => Resp::Status404_TheIncidentWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!("No incident with key {key}."),
-                )),
-                (s, _) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        500,
-                        format!("peer node {node} returned status {s}"),
-                    ))
-                }
-            });
-        }
-        match result {
-            Some(incident) if !visible.admits(&incident.process_definition_id) => Ok(forbidden()),
-            Some(incident) => Ok(Resp::Status200_TheIncidentIsSuccessfullyReturned(
-                incident_result(&incident),
-            )),
-            None => Ok(Resp::Status404_TheIncidentWithTheGivenKeyWasNotFound(
-                rejection(
-                    ProblemKind::NotFound,
-                    format!("No incident with key {key}."),
-                ),
-            )),
-        }
     }
 
     /// `listSecrets` (#3206): every secret name the configured store holds,
@@ -18800,10 +18235,12 @@ impl ServerImpl {
                 crate::deepthi::Priority::High
             };
             let (events, commit) = handle
-                .with_priority(priority, move |journal| {
+                .try_with_admitted_priority(priority, move |journal| {
                     journal.apply_command_at(command, now_millis())
                 })
                 .await
+                .ran_or_unavailable()
+                .map_err(Other)?
                 .map_err(|error| Other(crate::raft::engine_error_status(&error)))?;
             // `wait()` also resolves when the journal writer dies unacked;
             // only a durable write may be acknowledged (or have its
@@ -18845,7 +18282,7 @@ impl ServerImpl {
         if let Some((status, message)) = response.error {
             return Err(Other((status, message)));
         }
-        Ok(Arc::new(response.events))
+        Ok(response.events)
     }
 
     /// [`apply_create_command`](Self::apply_create_command) followed by the
@@ -19168,16 +18605,12 @@ impl ServerImpl {
             .by_key(key)
             // #3850: `try_with`, not `with` — a dead engine actor answers the
             // retryable 503 instead of unwinding this request task.
-            .try_with(move |journal| {
+            // #4043: bounded admission for a client's command.
+            .try_with_admitted(move |journal| {
                 journal.apply_command_ref_at(command, now_millis(), operation_reference)
             })
             .await
-            .ok_or_else(|| {
-                (
-                    503,
-                    "the partition engine is unavailable; retry the request".to_string(),
-                )
-            })?
+            .ran_or_unavailable()?
             .map_err(|error| crate::raft::engine_error_status(&error))?;
         // Mirror the Raft path: wait for durability, then route any
         // cross-partition subscription follow-ups the command produced and record
@@ -19260,7 +18693,7 @@ impl ServerImpl {
         let rt = tokio::runtime::Handle::current();
         // #4020: bounded admission. `Overloaded` when the command was refused
         // or shed before it ran (the caller answers the retryable overload);
-        // `Dead` when the actor died, possibly mid-apply (no promise either way).
+        // `Dead` when the actor died before it, `DiedRunning` mid-apply (unknown).
         self.engine
             .by_key(job_key)
             .try_with_admitted(move |journal| {
@@ -19317,6 +18750,9 @@ impl ServerImpl {
                 }
                 nano_server_runtime::deepthi::Admitted::Dead => {
                     nano_server_runtime::deepthi::Admitted::Dead
+                }
+                nano_server_runtime::deepthi::Admitted::DiedRunning => {
+                    nano_server_runtime::deepthi::Admitted::DiedRunning
                 }
             }
         };
@@ -20862,11 +20298,8 @@ impl ServerImpl {
                 return !self.deploys_through_raft();
             };
             matches!(
-                tokio::time::timeout(
-                    DEPLOYMENT_LOG_BARRIER_TIMEOUT,
-                    part.raft.ensure_linearizable()
-                )
-                .await,
+                tokio::time::timeout(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable())
+                    .await,
                 Ok(Ok(_))
             )
         };
@@ -20963,8 +20396,8 @@ impl ServerImpl {
             Ok(Ok(())) => Ok(()),
             Ok(Err(())) => Err((
                 503,
-                "the read model cannot confirm its projection (exporter stopped or partition \
-                 engine unavailable); retry later"
+                "the read model cannot confirm its projection (exporter stopped or \
+                 hard-paused, or partition engine unavailable); retry later"
                     .to_string(),
             )),
             Err(_) => Err((
@@ -21116,7 +20549,7 @@ impl ServerImpl {
         if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
             return Err(format!("this node does not lead partition {partition}"));
         }
-        match tokio::time::timeout(budget, part.raft.get_read_log_id()).await {
+        match tokio::time::timeout(budget, part.read_log_id()).await {
             Ok(Ok((read_log_id, _applied))) => {
                 // The lineage the index belongs to (#3479 review): the
                 // asking follower compares it with its own, so an index from
@@ -21681,9 +21114,10 @@ impl ServerImpl {
     /// [`FEATURE_RECEIVE_TASK`](nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK),
     /// because a previous release cannot deserialize the variant in the
     /// deploy entry, the install records or a snapshot. Enforced on the
-    /// deploy owner, so an older gateway forwarding to it is covered too. A
-    /// deployment without one needs nothing; trivially ready on a single
-    /// node.
+    /// deploy owner, so an older gateway forwarding to it is covered too; a
+    /// gateway forwarding to an older owner refuses it itself
+    /// ([`admit_deploy_forward`]). A deployment without one needs
+    /// nothing; trivially ready on a single node.
     async fn receive_task_cluster_ready(
         &self,
         processes: &[ProcessDefinition],
@@ -21766,7 +21200,7 @@ impl ServerImpl {
         // scope, so capture it here. Only the authoritative deciding
         // `DeleteResource` runs as the caller (its SUCCESS or FAIL audit
         // entry); the attempt, fences and partition copies stay unattributed.
-        let caller = nano_server_storage::caller_scope::current();
+        let request = nano_server_storage::caller_scope::capture();
         let task = tokio::spawn(async move {
             let _owner_permit = owner_permit;
             // Detached like the deploy owner (#1855): a cancelled caller must not
@@ -21862,7 +21296,7 @@ impl ServerImpl {
                     resource_key,
                     drain,
                     delete_history,
-                    caller.as_ref(),
+                    request.caller(),
                 )
                 .await?;
             // Open the attempt on the deployment partition first (#2447): it
@@ -21915,11 +21349,9 @@ impl ServerImpl {
                 delete_history,
                 drain,
             };
-            let events = match nano_server_storage::caller_scope::scope(
-                caller,
-                owner.apply_on_deploy_partition(command, operation_reference),
-            )
-            .await
+            let events = match request
+                .run(owner.apply_on_deploy_partition(command, operation_reference))
+                .await
             {
                 Ok(events) => events,
                 Err(e) => {
@@ -22004,10 +21436,10 @@ impl ServerImpl {
                     .await
                     .map(|(evs, _)| evs.iter().cloned().collect());
             }
-            let (evs, commit) = self
+            let applied = self
                 .engine
                 .deploy_partition()
-                .with(move |journal: &mut Journal| {
+                .try_with_admitted(move |journal: &mut Journal| {
                     journal
                         .apply_command_ref_at(command, now_millis(), operation_reference)
                         .map(|(evs, commit)| (evs.iter().cloned().collect::<Vec<_>>(), commit))
@@ -22016,7 +21448,21 @@ impl ServerImpl {
                             (kind.status(), e.to_string(), Some(kind))
                         })
                 })
-                .await?;
+                .await;
+            let (evs, commit) = match applied {
+                Admitted::Ran(applied) => applied?,
+                Admitted::Overloaded => return Err((503, OVERLOADED_DETAIL.to_string(), None)),
+                Admitted::Dead => {
+                    return Err((503, PARTITION_ENGINE_UNAVAILABLE.to_string(), None));
+                }
+                Admitted::DiedRunning => {
+                    return Err((
+                        ambiguous_status,
+                        PARTITION_OUTCOME_UNKNOWN.to_string(),
+                        None,
+                    ));
+                }
+            };
             // A non-durable write must not report success (#2447 review):
             // the abort's caller then releases other partitions' fences.
             if !commit.wait_durable().await {
@@ -22110,7 +21556,7 @@ impl ServerImpl {
         // caller: carry it into the authoritative apply only, so the command
         // is journaled with its caller while the partition copies stay
         // unattributed (as for a resource deletion).
-        let caller = nano_server_storage::caller_scope::current();
+        let request = nano_server_storage::caller_scope::capture();
         let task = tokio::spawn(async move {
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
             // #2803: decided under the pipeline lock, so no proposal queued
@@ -22125,9 +21571,8 @@ impl ServerImpl {
             if owner.engine.partition_count() > 1 && !identity_command_removes(&command) {
                 owner.identity_sync_admission(&command).await?;
             }
-            let applied = nano_server_storage::caller_scope::scope(
-                caller,
-                owner.apply_on_deploy_partition_kinded(
+            let applied = request
+                .run(owner.apply_on_deploy_partition_kinded(
                     Command::Identity {
                         command,
                         // Camunda's `isCamundaUsersEnabled`: false, because no
@@ -22143,9 +21588,8 @@ impl ServerImpl {
                     // Unbounded: a timed-out caller must not stop the
                     // apply nor its distribution below (#2702 review).
                     None,
-                ),
-            )
-            .await;
+                ))
+                .await;
             let events = match applied {
                 Ok(events) => Arc::new(events),
                 Err((status, message, kind)) => {
@@ -22391,11 +21835,7 @@ impl ServerImpl {
             capability_of,
         ) {
             if !self.peers.all_peers_support(cap).await {
-                return Err(format!(
-                    "the deployment uses a model element that needs cluster capability \
-                     `{cap}`, which a peer does not support yet (rolling upgrade in progress) \
-                     or is unreachable; retry once every node is upgraded"
-                ));
+                return Err(model_capability_unavailable_detail(cap));
             }
         }
         Ok(())
@@ -24496,13 +23936,16 @@ impl ServerImpl {
         resources: &[(String, String)],
         tenant_id: &str,
     ) -> Result<models::DeploymentResult, (u16, String)> {
-        let parsed = match parse_deploy_resources(resources) {
+        let parsed = match deploy_resources::parse_deploy_resources(resources) {
             Ok(parsed) => parsed,
             Err((_, detail)) => {
                 self.audit_gateway_deploy_rejection();
                 return Err((400, detail));
             }
         };
+        for warning in &parsed.warnings {
+            tracing::warn!("deployment: {warning}");
+        }
         match self
             .deploy_resources_locally_with_forms(
                 parsed.processes,
@@ -24778,7 +24221,9 @@ impl ServerImpl {
 
     /// Forwards a deploy to the partition-0 owner over the Falcon protocol and
     /// decodes its deployment JSON. Used when a gateway that does not own
-    /// partition 0 receives an HTTP deploy. `Err` is `(status, detail)`.
+    /// partition 0 receives an HTTP deploy. `Err` is `(status, detail)`. An
+    /// older owner that may misread the deployment is not asked
+    /// ([`admit_deploy_forward`]).
     async fn forward_deploy(
         &self,
         owner: u32,
@@ -24791,6 +24236,14 @@ impl ServerImpl {
                 format!("deploy-partition owner unreachable: {e}"),
             )
         })?;
+        if let Err((title, detail)) = admit_deploy_forward(&resources, |f| link.supports(f)) {
+            let status = deploy_error_status(title);
+            // No engine sees a permanent refusal decided here (#2815).
+            if status == 400 {
+                self.audit_gateway_deploy_rejection();
+            }
+            return Err((status, detail));
+        }
         let res = link
             .deploy(resources, Some(tenant_id))
             .await
@@ -25305,6 +24758,12 @@ impl ServerImpl {
             // #3704: adopted lineages boot as receivers, never re-form the old
             // quorum (see `recover_adopted_lineages_at_boot`).
             let adopted = server.recover_adopted_lineages_at_boot(&topology);
+            // #4684: what this node may lead waits for its peers' answers.
+            server
+                .read_lineages_at_boot(|p| {
+                    promoted.as_ref().is_some_and(|m| m.epoch_of(p).is_some())
+                })
+                .await;
 
             // Host a member for every partition this node replicates. For a
             // partition this node OWNS, the Raft state machine drives the SAME
@@ -25327,9 +24786,10 @@ impl ServerImpl {
                 // FRESH receiver (empty log) after the probe instead; a partition
                 // with no incumbent resumes its on-disk lineage there. Followers
                 // (non-owned replicas) host now — a learner never campaigns.
-                if server.reclaim_via_handoff
-                    && topology.leader_of(p) == topology.node_id
-                    && !adopted.contains_key(&p)
+                if server.lineage_held(p)
+                    || (server.reclaim_via_handoff
+                        && topology.leader_of(p) == topology.node_id
+                        && !adopted.contains_key(&p))
                 {
                     continue;
                 }
@@ -25347,7 +24807,8 @@ impl ServerImpl {
                 if let Some(epoch) = promoted.as_ref().and_then(|m| m.epoch_of(p)) {
                     server
                         .resume_promoted_partition(p, epoch, engine, transport.clone())
-                        .await;
+                        .await
+                        .unwrap_or_else(|e| refuse_to_start(&e));
                     continue;
                 }
                 if let Some(entry) = adopted.get(&p) {
@@ -25423,12 +24884,15 @@ impl ServerImpl {
                 if server.raft_registry().get(p).is_some() {
                     continue;
                 }
+                if server.boot_leaves_unhosted(p, None) {
+                    continue;
+                }
                 let hosted = if owner_legacy {
                     // #2241: replication held until the legacy log is compacted.
                     let Some(dir) = log_dir else {
                         continue;
                     };
-                    host_legacy_partition_owner(
+                    promoted_lineage_server::host_legacy_partition_owner(
                         topology.node_id as u64,
                         p,
                         engine,
@@ -25446,6 +24910,7 @@ impl ServerImpl {
                         log_dir,
                     )
                     .await
+                    .map(crate::raft::HeldPartition::from)
                 };
                 match hosted {
                     Ok(part) => {
@@ -25461,7 +24926,9 @@ impl ServerImpl {
                         {
                             refuse_to_start(&e);
                         }
-                        server.raft_registry().insert(Arc::new(part));
+                        if !server.publish_booted_or_bar_gc(p, part).await {
+                            continue;
+                        }
                         tracing::info!(
                             "raft: node {} hosting a member for partition {p}",
                             topology.node_id
@@ -25536,7 +25003,10 @@ impl ServerImpl {
                     // rebuild racing this path cannot slip in between the check and
                     // the insert and be overwritten while still live.
                     let _rebuild_guard = server.partition_rebuild_lock(p).lock_owned().await;
-                    if server.raft_registry().get(p).is_some() {
+                    if server.raft_registry().get(p).is_some() || server.lineage_held(p) {
+                        continue;
+                    }
+                    if server.boot_leaves_unhosted(p, None) {
                         continue;
                     }
                     let Some(engine) = server.engine.local_for_partition(p).cloned() else {
@@ -25555,42 +25025,20 @@ impl ServerImpl {
                             transport.clone(),
                         )
                         .await
+                        .map(crate::raft::HeldPartition::from)
                     } else {
                         // #2241/#2284: resuming the owner's on-disk lineage takes
                         // the same legacy cutover as the non-deferred loop.
-                        match repair_partition0_or_bar_gc(
-                            raft_log_dir_for(p),
-                            true,
-                            &server.gc_recovery_incomplete,
-                        ) {
-                            P0Hosting::Host(dir) => {
-                                crate::raft::RaftPartition::bootstrap_member(
-                                    me,
-                                    p,
-                                    engine,
-                                    transport.clone(),
-                                    dir,
-                                )
-                                .await
-                            }
-                            P0Hosting::OwnerLegacy(dir) => {
-                                host_legacy_partition_owner(
-                                    me,
-                                    p,
-                                    engine,
-                                    transport.clone(),
-                                    dir,
-                                    server.legacy_deploy_source(),
-                                )
-                                .await
-                            }
-                            // The helper already barred the GC sweep (#2241).
-                            P0Hosting::Fenced => continue,
+                        match server.host_owned_from_disk(p, engine).await {
+                            Some(hosted) => hosted,
+                            None => continue,
                         }
                     };
                     match hosted {
                         Ok(part) => {
-                            server.raft_registry().insert(Arc::new(part));
+                            if !server.publish_booted_or_bar_gc(p, part).await {
+                                continue;
+                            }
                             tracing::info!(
                                 "raft: node {} hosting owned partition {p} ({})",
                                 topology.node_id,
@@ -25619,6 +25067,9 @@ impl ServerImpl {
                 }
             }
 
+            // #4684: host and lead what no peer leads or holds more of.
+            let led = server.resolve_lineages_at_boot().await;
+
             // Form each group this node leads from its replica set. `initialize`
             // is idempotent and does not require peers to be up (they catch up via
             // replication), but we retry to ride out a transient failure.
@@ -25632,16 +25083,15 @@ impl ServerImpl {
                 if topology.leader_of(p) != topology.node_id {
                     continue;
                 }
-                let Some(part) = server.raft_registry().get(p) else {
+                // #3704: an adopted lineage never forms the old group. One adopted
+                // since boot read the records is seen under the rebuild lock, in
+                // `form_group_at_boot`.
+                if adopted.contains_key(&p) || led.as_ref().is_some_and(|led| !led.contains(&p)) {
                     continue;
-                };
+                }
                 // Phase E: a reachable peer leads this owned partition — defer to a
                 // leadership hand-off (recovery tick) instead of forming a competing
                 // group. Leave the member an uninitialized receiver.
-                // #3704: likewise an adopted lineage never forms the old group.
-                if adopted.contains_key(&p) {
-                    continue;
-                }
                 if handoff_incumbents.contains(&p) {
                     tracing::info!(
                         "raft: node {} deferring partition {p} to leadership hand-off (a peer leads it)",
@@ -25665,23 +25115,9 @@ impl ServerImpl {
                         (n as u64, openraft::BasicNode::new(addr))
                     })
                     .collect();
-                loop {
-                    match part.initialize(members.clone()).await {
-                        Ok(()) => {
-                            tracing::info!(
-                                "raft: node {} formed the group for partition {p} (mode {:?}, voters {:?})",
-                                topology.node_id,
-                                server.replication_mode,
-                                members.keys().collect::<Vec<_>>(),
-                            );
-                            break;
-                        }
-                        Err(e) => {
-                            tracing::warn!("raft: initialize partition {p} failed: {e}; retrying");
-                        }
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                }
+                let Some(part) = server.form_group_at_boot(p, &members).await else {
+                    continue;
+                };
                 // Leader-durable: register the remaining replicas as non-voting
                 // learners so they tail the log without gating the write quorum.
                 //
@@ -26011,13 +25447,16 @@ impl ServerImpl {
         })
     }
 
-    /// ADR 0072 (#3620): an observer owns no read-model shard, so definition
+    /// A node that owns no partition has no read-model shard, so definition
     /// reads (process/decision definition search, get-by-key, XML) would see
-    /// nothing. Every second, project the deployments its partition-0 replica
-    /// engine holds (delivered through the Raft log like on every member) into
-    /// the read model's definition mirror. No-op on a voting node.
-    fn spawn_observer_definition_mirror(&self) {
-        if !self.engine.topology().is_local_observer() {
+    /// nothing: an observer (ADR 0072, #3620), and a voter that is the
+    /// preferred leader of no partition (ADR 0076, #4716). Every second,
+    /// project the deployments its replica engine of the lowest hosted partition
+    /// holds (every partition's Raft log carries every deployment, and a voter
+    /// may not host partition 0) into the read model's definition mirror. No-op
+    /// on a node that owns a partition.
+    fn spawn_definition_mirror(&self) {
+        if !self.engine.topology().local_partitions().is_empty() {
             return;
         }
         let server = self.clone();
@@ -26030,10 +25469,10 @@ impl ServerImpl {
         });
     }
 
-    /// One pass of [`Self::spawn_observer_definition_mirror`]: rebuilds the
+    /// One pass of [`Self::spawn_definition_mirror`]: rebuilds the
     /// mirror when the replica's deployment set differs from `last`.
     async fn sync_observer_definition_mirror(&self, last: &mut Option<u64>) {
-        let Some(handle) = self.engine_handle_for(0) else {
+        let Some(handle) = self.engine_handle_for(self.lowest_raft_partition()) else {
             return;
         };
         // Only the cheap token is computed on the engine actor unless it moved,
@@ -26360,7 +25799,18 @@ impl ServerImpl {
     async fn leader_durable_recovery_tick(&self, grace_ticks: u32, state: &mut RecoveryState) {
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
+        let view = self.lineage_view().await;
         for p in topology.replica_partitions() {
+            if let Some(view) = &view {
+                self.unseal_finished_promotions(p, view);
+                self.release_ended_promotion(p);
+            }
+            if let Some(view) = &view
+                && self.lineage_held(p)
+            {
+                self.resolve_lineage(p, view).await;
+                continue;
+            }
             let leader = self
                 .raft
                 .get(p)
@@ -26372,6 +25822,11 @@ impl ServerImpl {
             if let Some(part) = self.raft.get(p) {
                 self.release_adoption_pin_once_voter(p, &part).await;
             }
+            if let Some(view) = &view {
+                self.track_lineage(p, leader, view).await;
+            }
+            // #4684: a restarted peer is reachable but no longer leads.
+            let still_leads = |node: u32| view.as_ref().is_none_or(|v| v.still_leads(node, p));
             // Any named leader (live or since-dead) proves the group was formed
             // once -> this partition is established and thus a failover candidate.
             if leader.is_some() {
@@ -26388,8 +25843,13 @@ impl ServerImpl {
             // actually absent.
             if self.replication_mode == ReplicationMode::LeaderDurable
                 && leader == Some(me)
-                && !self.observer_lineage_staged(p)
+                && !self.lineage_unpublished(p)
             {
+                // #4854: before a restarted former leader asks for it.
+                if let Some(part) = self.raft.get(p) {
+                    part.refresh_superseded_snapshot(self_promotion_server::RECEIVED_BUDGET)
+                        .await;
+                }
                 // Dispatch by promotion epoch, not ownership: a reclaimed owner
                 // leads a FRESH lineage (epoch > 0) just like a failover leader,
                 // so a member that missed the reclaim still hosts the previous
@@ -26456,7 +25916,7 @@ impl ServerImpl {
             let leader_live = match leader {
                 Some(l) if l == me => true,
                 Some(_) if topology.is_local(p) => false,
-                Some(l) => self.peer_reachable(l as u32).await,
+                Some(l) => still_leads(l as u32) && self.peer_reachable(l as u32).await,
                 None => false,
             };
             if leader_live {
@@ -26493,7 +25953,7 @@ impl ServerImpl {
                         .map(|l| l as u32),
                 };
                 let incumbent = match candidate {
-                    Some(l) if self.peer_reachable(l).await => Some(l),
+                    Some(l) if still_leads(l) && self.peer_reachable(l).await => Some(l),
                     _ => None,
                 };
                 if let Some(inc) = incumbent {
@@ -26543,7 +26003,10 @@ impl ServerImpl {
             // Never fail over a partition still in initial formation: only an
             // established group (its owner formed it, then its leader was lost) is
             // a genuine failover. This is the cold-start split-brain guard.
-            if !state.established.contains(&p) {
+            // #4854: after a full stop this also covers a partition whose only
+            // copy is on a node that is still off, so say what it waits for.
+            if !state.established.contains(&p) && !self.may_form_from_empty(p, view.as_ref()).await
+            {
                 continue;
             }
             // Leaderless past the grace window. Promote iff this node is the
@@ -26567,12 +26030,25 @@ impl ServerImpl {
                     None => {}
                 }
             }
-            if self.designated_successor(p).await == Some(me as u32) {
-                let next_epoch = self.next_promotion_epoch(p);
-                tracing::warn!(
-                    "leader-durable: partition {p} leaderless; node {me} self-promoting (epoch {next_epoch})"
-                );
-                self.promote_partition(p, next_epoch).await;
+            // #4684: the longest reachable history takes over, not the first.
+            let successor = match &view {
+                Some(view) => {
+                    !self.hold_if_only_on_disk(p).await && self.may_take_over(p, view).await
+                }
+                None => self.may_take_over_ungated(p).await,
+            };
+            // Before the claim: the epoch it registers is this node's rank.
+            if successor && self.apply_received_log(p).await {
+                let requested = if view.is_some() {
+                    // Claimed only once the promotion is reserved and ranked.
+                    0
+                } else {
+                    self.next_promotion_epoch(p)
+                };
+                let reclaim = !self.reclaim_via_handoff && topology.is_local(p);
+                if !self.take_over(p, requested, reclaim).await {
+                    continue;
+                }
                 state.misses.remove(&p);
                 // No reachable incumbent remained, so any stale hand-off request
                 // for `p` is moot — clear it so a later rejoin starts clean.
@@ -26615,20 +26091,6 @@ impl ServerImpl {
         // beside the live, refusing voter.
         let probe = self.peers.link_fresh_probe(node).await.map(|_link| ());
         promotion_witness_answered(&probe)
-    }
-
-    /// The deterministic surviving successor for partition `p`: probes each
-    /// replica's reachability, then delegates the (pure) choice to
-    /// [`pick_successor`]. Returns `None` if no replica is reachable (impossible
-    /// in practice: `self` is always reachable to itself).
-    async fn designated_successor(&self, p: u64) -> Option<u32> {
-        let topo = self.engine.topology();
-        let replicas = topo.replicas_of(p);
-        let mut reachable = Vec::with_capacity(replicas.len());
-        for &n in &replicas {
-            reachable.push(self.peer_reachable(n).await);
-        }
-        pick_successor(&replicas, &reachable, topo.num_nodes(), p)
     }
 
     /// Reserves the next promotion epoch for partition `p` (current max + 1) and
@@ -26730,6 +26192,14 @@ impl ServerImpl {
             .contains(&p)
     }
 
+    /// Whether no peer may hear of the lineage this node leads for `p`, or be
+    /// added to it: its promotion can still be undone, by a rollback (staged)
+    /// or by a restart (not durable yet, #4684). Everything that tells a peer
+    /// about a promotion asks this.
+    fn lineage_unpublished(&self, p: u64) -> bool {
+        self.observer_lineage_staged(p) || self.lineage_forming(p)
+    }
+
     /// Whether a completed observer promotion `report` still describes this
     /// node's live lineages (#3590 review): it leads every partition at the
     /// reported epoch. A promoted core that shut down, or a lineage a newer
@@ -26766,7 +26236,15 @@ impl ServerImpl {
             .promote_partition_local(p, requested_epoch, false)
             .await
         {
-            self.announce_promoted_partition(&part, p, epoch).await;
+            self.settle_durable_lineage(p).await;
+            // The announcement makes every other replica replace its copy: not
+            // before this one survives a restart (#4684). The recovery tick
+            // retries ([`Self::track_lineage`]).
+            if !self.lineage_unpublished(p) {
+                self.announce_promoted_partition(&part, p, epoch).await;
+            }
+        } else {
+            self.abort_promotion(p);
         }
     }
 
@@ -26815,6 +26293,10 @@ impl ServerImpl {
         }
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
+        // The one place every promotion passes before it seeds from the engine.
+        if !self.apply_received_log(p).await {
+            return None;
+        }
         let me = u64::from(self.engine.topology().node_id);
         // #3479 review: re-validate the claim now that the rebuild lock is
         // held. A peer promotion adopted while this one queued supersedes it
@@ -26880,6 +26362,9 @@ impl ServerImpl {
         // predecessor engine is reconstructed from durable state instead of
         // reusing a handle whose mailbox is never drained (which would hang the
         // rebuild) or whose journal refuses every apply (#1405).
+        if !require_seeded {
+            self.carry_lineage(p);
+        }
         let Some(engine) = self
             .retire_and_resolve_engine(p, RebuildEngineMode::Promote)
             .await
@@ -26891,13 +26376,40 @@ impl ServerImpl {
             return None;
         };
 
-        // Form a fresh single-voter group on a clean in-memory log (the engine's
-        // own journal remains the local durability source). Initialize with this
+        #[cfg(test)]
+        {
+            let gate = self
+                .rebuild_depth_probe
+                .pause_promotion
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+        }
+        // Where the lineage forms (#4684: durably); `None` is a volatile log.
+        let log_dir = if require_seeded {
+            self.raft_member_dir(p)
+        } else {
+            match self.begin_durable_promotion(p, epoch).await {
+                Ok(dir) => dir,
+                Err(e) => {
+                    tracing::error!(
+                        "leader-durable: promote partition {p} aborted: its directory cannot be \
+                         prepared: {e}; the supervisor retries (#4684)"
+                    );
+                    return None;
+                }
+            }
+        };
+        // Form a fresh single-voter group on a clean log. Initialize with this
         // node as the sole voter so it elects itself immediately, then add the
         // reachable survivors as learners so new writes ship to them.
         let transport = self.raft_transport_for_start().await;
         let built = self
-            .bootstrap_promotion_member(me, p, engine, transport, require_seeded)
+            .bootstrap_promotion_member(me, p, engine, transport, log_dir)
             .await;
         let part = match built {
             Ok(part) => Arc::new(part),
@@ -26910,7 +26422,9 @@ impl ServerImpl {
         // or background serving) until every partition is promoted and
         // published: a later partition's failure rolls this one back, which
         // must never undo an acknowledged write (#3590).
-        if require_seeded {
+        // Likewise a leader-durable one until its directory is committed
+        // ([`Self::settle_durable_lineage`], #4684).
+        if require_seeded || self.lineage_gated() {
             part.hold_proposals();
         }
         let mut members = std::collections::BTreeMap::new();
@@ -26920,6 +26434,7 @@ impl ServerImpl {
         );
         if let Err(e) = part.initialize(members).await {
             tracing::error!("leader-durable: promote partition {p} failed to initialize: {e}");
+            self_promotion_server::retire_uninstalled_member(&part).await;
             return None;
         }
         if !self.install_promoted_raft_group(p, part.clone(), epoch, me) {
@@ -26927,10 +26442,11 @@ impl ServerImpl {
                 "leader-durable: promote partition {p} (epoch {epoch}) aborted: a peer's \
                  promotion superseded it during the rebuild"
             );
-            part.raft.shutdown().await.ok();
+            self_promotion_server::retire_uninstalled_member(&part).await;
             return None;
         }
         if !require_seeded {
+            self.promotion_installed(p);
             self.clear_adoption_pin(p);
         }
         metrics::record_promote(p);
@@ -27486,7 +27002,9 @@ impl ServerImpl {
         // Only re-announce partitions we STILL raft-lead (a demoted learner must
         // not advertise itself as leader).
         // A lineage a manual observer promotion only staged (#3590) is not
-        // advertised: a later partition's failure would roll it back. Nor a
+        // advertised: a later partition's failure would roll it back. Nor one
+        // that is not durable yet (#4684): the solicitor would replace its
+        // copy. Nor a
         // reserved self-promotion whose fresh log is not installed yet
         // (#3479 review): the group we lead is still the OLD lineage, and a
         // survivor adopting the new identity from it would later ignore the
@@ -27495,7 +27013,7 @@ impl ServerImpl {
             .into_iter()
             .filter(|(p, _)| {
                 self.i_lead_raft(*p)
-                    && !self.observer_lineage_staged(*p)
+                    && !self.lineage_unpublished(*p)
                     && !self.promotion_adoption_pending(*p)
             })
             .collect();
@@ -27523,8 +27041,9 @@ impl ServerImpl {
         requester_node: u64,
         requester_addr: String,
     ) {
-        // Must genuinely lead the group to hand it off.
-        if !self.i_lead_raft(partition) {
+        // Must genuinely lead the group to hand it off, on a durable lineage
+        // (#4684): the requester empties its directory to receive it.
+        if !self.i_lead_raft(partition) || self.lineage_forming(partition) {
             self.reply_handoff_ack(requester_node, partition, 0, false)
                 .await;
             return;
@@ -28237,6 +27756,10 @@ impl ServerImpl {
         // register between this handler's decision and its rebuild, and an
         // older handler can never replace a newer receiver and still ack.
         let rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        // #4684: a vote already transferred here fences at its own epoch.
+        if !self.fence_transferred_vote(p).await {
+            return false;
+        }
         // #3703: retire a superseded lineage's marker first, under its lock.
         let (adopt, i_lead_here, adopted_generation) = {
             let marker_guard = promoted_lineage::marker_lock();
@@ -28532,14 +28055,15 @@ impl ServerImpl {
             );
             return None;
         }
-        // Fallible probe (`try_with`): the actor can die between the is_alive
+        // Fallible probe (`try_liveness_probe`, whose places in the queue no
+        // other caller can use up, #4819): the actor can die between the is_alive
         // check above and the queued probe running — its AliveGuard then drops
         // the probe's reply sender, and an infallible `with` would PANIC here,
         // unwinding the liveness supervisor and halting recovery for EVERY
         // partition (#1473 review). `None` is just an unhealthy engine.
         let fenced = match tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
-            handle.try_with(|journal| journal.is_fenced()),
+            handle.try_liveness_probe(|journal| journal.is_fenced()),
         )
         .await
         {
@@ -29119,6 +28643,18 @@ impl ServerImpl {
         } else {
             raft_log_dir_for(p)
         };
+        // #4312: a resumed log is the OLD lineage, so no core starts on it
+        // while a peer's adoption is pending. The partition stays down, its
+        // files untouched, until a re-announcement records the adoption and
+        // installs the receiver.
+        if log_dir.is_some() && self.peer_adoption_pending(p) {
+            tracing::warn!(
+                partition = p,
+                "raft partition core is stopped and a peer's promotion is pending; not \
+                 resuming the abandoned lineage (#4312)"
+            );
+            return false;
+        }
         // A quorum VOTER with no durable log (an in-memory deployment) has nothing
         // to resume: rebuilding it would hand the group an EMPTY voter — no log,
         // no persisted vote — that can vote twice in a term or help elect a stale
@@ -29215,6 +28751,9 @@ impl ServerImpl {
                         predecessor_binding.0,
                         predecessor_binding.1,
                     );
+                }
+                if !rebuilt_fresh {
+                    self.resume_promotion(p, &part).await;
                 }
                 // #3704 / #4280 review: pin, hold, then publish (see the helper).
                 self.publish_recovered_group(
@@ -29396,8 +28935,9 @@ impl ServerImpl {
     /// recorded the v2 latch (its log then carries v2 ack output).
     ///
     /// `None` = UNKNOWN: some partition's engine actor is dead or did not answer
-    /// within [`ENGINE_HEALTH_PROBE_BOUND`]. The probe is bounded and uses
-    /// `try_with` (never the panicking `with`), because it runs on the
+    /// within [`ENGINE_HEALTH_PROBE_BOUND`], or too many abandoned probes are
+    /// still queued on it (#4706 review). The probe is bounded and uses
+    /// `try_probe_within` (never the panicking `with`), because it runs on the
     /// partition-recovery path (`raft_transport_for_start`) BEFORE a failed
     /// actor is replaced — a panic there would unwind the recovery supervisor,
     /// a wedged actor would block it. Callers that admit peers must fail closed
@@ -29490,9 +29030,17 @@ impl ServerImpl {
                 unknown = true;
                 continue;
             }
-            match tokio::time::timeout(
-                ENGINE_HEALTH_PROBE_BOUND,
-                handle.try_with(|journal| {
+            #[cfg(test)]
+            let hook = Arc::clone(&self.feature_probe_hook);
+            match handle
+                .try_probe_within(ENGINE_HEALTH_PROBE_BOUND, move |journal| {
+                    #[cfg(test)]
+                    {
+                        let hook = hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
                     let engine = journal.engine();
                     let flags = [
                         engine.replicated_lenient_completion(),
@@ -29634,11 +29182,10 @@ impl ServerImpl {
                         activated,
                         unknown_activated,
                     )
-                }),
-            )
-            .await
+                })
+                .await
             {
-                Ok(Some((flags, caps, latched, unknown_activated))) => {
+                Some((flags, caps, latched, unknown_activated)) => {
                     if unknown_activated {
                         unknown = true;
                     }
@@ -29664,7 +29211,7 @@ impl ServerImpl {
                         }
                     }
                 }
-                Ok(None) | Err(_) => unknown = true,
+                None => unknown = true,
             }
         }
         // The order is canonical (FEATURES order) regardless of discovery order.
@@ -29940,22 +29487,25 @@ impl ServerImpl {
     /// promoted observer serves the partitions it leads through it
     /// ([`node_may_serve_led_partition`]).
     fn led_partitions(&self) -> Vec<u64> {
-        let topology = self.engine.topology();
-        let node_id = topology.node_id as u64;
-        (0..topology.num_partitions)
-            .filter(|&p| {
-                self.raft.get(p).is_some_and(|part| {
-                    // A staged observer lineage (#3590) is not served yet.
-                    !part.proposals_held()
-                        && part.raft.metrics().borrow().current_leader == Some(node_id)
-                        && node_may_serve_led_partition(
-                            topology.is_local_observer(),
-                            self.current_app_epoch(p),
-                            self.observer_lineage_staged(p),
-                        )
-                })
-            })
+        (0..self.engine.topology().num_partitions)
+            .filter(|&p| self.serves_led_partition(p))
             .collect()
+    }
+
+    /// Whether this node leads `p` and serves it: the member of
+    /// [`Self::led_partitions`]. The topology names no other leader (#4888).
+    fn serves_led_partition(&self, p: u64) -> bool {
+        let topology = self.engine.topology();
+        self.raft.get(p).is_some_and(|part| {
+            // A staged observer lineage (#3590) is not served yet.
+            !part.proposals_held()
+                && part.raft.metrics().borrow().current_leader == Some(u64::from(topology.node_id))
+                && node_may_serve_led_partition(
+                    topology.is_local_observer(),
+                    self.current_app_epoch(p),
+                    self.observer_lineage_staged(p),
+                )
+        })
     }
 
     /// The one guard every AUTOMATIC leadership path checks (#3590): whether
@@ -31072,11 +30622,7 @@ impl ServerImpl {
             return false;
         };
         matches!(
-            tokio::time::timeout(
-                DEPLOYMENT_LOG_BARRIER_TIMEOUT,
-                part.raft.ensure_linearizable()
-            )
-            .await,
+            tokio::time::timeout(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable()).await,
             Ok(Ok(_))
         )
     }
@@ -32609,7 +32155,9 @@ impl ServerImpl {
                 Err((409, format!("Job {job_key} is not active.")))
             }
             Err(
-                e @ (EngineError::JobNotActivated { .. } | EngineError::JobLeaseMismatch { .. }),
+                e @ (EngineError::JobNotActivated { .. }
+                | EngineError::JobLeaseMismatch { .. }
+                | EngineError::JobKindCannotThrowError { .. }),
             ) => Err((409, e.to_string())),
             Err(e @ EngineError::JobUpdateInvalid { .. }) => Err((400, e.to_string())),
             Err(e) => Err((
@@ -33120,6 +32668,7 @@ impl ServerImpl {
                 .await;
         }
 
+        let held = self.hold_instance_ends(await_completion);
         let core = self
             .raft_create_core(
                 by_id.clone(),
@@ -33137,6 +32686,8 @@ impl ServerImpl {
                 // Stale leadership / leads-nothing-now: forward to the current
                 // leader rather than surface a retryable error.
                 Err(e) if Self::create_should_forward(&e) => {
+                    // The leader waits for the end, not this node.
+                    drop(held);
                     if !CreatePlacement::Cluster.pinned_to(by_version).may_forward() {
                         return version_pinned_unplaceable();
                     }
@@ -33179,8 +32730,13 @@ impl ServerImpl {
         self.signal_jobs_available();
 
         let (variables_out, process_completed) = if await_completion {
-            self.await_process_completion(instance_key, fetch_variables.as_ref(), request_timeout)
-                .await
+            self.await_process_completion(
+                instance_key,
+                fetch_variables.as_ref(),
+                request_timeout,
+                held,
+            )
+            .await
         } else {
             (std::collections::HashMap::new(), sync_completed)
         };
@@ -33651,7 +33207,7 @@ impl ServerImpl {
         self.observe_job_sojourn(&response.events, now_millis());
         self.record_adhoc_events(&response.events);
         Ok((
-            Arc::new(response.events),
+            response.events,
             ApplyReads {
                 deployment: response.deployment,
                 job_error: response.job_error,
@@ -34589,8 +34145,9 @@ impl ServerImpl {
         instance_key: nanobpmn_engine_core::Key,
         fetch_variables: Option<&Vec<String>>,
         request_timeout: Option<i64>,
+        held: HeldEnds,
     ) -> (std::collections::HashMap<String, types::Object>, bool) {
-        self.await_process_completion(instance_key, fetch_variables, request_timeout)
+        self.await_process_completion(instance_key, fetch_variables, request_timeout, held)
             .await
     }
 
@@ -34688,6 +34245,7 @@ const JOB_FILTER_EVALUATED_DIMENSIONS: &[&str] = &[
     "lastUpdateTime",
     "endTime",
     "deadline",
+    "priority",
 ];
 
 /// Fail-closed gate for a job filter that selects jobs to MUTATE (#1863):
@@ -34765,6 +34323,8 @@ fn job_matches_filter(f: &models::JobFilter, job: &readstore::JobRow) -> bool {
                     job.deadline_ms.map(|v| v as i64),
                 ),
             }
+            // A job stored without a priority never matches (spec).
+            && search::jobs::match_priority(&f.priority, job.priority)
 }
 
 /// v2 REST batch-operations surface (epic #903, sub-issue #905).
@@ -35072,6 +34632,7 @@ impl ServerImpl {
                 "activeInstancesWithoutIncidentCount" => {
                     query::SortVal::Num(r.active_instances_without_incident_count.into())
                 }
+                "processDefinitionId" => query::SortVal::Str(r.process_definition_id.clone()),
                 _ => query::SortVal::Str(r.process_definition_id.clone()),
             },
             |r| r.process_definition_id.clone(),
@@ -35185,6 +34746,9 @@ impl ServerImpl {
                 // Every row shares the filtered definition id: compare equal so
                 // the next sort field decides.
                 "processDefinitionId" => query::SortVal::Num(0),
+                "processDefinitionVersion" => {
+                    query::SortVal::Num(r.process_definition_version.into())
+                }
                 _ => query::SortVal::Num(r.process_definition_version.into()),
             },
             |r| r.process_definition_version,
@@ -35200,7 +34764,7 @@ impl ServerImpl {
     /// The processes whose instances the caller may read (#4136), bounded by
     /// [`Self::statistics_read_timeout`]: a stalled engine actor fails the
     /// statistics request closed instead of hanging it.
-    async fn statistics_read_scope(
+    pub(crate) async fn statistics_read_scope(
         &self,
     ) -> Result<nanobpmn_engine_core::identity::read_scope::ReadScope, (u16, String)> {
         let deadline = self.statistics_read_timeout();
@@ -35225,21 +34789,6 @@ impl ServerImpl {
             })
     }
 
-    /// Every active incident of an active process instance on EVERY owner
-    /// (#3282): the facts both incident statistics endpoints (#3206)
-    /// aggregate, of the processes the caller may read (#4136). Fails
-    /// closed, never a partial total.
-    async fn active_incident_errors(
-        &self,
-    ) -> Result<Vec<instance_collection::IncidentErrorFact>, (u16, String)> {
-        let visible = self.statistics_read_scope().await?;
-        let mut facts: Vec<instance_collection::IncidentErrorFact> = self
-            .statistics_instance_facts(instance_collection::InstanceFactQuery::ActiveIncidentErrors)
-            .await?;
-        facts.retain(|f| visible.admits(&f.instance.process_definition_id));
-        Ok(facts)
-    }
-
     /// Every active process instance on EVERY owner, of the processes the
     /// caller may read (#4136): the facts both process-definition instance
     /// statistics endpoints (#3206) aggregate. Fails closed.
@@ -35252,176 +34801,6 @@ impl ServerImpl {
             .await?;
         facts.retain(|f| visible.admits(&f.process_definition_id));
         Ok(facts)
-    }
-
-    /// `POST /v2/incidents/statistics/process-instances-by-error` (#3206): the
-    /// active process instances with an active incident, grouped by error
-    /// message. `errorHashCode` is the message's Java `String.hashCode`, the
-    /// value Camunda reports.
-    async fn get_process_instance_statistics_by_error_impl(
-        &self,
-        body: &Option<models::IncidentProcessInstanceStatisticsByErrorQuery>,
-    ) -> Result<apis::incident::GetProcessInstanceStatisticsByErrorResponse, ()> {
-        use apis::incident::GetProcessInstanceStatisticsByErrorResponse as Resp;
-        let errors = match self.active_incident_errors().await {
-            Ok(facts) => facts
-                .into_iter()
-                .map(|f| (f.message, f.instance.key))
-                .collect(),
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
-        let mut items: Vec<models::IncidentProcessInstanceStatisticsByErrorResult> =
-            group_incident_errors_by_hash(errors)
-                .into_iter()
-                .map(|(hash, message, count)| {
-                    models::IncidentProcessInstanceStatisticsByErrorResult {
-                        error_hash_code: hash,
-                        error_message: message,
-                        active_instances_with_error_count: count as i64,
-                    }
-                })
-                .collect();
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::IncidentProcessInstanceStatisticsByErrorQuerySortRequest| {
-                (r.field.clone(), r.order)
-            },
-        );
-        query::sort_items(
-            &mut items,
-            &sort,
-            |r, field| match field {
-                "activeInstancesWithErrorCount" => {
-                    query::SortVal::Num(r.active_instances_with_error_count.into())
-                }
-                "errorHashCode" => query::SortVal::Num(r.error_hash_code.into()),
-                "errorMessage" => query::SortVal::Str(r.error_message.clone()),
-                _ => query::SortVal::Str(r.error_message.clone()),
-            },
-            |r| r.error_message.clone(),
-        );
-        let (page, items) = offset_page(items, body.as_ref().and_then(|q| q.page.as_ref()));
-        Ok(
-            Resp::Status200_TheStatisticsAboutProcessInstancesWithIncident(
-                models::IncidentProcessInstanceStatisticsByErrorQueryResult::new(page, items),
-            ),
-        )
-    }
-
-    /// `POST /v2/incidents/statistics/process-instances-by-definition`
-    /// (#3206): the active process instances with an active incident whose
-    /// error hash code is `filter.errorHashCode`, grouped by process definition.
-    async fn get_process_instance_statistics_by_definition_impl(
-        &self,
-        body: &models::IncidentProcessInstanceStatisticsByDefinitionQuery,
-    ) -> Result<apis::incident::GetProcessInstanceStatisticsByDefinitionResponse, ()> {
-        use apis::incident::GetProcessInstanceStatisticsByDefinitionResponse as Resp;
-        let wanted = body.filter.error_hash_code;
-        let mut groups: std::collections::BTreeMap<
-            String,
-            (String, i32, std::collections::BTreeSet<u64>),
-        > = std::collections::BTreeMap::new();
-        let errors = match self.active_incident_errors().await {
-            Ok(facts) => facts,
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
-        for instance_collection::IncidentErrorFact {
-            message,
-            instance: inst,
-            ..
-        } in errors
-        {
-            if java_string_hash(&message) != wanted {
-                continue;
-            }
-            groups
-                .entry(inst.process_definition_key.clone())
-                .or_insert_with(|| {
-                    (
-                        inst.process_definition_id.clone(),
-                        inst.version,
-                        Default::default(),
-                    )
-                })
-                .2
-                .insert(inst.key);
-        }
-        let ids: Vec<String> = groups
-            .values()
-            .map(|(id, _, _)| id.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let catalogue = match self.definition_catalogue(&ids).await {
-            Ok(catalogue) => catalogue,
-            Err(detail) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
-        let mut items: Vec<models::IncidentProcessInstanceStatisticsByDefinitionResult> = groups
-            .into_iter()
-            .map(|(key, (id, version, instances))| {
-                let name = key
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|k| catalogue.name_of(k))
-                    .unwrap_or_else(|| id.clone());
-                models::IncidentProcessInstanceStatisticsByDefinitionResult {
-                    process_definition_id: id,
-                    process_definition_key: models::ProcessDefinitionKey(key),
-                    process_definition_name: name,
-                    process_definition_version: version,
-                    tenant_id: nanobpmn_engine_core::DEFAULT_TENANT.to_string(),
-                    active_instances_with_error_count: instances.len() as i64,
-                }
-            })
-            .collect();
-        let sort = query::sort_keys(
-            body.sort.as_ref(),
-            |r: &models::IncidentProcessInstanceStatisticsByDefinitionQuerySortRequest| {
-                (r.field.clone(), r.order)
-            },
-        );
-        query::sort_items(
-            &mut items,
-            &sort,
-            |r, field| match field {
-                "activeInstancesWithErrorCount" => {
-                    query::SortVal::Num(r.active_instances_with_error_count.into())
-                }
-                "processDefinitionId" => query::SortVal::Str(r.process_definition_id.clone()),
-                "processDefinitionName" => query::SortVal::Str(r.process_definition_name.clone()),
-                "processDefinitionVersion" => {
-                    query::SortVal::Num(r.process_definition_version.into())
-                }
-                "tenantId" => query::SortVal::Str(r.tenant_id.clone()),
-                "processDefinitionKey" => query::key_sort_val(&r.process_definition_key.0),
-                _ => query::key_sort_val(&r.process_definition_key.0),
-            },
-            |r| r.process_definition_key.0.clone(),
-        );
-        let (page, items) = offset_page(items, body.page.as_ref());
-        Ok(
-            Resp::Status200_TheProcessInstanceIncidentStatisticsGroupedByProcessDefinitionAreSuccessfullyReturned(
-                models::IncidentProcessInstanceStatisticsByDefinitionQueryResult::new(page, items),
-            ),
-        )
     }
 
     /// `GET /v2/process-instances/{key}/call-hierarchy` (#3206): the chain of
@@ -35452,7 +34831,9 @@ impl ServerImpl {
         // Each hop resolves through its key's owner (#3206 review): a call
         // activity's parent can live on another partition, so a local-only
         // walk would 404 or truncate the chain on a cluster.
-        let first = match self.call_hierarchy_node(key).await {
+        // #4706 review: an owner that failed one hop is not waited on again.
+        let mut owners_down = std::collections::BTreeSet::new();
+        let first = match self.call_hierarchy_node(key, &mut owners_down).await {
             Ok(Some(node)) => node,
             Ok(None) => {
                 return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
@@ -35476,7 +34857,7 @@ impl ServerImpl {
             if chain.iter().any(|n| n.key == parent_key) {
                 break;
             }
-            match self.call_hierarchy_node(parent_key).await {
+            match self.call_hierarchy_node(parent_key, &mut owners_down).await {
                 Ok(Some(parent)) if !visible.admits(&parent.process_definition_id) => break,
                 Ok(Some(parent)) => chain.push(parent),
                 // A parent whose history is gone ends the chain at the
@@ -35510,11 +34891,17 @@ impl ServerImpl {
 
     /// One call-hierarchy hop (#3206 review): `key`'s instance from this
     /// node's read model, or from its owner's ([`Self::read_route`]) over the
-    /// existing `GetByKey { ProcessInstance }` read. `Ok(None)` = unknown
+    /// existing `GetByKey { ProcessInstance }` read, or a survivor's fenced
+    /// answer: a lagging row could name the process the instance migrated
+    /// away from, and so expose the chain (#4706 review). `Ok(None)` = unknown
     /// instance; `Err` = the owner could not answer (never shown as absent).
     /// Definitions are replicated to every node, so the gateway resolves the
     /// definition name itself.
-    async fn call_hierarchy_node(&self, key: u64) -> Result<Option<CallHierarchyNode>, String> {
+    async fn call_hierarchy_node(
+        &self,
+        key: u64,
+        owners_down: &mut std::collections::BTreeSet<u32>,
+    ) -> Result<Option<CallHierarchyNode>, String> {
         let Some(owner) = self.read_route(key) else {
             return Ok(self
                 .store
@@ -35527,7 +34914,7 @@ impl ServerImpl {
                 }));
         };
         let (status, body) = self
-            .forward_get(owner, crate::falcon::ReadKind::ProcessInstance, key)
+            .forward_instance_get_with(owner, key, owners_down, replica_read::LegacyLeader::Refused)
             .await;
         call_hierarchy_node_from_owner(owner, status, body)
     }
@@ -37068,146 +36455,6 @@ impl ServerImpl {
             ))),
         }
     }
-
-    /// `POST /v2/conditionals/evaluation` — evaluate root-level conditional start
-    /// events against the supplied variable context (#932). The engine command
-    /// [`Command::EvaluateConditionalStartEvents`] considers the latest version
-    /// of every deployed process (or exactly the version named by
-    /// `processDefinitionKey`) and creates one process instance — seeded with
-    /// the variables — per root-level conditional start event whose condition
-    /// evaluates to `true`. Each created instance is reported in
-    /// `processInstances`; the list is empty when no condition is satisfied. A
-    /// `processDefinitionKey` that does not resolve to a deployed definition
-    /// maps to a `404`.
-    async fn evaluate_conditionals_impl(
-        &self,
-        body: &models::ConditionalEvaluationInstruction,
-    ) -> Result<apis::conditional::EvaluateConditionalsResponse, ()> {
-        use apis::conditional::EvaluateConditionalsResponse as Resp;
-        if let Some(detail) = self
-            .reject_tenant_when_multi_tenancy_disabled(
-                body.tenant_id.as_deref(),
-                "Evaluate Conditionals",
-            )
-            .await
-        {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            )));
-        }
-
-        // Nano is single-tenant: every definition and instance belongs to
-        // `<default>`. A request scoped to any other tenant cannot be honoured,
-        // so reject it rather than execute an unscoped create that would start
-        // instances outside the requested tenant (spec/conditionals.yaml).
-        let tenant_id = match body.tenant_id.as_deref() {
-            None | Some("<default>") => "<default>".to_string(),
-            Some(other) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    format!(
-                        "Tenant '{other}' is not supported: this engine is single-tenant \
-                         and only evaluates conditional start events for tenant '<default>'."
-                    ),
-                )));
-            }
-        };
-
-        if let Some(pdk) = body.process_definition_key.as_ref() {
-            // Distinguish a malformed (non-numeric) key from a well-formed but
-            // unknown one so clients get a clear message, mirroring
-            // `get_process_definition_xml_impl`. Both still map to 404.
-            let detail = match pdk.0.parse::<u64>() {
-                Err(_) => Some(format!(
-                    "Process definition key '{}' is not a valid key.",
-                    pdk.0
-                )),
-                Ok(key) if self.store.process_definition_by_key(key).is_none() => {
-                    Some(format!("No process definition with key {key}."))
-                }
-                Ok(_) => None,
-            };
-            if let Some(detail) = detail {
-                return Ok(
-                    Resp::Status404_TheProcessDefinitionWasNotFoundForTheGivenProcessDefinitionKey(
-                        rejection(ProblemKind::NotFound, detail),
-                    ),
-                );
-            }
-        }
-
-        // An evaluation may create instances, so it is subject to the same
-        // create admission policy as `createProcessInstance`: shed under
-        // backpressure, backlog overload or a drain halt.
-        if let Some(message) = self.create_admission_shed() {
-            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "RESOURCE_EXHAUSTED",
-                503,
-                message,
-            )));
-        }
-
-        let variables = from_object_map(&body.variables);
-        // Charge the create accounting from admission until the write has been
-        // applied, and run apply + follow-up routing in a detached owner task
-        // (#1582): a cancelled caller must neither release the charge early nor
-        // leave a persisted instance whose cross-partition follow-ups nobody
-        // routes.
-        let accounting = CreateAccounting::enter(self, engine_vars_bytes(&variables));
-        let command = Command::EvaluateConditionalStartEvents {
-            variables,
-            process_definition_key: body
-                .process_definition_key
-                .as_ref()
-                .and_then(|pdk| pdk.0.parse::<u64>().ok()),
-        };
-        let server = self.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        nano_server_storage::caller_scope::spawn(async move {
-            // Applies locally (routing follow-ups before answering), or —
-            // when this gateway leads no partition — forwards to a partition
-            // leader, which routes them itself (#3680).
-            let outcome = server
-                .apply_or_forward_instance_less_create(command, Some(accounting))
-                .await;
-            let _ = tx.send(outcome);
-        });
-        let outcome = rx
-            .await
-            .unwrap_or_else(|_| Err((500, "conditional evaluation task aborted".to_string())));
-        let events = match outcome {
-            Ok(outcome) => outcome.events,
-            Err((status, detail)) => {
-                return Ok(match status {
-                    // No typed 403 variant: the FORBIDDEN problem in the 500
-                    // variant is answered as 403 by `engine_forbidden` (#2828).
-                    403 => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        rejection(ProblemKind::Forbidden, detail),
-                    ),
-                    404 => Resp::Status404_TheProcessDefinitionWasNotFoundForTheGivenProcessDefinitionKey(
-                        rejection(ProblemKind::NotFound, detail),
-                    ),
-                    400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(ProblemKind::InvalidArgument,
-                        detail,
-                    )),
-                    503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(ProblemKind::Unavailable, detail)),
-                    _ => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        problem("Internal error", 500, detail),
-                    ),
-                });
-            }
-        };
-        let process_instances = conditional_start_instances(&events);
-
-        Ok(Resp::Status200_SuccessfullyEvaluatedRoot(
-            models::EvaluateConditionalResult::new(
-                models::ConditionalEvaluationKey(next_stateless_key().to_string()),
-                tenant_id,
-                process_instances,
-            ),
-        ))
-    }
 }
 
 /// What an instance-less create (#3680) hands its REST handler: the journaled
@@ -37400,27 +36647,6 @@ fn forwarded_evaluation_transport_error(e: &nano_server_raft::peer::PeerError) -
 
 #[cfg(test)]
 mod forwarded_evaluation_tests;
-
-/// The `processInstances` of a `/v2/conditionals/evaluation` response: one
-/// reference per root process instance the evaluation created (#932), in the
-/// engine's deterministic creation order.
-fn conditional_start_instances(events: &[Event]) -> Vec<models::ProcessInstanceReference> {
-    events
-        .iter()
-        .filter_map(|e| match e {
-            Event::ProcessInstanceCreated {
-                instance_key,
-                process_definition_key,
-                parent_process_instance_key: None,
-                ..
-            } => Some(models::ProcessInstanceReference::new(
-                models::ProcessDefinitionKey(process_definition_key.to_string()),
-                models::ProcessInstanceKey(instance_key.to_string()),
-            )),
-            _ => None,
-        })
-        .collect()
-}
 
 /// Current wall-clock time in milliseconds since the Unix epoch. The engine is
 /// clock-free; the server owns the real clock and feeds it logical instants.
@@ -37999,40 +37225,50 @@ use nanobpmn_search::job::job_kind_enums;
 /// [`query::SortVal::Null`] (before every present value), and unknown fields
 /// fall back to the stable `job.key` tiebreak (#1344). Extracted from the
 /// handler so the ordering contract is unit-testable without a full deploy.
-fn job_sort_val(job: &readstore::JobRow, field: &str) -> query::SortVal {
+fn job_sort_field(field: &str) -> query::SortField<readstore::JobRow> {
     match field {
-        "processInstanceKey" => query::SortVal::Num(job.instance_key as i128),
-        "elementId" => query::SortVal::Str(job.element_id.clone()),
-        "elementInstanceKey" => query::SortVal::Num(job.element_instance_key as i128),
-        "type" => query::SortVal::Str(job.job_type.clone()),
-        "state" => query::SortVal::Str(job_state_enum(job.state).to_string()),
-        "retries" => query::SortVal::Num(job.retries as i128),
+        "processInstanceKey" => query::SortField::Num(|job| job.instance_key as i128),
+        "elementId" => query::SortField::Text(|job| job.element_id.clone()),
+        "elementInstanceKey" => query::SortField::Num(|job| job.element_instance_key as i128),
+        "type" => query::SortField::Text(|job| job.job_type.clone()),
+        "state" => query::SortField::Text(|job| job_state_enum(job.state).to_string()),
+        "retries" => query::SortField::Num(|job| job.retries as i128),
         // Sort the projected response value: `job_search_result` returns `""`
         // for both `None` and a legacy `Some("")`, so they must tie here too.
-        "worker" => query::SortVal::Str(job_worker(job)),
-        "processDefinitionId" => query::SortVal::Str(job.process_definition_id.clone()),
-        "processDefinitionKey" => query::key_sort_val(&job.process_definition_key),
-        "errorCode" => query::opt_str_sort_val(job.error_code.as_deref()),
-        "errorMessage" => query::opt_str_sort_val(job.error_message.as_deref()),
+        "worker" => query::SortField::Text(job_worker),
+        "processDefinitionId" => query::SortField::Text(|job| job.process_definition_id.clone()),
+        "processDefinitionKey" => query::SortField::Key(|job| &job.process_definition_key),
+        "errorCode" => query::SortField::OptText(|job| job.error_code.as_deref()),
+        "errorMessage" => query::SortField::OptText(|job| job.error_message.as_deref()),
         // Camunda-parity timing sort fields (#1344). Missing values sort as
         // `SortVal::Null`, before every present timestamp ascending.
-        "creationTime" => query::SortVal::Num(job.created_at_ms as i128),
-        "lastUpdateTime" => query::opt_num_sort_val(job.last_update_ms.map(|v| v as i128)),
-        "endTime" => query::opt_num_sort_val(job.end_ms.map(|v| v as i128)),
-        "deadline" => query::opt_num_sort_val(job.deadline_ms.map(|v| v as i128)),
+        "creationTime" => query::SortField::Num(|job| job.created_at_ms as i128),
+        "lastUpdateTime" => query::SortField::OptNum(|job| job.last_update_ms.map(|v| v as i128)),
+        "endTime" => query::SortField::OptNum(|job| job.end_ms.map(|v| v as i128)),
+        "deadline" => query::SortField::OptNum(|job| job.deadline_ms.map(|v| v as i128)),
         "hasFailedWithRetriesLeft" => {
-            query::SortVal::Num(i128::from(job.has_failed_with_retries_left))
+            query::SortField::Num(|job| i128::from(job.has_failed_with_retries_left))
         }
-        "kind" => query::SortVal::Str(job_kind_enums(&job.kind).0.to_string()),
-        "listenerEventType" => query::SortVal::Str(job_kind_enums(&job.kind).1.to_string()),
-        // Constant in Nano: `job_search_result` always projects `priority: 0`
-        // and null `isDenied` / `deniedReason`, so every row ties and the
+        "kind" => query::SortField::Text(|job| job_kind_enums(&job.kind).0.to_string()),
+        "listenerEventType" => {
+            query::SortField::Text(|job| job_kind_enums(&job.kind).1.to_string())
+        }
+        // A job that ended before priorities were stored (#4663) reads as 0 but
+        // sorts last in both directions (`spec/jobs.yaml`).
+        "priority" => query::SortField::NumOrLast(|job| job.priority.map(i128::from)),
+        // Constant in Nano: `job_search_result` always projects null
+        // `isDenied` / `deniedReason`, so every row ties and the
         // job-key tiebreak orders them.
-        "priority" | "isDenied" | "deniedReason" => query::SortVal::Num(0),
-        "jobKey" => query::SortVal::Num(job.key as i128),
-        "tenantId" => query::SortVal::Str("<default>".to_string()),
-        _ => query::SortVal::Num(job.key as i128),
+        "isDenied" | "deniedReason" => query::SortField::Num(|_| 0),
+        "jobKey" => query::SortField::Num(|job| job.key as i128),
+        "tenantId" => query::SortField::Text(|_| "<default>".to_string()),
+        _ => query::SortField::Num(|job| job.key as i128),
     }
+}
+
+/// The value of `job` on `field` (see [`job_sort_field`]).
+fn job_sort_val(job: &readstore::JobRow, field: &str) -> query::SortVal {
+    job_sort_field(field).value(job)
 }
 
 /// The `worker` value REST returns for a job: absent and legacy-empty both
@@ -38112,7 +37348,7 @@ fn job_search_result(
         worker: job_worker(job),
         creation_time,
         last_update_time,
-        priority: 0,
+        priority: job.priority.unwrap_or(0),
         fetched_variables: None,
     };
     // nano extension (#986): surface the declared read-set recorded on the durable
@@ -39785,53 +39021,6 @@ const REST_LOG_BODY_PREVIEW: usize = 4096;
 /// Whether `DEBUG_REST` requests verbose REST request/response logging. Accepts
 /// the usual truthy spellings (`1`, `true`, `yes`, `on`); unset or anything
 /// else leaves it off.
-/// `GET /metrics` — Prometheus text exposition of the durability hot-path
-/// metrics (commit batch size, fsync/commit-wait latency, pipeline depth). Served
-/// unauthenticated alongside the REST API; scrape it while benchmarking to see
-/// how many writes share each fsync.
-/// Read-on-demand diagnostic dump of every hosted Raft partition's replication
-/// indices, for root-causing load-induced commit stalls. Deliberately reads the
-/// live openraft metrics watch (no sampler) so it's accurate even when the
-/// engine actor is wedged. Compare across nodes to classify a stall:
-///   - leader `last_log` flat            → propose/append stall (nothing enters the log)
-///   - follower `last_log` lags leader's → replication stall (followers not appending)
-///   - `applied` lags `last_log`         → state-machine/apply (engine-actor) stall
-#[allow(
-    clippy::expect_used,
-    reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
-)]
-fn raft_debug_body(reg: &crate::raft::RaftRegistry) -> Response {
-    use std::fmt::Write as _;
-    let mut body = String::new();
-    for part in reg.all() {
-        let m = part.raft.metrics().borrow().clone();
-        let last_log = m.last_log_index.map(|i| i as i128).unwrap_or(-1);
-        let applied = m.last_applied.map(|l| l.index as i128).unwrap_or(-1);
-        let snapshot = m.snapshot.map(|l| l.index as i128).unwrap_or(-1);
-        let purged = m.purged.map(|l| l.index as i128).unwrap_or(-1);
-        let leader = m.current_leader.map(|n| n as i128).unwrap_or(-1);
-        let _ = writeln!(
-            body,
-            "partition={} node={} state={:?} term={} leader={} last_log={} applied={} apply_lag={} snapshot={} purged={}",
-            part.partition_id,
-            part.node_id,
-            m.state,
-            m.current_term,
-            leader,
-            last_log,
-            applied,
-            last_log - applied,
-            snapshot,
-            purged,
-        );
-    }
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from(body))
-        .expect("raft debug response builds")
-}
-
 /// Diagnostic dump of this node's gossiped peer-pressure (create-load) view, plus
 /// its own locally-computed create-load index. Read-only. Answers "is a rejoining
 /// healthy peer being pinned out of create placement by a stale/expired SHED
@@ -39964,17 +39153,21 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
         })
         .count();
     let activatable: usize = s.activatable_jobs.values().map(|set| set.len()).sum();
+    // The staged work this replica still has to continue (#4575).
+    let fanout_keys: Vec<_> = s.pending_fanouts.keys().take(20).collect();
     format!(
         "  instances={inst_states:?} jobs={job_states:?} \
          activated_idx={} activated_due={activated_due} activatable_idx={activatable} \
          active_no_job={active_no_job} active_with_incident={active_with_incident} \
-         active_incidents_total={} cold_instances={}\n{sample}",
+         active_incidents_total={} cold_instances={}\n  \
+         pending_fanouts={} pending_fanout_keys={fanout_keys:?}\n{sample}",
         s.activated_jobs.len(),
         s.incidents
             .values()
             .filter(|i| matches!(i.state, IncidentState::Active))
             .count(),
         journal.cold_count(),
+        s.pending_fanouts.len(),
     )
 }
 
@@ -39983,7 +39176,8 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
 /// `Active` after load drains: for each partition it reports state histograms
 /// (instances, jobs), the activated/activatable index sizes, active incidents,
 /// and a sample of `Active` instances with their parked element ids and each
-/// owning job's state / activation / lease-due flag. Read-only.
+/// owning job's state / activation / lease-due flag, plus the pending fan-out
+/// continuations and how far the read model projected the journal. Read-only.
 #[allow(
     clippy::expect_used,
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
@@ -39997,6 +39191,9 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
 
     let mut body = String::new();
     let _ = writeln!(body, "node={node_id} now={now} partitions={num_parts}");
+    let projected = server
+        .store
+        .projected_positions_nonblocking(num_parts as usize);
 
     for p in 0..num_parts {
         let owned = server.engine.local_for_partition(p).is_some();
@@ -40007,10 +39204,27 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
         let Some(handle) = server.engine_handle_for(p) else {
             continue;
         };
-        let summary = handle
-            .with(move |journal| instances_debug_summary(journal, now))
+        let (summary, journaled) = handle
+            .with(move |journal| {
+                let journaled = journal.seg_shared().and_then(|shared| {
+                    let total = shared.per_partition_total.get(p as usize)?;
+                    Some(total.load(Ordering::Acquire))
+                });
+                (instances_debug_summary(journal, now), journaled)
+            })
             .await;
         let _ = writeln!(body, "partition={p} owned={owned} led={led}\n{summary}");
+        // Only an owned partition is projected here (#4575).
+        if let Some(position) = projected.get(p as usize).filter(|_| owned) {
+            // -1: this journal keeps no per-partition event count, or the
+            // shard was busy (#4575).
+            let position = position.map_or(-1, i128::from);
+            let journaled = journaled.map_or(-1, i128::from);
+            let _ = writeln!(
+                body,
+                "  read_model_position={position} journal_position={journaled}"
+            );
+        }
     }
 
     Response::builder()
@@ -41414,6 +40628,10 @@ fn apply_snapshot_health_tick(
     log_health_alert_transitions(health, thresholds);
 }
 
+/// `GET /metrics` — Prometheus text exposition of the durability hot-path
+/// metrics (commit batch size, fsync/commit-wait latency, pipeline depth). Served
+/// unauthenticated alongside the REST API; scrape it while benchmarking to see
+/// how many writes share each fsync.
 #[allow(
     clippy::expect_used,
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
@@ -41700,18 +40918,25 @@ fn voters_without_observers(
     best.map(|(n, _)| vec![n])
 }
 
-/// The cluster topology from env, refusing to start on an invalid
-/// `NANOBPMN_OBSERVERS` (ADR 0072), or on observers without Raft: an observer
-/// is a Raft learner, so without Raft it would receive nothing.
-fn topology_from_env_or_refuse(num_partitions: u64) -> cluster::Topology {
-    let topology = cluster::Topology::try_from_env(num_partitions)
-        .unwrap_or_else(|(_, e)| refuse_to_start(&e));
-    if !topology.observers.is_empty() && !raft_enabled() {
+/// The cluster this node starts in: from its stored layout, or from the settings
+/// when it has none. Refuses to start on settings that are invalid or that must
+/// match the layout, and on observers without Raft: an observer is a Raft
+/// learner, so without Raft it would receive nothing. Also refuses a node that
+/// would hold no partition.
+fn cluster_or_refuse() -> layout_group::Resolved {
+    let resolved = layout_group::resolve_from_env().unwrap_or_else(|e| refuse_to_start(&e));
+    for difference in &resolved.differences {
+        tracing::warn!("{difference}");
+    }
+    if !resolved.topology.observers.is_empty() && !raft_enabled() {
         refuse_to_start(
             &"NANOBPMN_OBSERVERS requires Raft replication (NANOBPMN_RAFT=1): an observer is a Raft learner",
         );
     }
-    topology
+    if let Err(e) = resolved.topology.check_holds_a_partition(raft_enabled()) {
+        refuse_to_start(&e);
+    }
+    resolved
 }
 
 /// Refuses a Raft-backed node over the legacy unsegmented journal
@@ -42711,6 +41936,16 @@ async fn main() {
     // Validated under the lock, so a concurrent `standby attach` cannot
     // start a pull here between the check and the lock (#4455 review).
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
+    // Another member's directory (ADR 0076), the read model's included, is
+    // refused before anything below opens or changes a file in it.
+    let cluster = cluster_or_refuse();
+    let mut layout_start = None;
+    if let Some(root) = journal_path.as_deref().and_then(Path::parent) {
+        let mode = replication_mode_from_env();
+        layout_start = layout_group::check_data_dirs(root, &data_dirs, &cluster, mode)
+            .unwrap_or_else(|e| refuse_to_start(&e));
+    }
+    let topology = cluster.topology;
     // Not before those checks: they refuse a node whose documents are gone.
     if let Err(e) = documents::store().create_dir() {
         tracing::error!("{e}");
@@ -42719,7 +41954,7 @@ async fn main() {
     }
     // A standby source (#4330) opens the internal listener on a single node.
     let standby_source =
-        standby::source_plan_or_exit(partition_count_from_env(), journal_path.as_deref());
+        standby::source_plan_or_exit(topology.is_single_node(), journal_path.as_deref());
 
     let server = match journal_path {
         Some(journal_path) => {
@@ -42738,7 +41973,6 @@ async fn main() {
             {
                 tracing::warn!("{msg}");
             }
-            let topology = topology_from_env_or_refuse(partitions as u64);
             let mut seg_shared: Option<Arc<seglog::SegShared>> = None;
             // Bounded-disk state for the single-node multi-partition segmented
             // path: the shared seal state plus the global partition count that
@@ -42792,8 +42026,6 @@ async fn main() {
                 // which case the legacy single-file journal is used. Either way we
                 // warm-start by replaying only the events the read store has not
                 // yet projected.
-                let (read_model, shards) = open_sharded_read_model(db_path.as_deref(), &[0], true);
-                let shard = Arc::clone(&shards[0].1);
                 if seglog::segmented_enabled() {
                     let dir = journal_path
                         .parent()
@@ -42803,6 +42035,14 @@ async fn main() {
                         panic!("failed to open segmented journal at {}: {e}", dir.display())
                     });
                     seg_shared = Some(Arc::clone(&recovery.shared));
+                    let (read_model, shards) =
+                        open_sharded_read_model(db_path.as_deref(), &[0], true, |_| {
+                            Some(split_history::LogRange {
+                                floor: recovery.first_index,
+                                end: recovery.total_events,
+                            })
+                        });
+                    let shard = Arc::clone(&shards[0].1);
                     // Before the read model catches up: a loss of records or
                     // projection times already sent to a standby shows only
                     // now (#4543).
@@ -42882,6 +42122,9 @@ async fn main() {
                     let recovered = !journal.is_fresh();
                     (vec![journal], recovered, read_model)
                 } else {
+                    let (read_model, shards) =
+                        open_sharded_read_model(db_path.as_deref(), &[0], true, |_| None);
+                    let shard = Arc::clone(&shards[0].1);
                     let events = Journal::read_events(&journal_path).unwrap_or_else(|e| {
                         panic!("failed to read journal {}: {e}", journal_path.display())
                     });
@@ -42959,7 +42202,9 @@ async fn main() {
                     });
                     multi_seg = Some((Arc::clone(&recovery.shared), partitions as u64));
                     let (read_model, _) =
-                        open_sharded_read_model(db_path.as_deref(), &owned, false);
+                        open_sharded_read_model(db_path.as_deref(), &owned, false, |p| {
+                            Some(split_history_tasks::log_range(&recovery, p))
+                        });
                     catch_up_read_model(&read_model, &recovery);
                     let recovered = !recovery.fresh;
                     let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
@@ -42987,7 +42232,7 @@ async fn main() {
                     });
                     let owned: Vec<u64> = (0..partitions as u64).collect();
                     let (read_model, shards) =
-                        open_sharded_read_model(db_path.as_deref(), &owned, false);
+                        open_sharded_read_model(db_path.as_deref(), &owned, false, |_| None);
                     rebuild_read_model_legacy(&shards, &events, partitions);
 
                     // Split the shared log into each partition's own events (see
@@ -43032,12 +42277,6 @@ async fn main() {
                 // are reached by forwarding (handled by the routing seam), not
                 // replayed here.
                 let owned = topology.local_partitions();
-                assert!(
-                    !owned.is_empty() || topology.is_local_observer(),
-                    "clustered node {} owns no partitions (NANOBPMN_PARTITIONS={} must exceed node count, or fix NANOBPMN_NODE_ID)",
-                    topology.node_id,
-                    partitions,
-                );
                 if seglog::segmented_enabled() {
                     // Bounded-disk segmented clustered path: like the single-node
                     // multi-partition path, but this node owns only a SUBSET of
@@ -43071,7 +42310,9 @@ async fn main() {
                     });
                     multi_seg = Some((Arc::clone(&recovery.shared), partitions as u64));
                     let (read_model, _) =
-                        open_sharded_read_model(db_path.as_deref(), &owned, false);
+                        open_sharded_read_model(db_path.as_deref(), &owned, false, |p| {
+                            Some(split_history_tasks::log_range(&recovery, p))
+                        });
                     catch_up_read_model(&read_model, &recovery);
                     let recovered = !recovery.fresh;
                     let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
@@ -43099,7 +42340,7 @@ async fn main() {
                         panic!("failed to read journal {}: {e}", journal_path.display())
                     });
                     let (read_model, shards) =
-                        open_sharded_read_model(db_path.as_deref(), &owned, false);
+                        open_sharded_read_model(db_path.as_deref(), &owned, false, |_| None);
                     // The read model demuxes exactly like the engines below:
                     // `ProcessDeployed` (partition-agnostic, keyed to the deployment
                     // partition a peer may not own) into every owned shard; other
@@ -43264,16 +42505,18 @@ async fn main() {
                         // as well as the snapshot.
                         // ...and by a standby's segment hold (#4331), which
                         // releases itself past its byte budget.
-                        let watermark = covered
-                            .min(store.compaction_watermark())
-                            .min(standby::compaction_floor(&shared));
+                        let bound = covered.min(standby::compaction_floor(&shared));
                         // Compaction archives (decodes + deflates) whole sealed
                         // segments: blocking file I/O that can run for minutes
                         // under a large backlog, so it runs on the blocking pool,
                         // never on an async runtime worker (#3270).
+                        // So does the sync that makes the read model's position
+                        // durable first (#4694).
                         let compact_shared = Arc::clone(&shared);
+                        let compact_store = store.clone();
                         let (removed, pruned) = tokio::task::spawn_blocking(move || {
-                            let removed = seglog::compact(&compact_shared, watermark);
+                            let removed =
+                                journal_compaction::compact(&compact_shared, &compact_store, bound);
                             // Prune the cold archive one generation back now that
                             // a fresh in-format snapshot is durable. Bounded disk:
                             // net cold size ≈ one generation.
@@ -43288,7 +42531,7 @@ async fn main() {
                         });
                         if removed > 0 {
                             tracing::debug!(
-                                "journal compaction removed {removed} sealed segment(s) (watermark {watermark})"
+                                "journal compaction removed {removed} sealed segment(s) (covered {covered})"
                             );
                         }
                         if pruned > 0 {
@@ -43516,16 +42759,6 @@ async fn main() {
                             // one needs the prefix the new one covers (#4066).
                             continue;
                         }
-                        let exported = store.exported_watermarks(num_partitions as usize);
-                        // Compaction may delete a sealed segment only once every
-                        // partition has projected it (read model) AND, in lean mode,
-                        // its variables are durable in the var store — hence the
-                        // per-partition min of the two watermarks.
-                        let gate: Vec<u64> = exported
-                            .iter()
-                            .zip(var_position.iter())
-                            .map(|(e, v)| (*e).min(*v))
-                            .collect();
                         // Prune the shared cold journal archive one generation back
                         // now that a fresh in-format combined snapshot is durable,
                         // then advance the window. The floor is the previous tick's
@@ -43536,10 +42769,14 @@ async fn main() {
                         // Both are blocking file I/O (archiving deflates whole
                         // segments), so they run on the blocking pool (#3270).
                         let compact_shared = Arc::clone(&shared);
-                        let compact_covered = covered.clone();
+                        let compact_store = store.clone();
                         let (removed, pruned) = tokio::task::spawn_blocking(move || {
-                            let removed =
-                                seglog::compact_multi(&compact_shared, &compact_covered, &gate);
+                            let removed = journal_compaction::compact_multi(
+                                &compact_shared,
+                                &compact_store,
+                                &covered,
+                                &var_position,
+                            );
                             let pruned =
                                 seglog::prune_cold_archive(&compact_shared.dir, prev_floor);
                             (removed, pruned)
@@ -43553,7 +42790,7 @@ async fn main() {
                         });
                         if removed > 0 {
                             tracing::debug!(
-                                "multi-partition journal compaction removed {removed} sealed segment(s) (exported {exported:?})"
+                                "multi-partition journal compaction removed {removed} sealed segment(s)"
                             );
                         }
                         if pruned > 0 {
@@ -43601,7 +42838,6 @@ async fn main() {
         None => {
             tracing::info!("no journal configured; running in-memory (state is not persisted)");
             let partitions = partition_count_from_env();
-            let topology = topology_from_env_or_refuse(partitions as u64);
             let journals: Vec<Journal> = if topology.is_single_node() {
                 (0..partitions)
                     .map(|i| Journal::in_memory_partition(i as u64))
@@ -43615,7 +42851,8 @@ async fn main() {
             };
             let owned: Vec<u64> = journals.iter().map(|j| j.partition_id()).collect();
             let single = owned.len() == 1 && owned[0] == 0;
-            let (store, _shards) = open_sharded_read_model(db_path.as_deref(), &owned, single);
+            let (store, _shards) =
+                open_sharded_read_model(db_path.as_deref(), &owned, single, |_| None);
             build_server(journals, store, topology)
         }
     };
@@ -43753,6 +42990,7 @@ async fn main() {
     // Env-gated (NANOBPMN_RAFT): bring up this node's per-partition Raft groups
     // over the Falcon protocol and form the ones it leads. No-op by default.
     server.spawn_raft_bootstrap();
+    server.start_layout_group(layout_start);
 
     // #933: re-arm the process-local `retryBackOff` wakes a restart dropped.
     // The deadline is journaled on the `JobFailed` event (so replay restores
@@ -43793,7 +43031,7 @@ async fn main() {
     // in every other configuration (single node / RF=1 / quorum mode).
     server.spawn_leader_durable_recovery();
     server.spawn_observer_learner_reconcile();
-    server.spawn_observer_definition_mirror();
+    server.spawn_definition_mirror();
     server.spawn_deployment_log_reconciler();
     server.spawn_distribution_resumer();
     match engine_enforcement::resolve_setting(
@@ -43846,6 +43084,8 @@ async fn main() {
     // weighted placement steers creates toward nodes with headroom. No-op unless
     // NANOBPMN_CREATE_PLACEMENT=balanced with real peers.
     server.spawn_pressure_gossip();
+    // Keeps `/v2/topology` current without waiting for a peer in the request.
+    server.spawn_peer_status_refresh();
 
     // Self-contained single-node distribution: build the embedded web console
     // router (SPA + /console/api/*) before `server` is moved into the generated
@@ -43864,6 +43104,7 @@ async fn main() {
     // Captured for the /debug/raft diagnostic route before `server` is moved into
     // the generated router below.
     let raft_reg_dbg = server.raft_registry().clone();
+    let raft_held_dbg = server.clone();
     // Captured for the /debug/instances diagnostic route (non-terminal instance /
     // job state breakdown per led partition — used to characterize wedged
     // instances that never reach a terminal state after load drains).
@@ -43978,6 +43219,7 @@ async fn main() {
     let mcp_server = server.clone();
     let alias_server = server.clone();
     let engine_enforcement_status = std::sync::Arc::clone(&server.engine_enforcement);
+    let layout_router = layout_group::router(server.layout_group.clone());
     // The console's read-only MCP processes view (issue #1612) reads the same
     // tool catalog the `/mcp/processes` server lists.
     #[cfg(feature = "console")]
@@ -43986,12 +43228,14 @@ async fn main() {
     let mut app =
         nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), RestCaller>(server)
             .merge(cs_router)
+            .merge(layout_router)
             .merge(default_tenant_public_alias_router(alias_server))
             .route(
                 "/debug/raft",
                 axum::routing::get(move || {
                     let reg = raft_reg_dbg.clone();
-                    async move { raft_debug_body(&reg) }
+                    let held = raft_held_dbg.held_lineage_debug();
+                    async move { raft_debug::raft_debug_body(&reg, &held) }
                 }),
             )
             .route(
@@ -45526,39 +44770,35 @@ async fn reap_supervised_projects() {
 /// - With neither set, both are `None`: an in-memory journal and an in-memory
 ///   (`:memory:`) read store (nothing is persisted).
 fn resolve_data_paths() -> (Option<PathBuf>, Option<PathBuf>) {
-    if let Ok(dir) = std::env::var("NANOBPMN_DATA_DIR")
-        && !dir.is_empty()
+    let (journal, db) = data_paths_from_env();
+    // Hold the directory of the journal to the policy of `ensure_data_dir`, so a
+    // mistyped path fails loudly instead of erroring out deeper in (journal open
+    // / read-model export) with a confusing message.
+    if let Some(parent) = journal.as_deref().and_then(Path::parent)
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = ensure_data_dir(parent)
     {
-        let dir = PathBuf::from(dir);
-        if let Err(e) = ensure_data_dir(&dir) {
-            panic!("{e}");
-        }
+        panic!("{e}");
+    }
+    (journal, db)
+}
+
+/// [`resolve_data_paths`] without creating or checking anything.
+fn data_paths_from_env() -> (Option<PathBuf>, Option<PathBuf>) {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    if let Some(dir) = var("NANOBPMN_DATA_DIR").map(PathBuf::from) {
         return (
             Some(dir.join("journal.jsonl")),
             Some(dir.join("read-model.sqlite")),
         );
     }
-
-    match std::env::var("NANOBPMN_JOURNAL") {
-        Ok(path) if !path.is_empty() => {
-            let journal = PathBuf::from(path);
-            // The journal lives in a directory; hold it to the same policy so a
-            // mistyped path fails loudly instead of erroring out deeper in
-            // (journal open / read-model export) with a confusing message.
-            if let Some(parent) = journal.parent()
-                && !parent.as_os_str().is_empty()
-                && let Err(e) = ensure_data_dir(parent)
-            {
-                panic!("{e}");
-            }
-            let db = match std::env::var("NANOBPMN_READ_DB") {
-                Ok(db) if !db.is_empty() => PathBuf::from(db),
-                _ => journal.with_file_name("read-model.sqlite"),
-            };
-            (Some(journal), Some(db))
-        }
-        _ => (None, None),
-    }
+    let Some(journal) = var("NANOBPMN_JOURNAL").map(PathBuf::from) else {
+        return (None, None);
+    };
+    let db = var("NANOBPMN_READ_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| journal.with_file_name("read-model.sqlite"));
+    (Some(journal), Some(db))
 }
 
 /// The per-partition Raft log directory for this node, or `None` when no data
@@ -45685,7 +44925,9 @@ fn record_assigned_promotion_epoch(
         // A readable marker is not proof of durability: an earlier attempt may
         // have renamed it into place and then failed the directory sync. Re-run
         // that sync before reporting success (#3479 review).
-        return sync_marker_parent_dir(marker.and_then(Path::parent));
+        return nano_server_storage::marker_files::sync_marker_parent_dir(
+            marker.and_then(Path::parent),
+        );
     }
     match marker {
         Some(marker) => persist_promotion_formed_epoch(marker, target),
@@ -45697,9 +44939,7 @@ fn record_assigned_promotion_epoch(
 /// temp write + fsync + atomic rename + directory fsync.
 fn persist_promotion_formed_epoch(marker: &Path, epoch: u64) -> std::io::Result<()> {
     use std::io::Write as _;
-    if let Some(parent) = marker.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    nano_server_storage::marker_files::create_members_dir(marker)?;
     let mut tmp_name = marker.as_os_str().to_owned();
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
@@ -45709,7 +44949,7 @@ fn persist_promotion_formed_epoch(marker: &Path, epoch: u64) -> std::io::Result<
         file.sync_all()?;
     }
     std::fs::rename(&tmp, marker)?;
-    sync_marker_parent_dir(marker.parent())
+    nano_server_storage::marker_files::sync_marker_parent_dir(marker.parent())
 }
 
 /// The marker file that records a partition-0 Raft member directory as
@@ -45788,9 +45028,7 @@ fn write_deploy_raft_log_marker_staged(dir: &Path, rename: bool) -> std::io::Res
     if read_deploy_raft_log_marker(dir) == MarkerState::Valid {
         return Ok(());
     }
-    if let Some(parent) = marker.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    nano_server_storage::marker_files::create_members_dir(&marker)?;
     let tmp = deploy_raft_log_marker_tmp(dir);
     {
         let mut file = std::fs::File::create(&tmp)?;
@@ -45801,23 +45039,7 @@ fn write_deploy_raft_log_marker_staged(dir: &Path, rename: bool) -> std::io::Res
         return Ok(());
     }
     std::fs::rename(&tmp, &marker)?;
-    sync_marker_parent_dir(marker.parent())
-}
-
-/// Makes the marker's directory entry durable. On Unix this is a directory
-/// fsync, and a failure propagates (fail closed). Windows cannot flush a
-/// directory handle (`FlushFileBuffers` on one opened read-only returns
-/// `ERROR_ACCESS_DENIED`) and NTFS journals the entry with the file's own
-/// `sync_all`, so there it is a no-op: propagating that error would fence
-/// partition 0 on every Windows boot.
-fn sync_marker_parent_dir(parent: Option<&Path>) -> std::io::Result<()> {
-    #[cfg(unix)]
-    if let Some(parent) = parent {
-        std::fs::File::open(parent)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    let _ = parent;
-    Ok(())
+    nano_server_storage::marker_files::sync_marker_parent_dir(marker.parent())
 }
 
 /// The local partition whose durable journal holds this node's legacy
@@ -45864,97 +45086,6 @@ enum P0Hosting {
     /// subscriptions, timer arming and allocator state must never become
     /// leader. The next boot retries the repair.
     Fenced,
-}
-
-/// Hosts this node's member of `partition` — which it statically owns — from
-/// its unmarked legacy directory (#2241; every partition since #2284, whose
-/// legacy logs predate deployments reaching them through their own log) with outbound replication HELD, compacts its log to a
-/// freshly built snapshot, and only then releases replication. The legacy log
-/// lacks pre-#2229 deployments, so a resyncing replica must reach the owner's
-/// state through that snapshot, never by replaying the log — and a restored
-/// leader would start replaying it to peers the moment its core runs. Fails
-/// closed: if compaction fails the member is retired and NOT returned, so
-/// partition 0 is not hosted on this node this boot (the next boot retries)
-/// rather than replicating a log that rebuilds replicas without deployments.
-async fn host_legacy_partition_owner(
-    node_id: u64,
-    partition: u64,
-    engine: DeepthiHandle,
-    transport: Arc<dyn crate::raft_net::RaftTransport>,
-    dir: PathBuf,
-    deploy_source: Option<(u64, DeepthiHandle)>,
-) -> anyhow::Result<crate::raft::RaftPartition> {
-    let seed_target = engine.clone();
-    let part = crate::raft::RaftPartition::bootstrap_member_held(
-        node_id,
-        partition,
-        engine,
-        transport,
-        Some(dir.clone()),
-    )
-    .await?;
-    // A legacy SIBLING's definitions reached it out of the log (#2284 round
-    // 6): durably they live only in the node's deployment-copy journal —
-    // partition 0's on its owner, else the node's FIRST owned partition's
-    // (round 8, see [`legacy_deploy_source_partition`]) — and this boot no
-    // longer installs them out of the log. Restore them from that locally
-    // recovered state BEFORE the cutover snapshot, so the snapshot (what
-    // every replica resyncs from) never holds retained instances without the
-    // definitions they resolve. Version-guarded: never regresses newer state.
-    if let Some((source_partition, source)) = deploy_source
-        && source_partition != partition
-    {
-        let events = source
-            .with(|journal| deployment_replication_events(journal))
-            .await;
-        if !events.is_empty()
-            && let Err(e) = seed_target
-                .with(move |journal| journal.install_deployment_if_newer(&events))
-                .await
-        {
-            tracing::error!(error = %e, "deployment install refused: partition fenced (#2447)");
-        }
-    }
-    // Stamp the marker BEFORE replication is released (fail closed): once the
-    // member votes or acks, an unmarked dir would be moved aside on a later
-    // non-owner boot, discarding acknowledged entries and its vote.
-    let compacted = match part.compact_to_applied(30_000).await {
-        Ok(index) => {
-            legacy_owner_snapshot_check(index, crate::raft::durable_snapshot_index(&dir), &dir)
-                .and_then(|index| {
-                    write_deploy_raft_log_marker(&dir)
-                        .map(|()| index)
-                        .map_err(|e| {
-                            anyhow::anyhow!("stamping the deploy-through-Raft-log marker: {e}")
-                        })
-                })
-        }
-        Err(e) => Err(anyhow::anyhow!(e)),
-    };
-    match compacted {
-        Ok(index) => {
-            tracing::info!(
-                "raft: compacted partition {partition}'s legacy log through index {index} so \
-                 replicas resync from the owner's snapshot (#2241, #2284)"
-            );
-            if let Err(e) = part.release_outbound().await {
-                tracing::warn!("raft: releasing partition {partition} replication: {e} (#2241)");
-            }
-            Ok(part)
-        }
-        Err(e) => {
-            if let Err(re) = part.retire().await {
-                tracing::error!(
-                    "raft: retiring partition {partition} after a failed compaction: {re}"
-                );
-            }
-            anyhow::bail!(
-                "could not compact partition {partition}'s legacy log ({e}); not hosting it \
-                 this boot so no replica replays it without its pre-upgrade deployments, \
-                 retried on the next boot (#2241, #2284)"
-            )
-        }
-    }
 }
 
 /// Verifies a legacy owner's compaction left a durable snapshot covering
@@ -46330,6 +45461,8 @@ mod provisioning_endpoint_tests;
 #[cfg(test)]
 mod no_direct_engine_apply_guard;
 
+mod await_completion;
+use await_completion::HeldEnds;
 #[cfg(test)]
 mod bare_spawn_caller_guard;
 
@@ -46413,7 +45546,7 @@ async fn apply_publish_targets<F, Fut>(
     message_key: Option<u64>,
     reauthorize_each: bool,
     apply: F,
-) -> (Vec<Event>, Vec<u64>, bool, Option<(u16, String)>)
+) -> (AppliedEvents, Vec<u64>, bool, Option<(u16, String)>)
 where
     F: FnMut(u64, Option<u64>) -> Fut,
     Fut: std::future::Future<Output = RoutedApply>,
@@ -46433,7 +45566,7 @@ where
     // targets correlated nothing delivered nothing, so a later partition's
     // refusal (its caller lacks the matched process's permission) stands.
     let delivered =
-        !out.applied.is_empty() && !(reauthorize_each && !correlation_delivered(&out.events));
+        !out.applied.is_empty() && !(reauthorize_each && !out.events.any(correlation_delivered));
     let partial = out.rejected.is_some() && (delivered || !out.failed.is_empty());
     let rejected = if partial { None } else { out.rejected };
     (
@@ -46449,7 +45582,7 @@ where
 /// duplicate-`messageId` rejection named, and — when the delivery was a
 /// resume of an existing publication — that publication's key.
 struct PublishApply {
-    events: Vec<Event>,
+    events: AppliedEvents,
     applied: Vec<u64>,
     failed: bool,
     /// The existing publication a duplicate `message_id` named: its key and,
@@ -46570,11 +45703,39 @@ async fn continue_if_accepted<F: std::future::Future>(accepted: bool, fut: F) ->
     }
 }
 
+/// The detail of a command whose partition engine actor is gone.
+const PARTITION_ENGINE_UNAVAILABLE: &str = "the partition engine is unavailable; retry the request";
+
+/// The detail of a command its partition engine actor died running.
+const PARTITION_OUTCOME_UNKNOWN: &str = "the partition engine died while applying the command; \
+     its outcome is unknown, so check whether it applied before sending it again";
+
+/// The one HTTP mapping of a direct apply that did not run to an answer
+/// (#4043): the retryable `503` only when the command provably never ran, else
+/// a `500` naming the unknown outcome, since a retry could apply it twice.
+trait AdmittedExt<R> {
+    fn ran_or_unavailable(self) -> Result<R, (u16, String)>;
+}
+
+impl<R> AdmittedExt<R> for Admitted<R> {
+    fn ran_or_unavailable(self) -> Result<R, (u16, String)> {
+        match self {
+            Admitted::Ran(outcome) => Ok(outcome),
+            Admitted::Overloaded => Err((503, OVERLOADED_DETAIL.to_string())),
+            Admitted::Dead => Err((503, PARTITION_ENGINE_UNAVAILABLE.to_string())),
+            Admitted::DiedRunning => Err((500, PARTITION_OUTCOME_UNKNOWN.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod direct_admission_tests;
+
 /// The outcome of [`apply_keyed_targets`] (#2609).
 #[derive(Debug, Default)]
 pub(crate) struct KeyedApply {
     /// The events every applied target produced.
-    pub(crate) events: Vec<Event>,
+    pub(crate) events: AppliedEvents,
     /// The targets that provably applied.
     pub(crate) applied: Vec<u64>,
     /// The targets whose apply FAILED ambiguously (indeterminate: each may
@@ -46584,6 +45745,9 @@ pub(crate) struct KeyedApply {
     /// that target applied nothing. The loop stops at it, so later targets
     /// stay untouched (owed, never indeterminate).
     pub(crate) rejected: Option<(u16, String)>,
+    /// The pending outcomes of those `failed` targets that will still report
+    /// one (#4575).
+    pub(crate) late: Vec<(u64, LateApply)>,
 }
 
 /// The single keyed per-partition apply loop shared by the message publish
@@ -46630,7 +45794,7 @@ where
                     key = key_of(&events);
                 }
                 out.applied.push(target);
-                out.events.extend(events)
+                out.events.push(events)
             }
             RoutedApply::NotHere => {}
             // A 403 (#3454, #4084) is the engine's authorization refusal,
@@ -46643,6 +45807,11 @@ where
             RoutedApply::Failed(status, message) => {
                 out.failed.push(target);
                 tracing::warn!("keyed apply on partition {target} failed ({status}): {message}");
+            }
+            RoutedApply::Unobserved(message, late) => {
+                out.failed.push(target);
+                out.late.push((target, late));
+                tracing::warn!("keyed apply on partition {target} outcome pending: {message}");
             }
         }
     }
@@ -47371,31 +46540,6 @@ fn offset_page<T>(
     (response, items)
 }
 
-/// Group `(errorMessage, processInstanceKey)` pairs by the message's
-/// [`java_string_hash`] — the `errorHashCode` the contract groups on
-/// (`spec/incidents.yaml`), so colliding messages (`"Aa"` / `"BB"`) form one
-/// row whose count agrees with the by-definition drill-down. Instance keys are
-/// deduplicated per hash; the representative message is the lexicographically
-/// smallest, so the row is deterministic. Returns `(hash, message, count)`.
-fn group_incident_errors_by_hash(errors: Vec<(String, u64)>) -> Vec<(i32, String, usize)> {
-    let mut groups: std::collections::BTreeMap<i32, (String, std::collections::BTreeSet<u64>)> =
-        std::collections::BTreeMap::new();
-    for (message, key) in errors {
-        let hash = java_string_hash(&message);
-        let entry = groups
-            .entry(hash)
-            .or_insert_with(|| (message.clone(), std::collections::BTreeSet::new()));
-        if message < entry.0 {
-            entry.0 = message;
-        }
-        entry.1.insert(key);
-    }
-    groups
-        .into_iter()
-        .map(|(hash, (message, keys))| (hash, message, keys.len()))
-        .collect()
-}
-
 /// Split `keys` into slices no longer than the read model's keyed-pushdown
 /// limit, so every batched read keeps its exact `IN` predicate (#3286).
 fn pushdown_key_chunks(keys: &[u64]) -> std::slice::Chunks<'_, u64> {
@@ -47430,8 +46574,6 @@ fn join_active_incident_errors<T>(
 #[cfg(test)]
 mod incident_error_hash_grouping_tests;
 
-/// Java's `String.hashCode` over UTF-16 code units — the `errorHashCode`
-/// Camunda reports for an incident error message (#3206).
 /// The 500 a statistics endpoint answers when the all-owners collection
 /// (#3282) fails closed.
 fn statistics_unavailable(detail: String) -> models::ProblemDetail {
@@ -47442,11 +46584,6 @@ fn statistics_unavailable(detail: String) -> models::ProblemDetail {
 /// (#3282) fails closed, before any batch exists.
 fn batch_selection_unavailable(detail: String) -> models::ProblemDetail {
     problem("Batch selection unavailable", 500, detail)
-}
-
-fn java_string_hash(s: &str) -> i32 {
-    s.encode_utf16()
-        .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c)))
 }
 
 /// Maps a single-instance suspend/resume outcome onto a batch item outcome

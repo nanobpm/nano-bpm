@@ -147,15 +147,17 @@ async fn correlation_authz_waits_for_every_peer() {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_MESSAGE_CORRELATION_AUTHZ, LOCAL_CLUSTER_FEATURES,
     };
-    let topology = || cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 1,
-        replication_factor: 2,
-        observers: Vec::new(),
+    let topology = || {
+        cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+            observers: Vec::new(),
+        })
     };
     let legacy: Vec<&str> = LOCAL_CLUSTER_FEATURES
         .iter()
@@ -209,7 +211,7 @@ async fn a_synchronous_correlation_keeps_every_target_attributed() {
                 seen.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push((target, who));
-                RoutedApply::Applied(Vec::new())
+                RoutedApply::Applied(Default::default())
             }
         }),
     )
@@ -231,7 +233,7 @@ async fn a_correlation_refused_after_an_empty_match_is_a_rejection() {
     let (_, applied, failed, rejected) =
         apply_publish_targets(vec![3, 0], Some(9), true, |t, _| {
             std::future::ready(if t == 3 {
-                RoutedApply::Applied(Vec::new())
+                RoutedApply::Applied(Default::default())
             } else {
                 RoutedApply::Failed(403, "forbidden".into())
             })
@@ -244,7 +246,7 @@ async fn a_correlation_refused_after_an_empty_match_is_a_rejection() {
     // A publication keeps the #2609 rule: partial, never a rejection.
     let (_, _, failed, rejected) = apply_publish_targets(vec![3, 0], Some(9), false, |t, _| {
         std::future::ready(if t == 3 {
-            RoutedApply::Applied(Vec::new())
+            RoutedApply::Applied(Default::default())
         } else {
             RoutedApply::Failed(403, "forbidden".into())
         })
@@ -264,7 +266,7 @@ async fn a_correlation_refused_after_an_empty_match_is_a_rejection() {
     }];
     let (_, _, failed, rejected) = apply_publish_targets(vec![3, 0], Some(9), true, |t, _| {
         std::future::ready(if t == 3 {
-            RoutedApply::Applied(correlated.clone())
+            RoutedApply::Applied(correlated.clone().into())
         } else {
             RoutedApply::Failed(403, "forbidden".into())
         })
@@ -279,13 +281,13 @@ async fn a_correlation_refused_after_an_empty_match_is_a_rejection() {
 /// refused answers the refusal (403), not the 404 of an empty match.
 #[tokio::test]
 async fn a_refused_message_start_after_an_unmatched_hash_partition_is_forbidden() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://127.0.0.1:1".to_string()],
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = (0..2).map(Journal::in_memory_partition).collect();
     let server = build_server_in_memory(journals, topology);
     enforce_with_message_start(&server).await;
@@ -334,7 +336,7 @@ async fn a_correlation_refused_after_a_dispatched_start_is_partial() {
     assert!(!correlation_delivered(&[]));
     let (_, _, failed, rejected) = apply_publish_targets(vec![0, 3], Some(9), true, |t, _| {
         std::future::ready(if t == 0 {
-            RoutedApply::Applied(vec![dispatched_start()])
+            RoutedApply::Applied(vec![dispatched_start()].into())
         } else {
             RoutedApply::Failed(403, "forbidden".into())
         })
@@ -546,15 +548,17 @@ async fn the_subscription_process_id_waits_for_every_peer() {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_SUBSCRIPTION_PROCESS_ID, LOCAL_CLUSTER_FEATURES,
     };
-    let topology = || cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 2,
-        replication_factor: 2,
-        observers: Vec::new(),
+    let topology = || {
+        cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 2,
+            replication_factor: 2,
+            observers: Vec::new(),
+        })
     };
     let correlation_key = (0..64)
         .map(|i| format!("k{i}"))

@@ -12,7 +12,9 @@
 
 use nano_server_net::security::loopback::EXEMPT_NAME;
 use nano_server_net::security::{Principal, PrincipalKind};
-pub use nano_server_storage::caller_scope::{current, ingress, scope, spawn};
+pub use nano_server_storage::caller_scope::{
+    current, forwarded, ingress, ingress_as, scope, spawn,
+};
 use nanobpmn_engine_core::CallerClaims;
 
 tokio::task_local! {

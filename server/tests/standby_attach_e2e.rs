@@ -22,9 +22,12 @@
 non-#[test] helper fns in tests/*.rs"
 )]
 
+#[path = "support/bounded_command.rs"]
+mod bounded_command;
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+mod server_guard;
 #[path = "support/standby_attach.rs"]
 mod standby_attach;
 
@@ -32,12 +35,14 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bounded_command::{COMMAND_BUDGET, run_within};
 use nano_server_storage::{basecopy, basecopy_transfer, seglog};
 use nanobpmn_engine_core::Engine;
+use server_guard::ServerGuard;
 use standby_attach::{LAST_POINT, RECOVERY_POINTS, ZERO_TRANSFER};
 
 const BUDGET: Duration = Duration::from_secs(60);
@@ -69,10 +74,10 @@ impl Drop for Scratch {
 }
 
 struct Source {
-    child: Child,
+    /// `None` once killed.
+    child: Option<ServerGuard>,
     port: u16,
     standby_url: String,
-    reaped: bool,
 }
 
 impl Source {
@@ -98,8 +103,8 @@ impl Source {
                 command.env(k, v);
             }
         }
-        let mut child = command.spawn().expect("spawn source");
-        let stdout = child.stdout.take().unwrap();
+        let mut child = ServerGuard::new(command.spawn().expect("spawn source"));
+        let stdout = child.child_mut().stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let log_path = data.with_extension("log");
         std::thread::spawn(move || {
@@ -137,32 +142,14 @@ impl Source {
             std::thread::sleep(Duration::from_millis(50));
         }
         Self {
-            child,
+            child: Some(child),
             port,
             standby_url: format!("http://{}", standby.unwrap()),
-            reaped: false,
         }
     }
 
     fn kill(&mut self) {
-        if self.reaped {
-            return;
-        }
-        self.reaped = true;
-        #[cfg(unix)]
-        // SAFETY: the child leads its own process group (common::server_command).
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        #[cfg(not(unix))]
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for Source {
-    fn drop(&mut self) {
-        self.kill();
+        self.child = None;
     }
 }
 
@@ -250,13 +237,8 @@ fn standby_command(
     command
 }
 
-fn run(mut command: Command) -> (i32, String, String) {
-    let out = command.output().expect("run standby attach");
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+fn run(command: Command) -> (i32, String, String) {
+    run_within(command, COMMAND_BUDGET)
 }
 
 fn base_position(stdout: &str) -> u64 {
@@ -395,7 +377,7 @@ fn an_interrupted_pull_resumes_without_corruption() {
     };
 
     // 1. Kill the standby mid-copy.
-    let mut child = standby(&source.standby_url, &dest, &slow, &[])
+    let child = standby(&source.standby_url, &dest, &slow, &[])
         .spawn()
         .unwrap();
     let started = Instant::now();
@@ -403,8 +385,7 @@ fn an_interrupted_pull_resumes_without_corruption() {
         assert!(started.elapsed() < BUDGET, "the pull started");
         std::thread::sleep(Duration::from_millis(10));
     }
-    child.kill().unwrap();
-    let _ = child.wait();
+    drop(ServerGuard::new(child));
     assert!(matches!(
         basecopy::startup_check(&dest, None),
         Err(basecopy::BaseCopyError::Incomplete)
@@ -999,7 +980,7 @@ fn follows_under_load(tag: &str, env: &[(&str, &str)]) {
 
     // Follow while the source keeps taking load, then kill the follower
     // mid-stream and load more while it is down.
-    let mut follower = follow(&source.standby_url, &dest, &[], env)
+    let follower = follow(&source.standby_url, &dest, &[], env)
         .spawn()
         .unwrap();
     for _ in 0..4 {
@@ -1007,8 +988,7 @@ fn follows_under_load(tag: &str, env: &[(&str, &str)]) {
         load_variables(source.port, 3);
     }
     std::thread::sleep(Duration::from_millis(300));
-    follower.kill().unwrap();
-    let _ = follower.wait();
+    drop(ServerGuard::new(follower));
     load(source.port, 10, 6);
 
     if env.iter().any(|(k, _)| *k == "NANOBPMN_VAR_SPILL") {
@@ -1141,8 +1121,10 @@ fn a_standby_behind_the_hold_budget_is_told_to_recopy() {
     // The active segment counts against the hold, so the budget is several
     // segments: with less than one, a snapshot tick during the copy could
     // release the hold and refuse the attach. The load below still passes it.
+    let hold_budget: u64 = 32 * 1024;
+    let budget_env = hold_budget.to_string();
     let env = [
-        ("NANOBPMN_STANDBY_HOLD_BYTES", "32768"),
+        ("NANOBPMN_STANDBY_HOLD_BYTES", budget_env.as_str()),
         ("NANOBPMN_JOURNAL_SEGMENT_BYTES", "8192"),
         ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "200"),
     ];
@@ -1157,9 +1139,10 @@ fn a_standby_behind_the_hold_budget_is_told_to_recopy() {
         load(source.port, 20, 10);
     }
     // The hold is released and compaction moves on: the journal shrinks
-    // back well below what the standby would have pinned.
+    // back below what the standby would have pinned.
+    // The source is idle from here on, so the journal cannot grow again.
     let started = Instant::now();
-    while journal_bytes(&data) > 64 * 1024 {
+    while journal_bytes(&data) > hold_budget {
         assert!(
             started.elapsed() < BUDGET,
             "the source's journal stayed at {} bytes",
@@ -1192,6 +1175,189 @@ fn a_standby_behind_the_hold_budget_is_told_to_recopy() {
         &[],
     ));
     assert_eq!(code, 0, "follow after a fresh copy: {stderr}");
+}
+
+/// A source with an idle 32 KiB hold budget whose exporter is blocked: the
+/// returned connection holds the read model's write lock (#4777).
+fn source_past_the_budget(scratch: &Scratch, wait_ms: &str) -> (Source, rusqlite::Connection) {
+    let data = scratch.0.join("source");
+    std::fs::create_dir_all(&data).unwrap();
+    let env = [
+        ("NANOBPMN_STANDBY_HOLD_BYTES", "32768"),
+        ("NANOBPMN_JOURNAL_SEGMENT_BYTES", "8192"),
+        ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "200"),
+        ("NANOBPMN_DEBUG_STANDBY_BUDGET_WAIT_MS", wait_ms),
+    ];
+    let source = Source::boot(&data, &scratch.0.join("outbox"), &env);
+    let blocker = rusqlite::Connection::open(data.join("read-model.sqlite")).unwrap();
+    blocker.busy_timeout(BUDGET).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = Instant::now();
+    while journal_bytes(&data) <= 2 * 32768 {
+        assert!(started.elapsed() < BUDGET, "the journal never grew");
+        load(source.port, 20, 1);
+    }
+    (source, blocker)
+}
+
+/// #4777: an attach while the source's exporter is further behind than the
+/// hold budget waits for it, and then hands out a copy that can be followed.
+#[test]
+fn an_attach_waits_for_an_exporter_behind_the_hold_budget() {
+    let scratch = Scratch::new("budget-wait");
+    let (source, blocker) = source_past_the_budget(&scratch, "60000");
+    let dest = scratch.0.join("standby");
+    let attach = standby(&source.standby_url, &dest, &[], &[]);
+    let attach = std::thread::spawn(move || run(attach));
+    let log = scratch.0.join("source.log");
+    let started = Instant::now();
+    while !std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("waiting for the read model before the base copy")
+    {
+        assert!(!attach.is_finished(), "{:?}", attach.join());
+        assert!(started.elapsed() < BUDGET, "the attach never waited");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    blocker.execute_batch("ROLLBACK").unwrap();
+    let (code, _, stderr) = attach.join().unwrap();
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    let caught_up = ["--until-caught-up"];
+    let (code, _, stderr) = run(follow(&source.standby_url, &dest, &caught_up, &[]));
+    assert_eq!(code, 0, "follow after the attach: {stderr}");
+}
+
+/// #4777: when the exporter does not catch up in time, the attach is refused
+/// with the reason and what to do, no copy is taken, and a later one works.
+#[test]
+fn an_attach_past_the_hold_budget_is_refused() {
+    let scratch = Scratch::new("budget-refusal");
+    let (source, blocker) = source_past_the_budget(&scratch, "1000");
+    let dest = scratch.0.join("standby");
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 1, "refused: {stderr}");
+    for part in [
+        "events behind its journal",
+        "past the hold budget of 32768 bytes",
+        "Attach again once the read model has caught up",
+    ] {
+        assert!(stderr.contains(part), "{part:?} in {stderr}");
+    }
+    assert!(!scratch.0.join("outbox").exists(), "no copy was taken");
+
+    blocker.execute_batch("ROLLBACK").unwrap();
+    // The attach waits only 1 s here, so let the exporter catch up first.
+    let started = Instant::now();
+    while journal_bytes(&scratch.0.join("source")) > 32768 {
+        assert!(started.elapsed() < BUDGET, "the exporter never caught up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "attach once caught up: {stderr}");
+    let caught_up = ["--until-caught-up"];
+    let (code, _, stderr) = run(follow(&source.standby_url, &dest, &caught_up, &[]));
+    assert_eq!(code, 0, "follow after the attach: {stderr}");
+}
+
+/// #4777: a copy that the source's writes outgrow while it is taken is not
+/// handed out. Without snapshots nothing compacts, so only the attach itself
+/// can notice. After a snapshot the next attach takes a copy to follow.
+#[test]
+fn a_copy_outgrown_while_it_is_taken_is_refused() {
+    let scratch = Scratch::new("budget-outgrown");
+    let data = scratch.0.join("source");
+    std::fs::create_dir_all(&data).unwrap();
+    let outbox = scratch.0.join("outbox");
+    let hold = scratch.0.join("hold");
+    let budget = ("NANOBPMN_STANDBY_HOLD_BYTES", "32768");
+    let env = [
+        budget,
+        ("NANOBPMN_DEBUG_BASE_COPY_HOLD", hold.to_str().unwrap()),
+    ];
+    let source = Source::boot(&data, &outbox, &env);
+    load(source.port, 5, 2);
+    let dest = scratch.0.join("standby");
+    let attach = standby(&source.standby_url, &dest, &[], &[]);
+    let attach = std::thread::spawn(move || run(attach));
+    let started = Instant::now();
+    while !hold.exists() {
+        assert!(!attach.is_finished(), "{:?}", attach.join());
+        assert!(started.elapsed() < BUDGET, "the copy never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started = Instant::now();
+    while journal_bytes(&data) <= 3 * 32768 {
+        assert!(started.elapsed() < BUDGET, "the journal never grew");
+        load(source.port, 20, 1);
+    }
+    std::fs::remove_file(&hold).expect("the copy was still held");
+    let (code, _, stderr) = attach.join().unwrap();
+    assert_eq!(code, 1, "refused: {stderr}");
+    for part in [
+        "while the base copy was taken",
+        "past the hold budget of 32768 bytes",
+        "Attach again at a quieter time",
+    ] {
+        assert!(stderr.contains(part), "{part:?} in {stderr}");
+    }
+    drop(source);
+
+    let env = [budget, ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "200")];
+    let source = Source::boot(&data, &outbox, &env);
+    let started = Instant::now();
+    while journal_bytes(&data) > 32768 {
+        assert!(started.elapsed() < BUDGET, "the journal never shrank");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "attach after a snapshot: {stderr}");
+    let caught_up = ["--until-caught-up"];
+    let (code, _, stderr) = run(follow(&source.standby_url, &dest, &caught_up, &[]));
+    assert_eq!(code, 0, "follow after the attach: {stderr}");
+}
+
+/// #4777: once a standby followed past its copy's start, the source may have
+/// compacted what follows it. A new attach takes a new copy it can follow.
+#[test]
+fn an_attach_after_a_followed_copy_can_be_followed() {
+    let scratch = Scratch::new("followed-copy");
+    let data = scratch.0.join("source");
+    std::fs::create_dir_all(&data).unwrap();
+    let env = [
+        ("NANOBPMN_JOURNAL_SEGMENT_BYTES", "8192"),
+        ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "200"),
+    ];
+    let source = Source::boot(&data, &scratch.0.join("outbox"), &env);
+    load(source.port, 10, 5);
+    let caught_up = ["--until-caught-up"];
+    let first = scratch.0.join("standby");
+    let (code, stdout, stderr) = run(standby(&source.standby_url, &first, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    let start = base_position(&stdout);
+    load(source.port, 40, 20);
+    let (code, _, stderr) = run(follow(&source.standby_url, &first, &caught_up, &[]));
+    assert_eq!(code, 0, "first follow: {stderr}");
+    // Compacted past the first copy: a snapshot sealed the journal after its
+    // start, and no sealed segment from before it is left.
+    let kept = || {
+        std::fs::read_dir(&data).unwrap().flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.strip_prefix("journal.seg.")
+                .and_then(|n| n.strip_suffix(".jsonl"))
+                .is_some_and(|n| n.parse::<u64>().unwrap() <= start)
+        })
+    };
+    let started = Instant::now();
+    while basecopy::latest_snapshot_covered(&data).unwrap() <= start || kept() {
+        assert!(started.elapsed() < BUDGET, "never compacted past the copy");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let again = scratch.0.join("standby-again");
+    let (code, _, stderr) = run(standby(&source.standby_url, &again, &[], &[]));
+    assert_eq!(code, 0, "second attach: {stderr}");
+    let (code, _, stderr) = run(follow(&source.standby_url, &again, &caught_up, &[]));
+    assert_eq!(code, 0, "follow after the second attach: {stderr}");
 }
 
 /// #4455 review: a node and a follower never write one journal together.
@@ -1610,15 +1776,14 @@ fn a_following_standby_holds_the_source_documents_under_load() {
     let dest = scratch.0.join("standby");
     let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
     assert_eq!(code, 0, "standby attach: {stderr}");
-    let mut follower = follow(&source.standby_url, &dest, &[], &[])
+    let follower = follow(&source.standby_url, &dest, &[], &[])
         .spawn()
         .unwrap();
     std::thread::sleep(Duration::from_secs(1));
     // Larger than one response of the document route.
     upload(port, "large", &"large ".repeat(1_500_000));
     std::thread::sleep(Duration::from_millis(500));
-    follower.kill().unwrap();
-    let _ = follower.wait();
+    drop(ServerGuard::new(follower));
     std::thread::sleep(Duration::from_millis(500));
     stop.store(true, Ordering::SeqCst);
     let rounds = writer.join().unwrap();

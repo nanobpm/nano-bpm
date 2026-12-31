@@ -5,13 +5,19 @@
 # which froze nanobpm.io for days). Do not copy these steps elsewhere: call
 # this action.
 name: Build nanobpm.io site
-description: Build website/_site exactly as the Pages deploy does.
+description: Build website/_site as the Pages deploy does.
 inputs:
   cache-scope:
     description: >-
       Cache policy (#2286), forwarded to every cache-bearing nested action.
       'ci' (default) uses the shared CI caches; any other value starts cold.
     default: 'ci'
+  nano-coder-docs-offline:
+    description: >-
+      'true' skips the live fetch of nano-coder's latest release docs (and so
+      omits /nano-coder/docs/). For the required PR gate, which a network
+      failure must not block (#5021); the deploy keeps the default.
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -55,6 +61,8 @@ runs:
       # never deploys silently.
       # No token: the fetch uses no REST API (#3035).
       shell: bash
+      env:
+        NANO_CODER_DOCS_OFFLINE: ${{ inputs.nano-coder-docs-offline == 'true' && '1' || '' }}
       run: node website/build.mjs
     - name: Mirror the blessed install script (nano-workforce/install.sh, pinned)
       # Serves https://nanobpm.io/install.sh as the pinned, checksum-verified

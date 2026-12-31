@@ -24,7 +24,7 @@ nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
 # LEADER's core down too. The feature downgrades that panic to a handled
 # re-sync, so recovering one partition can never cascade into another's death.
 openraft = { version = "0.9.24", features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "io-util", "fs"] }
 # WebSocket *client* for the intra-cluster peer uplink (`peer.rs`): a node speaks
@@ -39,13 +39,14 @@ anyhow = "1.0.102"
 flate2 = "1.1.9"
 base64 = "0.22.1"
 
-# Windows file identity (#4059): volume serial + file index read from open
-# handles via `GetFileInformationByHandle`, never a size/mtime fallback.
-[target.'cfg(windows)'.dependencies]
+# Windows open flags used by the snapshot tests (#4059). The production
+# directory flush and file identity are in `nano-server-storage::durable_fs`.
+[target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 proptest = "1"
+tempfile = "3"
 # Server side of the `wss://` mutual-TLS peer-link test (issue #2302).
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 # The #1405 fail-closed apply tests corrupt a replica's cold-spill row directly
@@ -55,6 +56,11 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 # so the snapshot-streaming test (#1337) and the #1405 fail-closed apply tests can force the cold tier
 # deterministically instead of driving real RAM pressure.
 nano-server-storage = { path = "../nano-server-storage", features = ["test-hooks"] }
+
+# Per-thread allocation counters for the async-worker stall tests (#4789); the
+# server binary uses the same crate.
+[target.'cfg(not(target_env = "msvc"))'.dev-dependencies]
+tikv-jemalloc-ctl = { version = "0.6", features = ["use_std", "stats"] }
 
 [lints.rust]
 # Project policy: warnings are banned. `cargo build`/`check` fail on any rustc

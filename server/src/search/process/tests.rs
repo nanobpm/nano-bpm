@@ -70,7 +70,10 @@ async fn seeded() -> ServerImpl {
         });
         match k % 5 {
             0 => events.push(Event::ProcessInstanceCompleted { instance_key: k }),
-            1 => events.push(Event::ProcessInstanceTerminated { instance_key: k }),
+            1 => events.push(Event::ProcessInstanceTerminated {
+                instance_key: k,
+                terminated_at: 0,
+            }),
             2 => events.push(Event::ProcessInstanceSuspended {
                 instance_key: k,
                 at: 1_700_000_900_000,
@@ -846,4 +849,74 @@ async fn key_sorted_pages_issue_legacy_key_cursors() {
             assert!(nanobpmn_search::query::decode_cursor(&c).is_some());
         }
     }
+}
+
+/// #4182: `processDefinitionKey` with a `state` costs its matches, not the
+/// version's other instances, on the predicates the REST request compiles to.
+#[tokio::test]
+async fn definition_and_state_searches_do_not_scale_with_other_states() {
+    // Three instances in `state` of one version, among `others` of it in
+    // `other` and `others` of another version in `state`.
+    fn store(state: &str, other: &str, others: u64) -> ServerImpl {
+        let server = ServerImpl::default();
+        let mut events = Vec::new();
+        for k in 1..=2 * others + 3 {
+            events.push(Event::ProcessInstanceCreated {
+                instance_key: k,
+                process_id: "p".to_string(),
+                variables: std::collections::BTreeMap::new(),
+                created_at: k,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: if k > others && k <= 2 * others {
+                    102
+                } else {
+                    101
+                },
+                version: 1,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+            });
+            let state = if k > others { state } else { other };
+            match state {
+                "COMPLETED" => events.push(Event::ProcessInstanceCompleted { instance_key: k }),
+                "TERMINATED" => events.push(Event::ProcessInstanceTerminated {
+                    instance_key: k,
+                    terminated_at: 0,
+                }),
+                "SUSPENDED" => events.push(Event::ProcessInstanceSuspended {
+                    instance_key: k,
+                    at: 1,
+                }),
+                _ => {}
+            }
+        }
+        let refs: Vec<&Event> = events.iter().collect();
+        server.store.shards()[0].1.export(&refs).unwrap();
+        server
+    }
+    let states = ["ACTIVE", "SUSPENDED", "COMPLETED", "TERMINATED"];
+    let mut grows = Vec::new();
+    for state in states {
+        for other in states.into_iter().filter(|o| *o != state) {
+            let small = store(state, other, 300);
+            let large = store(state, other, 1_200);
+            let q: models::ProcessInstanceSearchQuery = serde_json::from_value(serde_json::json!({
+                "filter": {"processDefinitionKey": "101", "state": state},
+                "page": {"limit": 50}
+            }))
+            .unwrap();
+            let mut steps = Vec::new();
+            for server in [&small, &large] {
+                let recorder = super::super::hold::WaitRecorder::new("searchProcessInstances");
+                let r = super::super::recorded(&recorder, instances(server, q.clone())).await;
+                assert_eq!(r.items.len(), 3, "{state} among {other}");
+                steps.push(recorder.stats().unwrap().vm_steps);
+            }
+            if steps[1] > steps[0] + steps[0] / 10 {
+                grows.push(format!("{state} among {other}: {steps:?}"));
+            }
+        }
+    }
+    assert!(grows.is_empty(), "{grows:#?}");
 }

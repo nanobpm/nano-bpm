@@ -72,6 +72,21 @@ pub(crate) mod interleave {
     }
 }
 
+/// A wait-state row with what resolves its root instance.
+type WaitSortRow<'a> = (WaitState, &'a dyn Fn(u64) -> u64);
+
+/// The one declaration of each `searchElementInstanceWaitStates` sort field.
+fn wait_state_sort_field<'a>(field: &str) -> query::SortField<WaitSortRow<'a>> {
+    match field {
+        "processInstanceKey" => query::SortField::Num(|(ws, _)| ws.process_instance_key as i128),
+        "rootProcessInstanceKey" => {
+            query::SortField::Num(|(ws, root)| root(ws.process_instance_key) as i128)
+        }
+        "elementId" => query::SortField::Text(|(ws, _)| ws.element_id.clone()),
+        _ => query::SortField::Num(|(ws, _)| ws.element_instance_key as i128),
+    }
+}
+
 /// The wait-state sources `wants` selects.
 fn wait_kinds(wants: &dyn Fn(models::WaitStateTypeEnum) -> bool) -> readstore::OpenWaitKinds {
     use models::WaitStateTypeEnum as T;
@@ -489,7 +504,12 @@ impl ServerImpl {
                 query::page_response::<(u64, u64)>(0, None, None)
             } else {
                 page_or_400!(
-                    super::message_subscriptions::empty_page::<(u64, u64)>(page_request, &sort, ""),
+                    super::message_subscriptions::empty_page::<(u64, u64), _>(
+                        page_request,
+                        &sort,
+                        "",
+                        wait_state_sort_field
+                    ),
                     Resp
                 )
             };
@@ -802,36 +822,31 @@ impl ServerImpl {
             }
         }
         scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
-        let mut matched: Vec<WaitState> = states.into_iter().filter(|ws| matches(ws)).collect();
+        let matched: Vec<WaitState> = states.into_iter().filter(|ws| matches(ws)).collect();
 
         // Sort by the requested fields (the shared search sort); the element
         // instance key tiebreaks, so the default (no sort) order is unchanged
         // and cursor pagination stays stable.
         let sort = wait_state_sort(body);
-        let sort_val = |ws: &WaitState, field: &str| match field {
-            "processInstanceKey" => query::SortVal::Num(ws.process_instance_key as i128),
-            "rootProcessInstanceKey" => {
-                query::SortVal::Num(roots.root_process_instance_key(ws.process_instance_key) as i128)
-            }
-            "elementId" => query::SortVal::Str(ws.element_id.clone()),
-            "elementInstanceKey" => query::SortVal::Num(ws.element_instance_key as i128),
-            _ => query::SortVal::Num(ws.element_instance_key as i128),
-        };
-        query::sort_items(&mut matched, &sort, sort_val, |ws| {
-            (ws.element_instance_key, ws.source_key)
-        });
-        let sorted: Vec<((u64, u64), WaitState)> = matched
+        let root = |key| roots.root_process_instance_key(key);
+        let mut sorted: Vec<((u64, u64), WaitSortRow<'_>)> = matched
             .into_iter()
-            .map(|ws| ((ws.element_instance_key, ws.source_key), ws))
+            .map(|ws| ((ws.element_instance_key, ws.source_key), (ws, &root as _)))
             .collect();
+        query::sort_items(
+            &mut sorted,
+            &sort,
+            |(_, row), field| wait_state_sort_field(field).value(row),
+            |(key, _)| *key,
+        );
         let page = page_or_400!(
-            query::paginate_pinned(sorted, page_request, &sort, "", sort_val),
+            query::paginate_pinned(sorted, page_request, &sort, "", wait_state_sort_field),
             Resp
         );
         #[cfg(test)]
         interleave::reach(interleave::Point::Projection);
         let items: Vec<models::ElementInstanceWaitStateResult> =
-            page.items.into_iter().map(project).collect();
+            page.items.into_iter().map(|(ws, _)| project(ws)).collect();
 
         Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(
             models::ElementInstanceWaitStateQueryResult::new(page.response, items),
@@ -1292,7 +1307,11 @@ pub(crate) fn agent_layer_plan(
         sort,
         limit,
         cursor,
-        pinned: nanobpmn_search::query::pinned_values(page, &sorts),
+        pinned: nanobpmn_search::query::pinned_values(
+            page,
+            &sorts,
+            nanobpmn_search::agent::agent_instance_sort_field,
+        ),
         sort_keys: sorts,
         element_keys,
     })

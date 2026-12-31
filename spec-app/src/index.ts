@@ -10,6 +10,7 @@ export * from "./manifest-completion.ts";
 export * from "./validate.ts";
 export * from "./form-data-binding.ts";
 export * from "./data-query.ts";
+export * from "./api-binding.ts";
 export * from "./page-nodes.ts";
 export * from "./page-presentation.ts";
 // Re-export the full generated type module (AppManifest + every sub-interface:

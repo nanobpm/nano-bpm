@@ -221,8 +221,20 @@ fn assert_forwarded_operator_exemption(server: &ServerImpl, holding: bool) {
     }))
     .expect("a cancel frame");
     let alice = CallerClaims::user("alice");
-    let client = encode_forwarded_frame(&cancel, Some(&alice), false).expect("encodes");
-    let operator = encode_forwarded_frame(&cancel, None, true).expect("encodes");
+    let client = encode_forwarded_frame(&cancel, Some(&alice), false, false).expect("encodes");
+    let operator = encode_forwarded_frame(&cancel, None, true, false).expect("encodes");
+    let encode = |internal, continuation| {
+        nano_falcon_protocol::encode_forwarded_work(
+            &cancel,
+            Some(&alice),
+            false,
+            internal,
+            continuation,
+        )
+        .expect("encodes")
+    };
+    let origin_only = encode(true, false);
+    let continuation = encode(true, true);
     let admits =
         |channel, text: &str| crate::falcon::strict_admits_on(server, channel, text, &cancel);
     assert_eq!(
@@ -238,6 +250,20 @@ fn assert_forwarded_operator_exemption(server: &ServerImpl, holding: bool) {
         admits(Channel::Client, &operator),
         !holding,
         "client cannot claim operator"
+    );
+    assert_eq!(
+        admits(Channel::Cluster, &origin_only),
+        !holding,
+        "`internalOrigin` alone only stops shedding (R9356)"
+    );
+    assert!(
+        admits(Channel::Cluster, &continuation),
+        "accepted continuation (#4575)"
+    );
+    assert_eq!(
+        admits(Channel::Client, &continuation),
+        !holding,
+        "client cannot claim internal work"
     );
 }
 
@@ -408,7 +434,7 @@ async fn the_guarded_policy_waits_for_every_peer() {
         FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD, LOCAL_CLUSTER_FEATURES,
     };
     use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -417,7 +443,7 @@ async fn the_guarded_policy_waits_for_every_peer() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let legacy: Vec<&str> = LOCAL_CLUSTER_FEATURES
         .iter()
         .copied()
@@ -492,7 +518,7 @@ async fn the_caller_retention_fence_holds_inbound_and_outbound_for_observers_too
         FEATURE_AUTHZ_CALLER_RETENTION as RETENTION, LOCAL_CLUSTER_FEATURES,
     };
     const OBSERVER: u32 = 3;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -503,7 +529,7 @@ async fn the_caller_retention_fence_holds_inbound_and_outbound_for_observers_too
         num_partitions: 1,
         replication_factor: 3,
         observers: vec![OBSERVER],
-    };
+    });
     let legacy: Vec<&str> = LOCAL_CLUSTER_FEATURES
         .iter()
         .copied()

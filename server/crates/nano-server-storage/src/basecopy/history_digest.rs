@@ -26,6 +26,7 @@ use nanobpmn_read_model::digest::{
     self as rm_digest, DigestPlan, HISTORY_DIGEST_RULES, HistoryComparison, HistoryDigest,
     NotCompared, SchemaInfo, TableDigest,
 };
+use nanobpmn_read_model::history::{HistoryError, copy as split_copy};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,18 @@ pub struct CopyTableDigest {
     pub rows: u64,
     /// Lower-case hex of the 128-bit table digest.
     pub digest: String,
+}
+
+/// The tables of `d` in the form the two nodes exchange.
+pub fn table_digests(d: &HistoryDigest) -> Vec<CopyTableDigest> {
+    d.tables
+        .iter()
+        .map(|t| CopyTableDigest {
+            table: t.table.clone(),
+            rows: t.rows,
+            digest: format!("{:032x}", t.digest),
+        })
+        .collect()
 }
 
 /// The full read-model digest of a base copy, at its position.
@@ -67,15 +80,7 @@ impl CopyDigest {
             schema_version: schema.version,
             digest_rules: schema.digest_rules,
             schema: schema.tables.clone(),
-            tables: d
-                .tables
-                .iter()
-                .map(|t| CopyTableDigest {
-                    table: t.table.clone(),
-                    rows: t.rows,
-                    digest: format!("{:032x}", t.digest),
-                })
-                .collect(),
+            tables: table_digests(d),
         }
     }
 
@@ -96,68 +101,72 @@ impl CopyDigest {
     }
 
     fn history_digest(&self) -> Result<HistoryDigest, String> {
-        let tables = self
-            .tables
-            .iter()
-            .filter(|t| !rm_digest::is_bookkeeping_table(&t.table))
-            .map(|t| {
-                u128::from_str_radix(&t.digest, 16)
-                    .map(|digest| TableDigest {
-                        table: t.table.clone(),
-                        rows: t.rows,
-                        digest,
-                    })
-                    .map_err(|e| format!("table {} digest {:?}: {e}", t.table, t.digest))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(HistoryDigest {
-            exported_position: self.exported_position,
-            tables,
-            not_compared: BTreeSet::new(),
-        })
+        parse_tables(self.exported_position, &self.tables)
     }
+}
+
+/// The digest at `exported_position` that [`table_digests`] wrote down.
+fn parse_tables(
+    exported_position: i64,
+    tables: &[CopyTableDigest],
+) -> Result<HistoryDigest, String> {
+    let tables = tables
+        .iter()
+        .filter(|t| !rm_digest::is_bookkeeping_table(&t.table))
+        .map(|t| {
+            u128::from_str_radix(&t.digest, 16)
+                .map(|digest| TableDigest {
+                    table: t.table.clone(),
+                    rows: t.rows,
+                    digest,
+                })
+                .map_err(|e| format!("table {} digest {:?}: {e}", t.table, t.digest))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(HistoryDigest {
+        exported_position,
+        tables,
+        not_compared: BTreeSet::new(),
+    })
+}
+
+/// The tables in which `theirs`, taken at the same position, differs from
+/// `ours`.
+pub fn differing_tables(
+    ours: &HistoryDigest,
+    theirs: &[CopyTableDigest],
+) -> Result<Vec<String>, String> {
+    let theirs = parse_tables(ours.exported_position, theirs)?;
+    Ok(match ours.compare(&theirs) {
+        HistoryComparison::FullMatch | HistoryComparison::PartialMatch { .. } => Vec::new(),
+        HistoryComparison::Mismatch { tables, .. } => tables,
+    })
 }
 
 /// The full digest of the read model on `conn`, inside the read transaction
 /// the caller holds (the base copy's pinned snapshot).
 ///
-/// The scan holds every source store pinned, so `over_budget` is polled every
-/// [`BUDGET_CHECK_STEPS`] SQLite VM steps of each scanning statement: once it reports
+/// The scan holds every source store pinned, so `over_budget` is polled as it
+/// runs ([`rm_digest::interruptible`]): once it reports
 /// an error (a pinned WAL past the budget), the scan is interrupted and that
 /// error returned, so the pins are released before the WALs grow further.
+///
+/// `segments` are the pinned history files of a store with the split (ADR
+/// 0075); their rows count as if the hot store held them.
 pub(crate) fn digest_pinned(
     conn: &mut Connection,
+    segments: &mut BTreeMap<u64, &mut Connection>,
     over_budget: impl Fn() -> Option<String> + Send + 'static,
 ) -> Result<CopyDigest, String> {
-    let tripped = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
-    let flag = std::sync::Arc::clone(&tripped);
-    conn.progress_handler(
-        BUDGET_CHECK_STEPS,
-        Some(move || match over_budget() {
-            Some(e) => {
-                *flag.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
-                true
-            }
-            None => false,
-        }),
-    )
-    .map_err(|e| e.to_string())?;
-    let result = (|| {
+    let ids: Vec<u64> = segments.keys().copied().collect();
+    let mut files: Vec<&mut Connection> = segments.values_mut().map(|c| &mut **c).collect();
+    rm_digest::interruptible_all(conn, &mut files, over_budget, |conn, files| {
         let schema = rm_digest::schema_info(conn)?;
-        let d = rm_digest::digest_in_snapshot(conn, &DigestPlan::full(&schema))?;
-        Ok::<_, rusqlite::Error>(CopyDigest::from_parts(&schema, &d))
-    })();
-    let cleared = conn.progress_handler(0, None::<fn() -> bool>);
-    let budget_error = tripped.lock().unwrap_or_else(|p| p.into_inner()).take();
-    if let Some(e) = budget_error {
-        return Err(e);
-    }
-    cleared.map_err(|e| e.to_string())?;
-    result.map_err(|e| e.to_string())
+        let segments = ids.iter().copied().zip(files.iter().copied()).collect();
+        let d = split_copy::digest_in_snapshot(conn, &segments, &DigestPlan::full(&schema))?;
+        Ok::<_, HistoryError>(CopyDigest::from_parts(&schema, &d))
+    })
 }
-
-/// How many SQLite VM steps [`digest_pinned`] runs between WAL-budget checks.
-pub(crate) const BUDGET_CHECK_STEPS: std::os::raw::c_int = 1_000;
 
 /// Recomputes the full digest of the copied read model at `db` and compares
 /// it with `recorded`: the hashing rules, the schema, the position and every
@@ -181,7 +190,8 @@ pub(crate) fn check_copy(db: &Path, recorded: &CopyDigest) -> Result<(), String>
             schema.version, expected.version
         ));
     }
-    let ours = rm_digest::digest(&conn, &DigestPlan::full(&schema)).map_err(|e| e.to_string())?;
+    let ours =
+        split_copy::digest_files(db, &DigestPlan::full(&schema)).map_err(|e| e.to_string())?;
     if ours.exported_position != recorded.exported_position {
         return Err(format!(
             "the copied read model is at {}, the source digested it at {}",

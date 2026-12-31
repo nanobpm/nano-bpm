@@ -62,6 +62,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use nano_server_storage::digest::{ChainDigest, EntryDigest, entry_digest_of};
+use nano_server_storage::durable_fs::{FileIdentity, ensure_path_names_handle};
 use nanobpmn_engine_core::{Command, Event};
 use openraft::error::{ClientWriteError, RaftError};
 use openraft::storage::{
@@ -100,12 +101,16 @@ mod batcher;
 mod caller_gate;
 mod capability_activation;
 mod command;
+mod debug_stall;
 mod digest_ledger;
+mod event_disposal;
 mod halt;
+mod inbound;
 mod install;
 mod mem_log;
 mod orphan;
 mod partition;
+mod read_index;
 mod registry;
 mod snapshot_files;
 mod state_machine;
@@ -118,14 +123,18 @@ pub use capability_activation::{
     is_latchable,
 };
 pub use command::*;
+pub use debug_stall::{DEBUG_CORE_RELEASED_LINE, DEBUG_CORE_STALLED_LINE, DEBUG_STALL_CORE_ENV};
 pub use digest_ledger::*;
+pub use event_disposal::free_off_worker;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use halt::InstallBarrier;
 pub use halt::{DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV};
+pub use inbound::MAX_OUTSTANDING_INBOUND_RPCS;
 pub use install::*;
 pub use mem_log::*;
 use orphan::*;
 pub use partition::*;
+pub use read_index::MAX_OUTSTANDING_READ_INDEX_CHECKS;
 pub use registry::*;
 pub use snapshot_files::*;
 pub use state_machine::*;

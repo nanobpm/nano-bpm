@@ -17,6 +17,8 @@ nanobpmn-engine-core = { path = "../engine-core", features = ["serde"] }
 # inputs/outputs and user-task group/user lists are stored as JSON strings and
 # reserialised on read, byte-for-byte as the server did before extraction.
 serde_json = { version = "1.0.157", features = ["raw_value"] }
+# What partitions send each other about remote correlations (ADR 0075).
+serde = { version = "1", features = ["derive"] }
 # The SQL driver. It is the shared query surface both backends speak and is used
 # unconditionally by `src/store.rs`, so it is a NON-optional hard dependency of
 # every build (unlike the backend-specific deps); only *how it is backed* differs
@@ -53,6 +55,10 @@ sqlite-wasm-rs = { version = "0.6", optional = true, features = ["wasm-bindgen"]
 # (and the host type-check of `--features wasm`) never sees it.
 js-sys = "0.3"
 
+# The directory barrier (`dir_sync`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 # Build-time only. `build.rs` uses `cc` to compile the trimmed, core-SQL-only
 # `libwsqlite3.a` for the `wasm` backend (see the size follow-up in `build.rs`).
 # It is a host build-dependency compiled unconditionally, but only *invoked* for
@@ -67,7 +73,8 @@ default = ["native"]
 # Real C SQLite via rusqlite's `bundled` build — byte-for-byte the server's
 # current backend. This is the ONLY path the `server` crate consumes. `rusqlite`
 # itself is a non-optional dep (above); this feature only turns on `bundled`.
-native = ["rusqlite/bundled"]
+# `functions` backs the row hash the history tracker's triggers call (#4542).
+native = ["rusqlite/bundled", "rusqlite/functions"]
 # In-memory SQLite for wasm32 via `sqlite-wasm-rs` (MemoryVFS). Declared here as a
 # fixed contract; the backend body is a compiling stub (`src/backend/wasm.rs`) a
 # sibling task fills in. `rusqlite` stays the shared query surface (no `bundled`;
@@ -78,6 +85,9 @@ wasm = ["dep:sqlite-wasm-rs", "rusqlite/ffi-sqlite-wasm-rs"]
 # Test-only: exposes `set_test_projection_clock`, a per-thread override of the
 # projection clock, so cross-crate parity tests compare stores deterministically.
 test-clock = []
+# Test-only: lets the power-loss tests of the storage crate see every sync
+# (`dir_sync::watch`) and every step of the history split, and pin the clock.
+test-hooks = ["test-clock"]
 
 [dev-dependencies]
 serde_json = "1.0.157"

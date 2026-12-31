@@ -140,11 +140,17 @@ fn sources(shards: &[Shard]) -> Result<BaseCopySources, String> {
             .push((basecopy::HISTORY_ARCHIVE_LABEL.into(), archive.dir.clone()));
         sources.history_archive_id = Some(archive.id);
     }
-    sources.wal_budget_bytes = std::env::var(WAL_BUDGET_ENV)
+    sources.wal_budget_bytes = wal_budget_bytes();
+    Ok(sources)
+}
+
+/// How large a pinned store's WAL may grow before its reader gives up.
+pub(crate) fn wal_budget_bytes() -> u64 {
+    std::env::var(WAL_BUDGET_ENV)
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0);
-    Ok(sources)
+        .filter(|b| *b > 0)
+        .unwrap_or(basecopy::DEFAULT_WAL_BUDGET_BYTES)
 }
 
 /// The copy's eligibility check plus every path it reads (journal, read
@@ -369,10 +375,12 @@ pub(crate) async fn take(
     // With several partitions the copy itself waits for every shard to reach
     // the end of the journal, which is past both.
     let partitioned = source.shared.partitions() > 0;
+    // Only polled: a wait for the connection of a busy store has no bound.
     while !partitioned
-        && shards
-            .iter()
-            .any(|(_, s)| (s.exported_position() as u64) < covered)
+        && shards.iter().any(|(_, s)| {
+            s.try_exported_position()
+                .is_none_or(|at| (at as u64) < covered)
+        })
     {
         if started.elapsed() > EXPORT_WAIT {
             return Err((
@@ -495,8 +503,8 @@ pub(crate) fn configured_layout() -> basecopy::StoreLayout {
         partitions,
         // An invalid topology is refused by the start itself; it is no reason
         // to adopt a copy first.
-        single_node: crate::cluster::Topology::try_from_env(partitions as u64)
-            .is_ok_and(|t| t.is_single_node()),
+        single_node: crate::layout_group::resolve_from_env()
+            .is_ok_and(|r| r.topology.is_single_node()),
     }
 }
 

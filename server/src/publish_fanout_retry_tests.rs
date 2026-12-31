@@ -162,6 +162,7 @@ async fn keyed_targets_thread_the_first_minted_signal_key() {
         applied,
         failed,
         rejected,
+        ..
     } = apply_keyed_targets(
         vec![0, 1, 2, 3],
         None,
@@ -172,10 +173,13 @@ async fn keyed_targets_thread_the_first_minted_signal_key() {
             let outcome = if target == 1 {
                 RoutedApply::NotHere
             } else {
-                RoutedApply::Applied(vec![Event::SignalBroadcast {
-                    signal_key: key.unwrap_or(100 + target),
-                    signal_name: "go".into(),
-                }])
+                RoutedApply::Applied(
+                    vec![Event::SignalBroadcast {
+                        signal_key: key.unwrap_or(100 + target),
+                        signal_name: "go".into(),
+                    }]
+                    .into(),
+                )
             };
             async move { outcome }
         },
@@ -188,7 +192,7 @@ async fn keyed_targets_thread_the_first_minted_signal_key() {
     assert_eq!(applied, vec![0, 2, 3]);
     assert!(failed.is_empty());
     assert!(rejected.is_none());
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.iter().count(), 3);
     assert!(
         events
             .iter()
@@ -208,7 +212,7 @@ async fn a_failed_unkeyed_local_apply_blocks_every_later_target() {
             std::future::ready(if target == 3 {
                 RoutedApply::Failed(503, "not durable".into())
             } else {
-                RoutedApply::Applied(Vec::new())
+                RoutedApply::Applied(Default::default())
             })
         })
         .await;
@@ -235,7 +239,7 @@ async fn a_keyed_publish_continues_past_a_failed_target() {
             std::future::ready(if target == 3 {
                 RoutedApply::Failed(503, "x".into())
             } else {
-                RoutedApply::Applied(Vec::new())
+                RoutedApply::Applied(Default::default())
             })
         })
         .await;
@@ -318,7 +322,7 @@ async fn publish_targets_surface_a_rejection_only_when_nothing_applied() {
     let (_, applied, failed, rejected) =
         apply_publish_targets(vec![3, 0], Some(9), false, |t, _| {
             std::future::ready(if t == 3 {
-                RoutedApply::Applied(Vec::new())
+                RoutedApply::Applied(Default::default())
             } else {
                 RoutedApply::Failed(409, "dup".into())
             })

@@ -123,6 +123,10 @@ struct Metrics {
     history_archive_stalled: prometheus::IntGaugeVec,
     history_archive_last_success_seconds: IntGauge,
     history_archive_lag_seconds: prometheus::IntGaugeVec,
+    projection_latency_seconds: prometheus::HistogramVec,
+    projection_stage_seconds: prometheus::HistogramVec,
+    projection_batch_events: prometheus::HistogramVec,
+    read_model_wal_bytes: prometheus::IntGaugeVec,
     history_archive_retries_total: IntCounter,
     history_archive_uploaded_bytes_total: IntCounter,
     history_storage_bytes: prometheus::IntGaugeVec,
@@ -727,6 +731,52 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         &["partition"],
     )
     .expect("valid gauge");
+    let projection_latency_seconds = prometheus::HistogramVec::new(
+        HistogramOpts::new(
+            "nanobpm_projection_latency_seconds",
+            "Time from a command's events being queued for projection to being searchable \
+             in the partition's read model, by partition. Compare partitions: one with a \
+             higher tail is lagging (#4571).",
+        )
+        .buckets(vec![
+            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+        ]),
+        &["partition"],
+    )
+    .expect("valid histogram vec");
+    let projection_stage_seconds = prometheus::HistogramVec::new(
+        HistogramOpts::new(
+            "nanobpm_projection_stage_seconds",
+            "Time one exported batch spent in each projection stage, by partition (#4571): \
+             queue (queued to taken by the exporter), trace_ingest, lock_wait (write lock and \
+             connection), apply, commit (including any WAL auto-checkpoint), after (archive \
+             retractions and correlation write-through), capture (paced archive capture) \
+             and prune. The stage whose sum grows names where a lagging partition waits.",
+        )
+        .buckets(vec![
+            0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+        ]),
+        &["partition", "stage"],
+    )
+    .expect("valid histogram vec");
+    let projection_batch_events = prometheus::HistogramVec::new(
+        HistogramOpts::new(
+            "nanobpm_projection_batch_events",
+            "Events in each batch the exporter projected, by partition (#4571).",
+        )
+        .buckets(vec![1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0]),
+        &["partition"],
+    )
+    .expect("valid histogram vec");
+    let read_model_wal_bytes = prometheus::IntGaugeVec::new(
+        prometheus::Opts::new(
+            "nanobpm_read_model_wal_bytes",
+            "Size of the partition's read-model (file=\"read_model\") and terminal-archive \
+             (file=\"archive\") write-ahead logs after the last exported batch (#4571).",
+        ),
+        &["partition", "file"],
+    )
+    .expect("valid gauge vec");
     let history_archive_retries_total = IntCounter::new(
         "nanobpm_history_archive_retries_total",
         "History archive uploads retried after a transient failure (object-storage \
@@ -742,9 +792,9 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let history_storage_bytes = prometheus::IntGaugeVec::new(
         prometheus::Opts::new(
             "nanobpm_history_storage_bytes",
-            "Read-model history storage figures (#1781): `read_model` (live bytes \
-             across shards), `budget` (retention budget), `disk_free` (free bytes on \
-             the data volume), `reserve` (free-space floor kept for journal/snapshots/OS), \
+            "Read-model history storage figures (#1781): `read_model` (bytes \
+             across shards, with their history files), `budget` (retention budget), \
+             `disk_free` (free bytes on the data volume), `reserve` (free-space floor kept for journal/snapshots/OS), \
              `terminal_archive` (never-pruned terminal-audit archive bytes, #2274).",
         ),
         &["kind"],
@@ -1293,6 +1343,10 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(history_archive_stalled.clone())))
         .and(registry.register(Box::new(history_archive_last_success_seconds.clone())))
         .and(registry.register(Box::new(history_archive_lag_seconds.clone())))
+        .and(registry.register(Box::new(projection_latency_seconds.clone())))
+        .and(registry.register(Box::new(projection_stage_seconds.clone())))
+        .and(registry.register(Box::new(projection_batch_events.clone())))
+        .and(registry.register(Box::new(read_model_wal_bytes.clone())))
         .and(registry.register(Box::new(history_archive_retries_total.clone())))
         .and(registry.register(Box::new(history_archive_uploaded_bytes_total.clone())))
         .and(registry.register(Box::new(history_storage_bytes.clone())))
@@ -1397,6 +1451,10 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         history_archive_stalled,
         history_archive_last_success_seconds,
         history_archive_lag_seconds,
+        projection_latency_seconds,
+        projection_stage_seconds,
+        projection_batch_events,
+        read_model_wal_bytes,
         history_archive_retries_total,
         history_archive_uploaded_bytes_total,
         history_storage_bytes,
@@ -2380,6 +2438,87 @@ pub fn history_archive_lag_seconds(partition: u64) -> i64 {
         .history_archive_lag_seconds
         .with_label_values(&[&partition.to_string()])
         .get()
+}
+
+/// Records how long each of `partition`'s just-projected batches took from
+/// being queued to being searchable (#4571).
+pub fn record_projection_latency(
+    partition: u64,
+    queued: impl IntoIterator<Item = std::time::Instant>,
+) {
+    let histogram = METRICS
+        .projection_latency_seconds
+        .with_label_values(&[&partition.to_string()]);
+    for at in queued {
+        histogram.observe(at.elapsed().as_secs_f64());
+    }
+}
+
+/// The stages [`record_projection_stage`] reports (#4571), in pipeline order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionStage {
+    Queue,
+    TraceIngest,
+    LockWait,
+    Apply,
+    Commit,
+    After,
+    Capture,
+    Prune,
+}
+
+impl ProjectionStage {
+    pub const ALL: [ProjectionStage; 8] = [
+        Self::Queue,
+        Self::TraceIngest,
+        Self::LockWait,
+        Self::Apply,
+        Self::Commit,
+        Self::After,
+        Self::Capture,
+        Self::Prune,
+    ];
+
+    /// The metric's `stage` label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::TraceIngest => "trace_ingest",
+            Self::LockWait => "lock_wait",
+            Self::Apply => "apply",
+            Self::Commit => "commit",
+            Self::After => "after",
+            Self::Capture => "capture",
+            Self::Prune => "prune",
+        }
+    }
+}
+
+/// Records the time one of `partition`'s batches spent in `stage` (#4571).
+pub fn record_projection_stage(partition: u64, stage: ProjectionStage, took: std::time::Duration) {
+    METRICS
+        .projection_stage_seconds
+        .with_label_values(&[&partition.to_string(), stage.label()])
+        .observe(took.as_secs_f64());
+}
+
+/// Records the size of one of `partition`'s projected batches (#4571).
+pub fn record_projection_batch_events(partition: u64, events: usize) {
+    METRICS
+        .projection_batch_events
+        .with_label_values(&[&partition.to_string()])
+        .observe(events as f64);
+}
+
+/// Publishes `partition`'s read-model and archive WAL sizes (#4571).
+pub fn set_read_model_wal_bytes(partition: u64, read_model: u64, archive: u64) {
+    let p = partition.to_string();
+    for (file, bytes) in [("read_model", read_model), ("archive", archive)] {
+        METRICS
+            .read_model_wal_bytes
+            .with_label_values(&[&p, file])
+            .set(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
 }
 
 /// Records one retried history archive upload (#2270).

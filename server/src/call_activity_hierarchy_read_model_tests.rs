@@ -2732,6 +2732,7 @@ async fn batch_matcher_correlates_element_predicates_on_one_row() {
             instance_key,
             element_instance_key,
             element_id: id.into(),
+            ended_at: 0,
         };
     let server = ServerImpl::default();
     let shard = &server.store.shards()[0].1;

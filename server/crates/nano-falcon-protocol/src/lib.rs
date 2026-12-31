@@ -225,6 +225,18 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #4714: the layout-group request round-trips on the wire.
+    #[test]
+    fn layout_group_round_trips_on_the_wire() {
+        let wire = serde_json::json!({
+            "type": "layoutGroup", "corr": 7, "rpc": {"hello": {"member": 1}}
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(frame, ClientFrame::LayoutGroup { corr: 7, .. }));
+        assert_eq!(frame.corr(), 7);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #3529: the follower read-index request round-trips on the wire in its
     /// camelCase spelling.
     #[test]
@@ -243,6 +255,48 @@ mod lease_contract_tests {
         };
         assert_eq!((*corr, *partition, *deadline_ms), (7, 1, 500));
         assert_eq!(frame.corr(), 7);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
+    /// #4684: the replica-lineage request round-trips on the wire.
+    #[test]
+    fn replica_lineage_round_trips_on_the_wire() {
+        let wire = serde_json::json!({ "type": "replicaLineage", "corr": 9 });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ReplicaLineage {
+                corr: 9,
+                seal: None
+            }
+        ));
+        assert_eq!(frame.corr(), 9);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+
+        let wire = serde_json::json!({
+            "type": "replicaLineage", "corr": 9, "seal": { "partition": 3, "candidate": 1 }
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ReplicaLineage {
+                seal: Some(LineageSeal {
+                    partition: 3,
+                    candidate: 1
+                }),
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
+    /// #4888: the replica-status request round-trips on the wire.
+    #[test]
+    fn replica_status_round_trips_on_the_wire() {
+        let wire = serde_json::json!({ "type": "replicaStatus", "corr": 9 });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(frame, ClientFrame::ReplicaStatus { corr: 9 }));
+        assert_eq!(frame.corr(), 9);
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -1138,6 +1192,14 @@ pub struct PromotionLineage {
     pub promoter: u64,
 }
 
+/// Node `candidate` is about to promote itself for `partition` (#4684).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageSeal {
+    pub partition: u64,
+    pub candidate: u32,
+}
+
 /// Client → server frames.
 ///
 /// `Serialize` is derived so a node can act as a falcon *client* to its
@@ -1472,7 +1534,8 @@ pub enum ClientFrame {
     /// each waiting instance's partition, so a broadcast must reach EVERY
     /// partition. Local-only: the peer applies on its own led partitions and
     /// does **not** re-forward, so there is no fan-out loop. Answered by a
-    /// `CommandResult` carrying `{signalKey, appliedPartitions}`.
+    /// `CommandResult` carrying `{signalKey, appliedPartitions,
+    /// failedPartitions, ownsFailedPartitions}`; an older peer omits the last.
     ///
     /// Mixed-version: a peer predating this frame cannot decode it; the
     /// broadcast REST endpoint answered 501 before, so the upgrade boundary is
@@ -1861,6 +1924,34 @@ pub enum ClientFrame {
         partition: u64,
         deadline_ms: u64,
     },
+    /// **Intra-cluster only.** Asks the peer how much of each partition it
+    /// replicates it holds (#4684), so a leader-durable node never leads from
+    /// an empty or older history. Local-only. Answered by a `CommandResult`
+    /// 200 with a JSON report. Sent only to peers advertising
+    /// [`cluster_join::FEATURE_REPLICA_LINEAGE`].
+    #[serde(rename_all = "camelCase")]
+    ReplicaLineage {
+        corr: u64,
+        /// Before it answers, the peer stops taking replication for this
+        /// partition, so what it reports is final for the asking promotion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seal: Option<LineageSeal>,
+    },
+    /// **Intra-cluster only.** Asks the peer for the role and health of its own
+    /// replicas (#4888), for this node's `GET /v2/topology`. Answered by a
+    /// `CommandResult`: 200 with a JSON report. Sent only to peers advertising
+    /// [`cluster_join::FEATURE_REPLICA_STATUS`].
+    ReplicaStatus {
+        corr: u64,
+    },
+    /// **Intra-cluster only.** A request of the layout group (#4714, ADR 0076),
+    /// in the format of `nano-server-raft::layout_group`. Answered by a
+    /// `CommandResult`: 200 with the answer, 503 with the reason otherwise. Sent
+    /// only to peers advertising [`cluster_join::FEATURE_LAYOUT_GROUP`].
+    LayoutGroup {
+        corr: u64,
+        rpc: Value,
+    },
     /// **Intra-cluster only.** Leader-quorum probe (#2863, #2925 review): asks
     /// the peer whether it currently leads Raft partition `partition` AND a
     /// quorum round-trip confirms a live majority, bounded by `deadlineMs`.
@@ -1923,6 +2014,11 @@ pub enum ClientFrame {
         retries: Option<i32>,
         #[serde(default)]
         timeout: Option<i64>,
+        /// New activation priority (#4663). A peer that does not advertise
+        /// [`cluster_join::FEATURE_JOB_PRIORITY`] would ignore it, so a frame
+        /// carrying it is sent only to a peer that does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<i32>,
         #[serde(default)]
         operation_reference: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2351,6 +2447,20 @@ pub enum ClientFrame {
         corr: u64,
         partition: u64,
     },
+    /// **Intra-cluster only.** What partition `from` tells partition
+    /// `partition` about history they share (ADR 0075, H7): the definitions of
+    /// remote correlations, and deleted instances. `update` is the read
+    /// model's `PeerUpdate`. Repeating it is harmless. Sent only to a peer
+    /// that advertises [`cluster_join::FEATURE_HISTORY_EXCHANGE`]. Answered by
+    /// a `CommandResult`: 204 once the update is durable, else an error, and
+    /// the sender tries again.
+    #[serde(rename_all = "camelCase")]
+    HistoryExchange {
+        corr: u64,
+        partition: u64,
+        from: u64,
+        update: Value,
+    },
     /// **Intra-cluster only.** An observer about to be promoted manually
     /// (#3782) asks another configured observer which nodes lead or vote in
     /// the partitions' CURRENT lineages, as that observer knows them, so a
@@ -2478,6 +2588,9 @@ impl ClientFrame {
             Self::AwaitPendingOpens { corr, .. } => *corr,
             Self::ConfirmLeaderQuorum { corr, .. } => *corr,
             Self::RaftReadIndex { corr, .. } => *corr,
+            Self::ReplicaLineage { corr, .. } => *corr,
+            Self::ReplicaStatus { corr } => *corr,
+            Self::LayoutGroup { corr, .. } => *corr,
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
             Self::UpdateJob { corr, .. } => *corr,
@@ -2498,6 +2611,7 @@ impl ClientFrame {
             Self::ApplyIdentityCommand { corr, .. } => *corr,
             Self::ApplyResourceDeletion { corr, .. } => *corr,
             Self::ApplyResourceDeletionFence { corr, .. } => *corr,
+            Self::HistoryExchange { corr, .. } => *corr,
             Self::Subscribe { .. }
             | Self::JobCredits { .. }
             | Self::Heartbeat
@@ -2544,6 +2658,94 @@ impl ClientFrame {
                 | ClientFrame::AwaitInstance { .. }
                 | ClientFrame::Heartbeat
         )
+    }
+
+    /// Whether this frame carries a client's command (its own, or one a
+    /// gateway forwards for it), as opposed to work the cluster generates
+    /// itself (#4043). Only a client's command is subject to the bounded
+    /// command admission on the receiving node: shedding internal work would
+    /// drop a follow-up of a command that already committed. A forwarding node
+    /// can still mark one of these as internal ([`INTERNAL_MEMBER`]).
+    /// Exhaustive: a new frame must be classified.
+    pub fn is_client_command(&self) -> bool {
+        use ClientFrame as F;
+        match self {
+            F::Subscribe { .. }
+            | F::JobCredits { .. }
+            | F::CreateInstance { .. }
+            | F::CompleteJob { .. }
+            | F::FailJob { .. }
+            | F::ThrowError { .. }
+            | F::AwaitInstance { .. }
+            | F::Heartbeat
+            | F::Deploy { .. }
+            | F::PublishMessage { .. }
+            | F::BroadcastSignal { .. }
+            | F::CancelInstance { .. }
+            | F::SuspendInstance { .. }
+            | F::ResumeInstance { .. }
+            | F::MigrateInstance { .. }
+            | F::ModifyInstance { .. }
+            | F::DeleteInstanceHistory { .. }
+            | F::DeleteDecisionInstance { .. }
+            | F::ForwardInstanceLessCreate { .. }
+            | F::SetProcessDefinitionSuspension { .. }
+            | F::DeleteResource { .. }
+            | F::UpdateJobRetries { .. }
+            | F::UpdateJobTimeout { .. }
+            | F::UpdateJob { .. }
+            | F::ForwardAgentInstance { .. }
+            | F::ResolveIncident { .. }
+            | F::SetVariables { .. }
+            | F::ActivateJobs { .. }
+            | F::ForwardCreate { .. }
+            | F::ForwardUserTask { .. }
+            | F::ForwardAdHocActivation { .. }
+            | F::ApplyClusterVariable { .. }
+            | F::ApplyIdentityCommand { .. }
+            // A pause or resume.
+            | F::ExportingPhase { phase: Some(_), .. } => true,
+            // Copies and follow-ups of committed commands.
+            F::InstallDeployment { .. }
+            | F::InstallDeploymentIntoPartition { .. }
+            | F::InstallDeploymentSlice { .. }
+            | F::RouteSubscription { .. }
+            | F::ApplyResourceDeletion { .. }
+            | F::ApplyResourceDeletionFence { .. }
+            // Reads and barriers between nodes.
+            | F::ListDefinitionInstances { .. }
+            | F::ListDecisionRequirementsEvaluations { .. }
+            | F::ListDecisionEvaluations { .. }
+            | F::CollectInstanceFacts { .. }
+            | F::QueryUsageMetrics { .. }
+            | F::GetByKey { .. }
+            | F::AwaitPendingOpens { .. }
+            | F::RaftReadIndex { .. }
+            | F::ReplicaLineage { .. }
+            | F::ReplicaStatus { .. }
+            | F::LayoutGroup { .. }
+            | F::ConfirmLeaderQuorum { .. }
+            // The cluster control plane.
+            | F::Raft { .. }
+            | F::LeaseDigest { .. }
+            | F::RetirementDigest { .. }
+            | F::RetirementWatermark { .. }
+            | F::Promote { .. }
+            | F::PromoteSync { .. }
+            | F::SetSlaMode { .. }
+            | F::PressureReport { .. }
+            | F::SolicitPromotions { .. }
+            | F::RequestHandoff { .. }
+            | F::HandoffAck { .. }
+            | F::HandoffReserved { .. }
+            | F::HandoffComplete { .. }
+            | F::HandoffFailed { .. }
+            // Without a phase it only reads the current one.
+            | F::ExportingPhase { phase: None, .. }
+            | F::ExportingReplicaPhase { .. }
+            | F::HistoryExchange { .. }
+            | F::PromotionLineages { .. } => false,
+        }
     }
 }
 
@@ -2763,7 +2965,7 @@ pub fn encode_attributed_frame(
     frame: &ClientFrame,
     caller: Option<&nanobpmn_engine_core::CallerClaims>,
 ) -> serde_json::Result<String> {
-    encode_forwarded_frame(frame, caller, false)
+    encode_forwarded_frame(frame, caller, false, false)
 }
 
 /// Marks a forwarded frame as a trusted operator action of the forwarding
@@ -2773,15 +2975,52 @@ pub fn encode_attributed_frame(
 /// member is ignored.
 pub const OPERATOR_MEMBER: &str = "operatorOrigin";
 
-/// [`encode_attributed_frame`], plus `"operatorOrigin": true` when
-/// `operator`. Without a caller and operator flag this is exactly the frame's
-/// own wire form.
+/// Marks a forwarded client-command frame
+/// ([`ClientFrame::is_client_command`]) as the forwarding node's own internal
+/// work (#4043), e.g. the rest of a fan-out that already committed somewhere:
+/// the receiver never sheds it. Additive like [`CALLER_MEMBER`]: an older peer
+/// ignores it, and it is honoured ONLY on the authenticated cluster channel.
+pub const INTERNAL_MEMBER: &str = "internalOrigin";
+
+/// [`encode_attributed_frame`], plus `"operatorOrigin": true` when `operator`
+/// and `"internalOrigin": true` when `internal` and the frame type does not
+/// already say so. Without any of them this is exactly the frame's own wire
+/// form.
 pub fn encode_forwarded_frame(
     frame: &ClientFrame,
     caller: Option<&nanobpmn_engine_core::CallerClaims>,
     operator: bool,
+    internal: bool,
 ) -> serde_json::Result<String> {
-    if caller.is_none() && !operator {
+    encode_forwarded_work(frame, caller, operator, internal, false)
+}
+
+/// Marks a forwarded frame as the continuation of a request some partition
+/// already accepted (#4575), so the receiving owner does not hold it while
+/// strict engine enforcement waits. That is its ONLY job: whether the receiver
+/// may shed the frame is [`INTERNAL_MEMBER`]'s, and neither mark implies the
+/// other. Opt-in: set only inside an explicit continuation scope, never for
+/// unscoped work. Additive like [`OPERATOR_MEMBER`]: an older peer ignores it,
+/// and it is honoured ONLY on the authenticated cluster channel; a
+/// client-supplied member is ignored.
+pub const INTERNAL_WORK_MEMBER: &str = "internalWork";
+
+/// [`encode_forwarded_frame`], plus `"internalWork": true` when
+/// `continuation`.
+pub fn encode_forwarded_work(
+    frame: &ClientFrame,
+    caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    operator: bool,
+    internal: bool,
+    continuation: bool,
+) -> serde_json::Result<String> {
+    let internal = internal && frame.is_client_command();
+    // A Raft RPC is replication traffic, never forwarded client work: it
+    // carries no markers, so it keeps the direct serializer (no payload-sized
+    // `Value` copy per AppendEntries).
+    if matches!(frame, ClientFrame::Raft { .. })
+        || (caller.is_none() && !operator && !internal && !continuation)
+    {
         return serde_json::to_string(frame);
     }
     let mut value = serde_json::to_value(frame)?;
@@ -2791,6 +3030,12 @@ pub fn encode_forwarded_frame(
         }
         if operator {
             members.insert(OPERATOR_MEMBER.to_string(), Value::Bool(true));
+        }
+        if internal {
+            members.insert(INTERNAL_MEMBER.to_string(), Value::Bool(true));
+        }
+        if continuation {
+            members.insert(INTERNAL_WORK_MEMBER.to_string(), Value::Bool(true));
         }
     }
     serde_json::to_string(&value)
@@ -2811,22 +3056,64 @@ pub fn decode_frame_operator(text: &str) -> bool {
         .is_some_and(|v| v == Value::Bool(true))
 }
 
-/// The [`CALLER_MEMBER`] of a received frame's text, if any. Only the
-/// `caller` member is read; the frame itself is decoded separately, so a
-/// frame without the member (every client frame, every pre-#2700 peer)
-/// decodes exactly as before. A malformed `caller` is an error, never a
-/// silently unattributed command.
-pub fn decode_frame_caller(
-    text: &str,
-) -> Result<Option<nanobpmn_engine_core::CallerClaims>, String> {
+/// Whether a received frame's text carries `"internalWork": true`. Fails
+/// closed: an absent, non-boolean or unparsable member is `false`, so the
+/// frame is held like any client write while strict enforcement waits.
+pub fn decode_frame_internal_work(text: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Probe {
+        #[serde(default, rename = "internalWork")]
+        continuation: Option<Value>,
+    }
+    serde_json::from_str::<Probe>(text)
+        .ok()
+        .and_then(|p| p.continuation)
+        .is_some_and(|v| v == Value::Bool(true))
+}
+
+/// On whose behalf a peer forwarded a frame, read from its members.
+#[derive(Debug, Default, PartialEq)]
+pub struct FrameOrigin {
+    /// The original caller ([`CALLER_MEMBER`]).
+    pub caller: Option<nanobpmn_engine_core::CallerClaims>,
+    /// Whether the forwarding node marked it internal ([`INTERNAL_MEMBER`]).
+    /// Absent (every older peer) or anything but `true` is `false`.
+    pub internal: bool,
+}
+
+impl FrameOrigin {
+    /// Whether `frame`, received from a peer, is a client's command the
+    /// receiver may shed: by its type, unless the peer marked it internal.
+    pub fn is_client_command(&self, frame: &ClientFrame) -> bool {
+        frame.is_client_command() && !self.internal
+    }
+}
+
+/// The [`FrameOrigin`] of a received frame's text. Only its members are read;
+/// the frame itself is decoded separately, so a frame without them (every
+/// client frame, every pre-#2700 peer) decodes exactly as before. A malformed
+/// `caller` is an error, never a silently unattributed command.
+pub fn decode_frame_origin(text: &str) -> Result<FrameOrigin, String> {
     #[derive(Deserialize)]
     struct Probe {
         #[serde(default)]
         caller: Option<nanobpmn_engine_core::CallerClaims>,
+        #[serde(default, rename = "internalOrigin")]
+        internal: Option<Value>,
     }
     serde_json::from_str::<Probe>(text)
-        .map(|p| p.caller)
+        .map(|p| FrameOrigin {
+            caller: p.caller,
+            internal: p.internal == Some(Value::Bool(true)),
+        })
         .map_err(|e| format!("malformed `{CALLER_MEMBER}`: {e}"))
+}
+
+/// The caller of a received frame's text (see [`decode_frame_origin`]).
+pub fn decode_frame_caller(
+    text: &str,
+) -> Result<Option<nanobpmn_engine_core::CallerClaims>, String> {
+    decode_frame_origin(text).map(|origin| origin.caller)
 }
 
 #[cfg(test)]
@@ -2850,15 +3137,52 @@ mod caller_member_tests {
         assert!(decode_frame_caller(r#"{"type":"heartbeat","caller":7}"#).is_err());
     }
 
+    /// #4575: the continuation mark round-trips, is additive, fails closed on
+    /// anything but `true`, and is not the internal-origin mark.
+    #[test]
+    fn internal_work_member_round_trips_and_fails_closed() {
+        let frame = ClientFrame::Heartbeat;
+        let plain = encode_forwarded_work(&frame, None, false, false, false).unwrap();
+        assert!(!decode_frame_internal_work(&plain));
+        assert_eq!(plain, serde_json::to_string(&frame).unwrap());
+        let marked = encode_forwarded_work(&frame, None, false, false, true).unwrap();
+        let raft = ClientFrame::Raft {
+            corr: 1,
+            partition: 0,
+            rpc: "{}".into(),
+            zip: false,
+        };
+        assert_eq!(
+            encode_forwarded_work(&raft, None, true, true, true).unwrap(),
+            serde_json::to_string(&raft).unwrap(),
+            "a Raft RPC never carries forwarded-work markers"
+        );
+        assert!(decode_frame_internal_work(&marked));
+        assert!(!decode_frame_operator(&marked));
+        // R9356: the two marks are independent, in both directions.
+        assert!(!decode_frame_origin(&marked).unwrap().internal);
+        let origin_only = encode_forwarded_frame(&frame, None, false, true).unwrap();
+        assert!(decode_frame_origin(&origin_only).unwrap().internal);
+        assert!(!decode_frame_internal_work(&origin_only));
+        assert!(matches!(
+            serde_json::from_str::<ClientFrame>(&marked).unwrap(),
+            ClientFrame::Heartbeat
+        ));
+        assert!(!decode_frame_internal_work(
+            r#"{"type":"heartbeat","internalWork":"true"}"#
+        ));
+        assert!(!decode_frame_internal_work("not json"));
+    }
+
     /// #4092: the operator-origin member round-trips, is additive, and fails
     /// closed on anything but `true`.
     #[test]
     fn operator_member_round_trips_and_fails_closed() {
         let frame = ClientFrame::Heartbeat;
-        let plain = encode_forwarded_frame(&frame, None, false).unwrap();
+        let plain = encode_forwarded_frame(&frame, None, false, false).unwrap();
         assert_eq!(plain, serde_json::to_string(&frame).unwrap());
         assert!(!decode_frame_operator(&plain));
-        let marked = encode_forwarded_frame(&frame, None, true).unwrap();
+        let marked = encode_forwarded_frame(&frame, None, true, false).unwrap();
         assert!(decode_frame_operator(&marked));
         assert!(matches!(
             serde_json::from_str::<ClientFrame>(&marked).unwrap(),
@@ -2871,6 +3195,62 @@ mod caller_member_tests {
             r#"{"type":"heartbeat","operatorOrigin":1}"#
         ));
         assert!(!decode_frame_operator("not json"));
+    }
+
+    /// #4043: the internal mark travels only on client-command frames, is
+    /// additive, and defaults to "a client's command" for an older peer.
+    #[test]
+    fn internal_member_round_trips_on_client_command_frames_only() {
+        let cancel: ClientFrame =
+            serde_json::from_str(r#"{"type":"cancelInstance","corr":1,"instanceKey":"7"}"#)
+                .unwrap();
+        assert!(cancel.is_client_command());
+        let plain = encode_forwarded_frame(&cancel, None, false, false).unwrap();
+        assert!(
+            decode_frame_origin(&plain)
+                .unwrap()
+                .is_client_command(&cancel)
+        );
+        let marked = encode_forwarded_frame(&cancel, None, false, true).unwrap();
+        assert!(
+            !decode_frame_origin(&marked)
+                .unwrap()
+                .is_client_command(&cancel)
+        );
+        let install: ClientFrame = serde_json::from_str(
+            r#"{"type":"installDeploymentIntoPartition","corr":1,"partition":1,"version":1,"events":[]}"#,
+        )
+        .unwrap();
+        assert!(!FrameOrigin::default().is_client_command(&install));
+        assert!(serde_json::from_str::<ClientFrame>(&marked).is_ok());
+        assert!(
+            !decode_frame_origin(r#"{"type":"x","internalOrigin":1}"#)
+                .unwrap()
+                .internal
+        );
+        // A pause/resume is a client's command; the same frame as a read is not.
+        let exporting = |phase| ClientFrame::ExportingPhase {
+            corr: 1,
+            partition: 1,
+            phase,
+            revision: 1,
+        };
+        let pause = exporting(Some(nanobpmn_engine_core::ExportingPhase::Paused));
+        assert!(FrameOrigin::default().is_client_command(&pause));
+        let marked = encode_forwarded_frame(&pause, None, false, true).unwrap();
+        assert!(
+            !decode_frame_origin(&marked)
+                .unwrap()
+                .is_client_command(&pause)
+        );
+        assert!(!FrameOrigin::default().is_client_command(&exporting(None)));
+        let solicit = ClientFrame::SolicitPromotions { from_node: 1 };
+        assert!(!solicit.is_client_command());
+        assert_eq!(
+            encode_forwarded_frame(&solicit, None, false, true).unwrap(),
+            serde_json::to_string(&solicit).unwrap(),
+            "a frame internal by type needs no mark"
+        );
     }
 
     #[test]

@@ -206,7 +206,19 @@ never promotes itself.
     the fence loop retries. At boot every recorded partition is hosted as a fresh receiver of the
     recorded leader, with the promotion register seeded from the record; it never resumes the old
     log (a leftover one is deleted) and is never formed as a group by this node, so restarted
-    returning voters cannot re-form the old quorum beside the promoted observer. A record that is
+    returning voters cannot re-form the old quorum beside the promoted observer. The old core is
+    stopped before the record is written, and while the write is unfinished or fails the node starts
+    no core on the old log (https://github.com/nanobpm/nano-bpm/issues/4312). **Restart window:** that
+    pending mark is in memory only. A node that restarts before the record is durable is again an
+    ordinary member of its old group, and with enough such voters that group can elect a leader and
+    accept writes until the promoted observer's next announcement (its fence loop runs every 500 ms)
+    fences them; those writes are then discarded. This is accepted, with no second durable mark
+    (https://github.com/nanobpm/nano-bpm/issues/4943): the node acknowledged nothing to the promoted
+    observer, so it is in the same state as a voter that returned and has not heard the announcement
+    yet, which no local file can prevent; a mark would have to be written by the same durable write
+    that the record is; and the record is written as soon as the core has stopped. As for any
+    returning voter, the operator keeps the promoted observer reachable while old voters start. A
+    record that is
     unreadable, names another node or an unknown partition refuses to start. The record only
     moves forward (a later adoption of the partition rewrites it) until this node leads the
     partition again: a `leader-durable` failover self-promotion (the promoted observer was lost)
@@ -319,7 +331,11 @@ https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
   discarded and the node remains an observer. A crash before the marker leaves only the staging
   record; at boot the node discards the staged directories, restores the formed-epoch watermarks
   the promotion raised (https://github.com/nanobpm/nano-bpm/issues/4622) and boots as an observer,
-  so a later promotion may use a lower generation than the crashed one. Without a
+  so a later promotion may use a lower generation than the crashed one. A rollback in a running
+  process that cannot finish this cleanup (an I/O fault) keeps the staging record; the next
+  promotion request finishes the cleanup before it reads any watermark, or is refused (HTTP 500)
+  with nothing changed, so a retry never replaces the original watermarks in the record
+  (https://github.com/nanobpm/nano-bpm/issues/4775). Without a
   data directory the lineage stays volatile, and the report's `durable` is `false`.
 - **The marker overrides the configured observer role.** At boot an observer with a committed
   marker hosts each marked partition on its durable log, as that partition's sole voter, and
@@ -358,8 +374,9 @@ https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
 
 - A remote observer adds no cross-region round trip to any write, and losing it changes nothing
   about availability or which majorities can form.
-- Every node must agree on `NANOBPMN_OBSERVERS`, like `NANOBPMN_PARTITIONS`. Changing it is a
-  re-placement and needs a full-cluster restart. A restart alone is not enough to turn an existing
+- Every node must agree on `NANOBPMN_OBSERVERS`, like `NANOBPMN_PARTITIONS`. It is read
+  only until the cluster has a stored layout (ADR 0076); later it is ignored. Changing it before that is
+  a re-placement and needs a full-cluster restart. A restart alone is not enough to turn an existing
   voter into an observer: its durable Raft log restores its voting membership, so a node configured
   as an observer whose recovered log names it a voter refuses to start. Demote it with a membership
   change first, or wipe its Raft data so it rejoins as a fresh learner.

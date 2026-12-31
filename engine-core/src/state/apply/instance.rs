@@ -164,6 +164,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 gateway_subscriptions: BTreeMap::new(),
                 gateway_triggers: BTreeMap::new(),
                 latched_activations: Default::default(),
+                element_started_at: Default::default(),
                 incidents: Vec::new(),
                 variables_spilled: false,
                 multi_instances: BTreeMap::new(),
@@ -214,6 +215,13 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                     // (#2906): a write it captured updates that seed (#2911).
                     for (k, v) in variables {
                         seed.insert(k.clone(), v.clone());
+                    }
+                    // A compensation throw's inner instance is also a
+                    // registered variable scope its handlers read (#633).
+                    if let Some(map) = instance.scope_variables.get_mut(scope_key) {
+                        for (k, v) in variables {
+                            map.insert(k.clone(), v.clone());
+                        }
                     }
                 } else {
                     let map = instance.scope_variables.entry(*scope_key).or_default();
@@ -433,6 +441,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 // its own incidents explicitly (`IncidentResolved` events emitted
                 // ahead of this record — see `complete_terminate_end`).
                 instance.active.clear();
+                instance.element_started_at.clear();
                 instance.scopes.clear();
                 // #2165: only a live instance can be stranded after its end.
                 instance.last_root_completed = None;
@@ -683,7 +692,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                         .unwrap_or_default();
                     instance.gateway_subscriptions.insert(eik, catches);
                 }
-                for adhoc in instance.adhoc_instances.values_mut() {
+                for (container_key, adhoc) in &mut instance.adhoc_instances {
                     remap_id(&mut adhoc.element_id);
                     if let Some(spec) = target_def
                         .as_ref()
@@ -691,6 +700,20 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                     {
                         adhoc.output_collection = spec.output_collection.clone();
                         adhoc.output_element = spec.output_element.clone();
+                        // The target adds compensation to the container: each
+                        // running tool starts a path record of its own (#633).
+                        // An active member is a tool, or the inner instance
+                        // itself while only a boundary still runs in it.
+                        if spec.compensation {
+                            for child in &adhoc.active {
+                                let inner = match instance.scopes.get(child) {
+                                    Some(scope) if scope != container_key => *scope,
+                                    Some(_) => *child,
+                                    None => continue,
+                                };
+                                adhoc.path_roots.entry(inner).or_insert(inner);
+                            }
+                        }
                     }
                 }
             }
@@ -946,7 +969,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             // source flow scope, so the preserved tree stays consistent.
         }
 
-        Event::ProcessInstanceTerminated { instance_key } => {
+        Event::ProcessInstanceTerminated { instance_key, .. } => {
             state.note_terminated(*instance_key);
             // #2118: a cancelled child's retained output must never release
             // its parent (a cut after `CallReleaseOutputsRetained`, then a
@@ -969,6 +992,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 instance.state = ProcessInstanceState::Terminated;
                 instance.suspended_at = None;
                 instance.active.clear();
+                instance.element_started_at.clear();
                 instance.scopes.clear();
                 // #2165: only a live instance can be stranded after its end.
                 instance.last_root_completed = None;
@@ -1409,11 +1433,17 @@ mod pending_orphan_supersede_tests {
         }
         apply(
             &mut state,
-            &Event::ProcessInstanceTerminated { instance_key: 10 },
+            &Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
         );
         apply(
             &mut state,
-            &Event::ProcessInstanceTerminated { instance_key: 30 },
+            &Event::ProcessInstanceTerminated {
+                instance_key: 30,
+                terminated_at: 0,
+            },
         );
         state.backfill_settled_orphan_episodes(local_history.iter());
         assert!(state.pending_orphan_supersedes.is_empty());
@@ -1443,7 +1473,10 @@ mod pending_orphan_supersede_tests {
                 incident_key: 99,
                 episode: 8,
             },
-            Event::ProcessInstanceTerminated { instance_key: 10 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 10,
+                terminated_at: 0,
+            },
             Event::VariablesLostQuarantined {
                 instance_key: 20,
                 incident_key: 98,

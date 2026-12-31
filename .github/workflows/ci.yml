@@ -83,7 +83,8 @@ jobs:
       paritycoverage: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.paritycoverage }}
       # `code` also fires on docs/camunda-compatibility.md: `code` excludes
       # docs markdown, but engine-core's `compatibility_doc` test reads that file
-      # (#3608), so an edit to it must run the engine-core job.
+      # (#3608), so an edit to it must run the engine-core job. The same holds for
+      # the standby guide, whose commands `standby_go_live_e2e` runs (#4336).
       code: ${{ steps.tier.outputs.full == 'true' && (steps.filter.outputs.code == 'true' || steps.filter.outputs.enginedocs == 'true') }}
       consoletls: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.consoletls }}
       rustworker: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.rustworker }}
@@ -342,6 +343,7 @@ jobs:
               - 'server/src/standby.rs'
               - 'server/src/engine_enforcement.rs'
               - 'server/crates/nano-falcon-protocol/src/cluster_join.rs'
+              - 'engine-core/src/model_capability.rs'
               - 'server/crates/nano-server-raft/src/**'
               - 'server/src/main.rs'
               - 'server/src/falcon.rs'
@@ -357,16 +359,26 @@ jobs:
               - 'server/tests/cluster_tls_interop_e2e.rs'
               # Downgrade refusal with the previous release's binary (#4005).
               - 'server/tests/downgrade_refusal_e2e.rs'
+              # Upgrade through a standby from the previous release (#4335).
+              - 'server/tests/standby_go_live_e2e.rs'
+              - 'server/src/standby.rs'
+              - 'server/src/standby/**'
               - 'server/tests/support/tls_cluster.rs'
               - 'server/crates/nano-server-net/src/cluster_tls*.rs'
               - 'server/crates/nano-server-net/src/cluster_ca.rs'
               - 'server/crates/nano-server-net/src/cluster_link.rs'
+              # Go-live from an older source (#4568).
+              - 'server/tests/standby_go_live_e2e.rs'
+              - 'server/src/standby.rs'
+              - 'server/src/standby/**'
+              - 'server/crates/nano-server-runtime/src/takeover.rs'
             # The standalone load-testing worker workspace (#4460).
             rustworker:
               - 'load-testing/rust-worker/**'
-            # Docs an engine-core test reads (see the `code` output above).
+            # Docs a Rust test reads (see the `code` output above).
             enginedocs:
               - 'docs/camunda-compatibility.md'
+              - 'docs/upgrading/standby-go-live.md'
             # The console login TLS e2e suite (#2855): `code` excludes console/**,
             # so this filter re-adds the suite's own files to its gate (and to
             # server-build's, which produces the binary it runs).
@@ -444,6 +456,9 @@ jobs:
       - name: Drafts, ready PRs, merge batches and main run the right jobs (#4660)
         working-directory: scripts
         run: node --test ci-tiers.test.mjs
+      - name: The server test shards run every test exactly once (#4882)
+        working-directory: scripts
+        run: node --test nextest-shards.test.mjs
 
   fmt:
     name: rustfmt (pinned nightly)
@@ -989,7 +1004,8 @@ jobs:
         # Clippy -D warnings permutation (the #1357 unwrap/expect denies). This
         # guard fails when a production crate, cargo feature or #[cfg]
         # predicate (feature x target_arch x target_os, incl. not(...)) is
-        # compiled by no entry, when an entry's job is not a required check,
+        # compiled by no entry, when a feature that gates code is off in no
+        # entry (#4807), when an entry's job is not a required check,
         # or when ci.yml runs `cargo clippy` outside the matrix runner.
         run: make clippy-matrix-guard
       - name: Clippy (scripts/clippy-matrix.json, job engine-wasm-ffi-dist)
@@ -1309,6 +1325,8 @@ jobs:
         # build (the maker forgot `npm run build` / `make generate-app-manifest`).
         run: git diff --exit-code -- dist
 
+  # Blocks a merge through `merge-gates` (#5021), so it must stay offline: the
+  # live nano-coder docs fetch is in `nano-coder-docs-live` below.
   schemas:
     name: schemas (nanobpm.io publish build)
     runs-on: ubuntu-24.04
@@ -1330,13 +1348,10 @@ jobs:
         run: |
           npm ci --prefix website
           npm test --prefix website
-      - name: Build publish site with live nano-coder docs
-        # The tests above build offline (NANO_CODER_DOCS_OFFLINE=1, fixture
-        # docs). This is the same live fetch pages.yml deploys with: CI=true
-        # makes a failed fetch of nano-coder's latest release docs/ fatal.
-        # No GITHUB_TOKEN: the fetch uses no REST API (web redirect + codeload),
-        # so it never draws on the installation's shared core quota (#3035).
-        run: node website/build.mjs
+      - name: Render the console landscape/videos artifacts (offline)
+        env:
+          NANO_CODER_DOCS_OFFLINE: '1'
+        run: node website/build.mjs --artifacts-only
       - name: Fail if the console landscape/videos artifacts are stale
         # website/build.mjs also renders the shared landscape table into
         # server/crates/nano-server-console/src/landscape.gen.html (single source of truth for both
@@ -1347,12 +1362,32 @@ jobs:
         # videos.gen.html, spliced into the console landing page).
         run: git diff --exit-code -- server/crates/nano-server-console/src/landscape.gen.html server/crates/nano-server-console/src/videos.gen.html
 
+  # Not in `merge-gates` (#5021): it fetches the docs of nano-coder's latest
+  # release, so a network failure or a bad release there would block every merge.
+  nano-coder-docs-live:
+    name: nano-coder docs (live fetch)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Build publish site with live nano-coder docs
+        # The same live fetch pages.yml deploys with: CI=true makes a failed
+        # fetch of nano-coder's latest release docs/ fatal. No GITHUB_TOKEN: the
+        # fetch uses no REST API (web redirect + codeload), so it never draws on
+        # the installation's shared core quota (#3035).
+        run: |
+          npm ci --prefix website
+          node website/build.mjs
+
   site:
     # The SAME build pages.yml deploys (.github/actions/site-build), run on
     # every PR touching a pages.yml trigger path (#2592). Before this, no PR
     # check built website/demo, so a Dependabot major bump with an unmet peer
     # went green, merged, and broke every deploy for days. Required gate
-    # (skip-tolerant: change-gated on the `site` filter).
+    # (skip-tolerant: change-gated on the `site` filter), so it leaves out the
+    # live nano-coder docs, which `nano-coder-docs-live` builds (#5021).
     name: site (pages build)
     runs-on: ubuntu-24.04
     needs: changes
@@ -1360,6 +1395,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/site-build
+        with:
+          nano-coder-docs-offline: 'true'
       - name: Every demo scenario runs to completion (#2689)
         # site-build installed website/demo's deps; this drives each scripted
         # scenario headless on the real wasm engine, so a script that no longer
@@ -1550,6 +1587,13 @@ jobs:
         with:
           path: ~/.cache/nanobpm-harvest
           key: zeebe-harvest-${{ hashFiles('formal/harvest/zeebe-test-pin.json') }}
+      - name: BPMN models under formal/ are valid against the BPMN schema (#4815)
+        # The XSD validation a Camunda 8 broker does on deployment (element order
+        # included), run on the pinned zeebe-bpmn-model jars cached above. Nano's
+        # parser does not check it, and the live Camunda jobs are not required.
+        run: |
+          node --test formal/parity/schema/*.test.mjs
+          node formal/parity/schema/check-schema.mjs
       - name: Harvest tests
         run: node --test formal/harvest/*.test.mjs
       - name: Harvested corpus is derived from the pinned Zeebe tests
@@ -1670,6 +1714,8 @@ jobs:
   # repo variable). The scheduled live differential against a per-job Camunda
   # container is parity-camunda-daily.yml (#1408). NO retries anywhere: a
   # nondeterministic scenario is a driver defect to root-cause.
+  # Not in `merge-gates`: when that variable is on, the job depends on an external
+  # Camunda 8 runtime, whose absence must not block a merge (#5021).
   parity-runtime:
     name: parity-runtime (two-backend)
     runs-on: ubuntu-24.04
@@ -1789,8 +1835,8 @@ jobs:
 
   # The server gate is split into three jobs (#2422) so a lost runner names the
   # phase that lost it: `server-clippy`, `server-build` (compiles the test
-  # binaries into a nextest archive) and `server-test` (runs the archive, no
-  # rustc on that runner). `server` aggregates them under the required check
+  # binaries into a nextest archive) and `server-test` (runs the archive in
+  # shards, no rustc on those runners). `server` aggregates them under the required check
   # name `server (clippy + test)` (.mergify.yml, branch protection, AGENTS.md).
   server-clippy:
     name: server (clippy)
@@ -2013,8 +2059,15 @@ jobs:
           retention-days: 1
 
   server-test:
-    name: server (test)
+    name: server (test ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-24.04
+    # Sharded (#4882): one runner took 29-35 minutes and hit the 40 minute limit.
+    # To add capacity, append the next number here; nothing else names the count.
+    strategy:
+      # A failing shard does not hide the failures of the others.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     needs: [changes, server-build]
     # Also on the console login TLS e2e suite's files (#2855), so `server (clippy + test)` gates every member unconditionally.
     if: &console_tls_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.consoletls == 'true' }}
@@ -2086,6 +2139,12 @@ jobs:
         working-directory: server
         env:
           NANOBPMN_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+          # `slice` deals the tests of the whole run out in turn, in list order,
+          # so each binary's tests are spread evenly over the shards. The slow
+          # process tests share binaries, so this balances time as well as
+          # count: no shard gets a whole `*_e2e` binary. (`count` starts again
+          # at shard 1 for every binary, which overloads shard 1.)
+          PARTITION: slice:${{ matrix.shard }}/${{ strategy.job-total }}
         # Run with nextest so the heavy, timing-sensitive integration tests
         # (`clustered_startup_tests` — in server/src/clustered_startup_tests/,
         # still the bin's unit-test binary, ADR 0064 phase 4 — spin up
@@ -2138,12 +2197,23 @@ jobs:
           trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
           ulimit -v 3500000
           export NANO_TEST_AS_LIMIT_KB=3500000
-          node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --archive-file "$RUNNER_TEMP/server-tests.tar.zst" --workspace-remap . --test-threads 4
+          # The same arguments as the run, so the list is what this shard runs.
+          cargo nextest list --archive-file "$RUNNER_TEMP/server-tests.tar.zst" --workspace-remap . --partition "$PARTITION" --message-format json > "$RUNNER_TEMP/shard-${{ matrix.shard }}.json"
+          node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --archive-file "$RUNNER_TEMP/server-tests.tar.zst" --workspace-remap . --partition "$PARTITION" --test-threads 4
+      - name: Upload the shard's test list
+        # Compared with the other shards' lists by the `server` job.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-test-shard-list-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
       - name: Upload the resource-monitor log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: server-test-resource-monitor
+          name: server-test-resource-monitor-${{ matrix.shard }}
           path: ${{ runner.temp }}/resource-monitor.log
           if-no-files-found: ignore
           retention-days: 7
@@ -2425,6 +2495,13 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e server-security-e2e read-model-test rust-worker-test
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: server-test-shard-list-*
+          path: ${{ runner.temp }}/shard-lists
+          merge-multiple: true
+      - name: Every server test ran in exactly one shard (#4882)
+        run: node scripts/nextest-shards.mjs "$RUNNER_TEMP/shard-lists"
 
   console:
     name: console (typecheck + test)
@@ -2631,7 +2708,9 @@ jobs:
     uses: ./.github/workflows/upgrade-harness.yml
 
   # REQUIRED, and last (#4660): passes only when no job it needs failed or was
-  # cancelled. This is the check that keeps a draft's skipped results from
+  # cancelled. Every job must be able to fail it, directly or through an
+  # aggregate it needs, or be listed as NON_BLOCKING in scripts/ci-tiers.test.mjs
+  # (#5021). This is the check that keeps a draft's skipped results from
   # allowing a merge: on an ordinary draft the job takes another name, so the
   # required name is absent from that head and GitHub and Mergify keep waiting
   # for it. Marking the PR ready starts a full run on the same head, and only
@@ -2643,7 +2722,7 @@ jobs:
   merge-gates:
     name: ${{ needs.changes.outputs.full == 'false' && 'merge-gates (draft, quick checks only)' || 'merge-gates (CI job classification)' }}
     runs-on: ubuntu-24.04
-    needs: [changes, workflow-guards, fmt, engine-core, engine-wasm-ffi-dist, engine-wasm-read-model, engine-testkit-npm, server, nano-bernd-npm, nano-bernd-jvm, console-ts, console, console-e2e, formal, parity-coverage-nano, determinism, site, spec-app, intermittent-tests-gate, server-clippy, server-build, upgrade-harness]
+    needs: [changes, workflow-guards, fmt, engine-core, engine-wasm-ffi-dist, engine-wasm-read-model, engine-testkit-npm, server, nano-bernd-npm, nano-bernd-jvm, console-ts, console, console-e2e, formal, parity-coverage-nano, determinism, site, spec-app, intermittent-tests-gate, server-clippy, server-build, upgrade-harness, schemas, website-snippet, ai-assert-npm, dap-adapter, server-windows-test]
     if: ${{ always() }}
     permissions:
       contents: read
@@ -2656,4 +2735,4 @@ jobs:
         # `job?` also accepts `skipped`: the job did not apply to this run.
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: node scripts/ci-needs-gate.mjs changes workflow-guards fmt? engine-core? engine-wasm-ffi-dist? engine-wasm-read-model? engine-testkit-npm? server? nano-bernd-npm? nano-bernd-jvm? console-ts? console? console-e2e? formal? parity-coverage-nano? determinism? site? spec-app? intermittent-tests-gate? server-clippy? server-build? upgrade-harness?
+        run: node scripts/ci-needs-gate.mjs changes workflow-guards fmt? engine-core? engine-wasm-ffi-dist? engine-wasm-read-model? engine-testkit-npm? server? nano-bernd-npm? nano-bernd-jvm? console-ts? console? console-e2e? formal? parity-coverage-nano? determinism? site? spec-app? intermittent-tests-gate? server-clippy? server-build? upgrade-harness? schemas website-snippet ai-assert-npm? dap-adapter? server-windows-test?

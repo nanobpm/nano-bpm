@@ -273,14 +273,8 @@ impl Check {
         if let Some(mi) = multi_instance {
             self.multi_instance(id, mi);
         }
-        for ExecutionListener {
-            event_type: _,
-            job_type,
-            retries,
-        } in start_listeners.iter().chain(end_listeners)
-        {
-            self.field(id, job_type, Feel::Marked);
-            self.opt(id, retries, Feel::Marked);
+        for listener in start_listeners.iter().chain(end_listeners) {
+            self.listener(id, listener);
         }
         for TaskListener {
             event_type: _,
@@ -302,6 +296,16 @@ impl Check {
         }
     }
 
+    fn listener(&mut self, id: &str, listener: &ExecutionListener) {
+        let ExecutionListener {
+            event_type: _,
+            job_type,
+            retries,
+        } = listener;
+        self.field(id, job_type, Feel::Marked);
+        self.opt(id, retries, Feel::Marked);
+    }
+
     fn adhoc(&mut self, def: &AdHocSubProcessDef) {
         let AdHocSubProcessDef {
             container_id,
@@ -313,7 +317,12 @@ impl Check {
             cancel_remaining_instances: _,
             tools,
             inner_flows,
+            compensation: _,
+            end_listeners,
         } = def;
+        for listener in end_listeners {
+            self.listener(container_id, listener);
+        }
         self.opt(container_id, completion_condition, Feel::Always);
         self.opt(container_id, active_elements_collection, Feel::Always);
         self.opt(container_id, output_element, Feel::Always);
@@ -326,8 +335,9 @@ impl Check {
         } in tools
         {
             match kind {
-                AdHocToolKind::ServiceTask { job_type } => {
-                    self.field(element_id, job_type, Feel::Marked)
+                AdHocToolKind::ServiceTask { job_type, priority } => {
+                    self.field(element_id, job_type, Feel::Marked);
+                    self.opt(element_id, priority, Feel::Marked);
                 }
                 AdHocToolKind::UserTask(props) => self.user_task(element_id, props),
                 AdHocToolKind::ScriptTask {
@@ -339,7 +349,9 @@ impl Check {
                     propagate_all_parent_variables: _,
                     propagate_all_child_variables: _,
                 } => self.opt(element_id, process_id, Feel::Marked),
-                AdHocToolKind::SubProcess { start_event: _ } | AdHocToolKind::Other => {}
+                AdHocToolKind::SubProcess { start_event: _ }
+                | AdHocToolKind::CompensationThrow { activity_ref: _ }
+                | AdHocToolKind::Other => {}
             }
             self.io(element_id, io);
         }

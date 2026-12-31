@@ -378,54 +378,191 @@ fn request_fields_of_served_operations_are_all_triaged() {
     }
 }
 
-/// The source text of every sort dispatcher for `schema` in `main.rs`: from
-/// each `models::<schema>| (r.field…` extractor up to the following
-/// `query::paginate(` / `query::paginate_pinned(` call, plus the body of any named accessor fn the window
-/// delegates to (e.g. `job_sort_val`).
-fn sort_dispatcher_sources(main_rs: &str, schema: &str) -> Vec<String> {
+/// The paging calls that end a sort dispatcher, as the prefix of the callee's
+/// name: `query::paginate` also covers `paginate_pinned`, `paginate_seek`, ….
+const PAGING_CALLS: [&str; 2] = ["query::paginate", "offset_page"];
+
+/// The fns that read a request's sort list but neither page it nor hold its
+/// dispatcher: `(schema, enclosing fn, the accessor whose arms sort the rows)`.
+/// The accessor alone is checked, not the fn's own text. A fn that does not
+/// page and is not listed here fails the guard, as does an entry nothing needs.
+const SORT_HAND_OFFS: &[(&str, &str, &str)] = &[
+    // The unfiltered window defers every other sort to the general pipeline.
+    (
+        "ProcessInstanceSearchQuerySortRequest",
+        "unfiltered_store_window",
+        "process_instance_sort_val",
+    ),
+    // Query-layer fronts: a sort the layer does not serve falls back to the
+    // in-memory pipeline, which sorts by the accessor.
+    (
+        "ProcessInstanceSearchQuerySortRequest",
+        "search_process_instances_impl",
+        "process_instance_sort_val",
+    ),
+    (
+        "ElementInstanceSearchQuerySortRequest",
+        "search_element_instances_blocking",
+        "element_instance_sort_val",
+    ),
+    (
+        "IncidentSearchQuerySortRequest",
+        "sort_list",
+        "incident_sort_val",
+    ),
+    (
+        "UserTaskSearchQuerySortRequest",
+        "sort_list",
+        "user_task_sort_val",
+    ),
+    (
+        "VariableSearchQuerySortRequest",
+        "sort_list",
+        "variable_sort_val",
+    ),
+    (
+        "ResourceSearchQuerySortRequest",
+        "sort",
+        "resource_sort_val",
+    ),
+    (
+        "AuditLogSearchQuerySortRequest",
+        "sort",
+        "audit_log_sort_val",
+    ),
+    // Both the walked and the in-memory page sort by the accessor.
+    (
+        "MessageSubscriptionSearchQuerySortRequest",
+        "search_message_subscriptions_impl",
+        "msg_sub_sort_val",
+    ),
+    (
+        "CorrelatedMessageSubscriptionSearchQuerySortRequest",
+        "search_correlated_message_subscriptions_impl",
+        "corr_sort_val",
+    ),
+];
+
+/// The end of the fn whose definition is on the line containing `at`: past its
+/// closing `}` at the definition's indentation, or past the line itself for a
+/// one-line fn or a bodiless declaration. `None` if it never closes.
+fn fn_end(text: &str, at: usize) -> Option<usize> {
+    let line_start = text[..at].rfind('\n').map_or(0, |p| p + 1);
+    let line_end = text[at..].find('\n').map_or(text.len(), |p| at + p);
+    let line = &text[line_start..line_end];
+    if line.ends_with(['}', ';']) {
+        return Some(line_end);
+    }
+    let indent: String = line.chars().take_while(|c| *c == ' ').collect();
+    let close = format!("\n{indent}}}\n");
+    text[at..].find(&close).map(|e| at + e + close.len())
+}
+
+/// The name and end offset of the innermost fn enclosing `at`.
+fn enclosing_fn(text: &str, at: usize) -> Option<(&str, usize)> {
+    let mut line_end = at;
+    loop {
+        let line_start = text[..line_end].rfind('\n').map_or(0, |p| p + 1);
+        let line = &text[line_start..line_end];
+        if let Some((head, tail)) = line.split_once("fn ")
+            && head.split_whitespace().all(|word| {
+                matches!(word, "pub" | "const" | "async" | "unsafe") || word.starts_with("pub(")
+            })
+            && let Some(end) = fn_end(text, line_start)
+            && end > at
+        {
+            let name = tail
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or_default();
+            return Some((name, end));
+        }
+        line_end = line_start.checked_sub(1)?;
+    }
+}
+
+/// The offset of the first [`PAGING_CALLS`] call in `code`.
+fn first_paging_call(code: &str) -> Option<usize> {
+    PAGING_CALLS
+        .iter()
+        .flat_map(|call| code.match_indices(call))
+        .filter(|(i, call)| {
+            code[i + call.len()..]
+                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                .starts_with('(')
+        })
+        .map(|(i, _)| i)
+        .min()
+}
+
+/// The source text of every sort dispatcher for `schema` in `source`: from
+/// each `models::<schema>| (r.field…` extractor up to the following paging
+/// call ([`PAGING_CALLS`]) in the same fn, plus the body of any named accessor
+/// fn the window delegates to (e.g. `job_sort_val`). An extractor whose fn does
+/// not page must be one of `hand_offs`, and is then represented by its
+/// accessor; anything else is an error, because a window with no known end
+/// would take in other handlers' arms (#4945).
+fn sort_dispatcher_sources(
+    source: &str,
+    schema: &str,
+    hand_offs: &[(&str, &str, &str)],
+) -> Result<Vec<String>, String> {
     let needle = format!("models::{schema}|");
-    main_rs
+    source
         .match_indices(&needle)
         .map(|(at, _)| {
-            let rest = &main_rs[at..];
-            let end = ["query::paginate(", "query::paginate_pinned("]
+            let (name, fn_end) = enclosing_fn(source, at)
+                .ok_or_else(|| format!("{schema}: no fn encloses the sort extractor"))?;
+            let body = &source[at..fn_end];
+            let window = if let Some(end) = first_paging_call(body) {
+                body[..end].to_string()
+            } else if let Some((_, _, accessor)) = hand_offs
                 .iter()
-                .filter_map(|call| rest.find(call))
-                .min()
-                .unwrap_or(rest.len());
-            let mut window = rest[..end].to_string();
-            // Follow, transitively, the named `*_sort_val` accessors the
-            // window calls or passes as a fn pointer (e.g. `job_sort_val`),
-            // and the shared-crate search fn it falls back to
-            // (`nanobpmn_search::<module>::<fn>(`), whose own dispatcher then
-            // supplies the arms a layer-only front window does not spell.
-            let mut followed = BTreeSet::new();
-            loop {
-                let pending: Vec<String> = delegated_fns(&window)
-                    .into_iter()
-                    .filter(|name| !followed.contains(name))
-                    .collect();
-                if pending.is_empty() {
-                    break;
-                }
-                for name in pending {
-                    let start = main_rs
-                        .find(&format!("fn {name}("))
-                        .or_else(|| main_rs.find(&format!("fn {name}<")));
-                    if let Some(start) = start {
-                        let body = &main_rs[start..];
-                        let stop = body.find("\n}\n").unwrap_or(body.len());
-                        window.push_str(&body[..stop]);
-                    }
-                    followed.insert(name);
-                }
-            }
-            window
+                .find(|(s, f, _)| *s == schema && *f == name)
+            {
+                (*accessor).to_string()
+            } else {
+                return Err(format!(
+                    "{schema}: `{name}` reads the sort list but makes no known paging call - \
+                     add its paging helper to PAGING_CALLS, or the fn to SORT_HAND_OFFS"
+                ));
+            };
+            follow_delegated_fns(source, window)
         })
         .collect()
 }
 
-/// The fns a sort dispatcher window delegates to: every `*_sort_val`
+/// `window` plus, transitively, the bodies of the named `*_sort_val` /
+/// `*_sort_field` accessors it calls or passes as a fn pointer (e.g.
+/// `job_sort_val`), and of the shared-crate search fn it falls back to
+/// (`nanobpmn_search::<module>::<fn>(`), whose own dispatcher then supplies
+/// the arms a layer-only front window does not spell.
+fn follow_delegated_fns(source: &str, mut window: String) -> Result<String, String> {
+    let mut followed = BTreeSet::new();
+    loop {
+        let pending: Vec<String> = delegated_fns(&window)
+            .into_iter()
+            .filter(|name| !followed.contains(name))
+            .collect();
+        if pending.is_empty() {
+            return Ok(window);
+        }
+        for name in pending {
+            let start = source
+                .find(&format!("fn {name}("))
+                .or_else(|| source.find(&format!("fn {name}<")));
+            if let Some(start) = start {
+                let end = fn_end(source, start)
+                    .ok_or_else(|| format!("`{name}`: no closing brace found"))?;
+                window.push('\n');
+                window.push_str(&source[start..end]);
+            }
+            followed.insert(name);
+        }
+    }
+}
+
+/// The fns a sort dispatcher window delegates to: every `*_sort_val` / `*_sort_field`
 /// identifier (called or passed as a fn pointer) and every
 /// `nanobpmn_search::<module>::<fn>` it calls.
 fn delegated_fns(window: &str) -> BTreeSet<String> {
@@ -441,10 +578,12 @@ fn delegated_fns(window: &str) -> BTreeSet<String> {
         tail[..end].to_string()
     };
     let mut names = BTreeSet::new();
-    for (i, _) in window.match_indices("_sort_val") {
-        let next = window[i + "_sort_val".len()..].chars().next();
-        if next.is_none_or(|c| !is_ident(c)) {
-            names.insert(format!("{}_sort_val", ident_before(i)));
+    for suffix in ["_sort_val", "_sort_field"] {
+        for (i, _) in window.match_indices(suffix) {
+            let next = window[i + suffix.len()..].chars().next();
+            if next.is_none_or(|c| !is_ident(c)) {
+                names.insert(format!("{}{suffix}", ident_before(i)));
+            }
         }
     }
     for (i, m) in window.match_indices("nanobpmn_search::") {
@@ -457,19 +596,105 @@ fn delegated_fns(window: &str) -> BTreeSet<String> {
             }
         }
     }
-    names.retain(|n| !n.is_empty() && n != "_sort_val");
+    names.retain(|n| !n.is_empty() && n != "_sort_val" && n != "_sort_field");
     names
 }
 
-/// Defect-class guard (#1298): a sort `field` value that the manifest marks as
-/// honoured (no `unhonoured #N` note) must have an explicit arm in its
-/// endpoint's sort dispatcher. The dispatchers are stringly
-/// `match field { … _ => key }` closures, so an unhandled value silently falls
-/// through to entity-key order with a 200 — exactly the bug #1298 fixed for 60+
-/// values. This makes a forgotten arm (or a dropped `unhonoured` marker without
-/// an implementation) fail CI instead.
+/// Two dispatchers sharing the `count` sort value, the first without its arm,
+/// each paging with `paging` (#4945).
+fn dispatchers_sharing_a_sort_value(paging: &str) -> String {
+    format!(
+        "impl S {{\n    fn by_error(&self) {{\n        \
+         let sort = keys(|r: &models::ErrorSortRequest| (r.field.clone(), r.order));\n        \
+         sort_items(&sort, |r, f| match f {{\n            \"message\" => r.message,\n            \
+         _ => r.key,\n        }});\n        {paging}\n    }}\n\n    \
+         fn by_definition(&self) {{\n        \
+         let sort = keys(|r: &models::DefinitionSortRequest| (r.field.clone(), r.order));\n        \
+         sort_items(&sort, |r, f| match f {{\n            \"count\" => r.count,\n            \
+         _ => r.key,\n        }});\n        {paging}\n    }}\n}}\n"
+    )
+}
+
 #[test]
-fn honoured_sort_field_values_have_an_explicit_dispatcher_arm() {
+fn a_sort_dispatcher_window_never_reaches_another_handlers_arms() {
+    for paging in [
+        "offset_page(items, page)",
+        "query::paginate(items, page)",
+        "query::paginate_pinned(items, page)",
+        "query::paginate_seek(items, page)",
+    ] {
+        let source = dispatchers_sharing_a_sort_value(paging);
+        let by_error = sort_dispatcher_sources(&source, "ErrorSortRequest", &[]).expect(paging);
+        assert_eq!(by_error.len(), 1, "{paging}");
+        assert!(by_error[0].contains("\"message\""), "{paging}");
+        assert!(!by_error[0].contains("\"count\""), "{}", by_error[0]);
+        let by_definition =
+            sort_dispatcher_sources(&source, "DefinitionSortRequest", &[]).expect(paging);
+        assert!(by_definition[0].contains("\"count\""), "{paging}");
+    }
+}
+
+/// A paging helper the guard does not know is an error, not a longer window,
+/// even when a later fn makes a known paging call.
+#[test]
+fn a_sort_dispatcher_with_an_unknown_paging_call_is_rejected() {
+    let mut source = dispatchers_sharing_a_sort_value("new_pager(items, page)");
+    source.push_str("fn later() {\n    offset_page(items, page)\n}\n");
+    let err = sort_dispatcher_sources(&source, "ErrorSortRequest", &[]).expect_err("no boundary");
+    assert!(err.contains("`by_error`"), "{err}");
+}
+
+/// A listed hand-off is checked against its accessor alone, whose window ends
+/// with the accessor even when it is an indented (nested) fn.
+#[test]
+fn a_sort_hand_off_is_checked_against_its_accessor() {
+    let mut source = dispatchers_sharing_a_sort_value("hand_off(sort)");
+    source.push_str(
+        "mod m {\n    fn error_sort_val(r: &R, f: &str) -> V {\n        \
+         match f {\n            \"key\" => r.key,\n        }\n    }\n\n    \
+         fn other() {\n        \"count\"\n    }\n}\n",
+    );
+    let hand_offs = [("ErrorSortRequest", "by_error", "error_sort_val")];
+    let windows =
+        sort_dispatcher_sources(&source, "ErrorSortRequest", &hand_offs).expect("hand-off");
+    assert_eq!(windows.len(), 1);
+    assert!(windows[0].contains("\"key\""), "{}", windows[0]);
+    assert!(!windows[0].contains("\"message\""), "{}", windows[0]);
+    assert!(!windows[0].contains("\"count\""), "{}", windows[0]);
+}
+
+#[test]
+fn enclosing_fn_skips_fns_that_close_before_the_offset() {
+    let source = "pub(crate) async fn outer() {\n    fn one_line() {}\n    \
+                  fn nested() {\n        a;\n    }\n    here;\n}\nstatic X: u8 = there;\n";
+    let at = |needle: &str| source.find(needle).expect(needle);
+    let name = |needle: &str| enclosing_fn(source, at(needle)).map(|(name, _)| name);
+    assert_eq!(name("a;"), Some("nested"));
+    assert_eq!(name("here;"), Some("outer"));
+    assert_eq!(name("there;"), None);
+}
+
+/// Every [`SORT_HAND_OFFS`] entry is still needed: without it, its schema has
+/// an extractor the guard cannot bound.
+#[test]
+fn sort_hand_offs_are_all_needed() {
+    let source = sort_dispatcher_corpus();
+    let stale: Vec<_> = SORT_HAND_OFFS
+        .iter()
+        .filter(|entry| {
+            let others: Vec<_> = SORT_HAND_OFFS
+                .iter()
+                .filter(|e| e != entry)
+                .copied()
+                .collect();
+            sort_dispatcher_sources(&source, entry.0, &others).is_ok()
+        })
+        .collect();
+    assert!(stale.is_empty(), "stale SORT_HAND_OFFS entries: {stale:#?}");
+}
+
+/// The text of every source file that can hold a sort dispatcher.
+fn sort_dispatcher_corpus() -> String {
     // Sort dispatchers live in `main.rs` and, for operations shared with the
     // WASM read surface (#1883, #1898), in the `nano-search` crate - scan both,
     // every module of the shared crate (listed from disk, so a newly migrated
@@ -493,11 +718,29 @@ fn honoured_sort_field_values_have_an_explicit_dispatcher_arm() {
     sources.insert(0, repo_root().join("server/src/main.rs"));
     // Handler modules that own their own sort dispatcher.
     sources.push(repo_root().join("server/src/global_task_listeners.rs"));
-    let main_rs = sources
+    sources
         .iter()
         .map(|p| std::fs::read_to_string(p).expect("read sort dispatcher source"))
+        // REST handlers moved out of `main.rs` (#3380) stay under the guard.
+        .chain(
+            crate::rest::AREA_SOURCES
+                .iter()
+                .map(|(_, src)| (*src).to_owned()),
+        )
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
+
+/// Defect-class guard (#1298): a sort `field` value that the manifest marks as
+/// honoured (no `unhonoured #N` note) must have an explicit arm in its
+/// endpoint's sort dispatcher. The dispatchers are stringly
+/// `match field { … _ => key }` closures, so an unhandled value silently falls
+/// through to entity-key order with a 200 — exactly the bug #1298 fixed for 60+
+/// values. This makes a forgotten arm (or a dropped `unhonoured` marker without
+/// an implementation) fail CI instead.
+#[test]
+fn honoured_sort_field_values_have_an_explicit_dispatcher_arm() {
+    let source = sort_dispatcher_corpus();
     let mut unhandled = Vec::new();
     for (entry, note) in read_manifest() {
         if note.is_some() {
@@ -509,7 +752,8 @@ fn honoured_sort_field_values_have_an_explicit_dispatcher_arm() {
         else {
             continue;
         };
-        let sources = sort_dispatcher_sources(&main_rs, schema);
+        let sources = sort_dispatcher_sources(&source, schema, SORT_HAND_OFFS)
+            .unwrap_or_else(|e| panic!("{e}"));
         let quoted = format!("\"{value}\"");
         if sources.is_empty() || sources.iter().any(|src| !src.contains(&quoted)) {
             unhandled.push(entry);
@@ -594,15 +838,8 @@ fn fn_source(name: &str) -> Option<String> {
         let Some(at) = text.find(&needle) else {
             continue;
         };
-        let line_start = text[..at].rfind('\n').map_or(0, |p| p + 1);
-        let indent: String = text[line_start..]
-            .chars()
-            .take_while(|c| *c == ' ')
-            .collect();
-        let rest = &text[at..];
-        let close = format!("\n{indent}}}\n");
-        let end = rest.find(&close).map_or(rest.len(), |e| e + close.len());
-        return Some(rest[..end].to_string());
+        let end = fn_end(&text, at).unwrap_or(text.len());
+        return Some(text[at..end].to_string());
     }
     None
 }
