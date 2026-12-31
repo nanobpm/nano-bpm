@@ -2,7 +2,8 @@
 # journal checkpoint promotion and recovery it shares its barrier with (#4610),
 # and for the directory swap and log closing of a leader-durable promotion
 # (#4828): NTFS refuses to move a directory while a file in it is open. It also
-# checks that a deliberate crash point is not taken for a real abort (#4891).
+# checks that a deliberate crash point is not taken for a real abort (#4891), and
+# that a crash is reported after the harness has reaped the child (#4973).
 #
 # `cargo xwin clippy` (ci.yml) only type-checks the Windows code: it cannot show
 # that NTFS accepts FlushFileBuffers on a directory handle, that FILE_ID_INFO
@@ -40,6 +41,7 @@ on:
       - 'server/tests/history_split_e2e.rs'
       - 'server/tests/server_guard/**'
       - 'server/tests/support/ports.rs'
+      - 'server/tests/support/reaping_guard.rs'
       - 'server/crates/nano-server-storage/src/basecopy_transfer.rs'
       - 'server/crates/nano-server-storage/src/durable_fs.rs'
       - 'server/crates/nano-server-storage/src/handover.rs'
@@ -133,7 +135,10 @@ jobs:
               { echo "::error::expected exactly $# $pkg tests to run and pass"; exit 1; }
           }
           run nano-server-storage --lib "${storage[@]}"
-          run nano-server-storage --test=crash_point a_crash_point_is_a_kill_and_an_abort_is_a_crash
+          run nano-server-storage --test=crash_point \
+            a_crash_point_is_a_kill_and_an_abort_is_a_crash \
+            reaping_guard::a_crash_of_a_reaped_child_fails_its_test \
+            reaping_guard::reaped_guard_sends_no_signal
           run nano-server-raft --lib "${raft[@]/#/raft::tests::}" "${promotion[@]}"
 
       - name: Run the layout store tests on NTFS

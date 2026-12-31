@@ -1979,6 +1979,8 @@ fn follow_blocking(
             // (#4455 review).
             engine.evict_instances(&outcome.terminal_keys);
         }
+        // A standby serves no Raft snapshot, so nobody needs these (#4957).
+        engine.ended_elements_projected();
         if !swept && store.exported_position() as u64 >= recovered_to {
             engine.evict_completed();
             swept = true;

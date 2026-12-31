@@ -212,6 +212,14 @@ pub trait ProjectionSink: Send + Sync {
         None
     }
 
+    /// Runs `then` once every event exported so far is durably projected: at
+    /// once for a sink whose export projects synchronously, else when its
+    /// target acknowledged them all (#5018 review). A callback must cover the
+    /// earlier ones: a sink may drop one it has not run when a later one comes.
+    fn once_acknowledged(&self, then: Box<dyn FnOnce() + Send>) {
+        then();
+    }
+
     /// Called once the boot-staged tail has been fully redelivered (#2634),
     /// before the first live batch. A no-op for sinks with no boot state.
     fn boot_redelivered(&self) {}

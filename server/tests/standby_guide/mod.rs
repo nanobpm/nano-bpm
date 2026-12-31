@@ -9,7 +9,15 @@
 //! Only what a reader adapts is replaced: paths, ports and host names. The two
 //! hosts are two directories.
 
-use super::*;
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use crate::server_guard::ServerGuard;
+use crate::standby_go_live::harness::*;
+use crate::{common, ports};
 
 const GUIDE: &str = include_str!("../../../docs/upgrading/standby-go-live.md");
 const SERVER: &str = "nanobpm-gateway-rest-server";
