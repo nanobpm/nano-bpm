@@ -412,6 +412,34 @@ fn vm_steps_of(c: &Connection, resource: &ResourceDecl, spec: &QuerySpec) -> i32
     stmt.get_status(rusqlite::StatementStatus::VmStep)
 }
 
+/// [`seed_history`] with half of the history turned into failed jobs and the
+/// other half given its own type, so [`both_sides_dense`] matches only the
+/// five other jobs.
+fn seed_split_history(c: &Connection, history: i64) -> rusqlite::Result<()> {
+    seed_history(c, history)?;
+    let done = state_code(JobState::Completed);
+    c.execute(
+        "UPDATE jobs SET job_type = 'half' WHERE state = ?1 AND key % 4 = 1",
+        [done],
+    )?;
+    c.execute(
+        "UPDATE jobs SET state = ?2 WHERE state = ?1 AND key % 4 = 3",
+        [done, state_code(JobState::Failed)],
+    )?;
+    Ok(())
+}
+
+/// Two negations that each match half of [`seed_split_history`]'s history:
+/// neither is sparse enough to drive the read (#4180), so it examines every
+/// job to find the few matching both.
+fn both_sides_dense() -> Vec<Predicate> {
+    let failed = Value::Int(state_code(JobState::Failed));
+    vec![
+        Predicate::new("state", Op::Neq, vec![failed]),
+        Predicate::new("type", Op::Neq, vec![Value::Text("half".to_owned())]),
+    ]
+}
+
 /// #3978: an open-state search (alone or with a `type`) costs O(open jobs),
 /// not O(every job ever completed). On a node with 1.26M completed jobs and
 /// ~120 open ones it walked the whole key-order (or type) index: 28 s/call.
@@ -531,6 +559,7 @@ fn partial_indexes_match_a_guard() {
     let column = JOBS.field(OPEN_GUARD.field).unwrap().column;
     assert_eq!(OPEN_WHERE, OPEN_GUARD.sql(column));
     assert_eq!(CLOSED_WHERE, CLOSED_GUARD.sql(column));
+    assert_eq!(NOT_CLOSED_WHERE, CLOSED_GUARD.complement_sql(column));
     let retries = JOBS.field(RETRIES_LEFT_GUARD.field).unwrap().column;
     assert_eq!(RETRIES_LEFT_WHERE, RETRIES_LEFT_GUARD.sql(retries));
     // A nullable text field's partial index holds its non-NULL rows: every
@@ -549,6 +578,7 @@ fn partial_indexes_match_a_guard() {
     for i in partial {
         assert!(
             matches!(i.where_clause, Some(w) if w == OPEN_WHERE || w == CLOSED_WHERE
+                || w == NOT_CLOSED_WHERE
                 || w == RETRIES_LEFT_WHERE || not_null.iter().any(|n| n == w)),
             "{}",
             i.name
@@ -989,11 +1019,7 @@ fn capped_count_is_exact_below_the_cap_and_flags_above_it() {
 fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
     use crate::query::step_budget::{STEP_GRANULARITY, steps_for_rows};
     use crate::query::{count_matching, count_matching_capped, count_matching_capped_steps};
-    let open = vec![Predicate {
-        field: "state".to_owned(),
-        op: Op::Neq,
-        values: vec![Value::Int(state_code(JobState::Completed))],
-    }];
+    let open = both_sides_dense();
     let cap = 100;
     let budget = steps_for_rows(cap);
     let mut spent = Vec::new();
@@ -1001,7 +1027,7 @@ fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
         let store = ReadStore::open(None).unwrap();
         store
             .with_read_conn(|c| {
-                seed_history(c, history)?;
+                seed_split_history(c, history)?;
                 let exact = count_matching(c, &JOBS, &open)?;
                 assert_eq!(exact, 5);
                 let (n, capped, steps) = count_matching_capped_steps(c, &JOBS, &open, cap, budget)?;
@@ -1034,13 +1060,9 @@ fn page_scan_behind_a_sparse_filter_fails_closed_on_the_step_budget() {
     let store = ReadStore::open(None).unwrap();
     store
         .with_read_conn(|c| {
-            seed_history(c, 60_000)?;
+            seed_split_history(c, 60_000)?;
             let spec = QuerySpec {
-                predicates: vec![Predicate {
-                    field: "state".to_owned(),
-                    op: Op::Neq,
-                    values: vec![Value::Int(state_code(JobState::Completed))],
-                }],
+                predicates: both_sides_dense(),
                 limit: 10,
                 ..QuerySpec::default()
             };

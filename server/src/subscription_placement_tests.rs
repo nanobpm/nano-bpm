@@ -2777,14 +2777,13 @@ async fn create_routing_survives_cancellation_before_submission() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -2839,14 +2838,13 @@ async fn detached_create_reports_apply_errors() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     std::collections::BTreeMap::new(),
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -2889,14 +2887,13 @@ async fn detached_create_reports_durable_failure() {
             let mut created = apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     std::collections::BTreeMap::new(),
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))?;
@@ -2991,14 +2988,13 @@ async fn cancelled_create_holds_admission_charge_until_actor_finishes() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     std::collections::BTreeMap::new(),
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -3095,14 +3091,13 @@ async fn detached_create_publish_right_after_answer_correlates() {
             let mut created = apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))?;
@@ -3212,14 +3207,13 @@ async fn detached_create_answers_at_commit_while_subscription_target_stalls() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -3338,14 +3332,13 @@ async fn multi_node_create_routes_before_answering() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -3418,14 +3411,13 @@ async fn publish_waits_on_a_pending_subscription_open() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -3484,14 +3476,13 @@ async fn create_await_payment_detached(server: &ServerImpl, order: &str) -> u64 
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -4219,14 +4210,13 @@ async fn two_target_stall_past_gate_deadline_fails_retryably_instead_of_losing_m
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -4438,14 +4428,13 @@ async fn drain_buffered_backlog_remotely(
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -4656,14 +4645,13 @@ async fn restart_after_create_before_subscription_open_recovers_and_gates_publis
                 apply_create_instance_direct(
                     engine,
                     Command::create_instance_versioned(
-                        process_id.clone(),
+                        process_id,
                         variables,
                         Vec::new(),
                         None,
                         sel_key,
                         sel_ver,
                     ),
-                    &process_id,
                     None,
                 )
                 .map_err(|e| (500, e.to_string()))
@@ -6610,14 +6598,13 @@ async fn publish_via_other_node_waits_for_a_pending_open_on_the_create_node() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
