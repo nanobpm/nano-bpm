@@ -129,6 +129,8 @@ struct Disk {
     syncs: Vec<(u64, PathBuf)>,
     /// Whether syncing the directory fails.
     broken: bool,
+    /// Whether the syncs of the SQLite files below the root are also made.
+    real_syncs: bool,
     /// The paths below the root whose syncs are not recorded.
     ignored: Option<fn(&str) -> bool>,
     /// Whether the images are those of a process kill, not of a power loss.
@@ -342,6 +344,7 @@ impl Recorder {
             images: Vec::new(),
             syncs: Vec::new(),
             broken: false,
+            real_syncs: false,
             ignored: None,
             kills: false,
         };
@@ -355,7 +358,8 @@ impl Recorder {
 
     /// [`Self::start`], recording the syncs of every SQLite file opened from now
     /// on, for code that opens its stores itself. The recording VFS stays the
-    /// default one of this process.
+    /// default one of this process, but leaves out real syncs only below the
+    /// directory of an active recorder.
     pub fn start_with_stores(dir: &Path) -> Self {
         let vfs = register_vfs();
         // SAFETY: a registered VFS, which is never freed; registering it again
@@ -382,6 +386,14 @@ impl Recorder {
         disk.images.clear();
         disk.kills = true;
         disk.capture();
+    }
+
+    /// Also makes every later sync of a SQLite file below the directory, for a
+    /// test that compares them with the recorded ones.
+    pub fn make_real_syncs(&self) {
+        let mut disks = disks();
+        let disk = disks.iter_mut().find(|d| d.root == self.root).unwrap();
+        disk.real_syncs = true;
     }
 
     /// Makes every later sync of the directory fail, or succeed again.
@@ -600,12 +612,11 @@ fn committed(path: &Path) {
     }
 }
 
-/// Records the sync and does not do it: what survives a loss is up to the
-/// model, and the tests start hundreds of nodes. Only a thread that observes
-/// SQLite's own syncs (`native_syncs`) makes them too.
+/// Records the sync. Below the directory of an active recorder it does not do
+/// it: what survives a loss there is up to the model.
 unsafe extern "C" fn file_sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
     let open = open_files().get(&(file as usize)).cloned().unwrap();
-    if syncs_are_observed() {
+    if needs_real_sync(&open.path) {
         // SAFETY: the default VFS's own sync, on the file it opened.
         let rc = unsafe { (open.sync)(file, flags) };
         if rc != ffi::SQLITE_OK {
@@ -622,12 +633,11 @@ unsafe extern "C" fn file_sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_
     ffi::SQLITE_OK
 }
 
-/// Whether this thread runs in `native_syncs::observe`.
-fn syncs_are_observed() -> bool {
-    #[cfg(test)]
-    return native_syncs::observing();
-    #[cfg(not(test))]
-    false
+/// Whether SQLite must really sync `path`: a power loss is modelled only below
+/// the directory of an active [`Recorder`], every other file is on a real disk.
+fn needs_real_sync(path: &Path) -> bool {
+    let modelled = |d: &Disk| path.starts_with(&d.root) && !d.real_syncs;
+    !disks().iter().any(modelled)
 }
 
 unsafe extern "C" fn vfs_delete(
@@ -685,11 +695,6 @@ mod native_syncs {
         SEEN.set(Some(Vec::new()));
         f();
         SEEN.take().unwrap()
-    }
-
-    /// Whether this thread runs in [`observe`].
-    pub fn observing() -> bool {
-        SEEN.with_borrow(Option::is_some)
     }
 
     /// # Safety
@@ -936,6 +941,7 @@ mod tests {
 
         let dir = temp_dir("native");
         let recorder = Recorder::start(&dir);
+        recorder.make_real_syncs();
         let db = rusqlite::Connection::open(store_uri(&dir.join("db"))).unwrap();
         let check = |sql: &str, expected: &[&str]| {
             let native = native_syncs::observe(|| db.execute_batch(sql).unwrap());
@@ -967,5 +973,49 @@ mod tests {
         drop(db);
         drop(recorder);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The recording VFS is the default of the whole process, so a store that
+    /// no recorder watches must still reach the disk through it (#4960).
+    #[test]
+    fn only_a_store_below_an_active_recorder_skips_its_real_syncs() {
+        let dir = temp_dir("scope");
+        // A sibling whose name starts like the watched directory's.
+        let other = temp_dir("scope").with_extension("other");
+        let _ = fs::remove_dir_all(&other);
+        fs::create_dir_all(&other).unwrap();
+        let recorder = Recorder::start_with_stores(&dir);
+        let open = |dir: &Path| {
+            let db = rusqlite::Connection::open(dir.join("db")).unwrap();
+            db.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE t (x)",
+            )
+            .unwrap();
+            db
+        };
+        let (inside, outside) = (open(&dir), open(&other));
+        recorder.take_syncs();
+        let insert = |db: &rusqlite::Connection| {
+            native_syncs::observe(|| db.execute_batch("INSERT INTO t VALUES (1)").unwrap())
+        };
+        let wal = |dir: &Path| fs::metadata(dir.join("db-wal")).unwrap().ino();
+
+        assert_eq!(insert(&outside), [wal(&other)], "outside the directory");
+        assert!(
+            recorder.take_syncs().is_empty(),
+            "syncs of another directory"
+        );
+
+        assert!(insert(&inside).is_empty(), "a recorded store");
+        let recorded = [(wal(&dir), PathBuf::from("db-wal"))];
+        assert_eq!(recorder.take_syncs(), recorded);
+
+        drop(recorder);
+        // SQLite still owes the directory sync of the WAL it created.
+        let owed = [wal(&dir), fs::metadata(&dir).unwrap().ino()];
+        assert_eq!(insert(&inside), owed, "after the recorder");
+        drop((inside, outside));
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&other).unwrap();
     }
 }
