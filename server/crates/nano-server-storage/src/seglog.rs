@@ -1005,6 +1005,27 @@ impl SegShared {
             .join(format!("{SEG_PREFIX}{start:020}{SEG_SUFFIX}"))
     }
 
+    /// The bytes of the records after the last segment in `sealed`, which the
+    /// caller holds locked. A seal renames the active segment well before it
+    /// registers it, and that segment can be far past its size limit while a
+    /// checkpoint defers seals: it counts as active until then (#5070).
+    pub(crate) fn unregistered_bytes(&self, _sealed: &[SealedSeg]) -> u64 {
+        let bytes = |path: &Path| fs::metadata(path).ok().map(|m| m.len());
+        // At most one seal can be in progress: it cannot register its segment,
+        // and so not end, while the lock is held.
+        let sealing = self.sealed_name(self.active_start.load(Ordering::Acquire));
+        let before = bytes(&sealing);
+        let active = bytes(&self.active_path).unwrap_or(0);
+        if let Some(b) = before {
+            return b.saturating_add(active);
+        }
+        match bytes(&sealing) {
+            // Renamed since the first look: read the new active segment.
+            Some(b) => b.saturating_add(bytes(&self.active_path).unwrap_or(0)),
+            None => active,
+        }
+    }
+
     fn head_path(&self) -> PathBuf {
         self.dir.join(HEAD_NAME)
     }
