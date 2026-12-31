@@ -15848,8 +15848,16 @@ mod tests {
                     let floor = store.exported_position() as u64;
                     let local = TailRoute::Local;
                     let state = journal.engine_state();
-                    seglog::restore_pending_reseeds_before_tail(&store, &dir, 0, floor, &[], local)
-                        .unwrap();
+                    seglog::restore_pending_reseeds_before_tail(
+                        &store,
+                        &dir,
+                        0,
+                        floor,
+                        &[],
+                        local,
+                        None,
+                    )
+                    .unwrap();
                     assert!(
                         seglog::finish_pending_reseeds(&store, &dir, 0, Some(state), local, false)
                             .unwrap()

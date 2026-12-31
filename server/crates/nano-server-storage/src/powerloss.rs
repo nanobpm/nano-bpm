@@ -23,6 +23,10 @@
 //! defect: `sqlite_makes_the_syncs_the_model_records` compares the model with
 //! the syncs the bundled SQLite really makes.
 //!
+//! A process kill is the simpler case: it loses nothing that was written, so
+//! what it can leave differs by whole commits. [`Recorder::record_kills`]
+//! captures the files after each of them instead ([`Loss::Nothing`]).
+//!
 //! # What the model assumes
 //!
 //! - SQLite's default VFS is its Unix one, built without
@@ -41,7 +45,7 @@ not one the test-hooks feature also compiles"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CStr, CString, c_char, c_int};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::{self, File};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -49,9 +53,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use rusqlite::ffi;
 
-/// What a power loss takes with it.
+/// What a power loss, or a process kill, takes with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Loss {
+    /// Nothing that was written: a process kill ([`Recorder::record_kills`]).
+    Nothing,
     /// Every unsynced write: file contents, creations, renames and removals.
     Everything,
     /// Unsynced file contents only: the filesystem had already committed the
@@ -127,6 +133,8 @@ struct Disk {
     real_syncs: bool,
     /// The paths below the root whose syncs are not recorded.
     ignored: Option<fn(&str) -> bool>,
+    /// Whether the images are those of a process kill, not of a power loss.
+    kills: bool,
 }
 
 impl Disk {
@@ -184,6 +192,10 @@ impl Disk {
 
     /// Records a completed sync of inode `ino`, if it is on this disk.
     fn synced(&mut self, ino: u64) {
+        if self.kills {
+            // A kill keeps what was not synced, and only a commit adds to it.
+            return;
+        }
         let (tree, paths) = self.listing();
         if let Some(path) = paths.get(&ino) {
             let below = path.strip_prefix(&self.root).unwrap();
@@ -200,7 +212,16 @@ impl Disk {
     /// Captures the disk each [`Loss`] would leave now, unless it was already
     /// captured.
     fn capture(&mut self) {
-        let (current, _) = self.listing();
+        let (current, paths) = self.listing();
+        if self.kills {
+            // A kill loses what a power loss does once everything is synced.
+            for (ino, path) in paths.iter().filter(|(ino, _)| !current.contains_key(ino)) {
+                self.sync_contents(path, *ino);
+            }
+            let image = self.image(Loss::Nothing, &current);
+            self.keep(image);
+            return;
+        }
         let mut losses = vec![(Loss::Everything, self.synced.clone())];
         let none = Entries::new();
         let inos: BTreeSet<u64> = self.synced.keys().chain(current.keys()).copied().collect();
@@ -217,15 +238,20 @@ impl Disk {
         losses.push((Loss::Contents, current));
         for (loss, tree) in losses {
             let image = self.image(loss, &tree);
-            let known = |i: &Image| {
-                i.loss == loss
-                    && i.after == image.after
-                    && i.files == image.files
-                    && i.dirs == image.dirs
-            };
-            if !self.images.iter().any(known) {
-                self.images.push(image);
-            }
+            self.keep(image);
+        }
+    }
+
+    /// Adds `image`, unless it was already captured.
+    fn keep(&mut self, image: Image) {
+        let known = |i: &Image| {
+            i.loss == image.loss
+                && i.after == image.after
+                && i.files == image.files
+                && i.dirs == image.dirs
+        };
+        if !self.images.iter().any(known) {
+            self.images.push(image);
         }
     }
 
@@ -320,6 +346,7 @@ impl Recorder {
             broken: false,
             real_syncs: false,
             ignored: None,
+            kills: false,
         };
         let (tree, paths) = disk.listing();
         for (ino, path) in &paths {
@@ -347,6 +374,18 @@ impl Recorder {
         let mut disks = disks();
         let disk = disks.iter_mut().find(|d| d.root == self.root).unwrap();
         disk.ignored = Some(ignored);
+    }
+
+    /// From now on captures the disks a process kill could leave, not those of a
+    /// power loss: one after each commit of each SQLite file in WAL mode, so a
+    /// transaction over two attached files is also caught between the two.
+    /// Needs [`Self::start_with_stores`] (or [`store_uri`]).
+    pub fn record_kills(&self) {
+        let mut disks = disks();
+        let disk = disks.iter_mut().find(|d| d.root == self.root).unwrap();
+        disk.images.clear();
+        disk.kills = true;
+        disk.capture();
     }
 
     /// Also makes every later sync of a SQLite file below the directory, for a
@@ -436,10 +475,25 @@ pub fn store_uri(path: &Path) -> PathBuf {
 
 type SyncFn = unsafe extern "C" fn(*mut ffi::sqlite3_file, c_int) -> c_int;
 
-/// The files open through the VFS, by `sqlite3_file` address: the default
-/// VFS's sync, the path, and whether the file's first sync also syncs its
-/// directory (as SQLite does for a journal or WAL it created).
-type OpenFiles = BTreeMap<usize, (SyncFn, PathBuf, bool)>;
+type WriteFn =
+    unsafe extern "C" fn(*mut ffi::sqlite3_file, *const c_void, c_int, ffi::sqlite3_int64) -> c_int;
+
+/// A file open through the VFS.
+#[derive(Clone)]
+struct OpenFile {
+    /// The default VFS's own methods.
+    sync: SyncFn,
+    write: WriteFn,
+    path: PathBuf,
+    /// Whether the first sync also syncs the directory, as SQLite does for a
+    /// journal or WAL it created.
+    sync_dir: bool,
+    /// A WAL whose last write was the header of a commit frame.
+    committing: bool,
+}
+
+/// The files open through the VFS, by `sqlite3_file` address.
+type OpenFiles = BTreeMap<usize, OpenFile>;
 
 fn open_files() -> MutexGuard<'static, OpenFiles> {
     static OPEN: OnceLock<Mutex<OpenFiles>> = OnceLock::new();
@@ -484,37 +538,96 @@ unsafe extern "C" fn vfs_open(
 ) -> c_int {
     // SAFETY: SQLite's own arguments, forwarded to the default VFS. After a
     // successful open `file` holds that VFS's method table; the replacement
-    // differs in `xSync` only and is leaked, so it outlives the file.
+    // differs in `xSync` and a WAL's `xWrite` only and is leaked, so it
+    // outlives the file.
     unsafe {
         let rc = (*default_vfs()).xOpen.unwrap()(vfs, name, file, flags, out_flags);
         if rc == ffi::SQLITE_OK && !name.is_null() {
             let mut methods = *(*file).pMethods;
-            let real = methods.xSync.replace(file_sync).unwrap();
+            let sync = methods.xSync.replace(file_sync).unwrap();
+            let write = methods.xWrite.unwrap();
+            if flags & ffi::SQLITE_OPEN_WAL != 0 {
+                methods.xWrite = Some(wal_write);
+            }
             (*file).pMethods = Box::into_raw(Box::new(methods));
-            let created = flags & ffi::SQLITE_OPEN_CREATE != 0
+            let sync_dir = flags & ffi::SQLITE_OPEN_CREATE != 0
                 && flags & (ffi::SQLITE_OPEN_MAIN_JOURNAL | ffi::SQLITE_OPEN_WAL) != 0;
-            open_files().insert(file as usize, (real, path_of(name), created));
+            let open = OpenFile {
+                sync,
+                write,
+                path: path_of(name),
+                sync_dir,
+                committing: false,
+            };
+            open_files().insert(file as usize, open);
         }
         rc
+    }
+}
+
+/// The size of a WAL frame's header. Its second big-endian word is nonzero in
+/// the last frame of a commit only.
+const WAL_FRAME_HEADER: usize = 24;
+
+/// Writes to a WAL, and captures a kill once a commit is whole: SQLite writes a
+/// frame's header, then its page. A transaction so large that it spills the page
+/// cache may rewrite its headers after that; no test here comes near it.
+unsafe extern "C" fn wal_write(
+    file: *mut ffi::sqlite3_file,
+    data: *const c_void,
+    len: c_int,
+    offset: ffi::sqlite3_int64,
+) -> c_int {
+    let open = open_files().get(&(file as usize)).cloned().unwrap();
+    // SAFETY: SQLite's own arguments, forwarded to the default VFS.
+    let rc = unsafe { (open.write)(file, data, len, offset) };
+    if rc != ffi::SQLITE_OK {
+        return rc;
+    }
+    // SAFETY: SQLite passes `len` readable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len as usize) };
+    let committing = bytes.len() == WAL_FRAME_HEADER && bytes[4..8] != [0; 4];
+    if let Some(open) = open_files().get_mut(&(file as usize)) {
+        open.committing = committing;
+    }
+    if open.committing {
+        committed(&open.path);
+    }
+    rc
+}
+
+/// Captures the disk that holds the WAL `path`, if it records kills.
+fn committed(path: &Path) {
+    let mut disks = disks();
+    if !disks.iter().any(|d| d.kills) {
+        return;
+    }
+    let Ok(dir) = path.parent().unwrap().canonicalize() else {
+        return;
+    };
+    for disk in disks.iter_mut().filter(|d| d.kills) {
+        if dir.starts_with(&disk.root) {
+            disk.capture();
+        }
     }
 }
 
 /// Records the sync. Below the directory of an active recorder it does not do
 /// it: what survives a loss there is up to the model.
 unsafe extern "C" fn file_sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
-    let (real, path, with_dir) = open_files().get(&(file as usize)).cloned().unwrap();
-    if needs_real_sync(&path) {
+    let open = open_files().get(&(file as usize)).cloned().unwrap();
+    if needs_real_sync(&open.path) {
         // SAFETY: the default VFS's own sync, on the file it opened.
-        let rc = unsafe { real(file, flags) };
+        let rc = unsafe { (open.sync)(file, flags) };
         if rc != ffi::SQLITE_OK {
             return rc;
         }
     }
-    synced_path(&path);
-    if with_dir {
-        synced_path(path.parent().unwrap());
+    synced_path(&open.path);
+    if open.sync_dir {
+        synced_path(open.path.parent().unwrap());
         if let Some(open) = open_files().get_mut(&(file as usize)) {
-            open.2 = false;
+            open.sync_dir = false;
         }
     }
     ffi::SQLITE_OK
@@ -771,6 +884,49 @@ mod tests {
         assert_eq!(survivors("FULL"), 3);
         drop(db);
         drop(recorder);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A kill keeps every commit, synced or not, and can fall between the two
+    /// files of one transaction.
+    #[test]
+    fn a_kill_is_captured_after_every_commit_of_every_file() {
+        let dir = temp_dir("kills");
+        let recorder = Recorder::start(&dir);
+        let db = rusqlite::Connection::open(store_uri(&dir.join("a"))).unwrap();
+        db.execute("ATTACH ?1 AS b", [store_uri(&dir.join("b")).to_str()])
+            .unwrap();
+        db.execute_batch(
+            "PRAGMA main.journal_mode=WAL; PRAGMA b.journal_mode=WAL; \
+             PRAGMA main.synchronous=OFF; PRAGMA b.synchronous=OFF; \
+             CREATE TABLE main.t (x); CREATE TABLE b.u (x);",
+        )
+        .unwrap();
+        recorder.record_kills();
+        db.execute_batch(
+            "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); \
+             BEGIN; INSERT INTO t VALUES (3); INSERT INTO u VALUES (1); COMMIT;",
+        )
+        .unwrap();
+        let after = dir.with_extension("after");
+        let rows: Vec<(i64, i64)> = recorder
+            .take_images()
+            .iter()
+            .map(|image| {
+                assert_eq!(image.loss, Loss::Nothing);
+                image.restore(&after);
+                let count = |file: &str, table: &str| {
+                    let db = rusqlite::Connection::open(after.join(file)).unwrap();
+                    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                        .unwrap()
+                };
+                (count("a", "t"), count("b", "u"))
+            })
+            .collect();
+        assert_eq!(rows, [(0, 0), (1, 0), (2, 0), (3, 0), (3, 1)]);
+        drop(db);
+        drop(recorder);
+        fs::remove_dir_all(&after).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
