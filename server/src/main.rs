@@ -33456,23 +33456,23 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
         .store
         .projected_positions_nonblocking(num_parts as usize);
 
-    for p in 0..num_parts {
+    let asked = (0..num_parts).filter_map(|p| {
+        let engine = server.engine_handle_for(p)?;
         let owned = server.engine.local_for_partition(p).is_some();
         let led = server
             .raft_registry()
             .get(p)
             .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(node_id));
-        let Some(handle) = server.engine_handle_for(p) else {
-            continue;
-        };
-        let read = instances_debug::ask(&handle, move |journal| {
+        let read = move |journal: &mut Journal| {
             let journaled = journal.seg_shared().and_then(|shared| {
                 let total = shared.per_partition_total.get(p as usize)?;
                 Some(total.load(Ordering::Acquire))
             });
             (instances_debug_summary(journal, now), journaled)
-        })
-        .await;
+        };
+        Some(((p, owned, led), engine, read))
+    });
+    for ((p, owned, led), read) in instances_debug::ask_all(asked).await {
         let Some((summary, journaled)) = read else {
             answer.unavailable(p);
             continue;
