@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::JobRow;
 use crate::query::{
-    ColumnType, FieldDecl, IndexDecl, LiteralGuard, Op, ReadModelError, ResourceDecl,
+    ColumnType, FieldDecl, IndexDecl, LiteralGuard, MixedArms, Op, ReadModelError, ResourceDecl,
 };
 
 /// Operators on an engine-key or exact-text field.
@@ -208,6 +208,7 @@ const NULLABLE_TEXT: &[Op] = &[
 pub const RETRIES_LEFT_GUARD: LiteralGuard = LiteralGuard {
     field: "hasFailedWithRetriesLeft",
     values: &[1],
+    mixed: MixedArms::Whole,
 };
 
 /// The retries-left partial-index predicate: exactly
@@ -227,6 +228,7 @@ pub const OPEN_STATES: &[i64] = &[
 pub const OPEN_GUARD: LiteralGuard = LiteralGuard {
     field: "state",
     values: OPEN_STATES,
+    mixed: MixedArms::Together,
 };
 
 /// The open-jobs partial-index predicate: exactly `OPEN_GUARD.sql("state")`
@@ -282,6 +284,7 @@ pub const CLOSED_STATES: &[i64] = &[
 pub const CLOSED_GUARD: LiteralGuard = LiteralGuard {
     field: "state",
     values: CLOSED_STATES,
+    mixed: MixedArms::PerValue,
 };
 
 /// The closed-jobs partial-index predicate: exactly
@@ -312,9 +315,10 @@ pub const RESOURCES: &[ResourceDecl] = &[JOBS];
 /// (0, 1)` scans and makes them sort (pinned by their plan tests). Open
 /// states read the open partial indexes; closed states seek the
 /// state-leading closed partial index (`qx_jobs_closed_state`), which those
-/// readers cannot use. A mixed open/closed `state` filter walks the
-/// key-order index, which covers `state`, so it is decided from index
-/// entries alone, without touching a table row.
+/// readers cannot use. A mixed open/closed `state IN` in key order (and its
+/// count) is split into an open arm and one arm per closed state, each on
+/// its partial index, and merged (#4190; see [`MixedArms`]). Under any other
+/// sort it stays one term and walks that sort's index.
 pub const INDEXES: &[IndexDecl] = &[
     IndexDecl {
         name: "qx_jobs_key_order",

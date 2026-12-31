@@ -7,7 +7,7 @@
 //! read API evaluates them in memory over the pushed-down candidate set.
 
 use super::ReadModelError;
-use super::field::{ColumnType, FieldDecl, Op, ResourceDecl, Value};
+use super::field::{ColumnType, FieldDecl, LiteralGuard, MixedArms, Op, ResourceDecl, Value};
 
 /// One filter predicate: `field op values`.
 ///
@@ -157,6 +157,11 @@ const SORT_ALIAS: &str = "nano_sort_v";
 /// The key column alias inside a multi-arm cursor query (see [`compile`]).
 const KEY_ALIAS: &str = "nano_key_v";
 
+/// `c IN (?, …)` over `n` bound values.
+fn in_term(c: &str, n: usize) -> String {
+    format!("{c} IN ({})", placeholders(n))
+}
+
 fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
@@ -230,7 +235,7 @@ pub fn predicate_clauses(
             Op::Lt => range("<"),
             Op::Lte => range("<="),
             Op::In if n == 0 => "0".to_owned(),
-            Op::In => format!("{c} IN ({})", placeholders(n)),
+            Op::In => in_term(c, n),
             Op::NotIn if n == 0 => format!("{c} IS NOT NULL"),
             Op::NotIn => format!("({c} IS NOT NULL AND {c} NOT IN ({}))", placeholders(n)),
             // SQLite `GLOB` stops at an embedded NUL, so it disagrees with
@@ -280,6 +285,104 @@ pub fn predicate_clauses(
         params,
         residual,
     })
+}
+
+/// How a conjunction whose `IN` mixes the values of several [`LiteralGuard`]s
+/// is read (#4190): once per arm, each arm on its guard's partial index.
+struct MixedSplit {
+    /// The bound `IN` term, as [`predicate_clauses`] writes it.
+    term: String,
+    /// Disjoint literal terms. ANDed one at a time to the `WHERE`, they select
+    /// each matching row exactly once, and each implies its guard.
+    arms: Vec<String>,
+}
+
+impl MixedSplit {
+    /// `clauses` with the bound `IN` made inert to the planner (unary `+`).
+    /// It still filters, but next to an arm's literal term SQLite could weigh
+    /// it instead, and miss the arm's partial index.
+    fn inert_clauses(&self, clauses: &[String]) -> Vec<String> {
+        clauses
+            .iter()
+            .map(|c| {
+                if *c == self.term {
+                    format!("+{c}")
+                } else {
+                    c.clone()
+                }
+            })
+            .collect()
+    }
+}
+
+/// The [`MixedSplit`] of `predicates`, `None` when they need none. Only an
+/// `IN` whose every value belongs to a guard that allows splitting
+/// ([`MixedArms`]) qualifies; the first such predicate is split.
+fn mixed_split(resource: &ResourceDecl, predicates: &[Predicate]) -> Option<MixedSplit> {
+    predicates.iter().find_map(|p| predicate_split(resource, p))
+}
+
+/// [`mixed_split`] of one predicate.
+fn predicate_split(resource: &ResourceDecl, p: &Predicate) -> Option<MixedSplit> {
+    let f = resource.field(&p.field)?;
+    if p.op != Op::In || !f.ops.contains(&p.op) {
+        return None;
+    }
+    // The distinct bound values under each guard they belong to.
+    let mut groups: Vec<(&LiteralGuard, Vec<i64>)> = Vec::new();
+    for v in &p.values {
+        let Value::Int(v) = v else { return None };
+        let g = resource
+            .guards
+            .iter()
+            .find(|g| g.field == f.name && g.mixed != MixedArms::Whole && g.values.contains(v))?;
+        match groups.iter_mut().find(|(h, _)| std::ptr::eq(*h, g)) {
+            Some((_, vs)) if vs.contains(v) => {}
+            Some((_, vs)) => vs.push(*v),
+            None => groups.push((g, vec![*v])),
+        }
+    }
+    if groups.len() < 2 {
+        return None;
+    }
+    let c = operand(f.column);
+    let mut arms = Vec::new();
+    for (g, values) in groups {
+        let guard = g.sql(&c);
+        match g.mixed {
+            // The bound `IN` still narrows the guard's set to `values`.
+            MixedArms::Whole | MixedArms::Together => arms.push(guard),
+            MixedArms::PerValue => {
+                arms.extend(values.iter().map(|v| format!("{c} = {v} AND {guard}")));
+            }
+        }
+    }
+    Some(MixedSplit {
+        term: in_term(&c, p.values.len()),
+        arms,
+    })
+}
+
+/// The SQL a count of a mixed filter reads: one row per match, as the `UNION
+/// ALL` of the [`MixedSplit`] arms sharing `w.params`, with no trailing
+/// `LIMIT`. `None` when `predicates` need no split. `w` is their compiled form;
+/// the caller must have checked that it left nothing residual.
+pub(crate) fn matching_rows_sql(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    w: &WhereClauses,
+) -> Option<String> {
+    let split = mixed_split(resource, predicates)?;
+    let clauses = split.inert_clauses(&w.clauses).join(" AND ");
+    let base = format!("SELECT 1 FROM \"{}\" WHERE {clauses}", resource.table);
+    let mut next = w.params.len().saturating_add(1);
+    let base = number_placeholders(&base, w.params.len(), &mut next);
+    let arms: Vec<String> = split
+        .arms
+        .iter()
+        .map(|arm| format!("{base} AND {arm}"))
+        .collect();
+    Some(arms.join(" UNION ALL "))
 }
 
 /// Result-column alias of the `i`-th selected sort value (the first is
@@ -542,6 +645,38 @@ pub fn compile(
                 }
                 arms
             }
+        }
+    };
+
+    // A mixed guarded `IN` in key order reads one arm per partial index
+    // (#4190), crossed with the cursor's arms. Under another sort it stays
+    // whole: that sort's own index gives the page order, which the guards'
+    // partial indexes do not, so an arm could sort all its matches.
+    let key_ordered = match fields.as_slice() {
+        [] => true,
+        [f] => f.column == key,
+        _ => false,
+    };
+    let split = if key_ordered {
+        mixed_split(resource, &spec.predicates)
+    } else {
+        None
+    };
+    let (clauses, arms) = match split {
+        None => (clauses, arms),
+        Some(split) => {
+            let mut crossed = Vec::new();
+            for s in &split.arms {
+                for (arm, vals, order) in &arms {
+                    let term = if arm.is_empty() {
+                        s.clone()
+                    } else {
+                        format!("{s} AND {arm}")
+                    };
+                    crossed.push((term, vals.clone(), order.clone()));
+                }
+            }
+            (split.inert_clauses(&clauses), crossed)
         }
     };
 

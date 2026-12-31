@@ -141,6 +141,38 @@ fn appended_records_read_back_across_seals() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #5070: a seal renames the active segment well before it registers it. Its
+/// bytes count all the way, or a standby far past the budget looks caught up.
+#[test]
+fn a_segment_being_sealed_counts_against_the_hold() {
+    let dir = crate::basecopy::tests::temp_dir("standby-tail-sealing");
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared = shared(&dir, u64::MAX);
+    let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
+    append_records(&mut seg, &(1..=12).map(record).collect::<Vec<_>>()).unwrap();
+    let written = std::fs::metadata(&shared.active_path).unwrap().len();
+    let held = || match decide_hold_now(&shared, 0, 0, u64::MAX) {
+        HoldDecision::Hold { held_bytes, .. } => held_bytes,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(held(), written, "before the seal");
+    let release = seglog::boundary_stall::arm(&dir.join(seglog::HEAD_NAME));
+    let sealing = std::thread::spawn(move || seg.seal().map(|s| s.end));
+    let started = std::time::Instant::now();
+    while seglog::list_sealed(&dir).unwrap().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(30), "never sealed");
+        assert_eq!(held(), written, "up to the rename");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(shared.sealed.lock().unwrap().is_empty(), "not registered");
+    let during = held();
+    drop(release);
+    assert_eq!(sealing.join().unwrap().unwrap(), 12);
+    assert_eq!(during, written, "while it is being sealed");
+    assert_eq!(held(), written, "after the seal");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A follower killed between the write and the fsync of a batch leaves records
 /// in the page cache only. The next one recovers them and may find nothing new
 /// at the source, so opening the journal must make them durable.
