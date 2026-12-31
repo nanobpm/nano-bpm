@@ -38,10 +38,6 @@ struct Stamp {
 struct Intent {
     epoch: u64,
     from: History,
-    /// The [`origin`] of that history. Absent in an intent written before the
-    /// field: the predecessor's directory names it then.
-    #[serde(default)]
-    origin: Option<u64>,
 }
 
 /// What a member directory is good for at boot.
@@ -115,44 +111,6 @@ pub fn stamp(dir: &Path, epoch: u64) -> Result<()> {
     write_atomic(&stamp_path(dir), &bytes)
 }
 
-/// `origin.json` inside a member directory: the epoch at which its lineage
-/// last began from nothing. It moves and goes with the log it describes.
-#[derive(Serialize, Deserialize)]
-struct Origin {
-    epoch: u64,
-}
-
-fn origin_in(dir: &Path) -> Result<u64> {
-    Ok(read_json::<Origin>(&dir.join("origin.json"))?.map_or(0, |o| o.epoch))
-}
-
-/// The epoch at which the lineage this node holds in `dir` last began from
-/// nothing; 0: never. While a promotion is still forming that is the lineage
-/// it carries over, not the partial one in `dir`.
-pub fn origin(dir: &Path) -> Result<u64> {
-    if stamped_epoch(dir)?.is_none()
-        && let Some(intent) = read_json::<Intent>(&intent_path(dir))?
-    {
-        if let Some(origin) = intent.origin {
-            return Ok(origin);
-        }
-        let kept = superseded_dir(dir);
-        if kept.try_exists()? {
-            return origin_in(&kept);
-        }
-    }
-    origin_in(dir)
-}
-
-/// Durably records [`origin`]. Write it before the stamp that commits `dir`.
-pub fn record_origin(dir: &Path, epoch: u64) -> Result<()> {
-    if origin_in(dir)? == epoch {
-        return Ok(());
-    }
-    let bytes = serde_json::to_vec(&Origin { epoch }).map_err(Error::other)?;
-    write_atomic(&dir.join("origin.json"), &bytes)
-}
-
 /// Withdraws the stamp of a lineage a newer one replaced, so this node no
 /// longer resumes it after a restart.
 pub fn unstamp(dir: &Path) -> Result<()> {
@@ -161,21 +119,15 @@ pub fn unstamp(dir: &Path) -> Result<()> {
 }
 
 /// Step 1: makes `dir` free for the lineage of `epoch`, keeping what it held.
-/// `from` is the history the promotion carries over, `origin` that history's
-/// [`origin`]. Safe to repeat.
-pub fn begin(dir: &Path, epoch: u64, from: History, origin: u64) -> Result<()> {
+/// `from` is the history the promotion carries over. Safe to repeat.
+pub fn begin(dir: &Path, epoch: u64, from: History) -> Result<()> {
     create_members_dir(dir)?;
     let kept = superseded_dir(dir);
     if stamped_epoch(dir)?.is_some() {
         // A committed promotion whose cleanup was cut short.
         remove_dir_if_present(&kept)?;
     }
-    let intent = serde_json::to_vec(&Intent {
-        epoch,
-        from,
-        origin: Some(origin),
-    })
-    .map_err(Error::other)?;
+    let intent = serde_json::to_vec(&Intent { epoch, from }).map_err(Error::other)?;
     write_atomic(&intent_path(dir), &intent)?;
     if kept.try_exists()? {
         // An earlier attempt never committed: only `kept` holds history.
@@ -363,7 +315,7 @@ mod tests {
     fn a_committed_lineage_replaces_the_old_directory() {
         let root = tempfile::tempdir().unwrap();
         let dir = dir_with(root.path(), "old");
-        begin(&dir, 3, history(0, 9), 0).unwrap();
+        begin(&dir, 3, history(0, 9)).unwrap();
         assert!(!dir.exists(), "the new lineage starts empty");
         dir_with(root.path(), "new");
         commit(&dir, 3).unwrap();
@@ -378,10 +330,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = dir_with(root.path(), "old");
         stamp(&dir, 2).unwrap();
-        begin(&dir, 3, history(2, 9), 0).unwrap();
+        begin(&dir, 3, history(2, 9)).unwrap();
         dir_with(root.path(), "partial");
         // A second attempt in the same process keeps the original too.
-        begin(&dir, 4, history(2, 9), 0).unwrap();
+        begin(&dir, 4, history(2, 9)).unwrap();
         dir_with(root.path(), "partial again");
         let found = inspect(&dir, false).unwrap();
         assert_eq!(found.kind, LocalKind::Stamped);
@@ -396,7 +348,6 @@ mod tests {
         let intent = serde_json::to_vec(&Intent {
             epoch: 3,
             from: history(0, 9),
-            origin: None,
         })
         .unwrap();
         write_atomic(&intent_path(&dir), &intent).unwrap();
@@ -409,7 +360,7 @@ mod tests {
     fn a_crash_between_the_stamp_and_the_cleanup_keeps_the_new_lineage() {
         let root = tempfile::tempdir().unwrap();
         let dir = dir_with(root.path(), "old");
-        begin(&dir, 3, history(0, 9), 0).unwrap();
+        begin(&dir, 3, history(0, 9)).unwrap();
         dir_with(root.path(), "new");
         stamp(&dir, 3).unwrap();
         assert_eq!(inspect(&dir, true).unwrap().kind, LocalKind::Stamped);
@@ -421,7 +372,7 @@ mod tests {
     fn a_first_lineage_that_never_committed_leaves_nothing() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("raft").join("p0");
-        begin(&dir, 1, history(0, 9), 0).unwrap();
+        begin(&dir, 1, history(0, 9)).unwrap();
         dir_with(root.path(), "partial");
         let found = inspect(&dir, false).unwrap();
         assert_eq!(found.kind, LocalKind::Original);
@@ -433,58 +384,10 @@ mod tests {
     fn an_owner_forms_an_interrupted_lineage_again_from_its_journal() {
         let root = tempfile::tempdir().unwrap();
         let dir = dir_with(root.path(), "old");
-        begin(&dir, 3, history(2, 9), 0).unwrap();
+        begin(&dir, 3, history(2, 9)).unwrap();
         let found = inspect(&dir, true).unwrap();
         assert_eq!(found.kind, LocalKind::Forming);
         assert_eq!(found.history, history(2, 9));
-    }
-
-    #[test]
-    fn an_origin_stays_with_its_lineage() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = dir_with(root.path(), "log");
-        assert_eq!(origin(&dir).unwrap(), 0);
-        record_origin(&dir, 1).unwrap();
-        commit(&dir, 1).unwrap();
-        assert_eq!(origin(&dir).unwrap(), 1, "it survives the commit");
-        discard(&dir).unwrap();
-        assert_eq!(origin(&dir).unwrap(), 0, "the next lineage has its own");
-    }
-
-    /// #5007 review: a promotion that crashed before its own origin was
-    /// recorded is formed again from the history it carried, so that history's
-    /// origin counts, not the partial directory's.
-    #[test]
-    fn an_interrupted_promotion_keeps_the_origin_it_carried() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = dir_with(root.path(), "old");
-        // Learned in memory only: the old directory does not know it.
-        begin(&dir, 300, history(200, 9), 200).unwrap();
-        dir_with(root.path(), "partial");
-        assert_eq!(inspect(&dir, true).unwrap().kind, LocalKind::Forming);
-        assert_eq!(origin(&dir).unwrap(), 200);
-        record_origin(&dir, 200).unwrap();
-        commit(&dir, 300).unwrap();
-        assert_eq!(origin(&dir).unwrap(), 200, "the retry commits it");
-    }
-
-    /// An intent of a build before the field: the predecessor names the origin,
-    /// whether or not it was moved aside yet.
-    #[test]
-    fn an_intent_without_an_origin_falls_back_to_the_predecessor() {
-        for moved in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let dir = dir_with(root.path(), "old");
-            record_origin(&dir, 200).unwrap();
-            let intent = br#"{"epoch":300,"from":{"epoch":200,"term":1,"entries":9}}"#;
-            write_atomic(&intent_path(&dir), intent).unwrap();
-            if moved {
-                rename(&dir, &superseded_dir(&dir)).unwrap();
-                dir_with(root.path(), "partial");
-            }
-            assert_eq!(inspect(&dir, true).unwrap().kind, LocalKind::Forming);
-            assert_eq!(origin(&dir).unwrap(), 200, "moved: {moved}");
-        }
     }
 
     /// #4773 review: a hand-off reserved at a higher epoch than it was
@@ -504,7 +407,7 @@ mod tests {
     fn setting_a_forming_lineage_aside_keeps_the_old_directory() {
         let root = tempfile::tempdir().unwrap();
         let dir = dir_with(root.path(), "old");
-        begin(&dir, 3, history(2, 9), 0).unwrap();
+        begin(&dir, 3, history(2, 9)).unwrap();
         dir_with(root.path(), "partial");
         let kept = set_aside(&dir, 2).unwrap().expect("a copy");
         assert_eq!(content(&kept).as_deref(), Some("old"));
@@ -674,7 +577,7 @@ mod tests {
     /// it replaced.
     fn commit_cut_short(dir: &Path) {
         fill(dir, "older");
-        begin(dir, 2, history(0, 9), 0).unwrap();
+        begin(dir, 2, history(0, 9)).unwrap();
         fill(dir, "old");
         stamp(dir, 2).unwrap();
     }
@@ -696,7 +599,7 @@ mod tests {
         let first = |dir: &Path| fill(dir, "old");
         let retried = |dir: &Path| {
             fill(dir, "old");
-            begin(dir, 2, history(0, 9), 0).unwrap();
+            begin(dir, 2, history(0, 9)).unwrap();
             fill(dir, "partial");
         };
         let cases: [(&str, Arrange<'_>); 3] = [
@@ -708,7 +611,7 @@ mod tests {
             Case {
                 name,
                 arrange,
-                act: &|dir| begin(dir, 3, history(0, 9), 0),
+                act: &|dir| begin(dir, 3, history(0, 9)),
                 restart: &boot,
                 check: &|root, _, at| {
                     assert_eq!(holding(root, "old"), ["p0"], "{at}");
@@ -727,10 +630,10 @@ mod tests {
         Case {
             name: "owner",
             arrange: &|dir| fill(dir, "old"),
-            act: &|dir| begin(dir, 3, history(0, 9), 0),
+            act: &|dir| begin(dir, 3, history(0, 9)),
             restart: &|dir| {
                 if inspect(dir, true)?.kind == LocalKind::Forming {
-                    begin(dir, 4, history(0, 9), 0)?;
+                    begin(dir, 4, history(0, 9))?;
                 }
                 Ok(())
             },
@@ -751,7 +654,7 @@ mod tests {
             name: "commit",
             arrange: &|dir| {
                 fill(dir, "old");
-                begin(dir, 3, history(0, 9), 0).unwrap();
+                begin(dir, 3, history(0, 9)).unwrap();
                 fill(dir, "new");
             },
             act: &|dir| commit(dir, 3),
@@ -780,7 +683,7 @@ mod tests {
         };
         let forming = |dir: &Path| {
             fill(dir, "old");
-            begin(dir, 3, history(0, 9), 0).unwrap();
+            begin(dir, 3, history(0, 9)).unwrap();
             fill(dir, "partial");
         };
         let cases: [(&str, Arrange<'_>); 3] = [
@@ -825,7 +728,7 @@ mod tests {
         };
         let forming = |dir: &Path| {
             fill(dir, "newer");
-            begin(dir, 3, history(0, 9), 0).unwrap();
+            begin(dir, 3, history(0, 9)).unwrap();
             fill(dir, "partial");
             keep_on_discard(dir, 900).unwrap();
         };
@@ -884,7 +787,7 @@ mod tests {
             name: "discard",
             arrange: &|dir| {
                 fill(dir, "old");
-                begin(dir, 3, history(0, 9), 0).unwrap();
+                begin(dir, 3, history(0, 9)).unwrap();
                 fill(dir, "partial");
             },
             act: &discard,

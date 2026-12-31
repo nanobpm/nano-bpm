@@ -4441,13 +4441,7 @@ async fn failed_marker_retirement_fences_the_member() {
 /// A cluster whose observer has a data root and applied one acknowledged
 /// instance per partition, with every voter lost: ready to be promoted.
 async fn observer_ready_to_promote() -> ([ServerImpl; 4], tempfile::TempDir) {
-    let (nodes, root) = observer_caught_up(start_observer_cluster().await).await;
-    kill_every_voter(&nodes).await;
-    (nodes, root)
-}
-
-/// [`observer_ready_to_promote`] with every voter still alive.
-async fn observer_caught_up(nodes: [ServerImpl; 4]) -> ([ServerImpl; 4], tempfile::TempDir) {
+    let nodes = start_observer_cluster().await;
     let observer = &nodes[OBSERVER as usize];
     let root = tempfile::tempdir().expect("tempdir");
     set_promotion_root(observer, root.path());
@@ -4481,49 +4475,8 @@ async fn observer_caught_up(nodes: [ServerImpl; 4]) -> ([ServerImpl; 4], tempfil
             .await
             .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
     }
-    (nodes, root)
-}
-
-/// #5007 review: an observer learns where the lineage it receives began, so
-/// after a manual promotion it tells returning nodes, in the same process and
-/// after a restart. Red before the fix: it reported origin 0, and their older
-/// copies were discarded instead of kept.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_promoted_observer_keeps_the_origin_of_the_lineage_it_received() {
-    const ORIGIN: u64 = 200;
-    let (nodes, _peers, _handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
-    let Ok(nodes) = <[ServerImpl; 4]>::try_from(nodes) else {
-        panic!("four nodes");
-    };
-    let (nodes, root) = observer_caught_up(nodes).await;
-    let observer = &nodes[OBSERVER as usize];
-    for p in 0..3u64 {
-        for voter in &nodes[..3] {
-            voter.set_lineage_origin_for_test(p, ORIGIN);
-        }
-        assert_eq!(observer.lineage_origin(p), 0, "p{p}: not told yet");
-    }
-    observer
-        .leader_durable_recovery_tick(u32::MAX, &mut crate::RecoveryState::default())
-        .await;
-    for p in 0..3u64 {
-        assert_eq!(observer.lineage_origin(p), ORIGIN, "p{p}: learned");
-    }
     kill_every_voter(&nodes).await;
-    observer.promote_observer(5).await.expect("promoted");
-    for p in 0..3u64 {
-        assert_eq!(observer.lineage_origin(p), ORIGIN, "p{p}: promoted");
-    }
-
-    crash_members(observer).await;
-    let mut restarted = restart_process(observer);
-    restarted.replication_mode = ReplicationMode::LeaderDurable;
-    set_promotion_root(&restarted, root.path());
-    restarted.raft_bootstrap().await;
-    for p in 0..3u64 {
-        assert!(restarted.raft_registry().get(p).is_some(), "p{p}: resumed");
-        assert_eq!(restarted.lineage_origin(p), ORIGIN, "p{p}: restored");
-    }
+    (nodes, root)
 }
 
 /// Promotes `observer` at generation 5, which fails at p2 after p0 and p1
@@ -5047,7 +5000,6 @@ async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() 
                     handoff_reserved: false,
                     handoff_preparing: false,
                     handoff_offered: None,
-                    handoff_origin: None,
                 }),
                 "node {i} recorded p{p}'s adopted lineage"
             );
@@ -5348,7 +5300,6 @@ async fn shutdown_recovery_never_completes_an_unrecorded_adoption() {
             handoff_reserved: false,
             handoff_preparing: false,
             handoff_offered: None,
-            handoff_origin: None,
         })
     );
     shutdown_cluster(&nodes, handles).await;

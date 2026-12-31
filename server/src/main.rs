@@ -91,6 +91,7 @@ mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;
 use engine_forbidden::{correlate_rejection, engine_problem, forwarded_problem};
+use handoff_requester::discard_member_dir;
 mod error_parity;
 mod falcon;
 #[cfg(test)]
@@ -24910,7 +24911,6 @@ impl ServerImpl {
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
         let view = self.lineage_view().await;
-        Box::pin(self.track_observed_origins()).await;
         for p in topology.replica_partitions() {
             self.follow_moved_vote(p);
             if let Some(view) = &view {
@@ -27844,9 +27844,16 @@ impl ServerImpl {
             predecessor_was_receiver,
         );
         let rebuilt = match (log_dir, fresh_durable_dir) {
-            (None, Some(dir)) => {
-                Box::pin(self.fresh_durable_receiver(p, engine, transport, dir)).await
-            }
+            (None, Some(dir)) => match discard_member_dir(&dir) {
+                Ok(()) => {
+                    RaftPartition::bootstrap_fresh_durable_receiver(me, p, engine, transport, dir)
+                        .await
+                }
+                Err(e) => Err(anyhow::anyhow!(
+                    "cannot discard the superseded member directory {}: {e}",
+                    dir.display()
+                )),
+            },
             (None, None) => {
                 RaftPartition::bootstrap_receiver_healing(me, p, engine, transport).await
             }

@@ -307,10 +307,6 @@ promoted survivor's log was in memory only. Both lost replicated work.
   replication again once it sees that the promotion is over or its node is gone.
 - **Refusal is visible.** `/debug/raft` prints a `lineage_gate=` line with the reason.
   `NANOBPMN_LEAD_FROM_EMPTY=1` is the operator's override for a peer that is gone.
-- **A lineage that began from nothing says so.** Its epoch alone looks like that of
-  an ordinary failover. So its leader records the epoch at which it began
-  (`origin.json` beside the log) and reports it, and later leaders inherit it. A
-  returning node keeps a copy that is older than that instead of discarding it.
 
 - **A full stop without one node** (#4854). A follower's copy is in memory, so
   after a full stop only the disk of the node that last led a partition holds it.

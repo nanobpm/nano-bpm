@@ -266,22 +266,6 @@ impl ServerImpl {
         if expected.is_some() && self.raft.get(p).is_none() && !self.lineage_readable(p).await {
             return false;
         }
-        let followed = expected
-            .map(|(epoch, _)| epoch)
-            .or(handoff.map(|o| o.offered));
-        // An offer is for the epoch after the one its incumbent leads.
-        let mut origin = None;
-        if let Some(epoch) = followed {
-            let led = expected.map_or(epoch.saturating_sub(1), |(epoch, _)| epoch);
-            origin = self.learn_origin(p, leader_node, led, epoch).await;
-        }
-        // An announcement passed the fence already; an offer may still turn out
-        // to be stale, and must not replace the origin of a newer lineage.
-        if expected.is_some()
-            && let Some(origin) = origin.take()
-        {
-            self.set_origin(p, origin);
-        }
         if let Some((epoch, _)) = expected
             && !self.persist_adopted_lineage(p, epoch, leader_node)
         {
@@ -323,9 +307,6 @@ impl ServerImpl {
             );
             return false;
         }
-        if let Some(origin) = origin {
-            self.set_origin(p, origin);
-        }
         // Fully retire the predecessor (#1473) and take its engine only while it
         // is alive and unfenced; a dead/fenced predecessor engine is
         // reconstructed from durable state (never reused — a dead actor's
@@ -340,8 +321,10 @@ impl ServerImpl {
             );
             return false;
         };
-        // #4684: a copy the followed lineage does not hold is never lost to
-        // the receiver.
+        // #4684: this node's own newer copy is never lost to the receiver.
+        let followed = expected
+            .map(|(epoch, _)| epoch)
+            .or(handoff.map(|o| o.offered));
         if let Some(epoch) = followed
             && !self.keep_newer_copy(p, epoch).await
         {
@@ -357,7 +340,16 @@ impl ServerImpl {
         let replacement_durable = durable_dir.is_some();
         let rebuilt = match durable_dir {
             None => RaftPartition::bootstrap_receiver_healing(me, p, engine, transport).await,
-            Some(dir) => Box::pin(self.fresh_durable_receiver(p, engine, transport, dir)).await,
+            Some(dir) => match discard_member_dir(&dir) {
+                Ok(()) => {
+                    RaftPartition::bootstrap_fresh_durable_receiver(me, p, engine, transport, dir)
+                        .await
+                }
+                Err(e) => Err(anyhow::anyhow!(
+                    "cannot discard the superseded member directory {}: {e}",
+                    dir.display()
+                )),
+            },
         };
         match rebuilt {
             Ok(part) => {

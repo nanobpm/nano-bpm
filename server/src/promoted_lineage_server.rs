@@ -244,12 +244,6 @@ impl ServerImpl {
                     .map(|(p, _, _)| *p)
             })
             .or_else(|| {
-                promoted_parts
-                    .iter()
-                    .find(|(p, _, _)| !self.record_promoted_origin(*p))
-                    .map(|(p, _, _)| *p)
-            })
-            .or_else(|| {
                 let committed = root.is_none_or(|root| {
                     self.commit_promotion_marker(root, (me, generation), promoted_parts)
                 });
@@ -273,7 +267,6 @@ impl ServerImpl {
         self.retire_superseded_adoption_record();
         for &(p, epoch, _) in promoted_parts {
             self.clear_superseded_adoption_pin(p, epoch);
-            self.note_promoted_origin(p, epoch);
         }
         // #3732: project every promoted partition locally before it accepts
         // a write, so recovered and new instances are readable here.
@@ -486,8 +479,6 @@ impl ServerImpl {
             .ok_or_else(|| format!("partition {p}: no data directory for the promoted lineage"))?;
         let formed = restart_safe_formed_epoch(None, Some(&promotion_formed_epoch_marker(&dir)))
             .map_err(|e| format!("partition {p}: cannot read the formed promotion epoch: {e}"))?;
-        self.restore_origin(p, &dir, epoch, me)
-            .map_err(|e| format!("partition {p}: cannot read the lineage's origin: {e}"))?;
         // #4229: boot with outbound replication HELD. The member restores the
         // promoted snapshot here, and a feature-enabling entry compacted into
         // it is visible only in that state: `required_features_for` gates
@@ -1930,16 +1921,23 @@ impl ServerImpl {
             // down for an operator.
             Some(dir) => match crate::raft::probe_handoff_target_dir(&dir) {
                 Ok(crate::raft::HandoffTargetDir::Unseeded) => {
-                    Box::pin(self.fresh_durable_receiver(p, engine, transport, dir)).await
+                    match crate::discard_member_dir(&dir) {
+                        Ok(()) => {
+                            crate::raft::RaftPartition::bootstrap_fresh_durable_receiver(
+                                me, p, engine, transport, dir,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(anyhow::anyhow!(
+                            "cannot discard the unseeded hand-off log {}: {e}",
+                            dir.display()
+                        )),
+                    }
                 }
                 // Seeded: resume from the transferred lineage's snapshot, never
                 // from an engine journal that may still name the old lineage
                 // (a crash between pointer publication and adoption).
                 Ok(crate::raft::HandoffTargetDir::Seeded(_)) => {
-                    if handoff_receiver {
-                        let (epoch, leader) = (adopted.incumbent_epoch(), adopted.leader);
-                        self.restore_origin(p, &dir, epoch, leader)?;
-                    }
                     crate::raft::RaftPartition::bootstrap_handoff_target_member(
                         me, p, engine, transport, dir,
                     )
