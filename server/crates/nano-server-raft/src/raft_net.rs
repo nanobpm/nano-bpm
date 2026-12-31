@@ -571,15 +571,15 @@ pub async fn dispatch(
     // empty voter set would let a superseded lineage's RPC through.
     // The node id is fixed at construction, so the metrics always carry it.
     let me = raft.metrics().borrow().id;
-    let (voters, committed) = raft
-        .with_raft_state(|s| {
+    let (voters, committed, replayed) = raft
+        .with_raft_state(move |s| {
             let ms = &s.membership_state;
             let voters: Vec<NodeId> = ms.effective().membership().voter_ids().collect();
             let committed: Vec<NodeId> = ms.committed().membership().voter_ids().collect();
-            (voters, committed)
+            (voters, committed, s.is_replaying_own_sole_vote(&me))
         })
         .await?;
-    if crate::lineage_guard::refuses(me, &voters, &committed, sender) {
+    if crate::lineage_guard::refuses(me, &voters, &committed, replayed, sender) {
         anyhow::bail!(
             "raft rpc from node {sender:?} refused: node {me} is the sole voter of this \
              group, so the sender leads another lineage (#4105)"

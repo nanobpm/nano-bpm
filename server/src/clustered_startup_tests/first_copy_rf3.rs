@@ -490,3 +490,47 @@ async fn a_follower_with_a_stopped_copy_still_rejects_a_stale_leader() {
     assert_eq!((status, why.as_str()), (500, "the first copy is cut off"));
     c.end().await;
 }
+
+/// Hands partition 0's group from `from` to `to`; `from` stays a follower.
+async fn hand_over(c: &Cluster, from: usize, to: usize) {
+    let member = |n: usize| c.nodes[n].raft_registry().get(0).expect("a member");
+    let voters = vec![to as u64];
+    member(from).change_voters_to(voters).await.expect("sent");
+    let leads = member(to).wait_for_self_leadership(WAIT * 500).await;
+    assert!(leads.expect("the core runs"), "node {to} does not lead");
+    member(to)
+        .add_learner(
+            from as u64,
+            openraft::BasicNode::new(format!("node {from}")),
+        )
+        .await
+        .expect("a follower");
+}
+
+/// #5040: node 1 was the only voter, handed the group to node 0 and restarted
+/// empty. Its first copy stops before that hand-off, where the log still names
+/// node 1 as the only voter. It does not lead by that, not even when the
+/// recovery asks it to, and it takes the rest from node 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_former_sole_voter_copies_past_its_old_membership() {
+    let c = Cluster::boot().await;
+    hand_over(&c, 0, 1).await;
+    let part = progress(&c.nodes[1]).0.expect("entries") + 1;
+    hand_over(&c, 1, 0).await;
+
+    c.restart_partially(1, part).await;
+    let copy = c.nodes[1].raft_registry().get(0).expect("a member");
+    assert_eq!(copy.effective_voter_ids().await.expect("answers"), [1]);
+    let leads_beside = copy.wait_for_self_leadership(WAIT * 100).await;
+    assert!(!leads_beside.expect("runs"), "it leads beside node 0");
+    assert_eq!(c.nodes[1].elect_sole_voter_core(0, &copy).await, None);
+    assert!(leads(&c.nodes[0], 0));
+
+    c.cut(1, None);
+    let whole = || progress(&c.nodes[1]) == progress(&c.nodes[0]);
+    assert!(eventually(whole).await, "node 1 refuses its leader");
+    assert_eq!(copy.effective_voter_ids().await.expect("answers"), [0]);
+    assert!(holds_all(&c.nodes[1], &c.keys).await);
+    drop(copy);
+    c.end().await;
+}
