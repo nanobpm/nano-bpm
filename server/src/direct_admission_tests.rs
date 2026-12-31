@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
 use crate::clustered_startup_tests::{serve_router, versioned_cluster_request};
+use crate::resource_deletion_tests::eventually;
 
 /// Parks `engine`'s actor until the returned sender is used or dropped.
 fn stall(engine: &DeepthiHandle) -> mpsc::Sender<()> {
@@ -292,18 +293,23 @@ async fn a_stalled_owner_sheds_every_forwarded_frame_but_the_internal_one() {
     drop(release);
     let internal = internal.await.expect("the owner answers");
     assert!((200..300).contains(&internal.status), "{internal:?}");
-    let states = engine
+    // The answer does not keep an ended instance in the engine: the exporter
+    // evicts it once the read model holds its end (#5071). So the end is read
+    // from the read model, and only the live instances from the engine.
+    eventually("the internal cancel projects", || {
+        owner
+            .store
+            .process_instance(internal_key)
+            .is_some_and(|row| row.state == ProcessInstanceState::Terminated)
+    })
+    .await;
+    let active = engine
         .with(move |j| {
-            [internal_key, client_key, older_key]
-                .map(|key| j.state().instances.get(&key).map(|i| i.state))
+            [internal_key, client_key, older_key].map(|key| {
+                j.instance(key)
+                    .is_some_and(|i| i.state == ProcessInstanceState::Active)
+            })
         })
         .await;
-    assert_eq!(
-        states,
-        [
-            Some(ProcessInstanceState::Terminated),
-            Some(ProcessInstanceState::Active),
-            Some(ProcessInstanceState::Active),
-        ]
-    );
+    assert_eq!(active, [false, true, true], "only the internal one applied");
 }
