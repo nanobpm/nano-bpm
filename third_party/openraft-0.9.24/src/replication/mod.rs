@@ -60,13 +60,15 @@ use crate::type_config::alias::LogIdOf;
 use crate::type_config::TypeConfigExt;
 use crate::AsyncRuntime;
 
-/// AppendEntries requests of this process that were not answered by their deadline. They count
-/// here because a log line can be dropped, and a progress report of an old term is ignored.
+/// Replication's AppendEntries requests of this process that were not answered by their deadline.
+/// They count here because a log line can be dropped, and a progress report of an old term is
+/// ignored.
 static HEARTBEAT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static ENTRIES_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
-/// How many AppendEntries requests all Raft instances of this process sent that were not answered
-/// by their deadline: heartbeats, and requests for log entries.
+/// How many AppendEntries requests the replication of all Raft instances of this process sent that
+/// were not answered by their deadline: heartbeats, and requests for log entries. The leadership
+/// check of a linearizable read sends its own AppendEntries requests, which are not counted.
 pub fn append_entries_timeouts() -> (u64, u64) {
     (
         HEARTBEAT_TIMEOUTS.load(Ordering::Relaxed),

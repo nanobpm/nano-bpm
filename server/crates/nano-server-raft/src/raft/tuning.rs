@@ -384,14 +384,17 @@ pub(super) fn raft_config(partition_id: u64) -> Config {
     }
 }
 
-/// AppendEntries requests this process sent that were not answered within
-/// [`Config::append_entries_timeout`], in the Prometheus text format. Counted
-/// where the sender gives up, so unlike the log lines none can be missing.
+/// Replication's AppendEntries requests (heartbeats and log entries) of this
+/// process that were not answered by their deadline, in the Prometheus text
+/// format. Counted where replication gives up, so unlike the log lines none can
+/// be missing. The leadership check of a linearizable read sends its own
+/// AppendEntries requests, which are not counted.
 pub fn append_timeouts_prometheus_text() -> String {
     let (heartbeats, entries) = openraft::append_entries_timeouts();
     format!(
         "# HELP nanobpm_raft_append_timeouts_total AppendEntries requests sent by this node \
-         that were not answered by their deadline, by kind.\n\
+         for replication that were not answered by their deadline, by kind. Leadership checks \
+         for linearizable reads are not counted.\n\
          # TYPE nanobpm_raft_append_timeouts_total counter\n\
          nanobpm_raft_append_timeouts_total{{kind=\"heartbeat\"}} {heartbeats}\n\
          nanobpm_raft_append_timeouts_total{{kind=\"entries\"}} {entries}\n"

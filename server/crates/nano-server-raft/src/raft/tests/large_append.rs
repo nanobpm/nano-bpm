@@ -808,9 +808,9 @@ async fn a_leader_keeps_its_leadership_with_one_follower_cut_off_during_its_appe
     group.stop().await;
 }
 
-/// Every AppendEntries request that is not answered in time is counted by its
-/// kind, a heartbeat sent during a log read included: that one is reported in
-/// no other way than a log line.
+/// Every AppendEntries request of the replication that is not answered in time
+/// is counted by its kind, a heartbeat sent during a log read included: that
+/// one is reported in no other way than a log line.
 ///
 /// The counters are shared by every Raft group of the process, so the test runs
 /// itself in a child process, where no other test can count a timeout.
