@@ -523,7 +523,15 @@ fn undo_the_vote_transfer(dir: &std::path::Path) {
                 let voters = format!("\"configs\":[[{ME}]]");
                 if text.contains(&voters) {
                     let incumbent = format!("\"configs\":[[{OBSERVER}]]");
-                    std::fs::write(&path, text.replace(&voters, &incumbent)).expect("rewrite");
+                    // Every voter needs its node entry: the vote transfer
+                    // removed the incumbent's.
+                    let nodes = "\"nodes\":{";
+                    assert!(text.contains(nodes), "the pointer names the nodes: {text}");
+                    let with_incumbent = format!("{nodes}\"{OBSERVER}\":{{\"addr\":\"\"}},");
+                    let text = text
+                        .replace(&voters, &incumbent)
+                        .replace(nodes, &with_incumbent);
+                    std::fs::write(&path, text).expect("rewrite");
                     rewritten += 1;
                 }
             }
@@ -578,7 +586,9 @@ async fn a_target_that_never_got_the_vote_yields_to_the_longer_copy() {
     assert!(!crate::raft::durable_sole_voter(&dir, ME).expect("readable"));
 
     node.read_lineages_at_boot(|_| false).await;
-    let (epoch, entries) = node.known_disk_copy(p).expect("reported");
+    let (epoch, entries) = node
+        .known_disk_copy(p)
+        .unwrap_or_else(|| panic!("not reported: {}", node.held_lineage_debug()));
     assert_eq!(epoch, 99, "the incumbent's epoch, not the reserved one");
     assert!(entries > 0, "it holds a copy");
     node.settle_lineage_peers();
@@ -681,7 +691,9 @@ async fn a_renewed_offer_resumes_its_durable_receiver_after_a_restart() {
         "history": { "epoch": 102, "term": 1, "entries": 50 },
     }}});
     let view = LineageView::default().with_report(0, leads);
-    node.resolve_lineage(p, &view).await.expect("decided");
+    node.resolve_lineage(p, &view)
+        .await
+        .unwrap_or_else(|| panic!("undecided: {}", node.held_lineage_debug()));
 
     let core = node.raft_registry().get(p).expect("hosted");
     assert!(core.has_durable_log(), "the vote may still move to it");

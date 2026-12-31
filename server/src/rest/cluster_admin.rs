@@ -1014,10 +1014,7 @@ impl ServerImpl {
                 .collect();
             let (fallback, local_leader) = match self.raft.get(p) {
                 None => (PartitionLeaderHealth::NotHosted, None),
-                Some(part) => (
-                    PartitionLeaderHealth::Leaderless,
-                    live_current_leader(&part.raft.metrics().borrow_watched()),
-                ),
+                Some(part) => (PartitionLeaderHealth::Leaderless, part.current_leader()),
             };
             let targets = status_probe_targets(local_leader, &replicas, me);
             if targets.is_empty() {

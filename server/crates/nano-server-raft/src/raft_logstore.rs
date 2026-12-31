@@ -2138,7 +2138,10 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         // readable from now on, because every read queues in `io_order` behind the
         // write. `callback` acknowledges them once they are durable, or fails the
         // core when they cannot be.
-        let entries: Vec<Entry> = entries.into_iter().collect();
+        let entries: Vec<Entry> = entries
+            .into_iter()
+            .inspect(crate::raft::ReplicatedBatch::note_log_id)
+            .collect();
         let store = self.clone();
         let pending = self.io_watch.begin();
         queue_then_detach(

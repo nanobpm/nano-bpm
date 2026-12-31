@@ -2146,8 +2146,8 @@ impl nano_server_console::ConsoleServer for ServerImpl {
     fn raft_partition_metrics(&self, partition: u64) -> Option<(Option<u32>, u64)> {
         use openraft::async_runtime::WatchReceiver as _;
         let part = self.raft_registry().get(partition)?;
-        let m = part.raft.metrics().borrow_watched().clone();
-        Some((m.current_leader.map(|id| id as u32), m.current_term))
+        let term = part.raft.metrics().borrow_watched().current_term;
+        Some((part.current_leader().map(|id| id as u32), term))
     }
 
     fn observer_replication_lag(&self, partition: u64, node: u32) -> Option<u64> {

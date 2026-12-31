@@ -81,6 +81,7 @@ impl MarkOriginReader {
             .raft
             .get(p)
             .filter(|part| !part.is_recovering() && !part.is_retired())?;
+        let leader = part.current_leader()?;
         let metrics = part.raft.metrics();
         let metrics = metrics.borrow_watched();
         // Unset until the member applied an entry of its own log; the engine it
@@ -88,7 +89,7 @@ impl MarkOriginReader {
         metrics.last_applied?;
         Some(MarkOrigin {
             term: metrics.current_term,
-            leader: metrics.current_leader?,
+            leader,
             lineage: promotion_lineage(&register, p),
         })
     }

@@ -264,6 +264,38 @@ async fn a_proposal_a_snapshot_covers_is_answered_as_unknown() {
     leader.stop().await;
 }
 
+/// A new leader's entry replaces the proposal's and is committed at its index, so
+/// the proposal was certainly not applied: the retryable [`ProposeError::Leader`].
+/// Until that commit another member could still commit the proposal, so it is not
+/// answered; the truncation alone proves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proposal_another_committed_entry_replaced_is_answered_as_not_applied() {
+    let leader = boot("4156-replaced").await;
+    let committed = leader.committed().await;
+    let part = Arc::clone(&leader.part);
+    let pending = tokio::spawn(async move { part.propose(deploy_command(), 2_000).await });
+    leader.await_last_index(leader.last + 1).await;
+
+    let theirs = new_log_id(leader.last + 1);
+    let entry = Entry {
+        log_id: theirs,
+        payload: EntryPayload::Blank,
+    };
+    leader.append(committed, vec![entry], committed).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!pending.is_finished(), "nothing is settled yet");
+
+    leader.append(theirs, vec![], theirs).await;
+    let answer = tokio::time::timeout(ANSWER_BOUND, pending)
+        .await
+        .expect("the replaced proposal is answered")
+        .expect("join");
+    let error = answer.expect_err("not applied");
+    let leader_gone = error.downcast_ref::<ProposeError>() == Some(&ProposeError::Leader);
+    assert!(leader_gone, "{error:?}");
+    leader.stop().await;
+}
+
 /// The snapshot conflicts with a later local entry, so the local tail is
 /// truncated. A write below the conflict may still be part of the snapshot:
 /// "not applied" would let its caller send it twice. openraft 0.10 answers the

@@ -240,6 +240,14 @@ impl RaftPartition {
         self.read_index.ensure_linearizable().await
     }
 
+    /// The leader of this group as far as this member knows: `None` when its core
+    /// stopped, and when a voter no longer hears from the leader it followed.
+    pub fn current_leader(&self) -> Option<NodeId> {
+        let silent_after =
+            super::live_leader::silent_after(self.raft.config().election_timeout_max);
+        super::live_leader::heard_leader(&self.raft.metrics().borrow_watched(), silent_after)
+    }
+
     /// Holds every proposal on this member (#3590), client or internal: each
     /// is refused at the batcher's submission boundary with the retryable
     /// [`ProposeError::Leader`] until
@@ -1729,6 +1737,30 @@ impl RaftPartition {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn latch_divergence_for_test(&self, d: Divergence) {
         self.digest.set_diverged(d);
+    }
+
+    /// TEST-ONLY: takes the leadership from this member with a higher vote of
+    /// member `by`. The lease of a sole voter never runs out, so the vote says
+    /// that this leader hands over to it. The caller keeps the member from
+    /// electing itself again (`runtime_config().elect(false)`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn depose_for_test(&self, by: u64) -> anyhow::Result<()> {
+        let (vote, last) = {
+            let metrics = self.raft.metrics();
+            let m = metrics.borrow_watched();
+            (m.vote, m.last_log_index.unwrap_or(0))
+        };
+        let term = vote.leader_id.term + 1;
+        let ahead = openraft::LogId::new(crate::oraft::leader_id(term, by), last + 1_000);
+        let mut request =
+            openraft::raft::VoteRequest::new(openraft::Vote::new(term, by), Some(ahead));
+        request.leadership_transfer_from = Some(vote);
+        self.raft.vote(request).await?;
+        self.raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .metrics(|m| m.current_leader.is_none(), "deposed")
+            .await?;
+        Ok(())
     }
 
     /// This member's latest recorded chain digest claim (#1664): the chain

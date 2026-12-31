@@ -54,7 +54,7 @@ impl ServerImpl {
     /// Initializes `part`, stalling its core before it counts its own vote when
     /// a test armed `stall_election` for `p` (#5061). The core handles queued
     /// requests before votes, so a stall queued right behind the initialization
-    /// delays the election and not the initialization's answer. The core is held
+    /// delays the election. The core is held
     /// until both are queued, and the stall lasts its duration from the start of
     /// the leadership wait ([`Self::start_election_stall_once_waiting`]), so no
     /// scheduling of this task can shorten what that wait has to outlast.
@@ -80,9 +80,12 @@ impl ServerImpl {
             })
             .await
             .expect("a running core");
-        // `join!` first polls in order: the initialization is queued before the
-        // stall.
-        let (initialized, ()) = tokio::join!(part.raft.initialize(members), async {
+        // Since openraft 0.10 an initialization answers only once its entry is
+        // flushed, which the stalled core cannot see: it is left to finish on its
+        // own, and one that fails shows as a member that never leads.
+        let raft = part.raft.clone();
+        let mut initializing = Box::pin(async move { raft.initialize(members).await });
+        let stall_queued = async {
             let start = queue_core_stall(part, stall).await;
             *self
                 .rebuild_depth_probe
@@ -90,8 +93,15 @@ impl ServerImpl {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some((p, start));
             queued.send(()).ok();
-        });
-        Ok(initialized?)
+        };
+        // Polled in order: the initialization is queued before the stall.
+        tokio::select! {
+            biased;
+            initialized = &mut initializing => return Ok(initialized?),
+            () = stall_queued => {}
+        }
+        tokio::spawn(initializing);
+        Ok(())
     }
 
     /// Awaits `leading`, the leadership wait of `p`. When its election is

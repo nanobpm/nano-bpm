@@ -3865,6 +3865,9 @@ async fn a_hand_back_retry_waits_for_an_uncommitted_transfer() {
     // Build the timed-out state deterministically: p0's joint configuration
     // is committed, its final `[0]` entry only appended.
     let part = p0_part(observer);
+    // A voter whose removal is not committed may still campaign (openraft
+    // 0.10.2) and would finish the transfer by itself: keep it unfinished.
+    part.raft.runtime_config().elect(false);
     let (last, term, membership) = {
         let m = part.raft.metrics();
         let m = m.borrow_watched();
@@ -3910,14 +3913,14 @@ async fn a_hand_back_retry_waits_for_an_uncommitted_transfer() {
         "the observer no longer leads p0"
     );
 
-    let err = observer.hand_back_observer_promotion().await.err();
+    let outcome = observer.hand_back_observer_promotion().await;
     assert!(
         matches!(
-            &err,
-            Some(ObserverHandBackError::Failed { partition: 0, handed_back, .. })
+            &outcome,
+            Err(ObserverHandBackError::Failed { partition: 0, handed_back, .. })
                 if handed_back.is_empty()
         ),
-        "the unfinished transfer is reported: {err:?}"
+        "the unfinished transfer is reported: {outcome:?}"
     );
     assert!(
         observer.observer_promotion.lock().await.is_some(),

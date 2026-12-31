@@ -11473,7 +11473,7 @@ impl ServerImpl {
             return false;
         };
         let me = u64::from(self.engine.topology().node_id);
-        if live_current_leader(&part.raft.metrics().borrow_watched()) != Some(me) {
+        if part.current_leader() != Some(me) {
             return false;
         }
         matches!(
@@ -13668,7 +13668,7 @@ impl ServerImpl {
         let topology = self.engine.topology();
         self.raft
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
+            .and_then(|part| part.current_leader())
             .and_then(|leader| u32::try_from(leader).ok())
             .unwrap_or_else(|| topology.owner_of(p))
     }
@@ -13679,10 +13679,7 @@ impl ServerImpl {
     /// static-owner fallback of a leaderless group (#1943 review).
     fn local_write_confirmed(&self, p: u64) -> bool {
         let topology = self.engine.topology();
-        let leader = self
-            .raft
-            .get(p)
-            .map(|part| part.raft.metrics().borrow_watched().current_leader);
+        let leader = self.raft.get(p).map(|part| part.current_leader());
         local_write_confirmed_decision(
             leader,
             self.raft_replicated(),
@@ -13866,7 +13863,7 @@ impl ServerImpl {
                 return RoutedApply::NotHere;
             };
             let node_id = self.engine.topology().node_id as u64;
-            if part.raft.metrics().borrow_watched().current_leader != Some(node_id) {
+            if part.current_leader() != Some(node_id) {
                 return RoutedApply::NotHere;
             }
             // Bound OBSERVATION of the local proposal (#1582): a node that still
@@ -14597,7 +14594,7 @@ impl ServerImpl {
             let p = partition_of(key);
             if let Some(part) = self.raft.get(p) {
                 let node_id = self.engine.topology().node_id as u64;
-                return match part.raft.metrics().borrow_watched().current_leader {
+                return match part.current_leader() {
                     Some(l) if l == node_id => None,
                     Some(l) => Some(l as u32),
                     // Leader momentarily unknown (an election in flight during a
@@ -15721,10 +15718,7 @@ impl ServerImpl {
         if !self.raft_replicated() {
             return owner;
         }
-        let leader = self
-            .raft
-            .get(p)
-            .and_then(|part| part.raft.metrics().borrow_watched().current_leader);
+        let leader = self.raft.get(p).and_then(|part| part.current_leader());
         crate::placement::create_target(owner, leader, self.engine.topology().node_id as u64)
     }
 
@@ -18530,7 +18524,7 @@ impl ServerImpl {
             return Err(format!("this node does not host partition {partition}"));
         };
         let me = u64::from(self.engine.topology().node_id);
-        if live_current_leader(&part.raft.metrics().borrow_watched()) != Some(me) {
+        if part.current_leader() != Some(me) {
             return Err(format!("this node does not lead partition {partition}"));
         }
         match tokio::time::timeout(budget, part.read_log_id()).await {
@@ -18545,7 +18539,7 @@ impl ServerImpl {
                          is adopted but not yet installed)"
                     ));
                 }
-                if live_current_leader(&part.raft.metrics().borrow_watched()) != Some(me)
+                if part.current_leader() != Some(me)
                     || !self
                         .raft
                         .get(partition)
@@ -20263,7 +20257,7 @@ impl ServerImpl {
             let me = self.engine.topology().node_id as u64;
             self.raft
                 .get(0)
-                .is_some_and(|part| part.raft.metrics().borrow_watched().current_leader == Some(me))
+                .is_some_and(|part| part.current_leader() == Some(me))
         } else {
             self.deploy_target_node() == self.engine.topology().node_id
         }
@@ -20760,13 +20754,10 @@ impl ServerImpl {
     /// [`install_route_candidates`] over this node's view of `p`.
     fn partition_route_candidates(&self, p: u64) -> Vec<InstallRoute> {
         let topology = self.engine.topology();
-        let hosted_leader = self.raft.get(p).map(|part| {
-            part.raft
-                .metrics()
-                .borrow_watched()
-                .current_leader
-                .and_then(|l| u32::try_from(l).ok())
-        });
+        let hosted_leader = self
+            .raft
+            .get(p)
+            .map(|part| part.current_leader().and_then(|l| u32::try_from(l).ok()));
         install_route_candidates(topology.node_id, hosted_leader, &topology.replicas_of(p))
     }
 
@@ -22068,7 +22059,7 @@ impl ServerImpl {
     fn deploy_target_node(&self) -> u32 {
         let topology = self.engine.topology();
         if let Some(part) = self.raft.get(0)
-            && let Some(leader) = part.raft.metrics().borrow_watched().current_leader
+            && let Some(leader) = part.current_leader()
             && let Ok(leader) = u32::try_from(leader)
         {
             return leader;
@@ -22921,9 +22912,7 @@ impl ServerImpl {
                 if !learners.is_empty() {
                     let mut established = false;
                     for _ in 0..RAFT_BOOTSTRAP_LEADER_POLL_ITERS {
-                        if part.raft.metrics().borrow_watched().current_leader
-                            == Some(topology.node_id as u64)
-                        {
+                        if part.current_leader() == Some(topology.node_id as u64) {
                             established = true;
                             break;
                         }
@@ -23206,9 +23195,10 @@ impl ServerImpl {
                 tokio::time::sleep(interval).await;
                 for p in observer_learner_reconcile_partitions(&topology) {
                     server.follow_moved_vote(p);
-                    let leads = server.raft.get(p).is_some_and(|part| {
-                        part.raft.metrics().borrow_watched().current_leader == Some(me)
-                    });
+                    let leads = server
+                        .raft
+                        .get(p)
+                        .is_some_and(|part| part.current_leader() == Some(me));
                     if !leads {
                         continue;
                     }
@@ -23353,7 +23343,7 @@ impl ServerImpl {
             let leader = self
                 .raft_registry()
                 .get(p)
-                .and_then(|part| part.raft.metrics().borrow_watched().current_leader);
+                .and_then(|part| part.current_leader());
             match leader {
                 // We lead a partition we don't own: a failover incumbent.
                 Some(l) if l as u32 == me && owner != me => return true,
@@ -23567,10 +23557,7 @@ impl ServerImpl {
                 self.resolve_lineage(p, view).await;
                 continue;
             }
-            let leader = self
-                .raft
-                .get(p)
-                .and_then(|part| part.raft.metrics().borrow_watched().current_leader);
+            let leader = self.raft.get(p).and_then(|part| part.current_leader());
             // #4303 review: a resumed hand-off target that is already the
             // committed sole voter (and possibly already leader) retires its
             // reservation here, independently of inbound traffic, so it never
@@ -27301,8 +27288,7 @@ impl ServerImpl {
         self.raft.get(p).is_some_and(|part| {
             // A staged observer lineage (#3590) is not served yet.
             !part.proposals_held()
-                && part.raft.metrics().borrow_watched().current_leader
-                    == Some(u64::from(topology.node_id))
+                && part.current_leader() == Some(u64::from(topology.node_id))
                 && node_may_serve_led_partition(
                     topology.is_local_observer(),
                     self.current_app_epoch(p),
@@ -27331,7 +27317,7 @@ impl ServerImpl {
         let leader = self
             .raft
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
+            .and_then(|part| part.current_leader())
             .or_else(|| {
                 self.promotion_epoch
                     .lock()
@@ -27360,7 +27346,7 @@ impl ServerImpl {
     fn leads_published_manual_promotion(&self, p: u64) -> bool {
         let me = u64::from(self.engine.topology().node_id);
         self.raft.get(p).is_some_and(|part| {
-            part.raft.metrics().borrow_watched().current_leader == Some(me)
+            part.current_leader() == Some(me)
                 && published_manual_promotion(
                     self.engine.topology().is_local_observer(),
                     self.current_app_epoch(p),
@@ -29666,7 +29652,7 @@ impl ServerImpl {
             return (false, Vec::new());
         };
         let node_id = self.engine.topology().node_id as u64;
-        if part.raft.metrics().borrow_watched().current_leader != Some(node_id) {
+        if part.current_leader() != Some(node_id) {
             return (false, Vec::new());
         }
         let Some(handle) = self.engine_handle_for(p) else {
@@ -29854,7 +29840,7 @@ impl ServerImpl {
                 .await;
         // Leadership re-read after the gate's await: a node deposed meanwhile
         // must not propose.
-        let still_leader = part.raft.metrics().borrow_watched().current_leader == Some(node_id);
+        let still_leader = part.current_leader() == Some(node_id);
         if enforcement_policy_fence_proposal_due(
             still_leader,
             policy_required,
@@ -30247,10 +30233,7 @@ impl ServerImpl {
     /// falcon stream path the same spread, but leader-aware.
     fn stream_leader_placement(&self) -> Option<u32> {
         let p = self.engine.next_create_partition()?;
-        let leader = self
-            .raft
-            .get(p)
-            .and_then(|part| part.raft.metrics().borrow_watched().current_leader);
+        let leader = self.raft.get(p).and_then(|part| part.current_leader());
         // Same kernel as the REST path ([`Self::create_target_of`]). The stream path
         // deliberately passes no static-owner fallback: its forward needs a node
         // that leads, so an unknown leader (mid-election) creates locally among the
@@ -30757,7 +30740,7 @@ impl ServerImpl {
             .find_map(|p| {
                 self.raft
                     .get(p)
-                    .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
+                    .and_then(|part| part.current_leader())
                     .filter(|l| *l != node_id)
             })
             .map(|l| l as u32)
@@ -30955,7 +30938,7 @@ impl ServerImpl {
             return Err((status, message, None));
         };
         let node_id = self.engine.topology().node_id as u64;
-        if part.raft.metrics().borrow_watched().current_leader != Some(node_id) {
+        if part.current_leader() != Some(node_id) {
             if record_stream_outcome {
                 crate::metrics::record_complete_outcome("leader_reject");
             }
@@ -35392,11 +35375,6 @@ fn follower_fence_lineage_holds(
     same_live_group && local_before == local_after && leader == local_before
 }
 
-/// The leader a hosted Raft group's metrics vouch for *right now*: `None` when
-/// the core has shut down or its main loop failed, because a stopped core keeps
-/// its last `current_leader` (openraft's shutdown path updates only `state` and
-/// `running_state`), so reading `current_leader` alone would report a dead
-/// group as led (#2925 review).
 /// The read index and the answering leader's lineage of a `RaftReadIndex`
 /// answer body (#3529, #3479 review): `{"readIndex": n | null, "term": t,
 /// "epoch": e, "promoter": p}`. `None` for any other shape (including a missing lineage),
@@ -35426,13 +35404,6 @@ pub(crate) fn read_index_body(index: Option<u64>, lineage: ReadLineage) -> serde
         "epoch": lineage.epoch,
         "promoter": lineage.promoter,
     })
-}
-
-fn live_current_leader(m: &openraft::RaftMetrics<crate::raft::RaftConfig>) -> Option<u64> {
-    if m.state == openraft::ServerState::Shutdown || m.running_state.is_err() {
-        return None;
-    }
-    m.current_leader
 }
 
 /// Pure decision behind `local_write_confirmed`: `hosted_leader` is `None` when
@@ -35963,9 +35934,10 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
 
     for p in 0..num_parts {
         let owned = server.engine.local_for_partition(p).is_some();
-        let led = server.raft_registry().get(p).is_some_and(|part| {
-            part.raft.metrics().borrow_watched().current_leader == Some(node_id)
-        });
+        let led = server
+            .raft_registry()
+            .get(p)
+            .is_some_and(|part| part.current_leader() == Some(node_id));
         let Some(handle) = server.engine_handle_for(p) else {
             continue;
         };
@@ -36022,9 +35994,7 @@ pub(crate) fn recovery_counts(server: &ServerImpl) -> RecoveryCounts {
     for p in 0..num_partitions {
         let owner = topology.owner_of(p);
         let part = server.raft_registry().get(p);
-        let live_leader = part
-            .as_ref()
-            .and_then(|part| part.raft.metrics().borrow_watched().current_leader);
+        let live_leader = part.as_ref().and_then(|part| part.current_leader());
         if owner == me {
             c.owned += 1;
             match live_leader {

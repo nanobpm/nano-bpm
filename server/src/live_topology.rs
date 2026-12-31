@@ -184,7 +184,7 @@ fn static_status(topology: &Topology, node: u32) -> NodeStatus {
 /// another member answers, so such a leader may have an old one, or none.
 fn leads_with_quorum(metrics: &openraft::RaftMetrics<RaftConfig>, me: u64) -> bool {
     metrics.state == openraft::ServerState::Leader
-        && crate::live_current_leader(metrics) == Some(me)
+        && crate::raft::running_leader(metrics) == Some(me)
         && (metrics.membership_config.voter_ids().eq([me])
             || metrics
                 .last_quorum_acked
@@ -269,7 +269,7 @@ impl ServerImpl {
     fn legacy_leader(&self, p: u64, nodes: &[Option<NodeView>]) -> Option<u32> {
         let leader = if self.raft_replicated() {
             let part = self.raft_registry().get(p)?;
-            let leader = crate::live_current_leader(&part.raft.metrics().borrow_watched())?;
+            let leader = part.current_leader()?;
             u32::try_from(leader).ok()?
         } else {
             self.engine.topology().leader_of(p)

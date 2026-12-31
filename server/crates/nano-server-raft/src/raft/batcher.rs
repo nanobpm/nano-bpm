@@ -1210,9 +1210,21 @@ impl Batcher {
                         // (this node is not / no longer the leader) is a retryable
                         // leadership race, not an internal fault — classify it so
                         // the HTTP layer can answer 503 instead of 500. #1306.
+                        let discarded = is_discarded(&e);
                         let err = ProposeError::from_client_write(e);
-                        for s in subs {
-                            let _ = s.resp.send(Err(err.clone()));
+                        let refuse = |subs: Vec<Submission>, err: ProposeError| {
+                            for s in subs {
+                                let _ = s.resp.send(Err(err.clone()));
+                            }
+                        };
+                        if discarded {
+                            // Off the serial loop: it may wait for a commit.
+                            let raft = raft.clone();
+                            tokio::spawn(async move {
+                                refuse(subs, discarded_write::settle(raft, batch, err).await);
+                            });
+                        } else {
+                            refuse(subs, err);
                         }
                     }
                 }

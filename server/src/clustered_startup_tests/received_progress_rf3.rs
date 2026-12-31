@@ -399,32 +399,7 @@ async fn a_late_election_accepts_no_write_before_the_lineage_is_durable() {
 
     // Back to where a promotion is whose election did not finish in time.
     part.raft.runtime_config().elect(false);
-    let mut term = 50;
-    while part
-        .raft
-        .metrics()
-        .borrow_watched()
-        .current_leader
-        .is_some()
-    {
-        term += 1;
-        assert!(term < 1_000, "the member never lost its leadership");
-        let last = part
-            .raft
-            .metrics()
-            .borrow_watched()
-            .last_log_index
-            .unwrap_or(0);
-        let ahead = openraft::LogId::new(crate::oraft::leader_id(term, 2), last + 1);
-        part.raft
-            .vote(openraft::raft::VoteRequest::new(
-                openraft::Vote::new(term, 2),
-                Some(ahead),
-            ))
-            .await
-            .expect("a vote");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    part.depose_for_test(2).await.expect("deposed");
     let mut elected = false;
     for _ in 0..200 {
         node1.leader_durable_recovery_tick(1, &mut state).await;

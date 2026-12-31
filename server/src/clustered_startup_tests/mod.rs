@@ -28989,7 +28989,10 @@ async fn status_is_down_when_leader_loses_quorum() {
     let mut settled = false;
     for _ in 0..400 {
         let followers_leaderless = (0..2u64).all(|p| match metrics(&node0, p) {
-            Some(m) if m.state != openraft::ServerState::Leader => m.current_leader.is_none(),
+            Some(m) if m.state != openraft::ServerState::Leader => node0
+                .raft_registry()
+                .get(p)
+                .is_none_or(|part| part.current_leader().is_none()),
             _ => true,
         });
         if followers_leaderless {
@@ -29144,18 +29147,18 @@ async fn follower_status_is_down_when_its_leader_loses_quorum() {
 /// #2925 review: a shut-down (or failed) Raft core keeps its last
 /// `current_leader`, so `getStatus` must not count it as led.
 #[test]
-fn live_current_leader_ignores_shut_down_and_failed_cores() {
+fn running_leader_ignores_shut_down_and_failed_cores() {
     use openraft::{RaftMetrics, ServerState};
     let mut m = RaftMetrics::<crate::raft::RaftConfig>::new_initial(1);
     m.current_leader = Some(1);
     m.state = ServerState::Leader;
-    assert_eq!(crate::live_current_leader(&m), Some(1));
+    assert_eq!(crate::raft::running_leader(&m), Some(1));
     let mut shut = m.clone();
     shut.state = ServerState::Shutdown;
-    assert_eq!(crate::live_current_leader(&shut), None);
+    assert_eq!(crate::raft::running_leader(&shut), None);
     let mut failed = m.clone();
     failed.running_state = Err(openraft::error::Fatal::Stopped);
-    assert_eq!(crate::live_current_leader(&failed), None);
+    assert_eq!(crate::raft::running_leader(&failed), None);
 }
 
 /// #2925 review (Camunda `StatusController` parity): status is UP as soon

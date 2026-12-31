@@ -581,6 +581,8 @@ async fn a_release_compared_in_an_earlier_term_never_ends_a_later_activation() {
     park.reached.notified().await;
 
     let compared_in = part.raft.metrics().borrow_watched().current_term;
+    part.raft.runtime_config().elect(false);
+    part.depose_for_test(9).await.expect("deposed");
     part.raft
         .trigger()
         .elect(false)

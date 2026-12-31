@@ -25,7 +25,7 @@ pub(crate) fn raft_debug_body(reg: &crate::raft::RaftRegistry, held: &str) -> Re
         let applied = m.last_applied.map(|l| l.index as i128).unwrap_or(-1);
         let snapshot = m.snapshot.map(|l| l.index as i128).unwrap_or(-1);
         let purged = m.purged.map(|l| l.index as i128).unwrap_or(-1);
-        let leader = m.current_leader.map(|n| n as i128).unwrap_or(-1);
+        let leader = part.current_leader().map(|n| n as i128).unwrap_or(-1);
         let _ = writeln!(
             body,
             "partition={} node={} state={:?} term={} leader={} last_log={} applied={} apply_lag={} snapshot={} purged={}",

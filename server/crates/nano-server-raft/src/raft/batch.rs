@@ -136,6 +136,11 @@ pub struct ReplicatedBatch {
     /// bytes are unchanged.
     #[serde(skip)]
     _live: BatchLiveGuard,
+    /// The log id this node's leader gave the batch, shared with its clones, so
+    /// the proposer can tell what became of an entry openraft discarded. Never
+    /// on the wire: only the proposing node needs it.
+    #[serde(skip)]
+    log_id: Arc<OnceLock<LogId>>,
 }
 
 // Manual `Deserialize` (rather than derive + `#[serde(skip)]`/`default`) so the
@@ -175,6 +180,20 @@ impl ReplicatedBatch {
             digest: None,
             digest_cutover: false,
             _live: BatchLiveGuard::with_bytes(bytes),
+            log_id: Arc::default(),
+        }
+    }
+
+    /// Where the batch entered this node's log, if it did.
+    pub(super) fn log_id(&self) -> Option<LogId> {
+        self.log_id.get().copied()
+    }
+
+    /// Called by the log stores for every entry they are about to append.
+    pub(crate) fn note_log_id(entry: &Entry) {
+        if let EntryPayload::Normal(batch) = &entry.payload {
+            // Set once: a batch is proposed again only if it was never appended.
+            let _ = batch.log_id.set(entry.log_id);
         }
     }
 
@@ -343,6 +362,14 @@ fn rejected_before_append(
         RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => Some(forward),
         _ => None,
     }
+}
+
+/// Whether the entry of a write left this node's log before it was applied here.
+pub(super) fn is_discarded(e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>) -> bool {
+    matches!(
+        e,
+        RaftError::APIError(ClientWriteError::LogEntryDiscarded(_))
+    )
 }
 
 impl ProposeError {
