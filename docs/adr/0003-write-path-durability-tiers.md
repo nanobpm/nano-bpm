@@ -319,9 +319,25 @@ promoted survivor's log was in memory only. Both lost replicated work.
   new leader's newest snapshot can still name the previous leader as the only voter.
   That node, restarted and empty, would install it and elect itself. It refuses such
   a snapshot, and the leader replaces it.
+- **An incomplete first copy counts as empty** (#4878). A follower that starts, or
+  joins a new lineage, remembers the first commit position its leader announces that
+  covers everything committed before. Until it holds everything up to there, it does
+  not lead while a replica is silent, unless a peer that answers did complete its copy
+  of the same lineage. Once complete it stays so until the next restart or lineage,
+  however far it falls behind later, so an ordinary failover is not delayed; only a
+  member that stopped before it applied that much counts as partial again. The
+  position travels in every AppendEntries, so a leader on an older release announces
+  it too. The `ReplicaLineage` report says `caught_up`; a peer on an older release
+  does not, and then vouches for nothing. Such a peer also still leads from a partial
+  copy itself: the rule protects a cluster once every node runs it.
+  A partial copy is in memory, and the override needs a restart, which drops it. So a
+  replica restarted with the override says so in its report (`gives_up_silent`), and
+  the longest partial copy that answers leads without a restart of its own.
 
-**Not covered.** A silent peer blocks only an *empty* node: one with older data
-still leads when every node that holds more is off, because refusing would make each
-single-node outage an outage of the partition. Writes accepted on both sides of a
+**Not covered.** A silent peer blocks only a node that is *empty* or never completed
+its first copy: one with older data still leads when every node that holds more is
+off, because refusing would make each single-node outage an outage of the partition.
+So a follower that caught up once and is behind when its leader is lost leads without
+the writes it had not received yet. Writes accepted on both sides of a
 network split still lose one side. Both are the availability this tier chooses;
 `quorum` does not have them.

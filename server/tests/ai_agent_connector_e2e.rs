@@ -36,6 +36,7 @@ helper fns in tests/*.rs"
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+mod server_guard;
 #[path = "support/stub_openai.rs"]
 mod stub_openai;
 
@@ -47,6 +48,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use server_guard::ServerGuard;
 use stub_openai::{Case, Step, StubModel};
 
 const NODES: usize = 3;
@@ -404,7 +406,7 @@ struct Cluster {
     root: PathBuf,
     nodes: String,
     ports: [u16; NODES],
-    children: Vec<Option<Child>>,
+    children: Vec<Option<ServerGuard>>,
     boots: Vec<usize>,
     /// The connector runtime's container name and its `docker run` process.
     connector: Option<(String, Child)>,
@@ -468,26 +470,17 @@ impl Cluster {
             .spawn()
             .expect("spawn server");
         eprintln!("[ai-agent] node {id} started (log {})", log.display());
-        self.children[id] = Some(child);
+        self.children[id] = Some(ServerGuard::new(child));
     }
 
     fn kill(&mut self, id: usize) {
-        if let Some(mut child) = self.children[id].take() {
-            #[cfg(unix)]
-            // SAFETY: children are process-group leaders (common::server_command).
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            #[cfg(not(unix))]
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.children[id] = None;
     }
 
     fn running(&mut self, id: usize) -> bool {
         self.children[id]
             .as_mut()
-            .is_some_and(|c| c.try_wait().unwrap().is_none())
+            .is_some_and(|c| c.exited().is_none())
     }
 
     /// Every node log and the connector runtime's log, for a failure.

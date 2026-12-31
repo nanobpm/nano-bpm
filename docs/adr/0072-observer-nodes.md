@@ -161,9 +161,46 @@ never promotes itself.
   leader, else the promotion register's named leader) is a configured observer that is **live**.
   Live means its link can be dialled (`peer_reachable`); a promoted observer whose link cannot be
   dialled counts as **dead**, and the existing `leader-durable` recovery takes the partition over
-  as for any lost leader. This slice has no operator hand-back command: voting stays with the
-  promoted observer until the operator re-forms the cluster
+  as for any lost leader. Only the operator hand-back bypasses the guard
   (https://github.com/nanobpm/nano-bpm/issues/4104).
+- **Hand-back.** Once the voters return and catch up as learners, the operator runs
+  `POST /debug/cluster/hand-back` on the promoted observer, or the CLI
+  `nanobpm-gateway-rest-server cluster hand-back [--url <observer base URL>]`. For every partition
+  the observer leads through the published promotion, it changes the voters to the most
+  caught-up non-observer learner (the same choice as `voters_without_observers`; the observer
+  stays a learner). All-or-nothing preflight: it is refused (409), with nothing changed, on a node
+  that leads no promoted partition, while any promoted partition has no caught-up returning voter,
+  and on **disk-backed nodes** (see *Accepted limits*). A membership change that fails part-way
+  returns 500 listing the partitions already handed back; a retry hands back the rest. A change
+  that times out or errors after it committed (the committed membership excludes this node) counts
+  as moved. One whose final membership is appended but not committed is still owed, although Raft
+  no longer reports this node as leader: a retry waits for that commit, and the command never
+  reports success, or drops the completed-promotion record, before every transfer is committed.
+  The **promotion identity moves with the vote**: the partition's promotion register goes from the
+  observer to the new voter at the next epoch. No message carries this. Every node derives it from
+  the replicated membership (`moved_vote_register`), because nodes other than the two involved read
+  the register too. Only the new voter moves it on its own appended entry (it is the only voter of
+  that configuration); every other node decides from its committed (applied) membership alone, so
+  it waits until the final membership is committed, and a later uncommitted change (say, a learner
+  addition) does not hide a hand-back that did commit. A final
+  entry that is only appended does not prove the new voter holds it, and the hand-back may never
+  commit. The next epoch (`e + 1`) always names the **inherited** log. The new voter may
+  self-promote a **fresh** log while the hand-back commits through its old one (it cannot dial the
+  observer, whose appends still reach it), so a self-promotion over a promoted observer's register
+  claims `e + 2` (`next_self_promotion_epoch`). That announcement supersedes the register of every
+  bystander, whether or not it applied the hand-back, and rebuilds it as a receiver. Recovery
+  generations are 2^32 epochs apart, so the next generation still supersedes both. So, if the new voter is lost as well, another observer can be promoted while
+  the first one, now a learner, is still reachable. The new voter also takes over the step-down
+  fence: a replica that missed the promotion or the hand-back steps down to its lineage when it
+  returns, in both replication modes.
+  The old observer is pinned in memory to the moved lineage, as every other receiver of it is, so
+  its member refuses Raft RPCs of the lost lineage, also on the empty receiver a recovery installs.
+  While a transfer is in flight the register still names the observer, and that alone arms the same
+  sender guard.
+  The snapshot and log prefix the new voter inherited still name the observer as sole voter. An
+  observer that comes back empty would install them and elect itself beside the new voter, so an
+  observer refuses any replicated membership in which it is the sole voter, and the new voter
+  compacts its log past the committed hand-back so that the observer can resync.
 - **Data-loss bound.** Every entry the voters committed that the observer had not yet applied
   when they were lost is gone: the partition recovers up to `appliedIndex`, and nothing after it.
   The bound is the observer's replication lag at the moment of the disaster (a lost completion
@@ -369,6 +406,19 @@ https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
 
 - **Lag per observer and partition** in metrics and the console topology:
   https://github.com/nanobpm/nano-bpm/issues/3591.
+
+## Accepted limits
+
+- **The operator hand-back works on in-memory nodes only**
+  (https://github.com/nanobpm/nano-bpm/issues/4104). It is refused (409) before anything changes
+  when the promoted observer or any selected returning voter keeps its Raft log on disk, or when a
+  returning voter does not report whether it does (`raftLogOnDisk` in its `PromotionLineages`
+  answer: unreachable, still recovering, or an older version). There is no force option. A
+  disk-backed returning voter holds a durable adoption record, so if the vote were moved directly
+  it would discard its log at its next restart, although it had become the sole voter. The
+  recovery path is the one that existed before the command: voting stays with the promoted
+  observer, which keeps serving, until the operator re-forms the cluster. https://github.com/nanobpm/nano-bpm/issues/4673
+  adds the durable protocol and lifts this limit.
 
 ## Consequences
 

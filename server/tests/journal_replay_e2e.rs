@@ -19,6 +19,7 @@ clippy.toml allow-unwrap-in-tests does not cover non-#[test] helper fns in tests
 )]
 
 mod common;
+mod server_guard;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -28,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::server_command;
+use server_guard::ServerGuard;
 
 /// The generated REST layer mounts every route under this base path.
 const BASE_PATH: &str = "/v2";
@@ -151,10 +153,10 @@ impl Drop for ScratchDir {
 /// bound its OS-assigned port. A background reader thread keeps the pipe drained
 /// and bridges a `recv_timeout`, so a server that dies before binding surfaces as
 /// a timeout rather than a hang.
-fn read_listening_port(child: &mut Child) -> (u16, std::thread::JoinHandle<()>) {
+fn read_listening_port(child: &mut Child) -> u16 {
     let stdout = child.stdout.take().expect("server stdout is piped");
     let (tx, rx) = std::sync::mpsc::channel();
-    let stdout_thread = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         loop {
@@ -176,16 +178,12 @@ fn read_listening_port(child: &mut Child) -> (u16, std::thread::JoinHandle<()>) 
         }
     });
     let started = Instant::now();
-    let port = match rx.recv_timeout(budget::PORT) {
+    match rx.recv_timeout(budget::PORT) {
         Ok(port) => port,
         Err(e) => {
-            kill_child_tree(child);
-            let _ = child.wait();
-            let _ = stdout_thread.join();
             panic!("{}", port_failure(e, started.elapsed()));
         }
-    };
-    (port, stdout_thread)
+    }
 }
 
 /// Diagnoses a failed wait for the listening port. Only a genuine
@@ -203,25 +201,11 @@ fn port_failure(e: std::sync::mpsc::RecvTimeoutError, elapsed: Duration) -> Stri
     }
 }
 
-fn kill_child_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        // SAFETY: server children are spawned as process-group leaders below.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = child.kill();
-}
-
 /// A running server child process. Killed and reaped on drop, so a panicking
 /// assertion can never strand the process.
 struct ServerProcess {
-    child: Child,
+    _server: ServerGuard,
     port: u16,
-    stdout_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ServerProcess {
@@ -243,13 +227,12 @@ impl ServerProcess {
         for (key, value) in env {
             command.env(key, value);
         }
-        let mut child = command.spawn().expect("spawn server binary");
+        let mut server = ServerGuard::new(command.spawn().expect("spawn server binary"));
 
-        let (port, stdout_thread) = read_listening_port(&mut child);
+        let port = read_listening_port(server.child_mut());
         let server = Self {
-            child,
+            _server: server,
             port,
-            stdout_thread: Some(stdout_thread),
         };
         server.wait_until_ready();
         server
@@ -321,28 +304,9 @@ impl ServerProcess {
         }
     }
 
-    /// Stops the server and waits for it to exit, surfacing failures explicitly
-    /// rather than relying on the drop guard.
-    fn shutdown(mut self) {
-        kill_child_tree(&mut self.child);
-        let _ = self.child.wait();
-        if let Some(stdout_thread) = self.stdout_thread.take() {
-            let _ = stdout_thread.join();
-        }
-        // Mark as already reaped so Drop is a no-op.
-        self.port = 0;
-    }
-}
-
-impl Drop for ServerProcess {
-    fn drop(&mut self) {
-        if self.port != 0 {
-            kill_child_tree(&mut self.child);
-            let _ = self.child.wait();
-        }
-        if let Some(stdout_thread) = self.stdout_thread.take() {
-            let _ = stdout_thread.join();
-        }
+    /// Stops the server and waits for it to exit; a crash fails the test.
+    fn shutdown(self) {
+        drop(self);
     }
 }
 

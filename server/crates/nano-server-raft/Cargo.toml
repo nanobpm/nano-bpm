@@ -45,6 +45,8 @@ base64 = "0.22.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+# This crate's own tests fail when a Raft core task panics (see `test-hooks`).
+openraft = { version = "0.9.24", features = ["abort-on-core-panic"] }
 proptest = "1"
 tempfile = "3"
 # Server side of the `wss://` mutual-TLS peer-link test (issue #2302).
@@ -77,4 +79,6 @@ expect_used = "deny"
 # Test-only hooks (e.g. `RaftPartition::latch_divergence_for_test`) for the
 # gateway binary's inline tests, which link this crate as a normal library.
 # Production builds never enable it.
-test-hooks = []
+# It also aborts the process when a Raft core task panics, so that no test passes
+# with a dead partition (#4891).
+test-hooks = ["openraft/abort-on-core-panic"]

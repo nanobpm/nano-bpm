@@ -156,8 +156,8 @@ pub const USER_TASKS: ResourceDecl = ResourceDecl {
 ///
 /// The key fields and `name` push `$eq`, `$neq`, `$in` and `$notIn`; `$like`
 /// is always a residual (the compiler never pushes it). `$neq`/`$notIn`
-/// match nearly every row, so they walk the requested order under the
-/// search's row budget (the declared cost gaps).
+/// read their matches when those are few, else walk the requested order
+/// (#4180, `query::negation`).
 ///
 /// `value` (#4342) equality and `$in` are pushed as SQL with a redundant
 /// prefix term (#4363, [`VARIABLE_VALUE_PREFIX`]) that the expression index
@@ -1379,8 +1379,8 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     // A `value` sort orders with a temporary sort under the search's row
     // budget, and a `value` `$eq`/`$in` seeks only the indexed prefix and tests
     // rows sharing it in full (#4363). `$neq`/`$notIn` on the key fields and
-    // `name` (#4364) match nearly every row: each walks the requested order
-    // under the same budget.
+    // `name` (#4364): each of these static plans walks the requested order;
+    // the read drives a sparse one by its matches instead (#4180).
     (
         "variables",
         40,
@@ -1402,54 +1402,6 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
         shape: "filter value In",
         reason: "only a `value` prefix is indexed: rows sharing the prefix are tested in full before the LIMIT, under the search's row budget",
         issue: "https://github.com/nanobpm/nano-bpm/issues/4363",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "variables",
-        shape: "filter variableKey Neq",
-        reason: "`$neq` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "variables",
-        shape: "filter variableKey NotIn",
-        reason: "`$notIn` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "variables",
-        shape: "filter processInstanceKey Neq",
-        reason: "`$neq` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "variables",
-        shape: "filter processInstanceKey NotIn",
-        reason: "`$notIn` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "variables",
-        shape: "filter scopeKey Neq",
-        reason: "`$neq` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "variables",
-        shape: "filter scopeKey NotIn",
-        reason: "`$notIn` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "variables",
-        shape: "filter name Neq",
-        reason: "`$neq` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "variables",
-        shape: "filter name NotIn",
-        reason: "`$notIn` excludes a handful of values and matches nearly every row: it is tested walking the requested order, under the search's row budget",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4364",
     },
     crate::query::cost_scaling::CostGap {
         resource: "variables",

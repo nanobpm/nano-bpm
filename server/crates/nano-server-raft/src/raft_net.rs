@@ -25,7 +25,7 @@
 // Additive until leader routing mounts it; see `raft.rs` for the rationale.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -638,6 +638,35 @@ impl SnapshotSendProgress {
     }
 }
 
+/// The replication targets whose latest Raft RPC failed: unreachable, or
+/// refused by the member. openraft's leader-side metrics keep a target's
+/// matched log id across RPC errors, so a member that acknowledged us once and
+/// refuses us now still reads as caught up there (#4104). Written by
+/// [`PartitionConnection`] at its single send choke point; read via
+/// [`crate::raft::RaftPartition::last_rpc_failed`].
+#[derive(Default)]
+pub struct FailedTargets(Mutex<HashSet<NodeId>>);
+
+impl FailedTargets {
+    /// Records the outcome of the latest answered RPC to `target`.
+    fn record(&self, target: NodeId, failed: bool) {
+        let mut targets = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if failed {
+            targets.insert(target);
+        } else {
+            targets.remove(&target);
+        }
+    }
+
+    /// Whether the latest RPC to `target` failed. `false` when none was sent.
+    pub fn contains(&self, target: NodeId) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&target)
+    }
+}
+
 /// The openraft [`RaftNetworkFactory`] for one partition: every connection it
 /// mints carries that partition's RPCs over the shared [`RaftTransport`].
 #[derive(Clone)]
@@ -654,6 +683,7 @@ pub struct PartitionNetwork {
     outbound_open: Arc<AtomicBool>,
     /// The capped payload size checks of each target (#4706 review).
     size_checks: SenderCodecGates,
+    failed_targets: Arc<FailedTargets>,
 }
 
 impl PartitionNetwork {
@@ -683,7 +713,14 @@ impl PartitionNetwork {
             snapshot_progress,
             outbound_open,
             size_checks: SenderCodecGates::default(),
+            failed_targets: Arc::default(),
         }
+    }
+
+    /// The targets whose latest RPC failed, shared with the owning
+    /// [`RaftPartition`](crate::raft::RaftPartition).
+    pub fn failed_targets(&self) -> Arc<FailedTargets> {
+        self.failed_targets.clone()
     }
 }
 
@@ -698,6 +735,7 @@ impl RaftNetworkFactory<RaftConfig> for PartitionNetwork {
             snapshot_progress: self.snapshot_progress.clone(),
             outbound_open: self.outbound_open.clone(),
             size_checks: self.size_checks.of(self.partition, target),
+            failed_targets: self.failed_targets.clone(),
         }
     }
 }
@@ -710,6 +748,7 @@ pub struct PartitionConnection {
     snapshot_progress: Arc<SnapshotSendProgress>,
     outbound_open: Arc<AtomicBool>,
     size_checks: CodecGate,
+    failed_targets: Arc<FailedTargets>,
 }
 
 impl PartitionConnection {
@@ -727,6 +766,7 @@ impl PartitionConnection {
     async fn send(&self, req: RaftRpcRequest) -> Result<RaftRpcResponse, TransportError> {
         self.outbound_opened().await;
         let reply = self.transport.send(self.target, self.partition, req).await;
+        self.failed_targets.record(self.target, reply.is_err());
         self.outbound_opened().await;
         reply
     }
