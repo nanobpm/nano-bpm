@@ -38,6 +38,9 @@ pub type Snapshot = alias::SnapshotOf<RaftConfig, crate::raft::SnapshotFile>;
 /// A partition Raft handle.
 pub type Raft = openraft::Raft<RaftConfig, std::sync::Arc<crate::raft::PartitionStateMachine>>;
 
+/// The raft state the core shows to `with_raft_state`.
+pub type RaftState = openraft::RaftState<RaftConfig>;
+
 /// Builds a committed leader id (`{term, node_id}` on the wire). openraft 0.10
 /// moved the constructor onto the `RaftLeaderId` trait; this is the one call
 /// site that names it.

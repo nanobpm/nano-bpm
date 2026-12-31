@@ -5549,7 +5549,7 @@ async fn assert_old_core_is_inert(node: &ServerImpl, p: u64) {
     let part = node.raft_registry().get(p).expect("hosted");
     assert!(part.is_suspended());
     assert!(part.is_shutdown());
-    assert!(part.raft.trigger().elect().await.is_err(), "no election");
+    assert!(part.raft.trigger().elect(false).await.is_err(), "no election");
     assert!(
         matches!(
             part.propose_result(nanobpmn_engine_core::Command::cancel_instance(1), 1)

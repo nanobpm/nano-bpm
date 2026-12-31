@@ -88,9 +88,19 @@ async fn project_until(voters: &mut [Voter], what: &str, done: impl Fn(&[Voter])
 /// The index `leader`'s log ends at once everyone applied it.
 async fn settle(voters: &mut [Voter], what: &str) -> (usize, u64) {
     let settled = |voters: &[Voter]| {
-        let leader = voters[0].part.raft.metrics().borrow_watched().current_leader?;
+        let leader = voters[0]
+            .part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader?;
         let leader = usize::try_from(leader).ok()?;
-        let last = voters[leader].part.raft.metrics().borrow_watched().last_log_index?;
+        let last = voters[leader]
+            .part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_log_index?;
         voters
             .iter()
             .all(|v| {

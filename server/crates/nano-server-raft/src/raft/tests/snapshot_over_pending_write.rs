@@ -101,7 +101,11 @@ async fn boot_with_voter(tag: &str) -> (DeposedLeader, Arc<RaftPartition>) {
 }
 
 fn last_index(part: &RaftPartition) -> u64 {
-    part.raft.metrics().borrow_watched().last_log_index.unwrap_or(0)
+    part.raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0)
 }
 
 impl DeposedLeader {
@@ -133,7 +137,11 @@ impl DeposedLeader {
     }
 
     async fn committed(&self) -> LogId {
-        let committed = self.part.raft.with_raft_state(|s| s.local_committed().copied()).await;
+        let committed = self
+            .part
+            .raft
+            .with_raft_state(|s| s.local_committed().copied())
+            .await;
         committed
             .expect("the core runs")
             .expect("something is committed")
@@ -194,12 +202,7 @@ impl DeposedLeader {
 
     /// The new leader's AppendEntries: `entries` after `prev`, all of it
     /// committed up to `commit`.
-    async fn append(
-        &self,
-        prev: LogId,
-        entries: Vec<Entry>,
-        commit: LogId,
-    ) {
+    async fn append(&self, prev: LogId, entries: Vec<Entry>, commit: LogId) {
         let request = AppendEntriesRequest {
             vote: new_vote(),
             prev_log_id: Some(prev),
@@ -429,7 +432,13 @@ async fn a_failed_install_answers_covered_writes_as_unknown_and_stops_the_core()
     assert_eq!(answer(first).await, Answer::Unknown);
     assert_eq!(answer(second).await, Answer::Unknown);
 
-    let running = leader.part.raft.metrics().borrow_watched().running_state.clone();
+    let running = leader
+        .part
+        .raft
+        .metrics()
+        .borrow_watched()
+        .running_state
+        .clone();
     assert!(
         matches!(running, Err(Fatal::StorageError(_))),
         "{running:?}"

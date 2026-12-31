@@ -293,10 +293,7 @@ async fn wait_for_current_term_applied(raft: &crate::oraft::Raft) -> Option<u64>
 /// Whether gates gathered for `gathered_term` may still gate a proposal
 /// from this node now (#4237 review): see
 /// [`super::capability_activation::gates_bound_to_term`].
-pub(super) fn latchable_gates_bound(
-    raft: &crate::oraft::Raft,
-    gathered_term: Option<u64>,
-) -> bool {
+pub(super) fn latchable_gates_bound(raft: &crate::oraft::Raft, gathered_term: Option<u64>) -> bool {
     let m = raft.metrics().borrow_watched().clone();
     super::capability_activation::gates_bound_to_term(
         gathered_term,

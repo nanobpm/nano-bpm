@@ -83,6 +83,7 @@ impl HeldPartition {
 /// A Raft-managed partition: the openraft instance plus handles to its stores.
 pub struct RaftPartition {
     pub raft: crate::oraft::Raft,
+    elections: super::election::ElectionTrigger,
     pub node_id: NodeId,
     pub partition_id: u64,
     batcher: Batcher,
@@ -229,9 +230,7 @@ impl RaftPartition {
     /// This leader's quorum-confirmed `(read_log_id, applied)`, refused at once
     /// while [`MAX_OUTSTANDING_READ_INDEX_CHECKS`](super::MAX_OUTSTANDING_READ_INDEX_CHECKS)
     /// checks are outstanding (#4706 review).
-    pub async fn read_log_id(
-        &self,
-    ) -> Result<(Option<LogId>, Option<LogId>), String> {
+    pub async fn read_log_id(&self) -> Result<(Option<LogId>, Option<LogId>), String> {
         self.read_index.read_log_id().await
     }
 
@@ -398,6 +397,7 @@ impl RaftPartition {
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
         let part = Self {
+            elections: super::election::ElectionTrigger::new(raft.clone()),
             raft,
             node_id,
             partition_id,
@@ -500,6 +500,10 @@ impl RaftPartition {
             partition_id,
             snapshot_progress.clone(),
             outbound_open.clone(),
+        )
+        .silent_when_log_hangs(
+            log_store.io_watch(),
+            crate::log_io_watch::hung_after(config.election_timeout_max),
         );
         let failed_targets = network.failed_targets();
         let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
@@ -519,6 +523,7 @@ impl RaftPartition {
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
         let part = Self {
+            elections: super::election::ElectionTrigger::new(raft.clone()),
             raft,
             node_id,
             partition_id,
@@ -858,6 +863,10 @@ impl RaftPartition {
                 let log_bytes = log_store.bytes_handle();
                 let log_probe = log_store.bytes_probe();
                 let log_flusher = Some(log_store.flusher_handle());
+                let network = network.silent_when_log_hangs(
+                    log_store.io_watch(),
+                    crate::log_io_watch::hung_after(config.election_timeout_max),
+                );
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
                 let snapshot_cadence =
@@ -884,6 +893,7 @@ impl RaftPartition {
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
         Ok(Self {
+            elections: super::election::ElectionTrigger::new(raft.clone()),
             raft,
             node_id,
             partition_id,
@@ -915,6 +925,12 @@ impl RaftPartition {
             read_index,
             inbound: super::inbound::InboundRpcGate::default(),
         })
+    }
+
+    /// Asks this member to campaign now, without waiting for it. Repeating it
+    /// until the member leads is safe (#5052).
+    pub fn trigger_election(&self) {
+        self.elections.trigger();
     }
 
     /// Forms the Raft group from `members` (node id → address). Call once, on one
@@ -1243,7 +1259,13 @@ impl RaftPartition {
         let (last, _) = self.received(budget).await?;
         let entries = super::first_copy::entries_through(last);
         self.first_copy.holds(self.is_recovering(), entries);
-        let leader = self.raft.metrics().borrow_watched().vote.leader_id().node_id;
+        let leader = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .vote
+            .leader_id()
+            .node_id;
         Ok((last, self.first_copy.partial(leader, entries)))
     }
 
@@ -1253,10 +1275,7 @@ impl RaftPartition {
     async fn received(
         &self,
         budget: std::time::Duration,
-    ) -> anyhow::Result<(
-        Option<LogId>,
-        Option<crate::oraft::Vote>,
-    )> {
+    ) -> anyhow::Result<(Option<LogId>, Option<crate::oraft::Vote>)> {
         let applied = || self.raft.metrics().borrow_watched().last_applied;
         if self.is_shutdown() {
             return Ok((applied(), None));
@@ -1287,7 +1306,12 @@ impl RaftPartition {
                 && halves
                     .iter()
                     .all(|voters| voters.len() == 1 && voters.contains(&me));
-            (s.local_committed().copied(), whole_log, follows.then_some(vote), own_group)
+            (
+                s.local_committed().copied(),
+                whole_log,
+                follows.then_some(vote),
+                own_group,
+            )
         });
         let (committed, whole_log, vote, own_group) = match tokio::time::timeout(budget, read).await
         {

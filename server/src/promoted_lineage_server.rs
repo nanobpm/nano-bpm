@@ -1449,12 +1449,7 @@ impl ServerImpl {
         }
         self.clear_adoption_pin(p);
         self.release_proposals_unless_forming(p, observed);
-        if let Err(e) = observed.raft.trigger().elect().await {
-            tracing::warn!(
-                partition = p,
-                "leader-durable: could not trigger election: {e}"
-            );
-        }
+        observed.trigger_election();
         Some(true)
     }
 

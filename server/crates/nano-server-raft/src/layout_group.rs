@@ -1019,9 +1019,9 @@ impl LayoutGroup {
                     .map(AppendEntriesResponse::<LayoutConfig>::from),
             ),
             RaftMessage::Vote(rpc) => answer(raft.vote(rpc).await),
-            RaftMessage::Snapshot(rpc) => answer(
-                ChunkedSnapshotReceiver::install_snapshot(raft, rpc).await,
-            ),
+            RaftMessage::Snapshot(rpc) => {
+                answer(ChunkedSnapshotReceiver::install_snapshot(raft, rpc).await)
+            }
         }
     }
 

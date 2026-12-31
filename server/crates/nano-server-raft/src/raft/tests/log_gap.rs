@@ -21,7 +21,10 @@ pub(super) fn lid(index: u64) -> LogId {
 pub(super) fn entry(index: u64) -> Entry {
     let payload = if index == 0 {
         let voters = BTreeSet::from([0, LEADER]);
-        EntryPayload::Membership(crate::oraft::Membership::new_with_defaults(vec![voters], []))
+        EntryPayload::Membership(crate::oraft::Membership::new_with_defaults(
+            vec![voters],
+            [],
+        ))
     } else {
         EntryPayload::Blank
     };
@@ -66,7 +69,11 @@ pub(super) async fn assert_boot_state(member: &RaftPartition, applied: u64, purg
         metrics.last_applied == Some(lid(applied)) && metrics.purged == purged.map(lid)
     };
     let metrics = member.raft.metrics();
-    assert!(wait_until(5_000, booted).await, "{:?}", metrics.borrow_watched());
+    assert!(
+        wait_until(5_000, booted).await,
+        "{:?}",
+        metrics.borrow_watched()
+    );
 }
 
 /// Builds a real snapshot covering `applied` in `snap_dir` and publishes it.

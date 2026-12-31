@@ -58,9 +58,8 @@ use openraft::OptionalSend;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
 use serde::{Deserialize, Serialize};
 
-use crate::oraft::{
-    Entry, EntryPayload, LogId, StorageError, StoredMembership, Vote, err_source,
-};
+use crate::log_io_watch::LogIoWatch;
+use crate::oraft::{Entry, EntryPayload, LogId, StorageError, StoredMembership, Vote, err_source};
 use crate::raft::{RaftConfig, sync_dir};
 
 /// Durability mode for the Raft log store, mirroring the engine journal
@@ -839,6 +838,8 @@ pub struct RaftLogStore {
     /// Lock order: `io_order`, then `inner`. Never wait for `io_order` while
     /// holding `inner`.
     io_order: Arc<tokio::sync::Mutex<()>>,
+    /// The appends and range reads not finished yet (#4711).
+    io_watch: LogIoWatch,
     /// Test-only: offloaded appends and reads whose blocking task has started.
     #[cfg(test)]
     offloaded_started: Arc<AtomicU64>,
@@ -1278,6 +1279,11 @@ impl RaftLogStore {
             .await
     }
 
+    /// Tells whether this log's I/O hangs.
+    pub(crate) fn io_watch(&self) -> LogIoWatch {
+        self.io_watch.clone()
+    }
+
     /// Runs blocking log I/O on the blocking pool, in `io_order`. The task owns the
     /// order guard, so even if this future is dropped, all other log I/O waits
     /// (asynchronously) until `io` has finished, instead of blocking an async
@@ -1404,11 +1410,7 @@ impl RaftLogStore {
 
     /// The boot-time half of the deferred purge (see
     /// [`Self::gate_purge_on_snapshot`]).
-    fn complete_interrupted_purge(
-        &self,
-        inner: &mut Inner,
-        published: LogId,
-    ) -> io::Result<()> {
+    fn complete_interrupted_purge(&self, inner: &mut Inner, published: LogId) -> io::Result<()> {
         if inner
             .last_purged
             .is_some_and(|p| p.index >= published.index)
@@ -1442,11 +1444,7 @@ impl RaftLogStore {
     /// advances the durable purge marker as far as the gate allows and
     /// persists it.
     #[allow(clippy::result_large_err)]
-    fn purge_inner(
-        &self,
-        inner: &mut Inner,
-        log_id: LogId,
-    ) -> Result<(), StorageError> {
+    fn purge_inner(&self, inner: &mut Inner, log_id: LogId) -> Result<(), StorageError> {
         inner.active().map_err(io_err)?;
         let before_entries = inner.log.len() as i64;
         let before_bytes = inner.log_bytes as i64;
@@ -1494,9 +1492,7 @@ impl RaftLogStore {
 
     /// The newest membership entry this store holds, committed or not. `None`
     /// when no retained entry is one: the snapshot then carries it.
-    pub(crate) fn last_membership(
-        &self,
-    ) -> io::Result<Option<StoredMembership>> {
+    pub(crate) fn last_membership(&self) -> io::Result<Option<StoredMembership>> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for s in inner.log.values().rev() {
             let read;
@@ -1658,6 +1654,7 @@ impl RaftLogStore {
             bytes: Arc::new(AtomicI64::new(log_bytes as i64)),
             flusher: fence,
             io_order: Arc::new(tokio::sync::Mutex::new(())),
+            io_watch: LogIoWatch::default(),
             #[cfg(test)]
             offloaded_started: Arc::default(),
             #[cfg(test)]
@@ -2047,6 +2044,7 @@ impl RaftLogReader<RaftConfig> for RaftLogStore {
         // acquisition included) on the blocking pool, never on the async worker.
         // It holds `io_order`, so a concurrent vote or committed write awaits it
         // instead of blocking its worker on the store mutex.
+        let _pending = self.io_watch.begin();
         let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
         #[cfg(test)]
         append_gate::wait_to_read(&self.gate_dir, bounds.0).await;
@@ -2142,8 +2140,12 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         // core when they cannot be.
         let entries: Vec<Entry> = entries.into_iter().collect();
         let store = self.clone();
+        let pending = self.io_watch.begin();
         queue_then_detach(
-            async move { store.append_offloaded(entries).await },
+            async move {
+                let _pending = pending;
+                store.append_offloaded(entries).await
+            },
             move |done| callback.io_completed(done),
         )
         .await;
@@ -2194,10 +2196,7 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         Ok(self.purge_inner(&mut inner, log_id)?)
     }
 
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId>,
-    ) -> Result<(), io::Error> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), io::Error> {
         // The raft core awaits this call for every commit, so like `append` it must
         // not wait for a slow append ahead of it in `io_order` (#4711).
         let order = Arc::clone(&self.io_order);

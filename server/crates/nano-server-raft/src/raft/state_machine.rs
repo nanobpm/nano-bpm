@@ -1074,9 +1074,9 @@ impl PartitionStateMachine {
         // published, so the store deferred the durable marker. Record it now;
         // a purge that runs after this point is recorded at once.
         if let Some(deferred) = self.deferred_purge.get() {
-            deferred
-                .complete()
-                .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
+            deferred.complete().map_err(|e| {
+                StorageError::write_snapshot(Some(meta.signature()), err_source(&e))
+            })?;
         }
         // #1488: publish the installed snapshot's per-partition/per-replica size
         // (+ the oversize alert) and promptly reap every OTHER superseded
@@ -1531,7 +1531,9 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             // No pointer names this body yet, so a failed directory barrier must
             // not leave it behind (#4610).
             let _ = std::fs::remove_file(&path);
-            return Err(StorageError::write_snapshot(Some(meta.signature()), err_source(&e)).into());
+            return Err(
+                StorageError::write_snapshot(Some(meta.signature()), err_source(&e)).into(),
+            );
         }
 
         // Writable: Windows' FlushFileBuffers rejects a read-only handle.

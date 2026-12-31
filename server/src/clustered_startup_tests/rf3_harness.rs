@@ -174,7 +174,7 @@ async fn a_transfer_outlasts_an_election_still_queued_on_its_target() {
             .await
     });
     held_rx.await.expect("node 2's core is held");
-    leader.raft.trigger().elect().await.expect("queue election");
+    leader.raft.trigger().elect(false).await.expect("queue election");
     let release = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         release_tx.send(()).ok();

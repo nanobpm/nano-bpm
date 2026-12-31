@@ -31,6 +31,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use nano_falcon_protocol::cluster_join::FEATURE_RAFT_PRE_VOTE;
 use openraft::BasicNode;
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::{NetworkError, RPCError, Unreachable};
@@ -45,8 +46,6 @@ use openraft_legacy::network_v1::{
     ChunkedSnapshotReceiver, InstallSnapshotRequest, InstallSnapshotResponse,
 };
 use serde::{Deserialize, Serialize};
-
-use nano_falcon_protocol::cluster_join::FEATURE_RAFT_PRE_VOTE;
 
 use crate::codec_gate::{self, CodecGate, CodecSlot, SenderCodecGates};
 use crate::peer::PeerSet;
@@ -779,7 +778,12 @@ pub struct PartitionNetwork {
     /// The capped payload size checks of each target (#4706 review).
     size_checks: SenderCodecGates,
     failed_targets: Arc<FailedTargets>,
+    log_io: Option<HungLog>,
 }
+
+/// This member's log I/O, and how long it may hang before the member stops
+/// sending AppendEntries (#4711).
+type HungLog = (crate::log_io_watch::LogIoWatch, std::time::Duration);
 
 impl PartitionNetwork {
     pub fn new(
@@ -809,7 +813,18 @@ impl PartitionNetwork {
             outbound_open,
             size_checks: SenderCodecGates::default(),
             failed_targets: Arc::default(),
+            log_io: None,
         }
+    }
+
+    /// Falls silent as a leader once `log` has hung for `limit`.
+    pub(crate) fn silent_when_log_hangs(
+        mut self,
+        log: crate::log_io_watch::LogIoWatch,
+        limit: std::time::Duration,
+    ) -> Self {
+        self.log_io = Some((log, limit));
+        self
     }
 
     /// The targets whose latest RPC failed, shared with the owning
@@ -834,6 +849,7 @@ impl RaftNetworkFactory<RaftConfig> for PartitionNetwork {
             outbound_open: self.outbound_open.clone(),
             size_checks: self.size_checks.of(self.partition, target),
             failed_targets: self.failed_targets.clone(),
+            log_io: self.log_io.clone(),
         }
     }
 }
@@ -855,6 +871,7 @@ pub struct PartitionConnection {
     outbound_open: Arc<AtomicBool>,
     size_checks: CodecGate,
     failed_targets: Arc<FailedTargets>,
+    log_io: Option<HungLog>,
 }
 
 impl PartitionConnection {
@@ -923,6 +940,35 @@ impl PartitionConnection {
         tokio::time::timeout(ttl, opened).await.map_err(|_| {
             SendFailure::Parked(TransportError(format!(
                 "raft outbound held past the rpc ttl ({ttl:?}) (partition {}, target {})",
+                self.partition, self.target
+            )))
+        })
+    }
+
+    /// Resolves once this member's log makes progress, or fails after `ttl`: a
+    /// leader whose disk hangs must lose its leadership, so its followers may not
+    /// hear from it. Every AppendEntries counts, not only the periodic heartbeats:
+    /// a linearizable read broadcasts one too.
+    async fn log_progresses(&self, ttl: std::time::Duration) -> Result<(), SendFailure> {
+        let Some((log, limit)) = &self.log_io else {
+            return Ok(());
+        };
+        if log.hung_for() < *limit {
+            return Ok(());
+        }
+        tracing::error!(
+            partition = self.partition,
+            target = self.target,
+            "raft log I/O has made no progress in {limit:?}; not sending as leader"
+        );
+        let progresses = async {
+            while log.hung_for() >= *limit {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(ttl, progresses).await.map_err(|_| {
+            SendFailure::Parked(TransportError(format!(
+                "raft log I/O hangs (partition {}, target {})",
                 self.partition, self.target
             )))
         })
@@ -1185,6 +1231,9 @@ impl RaftNetworkV2<RaftConfig> for PartitionConnection {
     ) -> Result<AppendResult<RaftConfig>, RPCError<RaftConfig>> {
         let prev_log_id = req.prev_log_id;
         let last_log_id = req.entries.last().map(|e| e.log_id).or(prev_log_id);
+        self.log_progresses(option.hard_ttl())
+            .await
+            .map_err(|e| self.failed(e))?;
         let resp = self
             .append_entries_capped(req, &option, max_rpc_payload_bytes())
             .await?;
@@ -1269,8 +1318,7 @@ impl PartitionConnection {
         chunk_size: usize,
     ) -> Result<SnapshotResponse<RaftConfig>, StreamingError<RaftConfig>> {
         send_snapshot_in_chunks(vote, snapshot, cancel, chunk_size, |req, total| {
-            let deadline =
-                snapshot_chunk_deadline(per_chunk, total, chunk_size as u64, req.done);
+            let deadline = snapshot_chunk_deadline(per_chunk, total, chunk_size as u64, req.done);
             self.install_snapshot_chunk(req, deadline)
         })
         .await
@@ -2579,6 +2627,7 @@ mod codec_tests {
     fn an_adhoc_container_outputs_marked_entry_requires_the_capability() {
         use nanobpmn_engine_core::Command;
         use openraft::EntryPayload;
+
         use crate::oraft::{Entry, LogId, Vote};
         let req = |marked| {
             let mut item =
@@ -2609,6 +2658,7 @@ mod codec_tests {
     fn a_capability_activating_entry_requires_the_latch_and_each_capability() {
         use nanobpmn_engine_core::Command;
         use openraft::EntryPayload;
+
         use crate::oraft::{Entry, LogId, Vote};
         let req = |features: &[&'static str]| {
             let mut item =
@@ -4120,6 +4170,7 @@ mod codec_tests {
             target: 2,
             snapshot_progress: Arc::new(SnapshotSendProgress::default()),
             outbound_open: Arc::new(AtomicBool::new(true)),
+            log_io: None,
             size_checks: SenderCodecGates::default().of(0, 2),
             failed_targets: Arc::default(),
         };
@@ -4216,7 +4267,10 @@ mod codec_tests {
             AppendEntriesResponse::PartialSuccess(id)
         );
         assert_eq!(
-            prefix_response(AppendEntriesResponse::<RaftConfig>::Conflict(None), Some(id)),
+            prefix_response(
+                AppendEntriesResponse::<RaftConfig>::Conflict(None),
+                Some(id)
+            ),
             AppendEntriesResponse::Conflict(None)
         );
     }
@@ -4269,23 +4323,39 @@ mod codec_tests {
             Some(Ok(last))
         );
         assert_eq!(
-            append_result(AppendEntriesResponse::<RaftConfig>::PartialSuccess(prev), prev, last),
+            append_result(
+                AppendEntriesResponse::<RaftConfig>::PartialSuccess(prev),
+                prev,
+                last
+            ),
             Some(Ok(prev))
         );
         assert_eq!(
-            append_result(AppendEntriesResponse::<RaftConfig>::Conflict(None), prev, last),
+            append_result(
+                AppendEntriesResponse::<RaftConfig>::Conflict(None),
+                prev,
+                last
+            ),
             Some(Err(AppendError::Conflict {
                 log_id: prev_id,
                 hint: None
             }))
         );
         assert_eq!(
-            append_result(AppendEntriesResponse::<RaftConfig>::HigherVote(vote), prev, last),
+            append_result(
+                AppendEntriesResponse::<RaftConfig>::HigherVote(vote),
+                prev,
+                last
+            ),
             Some(Err(AppendError::HigherVote(vote)))
         );
         // openraft-legacy's adapter panics here; ours reports a protocol fault.
         assert_eq!(
-            append_result(AppendEntriesResponse::<RaftConfig>::Conflict(None), None, last),
+            append_result(
+                AppendEntriesResponse::<RaftConfig>::Conflict(None),
+                None,
+                last
+            ),
             None
         );
     }
@@ -4371,6 +4441,7 @@ mod codec_tests {
             target: 2,
             snapshot_progress: Arc::new(SnapshotSendProgress::default()),
             outbound_open: Arc::new(AtomicBool::new(true)),
+            log_io: None,
             size_checks: SenderCodecGates::default().of(0, 2),
             failed_targets: Arc::default(),
         };
@@ -4499,6 +4570,7 @@ mod codec_tests {
             target: 2,
             snapshot_progress: progress.clone(),
             outbound_open: Arc::new(AtomicBool::new(true)),
+            log_io: None,
             size_checks: SenderCodecGates::default().of(0, 2),
             failed_targets: Arc::default(),
         };
@@ -4612,6 +4684,7 @@ mod codec_tests {
                 target: 2,
                 snapshot_progress: Arc::new(SnapshotSendProgress::default()),
                 outbound_open: Arc::new(AtomicBool::new(true)),
+                log_io: None,
                 size_checks: SenderCodecGates::default().of(0, 2),
                 failed_targets: Arc::default(),
             };

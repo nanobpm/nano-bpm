@@ -6,6 +6,7 @@
 use openraft::storage::RaftLogStorage;
 use openraft::{LogState, OptionalSend, RaftLogReader, SnapshotPolicy};
 
+use super::super::election::ElectionTrigger;
 use super::*;
 
 /// Holds the reads of the replication tasks, and counts the purges that reach
@@ -32,7 +33,7 @@ pub(super) struct CompactingLogStore {
     hold: Arc<ReadHold>,
     /// Once set, another election of this node is triggered while each vote
     /// for a new candidate is saved (#5052).
-    pub(super) elect_during_vote_save: Arc<std::sync::OnceLock<Raft>>,
+    pub(super) elect_during_vote_save: Arc<std::sync::OnceLock<ElectionTrigger>>,
 }
 
 /// The reader openraft hands to its replication tasks and its state machine worker.
@@ -92,11 +93,12 @@ impl RaftLogStorage<RaftConfig> for CompactingLogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
-        if let Some(raft) = self.elect_during_vote_save.get()
+        if let Some(elections) = self.elect_during_vote_save.get()
             && !vote.is_committed()
         {
-            raft.trigger().elect(false).await.expect("trigger election");
-            tokio::task::yield_now().await;
+            elections.trigger();
+            // Long enough for the trigger to reach the core's queue.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         self.inner.save_vote(vote).await
     }
@@ -124,10 +126,7 @@ impl RaftLogStorage<RaftConfig> for CompactingLogStore {
         self.inner.purge(log_id).await
     }
 
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId>,
-    ) -> Result<(), std::io::Error> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), std::io::Error> {
         self.inner.save_committed(committed).await
     }
 
@@ -229,7 +228,11 @@ async fn purge_waits_for_the_read(remove: bool) {
     leader.trigger().snapshot().await.expect("snapshot");
     let built = || leader.metrics().borrow_watched().snapshot >= Some(compacted);
     assert!(wait_until(10_000, built).await, "no snapshot");
-    leader.trigger().purge_log(compacted.index).await.expect("purge");
+    leader
+        .trigger()
+        .purge_log(compacted.index)
+        .await
+        .expect("purge");
     if remove {
         let gone = openraft::ChangeMembers::RemoveNodes(BTreeSet::from([1]));
         let raft = leader.clone();
@@ -239,7 +242,10 @@ async fn purge_waits_for_the_read(remove: bool) {
 
     // Longer than several heartbeats, each of which may retry the purge.
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    assert!(!hold.purged_under_read.load(Ordering::SeqCst), "purged under a read");
+    assert!(
+        !hold.purged_under_read.load(Ordering::SeqCst),
+        "purged under a read"
+    );
     hold.held.store(false, Ordering::SeqCst);
 
     let purged = || leader.metrics().borrow_watched().purged >= Some(compacted);

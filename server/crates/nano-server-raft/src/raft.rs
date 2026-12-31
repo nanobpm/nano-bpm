@@ -113,6 +113,7 @@ mod capability_activation;
 mod command;
 mod debug_stall;
 mod digest_ledger;
+mod election;
 mod event_disposal;
 mod first_copy;
 mod halt;

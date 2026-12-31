@@ -17,9 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use nano_server_runtime::cluster_layout::StartDecision;
 use nano_server_storage::basecopy_transfer::write_atomic_proven;
 use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
-use openraft::{
-    LogState, OptionalSend, RaftLogReader, RaftSnapshotBuilder, RaftTypeConfig, alias,
-};
+use openraft::{LogState, OptionalSend, RaftLogReader, RaftSnapshotBuilder, RaftTypeConfig, alias};
 use serde::{Deserialize, Serialize};
 
 use super::{ClusterLayout, Genesis, LayoutConfig, LayoutEntry};
@@ -306,10 +304,7 @@ impl LayoutStore {
             }
             doc.log.push(Entry {
                 log_id: LogId::new(openraft::vote::RaftLeaderId::new(0, 0), 0),
-                payload: EntryPayload::Membership(Membership::new_with_defaults(
-                    vec![voters],
-                    [],
-                )),
+                payload: EntryPayload::Membership(Membership::new_with_defaults(vec![voters], [])),
             });
             true
         })
@@ -399,7 +394,11 @@ impl RaftLogStorage<LayoutConfig> for LayoutStore {
         .await
     }
 
-    async fn append<I>(&mut self, entries: I, callback: IOFlushed<LayoutConfig>) -> std::io::Result<()>
+    async fn append<I>(
+        &mut self,
+        entries: I,
+        callback: IOFlushed<LayoutConfig>,
+    ) -> std::io::Result<()>
     where
         I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
@@ -445,9 +444,7 @@ impl RaftStateMachine<LayoutConfig> for LayoutStore {
     type SnapshotData = Cursor<Vec<u8>>;
     type SnapshotBuilder = Self;
 
-    async fn applied_state(
-        &mut self,
-    ) -> std::io::Result<(Option<LogId>, StoredMembership)> {
+    async fn applied_state(&mut self) -> std::io::Result<(Option<LogId>, StoredMembership)> {
         let doc = self.doc();
         Ok((doc.applied, doc.membership.clone()))
     }
@@ -551,8 +548,10 @@ mod tests {
     impl StoreBuilder<LayoutConfig, LayoutStore, LayoutStore, tempfile::TempDir> for Builder {
         async fn build(
             &self,
-        ) -> Result<(tempfile::TempDir, LayoutStore, LayoutStore), openraft::StorageError<LayoutConfig>>
-        {
+        ) -> Result<
+            (tempfile::TempDir, LayoutStore, LayoutStore),
+            openraft::StorageError<LayoutConfig>,
+        > {
             let dir = tempfile::tempdir().unwrap();
             LayoutStore::create(dir.path(), "dir-1").unwrap();
             let store = LayoutStore::open(dir.path()).unwrap().unwrap();

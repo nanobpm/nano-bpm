@@ -4,12 +4,14 @@
 //! counted. The term rose with each one, and the node led only after about a
 //! thousand of them, when the raft core's message budget ran out.
 
+use super::super::election::ElectionTrigger;
 use super::compacted_while_sending::{CompactingLogStore, Raft, boot};
 use super::*;
 
-async fn term_after_elect(raft: &Raft) -> u64 {
+async fn term_after_elect(raft: &Raft, elections: &ElectionTrigger) -> u64 {
     let before = raft.metrics().borrow_watched().current_term;
-    raft.trigger().elect(false).await.expect("trigger election");
+    // The trigger before this one may still be on its way.
+    assert!(wait_until(10_000, || elections.trigger()).await, "stuck");
     let raised = || raft.metrics().borrow_watched().current_term > before;
     assert!(wait_until(10_000, raised).await, "no new election");
     raft.metrics().borrow_watched().current_term
@@ -37,8 +39,9 @@ async fn a_trigger_during_every_vote_save_does_not_restart_the_election() {
     raft.vote(vote).await.expect("vote");
     assert!(wait_until(10_000, deposed).await, "still leads");
 
-    assert!(elect_during_vote_save.set(raft.clone()).is_ok());
-    raft.trigger().elect(false).await.expect("trigger election");
+    let elections = ElectionTrigger::new(raft.clone());
+    assert!(elect_during_vote_save.set(elections.clone()).is_ok());
+    assert!(elections.trigger());
     assert!(
         wait_until(10_000, leads).await,
         "the election never ends: {:?}",
@@ -56,8 +59,9 @@ async fn a_candidate_without_a_quorum_can_be_triggered_again() {
     raft.runtime_config().elect(false);
     let nodes = BTreeMap::from([(0, BasicNode::new("me")), (1, BasicNode::new("silent"))]);
     raft.initialize(nodes).await.expect("initialize");
-    let first = term_after_elect(&raft).await;
-    let second = term_after_elect(&raft).await;
+    let elections = ElectionTrigger::new(raft.clone());
+    let first = term_after_elect(&raft, &elections).await;
+    let second = term_after_elect(&raft, &elections).await;
     assert!(second > first);
     raft.shutdown().await.expect("shutdown");
 }

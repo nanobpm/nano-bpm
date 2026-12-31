@@ -279,10 +279,7 @@ async fn assert_recovers(dir: &Path, shape: &Shape, state: &Survivors) {
         })
         .await
         .unwrap_or_else(|e| panic!("{what}: append: {e}"));
-    assert!(
-        matches!(response, Ok(_)),
-        "{what}: {response:?}"
-    );
+    assert!(matches!(response, Ok(_)), "{what}: {response:?}");
     assert_boot_state(&member, log_end + 1, purged).await;
     member.crash().await.expect("crash");
 
@@ -378,10 +375,7 @@ impl RaftLogStorage<RaftConfig> for RecordingLog {
         self.inner.save_vote(vote).await
     }
 
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId>,
-    ) -> Result<(), std::io::Error> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), std::io::Error> {
         if let Some(id) = committed {
             self.calls.push(Call::Commit(id.index));
         }
@@ -438,10 +432,7 @@ impl RaftStateMachine<RaftConfig> for RecordingStateMachine {
     type SnapshotBuilder = PartitionSnapshotBuilder;
     type SnapshotData = SnapshotFile;
 
-    async fn applied_state(
-        &mut self,
-    ) -> Result<(Option<LogId>, StoredMembership), std::io::Error>
-    {
+    async fn applied_state(&mut self) -> Result<(Option<LogId>, StoredMembership), std::io::Error> {
         self.inner.applied_state().await
     }
 
@@ -468,9 +459,7 @@ impl RaftStateMachine<RaftConfig> for RecordingStateMachine {
         installed
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot>, std::io::Error> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, std::io::Error> {
         self.inner.get_current_snapshot().await
     }
 }
@@ -497,7 +486,11 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
     let calls = Calls::default();
     let raft = openraft::Raft::new(
         0,
-        Arc::new(raft_config(log_retention(0, 0, None)).validate().expect("config")),
+        Arc::new(
+            raft_config(log_retention(0, 0, None))
+                .validate()
+                .expect("config"),
+        ),
         PartitionNetwork::new(
             Arc::new(NullTransport),
             0,

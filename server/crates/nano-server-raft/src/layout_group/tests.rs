@@ -376,7 +376,9 @@ async fn a_snapshot_larger_than_a_message_is_installed() {
     };
     let never = std::future::pending();
     let option = RPCOption::new(Duration::from_secs(10));
-    let sent = connection.full_snapshot(vote, snapshot, never, option).await;
+    let sent = connection
+        .full_snapshot(vote, snapshot, never, option)
+        .await;
     assert_eq!(sent.unwrap().vote, vote);
     assert_eq!(group.store.layout(), Some(layout));
     let (applied, _) = group.store.clone().applied_state().await.unwrap();
@@ -708,12 +710,16 @@ async fn a_leader_without_quorum_proposes_the_first_layout_once() {
     assert_eq!(c.group(0).store.genesis_entries(), 1);
     assert_eq!(c.group(0).store.log_len(), log);
 
+    let term = c.group(0).status()["term"].as_u64().unwrap();
     c.stop(0).await;
     c.open(settings(3, &[], 0));
     c.group(0).raft(&r).await.unwrap();
-    c.wait("0 leads again", |c| c.group(0).status()["leader"] == 0)
-        .await;
-    c.group(0).step().await.unwrap_err();
+    // openraft 0.10 has a restarted leader campaign again, so it cannot lead.
+    c.wait("0 campaigns again", |c| {
+        c.group(0).status()["term"].as_u64() > Some(term)
+    })
+    .await;
+    c.group(0).step().await.ok();
     assert_eq!(c.group(0).store.genesis_entries(), 1);
     assert_eq!(c.group(0).store.log_len(), log);
 

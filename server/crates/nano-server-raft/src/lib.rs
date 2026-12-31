@@ -33,6 +33,7 @@ pub mod job_error;
 pub mod layout_group;
 pub mod lineage_gate;
 pub mod lineage_guard;
+mod log_io_watch;
 pub mod oraft;
 pub mod peer;
 pub mod raft;

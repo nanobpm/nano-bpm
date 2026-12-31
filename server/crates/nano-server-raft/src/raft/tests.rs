@@ -3091,7 +3091,11 @@ async fn a_slow_snapshot_install_never_makes_the_follower_campaign() {
         .collect::<BTreeMap<_, _>>();
     leader.initialize(members).await.expect("form group");
     assert!(
-        wait_until(5_000, || leader.raft.metrics().borrow_watched().current_leader
+        wait_until(5_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "leader elected without the third voter"
@@ -3348,7 +3352,11 @@ async fn compact_to_applied_is_not_lost_while_another_build_finishes() {
     let members = BTreeMap::from([(0, BasicNode::new("local-0"))]);
     leader.initialize(members).await.expect("form group");
     assert!(
-        wait_until(10_000, || leader.raft.metrics().borrow_watched().current_leader
+        wait_until(10_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "leader elected"
@@ -3407,7 +3415,11 @@ async fn compact_to_applied_builds_again_after_an_older_capture_is_published() {
     let members = BTreeMap::from([(0, BasicNode::new("local-0"))]);
     leader.initialize(members).await.expect("form group");
     assert!(
-        wait_until(10_000, || leader.raft.metrics().borrow_watched().current_leader
+        wait_until(10_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "leader elected"
@@ -11461,8 +11473,12 @@ async fn adhoc_container_outputs_survive_a_voter_down_and_a_leader_change() {
     // The leader goes away: a voter is unavailable and leadership changes.
     *down.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
     parts[0].raft.shutdown().await.ok();
-    let new_leader =
-        |p: &RaftPartition| matches!(p.raft.metrics().borrow_watched().current_leader, Some(1) | Some(2));
+    let new_leader = |p: &RaftPartition| {
+        matches!(
+            p.raft.metrics().borrow_watched().current_leader,
+            Some(1) | Some(2)
+        )
+    };
     assert!(wait_until(10_000, || new_leader(&parts[1]) && new_leader(&parts[2])).await);
     let leader_id = parts[1]
         .raft
@@ -11526,7 +11542,11 @@ async fn a_mixed_version_group_never_activates_adhoc_container_outputs() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -11577,7 +11597,11 @@ async fn latch_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -11658,8 +11682,12 @@ async fn every_latchable_gate_survives_a_voter_down_and_a_leader_change() {
     // The leader goes away: a voter is unavailable and leadership changes.
     *down.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
     parts[0].raft.shutdown().await.ok();
-    let new_leader =
-        |p: &RaftPartition| matches!(p.raft.metrics().borrow_watched().current_leader, Some(1) | Some(2));
+    let new_leader = |p: &RaftPartition| {
+        matches!(
+            p.raft.metrics().borrow_watched().current_leader,
+            Some(1) | Some(2)
+        )
+    };
     assert!(wait_until(10_000, || new_leader(&parts[1]) && new_leader(&parts[2])).await);
     let leader_id = parts[1]
         .raft
@@ -11938,7 +11966,11 @@ async fn deploy_on_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -15109,20 +15141,22 @@ async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
     let snapshot_naming = |voter: u64| {
         let log_id = LogId::new(crate::oraft::leader_id(1, 2), 1);
         let voters = std::collections::BTreeSet::from([voter]);
-        crate::raft_net::RaftRpcRequest::InstallSnapshot(openraft_legacy::network_v1::InstallSnapshotRequest {
-            vote: Vote::new_committed(2, 1),
-            meta: openraft_legacy::network_v1::SnapshotMeta {
-                last_log_id: Some(log_id),
-                last_membership: StoredMembership::new(
-                    Some(log_id),
-                    crate::oraft::Membership::new_with_defaults(vec![voters], []),
-                ),
-                snapshot_id: format!("names-{voter}"),
+        crate::raft_net::RaftRpcRequest::InstallSnapshot(
+            openraft_legacy::network_v1::InstallSnapshotRequest {
+                vote: Vote::new_committed(2, 1),
+                meta: openraft_legacy::network_v1::SnapshotMeta {
+                    last_log_id: Some(log_id),
+                    last_membership: StoredMembership::new(
+                        Some(log_id),
+                        crate::oraft::Membership::new_with_defaults(vec![voters], []),
+                    ),
+                    snapshot_id: format!("names-{voter}"),
+                },
+                offset: 0,
+                data: vec![0],
+                done: false,
             },
-            offset: 0,
-            data: vec![0],
-            done: false,
-        })
+        )
     };
     let refused = crate::raft_net::dispatch(&part.raft, snapshot_naming(2)).await;
     assert!(
@@ -15142,8 +15176,8 @@ async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
 #[tokio::test]
 async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
     use openraft::raft::AppendEntriesRequest;
-    use crate::oraft::{LogId, Membership, Vote};
 
+    use crate::oraft::{LogId, Membership, Vote};
     use crate::raft_net::{RaftRpcRequest, dispatch};
 
     const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
@@ -15266,8 +15300,8 @@ async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
 #[tokio::test]
 async fn a_member_stopped_before_it_applied_its_first_copy_holds_part_of_it() {
     use openraft::raft::AppendEntriesRequest;
-    use crate::oraft::{LogId, Membership, Vote};
 
+    use crate::oraft::{LogId, Membership, Vote};
     use crate::raft_net::{RaftRpcRequest, dispatch};
 
     const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
@@ -15275,7 +15309,10 @@ async fn a_member_stopped_before_it_applied_its_first_copy_holds_part_of_it() {
     let entry = |index: u64| Entry {
         log_id: lid(index),
         payload: match index {
-            0 => EntryPayload::Membership(Membership::new_with_defaults(vec![BTreeSet::from([0])], [])),
+            0 => EntryPayload::Membership(Membership::new_with_defaults(
+                vec![BTreeSet::from([0])],
+                [],
+            )),
             _ => EntryPayload::Blank,
         },
     };
@@ -15290,16 +15327,19 @@ async fn a_member_stopped_before_it_applied_its_first_copy_holds_part_of_it() {
         )
         .await
         .expect("empty receiver");
-        // Node 0 announces 100 committed entries with the first `applied`; the
-        // rest arrives without a commit position, so it is not applied.
-        for (from, to, commit) in [(0, applied, Some(lid(99))), (applied, 100, None)] {
+        // Node 0 has committed 100 entries. The core hears so only of the first
+        // `applied` and so applies no more, as if it stopped too early.
+        for (from, to, commit) in [(0, applied, Some(lid(applied - 1))), (applied, 100, None)] {
             let req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: (from > 0).then(|| lid(from - 1)),
                 entries: (from..to).map(entry).collect(),
                 leader_commit: commit,
             });
-            let announced = RaftPartition::leader_commit_of(&req);
+            let announced = commit.map(|_| LeaderCommit {
+                entries: 100,
+                own_term: true,
+            });
             let resp = dispatch(&part.raft, req).await.expect("accepted");
             part.observe_leader_commit(announced, &resp);
         }
@@ -15345,12 +15385,13 @@ async fn refreshing_a_snapshot_behind_a_stalled_core_is_bounded() {
     .expect("member");
     let (resume, stalled) = std::sync::mpsc::channel::<()>();
     let (entered, core_stalled) = tokio::sync::oneshot::channel();
-    part.raft.external_request(move |_| {
-        entered.send(()).ok();
-        stalled.recv().ok();
-    })
-    .await
-    .expect("the core runs");
+    part.raft
+        .external_request(move |_| {
+            entered.send(()).ok();
+            stalled.recv().ok();
+        })
+        .await
+        .expect("the core runs");
     core_stalled.await.expect("the core is stalled");
     let refreshed = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -15697,7 +15738,11 @@ async fn a_write_queued_inside_the_core_cannot_commit_after_a_suspension() {
     await_leader_blank_applied(&part).await;
     let unpark = park_core(&part.raft).await;
     let batch = ReplicatedBatch::new(vec![ReplicatedCommand::new(wait_process_command(), 1)]);
-    let _queued = part.raft.client_write_ff(batch, None).await.expect("queued");
+    let _queued = part
+        .raft
+        .client_write_ff(batch, None)
+        .await
+        .expect("queued");
     assert_suspension_freezes(&part, unpark).await;
 }
 
@@ -16100,7 +16145,11 @@ async fn enforced_policy_keeps_the_caller_when_a_voter_is_unlinked() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );

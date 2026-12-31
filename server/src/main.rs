@@ -25167,10 +25167,8 @@ impl ServerImpl {
         // leaderless window here would let the recovery tick's legacy path
         // self-promote a FRESH single-voter group at a term that ties the
         // incumbent's (the two-lineage split this hand-off exists to avoid; #53).
-        if let Some(part) = self.raft.get(partition)
-            && let Err(e) = part.raft.trigger().elect(false).await
-        {
-            tracing::warn!(partition, "hand-off: could not trigger election: {e}");
+        if let Some(part) = self.raft.get(partition) {
+            part.trigger_election();
         }
         tracing::info!(
             partition,

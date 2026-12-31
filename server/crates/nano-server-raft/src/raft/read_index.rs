@@ -35,9 +35,7 @@ impl ReadIndexGate {
     /// openraft's `get_read_log_id`: `(read_log_id, applied)` once a quorum
     /// confirmed this node's leadership. Refused at once, without queueing,
     /// while [`MAX_OUTSTANDING_READ_INDEX_CHECKS`] checks are outstanding.
-    pub(crate) async fn read_log_id(
-        &self,
-    ) -> Result<(Option<LogId>, Option<LogId>), String> {
+    pub(crate) async fn read_log_id(&self) -> Result<(Option<LogId>, Option<LogId>), String> {
         let permit = Arc::clone(&self.permits)
             .try_acquire_owned()
             .map_err(|_| "too many leadership checks are outstanding".to_string())?;
@@ -105,12 +103,13 @@ mod tests {
 
         let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
         let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
-        part.raft.external_request(move |_| {
-            let _ = in_tx.send(());
-            let _ = gate_rx.recv();
-        })
-        .await
-        .expect("the core runs");
+        part.raft
+            .external_request(move |_| {
+                let _ = in_tx.send(());
+                let _ = gate_rx.recv();
+            })
+            .await
+            .expect("the core runs");
         in_rx.await.expect("the core is stalled");
         for i in 0..MAX_OUTSTANDING_READ_INDEX_CHECKS {
             // Both entry points share one cap.

@@ -209,7 +209,11 @@ async fn boot_group(tag: &str) -> Group {
 }
 
 fn last_index(part: &RaftPartition) -> u64 {
-    part.raft.metrics().borrow_watched().last_log_index.unwrap_or(0)
+    part.raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0)
 }
 
 fn applied_index(part: &RaftPartition) -> u64 {
@@ -303,7 +307,10 @@ impl Group {
     /// state, which holds each process in `acknowledged` and none in `absent`.
     async fn assert_same_state(&self, acknowledged: &[&'static str], absent: &[&'static str]) {
         let settled = || {
-            let all = self.parts.iter().map(|p| p.raft.metrics().borrow_watched().clone());
+            let all = self
+                .parts
+                .iter()
+                .map(|p| p.raft.metrics().borrow_watched().clone());
             let mut views = all.map(|m| {
                 let applied_all = m.last_applied.map(|l| l.index) == m.last_log_index;
                 let view = (m.current_term, m.current_leader, m.last_applied);

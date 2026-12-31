@@ -580,7 +580,7 @@ async fn a_release_compared_in_an_earlier_term_never_ends_a_later_activation() {
     park.reached.notified().await;
 
     let compared_in = part.raft.metrics().borrow().current_term;
-    part.raft.trigger().elect().await.expect("a new election");
+    part.raft.trigger().elect(false).await.expect("a new election");
     part.raft
         .wait(Some(Duration::from_secs(10)))
         .metrics(
