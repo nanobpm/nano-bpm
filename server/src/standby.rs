@@ -358,7 +358,7 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
         Some(m) => m,
         None => {
             // Before anything is cleared or held: a refusal changes nothing.
-            wait_for_budget().await?;
+            wait_for_exporter().await?;
             // A cut-off or stale outbox copy: take a new one. Only a
             // directory positively identified as a base copy is cleared,
             // and never one that overlaps a storage source of this node.
@@ -425,19 +425,21 @@ fn copy_start(m: &Manifest) -> u64 {
     m.read_model_position.min(m.base_position)
 }
 
-/// Waits until a base copy taken now is within the hold budget (#4777). A copy
-/// starts at the read model's position, so an exporter that is behind makes it
-/// too old from the start. Refuses after [`BUDGET_WAIT`].
-async fn wait_for_budget() -> Result<(), (StatusCode, String)> {
+/// Waits until the read model allows a base copy, and refuses after
+/// [`BUDGET_WAIT`]. A copy starts at the read model's position, so an exporter
+/// that is behind can make it too old for the hold budget from the start
+/// (#4777), or older than the snapshot it must hold (#5070).
+async fn wait_for_exporter() -> Result<(), (StatusCode, String)> {
     let (source, shard) = crate::base_copy_trigger::registered()?;
     let budget = standby_tail::hold_budget_from_env();
-    wait_within_budget(&source.shared, &shard, budget, budget_wait()).await
+    let documents = documents::store().local_dir().is_some();
+    wait_until_copyable(&source.shared, &shard, documents, budget, budget_wait()).await
 }
 
 /// The position `shard` has projected, without waiting for its connection: a
 /// long operation may hold that for longer than any limit of the caller, so
 /// this reads the last commit through a connection of its own.
-fn read_model_position(
+pub(crate) fn read_model_position(
     shard: &nanobpmn_read_model::ReadStore,
 ) -> Result<u64, (StatusCode, String)> {
     let db = shard.path().ok_or_else(|| {
@@ -454,33 +456,57 @@ fn read_model_position(
     })
 }
 
-async fn wait_within_budget(
+/// `documents`: the copy brings a `local` document store, so it must reach the
+/// journal's head and not only the newest snapshot.
+async fn wait_until_copyable(
     shared: &Arc<nano_server_storage::seglog::SegShared>,
     shard: &Arc<nanobpmn_read_model::ReadStore>,
+    documents: bool,
     budget: u64,
     limit: Duration,
 ) -> Result<(), (StatusCode, String)> {
     let started = Instant::now();
     let mut reported = false;
+    // Fixed at the start, so that later writes cannot keep a healthy exporter
+    // short of it. The copy waits for what a snapshot since then adds.
+    let mut target = None;
     loop {
         let (log, store) = (Arc::clone(shared), Arc::clone(shard));
         // Off the runtime: it reads files. Documents do not count: a new copy
         // brings them all.
-        let (behind, decision) = tokio::task::spawn_blocking(move || {
+        let (head, exported, covered, decision) = tokio::task::spawn_blocking(move || {
+            let covered = match target {
+                Some(covered) => covered,
+                None => {
+                    let head = log.total_events.load(Ordering::Acquire);
+                    crate::base_copy_trigger::must_cover(
+                        &log.dir,
+                        if documents { head } else { 0 },
+                    )?
+                }
+            };
             let exported = read_model_position(&store)?;
             let head = log.total_events.load(Ordering::Acquire);
-            Ok((
-                head.saturating_sub(exported),
-                standby_tail::decide_hold_now(&log, exported, 0, budget),
-            ))
+            let decision = standby_tail::decide_hold_now(&log, exported, 0, budget);
+            Ok((head, exported, covered, decision))
         })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")))??;
-        let standby_tail::HoldDecision::Release { held_bytes } = decision else {
-            return Ok(());
+        target = Some(covered);
+        let behind = head.saturating_sub(exported);
+        let (held_bytes, past) = match decision {
+            standby_tail::HoldDecision::Release { held_bytes } => (held_bytes, true),
+            standby_tail::HoldDecision::Hold { held_bytes, .. } => (held_bytes, false),
         };
+        if !past && exported >= covered {
+            return Ok(());
+        }
         if started.elapsed() >= limit {
-            let why = past_budget(behind, held_bytes, budget, limit);
+            let why = if past {
+                past_budget(behind, held_bytes, budget, limit)
+            } else {
+                crate::base_copy_trigger::uncovered(head, exported, covered, limit)
+            };
             tracing::warn!("{why}");
             return Err((StatusCode::SERVICE_UNAVAILABLE, format!("{why}\n")));
         }
@@ -511,9 +537,7 @@ fn past_budget(behind: u64, held_bytes: u64, budget: u64, waited: Duration) -> S
     let (cause, action) = if behind > 0 {
         (
             format!("the source's read model is still {behind} events behind its journal"),
-            "Attach again once the read model has caught up. If it does not catch up, look for \
-             \"read-model export failed\" in the source's log"
-                .to_string(),
+            crate::base_copy_trigger::CATCH_UP.to_string(),
         )
     } else {
         (
@@ -2254,7 +2278,7 @@ mod tests {
 
         let waited = tokio::time::timeout(
             Duration::from_secs(30),
-            wait_within_budget(&shared, &store, 100, Duration::from_millis(200)),
+            wait_until_copyable(&shared, &store, false, 100, Duration::from_millis(200)),
         )
         .await;
         drop(release);
