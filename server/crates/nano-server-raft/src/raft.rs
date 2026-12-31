@@ -91,14 +91,21 @@ openraft::declare_raft_types!(
         R = ReplicatedResponse,
         NodeId = NodeId,
         Node = BasicNode,
-        AsyncRuntime = openraft::TokioRuntime,
+        AsyncRuntime = TaskRuntime,
 );
+
+#[cfg(any(test, feature = "test-hooks"))]
+type TaskRuntime = abort_runtime::AbortOnPanicRuntime;
+#[cfg(not(any(test, feature = "test-hooks")))]
+type TaskRuntime = openraft::TokioRuntime;
 
 /// Tracing target for every event emitted by the `raft` submodules: the
 /// pre-split module path, so alerts/filters keyed on
 /// `nano_server_raft::raft` keep matching after the module split.
 const LOG_TARGET: &str = module_path!();
 
+#[cfg(any(test, feature = "test-hooks"))]
+mod abort_runtime;
 mod batch;
 mod batcher;
 mod caller_gate;

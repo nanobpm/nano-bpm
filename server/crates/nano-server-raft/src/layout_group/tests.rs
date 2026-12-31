@@ -686,6 +686,10 @@ async fn a_leader_without_quorum_proposes_the_first_layout_once() {
     c.stop(1).await;
     c.stop(2).await;
 
+    // Within the leader lease: openraft 0.10 refuses a proposal after it.
+    c.group(0).step().await.unwrap_err();
+    assert_eq!(c.group(0).store.genesis_entries(), 1);
+
     // While the Raft node is stalled, a proposal would only wait in its queue.
     let (resume, stalled) = std::sync::mpsc::channel::<()>();
     let raft = c.group(0).raft.get().unwrap().clone();

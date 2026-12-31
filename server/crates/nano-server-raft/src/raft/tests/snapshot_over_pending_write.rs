@@ -25,7 +25,7 @@ use crate::raft_net::LocalCluster;
 const ANSWER_BOUND: Duration = Duration::from_secs(10);
 
 /// What the client of a write is told.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Answer {
     /// The result of applying the entry at this index.
     Applied(u64),
@@ -263,8 +263,9 @@ async fn a_proposal_a_snapshot_covers_is_answered_as_unknown() {
 
 /// The snapshot conflicts with a later local entry, so the local tail is
 /// truncated. A write below the conflict may still be part of the snapshot:
-/// "not applied" would let its caller send it twice. Only the write above the
-/// snapshot is provably lost.
+/// "not applied" would let its caller send it twice. openraft 0.10 answers the
+/// write above the snapshot with the same `LogEntryDiscarded`, so it is
+/// "unknown" too: less precise, never wrong.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_truncating_snapshot_does_not_report_covered_writes_as_lost() {
     let leader = boot("4797-conflict").await;
@@ -278,10 +279,7 @@ async fn a_truncating_snapshot_does_not_report_covered_writes_as_lost() {
     for write in pending {
         answers.push(answer(write).await);
     }
-    assert_eq!(
-        answers,
-        [Answer::Unknown, Answer::Unknown, Answer::NotApplied]
-    );
+    assert_eq!(answers, [Answer::Unknown; 3]);
     leader.stop().await;
 }
 
@@ -398,7 +396,8 @@ async fn a_snapshot_matching_the_log_leaves_the_writes_above_it_pending() {
         payload: EntryPayload::Blank,
     };
     leader.append(kept, vec![conflicting], kept).await;
-    assert_eq!(answer(truncated).await, Answer::NotApplied);
+    // openraft 0.10 does not tell a truncated write from a covered one.
+    assert_eq!(answer(truncated).await, Answer::Unknown);
     leader.stop().await;
 }
 

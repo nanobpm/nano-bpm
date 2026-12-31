@@ -36,7 +36,7 @@ async fn a_core_panic_fails_a_test_that_does_not_notice_it() {
     let stderr = String::from_utf8_lossy(&child.stderr);
     assert!(!child.status.success(), "the child passed: {stderr}");
     assert!(
-        stderr.contains("the RaftCore task panicked: deliberate core panic"),
+        stderr.contains("an openraft task panicked: deliberate core panic"),
         "{stderr}"
     );
 }

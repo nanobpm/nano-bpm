@@ -601,9 +601,9 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
         ],
         "{calls:?}"
     );
-    for late in [Call::Commit(end), Call::Commit(end + 2)] {
-        assert!(calls[2..].contains(&late), "{late:?} in {calls:?}");
-    }
+    // openraft 0.10 may merge the commit of `end` into the later one.
+    let last = Call::Commit(end + 2);
+    assert!(calls[2..].contains(&last), "{last:?} in {calls:?}");
     raft.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&dir);
 }
