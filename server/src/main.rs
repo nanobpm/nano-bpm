@@ -6442,9 +6442,9 @@ fn spawn_exporter(
                     p_idle += before_recv.elapsed();
                 }
                 let before_batch = std::time::Instant::now();
-                // #4974: limited, so that the write lock is not held longer
-                // the further behind the projection is.
-                let mut fill = export_limit::Fill::default();
+                // #4974: limited beside a history mover, so that it does not
+                // wait longer the further behind the projection is.
+                let mut fill = export_limit::Fill::new(gate.limit());
                 fill.add(&first);
                 let mut batch = vec![first];
                 while !fill.is_full()

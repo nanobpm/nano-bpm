@@ -47,6 +47,8 @@ use nano_server_storage::readstore::{ExportSignals, ProjectionSink};
 use nanobpmn_engine_core::{Event, ExportingPhase};
 use nanobpmn_read_model::{EvictionSummary, RetentionSweep};
 
+use crate::export_limit::Limit;
+
 /// How long the exporter's channel must stay empty before queued archiving
 /// runs for whatever is pending (#4534). Long enough that a steady stream of
 /// small batches does not pay for an archive commit after each one.
@@ -180,6 +182,8 @@ pub(crate) struct ExportingGate {
     /// What is left of the last chunk read for the run at the front of
     /// `ready`: a chunk can be larger than one export may be (#4974).
     chunk: VecDeque<Event>,
+    /// How much one export takes, if limited. Fixed per sink, so read once.
+    limit: Option<Limit>,
     /// Whether the current pause may still drop batches in favour of the
     /// journal: cleared by a snapshot adoption marker held in the pause.
     journal_backed: bool,
@@ -246,6 +250,7 @@ impl ExportingGate {
             held: VecDeque::new(),
             reader: None,
             chunk: VecDeque::new(),
+            limit: Limit::of(sink),
             journal_backed: true,
             held_bytes: 0,
             next_held_log: HELD_LOG_FLOOR,
@@ -520,6 +525,11 @@ impl ExportingGate {
         crate::metrics::add_exporting_paused_held_bytes(-i64::try_from(bytes).unwrap_or(i64::MAX));
     }
 
+    /// How much one export takes, if limited (#4974).
+    pub(crate) fn limit(&self) -> Option<Limit> {
+        self.limit
+    }
+
     /// Encoded bytes currently held by a hard pause.
     #[cfg(test)]
     pub(crate) fn held_bytes(&self) -> u64 {
@@ -528,7 +538,7 @@ impl ExportingGate {
 
     /// The next released item, if one is ready. A journal-backed run is
     /// re-read one chunk at a time and handed out in batches within the export
-    /// limit; it is popped once fully delivered.
+    /// limit, if there is one; it is popped once fully delivered.
     pub(crate) fn pop(&mut self) -> Option<GateItem> {
         let run = match self.ready.front_mut()? {
             Ready::Journal(run) => run,
@@ -546,8 +556,13 @@ impl ExportingGate {
         {
             self.chunk = read_chunk(reader.as_ref(), run.from, run.to).into();
         }
-        let len = crate::export_limit::full_batch_len(&self.chunk);
-        let events: Vec<Event> = self.chunk.drain(..len).collect();
+        let events: Vec<Event> = match self.limit {
+            Some(limit) => {
+                let len = limit.full_batch_len(&self.chunk);
+                self.chunk.drain(..len).collect()
+            }
+            None => std::mem::take(&mut self.chunk).into(),
+        };
         run.from = if events.is_empty() {
             // Nothing left to read: release the queue charge only.
             run.to
@@ -1519,9 +1534,9 @@ mod tests {
     /// goes with the last one.
     #[test]
     fn a_long_journal_chunk_is_exported_in_bounded_batches() {
-        let limit = crate::export_limit::MAX_EVENTS as u64;
-        let n = 2 * limit + 5;
         let sink = Recorder::default();
+        let limit = Limit::of(&sink).events as u64;
+        let n = 2 * limit + 5;
         let (reads, reader) = journal(n, usize::MAX);
         let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
         gate.intake(phase(ExportingPhase::Paused), &sink);

@@ -143,6 +143,13 @@ pub trait ProjectionSink: Send + Sync {
         false
     }
 
+    /// Whether a history mover shares the sink's write lock (#4974), so that
+    /// one export should hold it for a short time only. `false` for sinks
+    /// without a local store.
+    fn splits_history(&self) -> bool {
+        false
+    }
+
     /// Where the last [`Self::export_at`] spent its time (#4571), for the
     /// per-stage projection metrics. `None` for sinks that do not measure it.
     fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
@@ -294,6 +301,10 @@ impl ProjectionSink for ReadStore {
 
     fn capture_when_idle(&self) -> bool {
         capture_step(self.drain_terminal_captures(1))
+    }
+
+    fn splits_history(&self) -> bool {
+        self.is_split()
     }
 
     fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {

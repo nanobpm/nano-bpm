@@ -145,11 +145,16 @@ leaves the search results once it has moved.
   for a second copy of the retained history, because deleting rows does not
   shrink the read model's file. The move never uses the reserve.
 - The move shares the read model's write lock with the projection. The lock is
-  first come, first served, and one projected batch takes about 4000 events or
-  4 MiB at most (a single command's events stay together), with the split on or
-  off. After the projection had to wait, the move rests for three times as long,
-  at most 5 s at a time. So the move goes on while the projection is behind, but
-  slowly, and the projection catches up more slowly than with unlimited batches.
+  first come, first served, and with the split on one projected batch takes about
+  4000 events or 4 MiB at most (a single command's events stay together). After
+  the projection had to wait, the move rests for three times as long, at most 5 s
+  at a time. So the move goes on while the projection is behind, but slowly, and
+  the projection catches up more slowly than with unlimited batches.
+- With the split off, a projected batch has no limit: it takes everything that is
+  queued. When the projection is far behind, one batch can then hold the write
+  lock for a long time (45 s was measured), and pruning and deletions wait for
+  it. Limits of 4000 and of 16,000 events were tried there. The holds got short,
+  but under a sustained load the projection fell further behind.
 - A deletion also finds the instances and decision evaluations that moved, by
   key and by filter. A filter on variables, incidents, jobs or element instances
   only matches instances that did not move yet; delete the others by key. What
