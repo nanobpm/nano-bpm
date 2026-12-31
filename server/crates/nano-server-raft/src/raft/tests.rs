@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 mod bounded_admission;
 /// #4552: logs compacted between choosing a range to replicate and reading it.
 mod compacted_while_sending;
+/// #4891: a panic in a Raft core task fails the test run.
+mod core_panic;
 /// #4295: a leadership change between a batch's gate gather and its proposal.
 mod gate_term_race;
 /// #3133: identity replication across failover and snapshot recovery.
@@ -16,8 +18,12 @@ mod large_append;
 mod large_events;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
+/// #4603: a voter's projection across a restart of the whole group.
+mod voter_restart;
 
 mod promotion_crash;
+/// #4891: a leader that campaigns again while its membership changes.
+mod reelect_membership;
 /// #5052: elections triggered faster than a vote is saved.
 mod repeated_elect;
 /// #4797: writes still waiting when a snapshot covers them.
@@ -5170,6 +5176,47 @@ async fn apply_entry(
     };
     let mut sm = sm.clone();
     RaftStateMachine::apply(&mut sm, vec![entry]).await
+}
+
+/// #4603: an entry's journaled record carries the latest instant its commands
+/// were proposed with, never the applying replica's clock, so every voter's
+/// read model dates the entry's rows identically.
+#[tokio::test]
+async fn applied_entry_records_the_proposed_instant_on_every_replica() {
+    let mut recorded = Vec::new();
+    for replica in 0..2 {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine
+            .with(move |j| j.set_exporter(tx, Arc::new(AtomicU64::new(0))))
+            .await;
+        let sm = Arc::new(PartitionStateMachine::new_temp(engine, 0).expect("snapshot dir"));
+        let command = ReplicatedCommand::new;
+        apply_entry(
+            &sm,
+            1,
+            vec![
+                command(wait_process_command(), 9_000),
+                command(Command::create_instance("w"), 7_000),
+            ],
+        )
+        .await
+        .expect("applies");
+        apply_entry(&sm, 2, vec![command(Command::create_instance("w"), 9_500)])
+            .await
+            .expect("applies");
+        let instants: Vec<(u64, u64)> = rx
+            .try_iter()
+            .flat_map(|b| b.events.iter().cloned().collect::<Vec<_>>())
+            .filter_map(|e| match e {
+                Event::RaftEntryApplied { index, at_ms, .. } => Some((index, at_ms)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(instants, [(1, 9_000), (2, 9_500)], "replica {replica}");
+        recorded.push(instants);
+    }
+    assert_eq!(recorded[0], recorded[1]);
 }
 
 /// `parent` calls `child`, which runs a chain of `len` pass-through
@@ -14637,6 +14684,200 @@ async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
     part.raft.shutdown().await.ok();
 }
 
+/// #4878: a member that takes part in a hand-off is one half of a joint
+/// membership, so it is not the whole group and its first copy is not
+/// complete. Only a member that is every half's only voter has nothing to
+/// copy.
+#[tokio::test]
+async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
+    use openraft::raft::AppendEntriesRequest;
+    use openraft::{CommittedLeaderId, LogId, Membership, Vote};
+
+    use crate::raft_net::{RaftRpcRequest, dispatch};
+
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+    let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
+    let membership = |index: u64, configs: &[u64]| Entry::<RaftConfig> {
+        log_id: lid(index),
+        payload: EntryPayload::Membership(Membership::new(
+            configs.iter().map(|&n| BTreeSet::from([n])).collect(),
+            None,
+        )),
+    };
+    // Node 1 starts empty and accepts `entries` from node 0, which announces
+    // that it committed `commit`.
+    let receive = |entries: Vec<Entry<RaftConfig>>, commit: Option<u64>| async move {
+        let part = RaftPartition::bootstrap_member(
+            1,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            Arc::new(NullTransport),
+            None,
+        )
+        .await
+        .expect("empty receiver");
+        let req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+            vote: Vote::new_committed(1, 0),
+            prev_log_id: None,
+            entries,
+            leader_commit: commit.map(lid),
+        });
+        let announced = RaftPartition::leader_commit_of(&req);
+        let resp = dispatch(&part.raft, req).await.expect("accepted");
+        part.observe_leader_commit(announced, &resp);
+        part
+    };
+    // Node 1 must not campaign: that would change the leader it reports.
+    super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(true));
+
+    // The hand-off's joint membership, with most of the log still missing.
+    let joint = receive(vec![membership(0, &[1]), membership(1, &[1, 0])], Some(100)).await;
+    let (_, partial) = joint.received_copy(BUDGET).await.expect("the core answers");
+    assert_eq!(
+        partial,
+        Some(PartialCopy {
+            of: Some(101),
+            from: 0
+        }),
+        "one half of a joint membership is not the whole group"
+    );
+    joint.raft.shutdown().await.ok();
+
+    // The same log cut before the joint entry: node 1 once was the only voter,
+    // and that old membership is all it knows so far. That holds whether or
+    // not node 0 announced a position yet.
+    for (commit, of) in [(Some(100), Some(101)), (None, None)] {
+        let prefix = receive(vec![membership(0, &[1])], commit).await;
+        let (_, partial) = prefix
+            .received_copy(BUDGET)
+            .await
+            .expect("the core answers");
+        assert_eq!(
+            partial,
+            Some(PartialCopy { of, from: 0 }),
+            "an old membership does not complete the copy"
+        );
+        // Leading from that prefix does not complete it either.
+        if of.is_some() {
+            prefix.raft.trigger().elect().await.expect("elect");
+            assert!(
+                prefix
+                    .wait_for_self_leadership(BUDGET)
+                    .await
+                    .expect("the core runs")
+            );
+            let (_, partial) = prefix
+                .received_copy(BUDGET)
+                .await
+                .expect("the core answers");
+            assert_eq!(partial.and_then(|p| p.of), of);
+        }
+        prefix.raft.shutdown().await.ok();
+    }
+
+    // A completed hand-off to node 1, which holds all that node 0 committed.
+    let target = receive(
+        vec![
+            membership(0, &[0]),
+            membership(1, &[0, 1]),
+            membership(2, &[1]),
+        ],
+        Some(2),
+    )
+    .await;
+    let (_, partial) = target
+        .received_copy(BUDGET)
+        .await
+        .expect("the core answers");
+    assert_eq!(partial, None, "the group's only voter has nothing to copy");
+    target.raft.shutdown().await.ok();
+    super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(false));
+
+    // A leader that formed its own group.
+    let leader = RaftPartition::bootstrap_single(
+        1,
+        0,
+        "http://self".into(),
+        DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+    )
+    .await
+    .expect("bootstrap single-voter raft");
+    let (_, partial) = leader
+        .received_copy(BUDGET)
+        .await
+        .expect("the core answers");
+    assert_eq!(partial, None, "a sole leader has nothing to copy");
+    leader.raft.shutdown().await.ok();
+}
+
+/// #4878: a member that received all of its first copy but stopped before it
+/// applied it holds only what it applied, so its copy is partial again.
+#[tokio::test]
+async fn a_member_stopped_before_it_applied_its_first_copy_holds_part_of_it() {
+    use openraft::raft::AppendEntriesRequest;
+    use openraft::{CommittedLeaderId, LogId, Membership, Vote};
+
+    use crate::raft_net::{RaftRpcRequest, dispatch};
+
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+    let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
+    let entry = |index: u64| Entry::<RaftConfig> {
+        log_id: lid(index),
+        payload: match index {
+            0 => EntryPayload::Membership(Membership::new(vec![BTreeSet::from([0])], None)),
+            _ => EntryPayload::Blank,
+        },
+    };
+    // It receives 100 entries and applies `applied` of them before it stops.
+    for (applied, partial_of) in [(50, Some(100)), (100, None)] {
+        let part = RaftPartition::bootstrap_member(
+            1,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            Arc::new(NullTransport),
+            None,
+        )
+        .await
+        .expect("empty receiver");
+        // Node 0 announces 100 committed entries with the first `applied`; the
+        // rest arrives without a commit position, so it is not applied.
+        for (from, to, commit) in [(0, applied, Some(lid(99))), (applied, 100, None)] {
+            let req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: (from > 0).then(|| lid(from - 1)),
+                entries: (from..to).map(entry).collect(),
+                leader_commit: commit,
+            });
+            let announced = RaftPartition::leader_commit_of(&req);
+            let resp = dispatch(&part.raft, req).await.expect("accepted");
+            part.observe_leader_commit(announced, &resp);
+        }
+        part.raft
+            .wait(Some(BUDGET))
+            .metrics(|m| m.last_applied == Some(lid(applied - 1)), "applied")
+            .await
+            .expect("applied");
+        assert_eq!(
+            part.received_copy(BUDGET).await.expect("the core answers"),
+            (Some(lid(99)), None),
+            "a running member can still apply what it received"
+        );
+
+        part.raft.shutdown().await.expect("stops");
+        assert_eq!(
+            part.received_copy(BUDGET).await.expect("it stopped"),
+            (
+                Some(lid(applied - 1)),
+                partial_of.map(|of| PartialCopy {
+                    of: Some(of),
+                    from: 0
+                })
+            ),
+            "a stopped member holds what it applied"
+        );
+    }
+}
+
 /// #4854 review: the recovery supervisor refreshes snapshots partition by
 /// partition, so one stalled core must not keep it from the next partition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15154,6 +15395,65 @@ async fn a_reply_that_lands_after_the_gate_closes_is_withheld() {
         "the granted vote is withheld"
     );
     assert!(!gate.load(Ordering::SeqCst));
+}
+
+/// #4104: the latest RPC of any connection to a target decides whether it is
+/// failing, per target, whatever it acknowledged before.
+#[tokio::test]
+async fn the_latest_rpc_decides_whether_a_target_is_failing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+
+    struct Refusing(Arc<AtomicBool>);
+    impl crate::raft_net::RaftTransport for Refusing {
+        fn send<'a>(
+            &'a self,
+            target: NodeId,
+            _partition: u64,
+            _req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            let refused = target == 1 && self.0.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if refused {
+                    return Err(crate::raft_net::TransportError("refused".into()));
+                }
+                Ok(crate::raft_net::RaftRpcResponse::Vote(
+                    openraft::raft::VoteResponse {
+                        vote: openraft::Vote::new(1, 0),
+                        vote_granted: true,
+                        last_log_id: None,
+                    },
+                ))
+            })
+        }
+    }
+    let refusing = Arc::new(AtomicBool::new(false));
+    let mut network = crate::raft_net::PartitionNetwork::new(
+        Arc::new(Refusing(refusing.clone())),
+        0,
+        Arc::default(),
+    );
+    let failed = network.failed_targets();
+    assert!(!failed.contains(1), "nothing was sent");
+    for refuse in [false, true, false, true] {
+        refusing.store(refuse, Ordering::SeqCst);
+        for target in [1, 2] {
+            let mut conn = network.new_client(target, &BasicNode::new("local")).await;
+            let reply = conn
+                .vote(
+                    openraft::raft::VoteRequest::new(openraft::Vote::new(1, 0), None),
+                    RPCOption::new(std::time::Duration::from_secs(1)),
+                )
+                .await;
+            assert_eq!(reply.is_err(), refuse && target == 1);
+        }
+        assert_eq!(failed.contains(1), refuse);
+        assert!(!failed.contains(2), "targets are independent");
+    }
 }
 
 /// #3772 review: a held member refuses a cascading proposal (one the

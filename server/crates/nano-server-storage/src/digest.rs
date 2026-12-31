@@ -226,6 +226,22 @@ pub fn entry_digest_of(raft_state: &str) -> Option<EntryDigest> {
     try_entry_digest_of(raft_state).ok().flatten()
 }
 
+/// The index of the last entry that reached the journal, for an applied record
+/// `(index, raft_state)`. A blank entry never does, so a snapshot can cover
+/// more than that: the record of an adopted one names the entry in
+/// `journaled_index`. Without it `index` itself is the entry, which is also
+/// the safe reading of a record that does not say (#4603).
+pub fn journaled_index(index: u64, raft_state: &str) -> u64 {
+    #[derive(Deserialize)]
+    struct Record {
+        journaled_index: Option<u64>,
+    }
+    serde_json::from_str::<Record>(raft_state)
+        .ok()
+        .and_then(|r| r.journaled_index)
+        .map_or(index, |journaled| journaled.min(index))
+}
+
 /// The chain value a replica continues from after its last applied record.
 /// `None` when that record predates the digest (or there is none), in which
 /// case the next folded entry re-bases the chain.
@@ -353,6 +369,7 @@ pub fn verify_journal_chain(
             index,
             raft_state,
             start_dispatch_rr,
+            ..
         } = event
         else {
             continue;
@@ -511,6 +528,17 @@ mod tests {
             index,
             raft_state: state.to_string(),
             start_dispatch_rr: rr(index),
+            at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn an_applied_record_names_its_last_journaled_entry() {
+        assert_eq!(journaled_index(11, r#"{"journaled_index":10}"#), 10);
+        assert_eq!(journaled_index(11, r#"{"journaled_index":12}"#), 11);
+        // A record that does not say, or says it unreadably, is that entry.
+        for state in ["", "opaque", "{}", r#"{"journaled_index":"x"}"#] {
+            assert_eq!(journaled_index(11, state), 11, "{state}");
         }
     }
 
@@ -633,6 +661,7 @@ mod tests {
             index: 2,
             raft_state: malformed(&"z".repeat(64)),
             start_dispatch_rr: rr(2),
+            at_ms: 0,
         };
         let err = verify_journal_chain(None, &j, Coverage::Complete).unwrap_err();
         assert_eq!(err.index, 2);
@@ -674,6 +703,7 @@ mod tests {
                 raft_state: r#"{"log_id":3,"digest":{"v":1,"base":3,"hash":"89f55a23e7edcde77955e5cd0824e48c3c6ada2e9c9b90e9b60ca5adabd9d06b","events":2}}"#
                     .into(),
                 start_dispatch_rr: 7,
+                at_ms: 0,
             },
         ];
         assert_eq!(

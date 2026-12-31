@@ -412,6 +412,34 @@ fn vm_steps_of(c: &Connection, resource: &ResourceDecl, spec: &QuerySpec) -> i32
     stmt.get_status(rusqlite::StatementStatus::VmStep)
 }
 
+/// [`seed_history`] with half of the history turned into failed jobs and the
+/// other half given its own type, so [`both_sides_dense`] matches only the
+/// five other jobs.
+fn seed_split_history(c: &Connection, history: i64) -> rusqlite::Result<()> {
+    seed_history(c, history)?;
+    let done = state_code(JobState::Completed);
+    c.execute(
+        "UPDATE jobs SET job_type = 'half' WHERE state = ?1 AND key % 4 = 1",
+        [done],
+    )?;
+    c.execute(
+        "UPDATE jobs SET state = ?2 WHERE state = ?1 AND key % 4 = 3",
+        [done, state_code(JobState::Failed)],
+    )?;
+    Ok(())
+}
+
+/// Two negations that each match half of [`seed_split_history`]'s history:
+/// neither is sparse enough to drive the read (#4180), so it examines every
+/// job to find the few matching both.
+fn both_sides_dense() -> Vec<Predicate> {
+    let failed = Value::Int(state_code(JobState::Failed));
+    vec![
+        Predicate::new("state", Op::Neq, vec![failed]),
+        Predicate::new("type", Op::Neq, vec![Value::Text("half".to_owned())]),
+    ]
+}
+
 /// #3978: an open-state search (alone or with a `type`) costs O(open jobs),
 /// not O(every job ever completed). On a node with 1.26M completed jobs and
 /// ~120 open ones it walked the whole key-order (or type) index: 28 s/call.
@@ -531,8 +559,10 @@ fn partial_indexes_match_a_guard() {
     let column = JOBS.field(OPEN_GUARD.field).unwrap().column;
     assert_eq!(OPEN_WHERE, OPEN_GUARD.sql(column));
     assert_eq!(CLOSED_WHERE, CLOSED_GUARD.sql(column));
+    assert_eq!(NOT_CLOSED_WHERE, CLOSED_GUARD.complement_sql(column));
     let retries = JOBS.field(RETRIES_LEFT_GUARD.field).unwrap().column;
     assert_eq!(RETRIES_LEFT_WHERE, RETRIES_LEFT_GUARD.sql(retries));
+    assert_eq!(NO_RETRIES_LEFT_WHERE, NO_RETRIES_LEFT_GUARD.sql(retries));
     // A nullable text field's partial index holds its non-NULL rows: every
     // value comparison implies `IS NOT NULL`, so SQLite proves it unaided.
     let not_null: Vec<String> = JOBS
@@ -549,7 +579,9 @@ fn partial_indexes_match_a_guard() {
     for i in partial {
         assert!(
             matches!(i.where_clause, Some(w) if w == OPEN_WHERE || w == CLOSED_WHERE
-                || w == RETRIES_LEFT_WHERE || not_null.iter().any(|n| n == w)),
+                || w == NOT_CLOSED_WHERE
+                || w == RETRIES_LEFT_WHERE || w == NO_RETRIES_LEFT_WHERE
+                || not_null.iter().any(|n| n == w)),
             "{}",
             i.name
         );
@@ -989,11 +1021,7 @@ fn capped_count_is_exact_below_the_cap_and_flags_above_it() {
 fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
     use crate::query::step_budget::{STEP_GRANULARITY, steps_for_rows};
     use crate::query::{count_matching, count_matching_capped, count_matching_capped_steps};
-    let open = vec![Predicate {
-        field: "state".to_owned(),
-        op: Op::Neq,
-        values: vec![Value::Int(state_code(JobState::Completed))],
-    }];
+    let open = both_sides_dense();
     let cap = 100;
     let budget = steps_for_rows(cap);
     let mut spent = Vec::new();
@@ -1001,7 +1029,7 @@ fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
         let store = ReadStore::open(None).unwrap();
         store
             .with_read_conn(|c| {
-                seed_history(c, history)?;
+                seed_split_history(c, history)?;
                 let exact = count_matching(c, &JOBS, &open)?;
                 assert_eq!(exact, 5);
                 let (n, capped, steps) = count_matching_capped_steps(c, &JOBS, &open, cap, budget)?;
@@ -1034,13 +1062,9 @@ fn page_scan_behind_a_sparse_filter_fails_closed_on_the_step_budget() {
     let store = ReadStore::open(None).unwrap();
     store
         .with_read_conn(|c| {
-            seed_history(c, 60_000)?;
+            seed_split_history(c, 60_000)?;
             let spec = QuerySpec {
-                predicates: vec![Predicate {
-                    field: "state".to_owned(),
-                    op: Op::Neq,
-                    values: vec![Value::Int(state_code(JobState::Completed))],
-                }],
+                predicates: both_sides_dense(),
                 limit: 10,
                 ..QuerySpec::default()
             };
@@ -1204,6 +1228,147 @@ fn pushed_range_filters_do_not_scale_with_history() {
         small, large,
         "steps grow with the history outside the range"
     );
+}
+
+/// The `hasFailedWithRetriesLeft` predicate for `flag`.
+fn retries_left(flag: i64) -> Predicate {
+    Predicate::new("hasFailedWithRetriesLeft", Op::Eq, vec![Value::Int(flag)])
+}
+
+/// #4218: `hasFailedWithRetriesLeft = false` on its own seeks its partial
+/// index for a page (both directions, key sorts, deep cursors) and a count,
+/// hot and cold, also in a store an older build wrote without that index.
+#[test]
+fn no_retries_left_filter_seeks_its_index() {
+    use crate::query::Cursor;
+    use crate::query::read::count_sql;
+    let new = ["qx_jobs_no_retries_left", "qx_jobs_cold_no_retries_left"];
+    let (store, dir) = super::super::tests::reopen_without_indexes("4218", &new);
+    store
+        .with_read_conn(|c| {
+            for (table, index) in [&JOBS, &JOBS_COLD].into_iter().zip(new) {
+                for sort in [None, Some(false), Some(true)] {
+                    for direction in [PageDirection::After, PageDirection::Before] {
+                        for deep in [false, true] {
+                            let spec = QuerySpec {
+                                predicates: vec![retries_left(0)],
+                                sort: sort
+                                    .map(|descending| Sort {
+                                        field: "jobKey".to_owned(),
+                                        descending,
+                                    })
+                                    .into_iter()
+                                    .collect(),
+                                cursor: deep.then(|| Cursor {
+                                    sort_values: vec![Value::Int(7)],
+                                    key: 7,
+                                }),
+                                direction,
+                                limit: 10,
+                            };
+                            let plan = explain_spec(c, table, &spec)?;
+                            // A keyset page only sorts its (at most two)
+                            // limited arms together.
+                            assert!(
+                                plan_uses_index(&plan, index)
+                                    && !plan_scans(&plan, table.table)
+                                    && (deep || !plan.iter().any(|l| l.contains("TEMP B-TREE"))),
+                                "{spec:?}: {plan:?}"
+                            );
+                        }
+                    }
+                }
+                let (sql, params, _) = count_sql(c, table, &[retries_left(0)])?;
+                let plan: Vec<String> = c
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                    .query_map(rusqlite::params_from_iter(params.iter()), |r| r.get(3))?
+                    .collect::<Result<_, _>>()?;
+                assert!(plan_uses_index(&plan, index), "count: {plan:?}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #4218: nearly every job has `hasFailedWithRetriesLeft = false`, so its
+/// index must never displace the index of another filter or of a sort. The
+/// pair cost ratchet cannot see that: it counts those pairs as growing
+/// either way.
+#[test]
+fn no_retries_left_index_never_displaces_a_selective_one() {
+    let index = "qx_jobs_no_retries_left";
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            for f in JOBS.fields {
+                if f.name == "hasFailedWithRetriesLeft" {
+                    continue;
+                }
+                let other = Predicate::new(f.name, Op::Eq, samples(f)[..1].to_vec());
+                for predicates in [
+                    vec![other.clone(), retries_left(0)],
+                    vec![retries_left(0), other],
+                ] {
+                    let spec = QuerySpec {
+                        predicates,
+                        limit: 10,
+                        ..QuerySpec::default()
+                    };
+                    let plan = explain_spec(c, &JOBS, &spec)?;
+                    assert!(!plan_uses_index(&plan, index), "{spec:?}: {plan:?}");
+                }
+                if !f.sortable || f.name == "jobKey" {
+                    continue;
+                }
+                for descending in [false, true] {
+                    let spec = QuerySpec {
+                        predicates: vec![retries_left(0)],
+                        sort: vec![Sort {
+                            field: f.name.to_owned(),
+                            descending,
+                        }],
+                        limit: 10,
+                        ..QuerySpec::default()
+                    };
+                    let plan = explain_spec(c, &JOBS, &spec)?;
+                    assert!(plan_is_page_bounded(&plan), "{spec:?}: {plan:?}");
+                    assert!(
+                        !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                        "{spec:?}: {plan:?}"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // One instance's 5 jobs among a growing history of other instances'.
+    let steps = |history: i64| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                for i in 0..history + 5 {
+                    c.execute(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, \
+                         element_id, job_type, state, retries, process_definition_id, \
+                         process_definition_key, created_at_ms) \
+                         VALUES (?1, ?2, 1, 'e', 't', 4, 0, 'p', '1', 1)",
+                        [i + 1, if i < history { 1 } else { 2 }],
+                    )?;
+                }
+                let instance = Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(2)]);
+                let spec = QuerySpec {
+                    predicates: vec![instance, retries_left(0)],
+                    limit: 50,
+                    ..QuerySpec::default()
+                };
+                Ok(vm_steps(c, &spec))
+            })
+            .unwrap()
+    };
+    assert_eq!(steps(200), steps(2_000), "walks other instances' jobs");
 }
 
 /// A broad time range (matching nearly every row) combined with a selective
@@ -1424,7 +1589,12 @@ fn closed_state_with_a_time_range_does_not_scale_with_history() {
     // closed guard, so the matching side is a closed state and the history
     // is open jobs, another closed state and an unguarded code.
     let closed_first = |r: ResourceDecl| ResourceDecl {
-        guards: &[CLOSED_GUARD, OPEN_GUARD, RETRIES_LEFT_GUARD],
+        guards: &[
+            CLOSED_GUARD,
+            OPEN_GUARD,
+            RETRIES_LEFT_GUARD,
+            NO_RETRIES_LEFT_GUARD,
+        ],
         ..r
     };
     let store = ReadStore::open(None).unwrap();

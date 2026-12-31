@@ -12,6 +12,25 @@ use crate::{
     raft_log_dir_for, refuse_to_start, restart_safe_formed_epoch,
 };
 
+/// The voters of the latest membership `req` replicates (a snapshot's, or the
+/// last one among the appended entries); empty when it carries none.
+fn replicated_voters(req: &crate::raft_net::RaftRpcRequest) -> Vec<u64> {
+    use crate::raft_net::RaftRpcRequest as R;
+    match req {
+        R::InstallSnapshot(r) => r.meta.last_membership.voter_ids().collect(),
+        R::AppendEntries(r) => r
+            .entries
+            .iter()
+            .rev()
+            .find_map(|e| match &e.payload {
+                openraft::EntryPayload::Membership(m) => Some(m.voter_ids().collect()),
+                _ => None,
+            })
+            .unwrap_or_default(),
+        R::Vote(_) => Vec::new(),
+    }
+}
+
 impl ServerImpl {
     /// Refuses a new observer promotion when this node already holds a
     /// committed durable promoted lineage (#3703, ruling R9016). Restaging over
@@ -860,6 +879,27 @@ impl ServerImpl {
             .insert(p, Arc::downgrade(part));
     }
 
+    /// Pins `p` to the lineage `(epoch, leader)` its INSTALLED member already
+    /// follows (a hand-back moved the vote, #4104) and binds that member, so
+    /// the inbound sender guard refuses every other lineage, also once a
+    /// recovery replaces the member with an empty receiver. Runs without the
+    /// rebuild lock (a caller may hold it): the core is read under the binding
+    /// lock, and every installer publishes its core before it binds it, so
+    /// whichever runs last binds the registered core.
+    pub(crate) fn pin_followed_lineage(&self, p: u64, pin: (u64, u64)) {
+        self.receiver_adopted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p, pin);
+        let mut bound = self
+            .receiver_adopted_member
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(part) = self.raft.get(p) {
+            bound.insert(p, Arc::downgrade(&part));
+        }
+    }
+
     /// Whether the receiver member bound to `p`'s completed adoption is
     /// still the registered, running core of `p` (#3773). `false` once it
     /// shut down, was replaced, or no member was ever bound.
@@ -1153,25 +1193,47 @@ impl ServerImpl {
         part: &crate::raft::RaftPartition,
         req: &crate::raft_net::RaftRpcRequest,
     ) -> Result<(), String> {
+        let topology = self.engine.topology();
+        let me = u64::from(topology.node_id);
+        if crate::adopted_lineage_guard::refuses_replayed_sole_vote(
+            topology.is_local_observer(),
+            me,
+            &replicated_voters(req),
+        ) {
+            return Err(format!(
+                "raft rpc refused: partition {p}'s sender replays a membership in which observer \
+                 {me} was the sole voter; waiting for a newer snapshot (#4104)"
+            ));
+        }
         self.release_adoption_pin_once_voter(p, part).await;
-        let pin = self.receiver_adopted_for(p);
-        // #4312: an adoption whose record could not be written leaves the old
-        // core running unpinned; fence it to the admitted leader alone until
-        // the record persists and the adoption completes.
+        // One read of all three under the register's lock, which an adoption
+        // (register, then mark) and a hand-back (pin, then register) hold too.
+        // The mark is read before the pin: an install pins, then clears the
+        // mark. Reads the field: the method of that name takes this lock.
+        let (register, adoption_pending, pin) = {
+            let map = self
+                .promotion_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let pending = self
+                .promotion_adoption_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&p);
+            (map.get(&p).copied(), pending, self.receiver_adopted_for(p))
+        };
+        let names_observer = register
+            .and_then(|(_, leader)| u32::try_from(leader).ok())
+            .is_some_and(|leader| topology.is_observer(leader));
         let (pinned, trust_members) = crate::adopted_lineage_guard::fence_mode(
             pin.is_some(),
-            self.promotion_adoption_pending(p),
+            adoption_pending,
+            names_observer,
         );
         if !pinned {
             return Ok(());
         }
         let sender = crate::raft_net::sender_of(req);
-        let register = self
-            .promotion_epoch
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&p)
-            .copied();
         // #4303 review: exactly one leader is admitted, the winner of the
         // register and the pin under `fence::wins` (a hand-off pin names its
         // incumbent even when the register does not).
@@ -2163,8 +2225,9 @@ impl ServerImpl {
         // pending adoption token matches `observed`; an announced adoption
         // (`expected`) or one whose mark is already cleared has none, yet its
         // receiver is still the member a duplicate announcement must find live.
-        self.bind_adopted_receiver(p, part);
+        // After publication: see `pin_followed_lineage`.
         self.install_raft_group(p, part.clone(), observed);
+        self.bind_adopted_receiver(p, part);
         self.bind_unseeded_generation(p, part);
         // #4303 review: a durable replacement lives in the member directory.
         if crate::adopted_lineage_guard::discard_old_log_after_publish(
@@ -2191,7 +2254,10 @@ impl ServerImpl {
         self.hold_proposals_if_reserved(p, part);
         self.install_raft_group(p, part.clone(), observed);
         self.bind_unseeded_generation(p, part);
-        if adopted_fresh {
+        // A hand-back may have pinned `p` after the recovery classified it
+        // (#4104): a volatile replacement is always a fresh receiver, so it is
+        // that lineage's receiver too.
+        if adopted_fresh || (!replacement_durable && self.receiver_adopted_for(p).is_some()) {
             // #3773: the fresh receiver of the adopted lineage is the member
             // a duplicate announcement must find live.
             self.bind_adopted_receiver(p, part);

@@ -62,7 +62,10 @@
 )]
 
 mod common;
-#[cfg(unix)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only the Unix tests use `ServerGuard` itself")
+)]
 mod server_guard;
 
 use std::{
@@ -129,9 +132,12 @@ fn spawn(mut cmd: Command, data: &Path, log: &Path, enforce: bool) -> Child {
 /// The reap state is part of the guard: once `try_wait` or `wait` has
 /// returned a status, the child's ID may belong to another process (group),
 /// so the guard never signals it again. `kill` and `Drop` are idempotent.
+/// Both check that status, whichever call reaped the child: a server that
+/// crashed fails its test ([`server_guard::check_exit`]).
 struct Guard {
     child: Child,
-    reaped: bool,
+    /// The status of the child, once it is reaped.
+    reaped: Option<std::process::ExitStatus>,
     signals_sent: u32,
 }
 
@@ -139,7 +145,7 @@ impl Guard {
     fn new(child: Child) -> Self {
         Self {
             child,
-            reaped: false,
+            reaped: None,
             signals_sent: 0,
         }
     }
@@ -150,8 +156,8 @@ impl Guard {
     /// behind) before it reaps the child. Off Unix, `Child::try_wait`, which
     /// reaps and records it.
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        if self.reaped {
-            return self.child.try_wait();
+        if self.reaped.is_some() {
+            return Ok(self.reaped);
         }
         #[cfg(unix)]
         {
@@ -159,25 +165,23 @@ impl Guard {
         }
         #[cfg(not(unix))]
         {
-            let status = self.child.try_wait()?;
-            if status.is_some() {
-                self.reaped = true;
-            }
-            Ok(status)
+            self.reaped = self.child.try_wait()?;
+            Ok(self.reaped)
         }
     }
 
     /// `Child::wait`, recording the reaped child.
     fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let status = self.child.wait()?;
-        self.reaped = true;
+        self.reaped = Some(status);
         Ok(status)
     }
 
     /// Kills the child's process group while the child is unreaped, then
-    /// reaps it. A no-op once the child is reaped.
+    /// reaps it. Once the child is reaped, only checks how it ended.
     fn kill(&mut self) {
-        if self.reaped {
+        if let Some(status) = self.reaped {
+            server_guard::check_exit(Ok(status));
             return;
         }
         self.signals_sent = self.signals_sent.saturating_add(1);
@@ -190,9 +194,8 @@ impl Guard {
         }
         #[cfg(not(unix))]
         let _ = self.child.kill();
-        if self.child.wait().is_ok() {
-            self.reaped = true;
-        }
+        let status = self.wait();
+        server_guard::check_exit(status);
     }
 }
 
@@ -561,7 +564,13 @@ fn grant_stub(mut held: bool) -> u16 {
                     _ => break,
                 }
             }
-            let (status, body) = if request.starts_with(b"POST /v2/authorizations/search ") {
+            // Another process's connection, or a request cut short.
+            let complete = request.ends_with(b"}");
+            let search = request.starts_with(b"POST /v2/authorizations/search ");
+            if !complete || !(search || request.starts_with(b"POST /v2/authorizations ")) {
+                continue;
+            }
+            let (status, body) = if search {
                 let items = if held { ADMIN_GRANT } else { "" };
                 ("200 OK", format!(r#"{{"items":[{items}]}}"#))
             } else {
@@ -589,6 +598,26 @@ fn recovered_grant_probe_never_accepts_its_own_grant() {
     assert_eq!(await_recovered_grant(grant_stub(true), within), Ok(()));
     let lost = await_recovered_grant(grant_stub(false), within);
     assert!(lost.is_err(), "accepted a server that lost the grant");
+}
+
+/// Only a complete create request stores the grant. On a busy host another
+/// process can connect to the stub's port and send nothing, or something else.
+#[test]
+fn a_stray_connection_never_creates_the_grant() {
+    let port = grant_stub(false);
+    let strays = [
+        "",
+        "GET /v2/topology HTTP/1.1\r\n\r\n",
+        "POST /v2/other HTTP/1.1\r\n\r\n{}",
+        "POST /v2/authorizations HTTP/1.1\r\n\r\n{\"ownerId\":",
+    ];
+    for stray in strays {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(stray.as_bytes()).unwrap();
+        drop(stream);
+        let found = await_recovered_grant(port, Duration::ZERO);
+        assert!(found.is_err(), "{stray:?} created the grant");
+    }
 }
 
 /// Writing the grant survives a lost answer: the retry finds it committed.
@@ -718,6 +747,27 @@ fn reaped_guard_sends_no_signal() {
     assert_eq!(guard.signals_sent, 0, "signalled a reaped child's ID");
 }
 
+/// A crash fails the test also when the guard had already reaped the child, as
+/// `try_wait` does off Unix (#4891).
+#[test]
+fn a_crash_of_a_reaped_child_fails_its_test() {
+    let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+    if cfg!(windows) {
+        // 0xC0000409, the fail-fast status of `abort`.
+        cmd.args(["/C", "exit -1073740791"]);
+    } else {
+        cmd.args(["-c", "ulimit -c 0; kill -ABRT $$"]);
+    }
+    let mut guard = Guard::new(cmd.spawn().unwrap());
+    let status = guard.wait().unwrap();
+    assert!(server_guard::crashed(status), "not a crash: {status}");
+    assert_eq!(guard.try_wait().unwrap(), Some(status));
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(guard)));
+    let message = dropped.expect_err("the crash went unnoticed");
+    let message = message.downcast_ref::<String>().unwrap();
+    assert!(message.contains("a server crashed"), "{message}");
+}
+
 /// An unreaped guard signals once; later kills (and drop) are no-ops.
 #[test]
 fn guard_kill_is_idempotent() {
@@ -733,7 +783,7 @@ fn guard_kill_is_idempotent() {
     guard.kill();
     guard.kill();
     assert_eq!(guard.signals_sent, 1);
-    assert!(guard.reaped);
+    assert!(guard.reaped.is_some());
 }
 
 /// An exited but unreaped child (seen by `try_wait`) still has its group
@@ -757,7 +807,7 @@ fn exited_guard_still_kills_its_group() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(!guard.reaped, "try_wait reaped the child");
+    assert!(guard.reaped.is_none(), "try_wait reaped the child");
     guard.kill();
     assert_eq!(guard.signals_sent, 1);
     let (tx, rx) = std::sync::mpsc::channel();
