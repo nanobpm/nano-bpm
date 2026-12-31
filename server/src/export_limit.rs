@@ -4,10 +4,10 @@
 //! that took everything queued would keep the other writers waiting the longer
 //! the further behind the projection is: the history mover with the history
 //! split on, and the capture worker with it off (#5095). So every batch is
-//! limited, in both modes. Sustained runs at 300 instances/s kept up with flat
-//! latency with the limit and without it, in both modes; batches there averaged
-//! about 80 events, so they show the limit costs nothing at that rate, not how
-//! it behaves when the projection is far behind.
+//! limited, in both modes. Sustained runs at 300 instances/s with the split off
+//! kept up with flat latency with the limit and without it; batches there
+//! averaged about 80 events, so they show the limit costs nothing at that rate,
+//! not how it behaves when the projection is far behind or with the split on.
 
 use nano_server_storage::journal::ExportBatch;
 use nanobpmn_engine_core::Event;
