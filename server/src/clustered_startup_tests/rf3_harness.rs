@@ -215,6 +215,58 @@ pub(crate) async fn assert_transfer_outlasts_a_queued_election(
         .expect("the target's core lives");
 }
 
+/// A target that misses a committed entry can win no election. When the group
+/// has no leader either, nobody is left to send it that entry, so the transfer
+/// must first let a member that has the entry lead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_to_a_lagging_target_converges_without_a_leader() {
+    const P: u64 = 0;
+    let (n0, n1, n2, handles) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    let part = |n: &ServerImpl| n.raft_registry().get(P).expect("hosted");
+    let last_log = |n: &ServerImpl| part(n).raft.metrics().borrow().last_log_index;
+    rf3_transfer_leadership(nodes, P, 0).await;
+    applied_barrier(&nodes).await;
+
+    // Node 1 misses an entry that the other two commit.
+    n0.peers.fail_node(1).await;
+    let (_, commit) = n0
+        .propose_partition_command(
+            nanobpmn_engine_core::compose_key(P, 0),
+            nanobpmn_engine_core::Command::create_instance("intake"),
+            false,
+        )
+        .await
+        .expect("nodes 0 and 2 are a quorum");
+    commit.wait().await;
+
+    // Every member stands in vain, so the group has no leader.
+    for x in 0..3 {
+        cut(nodes, x).await;
+    }
+    for n in nodes {
+        part(n).raft.runtime_config().elect(false);
+        part(n).raft.trigger().elect().await.expect("stands");
+    }
+    for n in nodes {
+        part(n)
+            .raft
+            .wait(Some(std::time::Duration::from_secs(20)))
+            .metrics(|m| m.current_leader.is_none(), "knows no leader")
+            .await
+            .expect("no leader");
+    }
+    assert!(last_log(&n1) < last_log(&n0), "node 1 lags");
+
+    for x in 0..3 {
+        rejoin(nodes, x).await;
+    }
+    rf3_transfer_leadership(nodes, P, 1).await;
+    applied_barrier(&nodes).await;
+    shutdown(nodes, handles).await;
+}
+
 /// How long [`settle`] waits for a partition's leader to confirm a read index.
 /// A fence that stays unavailable longer than this is a product defect.
 const READ_FENCE_SETTLE_BOUND: std::time::Duration = std::time::Duration::from_secs(10);

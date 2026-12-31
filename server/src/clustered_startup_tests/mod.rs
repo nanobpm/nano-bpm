@@ -20613,6 +20613,29 @@ fn rf3_should_campaign(
     state == openraft::ServerState::Follower && last_log >= max_peer_last_log
 }
 
+/// The one member whose election timer runs during a transfer: the target, or
+/// the member with the longest log while the target lags behind it.
+///
+/// A lagging target can win no vote. If the group has no leader either, only
+/// another member's election gives it one that sends the target what it misses.
+fn rf3_campaigner(target_at: usize, last_logs: &[Option<u64>]) -> usize {
+    let mut campaigner = target_at;
+    for (i, last_log) in last_logs.iter().enumerate() {
+        if *last_log > last_logs[campaigner] {
+            campaigner = i;
+        }
+    }
+    campaigner
+}
+
+#[test]
+fn rf3_campaigner_is_the_target_unless_it_lags() {
+    assert_eq!(rf3_campaigner(1, &[Some(6), Some(6), Some(5)]), 1);
+    assert_eq!(rf3_campaigner(1, &[None, None, None]), 1);
+    assert_eq!(rf3_campaigner(1, &[Some(6), Some(5), Some(7)]), 2);
+    assert_eq!(rf3_campaigner(1, &[Some(6), None, Some(6)]), 0);
+}
+
 /// Whether an earlier election trigger is still unacknowledged (#3055).
 ///
 /// `trigger().elect()` only enqueues a command; the core runs each queued
@@ -20667,7 +20690,8 @@ async fn transfer_leadership_polling(
             .get(p)
             .map(|part| part.raft.metrics().borrow().clone())
     };
-    // Only the target may campaign while leadership moves. A follower's
+    // Only the target may campaign while leadership moves, or, while it lags,
+    // the member that can bring it up to date (`rf3_campaigner`). A follower's
     // triggered election is always refused while its peers hold the
     // incumbent's leader lease; it still deposes the incumbent, and the
     // deposed incumbent's own election timer then races the target's. Left
@@ -20676,11 +20700,14 @@ async fn transfer_leadership_polling(
     // misses heartbeats, and a peer's timer would then depose it between two
     // of the caller's assertions. The target itself may have been held back
     // by an earlier transfer. `rf3_harness::cut` lifts the hold.
-    for (i, n) in members.iter().enumerate() {
-        if let Some(part) = n.raft_registry().get(p) {
-            part.raft.runtime_config().elect(i == target_at);
+    let only_elect = |campaigner: usize| {
+        for (i, n) in members.iter().enumerate() {
+            if let Some(part) = n.raft_registry().get(p) {
+                part.raft.runtime_config().elect(i == campaigner);
+            }
         }
-    }
+    };
+    only_elect(target_at);
     // The term and time of the last unacknowledged election trigger.
     let mut pending: Option<(u64, std::time::Instant)> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -20690,6 +20717,7 @@ async fn transfer_leadership_polling(
             .iter()
             .all(|m| m.as_ref().and_then(|m| m.current_leader) == Some(to as u64))
         {
+            only_elect(target_at);
             // The views alone do not prove a settled leader (#4766): an
             // election triggered from a stale view may still be queued in the
             // target's core, and running it deposes the target. The core
@@ -20731,10 +20759,12 @@ async fn transfer_leadership_polling(
             tokio::time::sleep(poll).await;
             continue;
         }
-        let max_peer_last_log = views
+        let last_logs: Vec<Option<u64>> = views
             .iter()
-            .filter_map(|m| m.as_ref().and_then(|m| m.last_log_index))
-            .max();
+            .map(|m| m.as_ref().and_then(|m| m.last_log_index))
+            .collect();
+        let max_peer_last_log = last_logs.iter().copied().max().flatten();
+        only_elect(rf3_campaigner(target_at, &last_logs));
         if let Some(Some(target)) = views.get(target_at)
             && target.current_leader != Some(to as u64)
             && !rf3_trigger_outstanding(
