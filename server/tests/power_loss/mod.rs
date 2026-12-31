@@ -5,8 +5,9 @@
 //! and kills the process at a chosen one. The test then replaces the data
 //! directory by what was synced: file contents as of their last sync, names as
 //! of their directory's last sync, and nothing else. This is stricter than the
-//! usual file systems, which may also keep more. The kill tests of the parent
-//! module cover the other extreme, where everything written is kept.
+//! usual file systems, which may also keep more. The kill tests of
+//! `standby_go_live/crash.rs` cover the other extreme, where everything written is
+//! kept.
 //!
 //! Each write of `handover.json` and `handover-aborts.json` is cut before the
 //! file sync, between the rename and the directory sync, and after the
@@ -17,15 +18,20 @@
 mod attach;
 mod compaction;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use nano_server_storage::basecopy::MANIFEST_NAME;
 use nano_server_storage::handover::{ABORTS_NAME, HANDOVER_NAME, Record};
+use nano_server_storage::seglog;
 
-use super::*;
+use crate::server_guard::ServerGuard;
+use crate::standby_go_live::crash::finish_go_live;
+use crate::standby_go_live::harness::*;
 
 /// The three moments of one durable write, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
