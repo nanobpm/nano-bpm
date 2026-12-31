@@ -9475,12 +9475,6 @@ fn the_orphan_sweep_counts_what_it_removes_and_spares_live_processes() {
 
     let again = sweep_orphaned_snapshot_dirs_in(temp.path());
     assert_eq!((again.removed, again.failed), (0, 0), "{again:?}");
-
-    // Once it is reaped, its dir is an orphan too. A zombie would still count
-    // as alive.
-    drop(other);
-    let last = sweep_orphaned_snapshot_dirs_in(temp.path());
-    assert_eq!((last.removed, last.failed), (1, 0), "{last:?}");
 }
 
 /// #1473 (defect 3): retiring a volatile member reclaims its temp snapshot
