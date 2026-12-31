@@ -249,15 +249,41 @@ failover.
 
 | Configuration | Who projects and keeps history | After a leader change |
 |---|---|---|
-| No sink (default) | The owner only, as today | Local history is not highly available. It returns with the owner |
+| No sink (default) | **Every voter** (amended, see below) | Searches go to a voter that is complete and caught up |
 | Sink, quorum replication | **Every voter**. Only the leader sends | The new leader reads the sink's cursor and continues |
 | Sink, `leader-durable` | The owner only | No guarantee for unacknowledged history, matching that tier |
+
+**Amendment, 2026-12-27 (https://github.com/nanobpm/nano-bpm/issues/4603).** Without a sink the table said "the owner
+only". The maintainer decided that every voter keeps the searchable data of its partitions, with today's combined read
+model as well as after the split. Until its measured cost is accepted as the default, `NANOBPMN_READ_MODEL_REPLICAS=voters`
+turns it on. How it works:
+
+- Each voter projects the entries its replica applied. The store records the last Raft index in the same transaction.
+- An entry that does not follow the recorded index is a gap. The voter then answers nothing from that store until it has
+  a copy from a complete voter. This includes a partition's owner that received a snapshot. A copy whose store records
+  that it misses history is refused, because its source can receive a snapshot while it hands the copy out.
+- A read goes to this node if its stores of all partitions are proven current for that read, else to a peer, else it is refused with 503.
+  Audit reads keep their old routing: refused commands are audited outside the log, on one node. Job statistics keep
+  theirs too, which each node counts in memory for the jobs it handled.
+- The node that answers a peer's read filters rows by the rights of the caller the read names. A read that names neither
+  a caller nor explicitly none is refused. As for other forwarded commands, a peer admitted to the cluster channel is
+  trusted to name the caller, and the outer security gate does not run again on the answering node.
+- A copy replaces a store while reads may still use the old one, so the old files are deleted when the last read ends.
+- An empty store is filled from a copy, not from the log, so that dates taken from a node's clock are the same everywhere.
+  An owner that had to rebuild its store from log entries without an instant (an earlier release wrote them) needs a copy too.
+- Only entries of the partition's log reach a voter's store. Under Raft that includes every deployment.
+- A hard exporting pause stops the projection on every voter, as it stops the exporters. The store records the pause and
+  the last entry before it, because a snapshot taken during the pause does not say when it began.
+- The projection has its own queue, bounded by events and bytes, and its own thread, so it never delays a commit. Log
+  cleanup waits for it up to `NANOBPMN_READ_MODEL_LOG_HOLD_MS`, and then goes ahead and raises an alert.
+  "It" means a store synced to disk: SQLite commits without a sync, and a power loss must not take back entries whose
+  log is gone. The projector syncs only when log cleanup asks.
 
 The leader replicates `acked`, and a follower deletes only up to it. A voter that rejoins through a snapshot copies a
 peer's stores (L3) before it may export (S6). Observers keep no history and never export. The cost is roughly RF times
 the read-model CPU and disk writes, paid only with a sink.
-S2 requires deterministic projection, which does not hold today: the projector stamps `endDate` from its own clock
-(ADR 0074, section 3). Whether locally minted values such as variable keys are identical is **(open)**.
+S2 requires deterministic projection. Since #4603 each Raft entry carries its instant, and every projected date comes from
+it. All voters give the same answers at the same index, which `server/tests/voter_read_model_e2e.rs` checks.
 
 ## Consequences
 

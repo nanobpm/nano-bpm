@@ -560,7 +560,7 @@ fn pending_adoptions_survive_kills(second_half: bool) {
             .unwrap();
         for fence in FENCES {
             let state = state_after(&whole[..fence]);
-            let marker = mark_reseed_pending(dir, 0, fence as u64, &state).unwrap();
+            let marker = mark_reseed_pending(dir, 0, fence as u64, &state, true).unwrap();
             confirm_reseed_based(&marker).unwrap();
         }
     });
@@ -609,7 +609,7 @@ fn wiped_with_adoption(dir: &Path, whole: &[Event], fence: usize, adopted: &Stat
     projected(dir, whole, true);
     let store = ReadStore::open(Some(&dir.join(LIVE))).unwrap();
     store.reset_for_reseed().unwrap();
-    mark_reseed_pending(dir, 0, fence as u64, adopted).unwrap()
+    mark_reseed_pending(dir, 0, fence as u64, adopted, true).unwrap()
 }
 
 /// Loses the live store in `dir` whole, the taken flows a reset carries over
