@@ -1,10 +1,16 @@
-//! Seeking a negated filter (#4180).
+//! Seeking a filter that may match most rows or almost none: a negation
+//! (#4180) or a presence floor (#5072).
 //!
 //! SQLite cannot seek `col <> ?`, so a `$neq`/`$notIn` whose matches are few
 //! walks every excluded row. The matches *are* seekable as the open ranges
 //! between the excluded values (`col < v OR col > v`), but that plan loses
 //! the page order: it reads and sorts the whole match set, which is most of
 //! the table when the filter is not selective.
+//!
+//! A presence floor (`col > 0`, see [`is_presence_floor`]) is one such range.
+//! It usually matches nearly every row, so the compiler leaves it in the
+//! order walk, which passes every absent row when few are present. Any other
+//! range is already planned as a seek and needs no choice here.
 //!
 //! Neither plan is right for both cases and nothing in the query tells them
 //! apart, so [`choose`] looks: it reads at most [`SPARSE_ROWS`] entries of
@@ -16,7 +22,7 @@
 use rusqlite::Connection;
 
 use super::ReadModelError;
-use super::compiler::{Predicate, ROWID, operand};
+use super::compiler::{Predicate, ROWID, is_presence_floor, operand};
 use super::field::{ColumnType, Op, ResourceDecl, Value};
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
 
@@ -53,12 +59,31 @@ impl Driver {
     }
 }
 
-/// The ranges `predicate` selects, or `None` when it is not a negation the
-/// field pushes down. The arms are disjoint, so no key repeats, and like the
+/// The keys of the rows `term` admits, one arm of a [`Driver`].
+fn arm(resource: &ResourceDecl, term: &str) -> String {
+    format!(
+        "SELECT {} AS {DRIVER_KEY} FROM {} WHERE {term}",
+        resource.key_column, resource.table
+    )
+}
+
+/// The ranges `predicate` selects, or `None` when it is not a negation or a
+/// presence floor the field pushes down. The arms are disjoint, so no key repeats, and like the
 /// negation itself none of them matches NULL.
 fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
     let f = resource.field(&predicate.field)?;
-    if !matches!(predicate.op, Op::Neq | Op::NotIn) || !f.ops.contains(&predicate.op) {
+    if !f.ops.contains(&predicate.op) {
+        return None;
+    }
+    if is_presence_floor(f, predicate) {
+        let op = if predicate.op == Op::Gt { ">" } else { ">=" };
+        let term = format!("{} {op} ?", operand(f.column));
+        return Some(Driver {
+            sql: arm(resource, &term),
+            params: predicate.values.clone(),
+        });
+    }
+    if !matches!(predicate.op, Op::Neq | Op::NotIn) {
         return None;
     }
     let mut excluded = predicate.values.clone();
@@ -95,19 +120,14 @@ fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
     params.extend(excluded.last().cloned());
     let sql = terms
         .iter()
-        .map(|t| {
-            format!(
-                "SELECT {} AS {DRIVER_KEY} FROM {} WHERE {t}",
-                resource.key_column, resource.table
-            )
-        })
+        .map(|t| arm(resource, t))
         .collect::<Vec<_>>()
         .join(" UNION ALL ");
     Some(Driver { sql, params })
 }
 
 /// Whether an equality on a key field already narrows the read to that key's
-/// rows, so probing the negation would only add work.
+/// rows, so probing the filter would only add work.
 fn scoped_by_key(resource: &ResourceDecl, predicates: &[Predicate]) -> bool {
     predicates.iter().any(|p| {
         matches!(p.op, Op::Eq | Op::In)
@@ -118,7 +138,7 @@ fn scoped_by_key(resource: &ResourceDecl, predicates: &[Predicate]) -> bool {
 }
 
 /// The driver for a read of `predicates` (already validated) that may spend
-/// `steps` VM instructions: the first negation with few enough matches, or
+/// `steps` VM instructions: the first candidate filter with few enough matches, or
 /// `None` for the ordinary plan. Also returns the steps the probes spent,
 /// at most a quarter of `steps`.
 pub(crate) fn choose(
@@ -180,6 +200,7 @@ mod tests {
     use super::*;
     use crate::ReadStore;
     use crate::query::read::explain;
+    use crate::query::resources::decisions::DECISION_INSTANCES;
     use crate::query::resources::jobs::{CLOSED_STATES, JOBS, OPEN_STATES};
     use crate::query::step_budget::steps_for_rows;
     use crate::query::{
@@ -202,19 +223,16 @@ mod tests {
     }
 
     fn page(c: &Connection, spec: &QuerySpec) -> (Vec<i64>, QueryStats) {
+        page_of(c, &JOBS, spec)
+    }
+
+    fn page_of(c: &Connection, r: &ResourceDecl, spec: &QuerySpec) -> (Vec<i64>, QueryStats) {
         let opts = ReadOptions {
             budget: RowBudget(1_000_000),
             explain: false,
         };
-        let (p, stats) = select_page(
-            c,
-            &JOBS,
-            spec,
-            opts,
-            |_, _, _| Ok(true),
-            |_, k| Ok(k.to_vec()),
-        )
-        .unwrap();
+        let (p, stats) =
+            select_page(c, r, spec, opts, |_, _, _| Ok(true), |_, k| Ok(k.to_vec())).unwrap();
         (p.items, stats)
     }
 
@@ -358,6 +376,86 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(run(2_000), run(8_000));
+    }
+
+    /// A presence floor on every decision-instance field that has one (#5072):
+    /// few present rows behind a growing absent history are read through the
+    /// range, a dense floor keeps the order walk, and neither page costs more
+    /// as the other rows grow. The bound itself (`> 0` against `>= 0`) and the
+    /// page order are exact.
+    #[test]
+    fn a_presence_floor_is_driven_only_when_sparse() {
+        let run = |n: i64, field: &str, present: &dyn Fn(i64) -> bool| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    for k in 1..=n {
+                        // Values fall as keys rise: range order is not key order.
+                        let v = if present(k) { n + 1 - k } else { 0 };
+                        c.execute(
+                            "INSERT INTO decision_instances (eval_instance_key, \
+                             decision_instance_key, evaluation_date_ms, version, \
+                             decision_evaluation_key, idx, decision_id, decision_key, \
+                             decision_name, decision_type, decision_requirements_id, \
+                             decision_requirements_key, root_decision_key, instance_key, \
+                             element_instance_key, state, result_json, inputs_json, \
+                             rules_json, tenant_id) \
+                             VALUES (?1, ?2, ?3, ?3, 1, 1, 'd', 1, 'd', 't', 'r', 1, 1, 1, \
+                             1, 'EVALUATED', '', '', '', '')",
+                            rusqlite::params![k.to_string(), k, v],
+                        )?;
+                    }
+                    let floor = |op| Predicate::new(field, op, vec![Value::Int(0)]);
+                    let choice = |op| {
+                        choose(c, &DECISION_INSTANCES, &[floor(op)], u64::MAX)
+                            .unwrap()
+                            .0
+                    };
+                    let mut steps = Vec::new();
+                    for direction in [PageDirection::After, PageDirection::Before] {
+                        let s = QuerySpec {
+                            direction,
+                            ..spec(floor(Op::Gt))
+                        };
+                        let (keys, stats) = page_of(c, &DECISION_INSTANCES, &s);
+                        let mut want: Vec<i64> = (1..=n).filter(|k| present(*k)).collect();
+                        if direction == PageDirection::Before {
+                            want.drain(..want.len().saturating_sub(20));
+                        }
+                        want.truncate(20);
+                        assert_eq!(keys, want, "{field} {direction:?}");
+                        steps.push(stats.vm_steps);
+                    }
+                    let count = count_matching(c, &DECISION_INSTANCES, &[floor(Op::Gt)]).unwrap();
+                    let want = (1..=n).filter(|k| present(*k)).count();
+                    assert_eq!(count, want as u64);
+                    // `>= 0` admits the absent rows, so it is never sparse here.
+                    assert!(choice(Op::Gte).is_none());
+                    Ok((choice(Op::Gt).is_some(), steps))
+                })
+                .unwrap()
+        };
+        for field in ["evaluationDate", "decisionDefinitionVersion"] {
+            let sparse = |n: i64| run(n, field, &|k| k > n - 5);
+            let dense = |n: i64| run(n, field, &|_| true);
+            assert!(sparse(2_000).0, "{field}");
+            assert_eq!(sparse(2_000), sparse(8_000), "{field} sparse");
+            assert!(!dense(2_000).0, "{field}");
+            assert_eq!(dense(2_000), dense(8_000), "{field} dense");
+        }
+    }
+
+    /// Only a presence floor is a candidate: any other range is already
+    /// planned as a seek, and a key range is compared unsigned.
+    #[test]
+    fn other_ranges_are_not_candidates() {
+        let r =
+            |f: &str, op, v| ranges(&JOBS, &Predicate::new(f, op, vec![Value::Int(v)])).is_some();
+        assert!(r("creationTime", Op::Gt, 0));
+        assert!(r("endTime", Op::Gte, 0));
+        assert!(!r("creationTime", Op::Gt, 1));
+        assert!(!r("creationTime", Op::Lt, 0));
+        assert!(!r("jobKey", Op::Gt, 0));
     }
 
     /// The boundary itself: [`SPARSE_ROWS`] matches drive the read, one more

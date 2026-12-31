@@ -198,8 +198,9 @@ fn select_page_in_batches<T>(
     let mut scanned = 0usize;
     let mut steps_left = steps_for_rows(u64::try_from(budget).unwrap_or(u64::MAX));
     let has_residual = !compile(resource, spec, None, 0)?.residual.is_empty();
-    // A negated filter with few matches is read through them (#4180). The
-    // probe is part of this read: its steps count against the same budget.
+    // A negated filter or presence floor with few matches is read through
+    // them (#4180, #5072). The probe is part of this read: its steps count
+    // against the same budget.
     let (driver, probe) = negation::choose(conn, resource, &spec.predicates, steps_left)?;
     stats.vm_steps = probe.vm_steps;
     steps_left = steps_left.saturating_sub(probe.budget_steps);
@@ -425,8 +426,8 @@ pub fn candidate_keys(
 }
 
 /// The source (`FROM` body) of a count that may spend `steps` VM instructions,
-/// with its bound values: through a sparse negated filter's matches when
-/// there is one (#4180), like the page read, else split per partial index
+/// with its bound values: through a sparse filter's matches when there is
+/// one (#4180, #5072), like the page read, else split per partial index
 /// when the filter mixes guards (#4190).
 fn count_source(
     conn: &Connection,
