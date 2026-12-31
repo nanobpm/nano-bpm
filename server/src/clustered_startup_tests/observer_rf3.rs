@@ -6817,18 +6817,23 @@ async fn promoted_observer_never_answers_a_peer_from_a_stale_projection() {
     part.propose_result(Command::cancel_instance(ended), now_millis())
         .await
         .expect("the cancel commits");
-    let mut evicted = false;
-    for _ in 0..500 {
-        evicted = part
-            .sm_engine()
-            .with(move |j| matches!(j.instance_any(ended), Ok(None)))
-            .await;
-        if evicted {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(evicted, "the promoted engine evicts the ended instance");
+    assert!(
+        eventually(|| row(ended) == Some(ProcessInstanceState::Terminated)).await,
+        "the exporter projects the end"
+    );
+    // The promoted engine keeps its shell while it keeps its ended elements
+    // (#4957), so evict it as a member that rebuilds nothing would.
+    let evicted = part
+        .sm_engine()
+        .with(move |j| {
+            let wired = j.exporter_sender().expect("an exporter is wired");
+            j.clear_exporter();
+            j.evict_instances(&[ended]);
+            j.set_exporter(wired.0, wired.1);
+            matches!(j.instance_any(ended), Ok(None))
+        })
+        .await;
+    assert!(evicted, "the engine no longer holds the ended instance");
     assert_eq!(read(ended).await, (200, Some("TERMINATED".to_string())));
     assert!(
         observer

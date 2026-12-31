@@ -11,8 +11,9 @@
 //! drops a record once the projecting member projected the Raft entry that ended
 //! it, the same mark that lets it drop an ended instance's shell. A member whose
 //! own read model is in memory keeps projected records too, since a restart
-//! rebuilds that read model from this state. Dropping is replica-local in timing, so this is no part of the state's identity: equality
-//! and the consistency digests ignore it.
+//! rebuilds that read model from this state. Dropping is replica-local in
+//! timing, so this is no part of the state's identity: equality and the
+//! consistency digests ignore it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -119,6 +120,18 @@ impl EndedElements {
 
     pub fn is_empty(&self) -> bool {
         self.by_position.is_empty()
+    }
+
+    /// The position of the oldest record, or the next record's if there is none.
+    pub fn start_position(&self) -> u64 {
+        self.by_position
+            .first_key_value()
+            .map_or(self.appended, |(position, _)| *position)
+    }
+
+    /// The position the next record gets: every record is below it.
+    pub fn end_position(&self) -> u64 {
+        self.appended
     }
 
     pub(crate) fn is_recording(&self) -> bool {

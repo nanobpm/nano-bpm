@@ -168,8 +168,8 @@ impl ServerImpl {
                 // The backfill projected every ended instance it seeded, whose
                 // ends are never exported again: acknowledge them (#4517 review)
                 // so they do not pin the projected mark this member broadcasts. Their
-                // shells and ended elements stay: this shard is in memory and is
-                // rebuilt from the engine.
+                // shells and ended elements stay, and so do later ones: this
+                // shard is in memory and is rebuilt from the engine.
                 j.acknowledge_backfill();
                 // A gate that starts paused acknowledges that pause at the
                 // engine's revision, captured in this same turn (#3732

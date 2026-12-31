@@ -33,6 +33,7 @@ use nanobpmn_engine_core::{
 use tokio::sync::oneshot;
 
 use crate::coldspill::{ActivationRank, ColdIndex};
+use crate::kept_shells::KeptShells;
 use crate::projection_ledger::ProjectionLedger;
 use crate::seglog::{ActiveSegment, SegShared};
 use crate::varspill::VarSpillStore;
@@ -936,9 +937,10 @@ pub struct Journal {
     /// entry or retirement round after the engine was (re)placed, which seeds
     /// it from the ended instances the engine then holds.
     projection_ledger: Option<ProjectionLedger>,
-    /// This member projects into a read model that is in memory only, rebuilt
-    /// from this engine after a restart: projected ended elements stay (#4957).
-    keep_projected_elements: bool,
+    /// Set while this member projects into a read model that is in memory only,
+    /// rebuilt from this engine after a restart: projected ended elements stay
+    /// (#4957), and so do the shells of their instances, which this names.
+    kept_shells: Option<KeptShells>,
     /// #2847: job-lock expiries this journal counted into
     /// `nanobpm_job_lock_expirations_total` — a per-journal tally so tests can
     /// assert exact increments per expiry path, independent of the
@@ -2170,7 +2172,7 @@ impl Journal {
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
-            keep_projected_elements: false,
+            kept_shells: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2230,7 +2232,7 @@ impl Journal {
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
-            keep_projected_elements: false,
+            kept_shells: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2354,6 +2356,9 @@ impl Journal {
         }
         self.engine = Engine::from_snapshot(snapshot);
         self.projection_ledger = None;
+        if self.kept_shells.is_some() {
+            self.kept_shells = Some(KeptShells::default());
+        }
         let instances = &self.engine.state().instances;
         // The rest were projected and reaped, or their history was deleted in
         // the entries this engine skipped: only the read model can tell.
@@ -2625,6 +2630,9 @@ impl Journal {
         // replay; only the pre-cutover legacy host flag is re-applied.
         self.engine = engine;
         self.projection_ledger = None;
+        if self.kept_shells.is_some() {
+            self.kept_shells = Some(KeptShells::default());
+        }
         let instances = &self.engine.state().instances;
         // The rest were projected and reaped, or their history was deleted in
         // the entries this engine skipped: only the read model can tell.
@@ -2744,7 +2752,7 @@ impl Journal {
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
-            keep_projected_elements: false,
+            kept_shells: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2813,7 +2821,7 @@ impl Journal {
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
-            keep_projected_elements: false,
+            kept_shells: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2890,7 +2898,7 @@ impl Journal {
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
-            keep_projected_elements: false,
+            kept_shells: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2961,7 +2969,7 @@ impl Journal {
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
-            keep_projected_elements: false,
+            kept_shells: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -4957,7 +4965,7 @@ impl Journal {
     /// partition, so it keeps and reaps ended instances like any other replica
     /// (#4517 review).
     pub fn clear_exporter(&mut self) {
-        self.keep_projected_elements = false;
+        self.kept_shells = None;
         if let Some(cell) = self.shared_exporter.as_ref() {
             cell.lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4985,17 +4993,27 @@ impl Journal {
     /// variable / cold rows the evicted (now terminal) instances left behind, so
     /// the spill store stays bounded to the live backlog rather than accumulating
     /// orphan payloads for every completed or cancelled instance.
+    ///
+    /// A member whose read model is rebuilt from this engine evicts an instance
+    /// only once none of its ended elements is left here (#4957): on a later
+    /// call, whatever keys that names.
     pub fn evict_instances(&mut self, keys: &[Key]) -> usize {
+        // The exporter projected these (#4517).
+        if let Some(ledger) = self.projection_ledger.as_mut() {
+            ledger.projected(keys);
+        }
+        let released = self.kept_shells.as_mut().map(|kept| {
+            let elements = &self.engine.state().ended_elements;
+            kept.keep(keys.iter().copied(), elements);
+            kept.release(elements)
+        });
+        let keys = released.as_deref().unwrap_or(keys);
         if let Some(store) = self.spill_store() {
             // A spill-delete failure is latched into the store's observable
             // `forget_faults` (#1366); the eviction itself is hot-state only and
             // must still proceed, so the typed error is surfaced there rather
             // than aborting the eviction pass.
             let _ = store.forget(keys);
-        }
-        // The exporter projected these (#4517).
-        if let Some(ledger) = self.projection_ledger.as_mut() {
-            ledger.projected(keys);
         }
         let cold = self.cold.as_ref().map(|c| &c.index);
         self.engine
@@ -5050,12 +5068,14 @@ impl Journal {
     /// it from this engine, so evicting them here would lose them for good. The
     /// ended element instances stay for the same reason, and so do those that end
     /// from now on, until [`clear_exporter`](Self::clear_exporter): up to
-    /// [`ENDED_ELEMENTS_CAP`](nanobpmn_engine_core::ENDED_ELEMENTS_CAP).
+    /// [`ENDED_ELEMENTS_CAP`](nanobpmn_engine_core::ENDED_ELEMENTS_CAP). An
+    /// instance that has some leaves with the last of them (see
+    /// [`evict_instances`](Self::evict_instances)).
     pub fn acknowledge_backfill(&mut self) {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
         self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
-        self.keep_projected_elements = true;
         self.engine.ended_elements_backfilled();
+        self.kept_shells = Some(KeptShells::default());
         self.ended.all_projected();
     }
 
@@ -5085,7 +5105,7 @@ impl Journal {
     /// of a log this engine left, whose indices name other entries here.
     pub fn elements_projected(&mut self, entry: nanobpmn_engine_core::RaftEntryId) {
         self.engine
-            .ended_elements_projected_entry(entry, self.keep_projected_elements);
+            .ended_elements_projected_entry(entry, self.kept_shells.is_some());
     }
 
     /// The Raft index up to which every instance and element instance ended in
@@ -21674,6 +21694,85 @@ mod tests {
         member.clear_exporter();
         member.retire_projected(Some(3), 0, 100);
         assert_eq!(kept(&member), 0);
+    }
+
+    /// #5018 review: the exporter evicts an instance that ended after the
+    /// backfill, but its elements need its row when the read model is rebuilt,
+    /// so its shell stays as long as they do.
+    #[test]
+    fn a_backfilled_member_restarts_with_the_instances_that_ended_later() {
+        type Rows = (Vec<(Key, ProcessInstanceState)>, usize);
+        let rows = |engine: &nanobpmn_engine_core::EngineSnapshot, keys: &[Key]| -> Rows {
+            let store = nanobpmn_read_model::ReadStore::open(None).expect("opens");
+            store.seed_from_engine_state(&engine.state).expect("seeds");
+            let instances = keys
+                .iter()
+                .filter_map(|&k| store.try_process_instance(k).expect("reads"))
+                .map(|r| (r.key, r.state))
+                .collect();
+            (instances, store.element_instances().len())
+        };
+        let restart = |member: &Journal| {
+            let encoded = serde_json::to_vec(&member.engine_snapshot()).expect("encodes");
+            let mut restarted = Journal::in_memory();
+            restarted
+                .restore_engine_from_snapshot(serde_json::from_slice(&encoded).expect("decodes"))
+                .expect("restores");
+            restarted
+        };
+        let quick = nanobpmn_engine_core::ProcessBuilder::new("quick")
+            .start_event("start")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .expect("valid");
+        let created = |events: Vec<Event>| events.iter().find_map(Event::instance_key).unwrap();
+        let mut member = Journal::in_memory();
+        apply_raft_entry(&mut member, 1, Command::DeployProcess(demo()));
+        apply_raft_entry(&mut member, 2, Command::DeployProcess(quick));
+        member.acknowledge_backfill();
+        let canceled = created(apply_raft_entry(
+            &mut member,
+            3,
+            Command::create_instance("demo"),
+        ));
+        apply_raft_entry(&mut member, 4, Command::cancel_instance(canceled));
+        let completed = created(apply_raft_entry(
+            &mut member,
+            5,
+            Command::create_instance("quick"),
+        ));
+        let keys = [canceled, completed];
+        let want = rows(&member.engine_snapshot(), &keys);
+        assert_eq!(
+            want.0,
+            [
+                (canceled, ProcessInstanceState::Terminated),
+                (completed, ProcessInstanceState::Completed)
+            ]
+        );
+        assert!(want.1 >= 4, "both instances have elements: {want:?}");
+
+        // What the exporter does once it projected them.
+        member.evict_instances(&keys);
+        member.elements_projected(entry_id(5));
+        assert_eq!(member.projected_through(), Some(5), "nothing is held back");
+
+        let mut restarted = restart(&member);
+        assert_eq!(rows(&restarted.engine_snapshot(), &keys), want);
+        // The restarted member projects again, and restarts once more.
+        restarted.acknowledge_backfill();
+        restarted.evict_instances(&[]);
+        assert_eq!(rows(&restart(&restarted).engine_snapshot(), &keys), want);
+
+        // A shell leaves once no ended element is left that needs it. One the
+        // read model was backfilled from stays.
+        for (journal, left) in [(&mut member, 0), (&mut restarted, 2)] {
+            journal.engine.ended_elements_projected();
+            assert_eq!(journal.evict_instances(&[]), 2 - left);
+            let held = keys.iter().filter(|&&k| journal.instance(k).is_some());
+            assert_eq!(held.count(), left);
+        }
     }
 
     /// #5018 review: an acknowledgement the exporter sent for a log this
