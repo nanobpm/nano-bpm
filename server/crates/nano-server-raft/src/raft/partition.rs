@@ -1825,7 +1825,9 @@ impl RaftPartition {
         // Trigger again on every pass (#5061): the core ignores a trigger while
         // it is building, and a build counts as published before the core hears
         // that it finished. A single trigger sent in between is lost, and the
-        // build waited for here would never start.
+        // build waited for here would never start. Nor is a new build enough to
+        // stop: one that was already running can have captured an index below
+        // `applied`.
         let builds_before = self.published_builds.load(Ordering::SeqCst);
         while self.published_builds.load(Ordering::SeqCst) <= builds_before
             || self.compaction_indices().1 < applied
@@ -1835,13 +1837,11 @@ impl RaftPartition {
                     "a fresh snapshot at index {applied} was not published in time"
                 ));
             }
-            if self.published_builds.load(Ordering::SeqCst) <= builds_before {
-                self.raft
-                    .trigger()
-                    .snapshot()
-                    .await
-                    .map_err(|e| format!("trigger snapshot: {e}"))?;
-            }
+            self.raft
+                .trigger()
+                .snapshot()
+                .await
+                .map_err(|e| format!("trigger snapshot: {e}"))?;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         self.raft
