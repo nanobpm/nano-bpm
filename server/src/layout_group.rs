@@ -13,14 +13,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use nano_server_raft::layout_group::{
-    ClusterLayout, LAYOUT_FILE, LayoutGroup, LayoutSettings, LayoutStore,
+    ChangeRequest, ClusterLayout, LAYOUT_FILE, LayoutGroup, LayoutSettings, LayoutStore,
 };
 use nano_server_runtime::cluster::{
     ClusterSettings, Topology, observers_header, parse_node_id, parse_nodes, parse_observers,
 };
+use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use crate::{ReplicationMode, ServerImpl, node_identity, promoted_lineage};
+use crate::{ReplicationMode, ServerImpl, grow, node_identity, promoted_lineage};
 
 /// Set once the node starts its part of the group. Empty on a single node.
 pub(crate) type Slot = Arc<OnceLock<Arc<LayoutGroup>>>;
@@ -367,11 +368,8 @@ impl ServerImpl {
         let Some(Start { store, settings }) = start else {
             return;
         };
-        let group = Arc::new(LayoutGroup::new(
-            settings,
-            store,
-            Arc::new(self.peers.clone()),
-        ));
+        let group = LayoutGroup::new(settings, store, Arc::new(self.peers.clone()));
+        let group = Arc::new(group.with_partitions(Arc::new(grow::Partitions(self.clone()))));
         if self.layout_group.set(group.clone()).is_ok() {
             tokio::spawn(async move { group.run().await });
         }
@@ -391,14 +389,31 @@ impl ServerImpl {
 }
 
 /// `GET /debug/layout`: the state of the layout group on this node, or `null`
-/// when it has none.
+/// when it has none. `POST /debug/layout/cancel` cancels the change in progress
+/// and `POST /debug/layout/grow` starts a cancelled grow again (#4337); both
+/// answer 409 with the reason when they cannot.
 pub(crate) fn router(slot: Slot) -> axum::Router {
-    axum::Router::new().route(
-        "/debug/layout",
-        axum::routing::get(move || async move {
-            axum::Json(slot.get().map_or(json!(null), |group| group.status()))
-        }),
-    )
+    let asked = |slot: Slot, what: ChangeRequest| {
+        axum::routing::post(move || async move {
+            let result = match slot.get() {
+                Some(group) => group.request(what).await,
+                None => Err("this node has no cluster layout".into()),
+            };
+            match result {
+                Ok(()) => (StatusCode::ACCEPTED, axum::Json(json!({}))),
+                Err(detail) => (StatusCode::CONFLICT, axum::Json(json!({ "detail": detail }))),
+            }
+        })
+    };
+    axum::Router::new()
+        .route("/debug/layout/cancel", asked(slot.clone(), ChangeRequest::Cancel))
+        .route("/debug/layout/grow", asked(slot.clone(), ChangeRequest::Grow))
+        .route(
+            "/debug/layout",
+            axum::routing::get(move || async move {
+                axum::Json(slot.get().map_or(json!(null), |group| group.status()))
+            }),
+        )
 }
 
 #[cfg(test)]

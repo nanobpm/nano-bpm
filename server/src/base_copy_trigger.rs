@@ -542,13 +542,15 @@ fn hold_archive(dir: &Path, single_node: bool, data_dirs: &[PathBuf]) {
 /// Which stores this process's settings open.
 pub(crate) fn configured_layout() -> basecopy::StoreLayout {
     let partitions = crate::partition_count_from_env();
+    let resolved = crate::layout_group::resolve_from_env();
     basecopy::StoreLayout {
         segmented: crate::seglog::segmented_enabled(),
         partitions,
         // An invalid topology is refused by the start itself; it is no reason
-        // to adopt a copy first.
-        single_node: crate::layout_group::resolve_from_env()
-            .is_ok_and(|r| r.topology.is_single_node()),
+        // to adopt a copy first. The first node of a growing cluster opens a
+        // single node's files before it converts them (#4337).
+        single_node: resolved
+            .is_ok_and(|r| r.topology.is_single_node() || (r.growing && r.topology.node_id == 0)),
     }
 }
 
@@ -578,7 +580,11 @@ pub(crate) fn check_restored_copies(journal: Option<&Path>, db: Option<&Path>) {
     let archive = archive_binding(crate::archive_target_from_env().as_ref());
     let layout = configured_layout();
     if let Some(crate::ArchiveTarget::Dir(dir)) = crate::archive_target_from_env() {
-        hold_archive(&dir, layout.single_node, &copy_dirs(journal, db));
+        // A member shares the archive with the others, so also the first one of a
+        // growing cluster does: they could not start otherwise (#4337).
+        let alone = crate::layout_group::resolve_from_env()
+            .is_ok_and(|r| r.topology.is_single_node());
+        hold_archive(&dir, alone, &copy_dirs(journal, db));
     }
     for dir in copy_dirs(journal, db) {
         let checked = basecopy::check_store_paths(&dir, journal, db, layout)

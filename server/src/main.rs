@@ -101,6 +101,7 @@ mod falcon;
 mod falcon_rest_field_guard;
 #[cfg(test)]
 mod free_text_input_tests;
+mod grow;
 mod mark_origin;
 mod mcp;
 mod node_identity;
@@ -4489,6 +4490,11 @@ impl ServerImpl {
         // replication needs; the stage timings attribute deadline misses.
         // #4706 review: a large payload takes its slot before it queues there,
         // and keeps it until the core has answered.
+        if let Some(group) = self.layout_group.get()
+            && !group.admits_partitions()
+        {
+            return Err((503, "this member is not in the cluster layout yet".into()));
+        }
         let part = self.raft.get(partition).ok_or_else(|| {
             (
                 404u16,
@@ -38676,6 +38682,8 @@ async fn main() {
         let mode = replication_mode_from_env();
         layout_start = layout_group::check_data_dirs(root, &data_dirs, &cluster, mode)
             .unwrap_or_else(|e| refuse_to_start(&e));
+        grow::convert_single_node(root, db_path.as_deref(), &cluster)
+            .unwrap_or_else(|e| refuse_to_start(&e));
     }
     let topology = cluster.topology;
     // Not before those checks: they refuse a node whose documents are gone.
@@ -42044,7 +42052,9 @@ fn bootstrap_learners(topology: &cluster::Topology, p: u64, leader_durable: bool
     if leader_durable {
         out.extend(topology.replicas_of(p));
     }
-    out.extend(topology.learners_of(p));
+    // Not every learner of the placement: a member that is about to vote is
+    // added by the layout change alone (#4337).
+    out.extend(topology.observers.iter().copied());
     out.retain(|&n| n != topology.node_id);
     out
 }
