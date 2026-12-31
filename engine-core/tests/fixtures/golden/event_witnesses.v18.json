@@ -26,6 +26,7 @@
   },
   {
     "RaftEntryApplied": {
+      "at_ms": 1700000000000,
       "index": 41,
       "raft_state": "{\"opaque\":true}",
       "start_dispatch_rr": 7

@@ -61,7 +61,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use nano_server_storage::digest::{ChainDigest, EntryDigest, entry_digest_of};
+use nano_server_storage::digest::{ChainDigest, EntryDigest, entry_digest_of, journaled_index};
 use nano_server_storage::durable_fs::{FileIdentity, ensure_path_names_handle};
 use nanobpmn_engine_core::{Command, Event};
 use openraft::error::{ClientWriteError, RaftError};

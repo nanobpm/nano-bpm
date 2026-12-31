@@ -974,7 +974,7 @@ impl ProjectionSink for RemoteSink {
         self.index.outcome_published();
     }
 
-    fn reseed_from_adopted_state(&self, state: &State) -> anyhow::Result<i64> {
+    fn reseed_from_adopted_state(&self, state: &State, _skipped: bool) -> anyhow::Result<i64> {
         // Only the in-flight index: the local shard holds no projection.
         Ok(self.index.adopt(state))
     }
@@ -1097,8 +1097,9 @@ impl ProjectionSink for TeeSink {
     fn reseed_from_adopted_state(
         &self,
         state: &nanobpmn_engine_core::State,
+        skipped: bool,
     ) -> anyhow::Result<i64> {
-        self.local.reseed_from_adopted_state(state)
+        self.local.reseed_from_adopted_state(state, skipped)
     }
 
     fn exporting_state(
@@ -2516,9 +2517,9 @@ mod tests {
             (5, Completed),
             (6, Terminated),
         ]);
-        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), 3);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 3);
         assert_eq!(sink.active_count(), 4);
-        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), 0);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 0);
         // A create replicated again after the adoption is not counted twice.
         let again = sink.export_at(None, &[&created(2)]).unwrap();
         assert_eq!(again.inflight_delta, 0);
@@ -2538,7 +2539,7 @@ mod tests {
             (1, ProcessInstanceState::Active),
             (2, ProcessInstanceState::Completed),
         ]);
-        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), -1);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), -1);
         assert_eq!(sink.active_count(), 2, "key 3 is left to the sweep");
         let live: BTreeSet<Key> = [1].into_iter().collect();
         assert_eq!(
@@ -2557,7 +2558,7 @@ mod tests {
         let sink = sink_with(&[]);
         let index = sink.index_handle();
         let state = adopted(&[(1, ProcessInstanceState::Active)]);
-        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), 1);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 1);
         assert!(index.candidates().is_empty());
         sink.outcome_published();
         assert_eq!(index.candidates(), vec![1]);
@@ -2575,7 +2576,7 @@ mod tests {
             1
         );
         let state = adopted(&[(1, ProcessInstanceState::Active)]);
-        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), 1);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 1);
         assert_eq!(index.retired_count(), 0);
         let done = sink.export_at(None, &[&completed(1)]).unwrap();
         assert_eq!((done.inflight_delta, done.terminal_keys), (-1, vec![1]));
