@@ -647,7 +647,19 @@ async fn a_joint_voters_core_recovers_on_its_durable_log(mode: ReplicationMode) 
     let new = voter.raft_registry().get(0).expect("member");
     assert!(!Arc::ptr_eq(&old, &new), "a new core");
     assert!(new.has_durable_log(), "on the log voter 0 confirmed");
-    assert_eq!(voters_of(voter, 0), vec![0, u64::from(OBSERVER)]);
+    // Asked of the core, which answers once it has started: its metrics name no
+    // voter until it first publishes them.
+    let voters = new
+        .raft
+        .with_raft_state(|s| {
+            s.membership_state
+                .effective()
+                .voter_ids()
+                .collect::<Vec<u64>>()
+        })
+        .await;
+    let joint = vec![0, u64::from(OBSERVER)];
+    assert_eq!(voters.expect("the core runs"), joint);
     assert!(new.proposals_held(), "held until the vote moves");
     assert!(voter.is_adopted_receiver(0), "still follows the observer");
     t.stop().await;

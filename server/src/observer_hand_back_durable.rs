@@ -23,10 +23,13 @@ use nano_falcon_protocol::cluster_join::FEATURE_DURABLE_HAND_BACK;
 
 use crate::{
     CatchupStep, DeepthiHandle, HANDOFF_LAG_POLL, HANDOFF_LAG_THRESHOLD, ReplicationMode,
-    ServerImpl, adopted_lineage_guard::RecordState, evaluate_catchup, handoff_catchup_max_from_env,
-    handoff_catchup_stall_from_env, lineage_gate::PeerLineage,
-    promoted_lineage_server::voting_role_evidence, raft::RaftPartition, refuse_to_start,
-    restart_safe_formed_epoch,
+    ServerImpl,
+    adopted_lineage_guard::RecordState,
+    evaluate_catchup, handoff_catchup_max_from_env, handoff_catchup_stall_from_env,
+    lineage_gate::{History, PeerLineage},
+    promoted_lineage_server::voting_role_evidence,
+    raft::RaftPartition,
+    refuse_to_start, restart_safe_formed_epoch,
 };
 
 /// The voters of `part`'s latest logged membership, both halves of a joint one.
@@ -58,27 +61,63 @@ pub(crate) fn must_finish_commit(
     promoted && !votes && committed_votes != Some(false) && !has_leader
 }
 
-/// Whether boot resumes the durable receiver of an observer's hand-back that
-/// has not moved the vote, whatever the self-promotion gate says (#4684). Pure.
+/// What a restarted node does with the durable copy it received from an
+/// observer whose hand-back has not moved the vote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObserverCopy {
+    /// Resume it as the receiver, whatever the self-promotion gate says.
+    Resume,
+    /// Keep it held: a peer that does not lead has more of the lineage.
+    Hold,
+    /// Not such a copy, or a peer leads its lineage or a later one: the gate
+    /// decides.
+    Gate,
+}
+
+/// Decides [`ObserverCopy`] for the copy `local` (#4684). Pure.
 ///
 /// The observer that sent the copy is no replica, so the gate never asks it and
 /// would wait for voters that may be down for good. The receiver cannot lead
-/// alone: only the observer's vote makes it a voter. `peer` is the one the gate
-/// yields to, if any. Only a peer of a lineage before `incumbent_epoch`, the one
-/// the observer leads, is ignored. A longer copy of that same lineage still wins
-/// (#4773): the observer may be lost, and this copy may be partial. The operator
-/// then hands back to that peer.
-pub(crate) fn resumes_observer_copy(
+/// alone: only the observer's vote makes it a voter. A lineage before
+/// `incumbent_epoch`, the one the observer leads, is ignored. A longer copy of
+/// that same lineage still wins (#4773): the observer may be lost, and this copy
+/// may be partial. The operator then hands back to that peer.
+///
+/// `peers` are all the answers, not the gate's verdict: the gate stops at a peer
+/// that is starting or leads, and then never names a longer copy. `peers_first`
+/// of them win a tie, as in [`crate::lineage_gate::decide`].
+pub(crate) fn decide_observer_copy(
     from_observer: bool,
     vote_moved: bool,
     incumbent_epoch: u64,
-    peer: Option<PeerLineage>,
-) -> bool {
-    let theirs = match peer {
-        Some(PeerLineage::Leads(h) | PeerLineage::Holds(h) | PeerLineage::HoldsPart(h)) => h.epoch,
-        Some(PeerLineage::Unknown | PeerLineage::Pending | PeerLineage::Empty) | None => 0,
-    };
-    from_observer && !vote_moved && theirs < incumbent_epoch
+    local: History,
+    peers: &[PeerLineage],
+    peers_first: usize,
+) -> ObserverCopy {
+    if !from_observer || vote_moved {
+        return ObserverCopy::Gate;
+    }
+    let mut longer = false;
+    // The one the gate would follow.
+    let mut leader: Option<History> = None;
+    for (i, peer) in peers.iter().enumerate() {
+        match *peer {
+            PeerLineage::Leads(theirs) => {
+                leader = leader.or(Some(theirs));
+            }
+            PeerLineage::Holds(theirs) | PeerLineage::HoldsPart(theirs) => {
+                longer |= theirs.epoch >= incumbent_epoch
+                    && theirs.entries > 0
+                    && (theirs > local || (theirs == local && i < peers_first));
+            }
+            PeerLineage::Unknown | PeerLineage::Pending | PeerLineage::Empty => {}
+        }
+    }
+    match leader {
+        Some(theirs) if theirs.epoch >= incumbent_epoch => ObserverCopy::Gate,
+        _ if longer => ObserverCopy::Hold,
+        _ => ObserverCopy::Resume,
+    }
 }
 
 impl ServerImpl {
@@ -481,7 +520,6 @@ impl ServerImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lineage_gate::History;
 
     #[test]
     fn only_a_moved_vote_is_resumed() {
@@ -494,36 +532,72 @@ mod tests {
         assert!(!resumes_handed_back(0, &[0], &[0]));
     }
 
-    /// Red before the fix: the gate held the copy for as long as the other
-    /// voters were down, though the observer it came from was up.
+    /// Every set of three answers, in every order. Red before the fix: the gate
+    /// held the copy for as long as the other voters were down, though the
+    /// observer it came from was up; and a peer that was starting or led the
+    /// superseded lineage hid a longer copy, so this one was resumed.
     #[test]
-    fn an_observers_copy_resumes_without_the_other_voters() {
-        let at = |epoch| History {
+    fn an_observers_copy_yields_only_to_a_longer_one_whatever_else_is_answered() {
+        const INCUMBENT: u64 = 7;
+        let at = |epoch, entries| History {
             epoch,
             term: 1,
-            entries: 9,
+            entries,
         };
-        for peer in [
-            None,
-            Some(PeerLineage::Unknown),
-            Some(PeerLineage::Pending),
-            // A voter of the lineage the promotion superseded.
-            Some(PeerLineage::Leads(at(6))),
-            Some(PeerLineage::Holds(at(6))),
-        ] {
-            assert!(resumes_observer_copy(true, false, 7, peer), "{peer:?}");
+        let local = at(INCUMBENT, 9);
+        // Nothing to yield to: silent, starting, empty, or a voter of the
+        // lineage the promotion superseded, or a shorter copy.
+        let harmless = [
+            PeerLineage::Unknown,
+            PeerLineage::Pending,
+            PeerLineage::Empty,
+            PeerLineage::Leads(at(6, 90)),
+            PeerLineage::Holds(at(6, 90)),
+            PeerLineage::HoldsPart(at(INCUMBENT, 8)),
+        ];
+        let longer = [
+            PeerLineage::Holds(at(INCUMBENT, 10)),
+            PeerLineage::HoldsPart(at(INCUMBENT, 10)),
+            PeerLineage::Holds(at(8, 1)),
+        ];
+        let leads = [
+            PeerLineage::Leads(at(INCUMBENT, 1)),
+            PeerLineage::Leads(at(8, 1)),
+        ];
+        let decide = |peers: &[PeerLineage]| {
             // Another voter's hand-off, and a vote that moved, take the gate.
-            assert!(!resumes_observer_copy(false, false, 7, peer), "{peer:?}");
-            assert!(!resumes_observer_copy(true, true, 7, peer), "{peer:?}");
+            for (from_observer, moved) in [(false, false), (true, true), (false, true)] {
+                let other = decide_observer_copy(from_observer, moved, INCUMBENT, local, peers, 0);
+                assert_eq!(other, ObserverCopy::Gate, "{peers:?}");
+            }
+            decide_observer_copy(true, false, INCUMBENT, local, peers, 0)
+        };
+        assert_eq!(decide(&[]), ObserverCopy::Resume);
+        for a in harmless {
+            for b in harmless {
+                assert_eq!(decide(&[a, b]), ObserverCopy::Resume, "{a:?} {b:?}");
+                for (peers, expected) in longer
+                    .map(|l| (l, ObserverCopy::Hold))
+                    .into_iter()
+                    // A leader goes first only: the gate follows the first one.
+                    .chain(leads.map(|l| (l, ObserverCopy::Gate)))
+                {
+                    let first = [peers, a, b];
+                    assert_eq!(decide(&first), expected, "{first:?}");
+                    if matches!(peers, PeerLineage::Leads(_)) {
+                        continue;
+                    }
+                    for order in [[a, peers, b], [a, b, peers]] {
+                        assert_eq!(decide(&order), expected, "{order:?}");
+                    }
+                }
+            }
         }
-        // A longer copy of the observer's own lineage, or a later lineage.
-        for peer in [
-            PeerLineage::Holds(at(7)),
-            PeerLineage::HoldsPart(at(7)),
-            PeerLineage::Leads(at(8)),
-            PeerLineage::Holds(at(8)),
-        ] {
-            assert!(!resumes_observer_copy(true, false, 7, Some(peer)));
+        // A tie goes to the first in line, as in the gate.
+        let tie = [PeerLineage::Unknown, PeerLineage::Holds(local)];
+        for (first, expected) in [(1, ObserverCopy::Resume), (2, ObserverCopy::Hold)] {
+            let decided = decide_observer_copy(true, false, INCUMBENT, local, &tie, first);
+            assert_eq!(decided, expected);
         }
     }
 

@@ -436,8 +436,9 @@ a crash, the operator repeats the command, which resumes. Automatic paths still 
 vote off a promoted observer.
 
 A voter that restarts before the vote moved resumes its copy although the other voters are down.
-It stays held back while another voter holds a longer copy of the same lineage, because the
-observer may be lost; the operator then hands back to that voter.
+It stays held back while another voter reports a longer copy of the same lineage, because the
+observer may be lost; the operator then hands back to that voter. What the remaining voters say
+does not change that: one may still be starting, or lead the superseded lineage.
 
 - **Test.** `clustered_startup_tests::observer_rf3::durable_hand_back`, in both replication modes:
   restarts of both nodes after the hand-back, a crash at each row of the table, and a marker

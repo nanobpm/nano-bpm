@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::deepthi::DeepthiHandle;
 use crate::lineage_gate::{History, LineageVerdict, PeerLineage, decide};
+use crate::observer_hand_back_durable::{ObserverCopy, decide_observer_copy};
 use crate::raft::{HeldPartition, PartialCopy, RaftPartition};
 use crate::self_promotion::{self, LocalKind, LocalLineage};
 use crate::{P0Hosting, RebuildEngineMode, ReplicationMode, ServerImpl};
@@ -619,18 +620,16 @@ impl ServerImpl {
         (order, rank)
     }
 
-    /// Runs the gate for `p`: the verdict, and the reason not to lead.
-    fn lineage_verdict(
+    /// What each of `nodes` says about `p`, in their order.
+    fn lineage_answers(
         &self,
         p: u64,
-        copy: LocalCopy,
+        nodes: &[u32],
         view: &LineageView,
         reclaim_from_leader: bool,
-    ) -> (LineageVerdict, Option<PeerLineage>, String) {
-        let local = copy.history;
-        let (nodes, rank) = self.lineage_peers(p);
+    ) -> Vec<PeerLineage> {
         let register = self.promotion_register(p);
-        let peers: Vec<PeerLineage> = nodes
+        nodes
             .iter()
             .map(|&n| match view.of(n, p) {
                 // A peer that predates the report announced that it leads.
@@ -646,7 +645,20 @@ impl ServerImpl {
                 PeerLineage::Leads(h) if reclaim_from_leader => PeerLineage::Holds(h),
                 other => other,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Runs the gate for `p`: the verdict, and the reason not to lead.
+    fn lineage_verdict(
+        &self,
+        p: u64,
+        copy: LocalCopy,
+        view: &LineageView,
+        reclaim_from_leader: bool,
+    ) -> (LineageVerdict, Option<PeerLineage>, String) {
+        let local = copy.history;
+        let (nodes, rank) = self.lineage_peers(p);
+        let peers = self.lineage_answers(p, &nodes, view, reclaim_from_leader);
         let mut verdict = decide(local, copy.partial.is_none(), &peers, rank);
         // Nobody holds anything: the owner, which answers, forms the partition.
         if verdict == LineageVerdict::Lead
@@ -1037,14 +1049,25 @@ impl ServerImpl {
                             == Some(entry.leader)
                 }
                 _ => false,
-            } || crate::observer_hand_back_durable::resumes_observer_copy(
+            };
+            let (nodes, rank) = self.lineage_peers(p);
+            let observers = decide_observer_copy(
                 self.is_observer_node(entry.leader),
                 local.history.epoch >= entry.offered_handoff_epoch(),
                 entry.incumbent_epoch(),
-                peer,
+                local.history,
+                &self.lineage_answers(p, &nodes, view, false),
+                rank,
             );
-            if resumes {
+            if resumes || observers == ObserverCopy::Resume {
                 self.resume_reserved_handoff(p, entry, local).await;
+                return Some(verdict);
+            }
+            if observers == ObserverCopy::Hold {
+                let reason = "another voter holds a longer copy of the lineage an observer was \
+                              handing back; hand it back to that voter"
+                    .to_string();
+                self.hold_lineage(p, reason);
                 return Some(verdict);
             }
         }
