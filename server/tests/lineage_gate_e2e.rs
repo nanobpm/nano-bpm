@@ -371,6 +371,11 @@ fn entries(c: &Cluster, id: usize) -> Option<u64> {
     u64::try_from(last + 1).ok()
 }
 
+/// The entries member `id` has applied: all of them are committed.
+fn applied_entries(c: &Cluster, id: usize) -> Option<u64> {
+    u64::try_from(raft_view(c.port(id))?.applied + 1).ok()
+}
+
 /// Whether member `id` knows that it holds the owner's lineage of [`P`]. Its log
 /// may not say: it logs that it rejoined only on an announcement, and the leader
 /// sends that only to a member it finds unmatched or out of reach.
@@ -396,9 +401,9 @@ fn leader_lost_during_the_first_copy() -> CutOff {
     let kept = keys.len();
     ack_creates_on_p(&c, OWNER, "in no part", &mut keys);
     wait_caught_up(&c, OWNER, "before the restarts");
-    // The leader may add entries of its own at any time, so what it announces
-    // to the restarted node lies between these two.
-    let before = entries(&c, OWNER).expect("the leader's log");
+    // What it announces to the restarted node is its commit position, which lies
+    // between what it has applied now and the end of its log later.
+    let before = applied_entries(&c, OWNER).expect("the leader's log");
     assert!(shorter < longer && longer < before);
 
     for (id, part) in [(SHORTER, shorter), (LONGER, longer)] {
@@ -469,9 +474,8 @@ fn holds(held: &HeldWork, keys: &[u64], lost: &[u64]) -> bool {
 /// nobody knows its key, and there may be more of those than a sample lists.
 #[test]
 fn an_answer_that_does_not_account_for_an_instance_proves_nothing() {
-    let body = "node=0 now=1 partitions=3\n\
-        partition=0 owned=true led=true\n  instances={} jobs={}\n    absent=1\n\
-        partition=1 owned=true led=true\n  instances={\"Active\": 30} jobs={\"Created\": 30}\n    \
+    let body = "partition=0 node=0\n    absent=1\n\
+        partition=1 node=0\n    \
         inst=1 state=Active elems=[\"work\"] incidents=0 \
         jobs=[\"Created(act=0 dl=None due=none worker=None)\"]\n    \
         inst=2 state=Active elems=[] incidents=0 jobs=[]\n    \

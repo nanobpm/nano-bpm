@@ -322,15 +322,20 @@ pub fn assert_none_leads_for(c: &Cluster, ids: &[usize], p: u64, limit: Duration
 
 /// What member `id`'s own engine of partition `p` holds of the instances `keys`:
 /// the state of the instance, then those of its jobs, or `None` when it is not
-/// there (`/debug/instances`, which changes nothing). No answer, or one that
+/// there (`/debug/instances/{keys}`, which changes nothing). No answer, or one that
 /// does not account for every key (one is spilled to disk), is `None` as a whole.
 pub fn held_work(c: &Cluster, id: usize, p: u64, keys: &[u64]) -> Option<HeldWork> {
-    let named: Vec<String> = keys.iter().map(u64::to_string).collect();
-    let path = format!("/debug/instances?keys={}", named.join(","));
-    let (200, body) = request(c.port(id), "GET", &path, None)? else {
-        return None;
-    };
-    held_in(&body, p, keys)
+    let mut held = HeldWork::new();
+    // The route takes at most 20 keys.
+    for some in keys.chunks(20) {
+        let named: Vec<String> = some.iter().map(u64::to_string).collect();
+        let path = format!("/debug/instances/{}", named.join(","));
+        let (200, body) = request(c.port(id), "GET", &path, None)? else {
+            return None;
+        };
+        held.extend(held_in(&body, p, some)?);
+    }
+    Some(held)
 }
 
 pub type HeldWork = BTreeMap<u64, Option<Vec<String>>>;

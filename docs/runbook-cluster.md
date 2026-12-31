@@ -754,10 +754,10 @@ upgrade, a node still on an older release can take over with an incomplete copy,
 the nodes catch up before you stop the next one.
 
 **These options give up whatever only the missing node held.** If that node returns
-with its disk after a node led **from nothing**, it follows, and its own copy is kept as
-described below. If a node led **from part of a first copy**, the returning node's copy
-is replaced and **not** kept ([#5111](https://github.com/nanobpm/nano-bpm/issues/5111)): save
-its data directory before you start it.
+with its disk, it follows, and its own copy can be replaced and **not** kept, whether a
+node led from nothing or from part of a first copy
+([#5111](https://github.com/nanobpm/nano-bpm/issues/5111)). Save its data directory before
+you start it.
 
 - **Bring a missing node back at its old address.** To move it, wait until all are
   caught up and use the full stop.

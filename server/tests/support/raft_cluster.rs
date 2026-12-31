@@ -26,6 +26,9 @@ use crate::common::server_command;
 use crate::ports::reserve_node_ports;
 use crate::server_guard::{self, ServerGuard};
 
+/// How many instances one `/debug/instances/{keys}` request may name.
+const NAMED_AT_ONCE: usize = 20;
+
 pub struct Member {
     pub port: u16,
     pub data: PathBuf,
@@ -343,17 +346,20 @@ impl Cluster {
     /// whichever member owns or leads the partition. A read over the API does not
     /// show this: a member forwards it to the owner.
     pub fn held_instances(&self, id: usize, keys: &[u64]) -> Option<Vec<u64>> {
-        let named: Vec<String> = keys.iter().map(u64::to_string).collect();
-        let path = format!("/debug/instances?keys={}", named.join(","));
-        let (200, body) = request(self.port(id), "GET", &path, None)? else {
-            return None;
-        };
-        let held = body.lines().filter_map(|l| {
-            let (key, rest) = l.trim().strip_prefix("inst=")?.split_once(' ')?;
-            rest.starts_with("state=Active ").then_some(())?;
-            key.parse().ok()
-        });
-        Some(held.collect())
+        let mut held = Vec::new();
+        for some in keys.chunks(NAMED_AT_ONCE) {
+            let named: Vec<String> = some.iter().map(u64::to_string).collect();
+            let path = format!("/debug/instances/{}", named.join(","));
+            let (200, body) = request(self.port(id), "GET", &path, None)? else {
+                return None;
+            };
+            held.extend(body.lines().filter_map(|l| {
+                let (key, rest) = l.trim().strip_prefix("inst=")?.split_once(' ')?;
+                rest.starts_with("state=Active ").then_some(())?;
+                key.parse::<u64>().ok()
+            }));
+        }
+        Some(held)
     }
 
     /// Deploys `bpmn` (named `name`) through `via` (multipart), retrying until

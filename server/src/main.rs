@@ -35822,7 +35822,7 @@ fn peers_debug_body(server: &ServerImpl) -> Response {
 /// each member spills on its own memory pressure, so resident-only counts would
 /// make replicas that agree look divergent. Every other figure, and the sample,
 /// covers resident state only; `cold_instances` says how many are not in it.
-fn instances_debug_summary(journal: &Journal, now: u64, named: &[Key]) -> String {
+fn instances_debug_summary(journal: &Journal, now: u64) -> String {
     use std::collections::BTreeMap;
 
     let s = journal.engine().state();
@@ -35853,7 +35853,7 @@ fn instances_debug_summary(journal: &Journal, now: u64, named: &[Key]) -> String
             active_no_job += 1;
         }
     }
-    let sample = instances_debug::listed(journal, now, named);
+    let sample = instances_debug::sample(journal, now);
     let mut job_states: BTreeMap<&'static str, usize> = BTreeMap::new();
     for state in journal.held_job_states() {
         let label = match state {
@@ -35899,15 +35899,14 @@ fn instances_debug_summary(journal: &Journal, now: u64, named: &[Key]) -> String
 /// hosts (owned or replica). Characterizes "wedged" instances that remain
 /// `Active` after load drains: for each partition it reports state histograms
 /// (instances, jobs), the activated/activatable index sizes, active incidents,
-/// and a sample of `Active` instances (or, with `?keys=`, the `named` ones) with
-/// their parked element ids and each owning job's state / activation /
-/// lease-due flag, plus the pending fan-out
+/// and a sample of `Active` instances with their parked element ids and each
+/// owning job's state / activation / lease-due flag, plus the pending fan-out
 /// continuations and how far the read model projected the journal. Read-only.
 #[allow(
     clippy::expect_used,
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
 )]
-async fn instances_debug_body(server: &ServerImpl, named: &[Key]) -> Response {
+async fn instances_debug_body(server: &ServerImpl) -> Response {
     use std::fmt::Write as _;
 
     let now = now_millis();
@@ -35929,14 +35928,13 @@ async fn instances_debug_body(server: &ServerImpl, named: &[Key]) -> Response {
         let Some(handle) = server.engine_handle_for(p) else {
             continue;
         };
-        let named = named.to_vec();
         let (summary, journaled) = handle
             .with(move |journal| {
                 let journaled = journal.seg_shared().and_then(|shared| {
                     let total = shared.per_partition_total.get(p as usize)?;
                     Some(total.load(Ordering::Acquire))
                 });
-                (instances_debug_summary(journal, now, &named), journaled)
+                (instances_debug_summary(journal, now), journaled)
             })
             .await;
         let _ = writeln!(body, "partition={p} owned={owned} led={led}\n{summary}");
@@ -39803,6 +39801,7 @@ async fn main() {
     // job state breakdown per led partition — used to characterize wedged
     // instances that never reach a terminal state after load drains).
     let dbg_server = server.clone();
+    let named_dbg = server.clone();
     // Captured for the Prometheus `/metrics` route (gated on obs_config.metrics),
     // computed on scrape from live engine + Raft state.
     let metrics_server = server.clone();
@@ -39948,21 +39947,16 @@ async fn main() {
     )
     .route(
         "/debug/instances",
-        axum::routing::get(
-            move |axum::extract::Query(q): axum::extract::Query<
-                std::collections::HashMap<String, String>,
-            >| {
-                let srv = dbg_server.clone();
-                async move {
-                    match instances_debug::named_keys(q.get("keys").map(String::as_str)) {
-                        Some(named) => instances_debug_body(&srv, &named).await,
-                        None => {
-                            axum::response::IntoResponse::into_response(StatusCode::BAD_REQUEST)
-                        }
-                    }
-                }
-            },
-        ),
+        axum::routing::get(move || {
+            let srv = dbg_server.clone();
+            async move { instances_debug_body(&srv).await }
+        }),
+    )
+    .route(
+        "/debug/instances/{keys}",
+        axum::routing::get(move |keys: axum::extract::Path<String>| {
+            instances_debug::named_route(named_dbg.clone(), keys)
+        }),
     )
     .route(
         "/debug/peers",

@@ -9219,6 +9219,12 @@ fn copied_entries(c: &Cluster, id: usize) -> Option<u64> {
     u64::try_from(last + 1).ok()
 }
 
+/// Entries of [`COPIED`] that member `id` has applied: all of them are committed.
+fn applied_entries(c: &Cluster, id: usize) -> Option<u64> {
+    let applied: i64 = handed_off_row(c, id, "applied")?.parse().ok()?;
+    u64::try_from(applied + 1).ok()
+}
+
 /// The file with the limits of member `id`'s debug hook.
 fn copy_limits(c: &Cluster, id: usize) -> PathBuf {
     c.root.join(format!("node{id}-copy-limits"))
@@ -9294,8 +9300,8 @@ fn assert_waits_for_the_owner(
     all: u64,
     old_peer_said: &str,
 ) {
-    // The leader may add entries of its own at any time, so what it announced
-    // to the restarted node lies between `all` and this.
+    // What it announced to the restarted node is its commit position, which lies
+    // between `all`, applied before the restart, and the end of its log now.
     let at_most = copied_entries(c, COPIED).expect("the leader's log");
     for id in also.into_iter().chain([COPIED]) {
         c.kill(id);
@@ -9358,7 +9364,7 @@ fn a_follower_completes_its_first_copy_from_an_older_leader_before_it_leads() {
     let part = copied_entries(&c, COPIED).unwrap();
     keys.extend(create_on_every_partition(&c, COPIED, "demo"));
     await_caught_up(&c, "before the restart");
-    let all = copied_entries(&c, COPIED).unwrap();
+    let all = applied_entries(&c, COPIED).unwrap();
     assert!(part < all);
 
     restart_with_part(&mut c, part);
@@ -9412,7 +9418,7 @@ fn an_older_peer_does_not_vouch_for_its_copy() {
     keys.extend(create_on_every_partition(&c, COPIED, "demo"));
     let part = copied_entries(&c, COPIED).unwrap();
     keys.extend(create_on_every_partition(&c, COPIED, "demo"));
-    let all = copied_entries(&c, COPIED).unwrap();
+    let all = applied_entries(&c, COPIED).unwrap();
     assert!(shorter < part && part < all);
 
     restart_with_part(&mut c, part);

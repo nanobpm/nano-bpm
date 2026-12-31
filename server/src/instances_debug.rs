@@ -1,44 +1,77 @@
-//! The instances that `GET /debug/instances` lists: a sample of the active
-//! ones, or with `?keys=<key>,<key>` exactly those, so that a reader can tell
-//! an instance that is gone from one the sample leaves out.
+//! The instances that the debug routes list. `GET /debug/instances` has a sample
+//! of the active ones. `GET /debug/instances/{keys}` has exactly the named ones,
+//! so that a reader can tell an instance that is gone from one the sample leaves
+//! out. It is a route of its own because it reaches any instance: the security
+//! mapping, which sees only the path, asks for `SYSTEM:ADMIN` there.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use axum::extract::Path;
+use axum::response::{IntoResponse, Response};
+use http::StatusCode;
 use nano_server_storage::journal::Journal;
 use nanobpmn_engine_core::{Key, ProcessInstance, ProcessInstanceState};
 
-/// How many instances are listed when none is named.
-const SAMPLE: usize = 20;
+/// How many instances one answer lists at most.
+const LISTED: usize = 20;
 
-/// The keys that `?keys=` names. `None`: one of them is not a key.
-pub(crate) fn named_keys(keys: Option<&str>) -> Option<Vec<Key>> {
-    keys.unwrap_or_default()
+/// The keys that `<key>,<key>` names, each once. `None`: one of them is not a
+/// key, or there are more than [`LISTED`].
+fn named_keys(keys: &str) -> Option<BTreeSet<Key>> {
+    let named: BTreeSet<Key> = keys
         .split(',')
-        .filter(|k| !k.is_empty())
         .map(|k| k.parse().ok())
-        .collect()
+        .collect::<Option<_>>()?;
+    (named.len() <= LISTED).then_some(named)
 }
 
-/// One line per instance: those `named`, whatever their state, or else the
-/// first active ones. A named instance that is not in memory is a `cold=<key>`
-/// (spilled to disk) or an `absent=<key>` line.
-pub(crate) fn listed(journal: &Journal, now: u64, named: &[Key]) -> String {
-    let state = journal.engine().state();
-    let mut out = String::new();
-    if named.is_empty() {
-        let active = |i: &&ProcessInstance| matches!(i.state, ProcessInstanceState::Active);
-        for inst in state.instances.values().filter(active).take(SAMPLE) {
-            line(&mut out, journal, now, inst);
-        }
-        return out;
+/// `GET /debug/instances/{keys}`: the [`named()`] instances in each partition this
+/// node hosts. Read-only.
+pub(crate) async fn named_route(server: crate::ServerImpl, Path(keys): Path<String>) -> Response {
+    let Some(keys) = named_keys(&keys) else {
+        let why = format!("expected at most {LISTED} instance keys, separated by commas\n");
+        return (StatusCode::BAD_REQUEST, why).into_response();
+    };
+    let now = crate::now_millis();
+    let node = server.engine.topology().node_id;
+    let mut body = String::new();
+    for p in 0..server.engine.topology().num_partitions {
+        let Some(handle) = server.engine_handle_for(p) else {
+            continue;
+        };
+        let keys = keys.clone();
+        let lines = handle.with(move |journal| named(journal, now, &keys)).await;
+        let _ = write!(body, "partition={p} node={node}\n{lines}");
     }
-    let mut held = std::collections::BTreeSet::new();
-    journal.collect_resident_instance_keys(&mut held);
-    for key in named {
-        match state.instances.get(key) {
+    body.into_response()
+}
+
+/// One line for each of the first active instances.
+pub(crate) fn sample(journal: &Journal, now: u64) -> String {
+    let mut out = String::new();
+    let active = |i: &&ProcessInstance| matches!(i.state, ProcessInstanceState::Active);
+    let instances = journal.engine().state().instances.values();
+    for inst in instances.filter(active).take(LISTED) {
+        line(&mut out, journal, now, inst);
+    }
+    out
+}
+
+/// One line per instance of `keys`, whatever its state. One that is not in memory
+/// is a `cold=<key>` (spilled to disk) or an `absent=<key>` line. Only looks the
+/// keys up: it runs on the engine thread.
+fn named(journal: &Journal, now: u64, keys: &BTreeSet<Key>) -> String {
+    let mut out = String::new();
+    for key in keys {
+        match journal.engine().state().instances.get(key) {
             Some(inst) => line(&mut out, journal, now, inst),
             None => {
-                let how = if held.contains(key) { "cold" } else { "absent" };
+                let how = if journal.is_cold(*key) {
+                    "cold"
+                } else {
+                    "absent"
+                };
                 let _ = writeln!(out, "    {how}={key}");
             }
         }
@@ -91,15 +124,15 @@ mod tests {
     #[test]
     fn a_named_instance_is_listed_past_the_end_of_the_sample() {
         let mut j = Journal::in_memory_partition(0);
-        let keys: Vec<Key> = (0..=SAMPLE).map(|_| deploy_and_create(&mut j)).collect();
-        let last = keys[SAMPLE];
+        let keys: Vec<Key> = (0..=LISTED).map(|_| deploy_and_create(&mut j)).collect();
+        let last = keys[LISTED];
         let gone = last + 1_000_000;
 
-        let sample = listed(&j, 0, &[]);
-        assert_eq!(sample.lines().count(), SAMPLE);
+        let sample = sample(&j, 0);
+        assert_eq!(sample.lines().count(), LISTED);
         assert!(!sample.contains(&format!("inst={last} ")), "{sample}");
 
-        let named = listed(&j, 0, &[last, gone]);
+        let named = named(&j, 0, &BTreeSet::from([last, gone]));
         let lines: Vec<&str> = named.lines().collect();
         assert_eq!(lines.len(), 2, "{named}");
         let held = format!("    inst={last} state=Active ");
@@ -115,13 +148,28 @@ mod tests {
         j.set_cold_spill(Arc::new(store), 1, 0);
         let key = deploy_and_create(&mut j);
         assert_eq!(j.force_cold_spill_all(), 1);
-        assert_eq!(listed(&j, 0, &[key]), format!("    cold={key}\n"));
+        assert_eq!(
+            named(&j, 0, &BTreeSet::from([key])),
+            format!("    cold={key}\n")
+        );
     }
 
     #[test]
-    fn only_a_list_of_keys_names_instances() {
-        assert_eq!(named_keys(None), Some(Vec::new()));
-        assert_eq!(named_keys(Some("7,8")), Some(vec![7, 8]));
-        assert_eq!(named_keys(Some("7,x")), None);
+    fn only_a_short_list_of_keys_names_instances() {
+        assert_eq!(named_keys("7,8"), Some(BTreeSet::from([7, 8])));
+        for not_keys in ["", "7,x", "7,", "-1"] {
+            assert_eq!(named_keys(not_keys), None, "{not_keys:?}");
+        }
+        let list = |n: usize| (1..=n).map(|k| k.to_string()).collect::<Vec<_>>().join(",");
+        assert_eq!(named_keys(&list(LISTED)).map(|k| k.len()), Some(LISTED));
+        assert_eq!(named_keys(&list(LISTED + 1)), None);
+    }
+
+    #[test]
+    fn a_key_named_again_is_listed_once() {
+        let mut j = Journal::in_memory_partition(0);
+        let key = deploy_and_create(&mut j);
+        let keys = named_keys(&vec![key.to_string(); LISTED + 1].join(",")).expect("one key");
+        assert_eq!(named(&j, 0, &keys).lines().count(), 1);
     }
 }
