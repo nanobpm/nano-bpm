@@ -23,7 +23,7 @@ mod mixed_version_active_read_rf3;
 mod observer_rf3;
 mod received_progress_rf3;
 mod resource_deletion_fence_rf3;
-mod rf3_harness;
+pub(super) mod rf3_harness;
 mod signal_broadcast_rf3;
 mod staged_install_rf3;
 mod start_dispatch_rf3;
@@ -19235,7 +19235,7 @@ async fn boot_rf3_intake_cluster_cfg2(
 /// `activation` pins the activation-replication policy on every node (the
 /// env reader can't be used under parallel tests), and `extra` deploys
 /// additional processes alongside `intake`/`auto`.
-async fn boot_rf3_intake_cluster_with(
+pub(super) async fn boot_rf3_intake_cluster_with(
     digest: bool,
     leader_durable: bool,
     activation: Option<ActivationPolicy>,

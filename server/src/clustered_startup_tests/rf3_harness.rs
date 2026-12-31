@@ -20,7 +20,7 @@ pub(super) fn leader_view(node: &ServerImpl, p: u64) -> Option<u64> {
 /// Symmetric network cut of `x` from every other node (Raft included). Every
 /// node may campaign again, so the survivors can replace a leader that
 /// `rf3_transfer_leadership` had pinned (#4549).
-pub(super) async fn cut(nodes: [&ServerImpl; 3], x: usize) {
+pub(crate) async fn cut(nodes: [&ServerImpl; 3], x: usize) {
     for n in nodes {
         for p in 0..3u64 {
             if let Some(part) = n.raft_registry().get(p) {
@@ -37,7 +37,7 @@ pub(super) async fn cut(nodes: [&ServerImpl; 3], x: usize) {
 }
 
 /// Heals [`cut`]: `x` rejoins the cluster.
-pub(super) async fn rejoin(nodes: [&ServerImpl; 3], x: usize) {
+pub(crate) async fn rejoin(nodes: [&ServerImpl; 3], x: usize) {
     for (i, n) in nodes.iter().enumerate() {
         if i != x {
             n.peers.heal_node(x as u32).await;
@@ -48,7 +48,7 @@ pub(super) async fn rejoin(nodes: [&ServerImpl; 3], x: usize) {
 
 /// Waits until every partition has a leader among `alive`, which leads in
 /// its own view and on which every node of `alive` agrees.
-pub(super) async fn await_agreed_leaders(alive: &[&ServerImpl]) {
+pub(crate) async fn await_agreed_leaders(alive: &[&ServerImpl]) {
     let ids: Vec<u64> = alive.iter().map(|n| node_id(n) as u64).collect();
     let agreed = |p: u64| {
         let Some(l) = leader_view(alive[0], p) else {
@@ -71,7 +71,7 @@ pub(super) async fn await_agreed_leaders(alive: &[&ServerImpl]) {
 
 /// Waits until every node of `alive` applied each partition's log up to its
 /// leader's last index.
-pub(super) async fn applied_barrier(alive: &[&ServerImpl]) {
+pub(crate) async fn applied_barrier(alive: &[&ServerImpl]) {
     for p in 0..3u64 {
         let leader = leader_view(alive[0], p).expect("partition has a leader");
         let leader_node = alive
@@ -99,7 +99,7 @@ pub(super) async fn applied_barrier(alive: &[&ServerImpl]) {
     }
 }
 
-pub(super) async fn shutdown(nodes: [&ServerImpl; 3], handles: Vec<tokio::task::JoinHandle<()>>) {
+pub(crate) async fn shutdown(nodes: [&ServerImpl; 3], handles: Vec<tokio::task::JoinHandle<()>>) {
     for node in nodes {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {

@@ -32,7 +32,7 @@
 //! The engine core is untouched: this is purely a new ingress to the existing
 //! command path and a new consumer of `activate_jobs`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1283,7 +1283,8 @@ async fn end_with_writer(
 ) {
     let undelivered = writer.await;
     registry.end(&conn);
-    drop(conn);
+    // A release may wait for a leader: it must not keep the connection alive.
+    drop((conn, registry));
     release_undelivered_jobs(&server, undelivered).await;
 }
 
@@ -5017,37 +5018,105 @@ impl UndeliveredJob {
     }
 }
 
+/// The first and the longest pause before a refused release is tried again.
+const RELEASE_RETRY_FIRST: Duration = Duration::from_millis(50);
+const RELEASE_RETRY_MAX: Duration = Duration::from_secs(1);
+
+/// An activation to give up, while its lock can still hold the job.
+struct PendingRelease {
+    key: u64,
+    activation: nanobpmn_engine_core::ActivationIdentity,
+    deadline: u64,
+}
+
+impl PendingRelease {
+    fn of(job: UndeliveredJob) -> Option<Self> {
+        Some(Self {
+            key: job.job_key.parse().ok()?,
+            activation: nanobpmn_engine_core::ActivationIdentity {
+                worker: job.worker,
+                activated_at: job.activated_at?,
+                lease_token: job.job_lease_token,
+            },
+            deadline: u64::try_from(job.deadline).unwrap_or(0),
+        })
+    }
+
+    /// The length of the lock. Its two ends are on the leader's clock, so only
+    /// their difference means anything here.
+    fn lock(&self) -> Duration {
+        Duration::from_millis(self.deadline.saturating_sub(self.activation.activated_at))
+    }
+}
+
 /// Gives up the leases of jobs their worker never got (#4902), by ending each
 /// job's lock now: the partition's next expiry tick makes the job available
 /// again. Without this it stays leased to a worker that is gone for the whole
 /// lock timeout. Routed to the partition's CURRENT leader, so it also holds for
-/// a peer's job and after a takeover. A refused release (the partition has no
-/// leader right now) leaves the job to its lock timeout.
+/// a peer's job and after a takeover.
+///
+/// A refused release (the partition has no leader right now, or it cannot be
+/// reached) is kept and tried again until a leader answers it or the lock has
+/// ended by itself (#4970). A late release is safe with and without a lease
+/// token: the leader compares the whole activation (worker, activation time,
+/// lease token), so a later activation of the job is never touched.
+///
+/// Partitions wait independently: one without a leader holds up no other.
 async fn release_undelivered_jobs(server: &ServerImpl, jobs: Vec<UndeliveredJob>) {
-    for job in jobs {
-        let (Ok(key), Some(activated_at)) = (job.job_key.parse::<u64>(), job.activated_at) else {
-            continue;
-        };
-        let activation = nanobpmn_engine_core::ActivationIdentity {
-            worker: job.worker,
-            activated_at,
-            lease_token: job.job_lease_token,
-        };
-        let deadline = u64::try_from(job.deadline).unwrap_or(0);
+    let mut by_partition = BTreeMap::<u64, VecDeque<PendingRelease>>::new();
+    for release in jobs.into_iter().filter_map(PendingRelease::of) {
+        by_partition
+            .entry(nanobpmn_engine_core::partition_of(release.key))
+            .or_default()
+            .push_back(release);
+    }
+    futures_util::future::join_all(
+        by_partition
+            .into_values()
+            .map(|pending| release_in_partition(server, pending)),
+    )
+    .await;
+}
+
+/// [`release_undelivered_jobs`] for the jobs of one partition.
+async fn release_in_partition(server: &ServerImpl, mut pending: VecDeque<PendingRelease>) {
+    let started = tokio::time::Instant::now();
+    let mut pause = RELEASE_RETRY_FIRST;
+    while let Some(release) = pending.pop_front() {
+        let key = release.key;
         // The server's own action, not the worker's: no caller to authorize.
         let released = nano_server_raft::caller::scope(
             None,
-            nano_server_raft::caller::operator_origin(
-                server.release_job_activation(key, activation, deadline),
-            ),
+            nano_server_raft::caller::operator_origin(server.release_job_activation(
+                key,
+                release.activation.clone(),
+                release.deadline,
+            )),
         )
         .await;
         match released {
-            Ok(true) => tracing::debug!(job_key = key, "falcon: released an undelivered job"),
-            Ok(false) => tracing::debug!(
-                job_key = key,
-                "falcon: an undelivered job was no longer held by its activation"
-            ),
+            Ok(released) => {
+                pause = RELEASE_RETRY_FIRST;
+                if released {
+                    tracing::debug!(job_key = key, "falcon: released an undelivered job");
+                } else {
+                    tracing::debug!(
+                        job_key = key,
+                        "falcon: an undelivered job was no longer held by its activation"
+                    );
+                }
+            }
+            // 503 is every "no leader answered" outcome; repeating it is safe.
+            Err((503, detail)) if started.elapsed() < release.lock() => {
+                tracing::debug!(
+                    job_key = key,
+                    "falcon: the release of an undelivered job is tried again: {detail}"
+                );
+                // Behind the others, so that no single job can hold them up.
+                pending.push_back(release);
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(RELEASE_RETRY_MAX);
+            }
             Err((status, detail)) => tracing::warn!(
                 job_key = key,
                 status,
@@ -5057,17 +5126,21 @@ async fn release_undelivered_jobs(server: &ServerImpl, jobs: Vec<UndeliveredJob>
     }
 }
 
+/// Pushes `jobs` to `conn` and returns those it did not accept.
+fn refused_jobs(conn: &Connection, jobs: &[crate::GrantedJob]) -> Vec<UndeliveredJob> {
+    jobs.iter()
+        .filter(|job| !send_job(conn, job))
+        .map(UndeliveredJob::of)
+        .collect()
+}
+
 /// Pushes the jobs activated for `conn` and returns how many it accepted. The
 /// others (the connection closed during the activation, or its buffer filled
 /// up) are released on a detached task, so a slow release never holds up the
 /// dispatch pass.
 fn push_jobs(server: &ServerImpl, conn: &Connection, jobs: Vec<crate::GrantedJob>) -> usize {
     let activated = jobs.len();
-    let undelivered: Vec<UndeliveredJob> = jobs
-        .iter()
-        .filter(|job| !send_job(conn, job))
-        .map(UndeliveredJob::of)
-        .collect();
+    let undelivered = refused_jobs(conn, &jobs);
     let pushed = activated - undelivered.len();
     if !undelivered.is_empty() {
         let server = server.clone();
