@@ -30,6 +30,9 @@
 
 use std::path::{Path, PathBuf};
 
+use nano_server_storage::handover::crash_point;
+use nano_server_storage::marker_files::{WriteStage, write_atomic_with};
+
 use crate::promoted_lineage::{member_dir, raft_dir, sync_dir, sync_dir_if_present, write_atomic};
 
 /// File name of the adoption record under `<data_dir>/raft`.
@@ -235,7 +238,12 @@ fn write_adoption(
     // The `raft` entry itself must survive power loss with the record.
     sync_dir(root)?;
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
-    write_atomic(&record_path(root), &bytes)
+    write_atomic_with(&record_path(root), &bytes, |stage| {
+        crash_point(match stage {
+            WriteStage::Staged => "adoption-record-staged",
+            WriteStage::Renamed => "adoption-record-renamed",
+        })
+    })
 }
 
 /// Removes `p`'s old voting log and makes the removal durable. A copy marked

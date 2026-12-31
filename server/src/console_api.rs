@@ -2199,6 +2199,40 @@ impl nano_server_console::ConsoleServer for ServerImpl {
 mod tests {
     use super::*;
 
+    /// #4434: the conflict explanations and the lockfile warning flag survive
+    /// the generated wire model, which drops fields the spec does not declare.
+    #[test]
+    fn update_plan_conflict_details_round_trip_through_the_wire_model() {
+        use nano_server_console::projects::{ConflictDetail, ConflictReason, UpdatePlan};
+        let reasons = [
+            (ConflictReason::Diverged, "diverged"),
+            (ConflictReason::LockfileMismatch, "lockfile-mismatch"),
+            (ConflictReason::Symlink, "symlink"),
+            (ConflictReason::Unreadable, "unreadable"),
+        ];
+        let plan = UpdatePlan {
+            lockfile_mismatch: true,
+            conflict_details: reasons
+                .iter()
+                .map(|(reason, _)| ConflictDetail {
+                    path: "f".into(),
+                    reason: *reason,
+                    message: "why".into(),
+                    can_take_upstream: false,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let sent = serde_json::to_value(&plan).unwrap();
+        let wire: models::UpdatePlan = from_val(sent.clone());
+        let wire = serde_json::to_value(wire).unwrap();
+        assert_eq!(wire["lockfileMismatch"], true);
+        assert_eq!(wire["conflictDetails"], sent["conflictDetails"]);
+        for (i, (_, name)) in reasons.iter().enumerate() {
+            assert_eq!(wire["conflictDetails"][i]["reason"], *name);
+        }
+    }
+
     /// #3085: serialises every test here that points the process-global
     /// `NANOBPMN_PROJECTS_DIR` at its own fixture, so in-process `cargo test`
     /// cannot race them. Held across the awaits; restores the prior value on
@@ -2704,7 +2738,10 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("no page");
+        };
         assert!(page.items.is_empty());
         assert_eq!(page.total, 0);
         let notice = page.archive.unwrap();
@@ -2842,7 +2879,10 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("no page");
+        };
         let keys: Vec<String> = page.items.iter().map(|i| i.key.clone()).collect();
         assert_eq!(keys, vec![new.to_string()]);
         assert!(!page.archive.unwrap().complete);
