@@ -26,6 +26,8 @@ mod promotion_crash;
 mod reelect_membership;
 /// #5052: elections triggered faster than a vote is saved.
 mod repeated_elect;
+#[path = "tests/replayed_sole_voter.rs"]
+mod replayed_sole_voter;
 /// #4797: writes still waiting when a snapshot covers them.
 mod snapshot_over_pending_write;
 

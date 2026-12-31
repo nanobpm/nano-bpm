@@ -475,7 +475,20 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
                      replication::Response::StorageError { error } => {
                          tracing::error!(
                              error = display(&error),
-@@ -1482,6 +1649,19 @@
+@@ -1450,6 +1617,12 @@
+                 tracing::debug!("skip election, single voter already has an active election in progress");
+                 return;
+             }
++            // nanobpmn patch (nano-bpm#5040): a node that is sent the log from its start passes
++            // through old memberships. It must not lead beside the leader that sends them.
++            if self.engine.state.is_replaying_own_sole_vote(&self.id) {
++                tracing::debug!("the only voter by an old membership, do not elect");
++                return;
++            }
+             tracing::debug!("this is the only voter, do election at once");
+         } else {
+             tracing::debug!("there are multiple voter, check election timeout");
+@@ -1482,6 +1655,19 @@
                  return;
              }
  
@@ -495,7 +508,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
              tracing::info!("election timeout passed, check if it is a voter for election");
          }
  
-@@ -1686,7 +1866,12 @@
+@@ -1686,7 +1872,12 @@
                  self.apply_to_state_machine(seq, already_committed.next_index(), upto.index).await?;
              }
              Command::Replicate { req, target } => {
@@ -509,7 +522,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
  
                  match req {
                      Inflight::None => {
-@@ -1707,8 +1892,9 @@
+@@ -1707,8 +1898,9 @@
                  self.remove_all_replication().await;
  
                  for (target, matching) in targets.iter() {
@@ -642,7 +655,19 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
              self.output.push_command(Command::Respond {
                  when: None,
                  resp: Respond::new(Ok(resp), tx),
-@@ -566,11 +590,32 @@
+@@ -466,6 +490,11 @@
+             func_name!()
+         );
+ 
++        // nanobpmn patch (nano-bpm#5040): see `RaftState::is_replaying_own_sole_vote()`.
++        if leader_committed > self.state.leader_committed {
++            self.state.leader_committed = leader_committed.clone();
++        }
++
+         let mut fh = self.following_handler();
+         fh.commit_entries(leader_committed);
+     }
+@@ -566,9 +595,30 @@
              return false;
          }
  
@@ -651,8 +676,8 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
 +        self.log_handler().schedule_policy_based_purge(retain_from);
          self.try_purge_log();
          true
-     }
- 
++    }
++
 +    /// Compute the log-retention floor for a lagging replication target, or `None`
 +    /// to disable retention (stock purge behavior).
 +    ///
@@ -671,11 +696,9 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
 +        let min_needed = leader.progress.iter().map(|(_, e)| e.matching.next_index()).min()?;
 +        let head_next = self.state.snapshot_meta.last_log_id.next_index();
 +        Some(min_needed.max(head_next.saturating_sub(cap)))
-+    }
-+
+     }
+ 
      /// Try to purge logs up to the expected position.
-     ///
-     /// If the node is a leader, it will only purge logs when no replication tasks are using them.
 diff -ruN third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
 --- third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
 +++ third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
@@ -1416,6 +1439,62 @@ diff -ruN third_party/openraft-0.9.24/src/raft/mod.rs third_party/openraft-0.9.2
 +        }
 +    }
 +}
+diff -ruN third_party/openraft-0.9.24/src/raft_state/mod.rs third_party/openraft-0.9.24/src/raft_state/mod.rs
+--- third_party/openraft-0.9.24/src/raft_state/mod.rs
++++ third_party/openraft-0.9.24/src/raft_state/mod.rs
+@@ -90,6 +90,10 @@
+     /// If a log is in use by a replication task, the purge is postponed and is stored in this
+     /// field.
+     pub(crate) purge_upto: Option<LogId<NID>>,
++
++    /// nanobpmn patch (nano-bpm#5040): the greatest log id a leader said it committed, in an
++    /// append-entries request this node accepted. Unlike `committed`, it can be past the last log.
++    pub(crate) leader_committed: Option<LogId<NID>>,
+ }
+ 
+ impl<NID, N, I> Default for RaftState<NID, N, I>
+@@ -110,6 +114,7 @@
+             accepted: Accepted::default(),
+             io_state: IOState::default(),
+             purge_upto: None,
++            leader_committed: None,
+         }
+     }
+ }
+@@ -376,6 +381,33 @@
+     /// [Determine Server State]: crate::docs::data::vote#vote-and-membership-define-the-server-state
+     pub(crate) fn is_leading(&self, id: &NID) -> bool {
+         self.membership_state.contains(id) && self.vote.leader_id().voted_for().as_ref() == Some(id)
++    }
++
++    /// nanobpmn patch (nano-bpm#5040): whether the membership that names `id`, this node, as the
++    /// only voter is an old one, from the part of another leader's log received so far.
++    ///
++    /// While this node really is the only voter, nobody else can lead and nothing commits without
++    /// it. So the membership is old if this node accepted logs from another leader that is newer
++    /// than the leader that wrote it, or that committed logs this node does not have. A leader
++    /// that hands the group to this node writes the membership itself, and does neither.
++    ///
++    /// The vote alone does not tell: a node that is the only voter can learn the higher vote of an
++    /// unrelated leader. What was accepted is not persisted, so this is `false` after a restart
++    /// until the leader is heard again.
++    pub fn is_replaying_own_sole_vote(&self, id: &NID) -> bool {
++        let effective = self.membership_state.effective();
++        if !effective.voter_ids().eq([id.clone()]) {
++            return false;
++        }
++
++        let source = self.accepted.leader_id();
++        let is_me = |leader: Option<NID>| leader.as_ref() == Some(id);
++        if is_me(source.voted_for()) || is_me(self.vote_ref().leader_id().voted_for()) {
++            return false;
++        }
++
++        let written_by_older = effective.log_id().as_ref().map_or(false, |l| l.leader_id < source.to_committed());
++        written_by_older || self.leader_committed.as_ref() > self.last_log_id()
+     }
+ 
+     /// The node is leader
 diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraft-0.9.24/src/replication/mod.rs
 --- third_party/openraft-0.9.24/src/replication/mod.rs
 +++ third_party/openraft-0.9.24/src/replication/mod.rs
@@ -1848,7 +1927,15 @@ diff -ruN third_party/openraft-0.9.24/src/storage/helper.rs third_party/openraft
  use crate::StoredMembership;
  
  /// StorageHelper provides additional methods to access a [`RaftLogStorage`] and
-@@ -189,27 +186,9 @@
+@@ -171,6 +168,7 @@
+             accepted: Default::default(),
+             io_state,
+             purge_upto: last_purged_log_id,
++            leader_committed: None,
+         })
+     }
+ 
+@@ -189,27 +187,9 @@
  
          while start < end {
              let chunk_end = std::cmp::min(end, start + chunk_size);

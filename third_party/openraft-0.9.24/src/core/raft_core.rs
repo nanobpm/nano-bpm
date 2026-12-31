@@ -1617,6 +1617,12 @@ where
                 tracing::debug!("skip election, single voter already has an active election in progress");
                 return;
             }
+            // nanobpmn patch (nano-bpm#5040): a node that is sent the log from its start passes
+            // through old memberships. It must not lead beside the leader that sends them.
+            if self.engine.state.is_replaying_own_sole_vote(&self.id) {
+                tracing::debug!("the only voter by an old membership, do not elect");
+                return;
+            }
             tracing::debug!("this is the only voter, do election at once");
         } else {
             tracing::debug!("there are multiple voter, check election timeout");

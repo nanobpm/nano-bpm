@@ -490,6 +490,11 @@ where C: RaftTypeConfig
             func_name!()
         );
 
+        // nanobpmn patch (nano-bpm#5040): see `RaftState::is_replaying_own_sole_vote()`.
+        if leader_committed > self.state.leader_committed {
+            self.state.leader_committed = leader_committed.clone();
+        }
+
         let mut fh = self.following_handler();
         fh.commit_entries(leader_committed);
     }
