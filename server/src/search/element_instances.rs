@@ -506,7 +506,7 @@ impl ServerImpl {
         // element-instance row is materialised. Any other request collects
         // every owner's element instances (#3282), never the receiving
         // gateway's shards only.
-        if self.engine.topology().is_single_node()
+        if self.reads_every_partition()
             && body
                 .as_ref()
                 .and_then(|q| q.filter.as_ref())

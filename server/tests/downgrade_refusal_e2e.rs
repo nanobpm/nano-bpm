@@ -489,7 +489,13 @@ fn grant_stub(mut held: bool) -> u16 {
                     _ => break,
                 }
             }
-            let (status, body) = if request.starts_with(b"POST /v2/authorizations/search ") {
+            // Another process's connection, or a request cut short.
+            let complete = request.ends_with(b"}");
+            let search = request.starts_with(b"POST /v2/authorizations/search ");
+            if !complete || !(search || request.starts_with(b"POST /v2/authorizations ")) {
+                continue;
+            }
+            let (status, body) = if search {
                 let items = if held { ADMIN_GRANT } else { "" };
                 ("200 OK", format!(r#"{{"items":[{items}]}}"#))
             } else {
@@ -517,6 +523,26 @@ fn recovered_grant_probe_never_accepts_its_own_grant() {
     assert_eq!(await_recovered_grant(grant_stub(true), within), Ok(()));
     let lost = await_recovered_grant(grant_stub(false), within);
     assert!(lost.is_err(), "accepted a server that lost the grant");
+}
+
+/// Only a complete create request stores the grant. On a busy host another
+/// process can connect to the stub's port and send nothing, or something else.
+#[test]
+fn a_stray_connection_never_creates_the_grant() {
+    let port = grant_stub(false);
+    let strays = [
+        "",
+        "GET /v2/topology HTTP/1.1\r\n\r\n",
+        "POST /v2/other HTTP/1.1\r\n\r\n{}",
+        "POST /v2/authorizations HTTP/1.1\r\n\r\n{\"ownerId\":",
+    ];
+    for stray in strays {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(stray.as_bytes()).unwrap();
+        drop(stream);
+        let found = await_recovered_grant(port, Duration::ZERO);
+        assert!(found.is_err(), "{stray:?} created the grant");
+    }
 }
 
 /// Writing the grant survives a lost answer: the retry finds it committed.

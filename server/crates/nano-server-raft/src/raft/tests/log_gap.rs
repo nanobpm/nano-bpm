@@ -256,3 +256,32 @@ async fn entries_above_an_unpublished_install_never_reach_the_disk() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&donor_dir);
 }
+
+/// #4603: a slow voter projection holds log cleanup until it catches up, and
+/// only up to the limit; going ahead of it is counted for the alert.
+#[tokio::test]
+async fn log_cleanup_waits_for_a_slow_projection_up_to_the_limit() {
+    use nano_server_storage::voter_tap::{Durable, VoterTap};
+
+    use crate::raft::state_machine::await_log_release;
+
+    let limit = std::time::Duration::from_secs(60);
+    let tap = Arc::new(VoterTap::new(10));
+    let waiting = tokio::spawn({
+        let tap = Arc::clone(&tap);
+        async move { await_log_release(&tap, 5, limit).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "cleanup did not wait");
+    let synced = Durable {
+        cursor: Some(5),
+        pause: None,
+    };
+    tap.note_projected(synced, false);
+    assert!(waiting.await.expect("waits"));
+    assert_eq!(tap.overruns(), 0);
+
+    let limit = std::time::Duration::from_millis(100);
+    assert!(!await_log_release(&tap, 6, limit).await);
+    assert_eq!(tap.overruns(), 1);
+}
