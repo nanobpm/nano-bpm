@@ -1005,6 +1005,27 @@ impl SegShared {
             .join(format!("{SEG_PREFIX}{start:020}{SEG_SUFFIX}"))
     }
 
+    /// The bytes of the records after the last segment in `sealed`, which the
+    /// caller holds locked. A seal renames the active segment well before it
+    /// registers it, and that segment can be far past its size limit while a
+    /// checkpoint defers seals: it counts as active until then (#5070).
+    pub(crate) fn unregistered_bytes(&self, _sealed: &[SealedSeg]) -> u64 {
+        let bytes = |path: &Path| fs::metadata(path).ok().map(|m| m.len());
+        // At most one seal can be in progress: it cannot register its segment,
+        // and so not end, while the lock is held.
+        let sealing = self.sealed_name(self.active_start.load(Ordering::Acquire));
+        let before = bytes(&sealing);
+        let active = bytes(&self.active_path).unwrap_or(0);
+        if let Some(b) = before {
+            return b.saturating_add(active);
+        }
+        match bytes(&sealing) {
+            // Renamed since the first look: read the new active segment.
+            Some(b) => b.saturating_add(bytes(&self.active_path).unwrap_or(0)),
+            None => active,
+        }
+    }
+
     fn head_path(&self) -> PathBuf {
         self.dir.join(HEAD_NAME)
     }
@@ -1112,6 +1133,10 @@ pub struct ActiveSegment {
     pub(crate) sync_dir: fn(&Path) -> io::Result<()>,
     #[cfg(test)]
     pub(crate) fsyncs: Arc<AtomicU64>,
+    /// Runs on the writer thread before each [`fsync`](Self::fsync): a test
+    /// blocks in it to hold the writer between the write and its sync.
+    #[cfg(test)]
+    pub(crate) before_fsync: Option<Box<dyn Fn() + Send>>,
 }
 
 impl ActiveSegment {
@@ -1152,6 +1177,8 @@ impl ActiveSegment {
             sync_dir: fsync_dir,
             #[cfg(test)]
             fsyncs: Arc::default(),
+            #[cfg(test)]
+            before_fsync: None,
         })
     }
 
@@ -1192,6 +1219,10 @@ impl ActiveSegment {
 
     /// Forces a durability barrier on the active segment.
     pub fn fsync(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hold) = &self.before_fsync {
+            hold();
+        }
         #[cfg(test)]
         self.fsyncs.fetch_add(1, Ordering::SeqCst);
         sync_file(&self.file)
@@ -7549,7 +7580,7 @@ pub(crate) mod tests {
     }
 
     /// #3624: a single-partition segmented journal stamps the batches
-    /// `persist()` forwards with their absolute log position — seeded from
+    /// the writer forwards with their absolute log position — seeded from
     /// the recovered log, so a reopened journal stays aligned — and
     /// `read_partition_chunk` re-reads them across a seal.
     #[test]
