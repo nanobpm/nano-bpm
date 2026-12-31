@@ -1259,6 +1259,7 @@ pub fn shape_cost_window(
             let opts = ReadOptions {
                 budget: RowBudget(usize::MAX),
                 explain: false,
+                split: None,
             };
             let (_, stats) = select_page(
                 conn,

@@ -154,8 +154,10 @@ pub const FAMILIES: &[Family] = &[
 
 /// The declared indexes serving `table`. A [`Family::cost_twins`] table has
 /// its base's indexes under other names, so the base's declarations stand for
-/// it.
+/// it. `main.<table>`, the hot rows of a split store (ADR 0075), has those of
+/// `table`.
 pub(crate) fn indexes_on(table: &str) -> impl Iterator<Item = &'static IndexDecl> {
+    let table = table.strip_prefix("main.").unwrap_or(table);
     let family = FAMILIES.iter().find(|f| {
         f.resources.iter().any(|r| r.table == table)
             || f.cost_twins.iter().any(|(_, twin)| twin.table == table)

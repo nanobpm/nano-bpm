@@ -15,7 +15,7 @@
 
 use std::cell::Cell;
 
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, Statement, StatementStatus, ffi};
 
 use super::ReadModelError;
 
@@ -59,6 +59,39 @@ fn tick() -> bool {
     })
 }
 
+/// Charges what the handler did not see of the finished `stmt`: the
+/// instructions after its last full granule. For work of many short statements,
+/// which else is free. Fails like an interrupted statement once the budget is
+/// spent. Does nothing while none is armed.
+pub(crate) fn settle(stmt: &Statement<'_>) -> rusqlite::Result<()> {
+    let steps = u64::try_from(stmt.reset_status(StatementStatus::VmStep)).unwrap_or(0);
+    let spent = ARMED.with(|a| {
+        let Some(mut b) = a.get() else {
+            return false;
+        };
+        let rest = steps % STEP_GRANULARITY;
+        b.spent = b.spent.saturating_add(rest);
+        b.exhausted |= b.left < rest;
+        b.left = b.left.saturating_sub(rest);
+        a.set(Some(b));
+        b.exhausted
+    });
+    if spent {
+        return Err(interrupt());
+    }
+    Ok(())
+}
+
+/// The error of a statement a spent budget stopped.
+pub(crate) fn interrupt() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_INTERRUPT), None)
+}
+
+/// Whether a budget is armed on this thread.
+pub(crate) fn is_armed() -> bool {
+    ARMED.with(|a| a.get()).is_some()
+}
+
 /// Installs the step-budget progress handler on `conn`. Every read
 /// connection the store opens must carry it, or an armed budget is not
 /// enforced on that connection.
@@ -75,7 +108,8 @@ pub fn steps_for_rows(rows: u64) -> u64 {
 /// What an armed region spent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepBudgetOutcome {
-    /// VM instructions charged, in [`STEP_GRANULARITY`] units.
+    /// VM instructions charged: whole [`STEP_GRANULARITY`] units, and the
+    /// exact rest of every statement that was settled.
     pub steps: u64,
     /// The budget ran out and a statement was interrupted.
     pub exhausted: bool,

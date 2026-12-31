@@ -1416,7 +1416,8 @@ impl ServerImpl {
     ///
     /// `Some(true)`: elected. `Some(false)`: the core changed meanwhile, so
     /// nothing was retired; the next tick re-evaluates. `None`: the adoption
-    /// could not be superseded; the caller falls through (and never leads).
+    /// could not be superseded, or this node is the sole voter only by an old
+    /// membership (#5040); the caller falls through to the takeover rules.
     pub(crate) async fn elect_sole_voter_core(
         &self,
         p: u64,
@@ -1427,6 +1428,19 @@ impl ServerImpl {
         let installed = self.raft.get(p);
         if !sole_voter_core_unchanged(installed.as_ref(), observed, me) {
             return Some(false);
+        }
+        // #5040: an old membership in a copy that is not finished. This node is
+        // not the group's voter; what it holds is weighed like any other copy.
+        match observed
+            .replays_old_membership(crate::self_promotion_server::RECEIVED_BUDGET)
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => return None,
+            Err(e) => {
+                tracing::warn!(partition = p, "leader-durable: not electing yet: {e}");
+                return Some(false);
+            }
         }
         // #4303 review: while a hand-off is being prepared the installed core
         // may be the competing OLD-lineage core, and superseding would drop the

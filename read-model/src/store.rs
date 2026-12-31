@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nanobpmn_engine_core::{
     AgentHistoryCommitStatus, AgentHistoryContent, AgentHistoryContentType, AgentHistoryRecord,
@@ -35,6 +35,11 @@ use crate::backend;
 use crate::hold::{HeldGuard, HeldMutex};
 
 mod audit;
+#[cfg(feature = "native")]
+mod capture_worker;
+#[cfg(test)]
+#[cfg(feature = "native")]
+mod capture_worker_tests;
 #[cfg(test)]
 mod cold_jobs_latency_tests;
 #[cfg(test)]
@@ -51,6 +56,8 @@ mod projection_work_tests;
 #[cfg(test)]
 mod statement_cache_tests;
 pub use audit::{AuditLogRow, fetch_audit_logs};
+#[cfg(feature = "native")]
+pub use capture_worker::{CAPTURE_IDLE, CaptureObserver, CaptureWorker};
 #[cfg(test)]
 mod shared_wait_tests;
 pub use open_waits::{
@@ -64,7 +71,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 61;
+pub(crate) const SCHEMA_VERSION: i64 = 61;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -1541,6 +1548,8 @@ fn drop_all_user_tables(conn: &Connection) -> rusqlite::Result<()> {
 /// Creates the full [`SCHEMA`] on an empty database and stamps the current
 /// version/fingerprint with `exported_position = 0`.
 fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
+    #[cfg(all(test, feature = "native"))]
+    in_memory_open_tests::SCHEMA_BUILDS.with(|n| n.set(n.get() + 1));
     conn.execute_batch(SCHEMA)?;
     // ADR 0073 / #3933: the search families' declared indexes live outside
     // SCHEMA, so every fresh schema (first open, reset, reseed, incompatible
@@ -1575,6 +1584,12 @@ fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
         params![INSTANCE_HISTORY_DELETION_COVERAGE_KEY],
     )?;
     Ok(())
+}
+
+/// Brings an empty database to the state of a new store that was just opened.
+fn create_empty_store(conn: &Connection) -> rusqlite::Result<()> {
+    create_fresh_schema(conn)?;
+    audit::adopt_journaled_at_open(conn)
 }
 
 // --- durable terminal-audit archive (issue #831) ---
@@ -5564,9 +5579,9 @@ const TERMINAL_CAPTURE_HOLD_ROWS: usize = 4096;
 /// of statements even when it has no rows).
 const TERMINAL_CAPTURE_HOLD_INSTANCES: usize = 64;
 
-/// Most capture holds an export runs after its projection; the locks are
-/// released between holds, and what is left continues on the next export or
-/// prune pass.
+/// Most capture holds an export (without a capture worker, #4495) or a prune
+/// pass runs; the locks are released between holds, and what is left continues
+/// on the next export or prune pass.
 const TERMINAL_CAPTURE_EXPORT_HOLDS: usize = 16;
 
 /// Most instances one eviction hold deletes (#4571). The projection waits for
@@ -5578,11 +5593,13 @@ pub const EVICT_HOLD_INSTANCES: usize = 128;
 /// Exported batches after which a paced capture ([`ReadStore::pace_terminal_captures`])
 /// runs a hold for a backlog that never filled one, so captures do not wait
 /// forever behind a steady trickle of batches (#4534).
+#[cfg(feature = "native")]
 const TERMINAL_CAPTURE_PACE_BATCHES: usize = 64;
 
 /// Most pending captures a projection that is behind leaves queued before a
 /// paced capture spends a hold on them anyway (#4534): from here on, one hold
 /// per exported batch.
+#[cfg(feature = "native")]
 const TERMINAL_CAPTURE_BACKLOG_MAX: usize = 4096;
 
 #[cfg(test)]
@@ -8044,6 +8061,7 @@ fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
             .entry(name)
             .or_insert_with(|| serde_json::Value::Array(Vec::new()));
         for row in &t.rows {
+            // The rowid of a correlation moves with it, but is no column.
             let cells = row.iter().map(|c| {
                 sql_cell_json(match c {
                     Cell::Null => ValueRef::Null,
@@ -8054,7 +8072,8 @@ fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
                 })
             });
             if let Some(list) = entry.as_array_mut() {
-                list.push(t.columns.iter().cloned().zip(cells).collect());
+                let row = t.columns.iter().cloned().zip(cells);
+                list.push(row.filter(|(c, _)| c != "rowid").collect());
             }
         }
     }
@@ -8817,6 +8836,8 @@ pub struct RetentionSweep {
     /// The last key visited when some candidates were kept (their capture is
     /// not complete), so the sweep moves past them instead of stopping there.
     after: Option<i64>,
+    /// Whether any candidate was kept because it is not archived yet.
+    kept: bool,
     /// Whether rows were deleted since the WAL size was last checked.
     wal_unchecked: bool,
     done: bool,
@@ -8834,6 +8855,7 @@ impl RetentionSweep {
             },
             capture_holds: capture_pass_holds(),
             after: None,
+            kept: false,
             wal_unchecked: false,
             done: false,
         }
@@ -8842,6 +8864,12 @@ impl RetentionSweep {
     /// Whether the sweep has nothing left to do.
     pub fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Whether the sweep passed over instances beyond the cap because the
+    /// archive does not hold them yet: a sweep after their capture evicts them.
+    pub fn kept_uncaptured(&self) -> bool {
+        self.kept
     }
 }
 
@@ -8869,6 +8897,17 @@ fn count_evictable_up_to(conn: &Connection, key: i64) -> rusqlite::Result<usize>
         .prepare_cached(&evictable_sql("COUNT(*)", "key <= ?1"))?
         .query_row(params![key], |r| r.get(0))?;
     Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// Takes a store lock for a capture step: callers already waiting for it go
+/// first (#4495), so repeated holds never add up for the projection.
+#[track_caller]
+fn lock_for_capture<T>(lock: &HeldMutex<T>) -> HeldGuard<'_, T> {
+    #[cfg(feature = "native")]
+    let locked = lock.lock_yielding();
+    #[cfg(not(feature = "native"))]
+    let locked = lock.lock();
+    locked.unwrap_or_else(|e| e.into_inner())
 }
 
 /// Locks the main connection whose `TEMP` counter a prune chunk reconciles.
@@ -8949,19 +8988,24 @@ pub struct ReadStore {
     /// [`Self::with_read_conn`](crate::query::conn) (ADR 0073), so query-layer
     /// searches never hold `conn`. `None` for an in-memory store, which reads
     /// through `conn`. Declared before `conn` so its readers close first.
-    pub(crate) read_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) read_pool: Option<Arc<crate::query::conn::ReadPool>>,
     /// Read-only connections for reads that may walk a whole table
     /// (`ReadStore::scan_conn`, #4392): separate from `read_pool`, so any number of
     /// them queue behind each other and never take a reader an indexed search
     /// needs. `None` for an in-memory store.
-    pub(crate) scan_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) scan_pool: Option<Arc<crate::query::conn::ReadPool>>,
     /// The connection terminal captures run on ([`CaptureConnection`]), opened
     /// by the first capture. Lock order: write lock, then this; never taken
     /// while holding `conn`.
     capture_conn: CaptureSlot,
-    /// Batches [`Self::export_at_deferring_capture`] projected since the last
-    /// paced capture hold ([`Self::pace_terminal_captures`], #4534).
+    /// What the projection tells the capture worker (#4495).
+    #[cfg(feature = "native")]
+    capture_signal: std::sync::Arc<capture_worker::CaptureSignal>,
+    /// Batches projected since the last paced capture hold
+    /// ([`Self::pace_terminal_captures`], #4534).
     batches_since_capture: std::sync::atomic::AtomicUsize,
+    /// Batches projected since the pending captures were last counted.
+    batches_since_count: std::sync::atomic::AtomicUsize,
     /// Estimate of the pending captures: the last count plus the instances
     /// completed since. A projection that is behind counts the queue again
     /// only when this reaches the backlog limit, or every
@@ -9009,7 +9053,7 @@ pub struct ReadStore {
     /// queueing behind an export batch that holds `conn`.
     active_count_snapshot: std::sync::atomic::AtomicUsize,
     /// Total instance count published with `active_count_snapshot`, read by
-    /// [`Self::instance_count_nonblocking`] (#4392).
+    /// [`Self::instance_total`] (#4392).
     total_count_snapshot: std::sync::atomic::AtomicUsize,
     /// The shard's on-disk path (None for `:memory:`). Retained so the decoupled
     /// adaptive pruner can open its own second connection to the same WAL file and
@@ -9020,7 +9064,7 @@ pub struct ReadStore {
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     path: Option<PathBuf>,
     /// The history side (ADR 0075), when the split is on.
-    split: Option<history::split::Split>,
+    pub(crate) split: Option<history::split::Split>,
     /// Path of the co-located **durable terminal-audit archive** (issue #831), or
     /// `None` for `:memory:` stores and for the archive store itself (which never
     /// nests an archive). Completed/terminal instances are copied here as they
@@ -9277,11 +9321,14 @@ impl ReadStore {
         with_archive: bool,
         split: Option<history::split::Split>,
     ) -> rusqlite::Result<Self> {
-        let conn = backend::open_connection(path)?;
+        let mut conn = backend::open_connection(path)?;
         if path.is_some() {
             backend::size_projection_cache(&conn)?;
+        } else {
+            backend::init_in_memory(&mut conn, create_empty_store)?;
         }
         let search_file = search_file_for(path, conn.path());
+        let sources = split.as_ref().map(|s| Arc::clone(&s.sources));
         #[cfg(feature = "native")]
         let wal_file = wal_file_for(path, conn.path())?;
         let archive_path = match (with_archive, path) {
@@ -9308,18 +9355,27 @@ impl ReadStore {
             archive_path,
             search_conn: HeldMutex::new("agent search connection", None),
             capture_conn: CaptureSlot(HeldMutex::new("terminal capture connection", None)),
+            #[cfg(feature = "native")]
+            capture_signal: Default::default(),
             batches_since_capture: std::sync::atomic::AtomicUsize::new(0),
+            batches_since_count: std::sync::atomic::AtomicUsize::new(0),
             // Unknown until counted: a restart may have found a backlog.
             captures_pending_estimate: std::sync::atomic::AtomicUsize::new(usize::MAX),
             last_export_stages: Mutex::new(ExportStages::default()),
             read_pool: search_file.clone().map(|file| {
-                crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+                Arc::new(
+                    crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+                        .over(sources.clone()),
+                )
             }),
             scan_pool: search_file.clone().map(|file| {
-                crate::query::conn::ReadPool::named(
-                    "scan pool",
-                    file,
-                    crate::query::conn::SCAN_POOL_SIZE,
+                Arc::new(
+                    crate::query::conn::ReadPool::named(
+                        "scan pool",
+                        file,
+                        crate::query::conn::SCAN_POOL_SIZE,
+                    )
+                    .over(sources.clone()),
                 )
             }),
             search_file,
@@ -9327,18 +9383,17 @@ impl ReadStore {
             wal_file,
             delete_on_drop: DeleteOnDrop::default(),
         };
-        store.ensure_schema()?;
-        // A persistent store whose schema already matched is opened without any
-        // write so far, so a read-only file (or directory) would not surface
-        // until the first exporter batch — where it logs "attempt to write a
-        // readonly database" every time and silently never advances the read
-        // model. Probe writability now so that case fails fast at startup.
+        // An in-memory store is new, so it is complete already.
         if path.is_some() {
+            store.ensure_schema()?;
+            // A persistent store whose schema already matched is opened without any
+            // write so far, so a read-only file (or directory) would not surface
+            // until the first exporter batch — where it logs "attempt to write a
+            // readonly database" every time and silently never advances the read
+            // model. Probe writability now so that case fails fast at startup.
             store.check_writable()?;
-        }
-        // ADR 0073: each search family's declared indexes, applied idempotently
-        // (outside SCHEMA and the migration list, so families never edit them).
-        {
+            // ADR 0073: each search family's declared indexes, applied idempotently
+            // (outside SCHEMA and the migration list, so families never edit them).
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             crate::query::resources::apply_indexes(&conn)?;
             audit::adopt_journaled_at_open(&conn)?;
@@ -10737,13 +10792,16 @@ impl ReadStore {
     /// own connection ([`CaptureConnection`], #4515), so they do not expire the
     /// projection's prepared statements, and they block readers of `conn` only
     /// for the small commit of each hold's progress (#4571).
-    /// Returns whether capture work is left. A no-op without an archive.
+    ///
+    /// Callers already waiting for the write lock, a projection above all, go
+    /// before each hold. Returns whether capture work is left. A no-op without
+    /// an archive.
     pub fn drain_terminal_captures(&self, max_holds: usize) -> rusqlite::Result<bool> {
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(false);
         };
-        drain_terminal_captures_with(archive, max_holds, || {
-            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let hold = || {
+            let _write = lock_for_capture(&self.write_lock);
             // A `file:` URI may name a database only `conn` can see
             // ([`search_file_for`]): capture on `conn` itself then.
             let Some(path) = self.path.as_deref().filter(|_| self.search_file.is_some()) else {
@@ -10769,6 +10827,12 @@ impl ReadStore {
                 *slot = Some(capture);
             }
             held
+        };
+        drain_terminal_captures_with(archive, max_holds, || {
+            let held = hold()?;
+            self.batches_since_capture
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            Ok(held)
         })
     }
 
@@ -10798,55 +10862,69 @@ impl ReadStore {
 
     /// Runs one capture hold if enough work waits to be worth its fixed cost
     /// (#4534). Every hold costs an archive fsync; paying that per exported
-    /// batch halved export throughput. The exporter
-    /// calls this after each [`Self::export_at_deferring_capture`]:
+    /// batch halved export throughput. The capture worker (#4495) calls this
+    /// after projected batches:
     ///
     /// - keeping up (`behind == false`): a hold runs once it can fill itself
     ///   ([`TERMINAL_CAPTURE_HOLD_INSTANCES`] pending), or every
     ///   [`TERMINAL_CAPTURE_PACE_BATCHES`] batches for a smaller backlog;
     /// - behind (more batches wait): the projection goes first, and captures
     ///   stay queued up to [`TERMINAL_CAPTURE_BACKLOG_MAX`]. Past that, one
-    ///   hold runs per batch.
+    ///   hold runs per call.
     ///
     /// Deferring loses nothing: the queue commits in the projection's own
     /// transaction, and eviction deletes only instances whose capture is
-    /// complete, capturing the queue itself first. Returns whether a hold ran
-    /// and left work.
-    pub fn pace_terminal_captures(&self, behind: bool) -> rusqlite::Result<bool> {
+    /// complete. Returns `None` if no hold ran, else whether it left work.
+    #[cfg(feature = "native")]
+    fn pace_terminal_captures(&self, behind: bool) -> rusqlite::Result<Option<bool>> {
         use std::sync::atomic::Ordering::Relaxed;
         if self.archive_path.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         let enough = if behind {
             TERMINAL_CAPTURE_BACKLOG_MAX
         } else {
             TERMINAL_CAPTURE_HOLD_INSTANCES
         };
-        let batches = self.batches_since_capture.load(Relaxed);
         if behind
             && self.captures_pending_estimate.load(Relaxed) < enough
-            && !batches.is_multiple_of(TERMINAL_CAPTURE_PACE_BATCHES)
+            && self.batches_since_count.load(Relaxed) < TERMINAL_CAPTURE_PACE_BATCHES
         {
-            return Ok(false);
+            return Ok(None);
         }
+        let batches = self.batches_since_capture.load(Relaxed);
         let pending = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            count_pending_captures(&conn, enough)?
+            let conn = lock_for_capture(&self.conn);
+            let pending = count_pending_captures(&conn, enough)?;
+            if behind {
+                // Under `conn`, so no batch is projected between the count
+                // and this correction.
+                self.captures_pending_estimate.store(pending, Relaxed);
+                self.batches_since_count.store(0, Relaxed);
+            }
+            pending
         };
-        if behind {
-            self.captures_pending_estimate.store(pending, Relaxed);
-        }
         if pending == 0 {
             self.batches_since_capture.store(0, Relaxed);
-            return Ok(false);
+            return Ok(None);
         }
         let waited = !behind && batches >= TERMINAL_CAPTURE_PACE_BATCHES;
         if pending < enough && !waited {
-            return Ok(false);
+            return Ok(None);
         }
-        let left = self.drain_terminal_captures(1)?;
-        self.batches_since_capture.store(0, Relaxed);
-        Ok(left)
+        self.drain_terminal_captures(1).map(Some)
+    }
+
+    /// Whether a capture worker runs this store's captures (#4495).
+    fn has_capture_worker(&self) -> bool {
+        #[cfg(feature = "native")]
+        {
+            self.capture_signal.is_running()
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            false
+        }
     }
 
     /// Projects a batch of consecutive journal `events` appended at the current
@@ -10880,26 +10958,18 @@ impl ReadStore {
         self.export_at_time(base, events, now_ms())
     }
 
-    /// [`Self::export_at`] without the capture pass that follows it: newly
-    /// terminal instances are queued for the terminal archive, durably with
-    /// the projection, and copied when the caller next runs
-    /// [`Self::pace_terminal_captures`] or [`Self::drain_terminal_captures`]
-    /// (#4534). For the exporter, which must not archive before it caught up.
+    /// [`Self::export_at`] without the capture pass that follows it when no
+    /// capture worker runs: newly terminal instances are queued for the
+    /// terminal archive, durably with the projection, and copied by the
+    /// capture worker ([`Self::start_capture_worker`], #4495) or the next
+    /// [`Self::drain_terminal_captures`]. For the exporter, which never
+    /// archives itself.
     pub fn export_at_deferring_capture(
         &self,
         base: Option<u64>,
         events: &[&Event],
     ) -> rusqlite::Result<ExportOutcome> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let outcome = self.project_at_time(base, events, now_ms())?;
-        self.batches_since_capture.fetch_add(1, Relaxed);
-        // Only the exporter thread writes it; the count corrects it.
-        let estimate = self.captures_pending_estimate.load(Relaxed);
-        self.captures_pending_estimate.store(
-            estimate.saturating_add(outcome.terminal_keys.len()),
-            Relaxed,
-        );
-        Ok(outcome)
+        self.project_at_time(base, events, now_ms())
     }
 
     /// [`Self::export_at`] with the batch's projection time supplied by the
@@ -10910,6 +10980,9 @@ impl ReadStore {
     /// received from a source, stamped with the source exporter's time for
     /// that batch, writes the same dates as the source did. This is the only
     /// clock the event projection reads.
+    ///
+    /// Captures the instances the batch completed in a bounded number of holds
+    /// afterwards, unless a capture worker (#4495) does that.
     pub fn export_at_time(
         &self,
         base: Option<u64>,
@@ -10920,6 +10993,7 @@ impl ReadStore {
         // Best-effort: a capture failure must never fail the (already
         // committed) projection, so it is logged and swallowed.
         if self.archive_path.is_some()
+            && !self.has_capture_worker()
             && let Err(e) = self.drain_terminal_captures(capture_pass_holds())
         {
             tracing::warn!(
@@ -11053,8 +11127,20 @@ impl ReadStore {
             .unwrap_or_else(|e| e.into_inner()) = stages;
         // #4467: the capture of newly terminal instances (issue #831: their
         // audit history must survive a below-floor snapshot reprojection) was
-        // queued durably by the projection. The caller copies it in bounded
-        // holds; until then the eviction gate keeps the instances live.
+        // queued durably by the projection. The capture worker or the caller
+        // copies it in bounded holds; until then the eviction gate keeps the
+        // instances live.
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.batches_since_capture.fetch_add(1, Relaxed);
+            self.batches_since_count.fetch_add(1, Relaxed);
+            // Unknown (`usize::MAX`) until counted; the count corrects it.
+            let estimate = self.captures_pending_estimate.load(Relaxed);
+            self.captures_pending_estimate
+                .store(estimate.saturating_add(terminal_keys.len()), Relaxed);
+        }
+        #[cfg(feature = "native")]
+        self.capture_signal.projected();
         Ok(ExportOutcome {
             terminal_keys,
             inflight_delta,
@@ -12111,8 +12197,9 @@ impl ReadStore {
 
     /// Advances `sweep` (see [`Self::prune_terminal_instances`]) by one bounded
     /// step (#4618) and returns what it evicted. A step is one terminal-capture
-    /// hold, one eviction of at most [`EVICT_HOLD_INSTANCES`] instances, or one
-    /// size-gated WAL checkpoint, never two of them. The cap is re-evaluated in
+    /// hold (only without a capture worker, #4495), one eviction of at most
+    /// [`EVICT_HOLD_INSTANCES`] instances, or one size-gated WAL checkpoint,
+    /// never two of them. The cap is re-evaluated in
     /// every step, so events projected between the steps are accounted for. An
     /// error ends the sweep; what earlier steps evicted stays evicted.
     #[cfg(feature = "native")]
@@ -12141,8 +12228,9 @@ impl ReadStore {
         sweep: &mut RetentionSweep,
     ) -> Result<EvictionSummary, PruneError> {
         let nothing = EvictionSummary::default();
-        // #4467: advance queued terminal captures first.
-        if sweep.capture_holds > 0 && self.archive_path.is_some() {
+        // #4467: advance queued terminal captures first. #4495: not with a
+        // capture worker, since the exporter runs this and never captures.
+        if sweep.capture_holds > 0 && self.archive_path.is_some() && !self.has_capture_worker() {
             sweep.capture_holds -= 1;
             match self.drain_terminal_captures(1) {
                 Ok(true) => {}
@@ -12205,6 +12293,7 @@ impl ReadStore {
         sweep.left = sweep.left.saturating_sub(keys.len());
         if evicted.count < keys.len() {
             sweep.after = Some(last);
+            sweep.kept = true;
         }
         sweep.wal_unchecked |= evicted.count > 0;
         Ok(evicted)
@@ -12330,7 +12419,7 @@ impl ReadStore {
                 if self.retention_held() {
                     break;
                 }
-                match prune_oldest_terminal_gated(
+                let pruned = prune_oldest_terminal_gated(
                     conn,
                     want,
                     archive.as_deref_mut(),
@@ -12338,7 +12427,11 @@ impl ReadStore {
                     ARCHIVE_HOOK_MAX_BYTES,
                     self.archive_path.as_deref(),
                     Some(&self.conn),
-                ) {
+                );
+                // The gate queues candidates that have no capture yet, and
+                // makes every capture stale if the archive was recreated.
+                self.captures_queued_elsewhere();
+                match pruned {
                     Ok(evicted) => evicted,
                     // Earlier chunks of this pass are committed: report them
                     // with the error so the caller still records them.
@@ -12414,8 +12507,33 @@ impl ReadStore {
     /// `ProcessInstanceCreated` events over-counts the deduplicated rows and
     /// inflates the keep target until pruning silently evicts nothing.
     pub fn instance_count(&self) -> usize {
+        if self.is_split() {
+            return self.split_instance_count();
+        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         self.count_total_on(&conn)
+    }
+
+    /// The instances of a split store, wherever they are, without the writer's
+    /// connection.
+    fn split_instance_count(&self) -> usize {
+        let n = crate::query::count_matching(
+            &self.read_conn(),
+            &crate::query::resources::process::PROCESS_INSTANCES,
+            &[],
+        )
+        .or_corrupt("count the instances of a split store");
+        usize::try_from(n).unwrap_or(usize::MAX)
+    }
+
+    /// A connection that sees every row of this store: the shared one, or on a
+    /// split store one that also reads the history (ADR 0075).
+    #[track_caller]
+    fn whole_conn(&self) -> crate::query::conn::ReadConn<'_> {
+        if self.is_split() {
+            return self.read_conn();
+        }
+        crate::query::conn::ReadConn::Shared(self.conn.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn count_total_on(&self, conn: &Connection) -> usize {
@@ -12425,17 +12543,37 @@ impl ReadStore {
         n
     }
 
-    /// [`Self::instance_count`] for searches, which must never queue behind
-    /// whoever holds `conn` (#4392): the live count when `conn` is free,
-    /// otherwise the count published by the last export commit.
-    pub fn instance_count_nonblocking(&self) -> usize {
-        match self.conn.try_lock() {
+    /// [`Self::instance_count`] for searches: `(count, more)`, where `more`
+    /// means the count is a lower bound.
+    pub fn instance_total(&self) -> (usize, bool) {
+        self.instance_total_within(&mut crate::query::Allowance::for_files(0))
+    }
+
+    /// [`Self::instance_total`], where a count over several files is paid from
+    /// `split`, which the stores of one request share. One table has its count
+    /// ready and pays nothing.
+    ///
+    /// It never queues behind whoever holds `conn` (#4392): it is the live
+    /// count when `conn` is free, otherwise the one the last export published.
+    pub fn instance_total_within(&self, split: &mut crate::query::Allowance) -> (usize, bool) {
+        if self.is_split() {
+            let (n, more) = crate::query::count_matching_within(
+                &self.read_conn(),
+                &crate::query::resources::process::PROCESS_INSTANCES,
+                &[],
+                split,
+            )
+            .or_corrupt("count the instances of a split store");
+            return (usize::try_from(n).unwrap_or(usize::MAX), more);
+        }
+        let n = match self.conn.try_lock() {
             Ok(conn) => self.count_total_on(&conn),
             Err(std::sync::TryLockError::Poisoned(e)) => self.count_total_on(&e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => self
                 .total_count_snapshot
                 .load(std::sync::atomic::Ordering::Relaxed),
-        }
+        };
+        (n, false)
     }
 
     /// The number of non-terminal (Active) process instances currently in the
@@ -12988,7 +13126,7 @@ impl ReadStore {
         }
         let mut live_and_newer = Vec::with_capacity(keys.len());
         {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.whole_conn();
             let mut live = conn.prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?;
             // Same-partition keys share their high bits, so their signed (i64
             // bit-pattern) order equals their unsigned order and a range scan on
@@ -13875,7 +14013,7 @@ impl ReadStore {
     /// `(message_key, subscription_key, process_definition_key)`. Joined to
     /// [`Self::correlated_message_subscriptions`] (possibly from another shard).
     pub fn message_correlation_definitions(&self) -> Vec<(Key, Key, String)> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT message_key, subscription_key, process_definition_key \
@@ -13963,7 +14101,7 @@ impl ReadStore {
         &self,
         decision_evaluation_key: Key,
     ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let sql = format!(
             "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
              WHERE decision_evaluation_key = ?1 ORDER BY idx"
@@ -14042,7 +14180,7 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> Vec<Key> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
@@ -14069,7 +14207,7 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
              WHERE decision_requirements_key = ?1",
@@ -22571,12 +22709,24 @@ pub enum AgentSearchGuard<'a> {
     Shared(HeldGuard<'a, Connection>),
     /// A file-backed shard's dedicated read-only search connection.
     Own(HeldGuard<'a, Option<Connection>>),
+    /// A reader of a split store and its history (ADR 0075), already inside
+    /// its read transaction.
+    Split(SplitReader<'a>),
 }
 
+/// See [`AgentSearchGuard::Split`].
+pub struct SplitReader<'a>(crate::query::conn::ReadConn<'a>);
+
 impl AgentSearchGuard<'_> {
+    /// Whether the guard opened the read transaction itself, and will end it.
+    fn is_begun(&self) -> bool {
+        matches!(self, Self::Split(_))
+    }
+
     fn conn(&self) -> rusqlite::Result<&Connection> {
         match self {
             Self::Shared(conn) => Ok(conn),
+            Self::Split(reader) => Ok(&reader.0),
             Self::Own(slot) => slot.as_ref().ok_or(rusqlite::Error::InvalidQuery),
         }
     }
@@ -22610,7 +22760,7 @@ impl AgentSearchSnapshot<'_, '_> {
         impl Drop for Rollback<'_, '_> {
             fn drop(&mut self) {
                 for guard in self.guards.iter().take(self.begun) {
-                    if let Ok(conn) = guard.conn() {
+                    if let (false, Ok(conn)) = (guard.is_begun(), guard.conn()) {
                         let _ = conn.execute_batch("ROLLBACK");
                     }
                 }
@@ -22618,10 +22768,12 @@ impl AgentSearchSnapshot<'_, '_> {
         }
         let mut tx = Rollback { guards, begun: 0 };
         for guard in guards {
-            guard
-                .conn()
-                .and_then(|c| c.execute_batch("BEGIN"))
-                .map_err(E::from)?;
+            if !guard.is_begun() {
+                guard
+                    .conn()
+                    .and_then(|c| c.execute_batch("BEGIN"))
+                    .map_err(E::from)?;
+            }
             tx.begun += 1;
         }
         // A deferred transaction takes its snapshot at its first read: pin
@@ -22916,6 +23068,9 @@ impl ReadStore {
     /// open a second, empty database. The dedicated connection opens the
     /// file SQLite resolved for `conn`, so it is always the same database.
     pub fn agent_search_guard(&self) -> rusqlite::Result<AgentSearchGuard<'_>> {
+        if self.is_split() {
+            return Ok(AgentSearchGuard::Split(SplitReader(self.read_conn())));
+        }
         let mut slot = self.search_conn.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             let Some(file) = self.search_file.as_deref() else {
@@ -48270,6 +48425,7 @@ mod agent_instance_search_tests {
     #[test]
     fn element_key_lookup_reads_only_its_matches() {
         use crate::query::resources::agent_wait::agents_for_element_keys;
+        let left = &mut crate::query::Allowance::for_rows(10);
         let store = store(2_000, 0);
         store
             .with_read_conn(|c| {
@@ -48287,14 +48443,15 @@ mod agent_instance_search_tests {
                     "{plan}"
                 );
                 // A non-owning (re-entry) key finds its agent.
-                let (keys, read) = agents_for_element_keys(c, &[201_234], 10)?;
+                let (keys, read) = agents_for_element_keys(c, &[201_234], 10, &[], left)?;
                 assert_eq!(keys, Some(vec![1_234]));
                 assert_eq!(read, 1);
-                let (keys, read) = agents_for_element_keys(c, &[101_234, 100_007, 5], 10)?;
+                let (keys, read) =
+                    agents_for_element_keys(c, &[101_234, 100_007, 5], 10, &[], left)?;
                 assert_eq!(keys, Some(vec![7, 1_234]));
                 assert_eq!(read, 2);
                 // More matches than allowed: the caller keeps its own path.
-                let (keys, _) = agents_for_element_keys(c, &[100_001, 100_002], 1)?;
+                let (keys, _) = agents_for_element_keys(c, &[100_001, 100_002], 1, &[], left)?;
                 assert_eq!(keys, None);
                 Ok(())
             })
@@ -52463,7 +52620,7 @@ mod terminal_capture_tests {
     fn export_paced(store: &ReadStore, events: &[Event], behind: bool) {
         let refs: Vec<&Event> = events.iter().collect();
         store.export_at_deferring_capture(None, &refs).unwrap();
-        while store.pace_terminal_captures(behind).unwrap() && !behind {}
+        while store.pace_terminal_captures(behind).unwrap() == Some(true) && !behind {}
     }
 
     /// The commits other connections made to `conn`'s database, as seen by
@@ -52844,5 +53001,105 @@ mod terminal_capture_tests {
         });
         assert!(hooked > 0);
         assert_eq!(evicted.count, 1);
+    }
+}
+
+/// An in-memory store opens as a copy of one empty store (#5102): a node opens
+/// one per promoted partition while it boots.
+#[cfg(all(test, feature = "native"))]
+mod in_memory_open_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use std::cell::Cell;
+
+    use rusqlite::Connection;
+
+    use super::{ReadStore, list_user_tables};
+
+    thread_local! {
+        /// How often this thread built the schema statement by statement.
+        pub(super) static SCHEMA_BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Everything a database holds: its schema, in creation order, and every
+    /// row of every table.
+    fn contents(conn: &Connection) -> Vec<String> {
+        let dump = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let columns = stmt.column_count();
+            stmt.query_map([], |r| {
+                (0..columns)
+                    .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .map(|row| format!("{sql}: {:?}", row.unwrap()))
+            .collect()
+        };
+        let mut all = dump("SELECT type, name, tbl_name, sql FROM main.sqlite_master");
+        for table in list_user_tables(conn).unwrap() {
+            all.extend(dump(&format!("SELECT * FROM main.\"{table}\"")));
+        }
+        all
+    }
+
+    #[test]
+    fn opening_an_in_memory_store_does_not_build_the_schema_again() {
+        let _first = ReadStore::open(None).expect("open");
+        let before = SCHEMA_BUILDS.with(Cell::get);
+        for _ in 0..3 {
+            ReadStore::open(None).expect("open");
+        }
+        assert_eq!(
+            SCHEMA_BUILDS.with(Cell::get) - before,
+            0,
+            "each open built the whole schema and every search index again"
+        );
+    }
+
+    #[test]
+    fn an_in_memory_store_holds_what_a_new_file_store_holds() {
+        let dir = tempfile_dir();
+        let file = ReadStore::open_inner(Some(&dir.join("read-model.sqlite")), false, None)
+            .expect("file store");
+        let memory = ReadStore::open(None).expect("in-memory store");
+        let expected = contents(&file.conn.lock().unwrap());
+        let actual = contents(&memory.conn.lock().unwrap());
+        drop(file);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(expected.len() > 100, "the dump reads the schema");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn in_memory_stores_do_not_share_their_contents() {
+        let count = |store: &ReadStore| -> i64 {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM meta WHERE k = 'only-here'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let written = ReadStore::open(None).expect("open");
+        let earlier = ReadStore::open(None).expect("open");
+        written
+            .conn
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO meta (k, v) VALUES ('only-here', 1)", [])
+            .unwrap();
+        let later = ReadStore::open(None).expect("open");
+        assert_eq!((count(&written), count(&earlier), count(&later)), (1, 0, 0));
+    }
+
+    fn tempfile_dir() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nano-in-memory-open-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

@@ -24,8 +24,12 @@ mod voter_restart;
 mod promotion_crash;
 /// #4891: a leader that campaigns again while its membership changes.
 mod reelect_membership;
+/// #4925: the same in a group of three voters, whose votes arrive late.
+mod reelect_three_voters;
 /// #5052: elections triggered faster than a vote is saved.
 mod repeated_elect;
+#[path = "tests/replayed_sole_voter.rs"]
+mod replayed_sole_voter;
 /// #4797: writes still waiting when a snapshot covers them.
 mod snapshot_over_pending_write;
 
@@ -9413,6 +9417,118 @@ async fn a_build_in_flight_during_retire_never_publishes() {
     let _ = std::fs::remove_dir_all(&snap_dir);
 }
 
+/// A live process other than this one, killed and reaped on drop, so a failed
+/// assertion leaves no zombie. Our own child, because a `/proc` mounted with
+/// `hidepid` hides those of other users.
+#[cfg(target_os = "linux")]
+struct LiveProcess(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl LiveProcess {
+    fn spawn() -> Self {
+        // `cat` runs until its stdin closes.
+        let child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn a live process");
+        Self(child)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LiveProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// #5134: the boot sweep removes the staging dirs of dead processes only, and
+/// counts them for its one log line.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_orphan_sweep_counts_what_it_removes_and_spares_live_processes() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let make = |name: String| {
+        let path = temp.path().join(name);
+        std::fs::create_dir(&path).expect("create dir");
+        path
+    };
+    // Above Linux's largest pid (2^22): no live process has these.
+    for pid in 4_000_000_000_u32..4_000_000_070 {
+        let dir = make(format!("{RAFT_SNAPSHOT_DIR_PREFIX}{pid}-p0-1-0"));
+        std::fs::write(dir.join("snap.tmp"), b"partial").expect("write partial");
+    }
+    let me = std::process::id();
+    let other = LiveProcess::spawn();
+    let live = other.0.id();
+    let kept = [
+        make(format!("{RAFT_SNAPSHOT_DIR_PREFIX}{me}-p0-1-0")),
+        make(format!("{RAFT_SNAPSHOT_DIR_PREFIX}{live}-p0-1-0")),
+        make("unrelated-4000000000-p0".to_string()),
+    ];
+
+    let swept = sweep_orphaned_snapshot_dirs_in(temp.path(), |path| std::fs::remove_dir_all(path));
+    assert_eq!((swept.removed, swept.failed), (70, 0), "{swept:?}");
+    assert!(swept.first_failure.is_none(), "{swept:?}");
+    assert!(kept.iter().all(|p| p.is_dir()), "a live dir was removed");
+    let left = std::fs::read_dir(temp.path()).expect("list").count();
+    assert_eq!(left, kept.len());
+
+    let again = sweep_orphaned_snapshot_dirs_in(temp.path(), |path| std::fs::remove_dir_all(path));
+    assert_eq!((again.removed, again.failed), (0, 0), "{again:?}");
+}
+
+/// #5134: a dir the boot sweep cannot remove does not stop it. It counts the
+/// failures, keeps the first, and ignores a dir another process swept first.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_orphan_sweep_carries_on_after_a_failed_removal_and_keeps_the_first() {
+    use std::io::ErrorKind;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    // Above Linux's largest pid (2^22): no live process has these.
+    let mut orphans: Vec<_> = (4_000_000_000_u32..4_000_000_008)
+        .map(|pid| {
+            let name = format!("{RAFT_SNAPSHOT_DIR_PREFIX}{pid}-p0-1-0");
+            let path = temp.path().join(name);
+            std::fs::create_dir(&path).expect("create dir");
+            path
+        })
+        .collect();
+
+    // `read_dir` order is unspecified, so outcomes go by attempt, not by path.
+    let attempts = std::cell::RefCell::new(Vec::new());
+    let swept = sweep_orphaned_snapshot_dirs_in(temp.path(), |path| {
+        let attempt = attempts.borrow().len();
+        attempts.borrow_mut().push(path.to_path_buf());
+        match attempt {
+            1 => Err(ErrorKind::NotFound.into()),
+            2 | 4 => Err(ErrorKind::PermissionDenied.into()),
+            _ => std::fs::remove_dir_all(path),
+        }
+    });
+
+    let attempts = attempts.into_inner();
+    let mut attempted = attempts.clone();
+    attempted.sort();
+    orphans.sort();
+    assert_eq!(attempted, orphans, "every orphan is attempted once");
+
+    let really_removed = orphans.iter().filter(|p| !p.exists()).count();
+    assert_eq!(really_removed, 5);
+    assert_eq!(
+        (swept.removed, swept.failed),
+        (really_removed, 2),
+        "{swept:?}"
+    );
+    let (path, error) = swept.first_failure.expect("a first failure");
+    assert_eq!(
+        (path, error.kind()),
+        (attempts[2].clone(), ErrorKind::PermissionDenied)
+    );
+}
+
 /// #1473 (defect 3): retiring a volatile member reclaims its temp snapshot
 /// staging dir; a durable member's snapshot dir is never touched.
 #[tokio::test]
@@ -14876,12 +14992,13 @@ async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
             Some(PartialCopy { of, from: 0 }),
             "an old membership does not complete the copy"
         );
-        // Leading from that prefix does not complete it either.
+        // Nor does an election asked for there: node 1 does not lead from an
+        // old membership (#5040).
         if of.is_some() {
             prefix.raft.trigger().elect().await.expect("elect");
             assert!(
-                prefix
-                    .wait_for_self_leadership(BUDGET)
+                !prefix
+                    .wait_for_self_leadership(std::time::Duration::from_secs(2))
                     .await
                     .expect("the core runs")
             );

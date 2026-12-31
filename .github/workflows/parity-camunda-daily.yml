@@ -91,6 +91,14 @@ jobs:
           CAMUNDA_REST_ADDRESS: http://localhost:8080
           CAMUNDA_LIVE_REQUIRED: '1'
         run: node --test formal/parity/runtime/job-priority.live.test.mjs
+      - name: History searches, live (#4594)
+        # Searches over active, completed and terminated instances. The same
+        # scenario runs against the Nano server with separate history files in
+        # server/tests/history_split_e2e.rs.
+        env:
+          CAMUNDA_REST_ADDRESS: http://localhost:8080
+          CAMUNDA_LIVE_REQUIRED: '1'
+        run: node --test formal/parity/runtime/history-search.live.test.mjs
       - name: Extension-acceptance probe (#1261)
         # Every registered Nano-only extension must be REJECTED (or honoured only
         # as inert metadata) by Camunda. A registered extension Camunda ACCEPTS

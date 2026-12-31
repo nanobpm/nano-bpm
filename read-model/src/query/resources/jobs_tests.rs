@@ -918,6 +918,7 @@ fn batched_residual_pages_like_the_per_key_residual() {
             let opts = ReadOptions {
                 budget: RowBudget(100_000),
                 explain: false,
+                split: None,
             };
             // `jobKey > ?` is not a declared operator: always residual.
             let residual = Predicate {
@@ -1076,6 +1077,7 @@ fn page_scan_behind_a_sparse_filter_fails_closed_on_the_step_budget() {
                 ReadOptions {
                     budget: RowBudget(100),
                     explain: false,
+                    split: None,
                 },
                 |_, _, _| Ok(true),
                 |_, k| Ok(k.to_vec()),
@@ -1810,6 +1812,7 @@ fn a_probe_that_finds_no_driver_leaves_the_ordinary_plan_its_budget() {
                 ReadOptions {
                     budget: RowBudget(usize::try_from(budget).unwrap()),
                     explain: false,
+                    split: None,
                 },
                 |_, _, _| Ok(true),
                 |_, k| Ok(k.to_vec()),

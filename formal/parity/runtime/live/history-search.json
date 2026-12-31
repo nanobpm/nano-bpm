@@ -1,0 +1,119 @@
+{
+  "instances": [
+    { "order": "a", "end": "completed" },
+    { "order": "b", "end": "active" },
+    { "order": "c", "end": "terminated" },
+    { "order": "d", "end": "completed" },
+    { "order": "e", "end": "active" },
+    { "order": "f", "end": "terminated" },
+    { "order": "g", "end": "completed" }
+  ],
+  "searches": [
+    {
+      "name": "all instances, oldest first",
+      "path": "/process-instances/search",
+      "body": {
+        "filter": { "processDefinitionId": "$process" },
+        "sort": [{ "field": "processInstanceKey", "order": "ASC" }]
+      },
+      "fields": ["processInstanceKey", "state"],
+      "expect": [
+        [0, "COMPLETED"], [1, "ACTIVE"], [2, "TERMINATED"], [3, "COMPLETED"],
+        [4, "ACTIVE"], [5, "TERMINATED"], [6, "COMPLETED"]
+      ]
+    },
+    {
+      "name": "all instances, newest first",
+      "path": "/process-instances/search",
+      "body": {
+        "filter": { "processDefinitionId": "$process" },
+        "sort": [{ "field": "processInstanceKey", "order": "DESC" }]
+      },
+      "fields": ["processInstanceKey"],
+      "expect": [[6], [5], [4], [3], [2], [1], [0]]
+    },
+    {
+      "name": "completed instances",
+      "path": "/process-instances/search",
+      "body": {
+        "filter": { "processDefinitionId": "$process", "state": "COMPLETED" },
+        "sort": [{ "field": "processInstanceKey", "order": "ASC" }]
+      },
+      "fields": ["processInstanceKey"],
+      "expect": [[0], [3], [6]]
+    },
+    {
+      "name": "active and terminated instances",
+      "path": "/process-instances/search",
+      "body": {
+        "filter": {
+          "processDefinitionId": "$process",
+          "state": { "$in": ["ACTIVE", "TERMINATED"] }
+        },
+        "sort": [{ "field": "processInstanceKey", "order": "ASC" }]
+      },
+      "fields": ["processInstanceKey", "state"],
+      "expect": [[1, "ACTIVE"], [2, "TERMINATED"], [4, "ACTIVE"], [5, "TERMINATED"]]
+    },
+    {
+      "name": "instances by the value of a variable",
+      "path": "/process-instances/search",
+      "body": {
+        "filter": {
+          "processDefinitionId": "$process",
+          "variables": [{ "name": "order", "value": "\"d\"" }]
+        }
+      },
+      "fields": ["processInstanceKey", "state"],
+      "expect": [[3, "COMPLETED"]]
+    },
+    {
+      "name": "one completed instance by its key",
+      "path": "/process-instances/search",
+      "body": { "filter": { "processInstanceKey": "$instance:6" } },
+      "fields": ["processInstanceKey", "state"],
+      "expect": [[6, "COMPLETED"]]
+    },
+    {
+      "name": "the work of every instance",
+      "path": "/element-instances/search",
+      "body": {
+        "filter": { "processDefinitionId": "$process", "elementId": "work" },
+        "sort": [{ "field": "elementInstanceKey", "order": "ASC" }]
+      },
+      "fields": ["processInstanceKey", "state"],
+      "expect": [
+        [0, "COMPLETED"], [1, "ACTIVE"], [2, "TERMINATED"], [3, "COMPLETED"],
+        [4, "ACTIVE"], [5, "TERMINATED"], [6, "COMPLETED"]
+      ]
+    },
+    {
+      "name": "the jobs of every instance",
+      "path": "/jobs/search",
+      "body": {
+        "filter": { "processDefinitionId": "$process" },
+        "sort": [{ "field": "jobKey", "order": "ASC" }]
+      },
+      "fields": ["processInstanceKey", "state"],
+      "expect": [
+        [0, "COMPLETED"], [1, "CREATED"], [2, "CANCELED"], [3, "COMPLETED"],
+        [4, "CREATED"], [5, "CANCELED"], [6, "COMPLETED"]
+      ]
+    },
+    {
+      "name": "the variable of a completed instance",
+      "path": "/variables/search",
+      "body": { "filter": { "processInstanceKey": "$instance:0", "name": "order" } },
+      "fields": ["processInstanceKey", "name", "value"],
+      "expect": [[0, "order", "\"a\""]]
+    },
+    {
+      "name": "the variable of a terminated instance",
+      "path": "/variables/search",
+      "body": { "filter": { "processInstanceKey": "$instance:2", "name": "order" } },
+      "fields": ["processInstanceKey", "name", "value"],
+      "expect": [[2, "order", "\"c\""]]
+    }
+  ],
+  "pageLimits": [2, 100]
+}

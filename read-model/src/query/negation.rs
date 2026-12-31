@@ -35,6 +35,7 @@ use super::resources::indexes_on;
 use super::step_budget::{
     STEP_GRANULARITY, STEPS_PER_ROW, is_interrupt, steps_for_rows, with_step_budget,
 };
+use crate::store::history::sources;
 
 /// The most matches a range-driven read may sort.
 pub const SPARSE_ROWS: u64 = 1_000;
@@ -53,6 +54,8 @@ const DRIVER_KEY: &str = "nano_drv_k";
 /// The key subquery that drives a read, with its bound values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Driver {
+    /// The table it reads, as the resource names it.
+    table: &'static str,
     sql: String,
     pub(crate) params: Vec<Value>,
 }
@@ -96,6 +99,7 @@ fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
         // second binding could pass SQLite's variable limit.
         let term = format!("{} {op} {cutoff}", operand(f.column));
         return Some(Driver {
+            table: resource.table,
             sql: arm(resource, &term),
             params: Vec::new(),
         });
@@ -140,7 +144,11 @@ fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
         .map(|t| arm(resource, t))
         .collect::<Vec<_>>()
         .join(" UNION ALL ");
-    Some(Driver { sql, params })
+    Some(Driver {
+        table: resource.table,
+        sql,
+        params,
+    })
 }
 
 /// Whether an equality on a key field already narrows the read to that key's
@@ -308,8 +316,9 @@ pub(crate) fn trial_steps(rows: usize, steps: u64) -> u64 {
 /// The driver for a read that may spend `steps` VM instructions: the one of
 /// `candidates` with the fewest matches, when they are few enough, or `None`
 /// for the ordinary plan. Also returns the steps the probes spent, about a
-/// quarter of `steps` at most. They come on top of `steps`: the caller runs
-/// the chosen plan with all of it, so choosing takes nothing from it.
+/// quarter of `steps` at most. In a read of one table they come on top of
+/// `steps`: the chosen plan runs with all of it, so choosing takes nothing
+/// from it. A read of several files pays them from its allowance.
 pub(crate) fn choose(
     conn: &Connection,
     candidates: Vec<Driver>,
@@ -324,7 +333,8 @@ pub(crate) fn choose(
     let mut best = None;
     let mut left = (steps / 4).min(steps_for_rows(SPARSE_ROWS));
     for driver in candidates {
-        if left == 0 {
+        // A view over a history segment (ADR 0075) is read whole for each key.
+        if left == 0 || !sources::is_indexed(conn, driver.table) {
             break;
         }
         let mut stmt = conn.prepare_cached(&format!("{} LIMIT ?", driver.sql))?;
@@ -375,6 +385,14 @@ pub(crate) struct Probe {
     pub(crate) budget_steps: u64,
 }
 
+impl Probe {
+    /// What a budget that counts every instruction pays, also those of a probe
+    /// too short for the progress handler.
+    pub(crate) fn cost(&self) -> u64 {
+        self.vm_steps.max(self.budget_steps)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +432,7 @@ mod tests {
         let opts = ReadOptions {
             budget: RowBudget(1_000_000),
             explain: false,
+            split: None,
         };
         let (p, stats) =
             select_page(c, r, spec, opts, |_, _, _| Ok(true), |_, k| Ok(k.to_vec())).unwrap();
@@ -487,6 +506,7 @@ mod tests {
                                 ReadOptions {
                                     budget: RowBudget(10_000),
                                     explain: false,
+                                    split: None,
                                 },
                                 |_, _, _| Ok(true),
                                 |_, k| Ok(k.to_vec()),
@@ -1080,6 +1100,7 @@ mod tests {
                     let opts = ReadOptions {
                         budget: RowBudget(1_000_000),
                         explain: false,
+                        split: None,
                     };
                     let mut seen = Vec::new();
                     let (p, stats) = select_page(
@@ -1335,6 +1356,7 @@ mod tests {
                     let opts = ReadOptions {
                         budget: RowBudget(usize::try_from(rows).unwrap()),
                         explain: false,
+                        split: None,
                     };
                     let page = select_page(
                         c,

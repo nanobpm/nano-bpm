@@ -13,13 +13,20 @@
 //!   aggregated in SQL (`GROUP BY element_id` over a covering index), so the
 //!   statistics route never loads element-instance rows.
 
+use std::ops::ControlFlow;
+
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
+use crate::query::compiler::drive;
+use crate::query::negation::{self, Purpose};
+use crate::query::read::where_sql;
+use crate::query::step_budget::settle;
 use crate::query::testing::QueryShape;
 use crate::query::{
-    ColumnType, FieldDecl, IndexDecl, Op, QuerySpec, QueryStats, ReadModelError, ResourceDecl,
-    Value, compile, count_matching_capped_stats,
+    Allowance, ColumnType, FieldDecl, IndexDecl, Op, QuerySpec, QueryStats, ReadModelError,
+    ResourceDecl, Value, candidate_keys, compile, count_matching_capped_within, predicate_clauses,
 };
+use crate::store::history::sources;
 use crate::store::{ELEMENT_INSTANCE_COLS, map_element_instance};
 use crate::{ElementInstanceRow, ElementInstanceState};
 
@@ -502,16 +509,107 @@ pub const COUNT_SCAN_CAP: usize = 10_000;
 /// [`count`] bounded to `cap` matches and to the VM steps that many rows pay
 /// for, so neither a broad filter nor one no index can seek walks the table.
 /// Returns `(min(n, cap), complete, cost)`; `complete == false` means the
-/// total is a lower bound (`hasMoreTotalItems`).
+/// total is a lower bound (`hasMoreTotalItems`). The shards of one request
+/// share `split`.
 pub fn count_capped(
     conn: &Connection,
     spec: &QuerySpec,
     cap: usize,
+    split: &mut Allowance,
 ) -> Result<(u64, bool, QueryStats), ReadModelError> {
     let cap = u64::try_from(cap).unwrap_or(u64::MAX);
     let (n, capped, stats) =
-        count_matching_capped_stats(conn, &ELEMENT_INSTANCES, &spec.predicates, cap)?;
+        count_matching_capped_within(conn, &ELEMENT_INSTANCES, &spec.predicates, cap, split)?;
     Ok((n, !capped, stats))
+}
+
+/// How many element instances `matches` accepts of those `spec`'s pushed-down
+/// predicates select, for a filter SQL cannot fully express: as
+/// [`count_capped`], where `cap` bounds the candidates examined. In a split
+/// store every candidate and all SQLite work is paid from `split`, which the
+/// shards of one request share.
+pub fn count_matched_capped(
+    conn: &Connection,
+    spec: &QuerySpec,
+    cap: usize,
+    split: &mut Allowance,
+    matches: &mut dyn FnMut(&ElementInstanceRow) -> bool,
+) -> Result<(u64, bool, QueryStats), ReadModelError> {
+    let mut stats = QueryStats::default();
+    let mut matched = 0_u64;
+    let Some(request) = sources::placed(conn, &ELEMENT_INSTANCES) else {
+        let spec = QuerySpec {
+            limit: cap.saturating_add(1),
+            ..spec.clone()
+        };
+        let (mut keys, cost) = candidate_keys(conn, &ELEMENT_INSTANCES, &spec)?;
+        stats.add(&cost);
+        let complete = keys.len() <= cap;
+        keys.truncate(cap);
+        for row in fetch(conn, &keys)? {
+            matched = matched.saturating_add(u64::from(matches(&row)));
+        }
+        return Ok((matched, complete, stats));
+    };
+    let mut complete = true;
+    let steps = split.steps();
+    let visited = request.visit(
+        conn,
+        &ELEMENT_INSTANCES,
+        &spec.predicates,
+        split,
+        &|_| false,
+        &mut |c, named, left| {
+            let room = left.rows().min(cap);
+            let budget = left.steps();
+            let more = left.pay(|cost| {
+                // What SQL cannot decide, `matches` does.
+                let mut w = predicate_clauses(named, &spec.predicates)?;
+                let (driver, probe) = negation::choose(
+                    c,
+                    negation::candidates(named, &spec.predicates, Purpose::Count),
+                    budget,
+                )?;
+                cost.vm_steps = probe.cost();
+                let from = drive(named, driver.as_ref(), &mut w.clauses, &mut w.params);
+                // One candidate more shows that the count is not complete.
+                let mut stmt = c.prepare(&format!(
+                    "SELECT {ELEMENT_INSTANCE_COLS} FROM {from}{} LIMIT {}",
+                    where_sql(&w.clauses),
+                    i64::try_from(room).unwrap_or(i64::MAX).saturating_add(1),
+                ))?;
+                let (mut seen, mut more) = (0_usize, false);
+                let mut rows = stmt.query(params_from_iter(w.params.iter()))?;
+                while let Some(r) = rows.next()? {
+                    if seen == room {
+                        more = true;
+                        break;
+                    }
+                    seen = seen.saturating_add(1);
+                    matched = matched.saturating_add(u64::from(matches(&map_element_instance(r)?)));
+                }
+                drop(rows);
+                cost.add_statement(&stmt, seen);
+                stats.add(cost);
+                settle(&stmt)?;
+                Ok(more)
+            })?;
+            complete = !more;
+            Ok(if more {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        },
+    );
+    match visited {
+        // What was counted so far is a lower bound.
+        Err(ReadModelError::RowBudgetExceeded { .. }) => complete = false,
+        r => r?,
+    }
+    // Also what opening the files took.
+    stats.vm_steps = stats.vm_steps.max(steps.saturating_sub(split.steps()));
+    Ok((matched, complete, stats))
 }
 
 /// Per-element counters of one process instance's element instances.
@@ -1048,7 +1146,7 @@ mod tests {
     }
 
     fn capped(c: &Connection, spec: &QuerySpec, cap: usize) -> (u64, bool) {
-        let (n, complete, _) = count_capped(c, spec, cap).unwrap();
+        let (n, complete, _) = count_capped(c, spec, cap, &mut Allowance::for_rows(cap)).unwrap();
         (n, complete)
     }
 
@@ -1264,6 +1362,7 @@ mod tests {
                         let opts = crate::query::ReadOptions {
                             budget: crate::query::RowBudget(1_000),
                             explain: false,
+                            split: None,
                         };
                         let (page, stats) = crate::query::select_page(
                             c,
@@ -1275,7 +1374,12 @@ mod tests {
                         )?;
                         assert_eq!(page.items.len(), 1);
                         assert!(stats.rows_scanned <= 2, "{stats:?}");
-                        let (n, complete, counted) = count_capped(c, &spec, COUNT_SCAN_CAP)?;
+                        let (n, complete, counted) = count_capped(
+                            c,
+                            &spec,
+                            COUNT_SCAN_CAP,
+                            &mut Allowance::for_rows(COUNT_SCAN_CAP),
+                        )?;
                         assert_eq!((n, complete, counted.rows_scanned), (60, true, 60));
                         assert!(stats.vm_steps > 0 && counted.vm_steps > 0);
                         Ok(stats.vm_steps + counted.vm_steps)

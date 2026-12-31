@@ -701,3 +701,104 @@ async fn start_and_end_dates_are_the_recorded_instants() {
         assert_eq!(&summary(&body), want);
     }
 }
+
+/// A server whose shards are split stores (ADR 0075). `shards` has the number
+/// of `task` elements of every completed instance, each in a file of its own.
+fn split_server(dir: &std::path::Path, shards: &[&[u64]]) -> ServerImpl {
+    use crate::search::remaining::split_total_tests::split_events;
+    let shard = |partition: u64, instances: &[u64]| {
+        let base = partition << nanobpmn_engine_core::LOCAL_BITS;
+        let mut next = base + 1_000;
+        let mut events = Vec::new();
+        for (i, elements) in (1..).zip(instances) {
+            let instance_key = base + i;
+            events.push(Event::ProcessInstanceCreated {
+                instance_key,
+                process_id: "p".to_string(),
+                variables: std::collections::BTreeMap::new(),
+                created_at: 0,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: 0,
+                version: 0,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+            });
+            for _ in 0..*elements {
+                next += 1;
+                events.push(Event::ElementActivated {
+                    instance_key,
+                    element_instance_key: next,
+                    element_id: "task".into(),
+                    scope: 0,
+                });
+            }
+            events.push(Event::ProcessInstanceCompleted { instance_key });
+        }
+        std::sync::Arc::new(split_events(dir, partition, &events))
+    };
+    let shards = (0..)
+        .zip(shards)
+        .map(|(p, instances)| (p, shard(p, instances)))
+        .collect();
+    ServerImpl {
+        store: std::sync::Arc::new(crate::readstore::ReadModel::from_shards(shards)),
+        ..Default::default()
+    }
+}
+
+/// Q4: a page whose candidates in the files exceed the allowance is refused.
+/// The in-memory search has no allowance and would read the whole history.
+#[tokio::test]
+async fn a_split_page_over_its_allowance_is_refused_not_searched_in_memory() {
+    const LIMIT: u16 = 10_000;
+    let files = SEARCH_ROW_BUDGET / usize::from(LIMIT);
+    let query = |limit| {
+        serde_json::from_value(serde_json::json!({
+            "sort": [{ "field": "elementId", "order": "ASC" }],
+            "page": { "limit": limit },
+        }))
+        .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let server = split_server(dir.path(), &[&vec![u64::from(LIMIT); files + 1]]);
+    let small = server.search_element_instances_impl(&Some(query(2))).await;
+    let small = result_json(&small.unwrap());
+    assert_eq!(small["items"].as_array().map(Vec::len), Some(2), "{small}");
+    let large = Some(query(LIMIT));
+    match server.search_element_instances_impl(&large).await.unwrap() {
+        Resp::Status400_TheProvidedDataIsNotValid(problem) => {
+            let detail = format!("{problem:?}");
+            assert!(detail.contains(&SEARCH_ROW_BUDGET.to_string()), "{detail}");
+        }
+        _ => panic!("the page was served past its allowance"),
+    }
+}
+
+/// Q4: the total of a filter only the matcher decides is paid from the one
+/// allowance the shards of a request share, and is a lower bound past it.
+#[tokio::test]
+async fn a_residual_total_of_split_shards_shares_one_allowance() {
+    let query = Some(
+        serde_json::from_value(serde_json::json!({
+            "filter": { "elementId": "task" },
+            "page": { "limit": 2 },
+        }))
+        .unwrap(),
+    );
+    let page = |elements: u64| {
+        let query = query.clone();
+        async move {
+            let dir = tempfile::tempdir().unwrap();
+            let server = split_server(dir.path(), &[&[elements], &[elements]]);
+            let r = result_json(&server.search_element_instances_impl(&query).await.unwrap());
+            assert_eq!(r["items"].as_array().map(Vec::len), Some(2), "{r}");
+            let total = r["page"]["totalItems"].as_u64().unwrap();
+            (total, r["page"]["hasMoreTotalItems"] == true)
+        }
+    };
+    assert_eq!(page(20).await, (40, false));
+    let (total, more) = page(8_000).await;
+    let cap = u64::try_from(COUNT_SCAN_CAP).unwrap();
+    assert!((3..=cap).contains(&total) && more, "{total} {more}");
+}

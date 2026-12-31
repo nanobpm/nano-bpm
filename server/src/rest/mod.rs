@@ -11,6 +11,7 @@ mod elements;
 mod incidents;
 mod jobs;
 mod messaging;
+mod resources;
 
 #[cfg(test)]
 pub(crate) use cluster_admin::{
@@ -27,6 +28,12 @@ pub(crate) use jobs::JobChanges;
 pub(crate) use jobs::{BEFORE_LOCK_END, BEFORE_PROJECTION, JobPark};
 #[cfg(test)]
 pub(crate) use messaging::conditional_start_instances;
+#[cfg(test)]
+pub(crate) use resources::{
+    DEPLOY_MODEL_CAPABILITY_UNAVAILABLE, DEPLOY_OWNERS_SATURATED, DEPLOY_RECEIVE_TASK_UNAVAILABLE,
+    check_replication_event_sizes, deploy_error_status, deploy_error_title, deploy_problem,
+    forward_deploy_response, tests::eventually,
+};
 
 #[cfg(test)]
 mod tests;
@@ -43,4 +50,5 @@ pub(crate) const AREA_SOURCES: &[(&str, &str)] = &[
     ("incidents.rs", include_str!("incidents.rs")),
     ("jobs.rs", include_str!("jobs.rs")),
     ("messaging.rs", include_str!("messaging.rs")),
+    ("resources.rs", include_str!("resources.rs")),
 ];
