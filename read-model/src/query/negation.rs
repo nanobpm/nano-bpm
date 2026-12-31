@@ -12,21 +12,23 @@
 //! order walk, which passes every absent row when few are present. Any other
 //! range is already planned as a seek and needs no choice here, and neither
 //! does a floor the ordinary plan seeks: beside a tighter filter on its field
-//! ([`superseded`]), or alone in a read that needs no other order
-//! ([`seeks_alone`]).
+//! ([`superseded`]), or through an index that also serves the read's
+//! equalities and order ([`index_seeks`]).
 //!
 //! Neither plan is right for both cases and nothing in the query tells them
 //! apart, so [`choose`] looks: it reads at most [`SPARSE_ROWS`] entries of
 //! the ranges. If they end there, the read is *driven* by the ranges and
-//! sorts at most that many rows. Otherwise the ordinary order walk runs, and
-//! stops at its `LIMIT`. Both plans keep the original predicate, so the
+//! sorts at most that many rows; of several such filters the one with the
+//! fewest matches drives. Otherwise the ordinary order walk runs, and stops
+//! at its `LIMIT`. Both plans keep the original predicate, so the
 //! choice can only change what a read costs, never what it returns.
 
 use rusqlite::Connection;
 
 use super::ReadModelError;
 use super::compiler::{Predicate, ROWID, Sort, is_presence_floor, operand};
-use super::field::{ColumnType, Op, ResourceDecl, Value};
+use super::field::{ColumnType, FieldDecl, Op, ResourceDecl, Value};
+use super::resources::indexes_on;
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
 
 /// The most matches a range-driven read may sort.
@@ -179,17 +181,68 @@ fn superseded(resource: &ResourceDecl, predicates: &[Predicate], at: usize) -> b
         })
 }
 
-/// Whether the ordinary plan reads the lone filter `p` as one index range,
-/// stopping at its `LIMIT`: a presence floor, when the rows are wanted in no
-/// order or in the order of its own field.
-fn seeks_alone(resource: &ResourceDecl, p: &Predicate, order: Order<'_>) -> bool {
-    resource
-        .field(&p.field)
-        .is_some_and(|f| is_presence_floor(f, p))
-        && match order {
-            Order::Any => true,
-            Order::By(sort) => matches!(sort, [s] if s.field == p.field),
+/// Whether a declared index seeks the presence floor `floor` behind every
+/// equality of `predicates` and yields the rows in `order`, so the ordinary
+/// plan reads only rows inside the floor and stops at its `LIMIT`. False when
+/// another filter could be seeked too: the planner may then prefer its index.
+fn index_seeks(
+    resource: &ResourceDecl,
+    predicates: &[&Predicate],
+    floor: &Predicate,
+    order: Order<'_>,
+) -> bool {
+    let Some(f) = resource
+        .field(&floor.field)
+        .filter(|f| is_presence_floor(f, floor))
+    else {
+        return false;
+    };
+    let descending = match order {
+        Order::Any => None,
+        Order::By([s]) if s.field == floor.field => Some(s.descending),
+        Order::By(_) => return false,
+    };
+    let mut equal: Vec<(&FieldDecl, &Predicate)> = Vec::new();
+    for p in predicates.iter().copied().filter(|p| *p != floor) {
+        let Some(g) = resource.field(&p.field) else {
+            return false;
+        };
+        match p.op {
+            // Left to the in-memory matcher, or not seekable.
+            _ if !g.ops.contains(&p.op) => {}
+            Op::Neq | Op::NotIn => {}
+            // An `IN` of several values yields one ordered run per value.
+            Op::Eq => equal.push((g, p)),
+            Op::In if p.values.len() == 1 || descending.is_none() => equal.push((g, p)),
+            _ => return false,
         }
+    }
+    indexes_on(resource.table).any(|idx| {
+        let Some((lead, rest)) = idx.columns.split_at_checked(equal.len()) else {
+            return false;
+        };
+        let range = rest.first().copied().unwrap_or_default();
+        let (column, falls) = match range.strip_suffix(" DESC") {
+            Some(c) => (c, true),
+            None => (range, false),
+        };
+        column == f.column
+            && descending.is_none_or(|d| d == falls)
+            && lead
+                .iter()
+                .all(|c| equal.iter().any(|(g, _)| g.column == *c))
+            && equal.iter().all(|(g, _)| lead.contains(&g.column))
+            && idx.where_clause.is_none_or(|w| {
+                equal.iter().any(|(g, p)| {
+                    resource.guards.iter().any(|guard| {
+                        guard.field == g.name
+                            && !guard.sole
+                            && guard.implied_by(&p.values)
+                            && guard.sql(&operand(g.column)) == w
+                    })
+                })
+            })
+    })
 }
 
 /// The order a read wants its rows in.
@@ -202,9 +255,9 @@ pub(crate) enum Order<'a> {
 }
 
 /// The driver for a read of `predicates` (already validated) in `order` that may spend
-/// `steps` VM instructions: the first candidate filter with few enough matches, or
-/// `None` for the ordinary plan. Also returns the steps the probes spent,
-/// at most a quarter of `steps`.
+/// `steps` VM instructions: the candidate filter with the fewest matches, when
+/// they are few enough, or `None` for the ordinary plan. Also returns the steps
+/// the probes spent, at most a quarter of `steps`.
 pub(crate) fn choose(
     conn: &Connection,
     resource: &ResourceDecl,
@@ -223,18 +276,29 @@ pub(crate) fn choose(
         .filter(|(i, _)| !superseded(resource, predicates, *i))
         .map(|(_, p)| p)
         .collect();
-    if matches!(candidates.as_slice(), [p] if seeks_alone(resource, p, order)) {
-        return Ok((None, probe));
-    }
-    let rows = SPARSE_ROWS.min(steps / BUDGET_STEPS_PER_ROW);
+    // Negations first: the ordinary plan never seeks one, so they have the
+    // first claim on the probes' budget.
+    let (negations, floors): (Vec<&Predicate>, Vec<&Predicate>) = candidates
+        .iter()
+        .copied()
+        .partition(|p| matches!(p.op, Op::Neq | Op::NotIn));
+    let probed = negations.into_iter().chain(
+        floors
+            .into_iter()
+            .filter(|p| !index_seeks(resource, &candidates, p, order)),
+    );
+    // A probe reads up to `limit` keys, and its filter drives the read if it
+    // ends sooner. The next one then only has to beat it.
+    let mut limit = SPARSE_ROWS
+        .min(steps / BUDGET_STEPS_PER_ROW)
+        .saturating_add(1);
+    let mut best = None;
     let mut left = (steps / 4).min(steps_for_rows(SPARSE_ROWS));
-    for driver in candidates.into_iter().filter_map(|p| ranges(resource, p)) {
+    for driver in probed.filter_map(|p| ranges(resource, p)) {
         let mut stmt = conn.prepare_cached(&format!("{} LIMIT ?", driver.sql))?;
         stmt.reset_status(rusqlite::StatementStatus::VmStep);
         let mut params = driver.params.clone();
-        params.push(Value::Int(
-            i64::try_from(rows.saturating_add(1)).unwrap_or(i64::MAX),
-        ));
+        params.push(Value::Int(i64::try_from(limit).unwrap_or(i64::MAX)));
         let mut seen = 0u64;
         let (r, spent) = with_step_budget(left, || -> Result<(), ReadModelError> {
             let mut rs = stmt.query(rusqlite::params_from_iter(params.iter()))?;
@@ -250,14 +314,20 @@ pub(crate) fn choose(
         probe.budget_steps = probe.budget_steps.saturating_add(spent.steps);
         left = left.saturating_sub(spent.steps);
         match r {
-            Ok(()) if seen <= rows => return Ok((Some(driver), probe)),
+            Ok(()) if seen < limit => {
+                limit = seen;
+                best = Some(driver);
+                if seen == 0 {
+                    break;
+                }
+            }
             Ok(()) => {}
             // No index seeks these ranges: the order walk is no worse.
-            Err(e) if spent.exhausted && is_interrupt(&e) => return Ok((None, probe)),
+            Err(e) if spent.exhausted && is_interrupt(&e) => break,
             Err(e) => return Err(e),
         }
     }
-    Ok((None, probe))
+    Ok((best, probe))
 }
 
 /// What [`choose`] spent.
@@ -273,9 +343,11 @@ pub(crate) struct Probe {
 mod tests {
     use super::*;
     use crate::ReadStore;
-    use crate::query::read::explain;
+    use crate::query::compiler::compile;
+    use crate::query::read::{exact_where, explain};
+    use crate::query::resources::FAMILIES;
     use crate::query::resources::decisions::DECISION_INSTANCES;
-    use crate::query::resources::jobs::{CLOSED_STATES, JOBS, OPEN_STATES};
+    use crate::query::resources::jobs::{CLOSED_STATES, CLOSED_WHERE, JOBS, OPEN_STATES};
     use crate::query::step_budget::steps_for_rows;
     use crate::query::{
         PageDirection, QuerySpec, QueryStats, ReadOptions, RowBudget, candidate_keys,
@@ -664,6 +736,239 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(run(2_000), run(8_000));
+    }
+
+    /// A floor behind an equality is not probed when one compound index seeks
+    /// both and gives the page order (#5072): the read costs the same however
+    /// many jobs of other types are dated, whether the type has jobs or not.
+    #[test]
+    fn a_floor_a_compound_index_seeks_is_not_probed() {
+        let run = |n: i64| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed(c, n, |k| {
+                        ((if k > n - 3 { "rare" } else { "bulk" }).into(), 4)
+                    });
+                    c.execute("UPDATE jobs SET created_at_ms = key", [])?;
+                    let text = |op, v: &[&str]| {
+                        let v = v.iter().map(|v| Value::Text((*v).into())).collect();
+                        Predicate::new("type", op, v)
+                    };
+                    let rare: Vec<i64> = (n - 2..=n).collect();
+                    let mut costs = Vec::new();
+                    for (ty, want) in [
+                        (text(Op::Eq, &["missing"]), vec![]),
+                        (text(Op::In, &["missing"]), vec![]),
+                        (text(Op::Eq, &["rare"]), rare),
+                    ] {
+                        let floor = Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]);
+                        for p in [vec![ty.clone(), floor.clone()], vec![floor, ty]] {
+                            let (count, _, cost) =
+                                count_matching_capped_stats(c, &JOBS, &p, 1_000)?;
+                            assert_eq!(count, want.len() as u64, "{p:?}");
+                            costs.push(cost.vm_steps);
+                            for descending in [false, true] {
+                                let (keys, stats) = page(
+                                    c,
+                                    &QuerySpec {
+                                        predicates: p.clone(),
+                                        sort: vec![Sort {
+                                            field: "creationTime".into(),
+                                            descending,
+                                        }],
+                                        limit: 20,
+                                        ..QuerySpec::default()
+                                    },
+                                );
+                                let mut want = want.clone();
+                                if descending {
+                                    want.reverse();
+                                }
+                                assert_eq!(keys, want, "{p:?}");
+                                costs.push(stats.vm_steps);
+                            }
+                        }
+                    }
+                    Ok(costs)
+                })
+                .unwrap()
+        };
+        let costs = run(2_000);
+        assert!(costs.iter().all(|c| *c < SPARSE_ROWS), "{costs:?}");
+        assert_eq!(costs, run(8_000));
+    }
+
+    /// [`index_seeks`] agrees with the planner on every index it accepts: the
+    /// ordinary plan seeks the floor behind the index's equalities and, for a
+    /// page, sorts nothing. Beside a negation or a cursor too.
+    #[test]
+    fn the_planner_uses_every_index_that_seeks_a_floor() {
+        let store = ReadStore::open(None).unwrap();
+        let mut wrong = Vec::new();
+        let mut checked = std::collections::BTreeMap::new();
+        let resources = FAMILIES.iter().flat_map(|f| {
+            f.resources
+                .iter()
+                .chain(f.cost_twins.iter().map(|(_, twin)| twin))
+        });
+        for r in resources.filter(|r| r.key_column != ROWID) {
+            let by_column = |c: &str| r.fields.iter().find(|f| f.column == c);
+            let mut check = |lead: &[&FieldDecl], range: &str, guarded: bool| {
+                let column = range.trim_end_matches(" DESC");
+                let Some(f) = by_column(column) else { return };
+                let floor = Predicate::new(f.name, Op::Gt, vec![Value::Int(0)]);
+                if !f.ops.contains(&Op::Gt)
+                    || !is_presence_floor(f, &floor)
+                    || lead.iter().any(|g| g.ty == ColumnType::Key)
+                {
+                    return;
+                }
+                let sort = [Sort {
+                    field: f.name.into(),
+                    descending: range != column,
+                }];
+                let value = |g: &FieldDecl, i: i64| match g.ty {
+                    ColumnType::Text => Value::Text(format!("v{i}")),
+                    _ if guarded => Value::Int(CLOSED_STATES[usize::try_from(i).unwrap()]),
+                    _ => Value::Int(1 + i),
+                };
+                for (op, n) in [(Op::Eq, 1), (Op::In, 1), (Op::In, 3)] {
+                    let mut p: Vec<Predicate> = lead
+                        .iter()
+                        .filter(|g| g.ops.contains(&op))
+                        .map(|g| Predicate::new(g.name, op, (0..n).map(|i| value(g, i)).collect()))
+                        .collect();
+                    if p.len() < lead.len() {
+                        continue;
+                    }
+                    p.push(floor.clone());
+                    let not = r.fields.iter().find(|g| {
+                        g.ops.contains(&Op::Neq)
+                            && g.name != f.name
+                            && lead.iter().all(|l| l.name != g.name)
+                    });
+                    for not in [None, not] {
+                        let mut p = p.clone();
+                        if let Some(g) = not {
+                            p.push(Predicate::new(g.name, Op::Neq, vec![value(g, 0)]));
+                        }
+                        for order in [Order::Any, Order::By(&sort)] {
+                            let page = matches!(order, Order::By(_));
+                            if (page && !f.sortable)
+                                || !index_seeks(r, &p.iter().collect::<Vec<_>>(), &floor, order)
+                            {
+                                continue;
+                            }
+                            let mut reads = Vec::new();
+                            if let Order::By(sort) = order {
+                                let cursor = crate::query::Cursor {
+                                    sort_values: vec![Value::Int(5)],
+                                    key: 5,
+                                };
+                                for cursor in [None, Some(cursor)] {
+                                    for direction in [PageDirection::After, PageDirection::Before] {
+                                        let s = QuerySpec {
+                                            predicates: p.clone(),
+                                            sort: sort.to_vec(),
+                                            cursor: cursor.clone(),
+                                            limit: 20,
+                                            direction,
+                                        };
+                                        let q = compile(r, &s, None, 21).unwrap();
+                                        reads.push((q.sql, q.params, cursor.is_none()));
+                                    }
+                                }
+                            } else {
+                                let (filter, params) = exact_where(r, &p).unwrap();
+                                let sql = format!("SELECT 1 FROM {}{filter} LIMIT 9", r.table);
+                                reads.push((sql, params, true));
+                            }
+                            for (sql, params, whole) in reads {
+                                let plan =
+                                    store.with_read_conn(|c| explain(c, &sql, &params)).unwrap();
+                                let seeks = plan
+                                    .iter()
+                                    .filter(|l| l.contains(&format!(" {} ", r.table)))
+                                    .all(|l| {
+                                        // One `=` per equality, then the floor's column.
+                                        l.starts_with("SEARCH")
+                                            && l.matches("=?").count() >= lead.len()
+                                            && l.matches('?').count() > lead.len()
+                                    });
+                                // Cursor arms are merged by a bounded sort.
+                                let sorts = whole && plan.iter().any(|l| l.contains("TEMP B-TREE"));
+                                if !seeks || sorts {
+                                    wrong.push(format!("{sql}: {plan:?}"));
+                                }
+                            }
+                            *checked.entry((r.name, f.name, lead.len())).or_insert(0) += 1;
+                        }
+                    }
+                }
+            };
+            for idx in indexes_on(r.table) {
+                for at in 0..idx.columns.len().min(4) {
+                    let lead: Option<Vec<&FieldDecl>> =
+                        idx.columns[..at].iter().map(|c| by_column(c)).collect();
+                    if let Some(lead) = lead {
+                        let guarded = idx.where_clause == Some(CLOSED_WHERE);
+                        check(&lead, idx.columns[at], guarded);
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        for want in [
+            ("jobs", "creationTime", 0),
+            ("jobs", "creationTime", 1),
+            ("jobs_cold", "creationTime", 1),
+            ("jobs", "endTime", 1),
+            ("element_instances", "startDate", 1),
+            ("agent_instances", "creationDate", 1),
+        ] {
+            assert!(checked.contains_key(&want), "{want:?} in {checked:?}");
+        }
+    }
+
+    /// Of several sparse filters the one with the fewest matches drives the
+    /// read, wherever it stands in the filter (#5072): a presence floor never
+    /// hides a more selective negation, nor the reverse.
+    #[test]
+    fn the_most_selective_filter_drives() {
+        let n = 1_000;
+        // `updated` jobs match the negation, `dated` ones the floor.
+        for (dated, updated) in [(n, 1), (1, n), (n, 0), (0, n), (n, n)] {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed(c, 2 * n, |_| ("a".into(), 4));
+                    c.execute(
+                        "UPDATE jobs SET created_at_ms = key <= ?1, \
+                         last_update_ms = iif(key <= ?2, 8, 7)",
+                        [dated, updated],
+                    )?;
+                    let floor = Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]);
+                    let not = Predicate::new("lastUpdateTime", Op::Neq, vec![Value::Int(7)]);
+                    let best = if dated < updated { &floor } else { &not };
+                    let want: Vec<i64> = (1..=dated.min(updated)).collect();
+                    for p in [
+                        vec![floor.clone(), not.clone()],
+                        vec![not.clone(), floor.clone()],
+                    ] {
+                        assert_eq!(driver(c, &p), ranges(&JOBS, best), "{dated} {updated}");
+                        assert_eq!(count_matching(c, &JOBS, &p)?, want.len() as u64);
+                        let s = QuerySpec {
+                            predicates: p,
+                            limit: 20,
+                            ..QuerySpec::default()
+                        };
+                        assert_eq!(page(c, &s).0, want[..want.len().min(20)]);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 
     /// Only a presence floor is a candidate: any other range is already

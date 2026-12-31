@@ -152,6 +152,26 @@ pub const FAMILIES: &[Family] = &[
     },
 ];
 
+/// The declared indexes serving `table`. A [`Family::cost_twins`] table has
+/// its base's indexes under other names, so the base's declarations stand for
+/// it.
+pub(crate) fn indexes_on(table: &str) -> impl Iterator<Item = &'static IndexDecl> {
+    let family = FAMILIES.iter().find(|f| {
+        f.resources.iter().any(|r| r.table == table)
+            || f.cost_twins.iter().any(|(_, twin)| twin.table == table)
+    });
+    let base = family
+        .and_then(|f| {
+            let (base, _) = f.cost_twins.iter().find(|(_, twin)| twin.table == table)?;
+            f.resources.iter().find(|r| r.name == *base)
+        })
+        .map_or_else(|| table.to_owned(), |r| r.table.to_owned());
+    family
+        .into_iter()
+        .flat_map(|f| f.indexes)
+        .filter(move |idx| idx.table == base)
+}
+
 /// Indexes an older release created that nothing declares any more, dropped at
 /// open: an undeclared index would survive every upgrade and tax each write.
 /// `idx_jobs_instance` and its cold twin are prefixes of `qx_jobs_instance`
