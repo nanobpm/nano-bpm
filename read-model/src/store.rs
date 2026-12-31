@@ -37,7 +37,8 @@ use crate::hold::{HeldGuard, HeldMutex};
 mod audit;
 #[cfg(feature = "native")]
 mod capture_worker;
-#[cfg(all(test, feature = "native"))]
+#[cfg(test)]
+#[cfg(feature = "native")]
 mod capture_worker_tests;
 #[cfg(test)]
 mod cold_jobs_latency_tests;
@@ -5363,11 +5364,13 @@ pub const EVICT_HOLD_INSTANCES: usize = 128;
 /// Exported batches after which a paced capture ([`ReadStore::pace_terminal_captures`])
 /// runs a hold for a backlog that never filled one, so captures do not wait
 /// forever behind a steady trickle of batches (#4534).
+#[cfg(feature = "native")]
 const TERMINAL_CAPTURE_PACE_BATCHES: usize = 64;
 
 /// Most pending captures a projection that is behind leaves queued before a
 /// paced capture spends a hold on them anyway (#4534): from here on, one hold
 /// per exported batch.
+#[cfg(feature = "native")]
 const TERMINAL_CAPTURE_BACKLOG_MAX: usize = 4096;
 
 #[cfg(test)]
