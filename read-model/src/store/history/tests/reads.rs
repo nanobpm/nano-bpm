@@ -362,6 +362,315 @@ fn a_search_at_every_step_of_a_move_sees_each_row_once() {
     agree(&rig, "after the race");
 }
 
+/// Walks of all pages that begin again at their end, over instances of which
+/// only `unchanged` keep all their rows.
+struct Walks {
+    walks: Vec<(&'static ResourceDecl, QuerySpec, Vec<i64>)>,
+    unchanged: Vec<Key>,
+    /// Walks that reached their end, and pages a rebuild refused.
+    ended: usize,
+    refused: usize,
+}
+
+impl Walks {
+    fn new(unchanged: &[Key]) -> Self {
+        let orders = [
+            (&PROCESS_INSTANCES, Vec::new(), PageDirection::After),
+            (
+                &PROCESS_INSTANCES,
+                by("startDate", true),
+                PageDirection::After,
+            ),
+            (&PROCESS_INSTANCES, Vec::new(), PageDirection::Before),
+            (&JOBS, Vec::new(), PageDirection::After),
+            (&JOBS, by("jobKey", true), PageDirection::After),
+        ];
+        let walks = orders.into_iter().map(|(resource, sort, direction)| {
+            let spec = QuerySpec {
+                sort,
+                direction,
+                limit: 3,
+                ..QuerySpec::default()
+            };
+            (resource, spec, Vec::new())
+        });
+        Self {
+            walks: walks.collect(),
+            unchanged: unchanged.to_vec(),
+            ended: 0,
+            refused: 0,
+        }
+    }
+
+    /// Reads the next page of every walk. A rebuild may refuse it, and then the
+    /// walk goes on from the same cursor.
+    fn next_pages(
+        &mut self,
+        context: &str,
+        read: impl Fn(&ResourceDecl, &QuerySpec) -> Result<Page<i64>, ReadModelError>,
+    ) {
+        for (resource, spec, seen) in &mut self.walks {
+            let p = match read(resource, spec) {
+                Ok(p) => p,
+                Err(e) if format!("{e:?}").contains("Rebuilding") => {
+                    self.refused += 1;
+                    continue;
+                }
+                Err(e) => panic!("{context}: {} {spec:?}: {e}", resource.name),
+            };
+            seen.extend(p.items);
+            assert!(seen.len() < 1_000, "{context}: the walk does not end");
+            spec.cursor = match spec.direction {
+                PageDirection::After => p.last,
+                PageDirection::Before => p.first,
+            };
+            if p.has_more {
+                continue;
+            }
+            spec.cursor = None;
+            let mut seen = std::mem::take(seen);
+            seen.sort_unstable();
+            let n = seen.len();
+            seen.dedup();
+            let context = format!("{context}: {} {spec:?}: {seen:?}", resource.name);
+            assert_eq!(seen.len(), n, "a row twice: {context}");
+            for k in &self.unchanged {
+                let rows = if resource.table == JOBS.table {
+                    vec![k + 2, 10_000 - k]
+                } else {
+                    vec![*k]
+                };
+                for row in rows {
+                    let found = seen.binary_search(&(row as i64)).is_ok();
+                    assert!(found, "{row} is missing: {context}");
+                }
+            }
+            self.ended += 1;
+        }
+    }
+
+    fn next_pages_of(&mut self, context: &str, store: &ReadStore) {
+        self.next_pages(context, |r, spec| page(store, r, spec, LARGE).map(|p| p.0));
+    }
+}
+
+/// What the writer of the race tests does to a store, one after another:
+/// amendments, deletions, moves and wipes. `log` is what the store projected.
+fn race(store: &ReadStore, log: &mut Vec<Event>, mut between: impl FnMut(&str)) {
+    let export = |events: &[Event]| {
+        let events: Vec<&Event> = events.iter().collect();
+        store.export_at_time(None, &events, 1_000).unwrap();
+    };
+    for (round, gone) in [30, 60, 90].into_iter().enumerate() {
+        let mut change = |events: Vec<Event>, between: &mut dyn FnMut(&str)| {
+            export(&events);
+            log.extend(events);
+            between("a change");
+        };
+        change(vec![updated(20, 100 + round as i64)], &mut between);
+        while store.move_completed().unwrap().moved > 0 {}
+        between("a move");
+        change(vec![deleted(gone)], &mut between);
+        change(vec![updated(70, 200 + round as i64)], &mut between);
+        // The deletion is applied to the files, or still waits for that.
+        if round % 2 == 0 {
+            while store.move_completed().unwrap().moved > 0 {}
+            between("a move");
+        }
+        store.set_split_log_range(LogRange {
+            floor: 0,
+            end: log.len() as u64,
+        });
+        store.reset().unwrap();
+        between("a wipe");
+        store.begin_split_rebuild().unwrap();
+        for events in log.chunks(20) {
+            export(events);
+            between("a part of the replay");
+        }
+        store.finish_split_rebuild().unwrap();
+        between("a rebuild");
+    }
+    while store.move_completed().unwrap().moved > 0 {}
+    between("the last move");
+}
+
+/// Twelve instances in the history, three in each file, and those that
+/// [`race`] leaves alone.
+fn before_the_race() -> (Rig, Vec<Key>) {
+    let mut rig = Rig::with(SplitConfig {
+        batch_units: 2,
+        segment_instances: 3,
+        ..SplitConfig::default()
+    });
+    for k in 1..=12 {
+        rig.push(rich(k * 10));
+    }
+    rig.drain();
+    let unchanged = (1..=12).map(|k| k * 10);
+    let unchanged = unchanged.filter(|k| ![20, 30, 60, 70, 90].contains(k));
+    (rig, unchanged.collect())
+}
+
+/// The race suite: walks of all pages go on by one page at every step of the
+/// mover, and after every amendment, deletion, wipe and part of a replay. A
+/// request that began before such a change is read after it.
+#[test]
+fn walks_across_moves_changes_and_wipes_return_each_unchanged_row_once() {
+    let (mut rig, unchanged) = before_the_race();
+    let walks = Arc::new(Mutex::new(Walks::new(&unchanged)));
+    let steps = Arc::new(AtomicUsize::new(0));
+    let (store, at_step, count) = (Arc::downgrade(rig.store()), walks.clone(), steps.clone());
+    rig.on_step(move |name| {
+        let store = store.upgrade().unwrap();
+        at_step.lock().unwrap().next_pages_of(name, &store);
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let mut log = std::mem::take(&mut rig.log);
+    let store = rig.store().clone();
+    let mut held = Some(store.read_conn());
+    race(&store, &mut log, |change| {
+        walks.lock().unwrap().next_pages_of(change, &store);
+        if let Some(conn) = held.take() {
+            let mut old = Walks::new(&unchanged);
+            let all = old.walks.len();
+            for _ in 0..10 {
+                old.next_pages(&format!("a request from before {change}"), |r, spec| {
+                    select_page(
+                        &conn,
+                        r,
+                        spec,
+                        opts(LARGE),
+                        |_, _, _| Ok(true),
+                        |_, keys| Ok(keys.to_vec()),
+                    )
+                    .map(|p| p.0)
+                });
+            }
+            // One from within a rebuild is refused to its end.
+            assert!(old.ended >= all || old.refused == all * 10, "{change}");
+        }
+        held = Some(store.read_conn());
+    });
+    drop(held);
+    rig.no_hook();
+    rig.log = log;
+    let walks = walks.lock().unwrap();
+    assert!(steps.load(Ordering::Relaxed) > 20);
+    assert!(walks.ended > 20, "{}", walks.ended);
+    assert!(walks.refused > 0, "no page met a rebuild");
+    agree(&rig, "after the race");
+}
+
+/// The same with the walks on threads of their own, so that a change can also
+/// commit while a page is between two files.
+#[test]
+fn walks_on_other_threads_return_each_unchanged_row_once() {
+    let (mut rig, unchanged) = before_the_race();
+    let mut log = std::mem::take(&mut rig.log);
+    let store = rig.store().clone();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    /// Also when the writer panics: the walks must end.
+    struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    std::thread::scope(|threads| {
+        for _ in 0..3 {
+            threads.spawn(|| {
+                let mut walks = Walks::new(&unchanged);
+                while !done.load(Ordering::Acquire) {
+                    walks.next_pages_of("during the race", &store);
+                }
+                // Every walk ends at least once.
+                for _ in 0..10 {
+                    walks.next_pages_of("after the race", &store);
+                }
+                assert!(walks.ended >= walks.walks.len());
+            });
+        }
+        let _done = Done(&done);
+        race(&store, &mut log, |_| {});
+    });
+    rig.log = log;
+    agree(&rig, "after the race");
+}
+
+/// A negated filter is read through its few matches in every store of a
+/// request (#4180), and through the ordinary order where they are many or the
+/// segment is a view for an older reader.
+#[test]
+fn a_negated_filter_answers_like_one_store() {
+    let mut rig = narrow();
+    for k in 1..=6 {
+        rig.push(rich(k * 10));
+    }
+    let not = |field: &str, v: Sql| vec![Predicate::new(field, Op::Neq, vec![v])];
+    let filters = [
+        not("type", Sql::Text("t1".into())),
+        not("type", Sql::Text("none".into())),
+        not("state", Sql::Int(0)),
+    ];
+    let check = |rig: &Rig, context: &str| {
+        let one = plain(&rig.log);
+        for predicates in &filters {
+            let n = total(&one, &JOBS, predicates);
+            assert!(n > 0);
+            assert_eq!(total(rig.store(), &JOBS, predicates), n, "{context}");
+            for direction in [PageDirection::After, PageDirection::Before] {
+                let spec = QuerySpec {
+                    predicates: predicates.clone(),
+                    direction,
+                    limit: 2,
+                    ..QuerySpec::default()
+                };
+                assert_eq!(
+                    walk(rig.store(), &JOBS, &spec),
+                    walk(&one, &JOBS, &spec),
+                    "{context} {spec:?}"
+                );
+            }
+        }
+    };
+    check(&rig, "all hot");
+    rig.store().move_completed().unwrap();
+    check(&rig, "some moved");
+    rig.drain();
+    check(&rig, "all moved");
+    // A deletion the files do not have yet: the segment is read as a view.
+    rig.push([deleted(30)]);
+    check(&rig, "one deleted");
+
+    let spec = QuerySpec {
+        predicates: filters[0].clone(),
+        limit: 2,
+        ..QuerySpec::default()
+    };
+    let explained = ReadOptions {
+        explain: true,
+        ..opts(LARGE)
+    };
+    let (_, stats) = rig
+        .store()
+        .select_keys(&JOBS, &spec, explained, &mut |_, _, _| Ok(true))
+        .unwrap();
+    let plan = stats.plan.join("\n");
+    assert!(
+        plan.contains("UNION ALL"),
+        "not through its matches: {plan}"
+    );
+    // The probes are paid for too.
+    let (_, _, spent) = rig
+        .store()
+        .with_read_conn(|c| {
+            crate::query::count_matching_capped_steps(c, &JOBS, &filters[0], 100, 1 << 30)
+        })
+        .unwrap();
+    assert!(spent > 0);
+}
+
 /// Q3: a full page is no reason to stop.
 #[test]
 fn overlapping_segments_are_all_read_for_a_full_page() {
