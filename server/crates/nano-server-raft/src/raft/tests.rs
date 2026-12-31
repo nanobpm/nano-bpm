@@ -9432,9 +9432,16 @@ fn the_orphan_sweep_counts_what_it_removes_and_spares_live_processes() {
         std::fs::write(dir.join("snap.tmp"), b"partial").expect("write partial");
     }
     let me = std::process::id();
+    // Another live process. Our own child, because a `/proc` mounted with
+    // `hidepid` hides those of other users. It ends when its stdin closes.
+    let mut other = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn a live process");
+    let live = other.id();
     let kept = [
         make(format!("{RAFT_SNAPSHOT_DIR_PREFIX}{me}-p0-1-0")),
-        make(format!("{RAFT_SNAPSHOT_DIR_PREFIX}1-p0-1-0")),
+        make(format!("{RAFT_SNAPSHOT_DIR_PREFIX}{live}-p0-1-0")),
         make("unrelated-4000000000-p0".to_string()),
     ];
 
@@ -9447,6 +9454,9 @@ fn the_orphan_sweep_counts_what_it_removes_and_spares_live_processes() {
 
     let again = sweep_orphaned_snapshot_dirs_in(temp.path());
     assert_eq!((again.removed, again.failed), (0, 0), "{again:?}");
+
+    drop(other.stdin.take());
+    other.wait().expect("reap the live process");
 }
 
 /// #1473 (defect 3): retiring a volatile member reclaims its temp snapshot

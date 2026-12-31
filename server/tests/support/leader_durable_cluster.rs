@@ -110,7 +110,8 @@ impl Cluster {
         assert!(m.guard.is_none(), "node {id} already running");
         let mut cmd = server_command();
         member_report::keep_output(&mut cmd, &m.data);
-        cmd.env("TMPDIR", &m.tmp)
+        // Windows reads `TMP` and `TEMP`, not `TMPDIR`.
+        cmd.envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, &m.tmp)))
             .env("NANOBPMN_DATA_DIR", &m.data)
             .env("NANOBPMN_NODES", &self.nodes)
             .env("NANOBPMN_NODE_ID", id.to_string())
@@ -172,18 +173,9 @@ impl Cluster {
         }
     }
 
-    /// How many staging directories of dead processes member `id` has left.
-    pub fn orphaned_staging_dirs(&self, id: usize) -> usize {
-        std::fs::read_dir(&self.members[id].tmp)
-            .unwrap()
-            .filter(|e| {
-                let name = e.as_ref().unwrap().file_name();
-                name.to_string_lossy()
-                    .strip_prefix(STAGING_DIR_PREFIX)
-                    .and_then(|rest| rest.split('-').next()?.parse::<u32>().ok())
-                    .is_some_and(|pid| pid >= FIRST_DEAD_PID)
-            })
-            .count()
+    /// Everything member `id` has logged so far.
+    pub fn log(&self, id: usize) -> String {
+        member_report::log_text(&self.members[id].data)
     }
 
     /// Whether member `id` kept a diverged copy of [`P`] in its data directory.
