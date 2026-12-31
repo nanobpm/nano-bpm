@@ -13,6 +13,7 @@ mod deferred_history_failover_rf3;
 mod engine_enforcement_rf3;
 mod exporting_pause_rf3;
 mod exporting_replica_rf3;
+mod first_copy_rf3;
 mod inbound_raft_rf3;
 mod instance_less_forward_rf3;
 mod job_priority_rf3;
