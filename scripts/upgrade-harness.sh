@@ -36,8 +36,10 @@
 #                                                     # #4005, #4563, #4730, #4814, #4717)
 #   scripts/upgrade-harness.sh go-live-ref            # newest v* tag whose `standby go-live` HEAD can use
 #                                                     # (until one exists: the commit that added it)
-#   scripts/upgrade-harness.sh go-live-run OUTDIR [REF] # build REF + go-live from it to HEAD
-#                                                     # (server/tests/standby_go_live_e2e.rs, #4568)
+#   scripts/upgrade-harness.sh go-live-run OUTDIR [REF] # go-live from REF to HEAD
+#                                                     # (server/tests/standby_go_live_e2e.rs, #4568);
+#                                                     # a release tag runs its published binary (#5033),
+#                                                     # a commit is built from source
 #   scripts/upgrade-harness.sh standby-ref            # newest v* tag, if it can be a standby's source
 #                                                     # (empty: it has no standby source side yet)
 #   scripts/upgrade-harness.sh standby-run OUTDIR     # build it + upgrade through a standby
@@ -276,16 +278,9 @@ cmd_build_old() {
 # prints its path. REF is resolved once, so the check, the build and the cache
 # all use the same commit. No rolling-upgrade check: callers that mix it into a
 # cluster check first.
-# Every scenario gets its older binary here, so this is where a REF that is
-# HEAD itself (passed explicitly) is refused: it would pair the build with
-# itself and pass without testing two builds.
 build_ref() {
   local out="$1" tag="$2" commit
-  commit=$(commit_of "$tag")
-  if is_head "$commit"; then
-    echo "::error::$tag is HEAD itself, so it is not an older build" >&2
-    exit 1
-  fi
+  commit=$(older_commit "$tag")
   mkdir -p "$out"
   out=$(cd "$out" && pwd -P)
   case "$out" in
@@ -355,6 +350,94 @@ is_head() {
   commit=$(commit_of "$1") || exit 1
   head=$(commit_of HEAD) || exit 1
   [ "$commit" = "$head" ]
+}
+
+# The commit REF names. Every scenario gets its older binary through this, so
+# this is where a REF that is HEAD itself (passed explicitly) is refused: it
+# would pair the build with itself and pass without testing two builds.
+older_commit() {
+  local commit
+  commit=$(commit_of "$1")
+  if is_head "$commit"; then
+    echo "::error::$1 is HEAD itself, so it is not an older build" >&2
+    exit 1
+  fi
+  echo "$commit"
+}
+
+# Whether REF is exactly the name of a release tag. Another REF can start the
+# same way (`v0.31.0^{commit}`, a branch `v0.31.0-fix`), so the shape of the name
+# is not enough.
+is_release_tag() {
+  case "$1" in
+    v[0-9]*) git -C "$ROOT" show-ref --verify --quiet "refs/tags/$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Where publish-c8ctl-binaries.yml publishes the server binaries of release
+# vX.Y.Z: the release `nanobpmn-vX.Y.Z` of this repository.
+PUBLISHED_REPO=jwulf/c8ctl-plugin-nano
+PUBLISHED_PREFIX=nanobpmn-
+BUILD_MATRIX=.github/c8ctl-build-matrix.json
+
+sha256_of() {
+  local sum
+  if command -v sha256sum >/dev/null; then sum=$(sha256sum "$1"); else sum=$(shasum -a 256 "$1"); fi
+  echo "${sum%% *}"
+}
+
+# Downloads the published server binary of release TAG for this platform (#5033)
+# to OUTDIR/published/TAG, checks it against the release's SHA256SUMS and prints
+# its path. A binary from an earlier run is kept if it still matches. Anything
+# missing or different is an error, never a reason to build from source.
+published_binary() {
+  local out="$1" tag="$2" matrix host asset url dir want got
+  older_commit "$tag" >/dev/null
+  # The release's own build matrix names the asset of each target.
+  matrix=$(git -C "$ROOT" show "$tag:$BUILD_MATRIX")
+  host=$(rustc -vV | sed -n 's/^host: //p')
+  asset=$(node -e 'const [matrix, host] = process.argv.slice(1);
+    console.log(JSON.parse(matrix).find((leg) => leg.target === host)?.asset ?? "")' "$matrix" "$host")
+  if [ -z "$asset" ]; then
+    echo "::error::release $tag publishes no server binary for $host; pass a commit as REF to build the source instead" >&2
+    exit 1
+  fi
+  url="https://github.com/$PUBLISHED_REPO/releases/download/$PUBLISHED_PREFIX$tag"
+  dir="$out/published/$tag"
+  mkdir -p "$dir"
+  dir=$(cd "$dir" && pwd -P)
+  fetch_published "$url/SHA256SUMS" "$dir/SHA256SUMS"
+  want=$(awk -v asset="$asset" '$2 == asset || $2 == "*" asset { print $1 }' "$dir/SHA256SUMS")
+  if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "::error::the SHA256SUMS of release $tag does not list $asset exactly once ($url/SHA256SUMS)" >&2
+    exit 1
+  fi
+  got=''
+  if [ -f "$dir/$asset" ]; then got=$(sha256_of "$dir/$asset"); fi
+  if [ "$got" != "$want" ]; then
+    fetch_published "$url/$asset" "$dir/$asset"
+    got=$(sha256_of "$dir/$asset")
+  fi
+  if [ "$got" != "$want" ]; then
+    rm -f "$dir/$asset"
+    echo "::error::$asset of release $tag has SHA-256 $got, but its SHA256SUMS says $want; not running it, and not building from source instead" >&2
+    exit 1
+  fi
+  chmod +x "$dir/$asset"
+  echo "published binary of $tag: $url/$asset (SHA-256 $got, as in SHA256SUMS)" >&2
+  echo "$dir/$asset"
+}
+
+# Downloads URL to FILE, which is left absent on a failure.
+fetch_published() {
+  rm -f "$2"
+  if ! curl -fsSL --connect-timeout 30 --retry 5 --retry-all-errors --retry-delay 5 -o "$2.part" "$1"; then
+    rm -f "$2.part"
+    echo "::error::could not download $1; not building from source instead. A release that was just tagged may still be publishing its binaries (publish-c8ctl-binaries.yml)" >&2
+    exit 1
+  fi
+  mv "$2.part" "$2"
 }
 
 # The previous release for the /cluster TLS interop scenarios (#2742): the
@@ -558,16 +641,27 @@ cmd_go_live_ref() {
   echo "$added"
 }
 
+# A release tag runs the binary that release published (#5033), any other REF a
+# build of its source. The handover crash points are in every build, switched on
+# by an environment variable, so both run every scenario.
 cmd_go_live_run() {
   local out="$1" tag="${2:-}" has
   [ -n "$tag" ] || tag=$(cmd_go_live_ref)
+  tag="${tag#refs/tags/}"
   has=$(ref_has_go_live "$tag")
   if [ "$has" != yes ]; then
     echo "::error::$tag has no \`standby go-live\` that HEAD can take over from, so it cannot be the source" >&2
     exit 1
   fi
   echo "older source for the cross-release go-live: $tag" >&2
-  local old listed; old=$(build_ref "$out" "$tag")
+  local old listed kind
+  if is_release_tag "$tag"; then
+    kind="the published binary of $tag"
+    old=$(published_binary "$out" "$tag")
+  else
+    kind="a source build of $tag"
+    old=$(build_ref "$out" "$tag")
+  fi
   cd "$ROOT/server"
   # A filter that matches no test passes, so check that it matches.
   listed=$(cargo test --test standby_go_live_e2e -- --ignored --list cross_release_)
@@ -575,6 +669,8 @@ cmd_go_live_run() {
     echo "::error::standby_go_live_e2e has no cross_release_ tests" >&2
     exit 1
   fi
+  echo "these scenarios all run with $kind as the older source:" >&2
+  sed -n 's/^\(cross_release_.*\): test$/  \1/p' <<<"$listed" >&2
   NANO_UPGRADE_OLD_BIN="$old" \
     cargo test --test standby_go_live_e2e -- --ignored --test-threads=1 --nocapture cross_release_
 }
@@ -632,5 +728,5 @@ case "${1:-}" in
   old-ref) shift; cmd_old_ref "${1:-$FEATURE}" ;;
   build-old) shift; cmd_build_old "$@" ;;
   run) shift; cmd_run "$@" ;;
-  *) sed -n '2,60p' "$0"; exit 2 ;;
+  *) sed -n '2,62p' "$0"; exit 2 ;;
 esac

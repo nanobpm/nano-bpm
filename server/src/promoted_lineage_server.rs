@@ -972,6 +972,68 @@ impl ServerImpl {
         true
     }
 
+    /// Forms `p`'s group from `members` on the core boot hosted, retrying a
+    /// transient failure. Returns that core, or `None` when boot must not form
+    /// the group.
+    ///
+    /// Each attempt selects the core, rechecks the adoption state and
+    /// initialises under `p`'s rebuild lock, which an adoption holds until its
+    /// receiver is installed (#4279). So an adoption that completes while boot
+    /// waits is seen here, and a later one replaces the formed core. Without
+    /// the lock, boot could initialise the adopted receiver with the original
+    /// voters and lead alongside the promoted node.
+    ///
+    /// A core replaced between two attempts is not formed either: shutdown
+    /// recovery may have built it as an empty receiver of a peer's group.
+    pub(crate) async fn form_group_at_boot(
+        &self,
+        p: u64,
+        members: &std::collections::BTreeMap<u64, openraft::BasicNode>,
+    ) -> Option<Arc<crate::raft::RaftPartition>> {
+        let mut selected: Option<Arc<crate::raft::RaftPartition>> = None;
+        loop {
+            {
+                let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+                if self.peer_adoption_pending(p) || self.receiver_adopted_for(p).is_some() {
+                    tracing::info!(
+                        partition = p,
+                        "raft: not forming the original group: this node adopted a peer's \
+                         promotion (#4279)"
+                    );
+                    return None;
+                }
+                let part = self.raft_registry().get(p)?;
+                if selected
+                    .as_ref()
+                    .is_some_and(|first| !Arc::ptr_eq(first, &part))
+                {
+                    tracing::warn!(
+                        partition = p,
+                        "raft: not forming the group: its core was replaced during boot (#4279)"
+                    );
+                    return None;
+                }
+                match part.initialize(members.clone()).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            "raft: node {} formed the group for partition {p} (mode {:?}, voters {:?})",
+                            self.engine.topology().node_id,
+                            self.replication_mode,
+                            members.keys().collect::<Vec<_>>(),
+                        );
+                        return Some(part);
+                    }
+                    Err(e) => {
+                        tracing::warn!("raft: initialize partition {p} failed: {e}; retrying");
+                    }
+                }
+                selected = Some(part);
+            }
+            // The lock is free here, so an adoption or a recovery can run.
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        }
+    }
+
     /// Publishes a core boot hosted for `p` and opens its replication, or
     /// suspends it when an announcement that arrived during its construction
     /// left a peer's adoption pending (#4312). Checked after the insert: an
@@ -1144,7 +1206,9 @@ impl ServerImpl {
                 "cannot discard the superseded voting log of partition {p} ({e}); it is \
                  discarded at the next boot"
             );
+            return;
         }
+        nano_server_storage::handover::crash_point("adoption-log-discarded");
     }
 
     /// Retires this node's adoption of `p` durably because it is about to

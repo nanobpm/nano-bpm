@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Upper bound a single-voter durable bootstrap waits for its own election
+/// Upper bound a single-voter bootstrap waits for its own election
 /// before returning (#4590): ten times the maximum election timeout.
 const SINGLE_VOTER_ELECTION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -358,7 +358,7 @@ impl RaftPartition {
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
-        Ok(Self {
+        let part = Self {
             raft,
             node_id,
             partition_id,
@@ -383,7 +383,13 @@ impl RaftPartition {
             sm_halt,
             read_index,
             inbound: super::inbound::InboundRpcGate::default(),
-        })
+        };
+        // `initialize` answers while the sole voter's election is still in
+        // flight: wait as `bootstrap_single_durable` does, or the first
+        // proposal can be refused as leaderless (#4781).
+        part.wait_for_self_leadership(SINGLE_VOTER_ELECTION_WAIT)
+            .await?;
+        Ok(part)
     }
 
     /// Boots a single-voter (RF=1) Raft group whose **log is crash-durable**,
