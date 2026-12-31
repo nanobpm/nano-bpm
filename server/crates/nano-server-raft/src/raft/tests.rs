@@ -9415,6 +9415,32 @@ async fn a_build_in_flight_during_retire_never_publishes() {
     let _ = std::fs::remove_dir_all(&snap_dir);
 }
 
+/// A live process other than this one, killed and reaped on drop, so a failed
+/// assertion leaves no zombie. Our own child, because a `/proc` mounted with
+/// `hidepid` hides those of other users.
+#[cfg(target_os = "linux")]
+struct LiveProcess(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl LiveProcess {
+    fn spawn() -> Self {
+        // `cat` runs until its stdin closes.
+        let child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn a live process");
+        Self(child)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LiveProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// #5134: the boot sweep removes the staging dirs of dead processes only, and
 /// counts them for its one log line.
 #[cfg(target_os = "linux")]
@@ -9432,13 +9458,8 @@ fn the_orphan_sweep_counts_what_it_removes_and_spares_live_processes() {
         std::fs::write(dir.join("snap.tmp"), b"partial").expect("write partial");
     }
     let me = std::process::id();
-    // Another live process. Our own child, because a `/proc` mounted with
-    // `hidepid` hides those of other users. It ends when its stdin closes.
-    let mut other = std::process::Command::new("cat")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn a live process");
-    let live = other.id();
+    let other = LiveProcess::spawn();
+    let live = other.0.id();
     let kept = [
         make(format!("{RAFT_SNAPSHOT_DIR_PREFIX}{me}-p0-1-0")),
         make(format!("{RAFT_SNAPSHOT_DIR_PREFIX}{live}-p0-1-0")),
@@ -9455,8 +9476,11 @@ fn the_orphan_sweep_counts_what_it_removes_and_spares_live_processes() {
     let again = sweep_orphaned_snapshot_dirs_in(temp.path());
     assert_eq!((again.removed, again.failed), (0, 0), "{again:?}");
 
-    drop(other.stdin.take());
-    other.wait().expect("reap the live process");
+    // Once it is reaped, its dir is an orphan too. A zombie would still count
+    // as alive.
+    drop(other);
+    let last = sweep_orphaned_snapshot_dirs_in(temp.path());
+    assert_eq!((last.removed, last.failed), (1, 0), "{last:?}");
 }
 
 /// #1473 (defect 3): retiring a volatile member reclaims its temp snapshot
