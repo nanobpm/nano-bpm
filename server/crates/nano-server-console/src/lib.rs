@@ -3654,26 +3654,29 @@ pub struct ActiveElementDto {
 /// (`nanobpmn_search::process_instance::process_instance_rows_page`, #2169),
 /// so the console filters with exactly the `searchProcessInstances` algebra and
 /// the pager total always tracks the filtered set.
-pub fn instances(
+pub fn instances<E>(
     page: i64,
     page_size: i64,
     fetch: impl FnOnce(
         usize,
         usize,
-    ) -> (
-        Vec<nano_server_storage::readstore::ProcessInstanceRow>,
-        usize,
-    ),
-) -> InstancePage {
+    ) -> Result<
+        (
+            Vec<nano_server_storage::readstore::ProcessInstanceRow>,
+            usize,
+        ),
+        E,
+    >,
+) -> Result<InstancePage, E> {
     let (page, page_size, offset, limit) = page_window(page, page_size);
-    let (rows, total) = fetch(offset, limit);
-    InstancePage {
+    let (rows, total) = fetch(offset, limit)?;
+    Ok(InstancePage {
         items: rows.iter().map(InstanceDto::from).collect(),
         total: i64::try_from(total).unwrap_or(i64::MAX),
         page,
         page_size,
         archive: None,
-    }
+    })
 }
 
 /// One deployed BPMN process summarised over its versions (#2874).

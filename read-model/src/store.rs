@@ -8656,12 +8656,12 @@ pub struct ReadStore {
     /// [`Self::with_read_conn`](crate::query::conn) (ADR 0073), so query-layer
     /// searches never hold `conn`. `None` for an in-memory store, which reads
     /// through `conn`. Declared before `conn` so its readers close first.
-    pub(crate) read_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) read_pool: Option<Arc<crate::query::conn::ReadPool>>,
     /// Read-only connections for reads that may walk a whole table
     /// (`ReadStore::scan_conn`, #4392): separate from `read_pool`, so any number of
     /// them queue behind each other and never take a reader an indexed search
     /// needs. `None` for an in-memory store.
-    pub(crate) scan_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) scan_pool: Option<Arc<crate::query::conn::ReadPool>>,
     /// The connection terminal captures run on ([`CaptureConnection`]), opened
     /// by the first capture. Lock order: write lock, then this; never taken
     /// while holding `conn`.
@@ -8982,16 +8982,20 @@ impl ReadStore {
             captures_pending_estimate: std::sync::atomic::AtomicUsize::new(usize::MAX),
             last_export_stages: Mutex::new(ExportStages::default()),
             read_pool: search_file.clone().map(|file| {
-                crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
-                    .over(sources.clone())
+                Arc::new(
+                    crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+                        .over(sources.clone()),
+                )
             }),
             scan_pool: search_file.clone().map(|file| {
-                crate::query::conn::ReadPool::named(
-                    "scan pool",
-                    file,
-                    crate::query::conn::SCAN_POOL_SIZE,
+                Arc::new(
+                    crate::query::conn::ReadPool::named(
+                        "scan pool",
+                        file,
+                        crate::query::conn::SCAN_POOL_SIZE,
+                    )
+                    .over(sources.clone()),
                 )
-                .over(sources.clone())
             }),
             search_file,
             #[cfg(feature = "native")]

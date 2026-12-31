@@ -91,6 +91,11 @@ impl Allowance {
         self.steps = self.steps.saturating_sub(cost.vm_steps);
     }
 
+    /// The rows that are left.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
     /// Whether a read ran out of it.
     pub fn is_spent(&self) -> bool {
         self.steps == 0

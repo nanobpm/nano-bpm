@@ -22,6 +22,9 @@ pub trait ReadSource {
     /// Whether the history is in files of its own (ADR 0075), so that a read
     /// can cost more than its page.
     fn is_split(&self) -> bool;
+    /// Makes every read on this thread see one snapshot per split store until
+    /// the guard is dropped (ADR 0075, Q5). Nothing on a store in one file.
+    fn pin(&self) -> query::conn::Pins;
     /// Unfiltered newest-first (`key DESC`) page, bounded in the store.
     fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow>;
     /// Unfiltered oldest-first (`key ASC`) page, bounded in the store (#3103).
@@ -79,6 +82,10 @@ macro_rules! impl_read_source {
             fn is_split(&self) -> bool {
                 let $s = self;
                 $inner.is_split()
+            }
+            fn pin(&self) -> $crate::readstore::query::conn::Pins {
+                let $s = self;
+                $inner.pin()
             }
             fn newest_process_instances(
                 &self,

@@ -23,6 +23,7 @@ use rusqlite::vtab::{
 };
 use rusqlite::{Connection, ffi};
 
+use super::codec::CORRELATIONS;
 use super::sources::{self, Request, Source};
 use super::{HistoryError, Segment};
 use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
@@ -217,6 +218,15 @@ impl From<ValueRef<'_>> for Arg {
     }
 }
 
+/// Whether no two rows of `table` have one rowid, whatever stores they are in.
+/// Each store counts its own rowids, so only a rowid that is a key does, or one
+/// that moves with its row. SQLite takes rows with one rowid for one row, for
+/// example when it answers an `OR` with a lookup for each arm.
+fn one_rowid_per_row(conn: &Connection, table: &str, key: &[String], key_type: &str) -> bool {
+    let is_key = key.len() == 1 && key_type.eq_ignore_ascii_case("INTEGER");
+    (is_key || table == CORRELATIONS) && sources::has_rowid(conn, table)
+}
+
 /// One history table on one connection.
 #[repr(C)]
 pub(crate) struct Shadow {
@@ -225,6 +235,7 @@ pub(crate) struct Shadow {
     db: *mut ffi::sqlite3,
     table: &'static str,
     columns: Vec<String>,
+    /// Whether a rowid names one row of all the stores ([`one_rowid_per_row`]).
     has_rowid: bool,
     /// The columns of each index and whether it is unique, the rowid included.
     indexes: Vec<(Vec<String>, bool)>,
@@ -269,19 +280,21 @@ unsafe impl<'vtab> VTab<'vtab> for Shadow {
             .prepare(&format!("PRAGMA main.table_info({table})"))?
             .query_map([], |r| Ok((r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let has_rowid = sources::has_rowid(&conn, table);
+        let mut key: Vec<(i64, String, String)> = conn
+            .prepare(&format!("PRAGMA main.table_info({table})"))?
+            .query_map([], |r| Ok((r.get(5)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        key.retain(|(at, _, _)| *at > 0);
+        key.sort();
+        let key_type = key.first().map_or("", |(_, _, ty)| ty).to_owned();
+        let key: Vec<String> = key.into_iter().map(|(_, c, _)| c).collect();
+        let has_rowid = one_rowid_per_row(&conn, table, &key, &key_type);
         let mut indexes = Vec::new();
         if has_rowid {
             indexes.push((vec!["rowid".to_owned()], true));
         }
-        let mut key: Vec<(i64, String)> = conn
-            .prepare(&format!("PRAGMA main.table_info({table})"))?
-            .query_map([], |r| Ok((r.get(5)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        key.retain(|(at, _)| *at > 0);
-        key.sort();
         if !key.is_empty() {
-            indexes.push((key.into_iter().map(|(_, c)| c).collect(), true));
+            indexes.push((key.clone(), true));
         }
         let listed: Vec<(String, bool, bool)> = conn
             .prepare(&format!("PRAGMA main.index_list({table})"))?
@@ -306,7 +319,18 @@ unsafe impl<'vtab> VTab<'vtab> for Shadow {
             .iter()
             .map(|(c, ty)| format!("\"{c}\" {ty}"))
             .collect();
-        let schema = CString::new(format!("CREATE TABLE x({})", columns.join(", ")))?;
+        // Without a rowid, SQLite tells rows apart by the primary key. It
+        // refuses the table if there is none.
+        let schema = CString::new(if has_rowid {
+            format!("CREATE TABLE x({})", columns.join(", "))
+        } else {
+            let key: Vec<String> = key.iter().map(|c| format!("\"{c}\"")).collect();
+            format!(
+                "CREATE TABLE x({}, PRIMARY KEY ({})) WITHOUT ROWID",
+                columns.join(", "),
+                key.join(", ")
+            )
+        })?;
         Ok((
             Cow::Owned(schema),
             Self {

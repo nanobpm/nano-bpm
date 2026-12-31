@@ -1880,6 +1880,15 @@ export type ListInstancesData = {
     url: '/instances';
 };
 
+export type ListInstancesErrors = {
+    /**
+     * Invalid request
+     */
+    400: string;
+};
+
+export type ListInstancesError = ListInstancesErrors[keyof ListInstancesErrors];
+
 export type ListInstancesResponses = {
     /**
      * One page of process instances

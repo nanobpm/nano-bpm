@@ -26,12 +26,17 @@
 //!   waits for one to be returned (it never falls back to the writer lock).
 //! * **Whole-table reads** (#4392) use a second pool of [`SCAN_POOL_SIZE`]
 //!   connections, so they never take a reader an indexed search needs.
+//! * **Split stores** (ADR 0075, Q5): a request that selects keys and then
+//!   reads their rows holds [`ReadStore::pin`], so all its reads on its thread
+//!   use one connection, and so one snapshot over the hot rows and the history.
 //! * **In-memory stores** (no path, `:memory:`, `file:` URIs — see
 //!   `search_file_for` in `store.rs`) cannot be reopened as the same database,
 //!   so they keep reading through the single shared connection. That is the
 //!   engine-wasm path, which is unchanged.
 
+use std::cell::RefCell;
 use std::panic::Location;
+use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 
 use rusqlite::Connection;
@@ -69,6 +74,78 @@ thread_local! {
     /// Pooled connections this thread holds. A thread that already holds one
     /// never waits for another (it could be waiting for itself).
     static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// The connection every read of a pinned store uses on this thread, by its
+    /// read pool.
+    static PINNED: RefCell<Vec<(*const ReadPool, Rc<Connection>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// The snapshots a request reads its split stores from, until this is dropped
+/// (see [`ReadStore::pin`]). Bound to its thread.
+#[must_use = "the reads see one snapshot only while this is held"]
+#[derive(Default)]
+pub struct Pins {
+    _held: Vec<Pin>,
+}
+
+impl Pins {
+    /// Pins each of `stores`.
+    pub fn over<'a>(stores: impl IntoIterator<Item = &'a ReadStore>) -> Self {
+        Self {
+            _held: stores.into_iter().filter_map(Pin::of).collect(),
+        }
+    }
+}
+
+struct Pin {
+    /// Keeps the address in [`PINNED`] taken.
+    pool: Arc<ReadPool>,
+    /// `None` when the snapshot could not be taken.
+    _conn: Option<PooledConn>,
+}
+
+impl Pin {
+    /// `None` where there is nothing to do: one file, or pinned already.
+    #[track_caller]
+    fn of(store: &ReadStore) -> Option<Self> {
+        let pool = store.read_pool.as_ref()?;
+        if pool.history.is_none() || store.pinned_conn().is_some() {
+            return None;
+        }
+        let taken = pool.acquire().and_then(|mut c| {
+            let conn = c.conn.clone().ok_or(rusqlite::Error::InvalidQuery)?;
+            c.request = pool.begin(&conn)?;
+            Ok((conn, c))
+        });
+        let (conn, pooled) = match taken {
+            Ok((conn, pooled)) => (conn, Some(pooled)),
+            // The reads must fail, not each take a snapshot of its own: a
+            // connection without tables, like [`ReadConn::Detached`].
+            Err(e) => {
+                tracing::warn!(error = %e, "read-model {} snapshot unavailable", pool.what);
+                (Rc::new(Connection::open_in_memory().ok()?), None)
+            }
+        };
+        PINNED.with(|p| p.borrow_mut().push((Arc::as_ptr(pool), conn)));
+        Some(Self {
+            pool: Arc::clone(pool),
+            _conn: pooled,
+        })
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let key = Arc::as_ptr(&self.pool);
+        // Before `_conn`, which gives the connection back once it is the last.
+        let conn = PINNED.with(|p| {
+            let mut p = p.borrow_mut();
+            let at = p.iter().position(|(k, _)| *k == key);
+            at.map(|i| p.remove(i))
+        });
+        drop(conn);
+    }
 }
 
 #[derive(Default)]
@@ -133,14 +210,18 @@ impl ReadPool {
         Ok(conn)
     }
 
-    fn checked_out(&self, conn: Connection, at: &'static Location<'static>) -> PooledConn<'_> {
+    fn checked_out(
+        self: &Arc<Self>,
+        conn: Connection,
+        at: &'static Location<'static>,
+    ) -> PooledConn {
         HELD.with(|h| h.set(h.get().saturating_add(1)));
         PooledConn {
-            pool: self,
+            pool: Arc::clone(self),
             at,
             since: Timer::start(),
             request: None,
-            conn: Some(conn),
+            conn: Some(Rc::new(conn)),
         }
     }
 
@@ -148,7 +229,7 @@ impl ReadPool {
     /// one to be returned. A thread that already holds a pooled connection
     /// opens one past the bound instead of waiting (closed on return).
     #[track_caller]
-    fn acquire(&self) -> rusqlite::Result<PooledConn<'_>> {
+    fn acquire(self: &Arc<Self>) -> rusqlite::Result<PooledConn> {
         let at = Location::caller();
         let nested = HELD.with(|h| h.get() > 0);
         let mut waited = None;
@@ -224,16 +305,17 @@ impl ReadPool {
 }
 
 /// A connection checked out of a [`ReadPool`]; returned on drop.
-pub(crate) struct PooledConn<'p> {
-    pool: &'p ReadPool,
+pub(crate) struct PooledConn {
+    pool: Arc<ReadPool>,
     at: &'static Location<'static>,
     since: Timer,
     /// Ends the request on the history, on a split store.
     request: Option<Attached>,
-    conn: Option<Connection>,
+    /// Shared only with the reads of a [`Pin`].
+    conn: Option<Rc<Connection>>,
 }
 
-impl Drop for PooledConn<'_> {
+impl Drop for PooledConn {
     fn drop(&mut self) {
         let Some(conn) = self.conn.take() else {
             return;
@@ -241,6 +323,11 @@ impl Drop for PooledConn<'_> {
         drop(self.request.take());
         HELD.with(|h| h.set(h.get().saturating_sub(1)));
         hold::released(self.pool.what, self.at, self.since);
+        let Some(conn) = Rc::into_inner(conn) else {
+            // A read outlived its pin and closes the connection.
+            self.pool.forget_one();
+            return;
+        };
         // End the snapshot `read_conn` opened. A connection still inside a
         // transaction (the rollback itself failed) would pin a stale snapshot:
         // close it instead of reusing it.
@@ -265,7 +352,9 @@ impl Drop for PooledConn<'_> {
 pub(crate) enum ReadConn<'a> {
     /// An in-memory store's only connection.
     Shared(HeldGuard<'a, Connection>),
-    Pooled(PooledConn<'a>),
+    Pooled(PooledConn),
+    /// The snapshot this thread holds on a split store ([`ReadStore::pin`]).
+    Pinned(Rc<Connection>),
     /// No reader of a split store could open. The shared connection has only
     /// the hot rows, so this one has no tables: every query on it fails.
     Detached(Connection),
@@ -282,12 +371,31 @@ impl std::ops::Deref for ReadConn<'_> {
         match self {
             Self::Shared(conn) => conn,
             Self::Detached(conn) => conn,
+            Self::Pinned(conn) => conn,
             Self::Pooled(p) => p.conn.as_ref().expect("connection present until drop"),
         }
     }
 }
 
 impl ReadStore {
+    /// Makes every read of this store on this thread see one snapshot until
+    /// the guard is dropped (ADR 0075, Q5): what selects the keys of a page and
+    /// what reads their rows are separate calls. Does nothing on a store that
+    /// is not split, whose searches check the rows they read again.
+    #[track_caller]
+    pub fn pin(&self) -> Pins {
+        Pins::over([self])
+    }
+
+    fn pinned_conn(&self) -> Option<Rc<Connection>> {
+        let key = Arc::as_ptr(self.read_pool.as_ref()?);
+        PINNED.with(|p| {
+            let p = p.borrow();
+            let (_, conn) = p.iter().find(|(k, _)| *k == key)?;
+            Some(Rc::clone(conn))
+        })
+    }
+
     /// The connection for a point or index-bounded read (#4392): a pooled
     /// read-only one inside one read snapshot, never the writer connection,
     /// so the read cannot queue behind an export batch, a prune or another
@@ -329,7 +437,10 @@ impl ReadStore {
     }
 
     #[track_caller]
-    fn pooled_from<'a>(&'a self, pool: Option<&'a ReadPool>) -> Option<ReadConn<'a>> {
+    fn pooled_from(&self, pool: Option<&Arc<ReadPool>>) -> Option<ReadConn<'_>> {
+        if let Some(conn) = self.pinned_conn() {
+            return Some(ReadConn::Pinned(conn));
+        }
         let pool = pool?;
         pool.acquire()
             .and_then(|mut c| {
@@ -359,6 +470,9 @@ impl ReadStore {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             return f(&conn);
         };
+        if let Some(conn) = self.pinned_conn() {
+            return f(&conn);
+        }
         let mut pooled = pool.acquire().map_err(ReadModelError::Sqlite)?;
         if pool.history.is_some() {
             let conn = pooled.conn.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
@@ -420,7 +534,7 @@ impl ReadStore {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use nanobpmn_engine_core::Event;
@@ -474,15 +588,15 @@ mod tests {
     fn a_failed_open_never_takes_the_writer_connection() {
         let path = scratch();
         let mut store = ReadStore::open(Some(&path)).unwrap();
-        let mut pool = ReadPool::new(path.to_string_lossy().into_owned(), 2);
+        let mut pool = Arc::new(ReadPool::new(path.to_string_lossy().into_owned(), 2));
         drop(pool.acquire().unwrap());
         let missing = path
             .with_extension("missing")
             .to_string_lossy()
             .into_owned();
-        pool.file = missing.clone();
+        Arc::get_mut(&mut pool).unwrap().file = missing.clone();
         store.read_pool = Some(pool);
-        store.scan_pool = Some(ReadPool::new(missing, 1));
+        store.scan_pool = Some(Arc::new(ReadPool::new(missing, 1)));
 
         let writer = store.conn.lock().unwrap();
         let only = store.read_conn();
@@ -514,7 +628,7 @@ mod tests {
         // Pin two readers: the test needs a second concurrent read, so it
         // must not inherit `NANOBPMN_READ_POOL_SIZE` (which may be 1).
         let file = path.to_string_lossy().into_owned();
-        store.read_pool = Some(ReadPool::new(file, 2));
+        store.read_pool = Some(Arc::new(ReadPool::new(file, 2)));
         store.export(&[&created(1)]).unwrap();
 
         let (started_tx, started_rx) = mpsc::channel::<i64>();
@@ -567,7 +681,7 @@ mod tests {
         let store = ReadStore::open(Some(&path)).unwrap();
         let file = path.to_string_lossy().into_owned();
         drop(store);
-        let pool = &ReadPool::new(file, 1);
+        let pool = &Arc::new(ReadPool::new(file, 1));
         let (held_tx, held_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         std::thread::scope(|s| {

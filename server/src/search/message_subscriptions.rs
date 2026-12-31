@@ -512,6 +512,7 @@ impl ServerImpl {
         history: SubscriptionHistory,
         budget: usize,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
+        let _snapshot = self.store.pin();
         let wants = SourceWants::of(filter, history);
         let pinned = if wants.open {
             pushed.predicates("messageSubscriptionKey", false)
@@ -1432,6 +1433,7 @@ impl ServerImpl {
         sort: &[query::SortKey],
         page: Option<&models::SearchQueryPageRequest>,
     ) -> Result<CorrPage, CorrPageError> {
+        let _snapshot = self.store.pin();
         let rows = self.correlation_rows(pushed, true, CANDIDATE_BUDGET, false)?;
         let mut matched: Vec<CorrEntry> = self
             .correlated_entries(rows)?
@@ -1588,6 +1590,7 @@ impl ServerImpl {
         page: Option<&models::SearchQueryPageRequest>,
         budget: usize,
     ) -> Result<CorrPage, CorrPageError> {
+        let _snapshot = self.store.pin();
         let window = page_window::<(u64, u64)>(page).map_err(CorrPageError::Cursor)?;
         let pinned = match window {
             PageWindow::Forward { after, .. } => after,
@@ -2098,6 +2101,7 @@ impl ServerImpl {
         page: Option<&models::SearchQueryPageRequest>,
         budget: usize,
     ) -> Result<MsgSubPage, CorrPageError> {
+        let _snapshot = self.store.pin();
         let window = page_window::<u64>(page).map_err(CorrPageError::Cursor)?;
         let wants = SourceWants::of(filter, SubscriptionHistory::Include);
         let open_preds = wants

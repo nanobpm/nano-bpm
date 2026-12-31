@@ -10,7 +10,8 @@ use crate::query::resources::decisions::DECISION_INSTANCES;
 use crate::query::resources::jobs::JOBS;
 use crate::query::resources::message_subscriptions::{
     CORRELATED_MESSAGE_SUBSCRIPTIONS, CorrelationOrder, SubscriptionOrder, SubscriptionWalk,
-    correlations_in_order, latest_settled_correlations, settled_correlations_in_order,
+    correlation_definitions, correlations_in_order, latest_settled_correlations,
+    settled_correlations_in_order,
 };
 use crate::query::resources::process::PROCESS_INSTANCES;
 use crate::query::{
@@ -656,6 +657,94 @@ fn a_refused_replacement_leaves_the_version_an_older_reader_sees() {
     assert_eq!(seen, [1]);
     assert_eq!(store.with_read_conn(all).unwrap(), [1], "a new reader");
     rig.no_hook();
+}
+
+/// Q1: rows of two files are two rows, whatever their rowids. SQLite may answer
+/// an `OR` from one lookup per arm and drop the rows it has seen by their
+/// identity, so each table is asked for all its rows that way.
+#[test]
+fn rows_of_two_files_with_one_rowid_are_both_found() {
+    let mut rig = narrow();
+    let mut pairs = Vec::new();
+    for k in [10, 20, 30] {
+        let message = compose_key(0, 500 + k);
+        let mut events = rich(k);
+        events.insert(1, remote(k, message).1);
+        rig.push(events);
+        pairs.push((message, compose_key(0, 700)));
+    }
+    rig.drain();
+    assert_eq!(rig.files("segment").len(), 3);
+    let plain = plain(&rig.log);
+
+    let read = |s: &ReadStore| {
+        s.with_read_conn(|c| correlation_definitions(c, &pairs))
+            .unwrap()
+    };
+    assert_eq!(read(&plain).len(), pairs.len());
+    assert_eq!(read(rig.store()), read(&plain));
+
+    // The query names no column of the key.
+    let sql = "SELECT COUNT(*) FROM message_correlation_definitions WHERE instance_key = 10 \
+               OR (instance_key = 20 AND process_definition_key = '42') \
+               OR (instance_key = 30 AND process_definition_key = '42')";
+    let count = |s: &ReadStore| {
+        s.with_read_conn(|c| Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+            .unwrap()
+    };
+    assert_eq!((count(&plain), count(rig.store())), (3, 3));
+
+    let mut composite = Vec::new();
+    for (table, _) in PROCESS_INSTANCE_HISTORY_TABLES {
+        let (key, rows) = {
+            let conn = plain.conn.lock().unwrap();
+            let key: Vec<String> = conn
+                .prepare(&format!(
+                    "SELECT name FROM pragma_table_info('{table}') WHERE pk > 0 ORDER BY pk"
+                ))
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(!key.is_empty(), "{table} has no key to tell its rows by");
+            let rows: Vec<Vec<rusqlite::types::Value>> = conn
+                .prepare(&format!("SELECT {} FROM {table}", key.join(", ")))
+                .unwrap()
+                .query_map([], |r| (0..key.len()).map(|i| r.get(i)).collect())
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            (key, rows)
+        };
+        if rows.len() < 2 {
+            continue;
+        }
+        if key.len() > 1 {
+            composite.push(*table);
+        }
+        let arm = format!("({} = ?)", key.join(" = ? AND "));
+        // The key is only compared, never selected.
+        let sql = format!(
+            "SELECT COUNT(*) FROM {table} WHERE {}",
+            vec![arm; rows.len()].join(" OR ")
+        );
+        let found: i64 = rig
+            .store()
+            .with_read_conn(|c| {
+                Ok(c.query_row(
+                    &sql,
+                    rusqlite::params_from_iter(rows.iter().flatten()),
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(found, rows.len() as i64, "{table}");
+    }
+    assert!(
+        composite.contains(&"message_correlation_definitions"),
+        "{composite:?}"
+    );
 }
 
 /// Q5: the page and its rows come from one snapshot of every store.

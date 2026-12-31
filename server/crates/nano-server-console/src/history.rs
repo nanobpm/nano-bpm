@@ -650,15 +650,15 @@ fn archive_moved(before: Option<&Vec<(String, u64)>>, after: Option<&Vec<(String
 /// passes the same matcher the hot side's search uses
 /// (`nanobpmn_search::process_instance::match_process_instance_definition`),
 /// so a definition filter is never silently ignored on the cold side.
-pub async fn instances_with_archive(
+pub async fn instances_with_archive<E>(
     server: &dyn ConsoleServer,
     page: i64,
     page_size: i64,
     state: Option<String>,
     has_incident: Option<bool>,
     definition: impl Fn(&ProcessInstanceRow) -> bool + Send + 'static,
-    fetch: impl FnOnce(usize, usize) -> (Vec<ProcessInstanceRow>, usize),
-) -> InstancePage {
+    fetch: impl FnOnce(usize, usize) -> Result<(Vec<ProcessInstanceRow>, usize), E>,
+) -> Result<InstancePage, E> {
     let (page, page_size, offset, limit) = crate::page_window(page, page_size);
     // Cold first: its (budget-bounded) size bounds the hot window.
     let cold = match server.history_cold() {
@@ -753,7 +753,7 @@ pub async fn instances_with_archive(
     // The window is sized for every cold row that may join the page (deferred
     // ones included); a wider window is safe, merge positions are exact.
     let (hot_start, hot_len) = hot_window(offset, limit, cold.len().saturating_add(deferred.len()));
-    let (hot, hot_total) = fetch(hot_start, hot_len);
+    let (hot, hot_total) = fetch(hot_start, hot_len)?;
     // Re-check deferred rows after the hot read: one pruned in between is in
     // neither the scan's rows nor `hot_total`, so it rejoins the cold side.
     let store = server.store();
@@ -816,13 +816,13 @@ pub async fn instances_with_archive(
         .filter(|(r, _)| !hot_keys.contains(&r.key))
         .collect();
     let (items, total) = merge_page(offset, limit, hot_start, hot, hot_total, cold);
-    InstancePage {
+    Ok(InstancePage {
         items,
         total: i64::try_from(total).unwrap_or(i64::MAX),
         page,
         page_size,
         archive: Some(notice),
-    }
+    })
 }
 
 /// Drops rows whose history was deleted. A row whose tombstone lookup fails

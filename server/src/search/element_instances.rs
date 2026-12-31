@@ -189,6 +189,7 @@ impl ServerImpl {
                 )));
             }
         };
+        let _snapshot = self.store.pin();
         let page = match self.layer_page(filter, plan) {
             Ok(Ok(page)) => page,
             Ok(Err(e)) => {

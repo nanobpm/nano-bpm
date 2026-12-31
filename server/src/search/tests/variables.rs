@@ -219,6 +219,9 @@ impl ReadSource for Spy {
     fn is_split(&self) -> bool {
         ReadSource::is_split(&self.store)
     }
+    fn pin(&self) -> nanobpmn_read_model::query::conn::Pins {
+        ReadSource::pin(&self.store)
+    }
     fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
         ReadSource::newest_process_instances(&self.store, offset, limit)
     }

@@ -62,6 +62,30 @@ fn fetch_selected<R>(
     Some(rows)
 }
 
+/// The page, or the 400 of a request that no retry can serve. A failed read
+/// is a 500.
+macro_rules! instance_page {
+    ($page:expr) => {
+        match $page {
+            Ok(page) => page,
+            Err(e) if e.is_client_error() => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
+                    e.detail(),
+                )));
+            }
+            Err(e) => {
+                tracing::error!(
+                    route = "searchProcessInstances",
+                    "search failed: {}",
+                    e.detail()
+                );
+                return Err(());
+            }
+        }
+    };
+}
+
 fn key_of(k: i64) -> u64 {
     u64::from_ne_bytes(k.to_ne_bytes())
 }
@@ -385,13 +409,12 @@ impl ServerImpl {
             let body = body.clone();
             return super::read_blocking(selective, move || {
                 Ok(Resp::Status200_TheProcessInstanceSearchResult(
-                    page_or_400!(
+                    instance_page!(
                         nanobpmn_search::process_instance::search_process_instances_visible(
                             &server.read_source(),
                             body.as_ref(),
                             &visible,
-                        ),
-                        Resp
+                        )
                     ),
                 ))
             })
@@ -442,6 +465,8 @@ impl ServerImpl {
             })
         };
         if let Some(((cursor_key, direction, limit), predicates, sort)) = plan {
+            // One snapshot over the selection and the rows (ADR 0075, Q5).
+            let _snapshot = self.store.pin();
             let cursor = match cursor_key {
                 None => None,
                 Some(k) => {
@@ -543,13 +568,12 @@ impl ServerImpl {
         let body = body.clone();
         super::read_blocking(selective, move || {
             Ok(Resp::Status200_TheProcessInstanceSearchResult(
-                page_or_400!(
+                instance_page!(
                     nanobpmn_search::process_instance::search_process_instances_visible(
                         &server.read_source(),
                         body.as_ref(),
                         &visible,
-                    ),
-                    Resp
+                    )
                 ),
             ))
         })
@@ -677,6 +701,7 @@ impl ServerImpl {
         if self.store.shard_count() == 0 {
             return None;
         }
+        let _snapshot = self.store.pin();
         let (cursor_key, direction, limit) = match keyset_request(page_request) {
             Err(e) => return Some(Err(e)),
             Ok(w) => w?,

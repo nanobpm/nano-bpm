@@ -923,6 +923,9 @@ pub(crate) mod layer {
             residual,
             scan_budget,
         } = req;
+        // On a split store every read of the request sees one snapshot (ADR
+        // 0075, Q5), so a row is served in the version it was selected in.
+        let _snapshot = store.pin();
         let mut decide = |c: &nanobpmn_read_model::query::rusqlite::Connection,
                           k: i64,
                           p: &[Predicate]|

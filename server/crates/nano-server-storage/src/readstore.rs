@@ -2887,6 +2887,13 @@ impl ReadModel {
         self.topo().shards.iter().any(|s| s.is_split())
     }
 
+    /// Makes every read on this thread see one snapshot per split shard until
+    /// the guard is dropped (see [`ReadStore::pin`]).
+    #[track_caller]
+    pub fn pin(&self) -> query::conn::Pins {
+        query::conn::Pins::over(self.topo().shards.iter().map(|s| &**s))
+    }
+
     /// One newest-first page across every shard: each shard contributes at
     /// most `offset + limit` rows via its indexed `key DESC LIMIT` query, so the
     /// merge is bounded by `shards * (offset + limit)`, never the whole table.

@@ -757,6 +757,7 @@ impl ServerImpl {
         let visible = self
             .read_scope(crate::read_authz::ReadFamily::DecisionDefinition)
             .await;
+        let _snapshot = self.store.pin();
         let layer = if visible.is_all() {
             self.decisions_layer_page(
                 "searchDecisionDefinitions",
@@ -919,6 +920,7 @@ impl ServerImpl {
             .as_ref()
             .and_then(|q| q.sort.as_ref())
             .is_some_and(|s| !s.is_empty());
+        let _snapshot = self.store.pin();
         match self.decisions_layer_page(
             "searchDecisionRequirements",
             &DECISION_REQUIREMENTS,
