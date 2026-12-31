@@ -17,9 +17,9 @@ use crate::query::resources::message_subscriptions::{
 use crate::query::resources::process::PROCESS_INSTANCES;
 use crate::query::testing::is_rowid_alias;
 use crate::query::{
-    Allowance, ColumnType, Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats,
-    ReadModelError, ReadOptions, ResourceDecl, RowBudget, Sort, Value as Sql, count_matching,
-    count_matching_capped, count_matching_capped_within, select_page,
+    Allowance, ColumnType, Cursor, MixedArms, Op, Page, PageDirection, Predicate, QuerySpec,
+    QueryStats, ReadModelError, ReadOptions, ResourceDecl, RowBudget, Sort, Value as Sql,
+    count_matching, count_matching_capped, count_matching_capped_within, select_page,
 };
 use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
 
@@ -104,6 +104,16 @@ fn rich(k: Key) -> Vec<Event> {
         job(k, k + 2),
         // Not in the order of the instances.
         job(k, 10_000 - k),
+        // An open and a closed job: two partial indexes.
+        Event::JobCompleted {
+            job_key: k + 2,
+            instance_key: k,
+            created_at: 0,
+            job_type: String::new(),
+            worker: None,
+            completed_at: 60,
+            deadline: None,
+        },
         Event::UserTaskCreated {
             user_task_key: k + 3,
             instance_key: k,
@@ -198,6 +208,15 @@ fn filters(plain: &ReadStore, resource: &ResourceDecl) -> Vec<Vec<Predicate>> {
             if f.ops.contains(&op) {
                 out.push(vec![Predicate::new(f.name, op, vec![Sql::Int(v)])]);
             }
+        }
+        // Values of several partial indexes, which are read in one arm each.
+        let guards = resource.guards.iter().filter(|g| g.field == f.name);
+        let mixed: Vec<Sql> = guards
+            .filter(|g| g.mixed != MixedArms::Whole)
+            .flat_map(|g| g.values.iter().map(|v| Sql::Int(*v)))
+            .collect();
+        if !mixed.is_empty() {
+            out.push(vec![Predicate::new(f.name, Op::In, mixed)]);
         }
     }
     out

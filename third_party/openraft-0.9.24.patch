@@ -236,7 +236,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
  // TODO: remove SM
  /// The core type implementing the Raft protocol.
  pub struct RaftCore<C, N, LS, SM>
-@@ -206,6 +267,16 @@
+@@ -206,6 +267,17 @@
  
      pub(crate) command_state: CommandState,
  
@@ -247,13 +247,14 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
 +    /// election started meanwhile can not be conducted. See `handle_tick_election()`.
 +    pub(crate) output_blocked: bool,
 +
-+    /// When the engine's command queue last drained after it had been blocked.
++    /// When the engine's command queue last drained after it had been blocked, or a slow command
++    /// last finished.
 +    pub(crate) output_unblocked_at: Option<InstantOf<C>>,
 +
      pub(crate) span: Span,
  
      pub(crate) _p: PhantomData<SM>,
-@@ -508,6 +579,30 @@
+@@ -508,6 +580,30 @@
          true
      }
  
@@ -284,7 +285,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
      /// Send a heartbeat message to every followers/learners.
      ///
      /// Currently heartbeat is a blank log
-@@ -723,11 +818,28 @@
+@@ -723,11 +819,18 @@
  
          let callback = LogFlushed::new(log_io_id, tx);
  
@@ -293,7 +294,6 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
 -            .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?
 -            .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?;
 -        Ok(())
-+        let started = C::now();
 +        let is_leader = self.engine.leader.is_some();
 +
 +        let log_store = &mut self.log_store;
@@ -305,20 +305,11 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
 +            Ok(())
 +        };
 +        let leader_data = self.leader_data.as_mut().filter(|_| is_leader);
-+        let res = heartbeat_during_io(io, leader_data, &self.replications, &self.config, &self.runtime_config).await;
-+
-+        // nanobpmn patch (#4711): this task handled no message during the write, so the last
-+        // contact with the leader looks as old as the write took. The ticks queued meanwhile must
-+        // not start an election before the leader's queued messages are handled.
-+        if started.elapsed() >= Duration::from_millis(self.config.heartbeat_interval) {
-+            self.output_unblocked_at = Some(C::now());
-+        }
-+
-+        res
++        heartbeat_during_io(io, leader_data, &self.replications, &self.config, &self.runtime_config).await
      }
  
      #[tracing::instrument(level = "debug", skip_all)]
-@@ -748,11 +860,32 @@
+@@ -748,11 +851,32 @@
              end
          );
  
@@ -353,7 +344,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
          tracing::debug!(
              entries = display(DisplaySlice::<_>(entries.as_slice())),
              "about to apply"
-@@ -824,10 +957,11 @@
+@@ -824,10 +948,11 @@
  
          let session_id = ReplicationSessionId::new(leader.vote.clone(), membership_log_id.clone());
  
@@ -366,7 +357,21 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
              self.engine.state.committed().cloned(),
              progress_entry.matching,
              network,
-@@ -885,6 +1019,7 @@
+@@ -880,11 +1005,21 @@
+         while let Some(cmd) = self.engine.output.pop_command() {
+             tracing::debug!("run command: {:?}", cmd);
+ 
++            let started = C::now();
+             let res = self.run_command(cmd).await?;
+ 
++            // nanobpmn patch (#4711, #5049): this task handled no message while it awaited the
++            // command's I/O (an append, or the read of the entries to apply), so the last contact
++            // with the leader looks as old as the I/O took. The ticks queued meanwhile must not
++            // start an election before the leader's queued messages are handled.
++            if started.elapsed() >= Duration::from_millis(self.config.heartbeat_interval) {
++                self.output_unblocked_at = Some(C::now());
++            }
++
              if let Some(cmd) = res {
                  tracing::debug!("early return: postpone command: {:?}", cmd);
                  self.engine.output.postpone_command(cmd);
@@ -396,7 +401,22 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
              }
              RaftMsg::CheckIsLeaderRequest { tx } => {
                  self.handle_check_is_leader_request(tx).await;
-@@ -1329,6 +1471,20 @@
+@@ -1193,7 +1335,13 @@
+ 
+                 match cmd {
+                     ExternalCommand::Elect => {
+-                        if self.engine.state.membership_state.effective().is_voter(&self.id) {
++                        if self.engine.is_own_vote_pending() {
++                            // The election just started. Restarting it would discard the grant that is
++                            // already on its way, and API messages are processed before that grant: a
++                            // caller that triggers faster than a vote is saved would keep a sole voter
++                            // from ever leading.
++                            tracing::debug!("ExternalCommand: an election is already starting");
++                        } else if self.engine.state.membership_state.effective().is_voter(&self.id) {
+                             // TODO: reject if it is already a leader?
+                             self.engine.elect();
+                             tracing::debug!("ExternalCommand: triggered election");
+@@ -1329,6 +1477,20 @@
                          }
                      }
  
@@ -417,10 +437,13 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
                      replication::Response::StorageError { error } => {
                          tracing::error!(
                              error = display(&error),
-@@ -1482,6 +1638,19 @@
-                 return;
-             }
- 
+@@ -1479,6 +1641,19 @@
+             // Follower/Candidate timer: next election
+             if utime > Some(now - election_timeout) {
+                 tracing::debug!("election timeout has not yet passed",);
++                return;
++            }
++
 +            // While the command queue is blocked, the vote requests of a new election would only be
 +            // queued: every timeout would raise the term again, and unblocking would then send all
 +            // of them at once and depose a healthy leader. The leader has not heard from this node
@@ -431,11 +454,8 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
 +            // before the queue is examined again.
 +            if self.output_blocked || self.output_unblocked_at > Some(now - election_timeout) {
 +                tracing::debug!("command queue is or was recently blocked, do not elect");
-+                return;
-+            }
-+
-             tracing::info!("election timeout passed, check if it is a voter for election");
-         }
+                 return;
+             }
  
 diff -ruN third_party/openraft-0.9.24/src/defensive.rs third_party/openraft-0.9.24/src/defensive.rs
 --- third_party/openraft-0.9.24/src/defensive.rs
@@ -512,7 +532,21 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
  use crate::LogIdOptionExt;
  use crate::Membership;
  use crate::RaftLogId;
-@@ -429,7 +430,17 @@
+@@ -236,6 +237,13 @@
+         self.server_state_handler().update_server_state_if_changed();
+     }
+ 
++    /// Whether this node is a candidate that has not yet counted its own vote.
++    ///
++    /// The local grant is always delivered, unless a higher vote ends the candidacy first.
++    pub(crate) fn is_own_vote_pending(&self) -> bool {
++        self.candidate.as_ref().map_or(false, |c| !c.granters().any(|id| id == self.config.id))
++    }
++
+     pub(crate) fn candidate_ref(&self) -> Option<&Candidate<C, LeaderQuorumSet<C::NodeId>>> {
+         self.candidate.as_ref()
+     }
+@@ -429,7 +437,17 @@
          let is_ok = res.is_ok();
  
          if let Some(tx) = tx {
@@ -531,7 +565,7 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
              self.output.push_command(Command::Respond {
                  when: None,
                  resp: Respond::new(Ok(resp), tx),
-@@ -566,11 +577,32 @@
+@@ -566,9 +584,30 @@
              return false;
          }
  
@@ -540,8 +574,8 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
 +        self.log_handler().schedule_policy_based_purge(retain_from);
          self.try_purge_log();
          true
-     }
- 
++    }
++
 +    /// Compute the log-retention floor for a lagging replication target, or `None`
 +    /// to disable retention (stock purge behavior).
 +    ///
@@ -560,11 +594,9 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
 +        let min_needed = leader.progress.iter().map(|(_, e)| e.matching.next_index()).min()?;
 +        let head_next = self.state.snapshot_meta.last_log_id.next_index();
 +        Some(min_needed.max(head_next.saturating_sub(cap)))
-+    }
-+
+     }
+ 
      /// Try to purge logs up to the expected position.
-     ///
-     /// If the node is a leader, it will only purge logs when no replication tasks are using them.
 diff -ruN third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
 --- third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
 +++ third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs

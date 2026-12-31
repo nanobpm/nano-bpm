@@ -177,6 +177,10 @@ impl Drop for Comparison {
     /// The end waits for the store's writers, so not on the caller's thread.
     fn drop(&mut self) {
         if let Some(stage) = self.stage.take() {
+            #[cfg(test)]
+            let Some(stage) = late_end::keep(stage) else {
+                return;
+            };
             let end = std::thread::Builder::new().name("history-end".into());
             // Without a thread the closure, and so the stage, is dropped here.
             let _ = end.spawn(move || drop(stage));
@@ -249,6 +253,7 @@ async fn history_route(headers: HeaderMap, body: axum::body::Bytes) -> Response 
                 .map_err(internal)?;
         };
         // Before it ends another go-live's drain.
+        nano_server_storage::handover::check_platform().map_err(conflict)?;
         check_journal(Some(&journal)).map_err(conflict)?;
         let no_drain = without_drain().await?;
         let (id, reply) = tokio::task::spawn_blocking(begin)
@@ -360,8 +365,13 @@ fn step(request: Request) -> Result<Reply, Refusal> {
             Reply::Absent { keys }
         }
         Request::Compare { schema, .. } => {
-            let Some(Stage::Held { hold, evicted }) = current.stage.take() else {
-                return Err(conflict("the history comparison already started"));
+            let (hold, evicted) = match current.stage.take() {
+                Some(Stage::Held { hold, evicted }) => (hold, evicted),
+                other => {
+                    // A repeated request must not end the one that runs.
+                    current.stage = other;
+                    return Err(conflict("the history comparison already started"));
+                }
             };
             let ours = Schema::of(&shard).map_err(internal)?.info();
             let tracker = track(hold, evicted, &ours, &schema.info()).map_err(conflict)?;
@@ -584,6 +594,62 @@ impl<'a> Follower<'a> {
         if let Some(Begun { id, .. }) = self.begun.take() {
             let _ = self.ask(&Request::End { id });
         }
+    }
+}
+
+/// Lets a test choose when the thread of [`Comparison`]'s drop runs, and look
+/// at the ended comparisons until then.
+#[cfg(test)]
+pub(super) mod late_end {
+    use super::*;
+
+    /// Ended and not yet dropped, oldest first; `None` drops them as usual.
+    static ENDED: Mutex<Option<Vec<Stage>>> = Mutex::new(None);
+
+    fn ended() -> std::sync::MutexGuard<'static, Option<Vec<Stage>>> {
+        ENDED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// From now on only [`drop_at`] drops an ended comparison.
+    pub(in crate::standby) fn delay() {
+        *ended() = Some(Vec::new());
+    }
+
+    /// Returns `stage` unless the test delays its drop.
+    pub(super) fn keep(stage: Stage) -> Option<Stage> {
+        match &mut *ended() {
+            Some(kept) => {
+                kept.push(stage);
+                None
+            }
+            None => Some(stage),
+        }
+    }
+
+    pub(in crate::standby) fn waiting() -> usize {
+        ended().as_ref().map_or(0, Vec::len)
+    }
+
+    /// What the thread of the `i`th ended comparison does.
+    pub(in crate::standby) fn drop_at(i: usize) {
+        let stage = ended().as_mut().map(|kept| kept.remove(i));
+        drop(stage);
+    }
+
+    /// Whether the `i`th ended comparison still answers with totals.
+    pub(in crate::standby) fn has_totals(i: usize) -> bool {
+        match ended().as_ref().and_then(|kept| kept.get(i)) {
+            Some(Stage::Tracking(t)) => t.totals().is_ok(),
+            _ => false,
+        }
+    }
+
+    /// The lease of the comparison `id` runs out, and its expiry task sees it.
+    pub(in crate::standby) async fn lapse(id: &str) {
+        if let Some(c) = comparison().as_mut().filter(|c| c.id == id) {
+            c.until = Instant::now();
+        }
+        expire(id.to_string()).await;
     }
 }
 
