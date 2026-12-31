@@ -33,6 +33,7 @@ use nanobpmn_engine_core::{
 use tokio::sync::oneshot;
 
 use crate::coldspill::{ActivationRank, ColdIndex};
+use crate::kept_shells::KeptShells;
 use crate::projection_ledger::ProjectionLedger;
 use crate::seglog::{ActiveSegment, SegShared};
 use crate::varspill::VarSpillStore;
@@ -102,12 +103,12 @@ pub struct ExportBatch {
     /// when the marker is dropped, wherever that happens (#4706 review).
     /// `None` on every other batch.
     pub fence_permit: Option<Arc<()>>,
-    /// `true` only on the empty marker batch a runtime snapshot adoption
-    /// enqueues (#2291 review): the adopted engine state holds instances that
-    /// were never projected into this shard, so the shard can no longer prove
-    /// an instance absent. The exporter permanently disables the shard's
-    /// archived-correlation GC before projecting anything queued after it.
-    pub disable_correlation_gc: bool,
+    /// `true` only on the empty marker batch of a runtime snapshot adoption
+    /// that skipped journaled entries (see [`Journal::adoption_skips_entries`]):
+    /// the shard never gets those, so it can no longer prove an instance absent
+    /// and the exporter permanently disables its archived-correlation GC
+    /// (#2291 review). It also misses what finished in them (#4603).
+    pub skipped_entries: bool,
     /// #2589: the adopted engine state, set only on the runtime snapshot
     /// adoption marker. The exporter reseeds the shard's read model from it
     /// (in channel order: after every batch queued ahead, before every batch
@@ -143,7 +144,7 @@ impl ExportBatch {
             bytes,
             fence: None,
             fence_permit: None,
-            disable_correlation_gc: false,
+            skipped_entries: false,
             adopted_state: None,
             reseed_pending: None,
             position: None,
@@ -158,7 +159,7 @@ impl ExportBatch {
             bytes: 0,
             fence: Some(fence),
             fence_permit: Some(permit),
-            disable_correlation_gc: false,
+            skipped_entries: false,
             adopted_state: None,
             reseed_pending: None,
             position: None,
@@ -167,10 +168,11 @@ impl ExportBatch {
     }
 
     /// The empty marker batch a runtime snapshot adoption enqueues: it reseeds
-    /// the shard's read model from the adopted `state` (#2589) and disables the
-    /// shard's archived-correlation GC (#2291 review).
+    /// the shard's read model from the adopted `state` (#2589). `skipped`: see
+    /// [`skipped_entries`](Self::skipped_entries).
     pub fn snapshot_adopted(
         state: Arc<nanobpmn_engine_core::State>,
+        skipped: bool,
         reseed_pending: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
@@ -178,7 +180,7 @@ impl ExportBatch {
             bytes: 0,
             fence: None,
             fence_permit: None,
-            disable_correlation_gc: true,
+            skipped_entries: skipped,
             adopted_state: Some(state),
             reseed_pending,
             position: None,
@@ -932,6 +934,12 @@ pub struct Journal {
     /// events, so the frame journals each [`Record`](nanobpmn_engine_core::Record)
     /// envelope exactly.
     raft_entry: Option<(Vec<Event>, Vec<Option<i64>>)>,
+    /// The armed Raft entry's latest command instant (#4603); see
+    /// [`Self::note_raft_entry_instant`].
+    raft_entry_at_ms: u64,
+    /// Where every applied Raft entry goes for this voter's own projection
+    /// (#4603); `None` on a member that does not project the partition.
+    voter_tap: Option<Arc<crate::voter_tap::VoterTap>>,
     /// Set by [`abort_raft_entry`](Self::abort_raft_entry) (#1405): the live
     /// engine may hold a refused entry's partial, NON-durable effects, so this
     /// journal is FENCED until the process rebuilds it from disk — no further
@@ -954,6 +962,10 @@ pub struct Journal {
     /// entry or retirement round after the engine was (re)placed, which seeds
     /// it from the ended instances the engine then holds.
     projection_ledger: Option<ProjectionLedger>,
+    /// Set while this member projects into a read model that is in memory only,
+    /// rebuilt from this engine after a restart: projected ended elements stay
+    /// (#4957), and so do the shells of their instances, which this names.
+    kept_shells: Option<KeptShells>,
     /// #2847: job-lock expiries this journal counted into
     /// `nanobpm_job_lock_expirations_total` — a per-journal tally so tests can
     /// assert exact increments per expiry path, independent of the
@@ -2189,11 +2201,14 @@ impl Journal {
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
+            raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
+            kept_shells: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2248,11 +2263,14 @@ impl Journal {
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
+            raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
+            kept_shells: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2332,6 +2350,19 @@ impl Journal {
             .map(|_| ())
     }
 
+    /// Whether adopting a snapshot whose last journaled entry is `adopted`
+    /// skips entries this journal never got (#4603), so that what finished in
+    /// them never reaches its exporter. A snapshot that only adds blank entries
+    /// skips none. Decided before the engine is replaced; a snapshot that does
+    /// not say where it ends, a fenced journal (it may lack an entry the engine
+    /// applied) and a diverged one count as skipping.
+    fn adoption_skips_entries(&self, adopted: Option<u64>) -> bool {
+        self.fenced
+            || self.divergence_recovery
+            || adopted.is_none()
+            || adopted != self.last_journaled_entry()
+    }
+
     /// The retained history an adoption's settlement backfill folds, for
     /// [`AdoptionHistory::read`](crate::seglog::AdoptionHistory::read). `None`
     /// when there is nothing to fold: no segmented log, or a known-diverged
@@ -2374,8 +2405,22 @@ impl Journal {
         if self.subscription_process_id_latch_to_carry() {
             snapshot.state.subscription_process_id_latched = true;
         }
+        let applied = snapshot
+            .raft_applied
+            .as_ref()
+            .map(|(index, state)| crate::digest::journaled_index(*index, state));
+        let skipped = self.adoption_skips_entries(applied);
         self.engine = Engine::from_snapshot(snapshot);
-        self.projection_ledger = None;
+        self.reset_projection_tracking();
+        if let Some(tap) = &self.voter_tap {
+            // #4603: the entries the snapshot covers never pass through here.
+            // Trailing blank entries are none of them: no projection had those.
+            tap.push_adopted(
+                self.last_journaled_entry(),
+                self.engine.exporting_phase(),
+                self.engine.exporting_revision(),
+            );
+        }
         let instances = &self.engine.state().instances;
         // The rest were projected and reaped, or their history was deleted in
         // the entries this engine skipped: only the read model can tell.
@@ -2465,8 +2510,9 @@ impl Journal {
         // event journaled after it.
         //
         // #2291 review: the same marker disables the shard's correlation GC
-        // (a newer projected creation could otherwise make it treat a
-        // snapshot-only, still live instance as provably absent).
+        // when the snapshot skipped entries (a newer projected creation could
+        // otherwise make it treat a snapshot-only, still live instance as
+        // provably absent).
         //
         // The marker rides `enqueue_export_marker`, the ordered path every
         // exporter marker shares: on the shared writer a direct send could
@@ -2506,6 +2552,7 @@ impl Journal {
                     self.partition_id,
                     fence,
                     state,
+                    skipped,
                 )?)
             }
             _ => None,
@@ -2515,7 +2562,7 @@ impl Journal {
         // projecting member reports them projected, because it may lead next
         // and be the one that member catches up from.
         if adopted.is_some() {
-            self.evict_completed_retaining_cold_parents();
+            self.evict_projected_history();
         }
         let marker = pending.clone();
         if let Some(state) = adopted {
@@ -2525,7 +2572,8 @@ impl Journal {
             // there so later hard pauses stay journal-backed; without a fence
             // (no segmented log) stop stamping.
             self.export_position = self.export_position.and(adoption_fence);
-            let _ = self.enqueue_export_marker(ExportBatch::snapshot_adopted(state, pending));
+            let _ =
+                self.enqueue_export_marker(ExportBatch::snapshot_adopted(state, skipped, pending));
         }
         // #1608: a report whose supersede is DURABLE survives the adoption —
         // the snapshot the leader sent covers only settled state, so a
@@ -2646,7 +2694,7 @@ impl Journal {
         // The REPLICATED lenient flag (#1661) is rebuilt with the durable
         // replay; only the pre-cutover legacy host flag is re-applied.
         self.engine = engine;
-        self.projection_ledger = None;
+        self.reset_projection_tracking();
         let instances = &self.engine.state().instances;
         // The rest were projected and reaped, or their history was deleted in
         // the entries this engine skipped: only the read model can tell.
@@ -2673,7 +2721,7 @@ impl Journal {
         // same post-catch-up `evict_completed` for the same reason).
         // #4517: a replica without an exporter keeps them, as on adoption.
         if self.exporter_sender().is_some() {
-            self.evict_completed_retaining_cold_parents();
+            self.evict_projected_history();
         }
         // Orphan reports describe the superseded engine (#1574 review).
         self.discard_orphan_reports();
@@ -2761,11 +2809,14 @@ impl Journal {
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
+            raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
+            kept_shells: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2829,11 +2880,14 @@ impl Journal {
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
+            raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
+            kept_shells: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2905,11 +2959,14 @@ impl Journal {
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
+            raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
+            kept_shells: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2975,11 +3032,14 @@ impl Journal {
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
+            raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             fence_permits: Arc::default(),
             activation_noted: false,
             projection_ledger: None,
+            kept_shells: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -4975,6 +5035,7 @@ impl Journal {
     /// partition, so it keeps and reaps ended instances like any other replica
     /// (#4517 review).
     pub fn clear_exporter(&mut self) {
+        self.kept_shells = None;
         if let Some(cell) = self.shared_exporter.as_ref() {
             cell.lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5005,17 +5066,27 @@ impl Journal {
     /// variable / cold rows the evicted (now terminal) instances left behind, so
     /// the spill store stays bounded to the live backlog rather than accumulating
     /// orphan payloads for every completed or cancelled instance.
+    ///
+    /// A member whose read model is rebuilt from this engine evicts an instance
+    /// only once none of its ended elements is left here (#4957): on a later
+    /// call, whatever keys that names.
     pub fn evict_instances(&mut self, keys: &[Key]) -> usize {
+        // The exporter projected these (#4517).
+        if let Some(ledger) = self.projection_ledger.as_mut() {
+            ledger.projected(keys);
+        }
+        let released = self.kept_shells.as_mut().map(|kept| {
+            let elements = &self.engine.state().ended_elements;
+            kept.keep(keys.iter().copied(), elements);
+            kept.release(elements)
+        });
+        let keys = released.as_deref().unwrap_or(keys);
         if let Some(store) = self.spill_store() {
             // A spill-delete failure is latched into the store's observable
             // `forget_faults` (#1366); the eviction itself is hot-state only and
             // must still proceed, so the typed error is surfaced there rather
             // than aborting the eviction pass.
             let _ = store.forget(keys);
-        }
-        // The exporter projected these (#4517).
-        if let Some(ledger) = self.projection_ledger.as_mut() {
-            ledger.projected(keys);
         }
         let cold = self.cold.as_ref().map(|c| &c.index);
         self.engine
@@ -5067,11 +5138,45 @@ impl Journal {
     ///
     /// Their shells stay in the engine: a backfilled shard may be in memory
     /// only (a promoted observer), and a later snapshot plus restart rebuilds
-    /// it from this engine, so evicting them here would lose them for good.
+    /// it from this engine, so evicting them here would lose them for good. The
+    /// ended element instances stay for the same reason, and so do those that end
+    /// from now on, until [`clear_exporter`](Self::clear_exporter): up to
+    /// [`ENDED_ELEMENTS_CAP`](nanobpmn_engine_core::ENDED_ELEMENTS_CAP). The
+    /// shells leave with the last ended element that can need them (see
+    /// [`evict_instances`](Self::evict_instances)), so those an earlier run of
+    /// this member kept do not add up over restarts.
     pub fn acknowledge_backfill(&mut self) {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
         self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
+        self.engine.ended_elements_backfilled();
+        self.kept_shells = Some(self.shells_to_keep());
         self.ended.all_projected();
+    }
+
+    /// The engine was replaced: what awaited projection described the old one.
+    /// The ended instances of the new one are seeded into the ledger later,
+    /// unless this member keeps them (see
+    /// [`evict_projected_history`](Self::evict_projected_history)): the
+    /// exporter never names those, so they would hold back
+    /// [`projected_through`](Self::projected_through) for good.
+    fn reset_projection_tracking(&mut self) {
+        self.projection_ledger = None;
+        if self.kept_shells.is_some() {
+            self.kept_shells = Some(self.shells_to_keep());
+            let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
+            self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
+        }
+    }
+
+    /// The ended instances this engine holds, for a member that starts keeping
+    /// them.
+    fn shells_to_keep(&self) -> KeptShells {
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        KeptShells::carried_over(
+            self.engine
+                .reapable_instances_with(&|k| cold.is_some_and(|i| i.contains(k))),
+            &self.engine.state().ended_elements,
+        )
     }
 
     /// The projection ledger (#4517), seeded at applied index `index` from the
@@ -5095,8 +5200,16 @@ impl Journal {
         }
     }
 
-    /// The Raft index up to which every instance ended in this partition has
-    /// been projected, on the member that projects it (#4517): what that member
+    /// The exporter projected `entry` and every one before it: the element
+    /// instances those ended are in the read model (#4957). Ignored for an entry
+    /// of a log this engine left, whose indices name other entries here.
+    pub fn elements_projected(&mut self, entry: nanobpmn_engine_core::RaftEntryId) {
+        self.engine
+            .ended_elements_projected_entry(entry, self.kept_shells.is_some());
+    }
+
+    /// The Raft index up to which every instance and element instance ended in
+    /// this partition has been projected, on the member that projects it (#4517): what that member
     /// broadcasts for [`retire_projected`](Self::retire_projected). `None` when
     /// nothing is projected through any applied entry yet (see
     /// [`ProjectionLedger::projected_through`]).
@@ -5105,8 +5218,14 @@ impl Journal {
         if self.projection_ledger_at(applied).prune_due() {
             self.prune_projection_ledger();
         }
+        // An ended element of a running instance awaits projection too (#4957).
+        let elements = match self.engine.state().ended_elements.first_pending_index() {
+            Some(first) => first.checked_sub(1).filter(|&p| p > 0)?,
+            None => applied,
+        };
         self.projection_ledger_at(applied)
             .projected_through(applied)
+            .map(|instances| instances.min(elements))
     }
 
     /// Replica-side reaping for the projecting member's retirement mark (#4517):
@@ -5129,6 +5248,9 @@ impl Journal {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
         // A mark ahead of this replica's apply names entries it cannot place.
         let projected = projected.filter(|&p| p <= applied);
+        if let Some(index) = projected {
+            self.engine.ended_elements_projected_through(index);
+        }
         let covered = projected
             .map(|p| self.projection_ledger_at(applied).covered_by(p, max_remove))
             .unwrap_or_default();
@@ -5196,14 +5318,21 @@ impl Journal {
     /// Evicts every completed instance from hot state (used after a boot replay,
     /// once the read model is caught up). Mirrors [`Engine::evict_completed`].
     pub fn evict_completed(&mut self) -> usize {
-        self.evict_completed_retaining_cold_parents()
+        self.evict_projected_history()
     }
 
-    /// The single cold-aware completed sweep (#2145): a completed child whose
-    /// parent sits in the cold tier is kept, because the sweep can run before
-    /// the recovery scan rehydrates that parent and the child is then the only
-    /// record of its lost release.
-    fn evict_completed_retaining_cold_parents(&mut self) -> usize {
+    /// The single completed sweep. A member whose read model is rebuilt from
+    /// this engine keeps every ended instance (#4957), as after a backfill (see
+    /// [`acknowledge_backfill`](Self::acknowledge_backfill)): their rows would
+    /// be gone after a restart, and those of their elements with them.
+    ///
+    /// Cold-aware (#2145): a completed child whose parent sits in the cold tier
+    /// is kept, because the sweep can run before the recovery scan rehydrates
+    /// that parent and the child is then the only record of its lost release.
+    fn evict_projected_history(&mut self) -> usize {
+        if self.kept_shells.is_some() {
+            return 0;
+        }
         let cold = self.cold.as_ref().map(|c| &c.index);
         self.engine
             .evict_completed_with(&|k| cold.is_some_and(|i| i.contains(k)))
@@ -5850,12 +5979,32 @@ impl Journal {
         Ok((events, commit))
     }
 
+    /// Sends this partition's applied Raft entries to `tap` from now on
+    /// (#4603), and returns the last entry applied before: a store whose
+    /// cursor is behind it misses entries the tap never carried.
+    pub fn set_voter_tap(&mut self, tap: Arc<crate::voter_tap::VoterTap>) -> Option<u64> {
+        let applied = self.last_journaled_entry();
+        tap.sync_phase(
+            applied,
+            self.engine.exporting_phase(),
+            self.engine.exporting_revision(),
+        );
+        self.voter_tap = Some(tap);
+        applied
+    }
+
+    /// The voter projection fed by this journal, if any.
+    pub fn voter_tap(&self) -> Option<Arc<crate::voter_tap::VoterTap>> {
+        self.voter_tap.clone()
+    }
+
     /// Arms entry-level atomicity for one committed Raft entry (#1405): until
     /// [`commit_raft_entry`](Self::commit_raft_entry) or
     /// [`abort_raft_entry`](Self::abort_raft_entry), applied commands buffer
     /// their events instead of journaling them.
     pub fn begin_raft_entry(&mut self) {
         self.raft_entry = Some((Vec::new(), Vec::new()));
+        self.raft_entry_at_ms = 0;
         // Per entry, so neither a snapshot install (a new engine) nor an
         // exporter attached or detached later can leave the flag stale.
         self.engine.set_track_ended_vars(!self.has_exporter());
@@ -5891,6 +6040,13 @@ impl Journal {
         watch
     }
 
+    /// Notes a command instant of the armed Raft entry (#4603). The entry's
+    /// record carries the latest one, so every replica dates the entry's rows
+    /// identically whenever it projects them. `now` must be the one in the log.
+    pub fn note_raft_entry_instant(&mut self, now: u64) {
+        self.raft_entry_at_ms = self.raft_entry_at_ms.max(now);
+    }
+
     /// Journals the armed Raft entry as ONE atomic frame (#1405): every
     /// buffered event followed by an [`Event::RaftEntryApplied`] record for
     /// `index` (`raft_state` is the replication layer's opaque log-id +
@@ -5917,23 +6073,29 @@ impl Journal {
             index,
             raft_state: raft_state.clone(),
             start_dispatch_rr: self.engine.start_dispatch_rr(),
+            at_ms: self.raft_entry_at_ms,
         });
         let events = Arc::new(events);
+        let mut record_bytes = 0;
         let commit = if self.writer.is_some() {
             let compress = self.seg.as_ref().is_some_and(|s| s.compress);
-            let frame = crate::seglog::frame_atomic(
-                &self.serialize_events(&events, &refs),
-                events.len() as u64,
-                compress,
-            )?;
+            let records = self.serialize_events(&events, &refs);
+            record_bytes = records.len();
+            let frame = crate::seglog::frame_atomic(&records, events.len() as u64, compress)?;
             self.send_write(frame, &events)
         } else {
             // In-memory journal: nothing to frame, but the exporter still sees
             // the entry exactly as `persist` would forward it.
-            let _ = refs;
+            if self.voter_tap.is_some() {
+                record_bytes = self.serialize_events(&events, &refs).len();
+            }
             self.persist(&events)
                 .map_err(|e| io::Error::other(e.to_string()))?
         };
+        if let Some(tap) = &self.voter_tap {
+            let prev = self.last_journaled_entry();
+            tap.push_sized_entry(prev, index, Arc::clone(&events), record_bytes);
+        }
         self.ended.record(self.engine.take_ended_vars());
         // Only an ended instance can be deleted, so a deletion follows its end.
         for event in events.iter() {
@@ -6111,6 +6273,16 @@ impl Journal {
     /// (#1405): `(raft log index, opaque replication state)`.
     pub fn raft_applied(&self) -> Option<(u64, String)> {
         self.engine.raft_applied().cloned()
+    }
+
+    /// The last applied Raft entry that reached the journal, and so the voter
+    /// projection (#4603). Blank entries never do: after a snapshot that ends
+    /// in some is adopted, this stays below [`raft_applied`](Self::raft_applied).
+    /// A projection's cursor is only ever compared with this one.
+    pub fn last_journaled_entry(&self) -> Option<u64> {
+        self.engine
+            .raft_applied()
+            .map(|(index, state)| crate::digest::journaled_index(*index, state))
     }
 
     /// The authoritative ownership tuple `(element_id, process_instance_key)` of
@@ -15560,7 +15732,7 @@ mod tests {
         let marker = rx
             .try_recv()
             .expect("snapshot adoption must queue the correlation-GC disable marker");
-        assert!(marker.disable_correlation_gc && marker.events.is_empty());
+        assert!(marker.skipped_entries && marker.events.is_empty());
         // #2589: the marker carries the adopted state (taken before the
         // terminal-shell eviction) for the read-model reseed.
         let adopted = marker
@@ -15571,11 +15743,104 @@ mod tests {
         let batch = rx
             .try_recv()
             .expect("exporter must still receive events after a snapshot install");
-        assert!(!batch.disable_correlation_gc);
+        assert!(!batch.skipped_entries);
         assert!(
             batch.events.iter().any(|e| e.instance_key() == Some(key)),
             "the created instance's events must reach the preserved exporter"
         );
+    }
+
+    /// #4603 (review): the owner's store misses history only when the adopted
+    /// snapshot skipped entries this journal never got. One that only adds
+    /// blank entries leaves the store complete, whether the live exporter or
+    /// the next boot finishes the adoption.
+    #[test]
+    fn an_owned_store_stays_complete_when_a_snapshot_only_adds_blank_entries() {
+        use crate::readstore::{ProjectionSink, ReadStore};
+        use crate::seglog::{self, TailRoute};
+
+        let blank = r#"{"journaled_index":10}"#;
+        for (case, adopted, fenced, skipped) in [
+            ("blank", Some((11, blank)), false, false),
+            ("entry", Some((11, "{}")), false, true),
+            (
+                "entry and blank",
+                Some((12, r#"{"journaled_index":11}"#)),
+                false,
+                true,
+            ),
+            ("no position", None, false, true),
+            ("fenced", Some((11, blank)), true, true),
+        ] {
+            for live in [true, false] {
+                let what = format!("{case}, live: {live}");
+                let dir = std::env::temp_dir().join(format!(
+                    "nanobpmn-blank-adoption-4603-{}-{live}-{}",
+                    std::process::id(),
+                    case.replace(' ', "-")
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+                let (mut journal, recovery) = Journal::open_segmented(&dir).unwrap();
+                let (tx, rx) = mpsc::channel::<ExportBatch>();
+                journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+                journal.begin_raft_entry();
+                let (_, commit) = journal
+                    .apply_command(Command::DeployProcess(demo()))
+                    .unwrap();
+                commit.detach();
+                let (_, commit) = journal
+                    .apply_command(Command::create_instance("demo"))
+                    .unwrap();
+                commit.detach();
+                journal.note_raft_entry_instant(1_000);
+                let (_, commit) = journal.commit_raft_entry(10, String::new()).unwrap();
+                commit.blocking_wait();
+
+                let mut snapshot = journal.engine_snapshot();
+                snapshot.raft_applied = adopted.map(|(i, s)| (i, s.to_string()));
+                if fenced {
+                    journal.abort_raft_entry();
+                }
+                let permit = recovery.shared.try_checkpoint_permit().unwrap();
+                journal
+                    .adopt_snapshot_as_base(snapshot, Some(&permit))
+                    .unwrap();
+                drop(permit);
+                let batches: Vec<_> = rx.try_iter().collect();
+                assert!(batches.iter().any(|b| b.adopted_state.is_some()), "{what}");
+                for batch in batches {
+                    if let Some(state) = &batch.adopted_state {
+                        assert_eq!(batch.skipped_entries, skipped, "{what}");
+                        if live {
+                            let sink: &dyn ProjectionSink = &store;
+                            sink.reseed_from_adopted_state(state, batch.skipped_entries)
+                                .unwrap();
+                        }
+                    } else {
+                        store
+                            .export(&batch.events.iter().collect::<Vec<_>>())
+                            .unwrap();
+                    }
+                }
+                if !live {
+                    let floor = store.exported_position() as u64;
+                    let local = TailRoute::Local;
+                    let state = journal.engine_state();
+                    seglog::restore_pending_reseeds_before_tail(&store, &dir, 0, floor, &[], local)
+                        .unwrap();
+                    assert!(
+                        seglog::finish_pending_reseeds(&store, &dir, 0, Some(state), local, false)
+                            .unwrap()
+                    );
+                }
+                assert_eq!(store.history_incomplete().unwrap(), skipped, "{what}");
+                assert_eq!(store.active_instance_count(), 1, "{what}");
+                drop(journal);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 
     /// #1608 review (operator decision, option 1 — adoption arm): during a
@@ -21583,10 +21848,24 @@ mod tests {
         assert_eq!(got, completed);
     }
 
+    /// The entry [`apply_raft_entry`] applies at `index`.
+    fn entry_id(index: u64) -> nanobpmn_engine_core::RaftEntryId {
+        nanobpmn_engine_core::RaftEntryId::new(index, "")
+    }
+
     /// Runs `command` on `journal` as the Raft entry at `index`.
     fn apply_raft_entry(journal: &mut Journal, index: u64, command: Command) -> Vec<Event> {
+        apply_raft_entry_at(journal, index, command, 0)
+    }
+
+    fn apply_raft_entry_at(
+        journal: &mut Journal,
+        index: u64,
+        command: Command,
+        now: u64,
+    ) -> Vec<Event> {
         journal.begin_raft_entry();
-        let _ = journal.apply_command_at(command, 0).expect("applies");
+        let _ = journal.apply_command_at(command, now).expect("applies");
         let (events, _) = journal
             .commit_raft_entry(index, String::new())
             .expect("the entry commits");
@@ -21603,6 +21882,8 @@ mod tests {
             .unwrap();
         apply_raft_entry(journal, 3, Command::cancel_instance(key));
         apply_raft_entry(journal, 4, Command::create_instance("demo"));
+        // The elements of the instances are projected, their ends are not.
+        journal.elements_projected(entry_id(4));
         key
     }
 
@@ -21634,6 +21915,270 @@ mod tests {
             1,
             "the live one stays"
         );
+    }
+
+    /// #4957: a replica keeps an ended element instance, and serves it in its
+    /// snapshot, until the projecting member projected the entry that ended it.
+    #[test]
+    fn a_replica_keeps_an_ended_element_until_it_is_projected() {
+        let kept = |j: &Journal| j.engine().state().ended_elements.len();
+        let mut owner = Journal::in_memory();
+        let mut replica = Journal::in_memory();
+        for journal in [&mut owner, &mut replica] {
+            apply_raft_entry(journal, 1, Command::DeployProcess(demo()));
+            // Its start event ends in entry 2; the instance keeps running.
+            apply_raft_entry(journal, 2, Command::create_instance("demo"));
+            apply_raft_entry(journal, 3, Command::DeployProcess(demo()));
+        }
+        assert!(kept(&owner) > 0);
+        assert_eq!(kept(&owner), kept(&replica));
+        assert_eq!(owner.projected_through(), Some(1));
+
+        let low_water = owner.retirement_low_water();
+        replica.retire_projected(owner.projected_through(), low_water, 100);
+        assert_eq!(kept(&replica), kept(&owner), "not projected yet");
+        let mut adopted = Journal::in_memory();
+        adopted
+            .restore_engine_from_snapshot(replica.engine_snapshot())
+            .expect("adopts");
+        assert_eq!(kept(&adopted), kept(&replica), "the snapshot has them");
+        assert_eq!(adopted.projected_through(), Some(1));
+        adopted.acknowledge_backfill();
+        assert_eq!(adopted.projected_through(), Some(3));
+
+        owner.elements_projected(entry_id(9));
+        assert!(kept(&owner) > 0, "an index of another log");
+        owner.elements_projected(entry_id(2));
+        assert_eq!(kept(&owner), 0);
+        assert_eq!(owner.projected_through(), Some(3));
+        replica.retire_projected(owner.projected_through(), low_water, 100);
+        assert_eq!(kept(&replica), 0);
+    }
+
+    /// #5018 review: a promoted member's read model is in memory. After a
+    /// checkpoint and a restart it is rebuilt from the engine, so the engine
+    /// still has the elements that ended before and after the backfill, though
+    /// none of them holds back the mark this member broadcasts.
+    #[test]
+    fn a_backfilled_member_restarts_with_its_ended_elements() {
+        let rows = |engine: &nanobpmn_engine_core::EngineSnapshot| {
+            let store = nanobpmn_read_model::ReadStore::open(None).expect("opens");
+            store.seed_from_engine_state(&engine.state).expect("seeds");
+            let mut rows: Vec<_> = store
+                .element_instances()
+                .iter()
+                .map(|r| (r.element_instance_key, r.state, r.end_date_ms))
+                .collect();
+            rows.sort_by_key(|r| r.0);
+            rows
+        };
+        let kept = |j: &Journal| j.engine().state().ended_elements.len();
+        let start: u64 = 1_700_000_000_000;
+        let mut member = Journal::in_memory();
+        // Replicated elements are dated once the partition activated it.
+        member.engine.set_capability_activation_envelope(vec![
+            nanobpmn_engine_core::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY.into(),
+        ]);
+        apply_raft_entry_at(&mut member, 1, Command::DeployProcess(demo()), start + 1);
+        apply_raft_entry_at(&mut member, 2, Command::create_instance("demo"), start + 2);
+        let before = kept(&member);
+        assert!(before > 0);
+        member.acknowledge_backfill();
+        assert_eq!(member.projected_through(), Some(2));
+        apply_raft_entry_at(&mut member, 3, Command::create_instance("demo"), start + 3);
+        assert_eq!(member.projected_through(), Some(2));
+        let want = rows(&member.engine_snapshot());
+        let ends: Vec<_> = want.iter().filter_map(|r| r.2).collect();
+        assert_eq!(ends, [start + 2, start + 3]);
+        member.elements_projected(entry_id(3));
+        assert_eq!(member.projected_through(), Some(3));
+
+        let snapshot = member.engine_snapshot();
+        let encoded = serde_json::to_vec(&snapshot).expect("encodes");
+        let mut restarted = Journal::in_memory();
+        restarted
+            .restore_engine_from_snapshot(serde_json::from_slice(&encoded).expect("decodes"))
+            .expect("restores");
+        assert_eq!(kept(&restarted), 2 * before);
+        assert_eq!(rows(&restarted.engine_snapshot()), want);
+
+        // No longer projecting, it drops them at the leader's mark.
+        member.clear_exporter();
+        member.retire_projected(Some(3), 0, 100);
+        assert_eq!(kept(&member), 0);
+    }
+
+    /// #5018 review: the exporter evicts an instance that ended after the
+    /// backfill, but its elements need its row when the read model is rebuilt,
+    /// so its shell stays as long as they do.
+    #[test]
+    fn a_backfilled_member_restarts_with_the_instances_that_ended_later() {
+        type Rows = (Vec<(Key, ProcessInstanceState)>, usize);
+        let rows = |engine: &nanobpmn_engine_core::EngineSnapshot, keys: &[Key]| -> Rows {
+            let store = nanobpmn_read_model::ReadStore::open(None).expect("opens");
+            store.seed_from_engine_state(&engine.state).expect("seeds");
+            let instances = keys
+                .iter()
+                .filter_map(|&k| store.try_process_instance(k).expect("reads"))
+                .map(|r| (r.key, r.state))
+                .collect();
+            (instances, store.element_instances().len())
+        };
+        let restart = |member: &Journal| {
+            let encoded = serde_json::to_vec(&member.engine_snapshot()).expect("encodes");
+            let mut restarted = Journal::in_memory();
+            restarted
+                .restore_engine_from_snapshot(serde_json::from_slice(&encoded).expect("decodes"))
+                .expect("restores");
+            restarted
+        };
+        let quick = nanobpmn_engine_core::ProcessBuilder::new("quick")
+            .start_event("start")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .expect("valid");
+        let created = |events: Vec<Event>| events.iter().find_map(Event::instance_key).unwrap();
+        let mut member = Journal::in_memory();
+        apply_raft_entry(&mut member, 1, Command::DeployProcess(demo()));
+        apply_raft_entry(&mut member, 2, Command::DeployProcess(quick));
+        member.acknowledge_backfill();
+        let canceled = created(apply_raft_entry(
+            &mut member,
+            3,
+            Command::create_instance("demo"),
+        ));
+        apply_raft_entry(&mut member, 4, Command::cancel_instance(canceled));
+        let completed = created(apply_raft_entry(
+            &mut member,
+            5,
+            Command::create_instance("quick"),
+        ));
+        let keys = [canceled, completed];
+        let want = rows(&member.engine_snapshot(), &keys);
+        assert_eq!(
+            want.0,
+            [
+                (canceled, ProcessInstanceState::Terminated),
+                (completed, ProcessInstanceState::Completed)
+            ]
+        );
+        assert!(want.1 >= 4, "both instances have elements: {want:?}");
+
+        // What the exporter does once it projected them.
+        member.evict_instances(&keys);
+        member.elements_projected(entry_id(5));
+        assert_eq!(member.projected_through(), Some(5), "nothing is held back");
+
+        let mut restarted = restart(&member);
+        assert_eq!(rows(&restarted.engine_snapshot(), &keys), want);
+        // The restarted member projects again, and restarts once more.
+        restarted.acknowledge_backfill();
+        restarted.evict_instances(&[]);
+        assert_eq!(rows(&restart(&restarted).engine_snapshot(), &keys), want);
+
+        // A shell leaves once no ended element is left that needs it, also one
+        // carried over a restart: they would add up over restarts otherwise.
+        for journal in [&mut member, &mut restarted] {
+            journal.engine.ended_elements_projected();
+            assert_eq!(journal.evict_instances(&[]), 2);
+            assert!(keys.iter().all(|&k| journal.instance(k).is_none()));
+        }
+    }
+
+    /// #5018 review: a member whose read model is rebuilt from its engine keeps
+    /// the ended instances of an engine it takes over while its exporter is
+    /// attached, as it keeps those of a backfill. They hold back no mark.
+    #[test]
+    fn a_projecting_member_restarts_with_the_ended_instances_of_a_replaced_engine() {
+        let rows = |engine: &nanobpmn_engine_core::EngineSnapshot| {
+            let store = nanobpmn_read_model::ReadStore::open(None).expect("opens");
+            store.seed_from_engine_state(&engine.state).expect("seeds");
+            let mut rows: Vec<_> = store
+                .element_instances()
+                .iter()
+                .map(|r| (r.instance_key, r.element_instance_key, r.state))
+                .collect();
+            rows.sort_by_key(|r| (r.0, r.1));
+            rows
+        };
+        type Replace = fn(&mut Journal, nanobpmn_engine_core::EngineSnapshot);
+        let paths: [(&str, Replace); 2] = [
+            ("adopted", |j, snapshot| {
+                j.restore_engine_from_snapshot(snapshot).expect("adopts")
+            }),
+            ("rebuilt", |j, snapshot| {
+                j.replace_engine(Engine::from_snapshot(snapshot))
+            }),
+        ];
+        for (case, replace) in paths {
+            let mut leader = Journal::in_memory();
+            apply_raft_entry(&mut leader, 1, Command::DeployProcess(demo()));
+            let key = apply_raft_entry(&mut leader, 2, Command::create_instance("demo"))
+                .iter()
+                .find_map(Event::instance_key)
+                .unwrap();
+            apply_raft_entry(&mut leader, 3, Command::cancel_instance(key));
+            let want = rows(&leader.engine_snapshot());
+            assert!(want.iter().any(|r| r.0 == key), "{case}: {want:?}");
+
+            let mut member = Journal::in_memory();
+            apply_raft_entry(&mut member, 1, Command::DeployProcess(demo()));
+            member.acknowledge_backfill();
+            let (tx, _rx) = std::sync::mpsc::channel();
+            member.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+            replace(&mut member, leader.engine_snapshot());
+
+            let encoded = serde_json::to_vec(&member.engine_snapshot()).expect("encodes");
+            let mut restarted = Journal::in_memory();
+            restarted
+                .restore_engine_from_snapshot(serde_json::from_slice(&encoded).expect("decodes"))
+                .expect("restores");
+            assert_eq!(rows(&restarted.engine_snapshot()), want, "{case}");
+
+            apply_raft_entry(&mut member, 4, Command::DeployProcess(demo()));
+            member.elements_projected(entry_id(4));
+            assert_eq!(member.projected_through(), Some(4), "{case}: held back");
+
+            // No longer projecting, it reaps them like any other replica.
+            member.clear_exporter();
+            assert_eq!(member.retire_projected(Some(4), Key::MAX, 100), 1, "{case}");
+        }
+    }
+
+    /// #5018 review: an acknowledgement the exporter sent for a log this
+    /// journal left says nothing about the entry the new log has at that index,
+    /// whether the log restarted or a snapshot of another log was adopted.
+    #[test]
+    fn a_late_acknowledgement_of_another_log_keeps_ended_elements() {
+        use nanobpmn_engine_core::RaftEntryId;
+        let kept = |j: &Journal| j.engine().state().ended_elements.len();
+        let apply = |j: &mut Journal, log: &str, index, command| {
+            j.begin_raft_entry();
+            let _ = j.apply_command_at(command, 0).expect("applies");
+            let _ = j
+                .commit_raft_entry(index, log.to_string())
+                .expect("commits");
+        };
+        let mut restarted = Journal::in_memory();
+        apply(&mut restarted, "old", 1, Command::DeployProcess(demo()));
+        apply(&mut restarted, "old", 2, Command::DeployProcess(demo()));
+        apply(&mut restarted, "old", 50, Command::create_instance("demo"));
+        apply(&mut restarted, "new", 2, Command::DeployProcess(demo()));
+        let mut adopted = Journal::in_memory();
+        apply(&mut adopted, "old", 2, Command::DeployProcess(demo()));
+        adopted
+            .restore_engine_from_snapshot(restarted.engine_snapshot())
+            .expect("adopts");
+        for (case, mut journal) in [("restarted", restarted), ("adopted", adopted)] {
+            let before = kept(&journal);
+            assert!(before > 0, "{case}");
+            journal.elements_projected(RaftEntryId::new(2, "old"));
+            assert_eq!(kept(&journal), before, "{case}");
+            assert_eq!(journal.projected_through(), Some(1), "{case}");
+            journal.elements_projected(RaftEntryId::new(2, "new"));
+            assert_eq!(kept(&journal), 0, "{case}");
+        }
     }
 
     /// #4517 review: a member that starts projecting after instances ended
@@ -21674,6 +22219,7 @@ mod tests {
                 .find_map(|e| e.instance_key())
                 .unwrap();
             apply_raft_entry(&mut member, 6, Command::cancel_instance(next));
+            member.elements_projected(entry_id(6));
             assert_eq!(member.projected_through(), Some(5), "{case}");
         }
     }

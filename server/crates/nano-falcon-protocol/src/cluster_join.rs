@@ -703,6 +703,11 @@ pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
 /// read index before it lists `deleteHistory` history; a leader that does
 /// not advertise it is never asked, so the follower fails closed (503).
 pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
+/// Read-model peer requests (#4603): this binary answers the intra-cluster
+/// `ReadModelPeer` frame: a voter's request for a copy of a complete read
+/// model, and a client read forwarded to a voter that can answer it. A peer
+/// that does not advertise it is never asked.
+pub const FEATURE_READ_MODEL_PEER: &str = "read-model-peer-v1";
 /// Replica lineage report (#4684): this binary answers the intra-cluster
 /// `ReplicaLineage` frame with how much of each partition it holds. A
 /// leader-durable node asks before it leads; a peer that does not advertise
@@ -929,6 +934,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_ELEMENT_LIFECYCLE_INSTANTS,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
+    FEATURE_READ_MODEL_PEER,
     FEATURE_LAYOUT_GROUP,
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,

@@ -479,6 +479,25 @@ struct AckState {
     early: std::collections::BTreeMap<u64, (u64, usize)>,
     /// Events acknowledged contiguously but not yet committed (a commit failed).
     uncommitted: usize,
+    /// Callbacks to run once every batch below their sequence number is
+    /// committed, in issue order: at most [`WAITING_CAP`].
+    waiting: std::collections::VecDeque<(u64, Box<dyn FnOnce() + Send>)>,
+}
+
+/// Most callbacks waiting behind an unacknowledged batch. Past it the newest
+/// replaces the one before it, which it covers; the older ones stay, so a batch
+/// stream that never drains still runs some.
+const WAITING_CAP: usize = 64;
+
+impl AckState {
+    /// Takes the callbacks whose batches are all committed.
+    fn take_due(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
+        if self.uncommitted > 0 {
+            return Vec::new();
+        }
+        let due = self.waiting.partition_point(|(seq, _)| *seq <= self.floor);
+        self.waiting.drain(..due).map(|(_, then)| then).collect()
+    }
 }
 
 impl AckTracker {
@@ -507,8 +526,34 @@ impl AckTracker {
         st.next.saturating_sub(st.floor)
     }
 
+    /// Runs `then` once every batch issued so far is acknowledged and
+    /// committed, on the thread that commits the last one. Behind a stalled
+    /// batch, a later callback may replace `then` (see
+    /// [`ProjectionSink::once_acknowledged`]).
+    fn once_committed(&self, then: Box<dyn FnOnce() + Send>) {
+        let due = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let next = st.next;
+            if st.waiting.len() >= WAITING_CAP {
+                st.waiting.pop_back();
+            }
+            st.waiting.push_back((next, then));
+            st.take_due()
+        };
+        due.into_iter().for_each(|then| then());
+    }
+
     fn acknowledge(&self, seq: u64, events: usize) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let due = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.commit_acknowledged(&mut st, seq, events);
+            st.take_due()
+        };
+        // Outside the lock: a callback may use the tracker.
+        due.into_iter().for_each(|then| then());
+    }
+
+    fn commit_acknowledged(&self, st: &mut AckState, seq: u64, events: usize) {
         if seq >= st.floor {
             let mut start = seq;
             let mut end = seq.saturating_add(1);
@@ -962,6 +1007,10 @@ impl ProjectionSink for RemoteSink {
         Some(self.watermark.exported_position() as u64)
     }
 
+    fn once_acknowledged(&self, then: Box<dyn FnOnce() + Send>) {
+        self.acks.once_committed(then);
+    }
+
     fn boot_redelivered(&self) {
         self.index.finish_boot();
     }
@@ -974,7 +1023,7 @@ impl ProjectionSink for RemoteSink {
         self.index.outcome_published();
     }
 
-    fn reseed_from_adopted_state(&self, state: &State) -> anyhow::Result<i64> {
+    fn reseed_from_adopted_state(&self, state: &State, _skipped: bool) -> anyhow::Result<i64> {
         // Only the in-flight index: the local shard holds no projection.
         Ok(self.index.adopt(state))
     }
@@ -1076,6 +1125,10 @@ impl ProjectionSink for TeeSink {
         self.local.acknowledged_watermark()
     }
 
+    fn once_acknowledged(&self, then: Box<dyn FnOnce() + Send>) {
+        self.local.once_acknowledged(then)
+    }
+
     fn outcome_published(&self) {
         self.local.outcome_published()
     }
@@ -1097,8 +1150,9 @@ impl ProjectionSink for TeeSink {
     fn reseed_from_adopted_state(
         &self,
         state: &nanobpmn_engine_core::State,
+        skipped: bool,
     ) -> anyhow::Result<i64> {
-        self.local.reseed_from_adopted_state(state)
+        self.local.reseed_from_adopted_state(state, skipped)
     }
 
     fn exporting_state(
@@ -1835,6 +1889,58 @@ mod tests {
         assert_eq!(tracker.outstanding(), 2);
     }
 
+    /// #5018 review: with one batch stuck and later ones delivered, a callback
+    /// per batch does not pile up. The oldest and the newest still run.
+    #[test]
+    fn callbacks_behind_a_stalled_batch_are_bounded() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let tracker = AckTracker::new(|_| Ok(()));
+        let stalled = tracker.issue(1);
+        for n in 0..10_000 {
+            let ran = ran.clone();
+            tracker.issue(1).ack();
+            tracker.once_committed(Box::new(move || ran.lock().unwrap().push(n)));
+        }
+        assert_eq!(tracker.state.lock().unwrap().waiting.len(), WAITING_CAP);
+        assert!(ran.lock().unwrap().is_empty());
+        stalled.ack();
+        let ran = ran.lock().unwrap();
+        assert_eq!((ran.first(), ran.last()), (Some(&0), Some(&9_999)));
+        assert_eq!(ran.len(), WAITING_CAP);
+    }
+
+    /// #5018 review: what waits for durable delivery runs once every batch
+    /// issued before it is acknowledged and committed, and not earlier.
+    #[test]
+    fn callbacks_wait_for_every_earlier_batch() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let fail = Arc::new(AtomicBool::new(false));
+        let f = fail.clone();
+        let tracker = AckTracker::new(move |_| {
+            anyhow::ensure!(!f.load(SeqCst), "injected");
+            Ok(())
+        });
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let wait = |name: &'static str| {
+            let ran = ran.clone();
+            tracker.once_committed(Box::new(move || ran.lock().unwrap().push(name)));
+        };
+        wait("idle");
+        assert_eq!(*ran.lock().unwrap(), ["idle"]);
+        let (first, second) = (tracker.issue(1), tracker.issue(1));
+        wait("both");
+        let third = tracker.issue(1);
+        wait("all");
+        second.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle"]);
+        fail.store(true, SeqCst);
+        first.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle"], "not committed");
+        fail.store(false, SeqCst);
+        third.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle", "both", "all"]);
+    }
+
     #[test]
     fn failed_commit_is_retried_on_the_next_ack() {
         let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2516,9 +2622,9 @@ mod tests {
             (5, Completed),
             (6, Terminated),
         ]);
-        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), 3);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 3);
         assert_eq!(sink.active_count(), 4);
-        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), 0);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 0);
         // A create replicated again after the adoption is not counted twice.
         let again = sink.export_at(None, &[&created(2)]).unwrap();
         assert_eq!(again.inflight_delta, 0);
@@ -2538,7 +2644,7 @@ mod tests {
             (1, ProcessInstanceState::Active),
             (2, ProcessInstanceState::Completed),
         ]);
-        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), -1);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), -1);
         assert_eq!(sink.active_count(), 2, "key 3 is left to the sweep");
         let live: BTreeSet<Key> = [1].into_iter().collect();
         assert_eq!(
@@ -2557,7 +2663,7 @@ mod tests {
         let sink = sink_with(&[]);
         let index = sink.index_handle();
         let state = adopted(&[(1, ProcessInstanceState::Active)]);
-        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), 1);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 1);
         assert!(index.candidates().is_empty());
         sink.outcome_published();
         assert_eq!(index.candidates(), vec![1]);
@@ -2575,7 +2681,7 @@ mod tests {
             1
         );
         let state = adopted(&[(1, ProcessInstanceState::Active)]);
-        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), 1);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 1);
         assert_eq!(index.retired_count(), 0);
         let done = sink.export_at(None, &[&completed(1)]).unwrap();
         assert_eq!((done.inflight_delta, done.terminal_keys), (-1, vec![1]));

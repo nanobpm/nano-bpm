@@ -4147,10 +4147,12 @@ async fn raft_mode_by_key_mutation_with_empty_registry_is_retryable_503() {
         .await;
     assert_eq!(before, after, "nothing may be applied outside the Raft log");
     assert_eq!(raft_group_missing(7).0, 503);
-    assert!(!include_str!("../main.rs").contains(concat!(
-        "(500, format!(\"partition {p} has no ",
-        "Raft group"
-    )));
+    let not_retryable = concat!("(500, format!(\"partition {p} has no ", "Raft group");
+    assert!(!include_str!("../main.rs").contains(not_retryable));
+    // Handlers moved out of `main.rs` (#3380) stay under the scan.
+    for (name, area) in crate::rest::AREA_SOURCES {
+        assert!(!area.contains(not_retryable), "rest/{name}");
+    }
 }
 
 /// #1888 red/green: a Raft-mode node whose registry is still empty
@@ -4271,7 +4273,10 @@ async fn fence_all_journals(node: &ServerImpl) {
 async fn engine_fingerprint(node: &ServerImpl) -> Vec<String> {
     let mut out = Vec::new();
     for h in node.engine.all() {
-        out.push(h.with(|j| format!("{:?}", j.engine_snapshot())).await);
+        out.push(
+            h.with(|j| format!("{:?}", replicated_part(j.engine_snapshot())))
+                .await,
+        );
     }
     out
 }
@@ -4349,13 +4354,17 @@ async fn fenced_sibling_refuses_replicated_deployment_install() {
             j.abort_raft_entry();
         })
         .await;
-    let before = sibling.with(|j| format!("{:?}", j.engine_snapshot())).await;
+    let before = sibling
+        .with(|j| format!("{:?}", replicated_part(j.engine_snapshot())))
+        .await;
     let outcome = node1
         .install_replicated_deployment(demo_deployment_events().await, None)
         .await;
     assert!(matches!(outcome, Err((503, _))), "{outcome:?}");
     assert_eq!(
-        sibling.with(|j| format!("{:?}", j.engine_snapshot())).await,
+        sibling
+            .with(|j| format!("{:?}", replicated_part(j.engine_snapshot())))
+            .await,
         before
     );
 }
@@ -4433,7 +4442,7 @@ async fn raft_tick_with_empty_registry_journals_nothing() {
                         assert!(activated_jobs(j) > 0, "seed leased a job");
                         assert!(!j.engine().message_correlation_ack_required());
                         assert!(!j.engine().message_correlation_ack_v2_required());
-                        format!("{:?}", j.engine_snapshot())
+                        format!("{:?}", replicated_part(j.engine_snapshot()))
                     })
                     .await,
                 );
@@ -18679,6 +18688,15 @@ async fn raft_job_completion_converges(
     }
 }
 
+/// The part of a snapshot every replica agrees on: each drops the ended
+/// elements (#4957) once it hears they are projected, on its own schedule.
+fn replicated_part(
+    mut snapshot: nanobpmn_engine_core::EngineSnapshot,
+) -> nanobpmn_engine_core::EngineSnapshot {
+    snapshot.state.ended_elements = Default::default();
+    snapshot
+}
+
 /// #1954 review: a resource deletion reaches every other partition only
 /// through that partition's own Raft log. A follower of partition 1 that
 /// is DOWN while partition 1 commits a `CreateInstance` of the definition
@@ -18874,6 +18892,7 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
 
     // Replicas keep the ended instance until its owner (node 1) reports it
     // projected (#4517); the retirement round then reaps it on all of them.
+    // So it does with the ended elements they kept for a snapshot (#4957).
     let mut resident = usize::MAX;
     for _ in 0..500 {
         nodes[1].run_retirement_digest().await;
@@ -18882,7 +18901,10 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
             resident += node
                 .engine_handle_for(1)
                 .expect("RF3 hosts p1 everywhere")
-                .with(|j| j.engine().state().instances.len())
+                .with(|j| {
+                    let state = j.engine().state();
+                    state.instances.len() + state.ended_elements.len()
+                })
                 .await;
         }
         if resident == 0 {
@@ -18912,7 +18934,8 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
                 (
                     state.deleted_resources.contains_key(&definition)
                         && state.process_by_key(definition).is_none(),
-                    serde_json::to_vec(&j.engine().snapshot()).expect("snapshot encodes"),
+                    serde_json::to_vec(&replicated_part(j.engine().snapshot()))
+                        .expect("snapshot encodes"),
                 )
             })
             .await;
@@ -20647,16 +20670,33 @@ async fn rf3_transfer_leadership_polling(
             // election triggered from a stale view may still be queued in the
             // target's core, and running it deposes the target. The core
             // handles its queue in order and only this loop adds elections,
-            // so its answer comes after the last of them.
-            let part = nodes[to].raft_registry().get(p).expect("target hosts it");
-            let led_term = part.raft.with_raft_state(|s| {
-                (s.server_state == openraft::ServerState::Leader)
-                    .then(|| s.vote_ref().leader_id().term)
-            });
-            let led_term = tokio::time::timeout_at(deadline.into(), led_term)
-                .await
-                .expect("the target's core answers before the deadline")
-                .expect("the target's core is running");
+            // so its answer comes after the last of them. A peer's own timer
+            // may also have started an election just before it was held back
+            // (#5077), so each peer's core must still vote for the target too.
+            let mut led_term = None;
+            for (i, n) in nodes.iter().enumerate() {
+                let part = n.raft_registry().get(p).expect("every member hosts it");
+                let vote = part
+                    .raft
+                    .with_raft_state(|s| (s.server_state, *s.vote_ref()));
+                let (state, vote) = tokio::time::timeout_at(deadline.into(), vote)
+                    .await
+                    .expect("the member's core answers before the deadline")
+                    .expect("the member's core is running");
+                let term = vote.leader_id().term;
+                let for_target = vote.is_committed() && vote.leader_id().node_id == to as u64;
+                let holds = for_target
+                    && if i == to {
+                        state == openraft::ServerState::Leader
+                    } else {
+                        led_term.is_none_or(|led| led == term)
+                    };
+                if !holds {
+                    led_term = None;
+                    break;
+                }
+                led_term = Some(term);
+            }
             if led_term.is_some()
                 && views
                     .iter()
@@ -23066,6 +23106,83 @@ async fn raft_rest_create_persists_operation_reference_on_the_leader() {
         }
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #4603: a proof made for the metrics or an earlier read admits no later one,
+/// because the projection can have stalled since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_proof_admits_no_voter_read_after_the_projection_stalled() {
+    let (mut node0, _node1, _node2) = boot_rf3_intake_cluster().await;
+    // Stores that nothing fills: a projection that stalls right away.
+    let partitions = 0..node0.engine.topology().num_partitions;
+    let stores: Vec<_> = partitions
+        .map(|p| {
+            let store = readstore::ReadStore::open(None).expect("opens");
+            (p, Arc::new(store))
+        })
+        .collect();
+    let owned = readstore::ReadModel::from_shards(stores.clone());
+    let voter = voter_read::VoterReads::new(&owned, None);
+    for (p, _) in &stores {
+        let voter = voter.clone();
+        node0
+            .engine_handle_for(*p)
+            .expect("node 0 holds every partition")
+            .with(move |journal| voter.attach_owned(journal))
+            .await;
+    }
+    node0.voter_reads = Some(voter.clone());
+    // Creates rotate over the partitions: each gets an entry its store lacks
+    // (one without entries has nothing to miss).
+    for _ in &stores {
+        node0
+            .create_for_stream(Some("intake".into()), None, Default::default())
+            .await
+            .expect("the create commits");
+    }
+    voter.note_all_verified();
+    // A read is refused until every store caught up: a definition is in all of
+    // them, and a lookup can meet the one that lags.
+    for (_, store) in &stores {
+        let refused = node0.voter_stores_current().await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("did not reach entry")),
+            "{refused:?}"
+        );
+        store.cover_raft_index(u64::MAX >> 1).expect("records");
+    }
+    assert_eq!(node0.voter_stores_current().await, Ok(()));
+    // A replica that changed while the read waited: the applied position came
+    // from another engine or another log than the one the store follows. Only
+    // partition 0's own proof changes its replica: another partition's can end
+    // while partition 0 is still in its fence, which then refuses instead.
+    type Replace = Arc<dyn Fn(&ServerImpl, u64) + Send + Sync>;
+    let retired: Replace = Arc::new(|node: &ServerImpl, p: u64| {
+        if p == 0 {
+            node.raft.remove_for_test(p);
+        }
+    });
+    let promoted: Replace = Arc::new(|node: &ServerImpl, p: u64| {
+        if p == 0 {
+            node.promotion_epoch
+                .lock()
+                .expect("not poisoned")
+                .entry(p)
+                .or_insert((0, 0))
+                .0 += 1;
+        }
+    });
+    for replace in [promoted, retired] {
+        let refused = voter_read::VOTER_READ_BEFORE_RECHECK
+            .scope(replace, node0.voter_stores_current())
+            .await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("was replaced")),
+            "{refused:?}"
+        );
+    }
 }
 
 /// #2054: once its partitions are registered, a Raft node's real tick

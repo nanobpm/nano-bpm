@@ -359,8 +359,10 @@ jobs:
               - 'server/tests/cluster_tls_interop_e2e.rs'
               # Downgrade refusal with the previous release's binary (#4005).
               - 'server/tests/downgrade_refusal_e2e.rs'
+              - 'server/tests/support/reaping_guard.rs'
               # Upgrade through a standby from the previous release (#4335).
               - 'server/tests/standby_go_live_e2e.rs'
+              - 'server/tests/standby_go_live/**'
               - 'server/src/standby.rs'
               - 'server/src/standby/**'
               - 'server/tests/support/tls_cluster.rs'
@@ -369,6 +371,7 @@ jobs:
               - 'server/crates/nano-server-net/src/cluster_link.rs'
               # Go-live from an older source (#4568).
               - 'server/tests/standby_go_live_e2e.rs'
+              - 'server/tests/standby_go_live/**'
               - 'server/src/standby.rs'
               - 'server/src/standby/**'
               - 'server/crates/nano-server-runtime/src/takeover.rs'
@@ -508,6 +511,8 @@ jobs:
         run: |
           node --test scripts/main-rs-line-ratchet.test.mjs
           node scripts/main-rs-line-ratchet.mjs
+      - name: Voter read model cost script (#4603)
+        run: node --test scripts/voter-read-model-cost.test.mjs
       - name: Spaced checkout path guard (#1716)
         run: ./scripts/spaced-path-guard.sh
         env:

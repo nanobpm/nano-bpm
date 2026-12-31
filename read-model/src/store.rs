@@ -39,6 +39,8 @@ mod audit;
 mod cold_jobs_latency_tests;
 #[cfg(test)]
 mod cold_jobs_tests;
+mod entry_instant;
+pub use entry_instant::has_undated_entry;
 mod export_window;
 pub mod history;
 #[cfg(test)]
@@ -1676,6 +1678,8 @@ const CORRELATION_GC_FLOOR_PREFIX: &str = "correlation_gc_floor:";
 /// below the compaction floor may then be absent from every store, so absence
 /// proves nothing. Sticky: [`read_correlation_gc_floors`] reports `None`.
 const CORRELATION_GC_DISABLED: &str = "correlation_gc_disabled";
+/// `meta` key: see [`ReadStore::set_history_incomplete`].
+const HISTORY_INCOMPLETE: &str = "history_incomplete";
 
 /// Records, once per archive, the per-partition GC floor (see
 /// [`above_correlation_gc_floor`]): every correlation row already archived
@@ -1776,6 +1780,17 @@ fn seek_distinct_correlation_keys(
     Ok(out)
 }
 
+/// Whether an archive (with a `meta` table) has [`CORRELATION_GC_DISABLED`].
+fn read_correlation_gc_disabled(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT 1 FROM meta WHERE k = ?1",
+        params![CORRELATION_GC_DISABLED],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|found| found.is_some())
+}
+
 /// Reads the correlation-GC floors from an archive connection; `None` when the
 /// floor was never established (the GC then deletes nothing: fail closed).
 fn read_correlation_gc_floors(
@@ -1792,15 +1807,7 @@ fn read_correlation_gc_floors(
     if !set {
         return Ok(None);
     }
-    let disabled = conn
-        .query_row(
-            "SELECT 1 FROM meta WHERE k = ?1",
-            params![CORRELATION_GC_DISABLED],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if disabled {
+    if read_correlation_gc_disabled(conn)? {
         return Ok(None);
     }
     let mut stmt = conn.prepare("SELECT k, v FROM meta WHERE k LIKE ?1")?;
@@ -8783,6 +8790,22 @@ pub struct ReadStore {
     /// The `-wal` file SQLite keeps for the shared connection ([`wal_file_for`]).
     #[cfg(feature = "native")]
     wal_file: Option<PathBuf>,
+    /// Declared last on purpose: it deletes the files once every connection
+    /// above is closed.
+    delete_on_drop: DeleteOnDrop,
+}
+
+/// Set once a store's files have no further use
+/// ([`ReadStore::delete_files_on_drop`]): deletes them when it drops.
+#[derive(Default)]
+struct DeleteOnDrop(std::sync::OnceLock<PathBuf>);
+
+impl Drop for DeleteOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.get() {
+            ReadStore::delete_files(path);
+        }
+    }
 }
 
 /// [`ReadStore::export_clock_tail`]'s snapshot (#4331).
@@ -8974,6 +8997,29 @@ impl ReadStore {
         base.with_file_name(name)
     }
 
+    /// Deletes the store at `path`: its file and its history archive, each
+    /// with its write-ahead log. Nothing may still read it: a reader that opens
+    /// its connection later fails. For an open store use
+    /// [`Self::delete_files_on_drop`].
+    pub fn delete_files(path: &Path) {
+        for file in [path, &Self::terminal_archive_path(path)] {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut name = file.as_os_str().to_owned();
+                name.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(name));
+            }
+        }
+    }
+
+    /// Deletes this store's files when its last user drops it (#4603). Reads
+    /// that already hold the store open their connections lazily, so its files
+    /// must stay until those reads are done. An in-memory store has none.
+    pub fn delete_files_on_drop(&self) {
+        if let Some(path) = &self.path {
+            let _ = self.delete_on_drop.0.set(path.clone());
+        }
+    }
+
     /// Opens the read store. When `with_archive` and the store is file-backed, a
     /// co-located durable terminal-audit archive is opened once (creating/migrating
     /// its schema — it shares [`SCHEMA`], so it benefits from the same additive
@@ -9031,6 +9077,7 @@ impl ReadStore {
             search_file,
             #[cfg(feature = "native")]
             wal_file,
+            delete_on_drop: DeleteOnDrop::default(),
         };
         store.ensure_schema()?;
         // A persistent store whose schema already matched is opened without any
@@ -9139,6 +9186,58 @@ impl ReadStore {
             params![CORRELATION_GC_DISABLED],
         )?;
         Ok(())
+    }
+
+    /// Records whether this store's history may be wrong: a rebuild that could
+    /// not replay the compacted part of the journal restores only what the
+    /// engine and the archive still hold, one that replayed entries without an
+    /// instant has other dates than before, and an adopted Raft snapshot skips
+    /// entries (#4603). A reset clears this record.
+    pub fn set_history_incomplete(&self, incomplete: bool) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+            params![HISTORY_INCOMPLETE, i64::from(incomplete)],
+        )?;
+        Ok(())
+    }
+
+    /// See [`Self::set_history_incomplete`]. A store without its own record
+    /// (reconciled by an earlier release, or reset since) is incomplete when
+    /// its archive says that instances never passed through it
+    /// ([`Self::disable_correlation_gc`]).
+    pub fn history_incomplete(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let v: Option<i64> = conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![HISTORY_INCOMPLETE],
+                |r| r.get(0),
+            )
+            .optional()?;
+        drop(conn);
+        match v {
+            Some(v) => Ok(v != 0),
+            None => self.correlation_gc_disabled(),
+        }
+    }
+
+    /// Whether [`Self::disable_correlation_gc`] was ever called on this shard.
+    fn correlation_gc_disabled(&self) -> rusqlite::Result<bool> {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(false);
+        };
+        if !archive_present(archive)? {
+            return Ok(false);
+        }
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        if !conn.table_exists(None, "meta")? {
+            return Ok(false);
+        }
+        read_correlation_gc_disabled(&conn)
     }
 
     /// Whether the archived-correlation GC may delete anything on this shard
@@ -10611,7 +10710,11 @@ impl ReadStore {
         } else {
             LaterEvaluations::default()
         };
-        for (i, &event) in events.iter().enumerate() {
+        // #4603: an event is dated by the Raft entry it belongs to, so every
+        // voter that projects this log stores the same dates; `now` only dates
+        // events no entry covers.
+        let instants = entry_instant::entry_instants(events, now);
+        for (i, (&event, &now)) in events.iter().zip(&instants).enumerate() {
             let position = base.max(0) as u64 + i as u64 + 1;
             if let Some(batch) = split.as_mut()
                 && batch.route(&tx, event, position, now)? == history::projection::Route::Skip
@@ -10693,6 +10796,14 @@ impl ReadStore {
             "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position'",
             params![events.len() as i64],
         )?;
+        // #4603: the last Raft entry this store holds, in the transaction that
+        // projects it: the position a voter's copy and its gap check rely on.
+        if let Some(index) = events.iter().rev().find_map(|e| match e {
+            Event::RaftEntryApplied { index, .. } => Some(*index),
+            _ => None,
+        }) {
+            entry_instant::advance_raft_cursor(&tx, index)?;
+        }
         if let Some(batch) = split {
             batch.finish(&tx, base.max(0) as u64 + events.len() as u64)?;
         }
@@ -15645,6 +15756,109 @@ fn instance_def(tx: &rusqlite::Transaction, instance_key: Key) -> (String, Strin
     .unwrap_or_default()
 }
 
+/// The `type` and `elementName` of element `element_id` in definition
+/// `def_key`, `None` when that definition is not projected.
+fn element_type_and_name(
+    tx: &rusqlite::Transaction,
+    def_key: i64,
+    element_id: &str,
+) -> Option<(String, Option<String>)> {
+    // An ad-hoc sub-process's synthetic inner instance (`<container>#innerInstance`)
+    // has no entry in the deployed model, so it is resolved by its id postfix
+    // rather than a `definition_elements` lookup — matching Zeebe's
+    // `AD_HOC_SUB_PROCESS_INNER_INSTANCE` element type. The postfix is owned by
+    // engine-core (the single source of truth shared with the engine that mints
+    // these instances).
+    if element_id.ends_with(nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX) {
+        return Some(("AD_HOC_SUB_PROCESS_INNER_INSTANCE".to_string(), None));
+    }
+    tx.cquery_row(
+        "SELECT element_type, element_name FROM definition_elements \
+         WHERE process_definition_key = ?1 AND element_id = ?2",
+        params![def_key, element_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// Projects the ended element instances the engine `state` still carries
+/// (#4957), as their events would have: a replica that adopts a snapshot never
+/// sees those events. Each record is final, so it overrides what the shard
+/// derived from the state's open elements. Only for instances the shard holds.
+fn project_ended_elements(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    // A definition deleted since is only in the state's archive.
+    let mut archived: std::collections::HashMap<Key, Option<ElementMeta>> =
+        std::collections::HashMap::new();
+    for e in state.ended_elements.iter() {
+        let def_key = e.process_definition_key;
+        let resolved = element_type_and_name(tx, def_key as i64, &e.element_id).or_else(|| {
+            archived
+                .entry(def_key)
+                .or_insert_with(|| definition_meta(state, def_key))
+                .as_ref()?
+                .get(&e.element_id)
+                .cloned()
+        });
+        let known = resolved.is_some();
+        let (element_type, element_name) =
+            resolved.unwrap_or_else(|| ("UNKNOWN".to_string(), None));
+        let ended = element_date(e.ended_at, now_ms);
+        // An unknown start is no later than the end.
+        let started = match e.started_at {
+            0 => ended,
+            at => element_date(at, now_ms),
+        };
+        let end_state = if e.completed {
+            ElementInstanceState::Completed
+        } else {
+            ElementInstanceState::Terminated
+        };
+        // ?12: the type is known. ?13, ?14: the start, the end is.
+        tx.cexecute(
+            "INSERT INTO element_instances AS row (element_instance_key, instance_key, \
+             process_definition_id, process_definition_key, element_id, element_name, \
+             element_type, state, start_date_ms, end_date_ms, scope_key, incident_key, \
+             has_incident) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, MAX(?10, ?9), ?11, NULL, 0 \
+             WHERE EXISTS (SELECT 1 FROM process_instances WHERE key = ?2) \
+             ON CONFLICT(element_instance_key) DO UPDATE SET \
+             process_definition_id = excluded.process_definition_id, \
+             process_definition_key = excluded.process_definition_key, \
+             element_id = excluded.element_id, \
+             element_name = CASE WHEN ?12 THEN excluded.element_name ELSE row.element_name END, \
+             element_type = CASE WHEN ?12 THEN excluded.element_type ELSE row.element_type END, \
+             state = excluded.state, \
+             start_date_ms = CASE WHEN ?13 THEN excluded.start_date_ms ELSE row.start_date_ms END, \
+             end_date_ms = CASE WHEN ?14 OR row.end_date_ms IS NULL \
+                 THEN MAX(?10, CASE WHEN ?13 THEN ?9 ELSE row.start_date_ms END) \
+                 ELSE row.end_date_ms END",
+            params![
+                e.element_instance_key as i64,
+                e.instance_key as i64,
+                e.process_id,
+                def_key.to_string(),
+                e.element_id,
+                element_name,
+                element_type,
+                element_instance_state_code(end_state),
+                started,
+                ended,
+                e.scope as i64,
+                known,
+                e.started_at != 0,
+                e.ended_at != 0,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// Inserts (or refreshes) an ACTIVE element-instance row, resolving its owning
 /// process definition and its `type`/`elementName` from `definition_elements`.
 /// `scope` (from `ElementActivated`) is stamped when known; a re-delivery keeps
@@ -15658,28 +15872,9 @@ fn upsert_element_instance(
     scope: Option<Key>,
 ) -> rusqlite::Result<()> {
     let (def_id, def_key) = instance_def(tx, instance_key);
-    let def_key_int: i64 = def_key.parse().unwrap_or(-1);
-    // An ad-hoc sub-process's synthetic inner instance (`<container>#innerInstance`)
-    // has no entry in the deployed model, so it is resolved by its id postfix
-    // rather than a `definition_elements` lookup — matching Zeebe's
-    // `AD_HOC_SUB_PROCESS_INNER_INSTANCE` element type. The postfix is owned by
-    // engine-core (the single source of truth shared with the engine that mints
-    // these instances).
-    let (element_type, element_name): (String, Option<String>) =
-        if element_id.ends_with(nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX) {
-            ("AD_HOC_SUB_PROCESS_INNER_INSTANCE".to_string(), None)
-        } else {
-            tx.cquery_row(
-                "SELECT element_type, element_name FROM definition_elements \
-                 WHERE process_definition_key = ?1 AND element_id = ?2",
-                params![def_key_int, element_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| ("UNKNOWN".to_string(), None))
-        };
+    let (element_type, element_name) =
+        element_type_and_name(tx, def_key.parse().unwrap_or(-1), element_id)
+            .unwrap_or_else(|| ("UNKNOWN".to_string(), None));
     tx.cexecute(
         "INSERT INTO element_instances (element_instance_key, instance_key, process_definition_id, \
          process_definition_key, element_id, element_name, element_type, state, start_date_ms, \
@@ -17044,6 +17239,7 @@ fn project_engine_state(
     // [`stash_opening_business_ids`]); empty outside a reseed.
     tx.execute_batch(OPENING_BUSINESS_ID_STASH)?;
     project_engine_state_rows(tx, state, now_ms)?;
+    project_ended_elements(tx, state, now_ms)?;
     if history::hot::is_split(tx)? {
         history::hot::adopt_rows(tx)?;
     }
@@ -25198,6 +25394,127 @@ mod definition_xml_tests {
             0,
             "an already-reconciled shard reports no further delta"
         );
+    }
+
+    /// Every element-instance row as the read API returns it, by key.
+    fn element_rows(store: &ReadStore) -> Vec<String> {
+        let mut rows: Vec<_> = store.element_instances();
+        rows.sort_by_key(|r| r.element_instance_key);
+        rows.iter()
+            .map(|r| {
+                format!(
+                    "{} inst={} def={}/{} {} {:?} {} {:?} {}..{:?} scope={} incident={:?}/{}",
+                    r.element_instance_key,
+                    r.instance_key,
+                    r.process_definition_id,
+                    r.process_definition_key,
+                    r.element_id,
+                    r.element_name,
+                    r.element_type,
+                    r.state,
+                    r.start_date_ms,
+                    r.end_date_ms,
+                    r.scope_key,
+                    r.incident_key,
+                    r.has_incident,
+                )
+            })
+            .collect()
+    }
+
+    /// #4957: a lagging replica that installs a snapshot reports the elements
+    /// that ended in the gap exactly as the leader does: those it knew as open,
+    /// those that also started in the gap, in instances still running, ended,
+    /// cancelled, migrated, and created in the gap.
+    #[test]
+    fn a_snapshot_install_reports_elements_that_ended_in_the_gap_exactly() {
+        use nanobpmn_engine_core::{Command, Engine, Key};
+
+        let sub = ProcessBuilder::new("nested")
+            .start_event("s")
+            .service_task("t", "nested")
+            .service_task("u", "nested")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "u")
+            .connect("u", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.set_raft_applied(1, String::new());
+        let mut events: Vec<Event> = Vec::new();
+        let run = |engine: &mut Engine, events: &mut Vec<Event>, c: Command, at: u64| {
+            let new = engine.apply_command_at(c, at).unwrap();
+            events.extend(new.iter().cloned());
+            new
+        };
+        let create = |engine: &mut Engine, events: &mut Vec<Event>, id: &str, at| -> Key {
+            run(engine, events, Command::create_instance(id), at)
+                .iter()
+                .find_map(|e| e.instance_key())
+                .unwrap()
+        };
+        // Completes the instance's open job.
+        let finish = |engine: &mut Engine, events: &mut Vec<Event>, instance: Key, at| {
+            for job_type in ["worker", "nested"] {
+                engine.activate_jobs(job_type, "w", 10, 600_000, at);
+            }
+            let job = engine
+                .state()
+                .jobs
+                .values()
+                .find(|j| j.instance_key == instance && j.terminal_end.is_none())
+                .unwrap()
+                .key;
+            run(engine, events, Command::complete_job(job), at);
+        };
+        for def in [same_ids_definition("pa"), same_ids_definition("pb"), sub] {
+            run(&mut engine, &mut events, Command::DeployProcess(def), 1_000);
+        }
+        let running = create(&mut engine, &mut events, "nested", 2_000);
+        let finished = create(&mut engine, &mut events, "pa", 2_100);
+        let cancelled = create(&mut engine, &mut events, "pa", 2_200);
+        let migrated = create(&mut engine, &mut events, "pa", 2_300);
+
+        let lagging = ReadStore::open(None).unwrap();
+        lagging.export(&events.iter().collect::<Vec<_>>()).unwrap();
+
+        // The gap.
+        for (instance, at) in [(running, 3_000), (finished, 3_100), (finished, 3_200)] {
+            finish(&mut engine, &mut events, instance, at);
+        }
+        run(
+            &mut engine,
+            &mut events,
+            Command::cancel_instance(cancelled),
+            3_300,
+        );
+        // Ends an element before the migration, and one after it.
+        finish(&mut engine, &mut events, migrated, 3_400);
+        let target = engine.state().processes.get("pb").unwrap().key;
+        let ids = ["t", "u"].map(|id| (id.to_string(), id.to_string()));
+        run(
+            &mut engine,
+            &mut events,
+            Command::migrate_instance(migrated, target, ids.to_vec()),
+            3_500,
+        );
+        finish(&mut engine, &mut events, migrated, 3_600);
+        let created = create(&mut engine, &mut events, "nested", 3_700);
+        finish(&mut engine, &mut events, created, 3_800);
+
+        let leader = ReadStore::open(None).unwrap();
+        leader.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let expected = element_rows(&leader);
+        for attempt in 0..2 {
+            lagging.reconcile_from_engine_state(engine.state()).unwrap();
+            assert_eq!(element_rows(&lagging), expected, "install {attempt}");
+        }
+        // A replica that starts projecting from the snapshot alone knows the
+        // same elements: nothing was trimmed yet.
+        let fresh = ReadStore::open(None).unwrap();
+        fresh.seed_from_engine_state(engine.state()).unwrap();
+        assert_eq!(element_rows(&fresh), expected, "seed");
     }
 
     /// Two definitions with the same element ids (`t` then `u`), so a
