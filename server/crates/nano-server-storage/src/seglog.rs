@@ -1458,7 +1458,7 @@ fn decode_counts(s: &str) -> Option<Vec<u64>> {
 
 /// Writes a sealed segment's per-partition START counts sidecar
 /// ([`write_boundary`]).
-fn write_pp_meta(path: &Path, per_partition_start: &[u64]) -> io::Result<()> {
+pub(crate) fn write_pp_meta(path: &Path, per_partition_start: &[u64]) -> io::Result<()> {
     write_boundary(path, &encode_counts(per_partition_start))
 }
 
@@ -1473,7 +1473,7 @@ pub(crate) fn read_pp_meta(path: &Path) -> io::Result<Option<Vec<u64>>> {
 
 /// Writes the active segment's per-partition start counts ([`write_boundary`]),
 /// so `base_p` is recoverable when every sealed segment has been compacted.
-fn write_pphead(path: &Path, per_partition_active_start: &[u64]) -> io::Result<()> {
+pub(crate) fn write_pphead(path: &Path, per_partition_active_start: &[u64]) -> io::Result<()> {
     write_boundary(path, &encode_counts(per_partition_active_start))
 }
 
@@ -2639,18 +2639,18 @@ fn load_latest_snapshot_based(
 }
 
 /// A single-partition checkpoint file.
-struct CheckpointFile {
+pub(crate) struct CheckpointFile {
     covered: u64,
     /// Whether this is the copy of a replaced checkpoint
     /// ([`previous_checkpoint_path`](crate::snapstream::previous_checkpoint_path)).
     preserved: bool,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 /// The single-partition checkpoint files in `dir`, newest first, each before
 /// the copy of the one it replaced. A directory entry that cannot be read is an
 /// error: skipping it could hide a checkpoint.
-fn list_checkpoints(dir: &Path) -> io::Result<Vec<CheckpointFile>> {
+pub(crate) fn list_checkpoints(dir: &Path) -> io::Result<Vec<CheckpointFile>> {
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

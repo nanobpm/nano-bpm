@@ -45,6 +45,7 @@ pub mod readstore;
 pub mod reclaim_pace;
 pub mod remote_sink;
 pub mod seglog;
+pub mod single_to_multi;
 pub mod snapshot_health;
 pub mod snapstream;
 pub mod split_history;
