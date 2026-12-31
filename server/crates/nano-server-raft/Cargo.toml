@@ -48,6 +48,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 # This crate's own tests fail when a Raft core task panics (see `test-hooks`).
 openraft = { version = "0.9.24", features = ["abort-on-core-panic"] }
 proptest = "1"
+# A paused clock for the tests that depend on the leader lease (#4925).
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 # Server side of the `wss://` mutual-TLS peer-link test (issue #2302).
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
