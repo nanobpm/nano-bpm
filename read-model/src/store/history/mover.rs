@@ -11,7 +11,7 @@ use rusqlite::{Connection, params};
 use super::split::{Split, audit_settled, is_movable, is_owned, read_hot};
 use super::{
     Batch, Cell, HandOff, HistoryError, Ownership, PurgeReason, Scope, Segment, Unit, UnitId,
-    codec, hot,
+    codec, hot, ranges,
 };
 use crate::store::{ReadStore, evictable_terminal_predicate, now_ms};
 
@@ -238,17 +238,23 @@ impl ReadStore {
             else {
                 return Ok(false);
             };
-            // Decision keys are minted as MAX + 1 of the hot table.
-            let minted: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(decision_instance_key), 0) FROM decision_instances",
-                [],
-                |r| r.get(0),
-            )?;
-            hot::set(
-                tx,
-                "decision_key",
-                minted.max(hot::control(tx, "decision_key")?),
-            )?;
+            let recorded = segment.clone();
+            // Both are minted as MAX + 1 of the hot table.
+            for (k, column, table) in [
+                (
+                    "decision_key",
+                    "decision_instance_key",
+                    "decision_instances",
+                ),
+                ("correlation_rowid", "rowid", codec::CORRELATIONS),
+            ] {
+                let minted: i64 = tx.query_row(
+                    &format!("SELECT COALESCE(MAX({column}), 0) FROM main.{table}"),
+                    [],
+                    |r| r.get(0),
+                )?;
+                hot::set(tx, k, minted.max(hot::control(tx, k)?))?;
+            }
             for u in &batch.units {
                 codec::delete_rows(tx, u.id)?;
                 match u.id {
@@ -268,6 +274,7 @@ impl ReadStore {
                 segment.min_key = segment.min_key.min(u.instance_key as i64);
                 segment.max_key = segment.max_key.max(u.instance_key as i64);
             }
+            ranges::record(tx, &recorded, batch.seq, &batch.units)?;
             segment.last_seq = batch.seq;
             hot::put_segment(tx, &segment)?;
             hot::set(tx, "committed_seq", batch.seq as i64)?;
@@ -336,6 +343,7 @@ impl ReadStore {
                 ..segment.clone()
             };
             hot::put_segment(tx, &fresh)?;
+            ranges::begin(tx, fresh.id)?;
             Ok(fresh)
         })?;
         split.step("segment listed, ledger behind")?;
@@ -425,6 +433,11 @@ impl ReadStore {
             return Ok(());
         }
         let own = self.due_removals(split)?;
+        // A request that started before still reads what goes. The next pass
+        // removes it.
+        if split.sources.readers_before(own.version) {
+            return Ok(());
+        }
         self.confirm_split(split)?;
         split.step("removals mirrored, not applied")?;
         let mut failed = None;

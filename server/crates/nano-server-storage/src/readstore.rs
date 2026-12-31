@@ -547,6 +547,13 @@ struct ShardTopology {
 pub struct ExportSignals {
     held: std::sync::atomic::AtomicBool,
     paused_ack: std::sync::atomic::AtomicU64,
+    /// Held while the orphan sweep retires rows of the shard and counts them,
+    /// so no pause is acknowledged in between (#4988 review).
+    retiring: std::sync::Mutex<()>,
+    /// Pause acknowledgements that found a retirement under way, so a test can
+    /// wait for one.
+    #[cfg(any(test, feature = "test-hooks"))]
+    acks_blocked: std::sync::atomic::AtomicUsize,
 }
 
 impl ExportSignals {
@@ -566,10 +573,36 @@ impl ExportSignals {
         self.paused_ack.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Acknowledges hard-pause `revision` as in effect (monotonic).
+    /// Admits the retirement of orphaned rows, unless a held suffix is
+    /// pending. A pause that comes later is acknowledged only once the guard is
+    /// dropped: the gate sets the held signal before it acknowledges.
+    pub fn admit_retirement(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let guard = self.retiring.lock().unwrap_or_else(|e| e.into_inner());
+        (!self.held_suffix_pending()).then_some(guard)
+    }
+
+    /// Acknowledges hard-pause `revision` as in effect (monotonic), after a
+    /// retirement already admitted has ended.
     pub fn ack_paused(&self, revision: u64) {
+        use std::sync::TryLockError::{Poisoned, WouldBlock};
+        let _none_retiring = match self.retiring.try_lock() {
+            Ok(guard) => guard,
+            Err(Poisoned(e)) => e.into_inner(),
+            Err(WouldBlock) => {
+                #[cfg(any(test, feature = "test-hooks"))]
+                self.acks_blocked
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.retiring.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
         self.paused_ack
             .fetch_max(revision, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// How many pause acknowledgements found a retirement under way.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn acks_blocked(&self) -> usize {
+        self.acks_blocked.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -2231,7 +2264,8 @@ impl ReadModel {
         fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
     ) -> Result<(Vec<T>, bool), nanobpmn_read_model::query::ReadModelError> {
         use nanobpmn_read_model::query::{
-            PageDirection, QuerySpec, ReadOptions, RowBudget, select_page,
+            Allowance, PageDirection, QuerySpec, ReadModelError, ReadOptions, RowBudget,
+            select_page,
         };
         let chunk = MATCHING_CHUNK.min(cap.saturating_add(1)).max(1);
         // Every predicate is SQL (no residual), so a chunk scans at most
@@ -2239,8 +2273,11 @@ impl ReadModel {
         let opts = ReadOptions {
             budget: RowBudget(chunk.saturating_add(1).saturating_mul(2)),
             explain: false,
+            split: None,
         };
         let max_scan = cap.saturating_mul(MATCHING_SCAN_FACTOR).max(chunk);
+        // Over the files of split shards: one bound for all of them.
+        let mut left = Allowance::for_files(max_scan);
         let mut rows: Vec<T> = Vec::new();
         let mut more = false;
         for shard in shards {
@@ -2259,14 +2296,25 @@ impl ReadModel {
                         direction: PageDirection::After,
                         limit: chunk,
                     };
-                    let (page, _) = select_page(
+                    let read = select_page(
                         conn,
                         resource,
                         &spec,
-                        opts,
+                        ReadOptions {
+                            split: Some(left),
+                            ..opts
+                        },
                         |_, _, _| Ok(true),
                         |c, keys| fetch(c, keys).map_err(Into::into),
-                    )?;
+                    );
+                    let (page, cost) = match read {
+                        // The scan bound of the files.
+                        Err(ReadModelError::RowBudgetExceeded { .. }) if shard.is_split() => {
+                            return Ok(true);
+                        }
+                        read => read?,
+                    };
+                    left.charge(&cost);
                     scanned = scanned.saturating_add(page.items.len());
                     for row in page.items {
                         if keep(&row) {
@@ -2482,7 +2530,8 @@ impl ReadModel {
         fetch: impl Fn(&rusqlite::Connection, &[i64]) -> rusqlite::Result<Vec<T>>,
     ) -> Result<Vec<T>, nanobpmn_read_model::query::ReadModelError> {
         use nanobpmn_read_model::query::{
-            Op, PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Value, select_page,
+            Allowance, Op, PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Value,
+            select_page,
         };
         let LatestProbe {
             resource,
@@ -2529,6 +2578,7 @@ impl ReadModel {
             let opts = ReadOptions {
                 budget: RowBudget(batch.len().saturating_add(1).saturating_mul(2)),
                 explain: false,
+                split: Some(Allowance::for_files(batch.len())),
             };
             let spec_of = |preds: Vec<Predicate>| QuerySpec {
                 predicates: preds,
@@ -2769,8 +2819,11 @@ impl ReadModel {
             return self.select_shard_local_keys(resource, spec, opts, residual);
         }
         let mut pages = Vec::with_capacity(self.topo().shards.len());
+        let mut left = SplitBudget { opts };
         for shard in &self.topo().shards {
-            pages.push(shard.select_keys(resource, spec, opts, residual)?);
+            pages.push(left.spend(shard, |opts| {
+                shard.select_keys(resource, spec, opts, residual)
+            })?);
         }
         Ok(nanobpmn_read_model::query::merge_key_pages(
             resource, spec, pages,
@@ -2802,11 +2855,14 @@ impl ReadModel {
         use nanobpmn_read_model::query as q;
         let global = |pid: u64, local: i64| compose_key(pid, local as u64) as i64;
         let mut pages = Vec::with_capacity(self.topo().shards.len());
+        let mut left = SplitBudget { opts };
         for (pid, shard) in self.shards() {
             let Some(local) = shard_local_spec(resource, spec, pid)? else {
                 continue;
             };
-            let (page, stats) = shard.select_keys(resource, &local, opts, residual)?;
+            let (page, stats) = left.spend(&shard, |opts| {
+                shard.select_keys(resource, &local, opts, residual)
+            })?;
             let map = |c: q::Cursor| q::Cursor {
                 sort_values: c.sort_values,
                 key: global(pid, c.key),
@@ -2857,10 +2913,13 @@ impl ReadModel {
         }
         let mut by_key = std::collections::BTreeMap::new();
         let mut pages = Vec::with_capacity(self.topo().shards.len());
+        let mut left = SplitBudget { opts };
         for (source, shard) in self.topo().shards.iter().enumerate() {
-            let (page, stats) = shard.with_read_conn(|conn| {
-                q::select_page(conn, resource, spec, opts, &mut *residual, |c, keys| {
-                    fetch(c, keys)
+            let (page, stats) = left.spend(shard, |opts| {
+                shard.with_read_conn(|conn| {
+                    q::select_page(conn, resource, spec, opts, &mut *residual, |c, keys| {
+                        fetch(c, keys)
+                    })
                 })
             })?;
             let key_page = q::Page {
@@ -2903,14 +2962,37 @@ impl ReadModel {
         self.topo().shards.iter().map(|s| s.instance_count()).sum()
     }
 
-    /// [`Self::instance_count`] that never queues behind a shard's writer
-    /// (#4392), for searches.
-    pub fn instance_count_nonblocking(&self) -> usize {
-        self.topo()
-            .shards
-            .iter()
-            .map(|s| s.instance_count_nonblocking())
-            .sum()
+    /// [`Self::instance_count`] for searches: it never queues behind a shard's
+    /// writer (#4392), and split shards are counted within one allowance.
+    /// `(count, more)`, where `more` means the count is a lower bound.
+    pub fn instance_total(&self) -> (usize, bool) {
+        let mut split = nanobpmn_read_model::query::Allowance::for_files(0);
+        let (mut total, mut more) = (0_usize, false);
+        for shard in &self.topo().shards {
+            let (n, bounded) = shard.instance_total_within(&mut split);
+            total = total.saturating_add(n);
+            more |= bounded;
+        }
+        (total, more)
+    }
+
+    /// Whether a shard keeps its history in files of its own (ADR 0075).
+    pub fn is_split(&self) -> bool {
+        self.topo().shards.iter().any(|s| s.is_split())
+    }
+
+    /// Makes every read on this thread see one snapshot per split shard until
+    /// the guard is dropped (see [`ReadStore::pin`]).
+    #[track_caller]
+    pub fn pin(&self) -> query::conn::Pins {
+        query::conn::Pins::over(self.topo().shards.iter().map(|s| &**s))
+    }
+
+    /// [`Self::pin`] for a request that may read a whole table (see
+    /// [`ReadStore::pin_scan`]).
+    #[track_caller]
+    pub fn pin_scan(&self) -> query::conn::Pins {
+        query::conn::Pins::scan_over(self.topo().shards.iter().map(|s| &**s))
     }
 
     /// One newest-first page across every shard: each shard contributes at
@@ -2994,29 +3076,30 @@ impl ReadModel {
     ) -> usize {
         // Each shard reconciles only the candidates it captured itself, so a
         // shard never runs UPDATEs for keys another shard owns (2·O, not 2·S·O).
-        self.topo()
-            .shards
-            .iter()
-            .zip(candidates.per_shard.iter())
-            .map(|(s, keys)| s.reconcile_orphaned_active(keys, live))
-            .sum()
+        let scanned = candidates.per_shard.iter();
+        scanned.map(|s| s.retire(live, None, |_| ())).sum()
     }
 
     /// [`Self::reconcile_orphaned_active`], but the absence-strike settlement
     /// of previously sweep-retired rows is limited to keys of the `collected`
     /// partitions (#3723): an uncollected partition contributes nothing to
-    /// `live`, so its still-running rows must not accumulate strikes.
+    /// `live`, so its still-running rows must not accumulate strikes. Only the
+    /// shards that serve a `collected` partition now are visited, so a removed
+    /// one is never waited for. `count` gets each shard's number as soon as its
+    /// rows are retired, not after the wait for the next shard (#4988 review).
     pub fn reconcile_orphaned_active_scoped(
         &self,
         candidates: &OrphanCandidates,
         live: &std::collections::BTreeSet<Key>,
         collected: &std::collections::BTreeSet<u64>,
+        count: &dyn Fn(usize),
     ) -> usize {
-        self.topo()
-            .shards
+        let serving = collected
             .iter()
-            .zip(candidates.per_shard.iter())
-            .map(|(s, keys)| s.reconcile_orphaned_active_scoped(keys, live, Some(collected)))
+            .filter_map(|p| self.shard_for_partition(*p));
+        serving
+            .filter_map(|shard| candidates.of_shard(&shard))
+            .map(|scanned| scanned.retire(live, Some(collected), count))
             .sum()
     }
 
@@ -3070,27 +3153,31 @@ impl ReadModel {
     /// [`Self::reconcile_orphaned_active_scoped`], read in bounded pages
     /// (#4311). Capture BEFORE the live set that decides the retire (#3106).
     pub fn orphan_suspects(&self, suspect: &dyn Fn(Key) -> bool) -> OrphanCandidates {
-        OrphanCandidates {
-            per_shard: self
-                .topo()
-                .shards
-                .iter()
-                .map(|s| s.active_instance_keys_where(suspect))
-                .collect(),
-        }
+        self.scan_shards(|s| s.active_instance_keys_where(suspect))
     }
 
     /// Every shard's `Active` row keys, grouped by owning shard: the
     /// unfiltered [`Self::orphan_suspects`].
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn active_instance_candidates(&self) -> OrphanCandidates {
+        self.scan_shards(ReadStore::active_instance_candidates)
+    }
+
+    /// Reads candidates from every shard with `read`.
+    fn scan_shards(&self, read: impl Fn(&ReadStore) -> Vec<Key>) -> OrphanCandidates {
+        let topo = self.topo();
+        let scan = |(p, &slot): (&u64, &usize)| {
+            let shard = Arc::clone(topo.shards.get(slot)?);
+            Some(ScannedShard {
+                signals: Arc::clone(topo.export_signals.get(p)?),
+                // Before the rows are read: a later reseed must show.
+                projections: shard.engine_state_projections(),
+                keys: read(&shard),
+                shard,
+            })
+        };
         OrphanCandidates {
-            per_shard: self
-                .topo()
-                .shards
-                .iter()
-                .map(|s| s.active_instance_candidates())
-                .collect(),
+            per_shard: topo.slot_by_partition.iter().filter_map(scan).collect(),
         }
     }
 
@@ -3144,18 +3231,59 @@ impl ReadModel {
     }
 }
 
-/// Orphan-retire candidates captured by [`ReadModel::active_instance_candidates`],
-/// kept grouped by the shard that owns them (index-aligned with the shards) so
-/// reconciliation dispatches each key only to its own shard.
-#[derive(Debug, Clone, Default)]
+/// Orphan-retire candidates captured by [`ReadModel::orphan_suspects`], each
+/// group kept with the shard it was read from. A key is a suspect only in that
+/// shard: the model may swap a partition's shard before the retirement runs,
+/// and the same key may be a running instance in the successor (#4988 review).
+#[derive(Clone, Default)]
 pub struct OrphanCandidates {
-    per_shard: Vec<Vec<Key>>,
+    per_shard: Vec<ScannedShard>,
+}
+
+/// One shard's candidates, with what must still hold when they are retired:
+/// the wait for the shard may take minutes (#4988 review).
+#[derive(Clone)]
+pub struct ScannedShard {
+    shard: Arc<ReadStore>,
+    signals: Arc<ExportSignals>,
+    /// [`ReadStore::engine_state_projections`] before the candidates were read.
+    projections: u64,
+    keys: Vec<Key>,
+}
+
+impl ScannedShard {
+    /// Retires the candidates absent from `live` and passes their number to
+    /// `count`; returns it. Retires nothing if, when the shard is free at last,
+    /// it has a held suffix pending or was reconciled with an adopted snapshot
+    /// since the candidates were read: `live` no longer judges its rows then. A
+    /// hard pause is acknowledged only after `count` returned.
+    pub fn retire(
+        &self,
+        live: &std::collections::BTreeSet<Key>,
+        scope: Option<&std::collections::BTreeSet<u64>>,
+        count: impl FnOnce(usize),
+    ) -> usize {
+        let admit = || {
+            let unpaused = self.signals.admit_retirement()?;
+            (self.shard.engine_state_projections() == self.projections).then_some(unpaused)
+        };
+        let retired = self
+            .shard
+            .reconcile_orphaned_active_if(&self.keys, live, scope, admit);
+        let Some((n, _unpaused)) = retired else {
+            return 0;
+        };
+        if n > 0 {
+            count(n);
+        }
+        n
+    }
 }
 
 impl OrphanCandidates {
     /// Total captured candidates across all shards.
     pub fn len(&self) -> usize {
-        self.per_shard.iter().map(Vec::len).sum()
+        self.per_shard.iter().map(|s| s.keys.len()).sum()
     }
 
     /// Whether no candidate was captured.
@@ -3163,12 +3291,18 @@ impl OrphanCandidates {
         self.len() == 0
     }
 
+    /// The candidates read from `shard`, or `None` when it was not scanned (it
+    /// replaced the scanned one since): nothing is known about its rows.
+    pub fn of_shard(&self, shard: &Arc<ReadStore>) -> Option<&ScannedShard> {
+        self.per_shard.iter().find(|s| Arc::ptr_eq(&s.shard, shard))
+    }
+
     /// Keeps only the candidates `keep` accepts (#3723): the orphan sweep
     /// drops every key whose partition's live set it could not collect, so an
     /// unavailable partition can never make its running instances look orphaned.
     pub fn retain(&mut self, keep: impl Fn(Key) -> bool) {
-        for shard in &mut self.per_shard {
-            shard.retain(|k| keep(*k));
+        for scanned in &mut self.per_shard {
+            scanned.keys.retain(|k| keep(*k));
         }
     }
 }
@@ -3241,6 +3375,35 @@ fn latest_per_id<S, T>(
         }
     }
     out
+}
+
+/// What one search may spend over the shards (ADR 0075, Q4). A split shard
+/// reads several files, so all it reads comes out of one allowance for the
+/// request. Without the split every shard has the whole budget.
+struct SplitBudget {
+    opts: nanobpmn_read_model::query::ReadOptions,
+}
+
+impl SplitBudget {
+    fn spend<P>(
+        &mut self,
+        shard: &ReadStore,
+        read: impl FnOnce(
+            nanobpmn_read_model::query::ReadOptions,
+        ) -> Result<
+            (P, nanobpmn_read_model::query::QueryStats),
+            nanobpmn_read_model::query::ReadModelError,
+        >,
+    ) -> Result<
+        (P, nanobpmn_read_model::query::QueryStats),
+        nanobpmn_read_model::query::ReadModelError,
+    > {
+        let (page, stats) = read(self.opts)?;
+        if shard.is_split() {
+            self.opts.charge(&stats);
+        }
+        Ok((page, stats))
+    }
 }
 
 /// `spec` (over global keys) as partition `pid`'s shard-local spec, or `None`
@@ -3599,6 +3762,7 @@ mod tests {
         let opts = q::ReadOptions {
             budget: q::RowBudget(1000),
             explain: false,
+            split: None,
         };
         let writer = shard.clone();
         // Commit the completion after the keys were selected, before the rows
@@ -3770,6 +3934,7 @@ mod tests {
         let opts = ReadOptions {
             budget: RowBudget(100),
             explain: false,
+            split: None,
         };
         let observer = ReadModel::from_shards(Vec::new());
         let store = ReadStore::open(None).unwrap();
@@ -3782,6 +3947,87 @@ mod tests {
                 .expect_err("an observer must reject the spec too");
             assert_eq!(got.to_string(), want.to_string(), "{spec:?}");
         }
+    }
+
+    /// All shards of a split read model are paid from one allowance: two that
+    /// each fit it alone, page and all, do not fit it together (ADR 0075, Q4).
+    #[test]
+    fn split_shards_share_one_allowance() {
+        use nanobpmn_read_model::query::resources::process::PROCESS_INSTANCES;
+        use nanobpmn_read_model::query::{
+            QuerySpec, QueryStats, ReadModelError, ReadOptions, RowBudget,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "nano-4594-allowance-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shards: Vec<_> = (0..2u64)
+            .map(|pid| {
+                let store = ReadStore::open_split(
+                    &dir.join(format!("{pid}.db")),
+                    crate::split_history::SplitConfig {
+                        partition: pid,
+                        ..Default::default()
+                    },
+                    crate::split_history::LogRange { floor: 0, end: 0 },
+                    0,
+                    Box::new(|| Some(u64::MAX)),
+                )
+                .unwrap();
+                let events: Vec<Event> = (1..=101)
+                    .map(|k| Event::ProcessInstanceCreated {
+                        instance_key: nanobpmn_engine_core::compose_key(pid, k),
+                        process_id: "p".to_string(),
+                        variables: BTreeMap::new(),
+                        created_at: 0,
+                        tags: Vec::new(),
+                        business_id: None,
+                        process_definition_key: 0,
+                        version: 0,
+                        parent_process_instance_key: None,
+                        parent_element_instance_key: None,
+                    })
+                    .collect();
+                store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+                (pid, Arc::new(store))
+            })
+            .collect();
+        let model = ReadModel::from_shards(shards);
+        let spec = QuerySpec {
+            limit: 100,
+            ..QuerySpec::default()
+        };
+        let mut opts = ReadOptions {
+            budget: RowBudget(150),
+            explain: false,
+            split: None,
+        };
+        let read =
+            |opts| model.select_keys(&PROCESS_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true));
+        assert!(matches!(
+            read(opts),
+            Err(ReadModelError::RowBudgetExceeded { budget: 150 })
+        ));
+        opts.budget = RowBudget(250);
+        let (page, stats) = read(opts).unwrap();
+        assert_eq!((page.items.len(), stats.rows_scanned), (100, 202));
+        // The same for instructions: no shard gets a minimum of its own.
+        opts.charge(&QueryStats {
+            vm_steps: nanobpmn_read_model::query::step_budget::steps_for_rows(250)
+                - stats.vm_steps * 3 / 4,
+            ..QueryStats::default()
+        });
+        assert!(matches!(
+            read(opts),
+            Err(ReadModelError::RowBudgetExceeded { budget: 250 })
+        ));
+        drop(model);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Readiness hooks armed per model: each target's address and the
@@ -4038,7 +4284,8 @@ mod tests {
         s1.export(&[&created(20)]).unwrap();
         let model = ReadModel::from_shards(vec![(0, s0), (1, s1)]);
         let candidates = model.active_instance_candidates();
-        assert_eq!(candidates.per_shard, vec![vec![10, 11], vec![20]]);
+        let keys = candidates.per_shard.iter().map(|s| s.keys.as_slice());
+        assert_eq!(keys.collect::<Vec<_>>(), [&[10, 11][..], &[20]]);
         assert_eq!(candidates.len(), 3);
         let live = std::collections::BTreeSet::from([11]);
         assert_eq!(model.reconcile_orphaned_active(&candidates, &live), 2);
@@ -4078,10 +4325,9 @@ mod tests {
         let live = std::collections::BTreeSet::from([p1, unowned]);
         assert_eq!(model.restore_live_completed(&live), 1);
         assert_eq!(model.active_instance_count(), 1);
-        assert_eq!(
-            model.active_instance_candidates().per_shard,
-            vec![Vec::<Key>::new(), vec![p1]]
-        );
+        let active = model.active_instance_candidates();
+        let keys = active.per_shard.iter().map(|s| s.keys.as_slice());
+        assert_eq!(keys.collect::<Vec<_>>(), [&[][..], &[p1]]);
     }
 
     #[test]

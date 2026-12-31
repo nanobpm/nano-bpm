@@ -91,6 +91,9 @@ impl CopyDigest {
         SchemaInfo {
             version: self.schema_version,
             digest_rules: self.digest_rules,
+            // A base copy's check never consults it: it compares node-local
+            // columns too (`live_plan` is for two live nodes only).
+            release_version: self.schema_version,
             tables: self
                 .schema
                 .iter()
@@ -183,7 +186,10 @@ pub(crate) fn check_copy(db: &Path, recorded: &CopyDigest) -> Result<(), String>
     let conn = rm_digest::open_for_digest(db).map_err(|e| e.to_string())?;
     let schema = rm_digest::schema_info(&conn).map_err(|e| e.to_string())?;
     let expected = recorded.schema_info();
-    if schema != expected {
+    // The file's schema, not which release reads it (`release_version`).
+    if (schema.version, schema.digest_rules, &schema.tables)
+        != (expected.version, expected.digest_rules, &expected.tables)
+    {
         return Err(format!(
             "the copied read model's schema (version {}) differs from the one the source \
              digested (version {})",

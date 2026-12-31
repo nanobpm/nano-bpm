@@ -78,9 +78,14 @@ const NODE_LOCAL_COLUMNS: &[(i64, &str, &str)] = &[
 /// The plan two live nodes compare: [`DigestPlan::between`] without the
 /// bookkeeping both releases leave out ([`NODE_LOCAL_COLUMNS`]). `None` when
 /// their schemas are incomparable.
+///
+/// The exclusions follow what each node's *release* knows
+/// ([`SchemaInfo::release_version`]), not the version stored in its file: a
+/// release rolled back after an upgrade keeps the newer stored version but
+/// still compares the columns its own list lacks (#5137).
 pub fn live_plan(a: &SchemaInfo, b: &SchemaInfo) -> Option<DigestPlan> {
     let mut plan = DigestPlan::between(a, b)?;
-    let older = a.version.min(b.version);
+    let older = a.release_version.min(b.release_version);
     for (since, table, column) in NODE_LOCAL_COLUMNS {
         if older < *since {
             continue;

@@ -114,10 +114,10 @@ readable yet and is reported the same way.
 
 `NANOBPMN_HISTORY_SPLIT=1` moves each completed instance out of the read model
 into history files next to it (`<read model>.history.<n>.sqlite`). Retention
-then deletes whole files instead of rows. **Do not turn it on in production
-yet:** searches do not read the history files until
-https://github.com/nanobpm/nano-bpm/issues/4594 lands, so a completed instance
-leaves the search results once it has moved.
+then deletes whole files instead of rows. Searches, statistics and lookups answer
+from the read model and the history files together, as if nothing had moved. **Do
+not turn it on in production yet:** the cost is still being measured in
+https://github.com/nanobpm/nano-bpm/issues/4678.
 
 | Variable | Meaning |
 |---|---|
@@ -156,10 +156,16 @@ leaves the search results once it has moved.
   it. Limits of 4000 and of 16,000 events were tried there. The holds got
   shorter, but the projection did not catch up during a sustained load.
 - A deletion also finds the instances and decision evaluations that moved, by
-  key and by filter. A filter on variables, incidents, jobs or element instances
-  only matches instances that did not move yet; delete the others by key. What
-  only the old terminal archive held can be deleted by instance, not by single
-  decision evaluation.
+  key and by every filter. What only the old terminal archive held can be
+  deleted by instance, not by single decision evaluation.
+- A search opens only the history files whose key and date ranges can hold a
+  match, and only while it reads them. A filter on neither keys nor dates opens
+  them all, one after another. The row budget of a search is shared by the read
+  model and all its files, and by the partitions of a node. Opening a file is
+  paid from it too. A total has a budget of its own: when that runs out, the
+  total is a lower bound and `hasMoreTotalItems` is true.
+- While the read model is built again, a search that needs it fails instead of
+  returning a part of the history.
 - A missing or unreadable history file is an error, never an expiry. The node
   does not replace it with an empty one. A history file of another shard or node
   is refused too, and never deleted.
@@ -170,6 +176,17 @@ leaves the search results once it has moved.
 - Back up and restore the read model, its history files and its ownership record
   (`<read model>.history.ledger.sqlite`) together. The node refuses to start with
   a read model that is older than its ownership record.
+- History files that v0.31.0 or another earlier build wrote with message
+  correlations in them are refused: those builds did not keep the order of the
+  correlations, so a search could miss some. The node does not start, and deletes
+  nothing. `NANOBPMN_HISTORY_SPLIT_ACCEPT_LOSS` does not change that. Go back to
+  the build that wrote them, or take a backup and remove the read model, its
+  history files and its ownership record together: the node then builds the read
+  model from the journal again, without the history the journal no longer has.
+- The way back is closed too: once this build has moved a message correlation to
+  a history file, v0.31.0 refuses that file (`it is segment 0`) and does not
+  start. Go forward to this build again, or restore a backup from before the
+  upgrade.
 - Neither the source nor the standby of a go-live can have the split on. The two
   nodes could not compare their history, so the standby refuses to take over and
   the source keeps serving.

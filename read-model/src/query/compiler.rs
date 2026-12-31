@@ -388,7 +388,8 @@ pub(crate) fn matching_rows_sql(
 ) -> Option<String> {
     let split = mixed_split(resource, predicates)?;
     let clauses = split.inert_clauses(&w.clauses).join(" AND ");
-    let base = format!("SELECT 1 FROM \"{}\" WHERE {clauses}", resource.table);
+    // Not quoted, as in `compile`: the name can be `main.<table>` (ADR 0075).
+    let base = format!("SELECT 1 FROM {} WHERE {clauses}", resource.table);
     let mut next = w.params.len().saturating_add(1);
     let base = number_placeholders(&base, w.params.len(), &mut next);
     let arms: Vec<String> = split
