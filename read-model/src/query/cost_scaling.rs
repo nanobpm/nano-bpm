@@ -330,12 +330,13 @@ struct Fixture {
 /// order and deduplicated: another guard's first value (history outside the
 /// matching guard's partial index), another value of the matching guard
 /// (non-matching rows *inside* that partial index), and a value no guard
-/// covers (the other side of a single-guard field such as a boolean).
+/// covers (the other side of a single-guard field such as a boolean). A
+/// `sole` guard does not count as covering: it serves that other side.
 fn guard_codes(resource: &ResourceDecl, field: &str) -> Option<(i64, Vec<i64>)> {
     let guarded: Vec<&super::field::LiteralGuard> = resource
         .guards
         .iter()
-        .filter(|g| g.field == field)
+        .filter(|g| g.field == field && !g.sole)
         .collect();
     let first = guarded.first()?;
     let m = *first.values.first()?;
@@ -1324,7 +1325,7 @@ mod tests {
 
     /// #4202 review: a guarded filter is measured with each side as the
     /// matching one, so `hasFailedWithRetriesLeft = 0` (outside the `IN (1)`
-    /// partial index) is covered, not only `= 1`.
+    /// partial index, on its own since #4218) is covered, not only `= 1`.
     #[test]
     fn guarded_filter_measures_both_matching_sides() {
         use crate::query::resources::jobs::JOBS;

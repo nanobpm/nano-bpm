@@ -150,6 +150,13 @@ pub struct LiteralGuard {
     /// How an `IN` mixing this guard's values with another guard's is split
     /// (see [`MixedArms`]).
     pub mixed: MixedArms,
+    /// Emit the term only when its predicate is the whole filter and the rows
+    /// are read in key order or only counted (#4218). For a guard covering the
+    /// common side of a flag, whose index holds nearly every row: with no
+    /// `ANALYZE` statistics SQLite would otherwise prefer that index to a
+    /// selective one (`processInstanceKey`), or sort all of it for another
+    /// sort's page.
+    pub sole: bool,
 }
 
 /// The arms a [`LiteralGuard`] contributes when an `IN` on its field spans

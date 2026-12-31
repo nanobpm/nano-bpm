@@ -43,6 +43,7 @@ pub const LIVE_GUARD: LiteralGuard = LiteralGuard {
     field: "state",
     values: &[0],
     mixed: MixedArms::Whole,
+    sole: false,
 };
 
 /// REST `COMPLETED`: the filter reads [`COMPLETED_WHERE`]'s index.
@@ -50,6 +51,7 @@ pub const COMPLETED_GUARD: LiteralGuard = LiteralGuard {
     field: "state",
     values: &[1],
     mixed: MixedArms::Whole,
+    sole: false,
 };
 
 /// REST `TERMINATED` (terminated and terminating): [`TERMINATED_WHERE`].
@@ -57,6 +59,7 @@ pub const TERMINATED_GUARD: LiteralGuard = LiteralGuard {
     field: "state",
     values: &[2, 3],
     mixed: MixedArms::Whole,
+    sole: false,
 };
 
 /// Exactly `LIVE_GUARD.sql("state")` (pinned by a test).
