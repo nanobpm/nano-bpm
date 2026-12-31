@@ -1704,10 +1704,7 @@ impl ServerImpl {
             ActivationHold::Durable => {}
         }
         #[cfg(test)]
-        if let Ok(park) = BEFORE_LOCK_END.try_with(Clone::clone) {
-            park.reached.notify_one();
-            park.resume.notified().await;
-        }
+        JobPark::pause(&BEFORE_LOCK_END).await;
         // Awaited to its end under the guard, like `activate_on_raft`.
         let applied = part
             .propose_result_in_term(end_lock, now_millis(), term)
@@ -2242,18 +2239,13 @@ impl ServerImpl {
             Ok(r) if r.error.is_none() => r,
             _ => return Vec::new(),
         };
-        let job_keys: Vec<Key> = response
-            .events
-            .iter()
-            .filter_map(|e| match e {
-                Event::JobActivated { job_key, .. } => Some(*job_key),
-                _ => None,
-            })
-            .collect();
-        if job_keys.is_empty() {
+        let granted = granted_activations(&response.events);
+        if granted.is_empty() {
             return Vec::new();
         }
-        let activated = Self::project_activated(&handle, job_keys).await;
+        #[cfg(test)]
+        JobPark::pause(&BEFORE_PROJECTION).await;
+        let activated = Self::project_activated(&handle, granted).await;
         #[cfg(feature = "console")]
         self.record_trace_activations(&activated, worker);
         activated
@@ -2261,15 +2253,26 @@ impl ServerImpl {
 
     /// Reads the jobs of a committed activation for their worker. A later engine
     /// turn than the activation itself: their deadlines may have been moved since.
+    /// Another leader may even have given a job to its next worker, so a job that
+    /// this activation no longer holds is left out: read by its key alone, it
+    /// would carry the next worker's identity, and giving up the failed push would
+    /// end that worker's lock (#4902).
     pub(crate) async fn project_activated(
         handle: &DeepthiHandle,
-        job_keys: Vec<Key>,
+        granted: Vec<(Key, ActivationIdentity)>,
     ) -> Vec<ActivatedJobWithIdentity> {
         handle
             .with(move |journal| {
-                let jobs = job_keys
+                let jobs = granted
                     .into_iter()
-                    .filter_map(|key| journal.resident_activated_job(key))
+                    .filter_map(|(key, activation)| {
+                        match journal.engine().activation_hold(key, &activation) {
+                            ActivationHold::Gone => None,
+                            ActivationHold::Soft | ActivationHold::Durable => {
+                                journal.resident_activated_job(key)
+                            }
+                        }
+                    })
                     .collect();
                 activated_jobs_with_identity(journal, jobs)
             })
@@ -2311,17 +2314,56 @@ fn job_type_equality(filter: &Option<models::StringFilterProperty>) -> Option<St
     }
 }
 
-/// Parks a release between its last comparison and its proposal (#4902).
+/// The activations a committed `ActivateJobs` granted, as its own events name
+/// them.
+fn granted_activations(events: &[Event]) -> Vec<(Key, ActivationIdentity)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::JobActivated {
+                job_key,
+                worker,
+                activated_at: Some(activated_at),
+                lease_token,
+                ..
+            } => Some((
+                *job_key,
+                ActivationIdentity {
+                    worker: worker.clone(),
+                    activated_at: *activated_at,
+                    lease_token: lease_token.clone(),
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Parks a job's activation or release at a point where another leader can take
+/// the job (#4902).
 #[cfg(test)]
 #[derive(Clone, Default)]
-pub(crate) struct ReleasePark {
+pub(crate) struct JobPark {
     pub(crate) reached: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) resume: std::sync::Arc<tokio::sync::Notify>,
 }
 
 #[cfg(test)]
+impl JobPark {
+    async fn pause(at: &'static tokio::task::LocalKey<Self>) {
+        if let Ok(park) = at.try_with(Clone::clone) {
+            park.reached.notify_one();
+            park.resume.notified().await;
+        }
+    }
+}
+
+#[cfg(test)]
 tokio::task_local! {
-    pub(crate) static BEFORE_LOCK_END: ReleasePark;
+    /// Between a release's last comparison and its proposal.
+    pub(crate) static BEFORE_LOCK_END: JobPark;
+    /// Between a committed activation and the read of its jobs.
+    pub(crate) static BEFORE_PROJECTION: JobPark;
 }
 
 #[cfg(test)]

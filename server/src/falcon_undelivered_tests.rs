@@ -516,7 +516,7 @@ async fn a_release_compared_in_an_earlier_term_never_ends_a_later_activation() {
     let granted = now_millis();
     commit(activate("gone", granted), granted).await;
 
-    let park = crate::rest::ReleasePark::default();
+    let park = crate::rest::JobPark::default();
     let release = tokio::spawn(crate::rest::BEFORE_LOCK_END.scope(park.clone(), {
         let server = server.clone();
         let stale = identity("gone", granted);
@@ -741,7 +741,12 @@ fn a_digest_recovers_exactly_the_leases_that_were_not_released() {
 async fn a_timeout_update_before_the_projection_does_not_hide_the_activation() {
     for through_peer in [false, true] {
         let (server, key) = raft_node_with_a_job().await;
-        activated(&server, "gone", LOCK_MS, true).await;
+        let offer = activated(&server, "gone", LOCK_MS, true).await;
+        let granted = nanobpmn_engine_core::ActivationIdentity {
+            worker: "gone".into(),
+            activated_at: offer.activated_at.expect("locked"),
+            lease_token: offer.job_lease_token.clone(),
+        };
         server
             .update_job_core(
                 key,
@@ -756,11 +761,13 @@ async fn a_timeout_update_before_the_projection_does_not_hide_the_activation() {
             .await
             .expect("the timeout is updated");
         let handle = server.engine_handle_for(0).expect("hosted");
-        let mut jobs: Vec<crate::GrantedJob> = ServerImpl::project_activated(&handle, vec![key])
-            .await
-            .into_iter()
-            .map(|job| crate::GrantedJob::project(job, None))
-            .collect();
+        let mut jobs: Vec<crate::GrantedJob> =
+            ServerImpl::project_activated(&handle, vec![(key, granted)])
+                .await
+                .into_iter()
+                .map(|job| crate::GrantedJob::project(job, None))
+                .collect();
+        assert_eq!(jobs.len(), 1, "the activation still holds the job");
         if through_peer {
             jobs = crate::GrantedJob::from_peer_body(crate::GrantedJob::peer_body(&jobs, 0));
         }
@@ -771,6 +778,76 @@ async fn a_timeout_update_before_the_projection_does_not_hide_the_activation() {
                 .is_some_and(|deadline| deadline <= now_millis()),
             "through_peer={through_peer}: the job stayed leased to a worker that never got it"
         );
+    }
+}
+
+/// This node commits an activation and pauses before it reads the job for its
+/// worker. Meanwhile the lock ends and another leader gives the job to the next
+/// worker. The first worker must not be offered the job under the next worker's
+/// identity: when that push fails, the cleanup would end the next worker's lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_taken_before_the_projection_is_not_offered_to_the_first_worker() {
+    // The next worker has another name, or the same one.
+    for (next, with_lease) in [
+        ("next", false),
+        ("next", true),
+        ("gone", false),
+        ("gone", true),
+    ] {
+        let case = format!("next={next} with_lease={with_lease}");
+        let (mut server, key) = raft_node_with_a_job().await;
+        // Through the log also without a lease token.
+        server.activation_policy = ActivationPolicy::Always;
+        let part = server.raft.get(0).expect("hosted");
+
+        let park = crate::rest::JobPark::default();
+        let activation = tokio::spawn(crate::rest::BEFORE_PROJECTION.scope(park.clone(), {
+            let server = server.clone();
+            async move {
+                server
+                    .activate_on_raft(0, JOB_TYPE, "gone", 1, LOCK_MS, None, with_lease)
+                    .await
+            }
+        }));
+        tokio::time::timeout(Duration::from_secs(10), park.reached.notified())
+            .await
+            .expect("the activation is committed");
+        // Written to the log as the other leader would have: the activation holds
+        // this node's activation guard.
+        let expired = lock_deadline(&server, key).await.expect("locked") + 1;
+        for command in [
+            Command::ExpireJobs { now: expired },
+            Command::ActivateJobsByKey {
+                job_keys: vec![key],
+                worker: next.into(),
+                timeout: LOCK_MS,
+                now: expired,
+                fetch_variables: Vec::new(),
+                with_lease,
+            },
+        ] {
+            let applied = part
+                .propose_result(command, expired)
+                .await
+                .expect("committed");
+            assert_eq!(applied.error, None, "{case}");
+        }
+        park.resume.notify_one();
+
+        let offered: Vec<_> = activation
+            .await
+            .expect("the activation ends")
+            .into_iter()
+            .map(|job| UndeliveredJob::of(&crate::GrantedJob::project(job, None)))
+            .collect();
+        let offers = offered.len();
+        release_undelivered_jobs(&server, offered).await;
+        assert_eq!(
+            lock_deadline(&server, key).await,
+            Some(expired + LOCK_MS),
+            "{case}: the next worker keeps its whole lock"
+        );
+        assert_eq!(offers, 0, "{case}: the first worker lost the job");
     }
 }
 

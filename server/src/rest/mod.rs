@@ -12,7 +12,7 @@ mod messaging;
 pub(crate) use incidents::java_string_hash;
 pub(crate) use jobs::JobChanges;
 #[cfg(test)]
-pub(crate) use jobs::{BEFORE_LOCK_END, ReleasePark};
+pub(crate) use jobs::{BEFORE_LOCK_END, BEFORE_PROJECTION, JobPark};
 #[cfg(test)]
 pub(crate) use messaging::conditional_start_instances;
 
