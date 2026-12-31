@@ -811,10 +811,32 @@ async fn a_leader_keeps_its_leadership_with_one_follower_cut_off_during_its_appe
 /// Every AppendEntries request that is not answered in time is counted by its
 /// kind, a heartbeat sent during a log read included: that one is reported in
 /// no other way than a log line.
+///
+/// The counters are shared by every Raft group of the process, so the test runs
+/// itself in a child process, where no other test can count a timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unanswered_append_requests_are_counted() {
+    const CHILD: &str = "NANO_TEST_APPEND_TIMEOUTS_CHILD";
+    const NAME: &str = "raft::tests::large_append::unanswered_append_requests_are_counted";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([NAME, "--exact"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the child");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        // A child that found no test of this name succeeds too.
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{}\n{stdout}\n{}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
     let group = boot_group("4988-timeouts").await;
-    let (heartbeats, entries) = openraft::append_entries_timeouts();
+    let (heartbeats, _) = openraft::append_entries_timeouts();
     group.cut(1, Cut::Unanswered);
     let more_heartbeats = |than: u64| openraft::append_entries_timeouts().0 >= than + 2;
     group
@@ -835,6 +857,8 @@ async fn unanswered_append_requests_are_counted() {
         )
         .await;
 
+    // No request with the entry is sent before the reads are released.
+    let (_, entries) = openraft::append_entries_timeouts();
     drop(reads);
     group
         .wait_for(

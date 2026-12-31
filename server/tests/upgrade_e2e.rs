@@ -105,7 +105,7 @@ mod standby_attach;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nano_server_raft::layout_group::{
@@ -256,7 +256,7 @@ struct Member {
     id: usize,
     port: u16,
     data: PathBuf,
-    child: Option<(Child, Bin)>,
+    child: Option<(server_guard::ServerGuard, Bin)>,
     /// One log file per boot, so assertions can target a single boot.
     boots: Vec<(Bin, PathBuf)>,
 }
@@ -408,35 +408,26 @@ impl Cluster {
             "[upgrade] node {id} started as {bin:?} (log {})",
             log.display()
         );
-        m.child = Some((child, bin));
+        m.child = Some((server_guard::ServerGuard::new(child), bin));
         m.boots.push((bin, log));
     }
 
     /// SIGKILL (crash) — recovery must come from snapshot + journal.
     fn kill(&mut self, id: usize) {
-        if let Some((mut child, _)) = self.members[id].child.take() {
-            #[cfg(unix)]
-            // SAFETY: children are process-group leaders (see `start`).
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            #[cfg(not(unix))]
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.members[id].child = None;
     }
 
     /// The exit status once the member's process has exited on its own.
     fn exited(&mut self, id: usize) -> Option<ExitStatus> {
         let (child, _) = self.members[id].child.as_mut()?;
-        let status = child.try_wait().unwrap()?;
+        let status = child.exited()?;
         self.members[id].child = None;
         Some(status)
     }
 
     fn running(&mut self, id: usize) -> bool {
         match &mut self.members[id].child {
-            Some((child, _)) => child.try_wait().unwrap().is_none(),
+            Some((child, _)) => child.exited().is_none(),
             None => false,
         }
     }
@@ -8160,14 +8151,13 @@ fn cpu_seconds(c: &Cluster, id: usize) -> f64 {
 /// Run it in a cpuset of one CPU (`systemd-run --scope -p AllowedCPUs=<cpu>`),
 /// which the members inherit. A plain `taskset` also starts it, but the host may
 /// undo that, and the run counts only if no check found a member on more CPUs.
+/// `scripts/upgrade-harness.sh` skips it by name: it has no such cpuset.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs an optimized server in NANO_ONE_CPU_BIN; runs for over 4 minutes"]
 fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
-    let Some(bin) = std::env::var_os("NANO_ONE_CPU_BIN") else {
-        eprintln!("[one-cpu] skipped: NANO_ONE_CPU_BIN names no optimized server");
-        return;
-    };
+    let bin = std::env::var_os("NANO_ONE_CPU_BIN")
+        .expect("NANO_ONE_CPU_BIN must name an optimized build of this server");
     let one = allowed_cpus(0).expect("own CPU set");
     // SAFETY: the set is initialized.
     let cpus = unsafe { libc::CPU_COUNT(&one) };
@@ -8407,6 +8397,7 @@ fn attach_with_this_build(source: &str, dest: &Path, crash: &str) -> (i32, Strin
         .stdin(Stdio::null())
         .output()
         .expect("run standby attach");
+    server_guard::check_exit(Ok(out.status));
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),

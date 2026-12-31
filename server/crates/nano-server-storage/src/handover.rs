@@ -55,6 +55,15 @@ pub fn crash_point(at: &str) {
                 std::thread::park();
             }
         }
+        #[cfg(windows)]
+        // SAFETY: ends this process only; no memory is involved. This is what
+        // `Child::kill` does to it, with the same exit code. An `abort` would
+        // look like a real crash to the tests, which fail on one (#4891).
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            TerminateProcess(GetCurrentProcess(), 1);
+        }
+        // The kill failed: a defect, so end as a crash.
         std::process::abort();
     }
 }
@@ -256,9 +265,7 @@ pub fn check_platform() -> io::Result<()> {
 pub fn store(dir: &Path, record: &Record) -> io::Result<()> {
     let raw = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
     write_atomic_with(dir, HANDOVER_NAME, &raw, || {
-        if hooked("handover-renamed") {
-            std::process::abort();
-        }
+        crash_point("handover-renamed");
         if hooked("handover-unsynced") {
             return Err(io::Error::other("test hook: the directory sync failed"));
         }
