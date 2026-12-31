@@ -42,6 +42,7 @@ non-#[test] helper fns in tests/*.rs"
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+mod server_guard;
 #[path = "support/tls_cluster.rs"]
 mod tls_cluster;
 

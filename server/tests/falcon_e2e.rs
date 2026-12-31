@@ -16,6 +16,7 @@ clippy.toml allow-unwrap-in-tests does not cover non-#[test] helper fns in tests
 )]
 
 mod common;
+mod server_guard;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::server_command;
 use serde_json::{Value, json};
+use server_guard::ServerGuard;
 
 /// The seeded demo process is `start → service_task("work", "demo-work") → end`.
 const DEMO_JOB_TYPE: &str = "demo-work";
@@ -67,10 +69,10 @@ impl Drop for ScratchDir {
 }
 
 /// Reads the `LISTENING_PORT=<n>` line the server prints once it has bound.
-fn read_listening_port(child: &mut Child) -> (u16, std::thread::JoinHandle<()>) {
+fn read_listening_port(child: &mut Child) -> u16 {
     let stdout = child.stdout.take().expect("server stdout is piped");
     let (tx, rx) = std::sync::mpsc::channel();
-    let stdout_thread = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         loop {
@@ -91,36 +93,18 @@ fn read_listening_port(child: &mut Child) -> (u16, std::thread::JoinHandle<()>) 
             }
         }
     });
-    let port = match rx.recv_timeout(Duration::from_secs(30)) {
+    match rx.recv_timeout(Duration::from_secs(30)) {
         Ok(port) => port,
         Err(e) => {
-            kill_child_tree(child);
-            let _ = child.wait();
-            let _ = stdout_thread.join();
             panic!("server never reported its listening port: {e}");
         }
-    };
-    (port, stdout_thread)
-}
-
-fn kill_child_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        // SAFETY: server children are spawned as process-group leaders below.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
     }
-    #[cfg(not(unix))]
-    let _ = child.kill();
 }
 
 /// A running server child process, killed and reaped on drop.
 struct ServerProcess {
-    child: Child,
+    _server: ServerGuard,
     port: u16,
-    stdout_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ServerProcess {
@@ -130,12 +114,11 @@ impl ServerProcess {
         for (key, value) in env {
             command.env(key, value);
         }
-        let mut child = command.spawn().expect("spawn server binary");
-        let (port, stdout_thread) = read_listening_port(&mut child);
+        let mut server = ServerGuard::new(command.spawn().expect("spawn server binary"));
+        let port = read_listening_port(server.child_mut());
         let server = Self {
-            child,
+            _server: server,
             port,
-            stdout_thread: Some(stdout_thread),
         };
         server.wait_until_ready();
         server
@@ -160,16 +143,6 @@ impl ServerProcess {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("server on port {} never became ready", self.port);
-    }
-}
-
-impl Drop for ServerProcess {
-    fn drop(&mut self) {
-        kill_child_tree(&mut self.child);
-        let _ = self.child.wait();
-        if let Some(stdout_thread) = self.stdout_thread.take() {
-            let _ = stdout_thread.join();
-        }
     }
 }
 

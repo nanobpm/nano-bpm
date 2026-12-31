@@ -54,18 +54,23 @@ impl Member {
 }
 
 pub struct Cluster {
-    _dir: tempfile::TempDir,
     nodes: String,
     partitions: u64,
     env: Vec<(String, String)>,
     pub members: Vec<Member>,
+    /// Last: fields drop in order, and a server whose data directory is deleted
+    /// while it runs aborts.
+    _dir: tempfile::TempDir,
 }
 
-/// On a failing test, report every member (#4633), so a timeout or an
-/// unexpected exit says why.
+/// On a failing test, or when a member crashed, report every member (#4633), so
+/// a timeout or an unexpected exit says why.
 impl Drop for Cluster {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
+        // A crashed member fails the test when its guard is dropped, after this.
+        let mut guards = self.members.iter_mut().filter_map(|m| m.guard.as_mut());
+        let crashed = guards.any(|g| g.exited().is_some_and(server_guard::crashed));
+        if !std::thread::panicking() && !crashed {
             return;
         }
         for (id, m) in self.members.iter().enumerate() {
@@ -193,9 +198,15 @@ impl Cluster {
     }
 
     pub fn stop(&mut self, id: usize) {
-        // ServerGuard kills the process group and reaps it on drop.
-        self.members[id].guard = None;
-        self.members[id].paused = false;
+        let m = &mut self.members[id];
+        m.paused = false;
+        let ended = m.guard.as_ref().and_then(ServerGuard::exited);
+        if ended.is_some_and(server_guard::crashed) {
+            eprintln!("--- node {id}, stderr tail:\n{}", m.log_tail(80));
+        }
+        // ServerGuard kills the process group and reaps it on drop, and fails
+        // the test when the member had crashed.
+        m.guard = None;
     }
 
     /// Freezes a running member (SIGSTOP on its process group): its sockets

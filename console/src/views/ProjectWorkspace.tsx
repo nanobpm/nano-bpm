@@ -28,6 +28,7 @@ import { SCALAR_KEYWORDS } from "../lib/shapeComposer";
 import AppManifestEditor, {
   isAppManifestPath,
 } from "../components/AppManifestEditor";
+import { ApiSpecDiagnostics } from "../components/ApiSpecDiagnostics";
 import { ConfigModal } from "../components/ConfigModal";
 import {
   compileProject,
@@ -58,6 +59,7 @@ import {
   createProcessInstance,
   fetchDeployedXmlByProcessId,
   projectFileEx,
+  readAppManifest,
   type ProjectLogLine,
   type ProjectFile,
 } from "../lib/api";
@@ -65,6 +67,10 @@ import { Button, inputClass, Modal } from "@nanobpm/process-explorer/ui";
 import { useTemplateUpdate } from "../components/TemplateUpdate";
 import { toUpdateTarget } from "../lib/templateUpdate";
 import { appIsRunning } from "../lib/appRunning";
+import {
+  checkSavedApiSpec,
+  type ApiSpecCheck,
+} from "../lib/apiSpecDiagnostics";
 import { decisionFeelVariables } from "../lib/dmnDomainVariables";
 import { TOUR_ANCHOR } from "../lib/tour/tourAnchors";
 import {
@@ -2125,6 +2131,28 @@ function EditorPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [content, kind, editorReady]);
 
+  // What urban's validator says about the app's OpenAPI spec as last saved
+  // (ADR 0059); null for every other file. Only the latest save's result is
+  // kept, so a slow check can't replace a newer one.
+  const [specCheck, setSpecCheck] = useState<ApiSpecCheck | null>(null);
+  const specCheckRun = useRef(0);
+  useEffect(() => {
+    setSpecCheck(null);
+    return () => {
+      specCheckRun.current++;
+    };
+  }, [name, path]);
+  const checkSpec = useCallback(
+    async (text: string) => {
+      const run = ++specCheckRun.current;
+      const result = await checkSavedApiSpec(path, text, () =>
+        readAppManifest(name),
+      );
+      if (run === specCheckRun.current) setSpecCheck(result);
+    },
+    [name, path],
+  );
+
   const save = useCallback(async () => {
     // Belt-and-braces with the disabled Save button: while the app is running
     // the server refuses the write (409 `app_running`), so short-circuit every
@@ -2155,6 +2183,7 @@ function EditorPane({
       });
       setContent(body);
       setDirty(false);
+      if (kind === "code") void checkSpec(body);
       if (kind === "bpmn") {
         // Persisted body is now authoritative in both surfaces.
         setBpmnXml(body);
@@ -2206,6 +2235,7 @@ function EditorPane({
     formView,
     formJson,
     appRunning,
+    checkSpec,
   ]);
 
   // Prime lastDeployedXml on load — probes <deployTarget> for the currently
@@ -2700,6 +2730,7 @@ function EditorPane({
           />
         )}
       </div>
+      {kind === "code" && <ApiSpecDiagnostics check={specCheck} />}
     </div>
   );
 }
