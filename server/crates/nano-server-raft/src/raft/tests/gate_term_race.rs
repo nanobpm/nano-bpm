@@ -260,3 +260,104 @@ async fn deposed_leader_never_proposes_on_stale_gates() {
 async fn re_elected_leader_never_proposes_on_stale_gates() {
     stale_gates_are_refused_retryably(BEFORE_PROPOSE, deploy_command(), alice(), true).await;
 }
+
+/// #4902: node 0 decides on a job lock in one term; node 1 takes over, expires
+/// the lock and gives the job to the next worker; node 0 leads again. The
+/// command decided in the earlier term must not reach the log, although node 0
+/// is the leader: the later lock has no token to protect it.
+#[tokio::test]
+async fn a_command_fenced_to_an_earlier_term_is_refused_after_re_election() {
+    const LOCK_MS: u64 = 60_000;
+    let transport = RaceTransport::default();
+    super::super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(true));
+    let (parts, _exports) = latch_group(&transport.inner, Arc::new(transport.clone())).await;
+    super::super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(false));
+
+    let process = ProcessBuilder::new("p")
+        .start_event("s")
+        .service_task("t", "work")
+        .end_event("e")
+        .connect("s", "t")
+        .connect("t", "e")
+        .build()
+        .expect("valid process");
+    let create = Command::CreateInstance {
+        process_id: "p".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: None,
+        version: None,
+    };
+    for command in [Command::DeployProcess(process), create] {
+        parts[0].propose(command, 1_000).await.expect("setup");
+    }
+    let job_key = parts[0]
+        .sm_engine()
+        .with(|j| *j.engine().state().jobs.keys().next().expect("the job"))
+        .await;
+    let activate = |worker: &str, now: u64| Command::ActivateJobsByKey {
+        job_keys: vec![job_key],
+        worker: worker.into(),
+        timeout: LOCK_MS,
+        now,
+        fetch_variables: Vec::new(),
+        with_lease: false,
+    };
+    let end_lock = || Command::UpdateJob {
+        job_key,
+        retries: None,
+        timeout: Some(0),
+        priority: None,
+        lease_token: None,
+    };
+    let term = || parts[0].raft.metrics().borrow().current_term;
+    parts[0]
+        .propose(activate("gone", 2_000), 2_000)
+        .await
+        .expect("first activation");
+    let decided_in = term();
+
+    move_leadership(&transport, &parts, 0, 1).await;
+    let expired = 2_000 + LOCK_MS + 1;
+    for command in [
+        Command::ExpireJobs { now: expired },
+        activate("next", expired),
+    ] {
+        parts[1].propose(command, expired).await.expect("takeover");
+    }
+    move_leadership(&transport, &parts, 1, 0).await;
+    assert!(term() > decided_in);
+
+    let before = last_log_index(&parts[0]);
+    let stale = parts[0]
+        .propose_result_in_term(end_lock(), expired + 1, decided_in)
+        .await;
+    assert_eq!(stale.err(), Some(ProposeError::Leader));
+    assert_eq!(last_log_index(&parts[0]), before, "never logged");
+
+    // The same command decided in the current term is applied.
+    let current = parts[0]
+        .propose_result_in_term(end_lock(), expired + 2, term())
+        .await
+        .expect("committed");
+    assert_eq!(current.error, None);
+    let last = last_log_index(&parts[0]);
+    for (id, p) in parts.iter().enumerate() {
+        assert!(applied_at_least(p, last).await, "node {id} catches up");
+        let deadline = p
+            .sm_engine()
+            .with(move |j| {
+                j.engine()
+                    .state()
+                    .jobs
+                    .get(&job_key)
+                    .and_then(|j| j.deadline)
+            })
+            .await;
+        assert_eq!(deadline, Some(expired + 2), "node {id}: ended once");
+    }
+    for p in &parts {
+        p.raft.shutdown().await.expect("clean shutdown");
+    }
+}

@@ -7844,6 +7844,18 @@ impl Journal {
         self.engine.activated_leases()
     }
 
+    /// Ends the soft lock `activation` holds on `job_key` (#4902). Journals
+    /// nothing. See [`Engine::end_soft_activation`].
+    pub fn end_soft_activation(
+        &mut self,
+        job_key: u64,
+        activation: &nanobpmn_engine_core::ActivationIdentity,
+        now: u64,
+    ) -> bool {
+        // A fenced journal (#2447) is out of service.
+        self.admit_write().is_ok() && self.engine.end_soft_activation(job_key, activation, now)
+    }
+
     /// Recovers a soft activation lease from a digest on the underlying engine
     /// (Created → Activated until `deadline`). Soft state only — journals nothing.
     /// See [`Engine::recover_lease`].
@@ -7852,6 +7864,7 @@ impl Journal {
         job_key: u64,
         deadline: u64,
         worker: Option<&str>,
+        activated_at: Option<u64>,
         now: u64,
     ) -> bool {
         // A promoted follower may hold this job only in its cold index (#963):
@@ -7873,7 +7886,8 @@ impl Journal {
         {
             let _ = self.rehydrate_cold(instance);
         }
-        self.engine.recover_lease(job_key, deadline, worker, now)
+        self.engine
+            .recover_lease(job_key, deadline, worker, activated_at, now)
     }
 
     /// The activating worker of each soft lease (see
@@ -7881,6 +7895,12 @@ impl Journal {
     /// a promoted leader restores the real attribution (#963).
     pub fn activated_lease_workers(&self) -> Vec<(u64, String)> {
         self.engine.activated_lease_workers()
+    }
+
+    /// When each soft lease was activated (see
+    /// [`Engine::activated_lease_instants`]), broadcast in the lease digest.
+    pub fn activated_lease_instants(&self) -> Vec<(u64, u64)> {
+        self.engine.activated_lease_instants()
     }
 
     // --- Read delegations mirroring the engine API the server uses. ---
@@ -13700,7 +13720,7 @@ mod tests {
         let job_key = *journal.state().jobs.keys().next().expect("a job");
         assert_eq!(journal.force_cold_spill_all(), 1);
         assert!(!journal.state().jobs.contains_key(&job_key));
-        assert!(journal.recover_lease(job_key, 10_000, Some("w-1"), 0));
+        assert!(journal.recover_lease(job_key, 10_000, Some("w-1"), None, 0));
         assert_eq!(journal.cold_count(), 0);
         assert_eq!(
             journal.activated_lease_workers(),
@@ -13716,7 +13736,7 @@ mod tests {
         deploy_and_create(&mut journal);
         let job_key = *journal.state().jobs.keys().next().expect("a job");
         assert_eq!(journal.force_cold_spill_all(), 1);
-        assert!(!journal.recover_lease(job_key, 100, Some("w-1"), 100));
+        assert!(!journal.recover_lease(job_key, 100, Some("w-1"), None, 100));
         assert_eq!(journal.cold_count(), 1);
         assert!(!journal.state().jobs.contains_key(&job_key));
     }
@@ -15828,8 +15848,16 @@ mod tests {
                     let floor = store.exported_position() as u64;
                     let local = TailRoute::Local;
                     let state = journal.engine_state();
-                    seglog::restore_pending_reseeds_before_tail(&store, &dir, 0, floor, &[], local)
-                        .unwrap();
+                    seglog::restore_pending_reseeds_before_tail(
+                        &store,
+                        &dir,
+                        0,
+                        floor,
+                        &[],
+                        local,
+                        None,
+                    )
+                    .unwrap();
                     assert!(
                         seglog::finish_pending_reseeds(&store, &dir, 0, Some(state), local, false)
                             .unwrap()
@@ -21093,7 +21121,7 @@ mod tests {
         );
         assert!(j.expire_jobs(u64::MAX).is_empty(), "expire_jobs");
         assert!(
-            !j.recover_lease(1, u64::MAX, "w".into(), 5),
+            !j.recover_lease(1, u64::MAX, "w".into(), None, 5),
             "recover_lease"
         );
         assert!(
