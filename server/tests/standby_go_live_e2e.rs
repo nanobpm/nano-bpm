@@ -11,9 +11,10 @@
 //! A killed process loses nothing it wrote. What a power loss would leave is
 //! tested in [`power_loss`].
 //!
-//! The `cross_release_*` tests (#4568) run the source on an older build. They
-//! are ignored unless `scripts/upgrade-harness.sh go-live-run` provides it
-//! (`upgrade-harness.yml`, nightly and on merge batches).
+//! The `cross_release_*` tests (#4568) run the source on an older build: the
+//! published binary of a release (#5033), or a source build while no release
+//! qualifies. They are ignored unless `scripts/upgrade-harness.sh go-live-run`
+//! provides it (`upgrade-harness.yml`, nightly and on merge batches).
 
 #![cfg(unix)]
 #![allow(

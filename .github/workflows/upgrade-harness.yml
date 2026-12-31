@@ -345,9 +345,10 @@ jobs:
           retention-days: 7
 
   # Planned go-live and no-write rollback with an older source (#4568): the
-  # newest release whose `standby go-live` HEAD can take over from (until one
-  # exists, the commit that added it) hands over to HEAD under load, takes the lead back, and each build
-  # respects the other's fence.
+  # newest release whose `standby go-live` HEAD can take over from hands over to
+  # HEAD under load, takes the lead back, and each build respects the other's
+  # fence. The release runs as its published binary (#5033). If no release
+  # qualifies, the commit that added go-live is built from source instead.
   standby-go-live:
     name: standby-go-live (older source -> HEAD, go-live and rollback)
     runs-on: ubuntu-24.04
@@ -355,7 +356,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # the old release is resolved and built from its tag
+          fetch-depth: 0 # the older source is resolved from the tags and history
       - name: Build tools
         uses: ./.github/actions/build-tools
         with:
@@ -363,7 +364,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-      - name: REST codegen (Java + uv, also used for the old tag's build)
+      - name: REST codegen (Java + uv, also used to build an older commit)
         uses: ./.github/actions/rest-codegen
       - name: Resolve the older source
         # Always derived: the dispatch `tag` input names a capability baseline,
@@ -374,7 +375,10 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           commit=$(git rev-parse --verify "$tag^{commit}")
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
-      - name: Cache the older binary
+      - name: Cache the older source build
+        # Only a commit is built. A release's published binary is downloaded and
+        # checked on every run.
+        if: ${{ !startsWith(steps.old.outputs.tag, 'v') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/upgrade/bin
