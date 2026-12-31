@@ -429,7 +429,8 @@ impl Harness {
             .unwrap();
         let end = self.source.shared.total_events.load(Ordering::Acquire);
         let started = Instant::now();
-        while (self.shard.exported_position() as u64) < end {
+        // Retention deletes only what the capture worker archived (#4495).
+        while (self.shard.exported_position() as u64) < end || self.shard.captures_pending() {
             assert!(started.elapsed() < Duration::from_secs(60));
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
