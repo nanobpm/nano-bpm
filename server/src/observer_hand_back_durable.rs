@@ -61,9 +61,11 @@ pub(crate) fn must_finish_commit(
 ///
 /// The observer that sent the copy is no replica, so the gate never asks it and
 /// would wait for voters that may be down for good. The receiver cannot lead
-/// alone: only the observer's vote makes it a voter. `peer` is the one
-/// the gate yields to, if any; only a peer of a lineage after `incumbent_epoch`, the one the
-/// observer leads, supersedes the copy.
+/// alone: only the observer's vote makes it a voter. `peer` is the one the gate
+/// yields to, if any. Only a peer of a lineage before `incumbent_epoch`, the one
+/// the observer leads, is ignored. A longer copy of that same lineage still wins
+/// (#4773): the observer may be lost, and this copy may be partial. The operator
+/// then hands back to that peer.
 pub(crate) fn resumes_observer_copy(
     from_observer: bool,
     vote_moved: bool,
@@ -74,7 +76,7 @@ pub(crate) fn resumes_observer_copy(
         Some(PeerLineage::Leads(h) | PeerLineage::Holds(h) | PeerLineage::HoldsPart(h)) => h.epoch,
         Some(PeerLineage::Unknown | PeerLineage::Pending | PeerLineage::Empty) | None => 0,
     };
-    from_observer && !vote_moved && theirs <= incumbent_epoch
+    from_observer && !vote_moved && theirs < incumbent_epoch
 }
 
 impl ServerImpl {
@@ -508,17 +510,22 @@ mod tests {
             None,
             Some(PeerLineage::Unknown),
             Some(PeerLineage::Pending),
-            // A voter of the lineage the promotion superseded, and another
-            // receiver of the same observer.
+            // A voter of the lineage the promotion superseded.
             Some(PeerLineage::Leads(at(6))),
-            Some(PeerLineage::Holds(at(7))),
+            Some(PeerLineage::Holds(at(6))),
         ] {
             assert!(resumes_observer_copy(true, false, 7, peer), "{peer:?}");
             // Another voter's hand-off, and a vote that moved, take the gate.
             assert!(!resumes_observer_copy(false, false, 7, peer), "{peer:?}");
             assert!(!resumes_observer_copy(true, true, 7, peer), "{peer:?}");
         }
-        for peer in [PeerLineage::Leads(at(8)), PeerLineage::Holds(at(8))] {
+        // A longer copy of the observer's own lineage, or a later lineage.
+        for peer in [
+            PeerLineage::Holds(at(7)),
+            PeerLineage::HoldsPart(at(7)),
+            PeerLineage::Leads(at(8)),
+            PeerLineage::Holds(at(8)),
+        ] {
             assert!(!resumes_observer_copy(true, false, 7, Some(peer)));
         }
     }

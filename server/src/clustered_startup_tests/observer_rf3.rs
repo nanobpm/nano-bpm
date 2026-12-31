@@ -3005,7 +3005,7 @@ fn cluster_admin_cli_parses_hand_back() {
         ))
     );
     assert!(
-        crate::CLUSTER_ADMIN_USAGE.contains("Limit: in-memory nodes only"),
+        crate::CLUSTER_ADMIN_USAGE.contains("Works with and without data directories"),
         "the help states the accepted limit"
     );
     for bad in [
@@ -3901,7 +3901,7 @@ async fn a_hand_back_retry_waits_for_an_uncommitted_transfer() {
 }
 
 /// #4104: the promoted observer refuses the hand-back with `want`, as a 409
-/// naming the recovery path, and no membership, promotion marker or
+/// naming the way forward, and no membership, promotion marker or
 /// completed-promotion record changes.
 async fn assert_hand_back_refused(
     observer: &ServerImpl,
@@ -3938,7 +3938,9 @@ async fn assert_hand_back_refused(
         .await
         .expect("body");
     let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("re-form the cluster"), "{body}");
+    assert!(body.contains("hand-back refused"), "{body}");
+    assert!(body.to_lowercase().contains("nothing changed"), "{body}");
+    assert!(body.contains("retry"), "names the way forward: {body}");
     assert_eq!(state(observer).await, before, "a refusal changes nothing");
 }
 

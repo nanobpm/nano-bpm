@@ -38236,9 +38236,9 @@ recover that lineage.\n\n\
 hand-back, run against the promoted observer once the voters returned, hands the vote of every\n\
 promoted partition back to a caught-up returning voter (the observer stays a learner). Refused,\n\
 with nothing changed, while any promoted partition has no caught-up returning voter.\n\
-Limit: in-memory nodes only. It is also refused when the promoted observer or a returning voter\n\
-has a data directory (or a returning voter does not say): voting then stays with the promoted\n\
-observer until you re-form the cluster (ADR 0072, Accepted limits).\n\
+Works with and without data directories. It is also refused when the promoted observer has a\n\
+data directory and the returning voter has none, when that voter runs an older version, or when\n\
+it does not say how it stores its log (ADR 0072).\n\
 Sends NANOBPM_API_TOKEN as a bearer token when set.";
 
 /// Parses `cluster promote-observer --generation <N> [--url <u>]` (or
