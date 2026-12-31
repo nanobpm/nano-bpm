@@ -8,7 +8,7 @@ use nanobpmn_engine_core::{ActivationIdentity, ProcessBuilder};
 
 use super::*;
 use crate::clustered_startup_tests::{
-    boot_rf3_intake_cluster_with, rf3_harness, rf3_transfer_leadership,
+    boot_rf3_intake_cluster_with, rf3_harness, rf3_transfer_leadership, transfer_leadership_among,
 };
 
 const P: u64 = 0;
@@ -399,7 +399,6 @@ async fn a_gateway_outside_the_group_finds_the_new_leader() {
         .iter()
         .find(|node| node.raft.get(P).is_none())
         .expect("one node has no member");
-    let settled = std::time::Instant::now() + STEP;
     let first = gateway.remote_owner_of(P).expect("led elsewhere") as usize;
     let members = nodes[first].engine.topology().members_of(P);
     let next = *members
@@ -412,24 +411,7 @@ async fn a_gateway_outside_the_group_finds_the_new_leader() {
         instance = create(&nodes[first]).await;
     }
 
-    let part = nodes[next].raft.get(P).expect("hosted");
-    nodes[first]
-        .raft
-        .get(P)
-        .expect("hosted")
-        .raft
-        .runtime_config()
-        .elect(false);
-    while !nodes[next].led_partitions().contains(&P) {
-        assert!(
-            std::time::Instant::now() < settled,
-            "the other member leads"
-        );
-        if part.raft.metrics().borrow().state == openraft::ServerState::Follower {
-            part.raft.trigger().elect().await.expect("stands");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    transfer_leadership_among(&[&nodes[first], &nodes[next]], P, next).await;
 
     let granted = eventually_activated(&nodes[next], instance).await;
     let key: Key = granted.job_key.parse().expect("key");
@@ -445,6 +427,23 @@ async fn a_gateway_outside_the_group_finds_the_new_leader() {
         Ok(true)
     );
     assert!(offered_to_another(&nodes[next], TickPath::Raft, true, instance).await);
+}
+
+/// The transfer that the scenario above relies on must not leave an election
+/// queued on the new leader of a two-member group either: it would depose that
+/// leader before the activation or the release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_in_a_two_member_group_outlasts_a_queued_election() {
+    let nodes = boot_nodes(3, 3, 2).await;
+    let members: Vec<&ServerImpl> = nodes
+        .iter()
+        .filter(|node| node.raft.get(P).is_some())
+        .collect();
+    assert_eq!(members.len(), 2);
+    for member in &members {
+        let to = rf3_harness::node_id(member) as usize;
+        rf3_harness::assert_transfer_outlasts_a_queued_election(&members, P, to).await;
+    }
 }
 
 /// Activates jobs on `owner` until it gets the one of `instance`.
