@@ -179,6 +179,8 @@ never promotes itself.
   as moved. One whose final membership is appended but not committed is still owed, although Raft
   no longer reports this node as leader: a retry waits for that commit, and the command never
   reports success, or drops the completed-promotion record, before every transfer is committed.
+  When every vote has moved and only a marker retirement was missing, a retry returns 200 with an
+  empty list.
   The **promotion identity moves with the vote**: the partition's promotion register goes from the
   observer to the new voter at the next epoch. No message carries this. Every node derives it from
   the replicated membership (`moved_vote_register`), because nodes other than the two involved read
@@ -418,8 +420,10 @@ voter's adoption record makes it discard its log at the next restart.
 2. The voter durably reserves the next epoch, rebuilds its member on an empty durable log, and
    confirms. The observer waits for the confirmation and for the voter to catch up.
 3. The observer changes the voters to that voter alone.
-4. Once its **committed** membership excludes it, the observer retires its promotion marker, then
-   notes the new epoch, then moves its register, in that order.
+4. Once its **committed** membership excludes it, the observer records whom it follows, then retires
+   its promotion marker, then notes the new epoch, then moves its register, in that order. An
+   announcement of the voter may arrive before the observer applies that membership; adopting it
+   also records whom the observer follows before the marker goes.
 5. The voter, as sole voter, retires its adoption record and accepts writes.
 
 At every crash point at most one side can lead on its own:

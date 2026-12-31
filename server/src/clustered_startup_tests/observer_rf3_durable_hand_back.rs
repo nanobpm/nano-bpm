@@ -440,6 +440,115 @@ async fn a_retry_finishes_a_failed_marker_retirement(mode: ReplicationMode) {
     t.stop().await;
 }
 
+/// The votes of all partitions moved, but the last marker retirement failed. A
+/// retry succeeds with nothing left to move, whether it or a reconciliation
+/// tick finishes the retirement. Red before the fix: it answered 409 and kept
+/// the completed promotion.
+async fn a_retry_with_only_a_retirement_left_succeeds(mode: ReplicationMode) {
+    for tick_first in [false, true] {
+        retry_the_last_retirement(mode, tick_first).await;
+    }
+}
+
+async fn retry_the_last_retirement(mode: ReplicationMode, tick_first: bool) {
+    use crate::observer_hand_back::ObserverHandBackError::NotPromoted;
+    use crate::promoted_lineage::faults;
+    let t = DurableHandBack::start(mode).await;
+    let observer = t.observer();
+    let marker = crate::promoted_lineage::marker_path(t.observer_root.path());
+    let moved = |p: u64| Some((t.promoted[p as usize].0 + 1, 0));
+    for p in 0..3u64 {
+        if p == 2 {
+            // The last partition: its retirement removes the marker file.
+            faults::arm(&marker, faults::Op::Remove);
+        }
+        let part = observer.raft_registry().get(p).expect("member");
+        assert!(observer.lease_operator_hand_back(p));
+        observer
+            .drive_durable_hand_back(p, &part, 0, std::time::Duration::from_secs(30))
+            .await
+            .expect("the vote moves");
+        observer.release_handoff_lease(p);
+        let applied = || part.applied_membership().membership().voter_ids().eq([0]);
+        assert!(eventually(applied).await, "p{p}: applied");
+        observer.follow_moved_vote(p);
+        let kept = Some(t.promoted[p as usize]);
+        let expected = if p == 2 { kept } else { moved(p) };
+        assert_eq!(observer.promotion_register(p), expected, "p{p}");
+    }
+    faults::clear(&marker);
+    if tick_first {
+        observer.follow_moved_vote(2);
+        assert_eq!(observer.promotion_register(2), moved(2));
+    }
+    let retried = observer.hand_back_observer_promotion().await;
+    assert_eq!(retried, Ok(Vec::new()), "tick first: {tick_first}");
+    assert_eq!(observer.promotion_register(2), moved(2));
+    assert!(
+        observer.observer_promotion.lock().await.is_none(),
+        "the completed promotion is dropped"
+    );
+    t.observer_stands_down("after the retry");
+    let repeated = observer.hand_back_observer_promotion().await;
+    assert_eq!(repeated, Err(NotPromoted), "nothing is left to finish");
+    t.stop().await;
+}
+
+/// Voter 0's announcement reaches the observer while the observer still
+/// applies the old membership, so it adopts voter 0's lineage instead of
+/// following the vote. Whom it follows is durable before its marker goes, so a
+/// restart still refuses the lost lineage. Red before the fix: nothing was
+/// recorded.
+async fn an_early_announcement_keeps_the_sender_fence(mode: ReplicationMode) {
+    use crate::promoted_lineage::faults;
+    let mut t = DurableHandBack::start(mode).await;
+    let observer = t.observer();
+    let root = t.observer_root.path().to_path_buf();
+    let marked = || {
+        let marker = crate::promoted_lineage::read_marker(&root).expect("readable");
+        marker.and_then(|m| m.epoch_of(0))
+    };
+    let followed = || {
+        let record = crate::adopted_lineage::read_record(&root).expect("readable");
+        let entry = record.and_then(|r| r.of(0));
+        entry.map(|e| (e.epoch, e.leader))
+    };
+    let (epoch, _) = t.promoted[0];
+    let moved = Some((epoch + 1, 0));
+
+    // The record cannot be written: the marker stays.
+    let record = crate::adopted_lineage::record_path(&root);
+    faults::arm(&record, faults::Op::SyncFile);
+    assert!(!observer.handle_promotion(0, epoch + 1, 0).await);
+    assert_eq!((marked(), followed()), (Some(epoch), None));
+    faults::clear(&record);
+
+    // The marker cannot be rewritten: the record is there already.
+    let marker = crate::promoted_lineage::marker_path(&root);
+    faults::arm(&marker, faults::Op::SyncFile);
+    assert!(!observer.handle_promotion(0, epoch + 1, 0).await);
+    assert_eq!((marked(), followed()), (Some(epoch), moved));
+    faults::clear(&marker);
+
+    assert!(
+        observer.handle_promotion(0, epoch + 1, 0).await,
+        "acknowledged"
+    );
+    assert_eq!((marked(), followed()), (None, moved));
+
+    t.restart(OBSERVER).await;
+    let observer = t.observer();
+    assert_eq!(observer.receiver_adopted_for(0), moved, "fenced again");
+    let part = observer.raft_registry().get(0).expect("member");
+    for stale in [1, 2] {
+        let answer = observer
+            .refuse_unadopted_raft_sender(0, &part, &vote_from(stale, 1_000))
+            .await;
+        assert!(answer.is_err(), "voter {stale} of the lost lineage");
+    }
+    t.stop().await;
+}
+
 /// The observer crashes with only the joint membership in its log, because
 /// voter 0 became unreachable. Neither side can lead alone; once both are up
 /// the hand-back finishes, by itself or with a retry.
@@ -723,6 +832,12 @@ in_both_modes! {
     a_retry_finishes_a_failed_marker_retirement:
         a_durable_hand_back_failed_retirement_quorum,
         a_durable_hand_back_failed_retirement_leader_durable;
+    a_retry_with_only_a_retirement_left_succeeds:
+        a_durable_hand_back_last_retirement_quorum,
+        a_durable_hand_back_last_retirement_leader_durable;
+    an_early_announcement_keeps_the_sender_fence:
+        a_durable_hand_back_early_announcement_quorum,
+        a_durable_hand_back_early_announcement_leader_durable;
     a_crash_in_the_joint_membership_is_finished:
         a_durable_hand_back_joint_crash_quorum,
         a_durable_hand_back_joint_crash_leader_durable;

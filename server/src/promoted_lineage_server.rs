@@ -357,9 +357,10 @@ impl ServerImpl {
 
     /// Before adopting `leader_node`'s announced `epoch` of `p` (#3703): folds
     /// this node's committed marker into the promotion register, then durably
-    /// retires `p` from the marker when the announcement wins the fence.
-    /// `false` when the retirement failed: the member is fenced and the
-    /// announcement must not be acknowledged. Callers hold the marker lock.
+    /// retires `p` from the marker ([`Self::retire_own_promotion`]) when the
+    /// announcement wins the fence. `false` when that failed: the member is
+    /// fenced and the announcement must not be acknowledged. Callers hold the
+    /// marker lock.
     pub(crate) fn retire_marker_before_adoption(
         &self,
         marker_guard: &promoted_lineage::MarkerGuard,
@@ -372,8 +373,9 @@ impl ServerImpl {
         // from the marker (#3703 review): fold the committed marker in
         // first, so the fence below judges the announcement against the
         // persisted lineage and an older one can never retire it.
-        if let Some(root) = self.observer_promotion_root()
-            && let Ok(Some(marker)) = promoted_lineage::read_marker(&root)
+        let root = self.observer_promotion_root();
+        if let Some(root) = &root
+            && let Ok(Some(marker)) = promoted_lineage::read_marker(root)
             && marker.node == me
         {
             self.seed_promotion_register(&marker, me);
@@ -389,16 +391,11 @@ impl ServerImpl {
                 crate::fence::wins(cur_epoch, cur_leader, epoch, leader_node)
             };
             if would_win
-                && let Some(root) = self.observer_promotion_root()
-                && let Err(e) =
-                    promoted_lineage::retire_partition_locked(marker_guard, &root, p, me)
+                && let Some(root) = &root
+                && !self.retire_own_promotion(marker_guard, root, p, epoch, leader_node)
             {
-                tracing::error!(
-                    "observer promotion: node {me} cannot retire partition {p} from its \
-                 promotion marker before adopting node {leader_node}'s epoch {epoch}: {e}"
-                );
-                // The rewrite/unlink may have landed without its directory
-                // sync (#3703 review): the persisted lineage is uncertain,
+                // A write may have landed without its directory sync (#3703
+                // review): the persisted lineage is uncertain,
                 // so fence the member now. The adoption mark makes every
                 // owned-partition fence refuse writes for `p` (no write can
                 // be acknowledged that a restart as an observer would
@@ -409,6 +406,43 @@ impl ServerImpl {
             }
         }
         true
+    }
+
+    /// Durably gives up this node's marked promotion of `p` for `leader`'s
+    /// lineage from `epoch` on: the one way a running node retires its marker.
+    /// Whom it follows is recorded BEFORE the marker goes (#4673). A crash in
+    /// between leaves both, and boot finishes the retirement
+    /// ([`Self::finish_marker_retirement`]). With neither, a restart would let a
+    /// stale voter refill this node with the lost lineage. `false`: not durable;
+    /// a retry repeats both steps. Without a marked promotion of `p` it only
+    /// repeats the marker's durability barrier.
+    pub(crate) fn retire_own_promotion(
+        &self,
+        guard: &promoted_lineage::MarkerGuard,
+        root: &std::path::Path,
+        p: u64,
+        epoch: u64,
+        leader: u64,
+    ) -> bool {
+        let me = u64::from(self.engine.topology().node_id);
+        let retired = promoted_lineage::read_marker(root)
+            .map_err(std::io::Error::other)
+            .and_then(|marker| {
+                let marked = marker.is_some_and(|m| m.node == me && m.epoch_of(p).is_some());
+                if marked && !self.record_followed_lineage(p, epoch, leader) {
+                    return Err(std::io::Error::other(
+                        "the followed lineage is not recorded",
+                    ));
+                }
+                promoted_lineage::retire_partition_locked(guard, root, p, me)
+            });
+        if let Err(e) = &retired {
+            tracing::error!(
+                "observer promotion: node {me} cannot retire partition {p} from its promotion \
+                 marker before it follows node {leader} (epoch {epoch}): {e}; a retry finishes it"
+            );
+        }
+        retired.is_ok()
     }
 
     /// The committed manual observer promotion this node resumes at boot

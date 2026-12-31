@@ -377,15 +377,15 @@ impl ServerImpl {
         ) else {
             return;
         };
-        // Durable before the register moves, and repeated by a retry. The
-        // observer that handed back records whom it follows BEFORE it retires
-        // its marker (#4673): a crash in between leaves both, and boot
-        // finishes the retirement. With neither, a restart would let a stale
-        // voter refill it with the lost lineage.
+        // Durable before the register moves, and repeated by a retry.
         let recorded = if voter == me {
             self.note_assigned_promotion_epoch(p, epoch).is_ok()
         } else if register.1 == me {
-            self.record_followed_lineage(p, epoch, voter)
+            // Also when a failed attempt already retired the marker: that one
+            // recorded whom this node follows, and only the barrier is owed.
+            own_marker
+                .as_ref()
+                .is_none_or(|(guard, root)| self.retire_own_promotion(guard, root, p, epoch, voter))
         } else {
             // A disk-backed follower must restart following the new voter.
             self.persist_adopted_lineage(p, epoch, voter)
@@ -394,15 +394,6 @@ impl ServerImpl {
             return;
         }
         if register.1 == me {
-            if let Some((guard, root)) = &own_marker
-                && let Err(e) = crate::promoted_lineage::retire_partition_locked(guard, root, p, me)
-            {
-                tracing::error!(
-                    "observer hand-back: cannot retire the promotion marker of partition {p}: \
-                     {e}; retrying (#4673)"
-                );
-                return;
-            }
             // After the marker, whose lineage boot checks against this epoch.
             if self.note_assigned_promotion_epoch(p, epoch).is_err() {
                 return;
@@ -568,6 +559,18 @@ impl ServerImpl {
         }
     }
 
+    /// Whether the promotion identity of every partition of the completed
+    /// promotion `report` moved to a voter by a hand-back.
+    fn handed_back(&self, report: &[crate::ObserverPromotion]) -> bool {
+        report.iter().all(|r| {
+            self.promotion_register(r.partition)
+                .is_some_and(|(epoch, leader)| {
+                    crate::fence::hand_back_epoch(r.epoch) == Some(epoch)
+                        && !self.is_observer_node(leader)
+                })
+        })
+    }
+
     /// Operator hand-back (#4104): run on a manually promoted observer, hands
     /// every partition whose published promotion it still holds back to the
     /// most caught-up returning voter ([`voters_without_observers`]), the only
@@ -576,7 +579,8 @@ impl ServerImpl {
     /// partition. A transfer an earlier attempt left uncommitted is still owed
     /// ([`transfer_step`]) and is waited for. Serialized with [`Self::promote_observer`]; on success the
     /// completed promotion record is dropped, so a later promotion starts
-    /// afresh.
+    /// afresh. A retry that finds only finished transfers succeeds with an empty
+    /// list; repeating a hand-back that succeeded is refused.
     pub(crate) async fn hand_back_observer_promotion(
         &self,
     ) -> Result<Vec<ObserverHandBack>, ObserverHandBackError> {
@@ -587,6 +591,7 @@ impl ServerImpl {
         let n = topology.num_partitions;
         let me = u64::from(topology.node_id);
         let mut led = Vec::new();
+        let mut retired = false;
         let mut targets: Vec<Option<Transfer>> = Vec::new();
         for p in 0..n {
             let part = self.raft.get(p);
@@ -609,6 +614,7 @@ impl ServerImpl {
             if step == TransferStep::RetireOnly {
                 // A vote that moved since the last attempt is not reported again.
                 self.finish_moved_vote(p, &[]).await?;
+                retired = true;
                 step = TransferStep::Nothing;
             }
             led.push(step != TransferStep::Nothing);
@@ -620,6 +626,15 @@ impl ServerImpl {
                 }
                 TransferStep::AwaitCommit => Some((part, voters, step)),
             });
+        }
+        // An earlier attempt moved the last vote but could not retire its
+        // marker. Whether this command or a reconciliation tick retired it
+        // since, the hand-back is complete.
+        if !led.contains(&true)
+            && (retired || done.as_ref().is_some_and(|d| self.handed_back(&d.report)))
+        {
+            *done = None;
+            return Ok(Vec::new());
         }
         let has_target: Vec<bool> = targets.iter().map(Option::is_some).collect();
         let plan = plan_hand_back(&led, &has_target)?;
