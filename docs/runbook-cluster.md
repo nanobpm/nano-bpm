@@ -251,7 +251,8 @@ retention and `NANOBPMN_HISTORY_SPLIT` are off, history is in the local SQLite r
 disk on every node: see [the measurement](perf/voter-read-model-cost.md).
 
 **What changes.** Any node answers a `/v2` search, statistic or read by key for
-all partitions, from its own stores or through another node whose stores are
+all partitions, and so do the console's lists of instances and processes, its
+instance view and the MCP read tools, from its own stores or through another node whose stores are
 complete. Before each read the node checks with the leaders that its stores
 have caught up. Every such read needs the stores of all partitions on one node:
 parent instances can be on any partition, and a definition is in every store. If no reachable node can
@@ -259,8 +260,9 @@ answer completely, the read gets HTTP 503, never a shorter result. Audit log
 reads work as without the setting, because a refused command is recorded only
 on the node that refused it. Job statistics (`/v2/jobs/statistics/...`) also work
 as without the setting: each node counts only the completed and failed jobs and the
-errors it handled itself, in memory. The console and the MCP tools still read the owner
-only (https://github.com/nanobpm/nano-bpm/issues/4808).
+errors it handled itself, in memory. The console's metrics and traces are about the
+node that was asked in the same way. An MCP tool that cannot be answered completely
+returns an error result with status 503.
 
 **Turn it on** one node at a time, as in a [rolling upgrade](#rolling-upgrade).
 The stores fill in the background, each from a node that is already switched and
