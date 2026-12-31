@@ -107,6 +107,7 @@ mod node_identity;
 mod observer_hand_back;
 #[cfg(test)]
 mod optional_body_guard;
+mod orphan_sweep;
 mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
@@ -2505,6 +2506,11 @@ pub struct ServerImpl {
     /// so a test can change the engine between the live set and the verdict.
     #[cfg(test)]
     after_orphan_scan_for_test: AfterOrphanScan,
+    /// Test-only (#4988): when set, the orphan sweep reports each time it is
+    /// about to use the read model, first to read its suspects and then to
+    /// retire the orphans.
+    #[cfg(test)]
+    sweep_uses_read_model_for_test: orphan_sweep::SweepProbe,
     /// Test-only: fails partition 0's read barrier, so an in-request
     /// reconcile cannot run (#2252 review).
     #[cfg(test)]
@@ -2893,8 +2899,13 @@ impl ServerImpl {
         let recovered_pending_opens =
             boot_pending_subscription_opens(&journals, topology.num_partitions, raft_enabled());
         let recovered_gate_guard = publication_gate.register(&recovered_pending_opens);
-        let reconciled =
-            store.reconcile_orphaned_active_scoped(&reconcile_candidates, &live_keys, &collected);
+        // The gauge is seeded from the reconciled rows below.
+        let reconciled = store.reconcile_orphaned_active_scoped(
+            &reconcile_candidates,
+            &live_keys,
+            &collected,
+            &|_| (),
+        );
         if reconciled > 0 {
             tracing::info!(
                 reconciled,
@@ -3376,6 +3387,8 @@ impl ServerImpl {
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             after_orphan_scan_for_test: AfterOrphanScan::default(),
+            #[cfg(test)]
+            sweep_uses_read_model_for_test: orphan_sweep::SweepProbe::default(),
             #[cfg(test)]
             fail_reconcile_barrier_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -5511,7 +5524,9 @@ fn restore_then_publish(
     restored
 }
 
-fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) {
+/// Returns what this call moved the gauge by, which saturation makes smaller
+/// than `delta`. Two loads around the call would count other writers too.
+fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) -> i64 {
     let mut cur = gauge.load(Ordering::Relaxed);
     loop {
         let next = if delta >= 0 {
@@ -5520,7 +5535,10 @@ fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) {
             cur.saturating_sub(delta.unsigned_abs() as usize)
         };
         match gauge.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return,
+            Ok(_) => {
+                let moved = i64::try_from(next.abs_diff(cur)).unwrap_or(i64::MAX);
+                return if delta >= 0 { moved } else { -moved };
+            }
             Err(observed) => cur = observed,
         }
     }
@@ -25369,110 +25387,6 @@ impl ServerImpl {
         (live, resident, collected)
     }
 
-    async fn reconcile_orphans_once(&self) -> usize {
-        if !orphan_sweep_admitted(
-            self.orphan_sweep_authoritative.load(Ordering::Relaxed),
-            self.gc_recovery_incomplete.load(Ordering::Relaxed),
-            self.processing.load(Ordering::Relaxed),
-        ) {
-            return 0;
-        }
-        // #3723: heal partitions whose deferred repair was waiting on snapshot
-        // recovery before they are judged by the sweep.
-        self.repair_pending_partitions().await;
-        // #2634: snapshot the remote indexes' candidates BEFORE collecting the
-        // live set, so a key created after this point is never retired.
-        let remote_indexes: Vec<RemoteInflight> = self
-            .remote_inflight_indexes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        // They also mark the index's adoptions so far (#5179): a snapshot adopted
-        // after this point can make a key live again, and bars the retirement.
-        let remote_candidates: Vec<remote_sink::RetireCandidates> =
-            remote_indexes.iter().map(|(i, _)| i.candidates()).collect();
-        // Resident keys only matter to a remote index: skip collecting them
-        // (a full B-tree per sweep, on each engine actor) in sqlite/tee mode.
-        let want_resident = !remote_indexes.is_empty();
-        // #3723: a partition with no handle this sweep contributes NOTHING to
-        // `live`, so its running instances would look orphaned; candidates are
-        // scoped to the collected partitions below (fail closed per partition).
-        let (mut live, mut resident, mut collected) =
-            self.collect_hosted_live_sets(want_resident).await;
-        // #4311: page the SQLite Active rows and keep only those this first
-        // live set does not hold, never the whole active backlog.
-        let mut sqlite_candidates = self
-            .store
-            .orphan_suspects(&|k| is_orphan_suspect(k, &live, &collected));
-        #[cfg(test)]
-        {
-            let hook = self
-                .after_orphan_scan_for_test
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if let Some(hook) = hook {
-                hook.await;
-            }
-        }
-        // #3106: a suspect may be a row a concurrent snapshot adoption inserted
-        // after that live set (a new running instance), so suspects are judged
-        // only by a live set captured AFTER them. No suspect, no second capture.
-        if !sqlite_candidates.is_empty() {
-            (live, resident, collected) = self.collect_hosted_live_sets(want_resident).await;
-        }
-        // #3448: skip shards with held projection work (a hard pause): a row
-        // whose terminal event the gate still holds is not an orphan.
-        self.store.exclude_held_suffix(&mut collected);
-        sqlite_candidates.retain(|k| orphan_candidate_in_collected(k, &collected));
-        // Read each exporter queue AFTER `resident`: an empty queue then proves
-        // every terminal enqueued before (incl. ones whose shell a snapshot
-        // adoption evicted) has been applied to the index.
-        let remote_retired = remote_indexes.iter().zip(remote_candidates.iter()).fold(
-            0usize,
-            |acc, ((index, queued), candidates)| {
-                let drained = exporter_queue_drained(queued.as_deref());
-                acc.saturating_add(index.retire_absent(
-                    candidates,
-                    &live,
-                    &resident,
-                    drained,
-                    &|k| orphan_candidate_in_collected(k, &collected),
-                ))
-            },
-        );
-        if remote_retired > 0 {
-            inflight_saturating_add_signed(
-                &self.inflight,
-                -(i64::try_from(remote_retired).unwrap_or(i64::MAX)),
-            );
-            tracing::info!(
-                remote_retired,
-                live = live.len(),
-                "remote in-flight reconcile: retired keys the engine no longer holds \
-                 (terminal never exported, e.g. dropped by an adopted snapshot)"
-            );
-        }
-        let (promoted_reconciled, static_reconciled) =
-            self.reconcile_orphans_split(sqlite_candidates, &live, &collected);
-        let reconciled = promoted_reconciled.saturating_add(static_reconciled);
-        if reconciled > 0 {
-            let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
-            inflight_saturating_add_signed(
-                &self.inflight,
-                // Promoted retirements already went through their gauge
-                // fences in `reconcile_orphans_split` (#3732 review).
-                reconcile_inflight_delta(adjusts, static_reconciled),
-            );
-            tracing::info!(
-                reconciled,
-                live = live.len(),
-                "read-model reconcile: retired orphaned Active rows (runtime sweep)"
-            );
-        }
-        reconciled
-    }
-
     /// Stores the latest best-effort lease digest received from `partition`'s
     /// leader (soft state; never journaled). Consulted on leadership takeover by
     /// [`Self::run_lease_digest`]. A no-op-cost overwrite: only the most recent
@@ -33895,6 +33809,7 @@ async fn metrics_body(server: &ServerImpl) -> String {
     // nodes (and over time) exposes it.
     let progress = raft_progress_rows(server).await;
     body.push_str(&render_raft_progress(&progress));
+    body.push_str(&crate::raft::append_timeouts_prometheus_text());
 
     // Observer replication lag (ADR 0072, #3591), from the leader's openraft
     // replication metrics.

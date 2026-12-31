@@ -9038,6 +9038,9 @@ pub struct ReadStore {
     /// nothing outside the projection deletes history. Changed only under
     /// [`Self::copy_barrier`]; read under the write lock or the prune gate.
     pub(crate) history_hold: std::sync::atomic::AtomicU64,
+    /// See [`Self::engine_state_projections`]. Changed only under the write
+    /// lock.
+    engine_state_projections: std::sync::atomic::AtomicU64,
     /// Engine deletions whose reconcile boot catch-up deferred (#3448): the
     /// boot tail was handed to the exporting-phase gate, so the suffix the
     /// engine state reflects has not replayed yet. Applied by
@@ -9346,6 +9349,7 @@ impl ReadStore {
             write_lock: HeldMutex::new("write lock", ()),
             prune_gate: std::sync::RwLock::new(()),
             history_hold: std::sync::atomic::AtomicU64::new(0),
+            engine_state_projections: std::sync::atomic::AtomicU64::new(0),
             deferred_deletions: Mutex::new(None),
             coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
@@ -11987,6 +11991,8 @@ impl ReadStore {
         // #3491: the pure provenance derivation runs before the lock.
         let prov = MigrationProvenance::derive(state);
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.engine_state_projections
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         project_engine_state(&tx, state, now_ms())?;
@@ -12043,6 +12049,8 @@ impl ReadStore {
         // lock, once, instead of per pass under it.
         let prov = MigrationProvenance::derive(state);
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.engine_state_projections
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let active = instance_state_code(ProcessInstanceState::Active);
         let count_active = |c: &Connection| {
@@ -12668,6 +12676,24 @@ impl ReadStore {
             .collect()
     }
 
+    /// Holds the shared connection, as a long projection does.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hold_connection(&self) -> HeldGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Holds the write lock, as a long projection does.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hold_write_lock(&self) -> HeldGuard<'_, ()> {
+        self.write_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How many callers wait for either of these locks right now.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn lock_waiters(&self) -> usize {
+        self.conn.waiting() + self.write_lock.waiting()
+    }
+
     /// Keys of the `Active` rows `suspect` accepts, read in keyset pages of
     /// [`ACTIVE_KEY_PAGE`] so the scan never holds the whole active backlog
     /// nor the store lock across it (#4311). The orphan sweep passes "absent
@@ -12762,15 +12788,52 @@ impl ReadStore {
         live: &std::collections::BTreeSet<Key>,
         scope: Option<&std::collections::BTreeSet<u64>>,
     ) -> usize {
+        self.reconcile_orphaned_active_if(candidates, live, scope, || Some(()))
+            .map_or(0, |(reconciled, ())| reconciled)
+    }
+
+    /// How often a whole engine state was projected over this shard's rows (a
+    /// seed, or the reconcile with an adopted snapshot). A live set collected
+    /// before such a projection says nothing about the rows after it.
+    pub fn engine_state_projections(&self) -> u64 {
+        self.engine_state_projections
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// [`Self::reconcile_orphaned_active_scoped`], unless `admit` refuses.
+    /// `admit` is asked once this shard's locks are held, so what it checks
+    /// cannot have changed during the wait for them, which may take minutes
+    /// (#4988 review). What it returns lives through the commit and is handed
+    /// back with the count; `None` means nothing was changed.
+    pub fn reconcile_orphaned_active_if<G>(
+        &self,
+        candidates: &[Key],
+        live: &std::collections::BTreeSet<Key>,
+        scope: Option<&std::collections::BTreeSet<u64>>,
+        admit: impl FnOnce() -> Option<G>,
+    ) -> Option<(usize, G)> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let admitted = admit()?;
+        let reconciled = self.retire_orphans_on(&mut conn, candidates, live, scope);
+        Some((reconciled, admitted))
+    }
+
+    /// The body of [`Self::reconcile_orphaned_active_if`], under its locks
+    /// (write lock, then `conn`, #2921 review: never write on the main
+    /// connection outside the shared write gate).
+    fn retire_orphans_on(
+        &self,
+        conn: &mut Connection,
+        candidates: &[Key],
+        live: &std::collections::BTreeSet<Key>,
+        scope: Option<&std::collections::BTreeSet<u64>>,
+    ) -> usize {
         let orphans: Vec<i64> = candidates
             .iter()
             .filter(|k| !live.contains(k))
             .map(|k| *k as i64)
             .collect();
-        // Lock order write lock → `conn` (#2921 review): never write on the
-        // main connection outside the shared write gate.
-        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = match conn.transaction() {
             Ok(t) => t,
             Err(_) => return 0,
@@ -12809,7 +12872,7 @@ impl ReadStore {
             return 0;
         }
         // #2836: republish the scrape snapshot after retiring orphans.
-        self.count_active_on(&conn);
+        self.count_active_on(conn);
         reconciled
     }
 
