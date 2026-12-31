@@ -124,8 +124,41 @@ impl ServerImpl {
         body: &Option<models::AuditLogSearchQueryRequest>,
     ) -> Result<apis::audit_log::SearchAuditLogsResponse, ()> {
         use apis::audit_log::SearchAuditLogsResponse as Resp;
+        // #4136: the scope is part of the filter, so every read path below
+        // counts and pages only visible rows.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::AuditLog)
+            .await;
+        let mut scoped = body.clone();
+        if !visible.is_all() {
+            let f = scoped
+                .get_or_insert_with(models::AuditLogSearchQueryRequest::new)
+                .filter
+                .get_or_insert_with(models::AuditLogFilter::new);
+            crate::read_authz::restrict_category_filter(&mut f.category, &visible);
+            // A scope admitting no category reads no row, so hidden entries
+            // never exhaust the scan bound.
+            if crate::read_authz::category_filter_admits_nothing(&f.category) {
+                return Ok(Resp::Status200_TheAuditLogsSearchResult(page_or_400!(
+                    nanobpmn_search::audit_log::search_audit_logs(&[], scoped.as_ref()),
+                    Resp
+                )));
+            }
+        }
+        let body = &scoped;
         let started = std::time::Instant::now();
-        match audit_logs_layer::search(&self.read_source(), body.as_ref()) {
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        let served = if audit_logs_layer::merges_categories(filter) {
+            let server = self.clone();
+            let body = body.clone();
+            super::scan_blocking(move || {
+                audit_logs_layer::search(&server.read_source(), body.as_ref())
+            })
+            .await?
+        } else {
+            audit_logs_layer::search(&self.read_source(), body.as_ref())
+        };
+        match served {
             Ok(Some((result, stats))) => {
                 super::observe_query("searchAuditLogs", &stats, started.elapsed());
                 Ok(Resp::Status200_TheAuditLogsSearchResult(result))
@@ -194,6 +227,57 @@ impl ServerImpl {
                 format!("User task key '{raw}' is not a valid key."),
             )));
         };
+        if let Some(p) = self.user_task_audit_refusal(raw).await? {
+            return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+        }
+        #[cfg(test)]
+        super::agent_wait::interleave::reach(
+            super::agent_wait::interleave::Point::UserTaskAuditAuthorized,
+        );
+        let response = self.read_user_task_audit_logs(key, body)?;
+        // #4136 review: authorize again after the read. The task may have been
+        // reassigned since the first check; every entry read above existed
+        // before this one, so the caller gets only entries recorded while (or
+        // before) they could read the task.
+        if let Some(p) = self.user_task_audit_refusal(raw).await? {
+            return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+        }
+        Ok(response)
+    }
+
+    /// Why the caller may not read the audit entries of user task
+    /// `user_task_key`, or `None`. The entries follow the task get (#4136).
+    /// The spec declares no 403 for them, so `engine_forbidden::guard` sets
+    /// the status.
+    async fn user_task_audit_refusal(
+        &self,
+        user_task_key: &str,
+    ) -> Result<Option<models::ProblemDetail>, ()> {
+        use apis::user_task::GetUserTaskResponse as Task;
+        if self.user_task_read_scope().await.is_all() {
+            return Ok(None);
+        }
+        // Boxed: the get is a large future to hold inline here.
+        let task = Box::pin(self.get_user_task_impl(&models::GetUserTaskPathParams {
+            user_task_key: user_task_key.to_string(),
+        }))
+        .await?;
+        Ok(match task {
+            Task::Status200_TheUserTaskIsSuccessfullyReturned(_) => None,
+            Task::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) => Some(p),
+            // Refused, or unknown (fail closed).
+            _ => Some(crate::read_authz::user_task_forbidden()),
+        })
+    }
+
+    /// The unauthorized read of
+    /// [`Self::search_user_task_audit_logs_impl`], its only caller.
+    fn read_user_task_audit_logs(
+        &self,
+        key: Key,
+        body: &Option<models::UserTaskAuditLogSearchQueryRequest>,
+    ) -> Result<apis::user_task::SearchUserTaskAuditLogsResponse, ()> {
+        use apis::user_task::SearchUserTaskAuditLogsResponse as Resp;
         let started = std::time::Instant::now();
         match audit_logs_layer::search_user_task(&self.read_source(), key, body.as_ref()) {
             Ok(Some((result, stats))) => {
@@ -371,6 +455,20 @@ impl ServerImpl {
             }
         };
 
+        // #4136: the history of an agent of a process the caller cannot read
+        // (or of an unknown agent: fail closed) is `403`.
+        let family = crate::read_authz::ReadFamily::ProcessInstance;
+        let visible = self.read_scope(family).await;
+        if !visible.is_all()
+            && !self
+                .store
+                .try_agent_instance(key)
+                .map_err(|_| ())?
+                .is_some_and(|a| visible.admits(&a.process_definition_id))
+        {
+            return Ok(Resp::Status403_Forbidden(family.forbidden()));
+        }
+
         let result = match nanobpmn_search::agent::search_agent_instance_history(
             key,
             body.as_ref(),
@@ -547,10 +645,15 @@ impl ServerImpl {
     ) -> Result<apis::batch_operation::SearchBatchOperationsResponse, ()> {
         use apis::batch_operation::SearchBatchOperationsResponse as Resp;
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        // #4136: only batch operations the caller may read.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::BatchOperation)
+            .await;
         let mut matched: Vec<BatchOperationRecord> = self
             .batch_operations
             .all()
             .into_iter()
+            .filter(|rec| visible.admits(&rec.key.to_string()))
             .filter(|rec| match filter {
                 None => true,
                 Some(f) => {
@@ -618,6 +721,10 @@ impl ServerImpl {
         use apis::batch_operation::SearchBatchOperationItemsResponse as Resp;
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
 
+        // #4136: only items of batch operations the caller may read.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::BatchOperation)
+            .await;
         // Flatten every item across all batch operations, carrying each item's
         // owning batch key + operation type for the response projection.
         let mut matched: Vec<(
@@ -628,6 +735,7 @@ impl ServerImpl {
             .batch_operations
             .all()
             .into_iter()
+            .filter(|rec| visible.admits(&rec.key.to_string()))
             .flat_map(|rec| {
                 rec.items
                     .into_iter()
@@ -2569,14 +2677,14 @@ pub(crate) mod resources_layer {
 /// layer (#4138): the same shape as [`incidents_layer`] over the declared
 /// [`AUDIT_LOGS`](nanobpmn_read_model::query::resources::remaining::AUDIT_LOGS)
 /// fields. Pushed: plain or `$eq` equality on `auditLogKey` and
-/// `processInstanceKey`, a plain `userTaskKey` (and the user-task route's
+/// `processInstanceKey`, `$eq` / `$in` on `category`, a plain `userTaskKey` (and the user-task route's
 /// path key), sorted by key or `timestamp`. Everything else (the other
 /// filters, other operators and sorts, offset or backward paging) yields
 /// `None` and the in-memory pipeline answers it.
 pub(crate) mod audit_logs_layer {
     use nanobpmn_read_model::AuditLogRow;
     use nanobpmn_read_model::query::resources::remaining::AUDIT_LOGS;
-    use nanobpmn_read_model::query::{Predicate, QueryStats, Sort, Value};
+    use nanobpmn_read_model::query::{Op, Predicate, QueryStats, Sort, Value};
     use nanobpmn_search::audit_log::{
         audit_log_result, match_audit_log_filter, match_user_task_audit_log_filter,
     };
@@ -2606,6 +2714,45 @@ pub(crate) mod audit_logs_layer {
             }
             canonical_key(&dollar_eq.as_ref()?.0)?
         }};
+    }
+
+    /// The category filter as one predicate: `$eq`, `$in` or both (a
+    /// restricted caller's scope is an `$in` of its granted categories,
+    /// #4136); any other operator defers. One category is an equality, which
+    /// the category indexes serve in page order.
+    fn category_predicate(c: &models::CategoryFilterProperty) -> Option<Predicate> {
+        let mut names: Vec<String> = match c {
+            models::CategoryFilterProperty::AuditLogCategoryEnum(c) => vec![c.to_string()],
+            models::CategoryFilterProperty::AdvancedCategoryFilter(a) => {
+                let models::AdvancedCategoryFilter {
+                    dollar_eq,
+                    dollar_neq,
+                    dollar_exists,
+                    dollar_in,
+                    dollar_like,
+                } = a;
+                if dollar_neq.is_some() || dollar_exists.is_some() || dollar_like.is_some() {
+                    return None;
+                }
+                match (dollar_eq, dollar_in) {
+                    (None, None) => return None,
+                    (Some(eq), None) => vec![eq.to_string()],
+                    (eq, Some(in_)) => in_
+                        .iter()
+                        .filter(|c| eq.as_ref().is_none_or(|eq| eq == *c))
+                        .map(ToString::to_string)
+                        .collect(),
+                }
+            }
+        };
+        names.sort_unstable();
+        names.dedup();
+        let op = if names.len() == 1 { Op::Eq } else { Op::In };
+        Some(Predicate::new(
+            "category",
+            op,
+            names.into_iter().map(Value::Text).collect(),
+        ))
     }
 
     /// The `searchAuditLogs` filter as layer predicates, or `None` when some
@@ -2655,7 +2802,6 @@ pub(crate) mod audit_logs_layer {
             || agent_element_id.is_some()
             || entity_key.is_some()
             || entity_type.is_some()
-            || category.is_some()
             || deployment_key.is_some()
             || form_key.is_some()
             || resource_key.is_some()
@@ -2681,6 +2827,9 @@ pub(crate) mod audit_logs_layer {
             // Every Nano entry belongs to the default tenant.
             Some(models::StringFilterProperty::String(t)) if t == "<default>" => {}
             Some(_) => return None,
+        }
+        if let Some(c) = category {
+            preds.push(category_predicate(c)?);
         }
         match audit_log_key {
             None => {}
@@ -2730,11 +2879,35 @@ pub(crate) mod audit_logs_layer {
                 user_task_key: f.user_task_key.clone(),
                 ..models::AuditLogFilter::new()
             },
+            models::AuditLogFilter {
+                category: f.category.clone().map(category_pushdown),
+                ..models::AuditLogFilter::new()
+            },
         ]
         .iter()
         .filter_map(predicates)
         .flatten()
         .collect()
+    }
+
+    /// The SQL-expressible part of a category filter: `$neq`, `$exists` and
+    /// `$like` are dropped so its `$eq`/`$in` (a restricted caller's granted
+    /// categories, #4136) still reach SQL. The pushdown is a superset; the
+    /// matcher still applies every requested operator.
+    fn category_pushdown(c: models::CategoryFilterProperty) -> models::CategoryFilterProperty {
+        match c {
+            models::CategoryFilterProperty::AdvancedCategoryFilter(a) => {
+                models::CategoryFilterProperty::AdvancedCategoryFilter(
+                    models::AdvancedCategoryFilter {
+                        dollar_neq: None,
+                        dollar_exists: None,
+                        dollar_like: None,
+                        ..a
+                    },
+                )
+            }
+            other => other,
+        }
     }
 
     /// The global `auditLogKey` `f` pins (a bare value, or `$eq` with any siblings): the
@@ -2744,6 +2917,16 @@ pub(crate) mod audit_logs_layer {
     /// Whether [`fallback_rows`] reads by an exact key rather than scanning.
     pub(crate) fn fallback_is_selective(filter: Option<&models::AuditLogFilter>) -> bool {
         filter.and_then(exact_key).is_some()
+    }
+
+    /// Whether [`search`] may have to sort the matches of several categories
+    /// (no index yields them in page order): it then runs under scan
+    /// admission, like a fallback (#4136).
+    pub(crate) fn merges_categories(filter: Option<&models::AuditLogFilter>) -> bool {
+        filter
+            .and_then(|f| f.category.as_ref())
+            .and_then(category_predicate)
+            .is_some_and(|p| p.values.len() > 1)
     }
 
     fn exact_key(f: &models::AuditLogFilter) -> Option<u64> {
@@ -4856,7 +5039,7 @@ mod audit_logs_layer_tests {
                 c.execute(
                     "INSERT INTO audit_logs (key, operation_type, entity_type, category, \
                      result, actor_type, tenant_id, timestamp_ms, process_instance_key, \
-                     user_task_key) VALUES (?1, 'COMPLETE', 'USER_TASK', 'USER_TASKS', \
+                     user_task_key) VALUES (?1, 'COMPLETE', 'USER_TASK', ?6, \
                      ?2, 'USER', '<default>', ?3, ?4, ?5)",
                     nanobpmn_read_model::query::rusqlite::params![
                         key as i64,
@@ -4868,6 +5051,11 @@ mod audit_logs_layer_tests {
                         1_000 + (k % 5) as i64,
                         instance,
                         task,
+                        if k.is_multiple_of(4) {
+                            "ADMIN"
+                        } else {
+                            "USER_TASKS"
+                        },
                     ],
                 )?;
                 Ok(())
@@ -4958,6 +5146,10 @@ mod audit_logs_layer_tests {
             json!({ "tenantId": "<default>" }),
             json!({ "processInstanceKey": "100", "userTaskKey": "202" }),
             json!({ "auditLogKey": "4", "processInstanceKey": "101" }),
+            json!({ "category": "ADMIN" }),
+            json!({ "category": { "$in": ["ADMIN", "USER_TASKS"] } }),
+            json!({ "category": { "$eq": "ADMIN", "$in": ["USER_TASKS"] } }),
+            json!({ "category": { "$in": ["USER_TASKS"] }, "processInstanceKey": "101" }),
         ]
     }
 
@@ -5074,6 +5266,20 @@ mod audit_logs_layer_tests {
         )
         .unwrap();
         assert_eq!(audit_logs_layer::pushdown(&f).len(), 1);
+        // A residual category operator beside `$in` keeps the `$in` in SQL
+        // (#4136): a restricted caller's granted categories stay pushed.
+        for residual in [
+            json!({ "$neq": "ADMIN" }),
+            json!({ "$exists": true }),
+            json!({ "$like": "USER*" }),
+        ] {
+            let mut cat = json!({ "$in": ["USER_TASKS"] });
+            cat.as_object_mut()
+                .unwrap()
+                .extend(residual.as_object().unwrap().clone());
+            let f = serde_json::from_value(json!({ "category": cat })).unwrap();
+            assert_eq!(audit_logs_layer::pushdown(&f).len(), 1, "{residual}");
+        }
     }
 
     /// An exact `auditLogKey` beside an unpushed sibling is read by key, so

@@ -40,8 +40,10 @@ const OWNED_POLL: Duration = Duration::from_millis(5);
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Runs in [`ServerImpl::voter_read_is_current`] after the wait.
-    pub(crate) static VOTER_READ_BEFORE_RECHECK: Arc<dyn Fn(&ServerImpl) + Send + Sync>;
+    /// Runs in [`ServerImpl::voter_read_is_current`] after the wait, with the
+    /// partition being proven. The proofs of one read run concurrently, so a
+    /// hook that changes another partition races that partition's fence.
+    pub(crate) static VOTER_READ_BEFORE_RECHECK: Arc<dyn Fn(&ServerImpl, u64) + Send + Sync>;
 }
 
 #[cfg(test)]
@@ -978,7 +980,7 @@ impl ServerImpl {
             tokio::task::spawn_blocking(move || shard.wait_covers(applied, timeout)).await;
         #[cfg(test)]
         if let Ok(replace) = VOTER_READ_BEFORE_RECHECK.try_with(Clone::clone) {
-            replace(self);
+            replace(self, p);
         }
         match covered {
             Ok(true) if !self.is_fenced_member(&member, p, lineage) => Err(format!(

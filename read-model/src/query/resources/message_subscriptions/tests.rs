@@ -159,7 +159,7 @@ fn layer_matches_the_in_memory_reference_for_every_operator_field_and_sort() {
 fn candidate_readers_return_exactly_the_matching_rows_in_key_order() {
     with_seeded(|c| {
         for p in predicates(&MESSAGE_SUBSCRIPTIONS) {
-            let got: Vec<i64> = open_subscriptions(c, vec![p.clone()], 1000)?
+            let got: Vec<i64> = open_subscription_rows(c, vec![p.clone()], 1000)?
                 .iter()
                 .map(|r| r.subscription_key as i64)
                 .collect();
@@ -258,7 +258,7 @@ fn every_declared_filter_is_served_by_an_index_never_a_table_scan() {
 fn a_filter_wider_than_the_budget_fails_closed() {
     with_seeded(|c| {
         assert!(matches!(
-            open_subscriptions(c, vec![], 10),
+            open_subscription_rows(c, vec![], 10),
             Err(ReadModelError::RowBudgetExceeded { budget: 10 })
         ));
         assert!(matches!(
@@ -267,7 +267,7 @@ fn a_filter_wider_than_the_budget_fails_closed() {
         ));
         // One match over the budget fails closed ...
         assert!(matches!(
-            open_subscriptions(c, vec![], N as usize - 1),
+            open_subscription_rows(c, vec![], N as usize - 1),
             Err(ReadModelError::RowBudgetExceeded { .. })
         ));
         assert!(matches!(
@@ -275,7 +275,10 @@ fn a_filter_wider_than_the_budget_fails_closed() {
             Err(ReadModelError::RowBudgetExceeded { .. })
         ));
         // ... while exactly `budget` matches fit.
-        assert_eq!(open_subscriptions(c, vec![], N as usize)?.len(), N as usize);
+        assert_eq!(
+            open_subscription_rows(c, vec![], N as usize)?.len(),
+            N as usize
+        );
         assert_eq!(
             correlations(c, vec![], N as usize, false)?.len(),
             N as usize
@@ -355,7 +358,7 @@ fn high_partition_keys_are_matched_by_their_stored_bits() {
              VALUES (?1, ?1, ?1, 'e', 'm', 'c', 0)",
             [high as i64],
         )?;
-        let got = open_subscriptions(
+        let got = open_subscription_rows(
             c,
             vec![Predicate::new(
                 "messageSubscriptionKey",
@@ -454,7 +457,7 @@ fn filter_lists_over_the_parameter_bound_in_combination_are_rejected() {
     );
     with_seeded(|c| {
         assert!(matches!(
-            open_subscriptions(c, preds, 10),
+            open_subscription_rows(c, preds, 10),
             Err(ReadModelError::InvalidValue { reason, .. }) if reason == TOO_MANY_VALUES
         ));
         // Exactly at the bound still reads.
@@ -463,7 +466,7 @@ fn filter_lists_over_the_parameter_bound_in_combination_are_rejected() {
             Op::In,
             ints(MAX_CANDIDATE_PARAMS - 1),
         )];
-        assert!(open_subscriptions(c, at, 10_000).is_ok());
+        assert!(open_subscription_rows(c, at, 10_000).is_ok());
         Ok(())
     });
 }
@@ -609,6 +612,39 @@ fn start_subscriptions_push_the_message_name_and_honour_the_budget() {
                 !plan_scans(&plan, "message_start_subscriptions"),
                 "message-name read must be keyed: {plan:?}"
             );
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// #4136 review: a restricted read pushes the visible process ids into the
+/// SQL, so hidden start subscriptions are never loaded and never charged
+/// against the budget (p0 has 3 subscriptions, p1 has 2: a budget of 2 holds
+/// every visible p1 row even though the table holds 5).
+#[test]
+fn start_subscriptions_charge_only_visible_rows() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_start_subscriptions(c)?;
+            let p1 = ["p1".to_string()];
+            let got = message_start_subscriptions_visible(c, None, 2, Some(&p1))?;
+            assert_eq!(got.len(), 2);
+            assert!(got.iter().all(|r| r.process_id == "p1"));
+            assert!(message_start_subscriptions_visible(c, None, 0, Some(&[]))?.is_empty());
+            let p0 = ["p0".to_string()];
+            assert!(matches!(
+                message_start_subscriptions_visible(c, None, 2, Some(&p0)),
+                Err(ReadModelError::RowBudgetExceeded { budget: 2 })
+            ));
+            let names = vec!["start0".to_string(), "start1".into(), "start3".into()];
+            let mut named: Vec<String> =
+                message_start_subscriptions_visible(c, Some(&names), 2, Some(&p1))?
+                    .into_iter()
+                    .map(|r| r.message_name)
+                    .collect();
+            named.sort();
+            assert_eq!(named, ["start1", "start3"]);
             Ok(())
         })
         .unwrap();
@@ -1069,7 +1105,7 @@ fn assert_name_key_search_uses_composite(c: &Connection) -> Result<(), ReadModel
             Predicate::new("correlationKey", Op::Eq, vec![Value::Text("k7".into())]),
         ]
     };
-    assert_eq!(open_subscriptions(c, name_key(), 10)?.len(), 1);
+    assert_eq!(open_subscription_rows(c, name_key(), 10)?.len(), 1);
     assert_eq!(correlations(c, name_key(), 10, false)?.len(), 1);
     Ok(())
 }
@@ -1395,4 +1431,301 @@ fn open_ordered_halves_follow_an_index_without_sorting() {
             Ok(())
         })
         .unwrap();
+}
+
+/// R9309 (#4136): the visibility restriction resolves each correlation's
+/// process id in the same SQL read (definition snapshot first, then the
+/// owning instance), before tie grouping and the budget: a hidden tie group
+/// larger than the group budget is never read, rows without a projected
+/// instance are hidden, and the unrestricted read still fails on it.
+#[test]
+fn visibility_is_resolved_in_sql_before_the_group_budget() {
+    with_seeded(|c| {
+        c.execute_batch(
+            "INSERT INTO process_definitions (key, process_id, version) VALUES \
+               (70, 'vis', 1), (71, 'hid', 1);
+             INSERT INTO process_instances (key, process_id, process_definition_id, \
+               process_definition_key, version, state, start_date_ms, has_incident, tags) \
+             VALUES (10, 'vis', 'vis', '70', 1, 0, 0, 0, ''), \
+                    (11, 'hid', 'hid', '71', 1, 0, 0, 0, '');",
+        )?;
+        // A hidden tie group (instance 11) far over the group budget.
+        for i in 0..50i64 {
+            c.execute(
+                "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                 instance_key, element_instance_key, element_id, message_name, correlation_key, \
+                 correlation_time_ms, partition_id) VALUES (?1, ?1, 11, 1, 'e', 'm', 'k', 0, 1)",
+                [9000 + i],
+            )?;
+        }
+        // One of instance 11's correlations consumed under the visible
+        // definition (#2045 snapshot): it is visible.
+        c.execute(
+            "INSERT INTO message_correlation_definitions VALUES (9000, 9000, 11, '70')",
+            [],
+        )?;
+        let visible = vec!["vis".to_owned()];
+        let expect: Vec<(u64, u64)> = {
+            let mut v: Vec<(u64, u64)> = correlations(c, vec![], 10_000, false)?
+                .into_iter()
+                .filter(|r| r.instance_key == 10 || r.message_key == 9000)
+                .map(|r| (r.message_key, r.subscription_key))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        let keys = |rows: Vec<CorrelatedMessageSubscriptionRow>| {
+            let mut v: Vec<(u64, u64)> = rows
+                .into_iter()
+                .map(|r| (r.message_key, r.subscription_key))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(
+            keys(correlations_visible(c, vec![], 20, false, Some(&visible))?),
+            expect
+        );
+        assert!(matches!(
+            correlations(c, vec![], 20, false),
+            Err(ReadModelError::RowBudgetExceeded { .. })
+        ));
+        for order in [CorrelationOrder::InstanceKey, CorrelationOrder::MessageKey] {
+            let read = correlations_in_order_visible(
+                c,
+                &[],
+                (order, false, false),
+                None,
+                (1000, 20),
+                Some(&visible),
+                &mut Allowance::for_rows(100_000),
+            )?;
+            assert_eq!(keys(read), expect, "{order:?}");
+        }
+        assert!(matches!(
+            correlations_in_order(
+                c,
+                &[],
+                CorrelationOrder::InstanceKey,
+                false,
+                false,
+                None,
+                (15, 20),
+                &mut Allowance::for_rows(100_000),
+            ),
+            Err(ReadModelError::RowBudgetExceeded { .. })
+        ));
+        // No visible process: nothing is read.
+        assert!(correlations_visible(c, vec![], 20, false, Some(&[]))?.is_empty());
+        Ok(())
+    });
+}
+
+/// R9316 (#4136): a correlation whose instance (and consumption-time
+/// snapshot's instance) is not projected on this shard, as when the message
+/// and the instance are on different partitions, is hidden from a caller
+/// limited to certain processes and is not counted, but is visible to a
+/// caller who may read every process.
+#[test]
+fn cross_shard_correlation_is_hidden_from_a_limited_caller_only() {
+    with_seeded(|c| {
+        c.execute_batch(
+            "INSERT INTO process_definitions (key, process_id, version) VALUES (70, 'vis', 1);
+             INSERT INTO process_instances (key, process_id, process_definition_id, \
+               process_definition_key, version, state, start_date_ms, has_incident, tags) \
+             VALUES (10, 'vis', 'vis', '70', 1, 0, 0, 0, '');
+             INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+               instance_key, element_instance_key, element_id, message_name, correlation_key, \
+               correlation_time_ms, partition_id) VALUES \
+               (8000, 8000, 10, 1, 'e', 'm', 'k', 0, 1);",
+        )?;
+        let visible = vec!["vis".to_owned()];
+        let all_before = correlations(c, vec![], 10_000, false)?.len();
+        let limited_before = correlations_visible(c, vec![], 10_000, false, Some(&visible))?.len();
+        // The cross-shard row: its instance 999 is projected on another shard.
+        c.execute_batch(
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+               instance_key, element_instance_key, element_id, message_name, correlation_key, \
+               correlation_time_ms, partition_id) VALUES (8001, 8001, 999, 1, 'e', 'm', 'k', 0, 1);
+             INSERT INTO message_correlation_definitions VALUES (8001, 8001, 999, '70');",
+        )?;
+        let has = |rows: &[CorrelatedMessageSubscriptionRow], k: u64| {
+            rows.iter().any(|r| r.message_key == k)
+        };
+        let all = correlations(c, vec![], 10_000, false)?;
+        assert!(has(&all, 8000) && has(&all, 8001));
+        assert_eq!(all.len(), all_before + 1);
+        let limited = correlations_visible(c, vec![], 10_000, false, Some(&visible))?;
+        assert!(has(&limited, 8000));
+        assert!(!has(&limited, 8001));
+        assert_eq!(limited.len(), limited_before);
+        Ok(())
+    });
+}
+
+/// #4136: the consumption-time snapshot stores the definition key as unsigned
+/// text, `process_definitions.key` as its signed bit pattern. A key at or
+/// above 2^63 must still join, so a correlation consumed under `pa` before the
+/// instance migrated to `pb` stays visible to a `pa`-only reader. A plain
+/// `CAST(.. AS INTEGER)` saturates to `i64::MAX` and hides it.
+#[test]
+fn high_bit_snapshot_definition_key_is_attributed() {
+    for def_key in [
+        (5000u64 << 51) | 3,
+        1u64 << 63,
+        u64::MAX,
+        9_999_999_999_999_999_999,
+    ] {
+        with_seeded(|c| {
+            c.execute(
+                "INSERT INTO process_definitions (key, process_id, version) VALUES (?1, 'pa', 1)",
+                [def_key as i64],
+            )?;
+            c.execute_batch(
+                "INSERT INTO process_definitions (key, process_id, version) VALUES (71, 'pb', 1);
+                 INSERT INTO process_instances (key, process_id, process_definition_id, \
+                   process_definition_key, version, state, start_date_ms, has_incident, tags) \
+                 VALUES (11, 'pb', 'pb', '71', 1, 0, 0, 0, '');
+                 INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                   instance_key, element_instance_key, element_id, message_name, correlation_key, \
+                   correlation_time_ms, partition_id) VALUES (8100, 8100, 11, 1, 'e', 'm', 'k', 0, 1);",
+            )?;
+            c.execute(
+                "INSERT INTO message_correlation_definitions VALUES (8100, 8100, 11, ?1)",
+                [def_key.to_string()],
+            )?;
+            let pa = vec!["pa".to_owned()];
+            let pb = vec!["pb".to_owned()];
+            let rows = correlations_visible(c, vec![], 10_000, false, Some(&pa))?;
+            assert!(rows.iter().any(|r| r.message_key == 8100), "key {def_key}");
+            let rows = correlations_visible(c, vec![], 10_000, false, Some(&pb))?;
+            assert!(!rows.iter().any(|r| r.message_key == 8100), "key {def_key}");
+            Ok(())
+        });
+    }
+}
+
+/// #4136 review: a filter at the candidate read's own bound is accepted by
+/// every ordered subscription read, which binds a seek or a key batch on top
+/// of it, and selects the same rows as the same filter without its padding.
+#[test]
+fn ordered_subscription_reads_accept_every_candidate_filter() {
+    const FULL: usize = MAX_CANDIDATE_PARAMS - 1;
+    let text = |values: &[&str], n: usize| -> Vec<Value> {
+        (values.len()..n)
+            .map(|i| Value::Text(format!("absent{i}")))
+            .chain(values.iter().map(|v| Value::Text((*v).to_owned())))
+            .collect()
+    };
+    let ints = |values: &[i64], n: usize| -> Vec<Value> {
+        (values.len()..n)
+            .map(|i| Value::Int(-1 - i as i64))
+            .chain(values.iter().copied().map(Value::Int))
+            .collect()
+    };
+    let filters = |key: &str, n: usize| -> Vec<Vec<Predicate>> {
+        let names = ["msg1", "msg2"];
+        let keys = [1003, 1004, 1013, 1026];
+        let n = n.max(8);
+        vec![
+            vec![Predicate::new("messageName", Op::In, text(&names, n))],
+            vec![Predicate::new(key, Op::In, ints(&keys, n))],
+            vec![
+                Predicate::new("elementId", Op::Eq, vec![Value::Text("el1".into())]),
+                Predicate::new("messageName", Op::In, text(&names, n - 1)),
+            ],
+            vec![
+                Predicate::new(key, Op::In, ints(&keys, n / 2)),
+                Predicate::new("messageName", Op::In, text(&names, n - n / 2)),
+            ],
+        ]
+    };
+    with_seeded(|c| {
+        let from = SubscriptionPos {
+            at: Value::Int(1002),
+            subscription_key: 1002,
+        };
+        let walk = SubscriptionWalk {
+            order: SubscriptionOrder::SubscriptionKey,
+            descending: false,
+            backwards: false,
+            from: Some(&from),
+            limit: 1000,
+        };
+        let batch: Vec<u64> = (1000..1500).collect();
+        let open = |p: &[Predicate]| -> Result<Vec<u64>, ReadModelError> {
+            let read = open_subscriptions_in_order(c, p, walk, &mut Allowance::for_rows(100_000))?;
+            Ok(read.rows.iter().map(|r| r.subscription_key).collect())
+        };
+        let settled = |p: &[Predicate]| -> Result<Vec<(u64, u64)>, ReadModelError> {
+            let mut rows: Vec<_> =
+                settled_correlations_in_order(c, p, walk, &mut Allowance::for_rows(100_000))?
+                    .iter()
+                    .map(|r| (r.subscription_key, r.message_key))
+                    .collect();
+            rows.sort_unstable();
+            Ok(rows)
+        };
+        let latest = |p: &[Predicate]| -> Result<Vec<(u64, u64)>, ReadModelError> {
+            let mut rows: Vec<_> =
+                latest_settled_correlations(c, p, &batch, &mut Allowance::for_rows(100_000))?
+                    .iter()
+                    .map(|r| (r.subscription_key, r.message_key))
+                    .collect();
+            rows.sort_unstable();
+            Ok(rows)
+        };
+        let key = "messageSubscriptionKey";
+        for (wide, narrow) in filters(key, FULL).iter().zip(filters(key, 0)) {
+            let got = open(wide)?;
+            assert!(!got.is_empty(), "vacuous: {narrow:?}");
+            assert_eq!(got, open(&narrow)?, "{narrow:?}");
+        }
+        let key = "subscriptionKey";
+        for (wide, narrow) in filters(key, FULL).iter().zip(filters(key, 0)) {
+            let got = settled(wide)?;
+            assert!(!got.is_empty(), "vacuous: {narrow:?}");
+            assert_eq!(got, settled(&narrow)?, "{narrow:?}");
+            let got = latest(wide)?;
+            assert!(!got.is_empty(), "vacuous: {narrow:?}");
+            assert_eq!(got, latest(&narrow)?, "{narrow:?}");
+        }
+        // One value more than a candidate read accepts stays rejected.
+        let over = [Predicate::new("messageName", Op::In, text(&[], FULL + 1))];
+        for err in [open(&over).err(), settled(&over).err(), latest(&over).err()] {
+            assert!(
+                matches!(&err, Some(ReadModelError::InvalidValue { reason, .. }) if *reason == TOO_MANY_VALUES),
+                "{err:?}"
+            );
+        }
+        Ok(())
+    });
+}
+
+/// The folded list keeps the per-key seek of the batched latest read.
+#[test]
+fn a_folded_list_keeps_the_latest_correlation_seek() {
+    with_seeded(|c| {
+        let names = (0..MAX_CANDIDATE_PARAMS - 1)
+            .map(|i| Value::Text(format!("msg{i}")))
+            .collect();
+        let preds = [Predicate::new("messageName", Op::In, names)];
+        let where_ = bounded_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &preds, 2)?;
+        assert_eq!(where_.params.len(), 1, "one parameter for the whole list");
+        let mut clauses = where_.clauses;
+        clauses.push(INSTANCE_SCOPED.to_owned());
+        clauses.push("subscription_key = wanted.subscription_key".to_owned());
+        let mut params = vec![Value::Int(1000), Value::Int(1001)];
+        params.extend(where_.params);
+        let sql = latest_settled_sql(HIST, true, 2, &clauses, &[]);
+        let plan = crate::query::explain(c, &sql, &params)?;
+        assert!(
+            crate::query::testing::plan_uses_index(
+                &plan,
+                "qx_correlated_message_subscriptions_scoped_subscription"
+            ) && !plan.iter().any(|l| l.contains("ORDER BY")),
+            "{plan:?}"
+        );
+        Ok(())
+    });
 }

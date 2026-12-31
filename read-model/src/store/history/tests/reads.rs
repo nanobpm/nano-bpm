@@ -14,8 +14,8 @@ use crate::query::resources::element_instances::ELEMENT_INSTANCES;
 use crate::query::resources::jobs::JOBS;
 use crate::query::resources::message_subscriptions::{
     CORRELATED_MESSAGE_SUBSCRIPTIONS, CorrelationOrder, SubscriptionOrder, SubscriptionWalk,
-    correlation_definitions, correlations_in_order, latest_settled_correlations,
-    settled_correlations_in_order,
+    correlation_definitions, correlations_in_order, correlations_in_order_visible,
+    correlations_visible, latest_settled_correlations, settled_correlations_in_order,
 };
 use crate::query::resources::process::PROCESS_INSTANCES;
 use crate::query::testing::is_rowid_alias;
@@ -1797,6 +1797,133 @@ fn subscription_walks_and_probes_share_one_allowance() {
     let left = &mut Allowance::for_rows(5);
     let read = latest_settled_correlations(&conn, &[], &latest, left);
     spent(read.map(|r| r.len()), left);
+}
+
+/// A caller that may read some processes gets the correlations of those from
+/// every store (#4136): the definitions that say whose a row is stay hot. What
+/// the read examines is paid for.
+#[test]
+fn visible_correlations_are_found_in_every_store() {
+    let mut rig = narrow();
+    let mut other = deployed(44, 1);
+    if let Event::ProcessDeployed { process, .. } = &mut other {
+        process.id = "r".to_string();
+    }
+    rig.push([deployed(42, 1), other]);
+    for k in [10, 20, 30, 40] {
+        let mut start = created(k, None);
+        if let Event::ProcessInstanceCreated {
+            process_id,
+            process_definition_key,
+            ..
+        } = &mut start
+            && k == 20
+        {
+            // Its definition is not known: the instance names the process.
+            (*process_id, *process_definition_key) = ("q".to_string(), 43);
+        }
+        let waits = Event::MessageSubscriptionCreated {
+            subscription_key: compose_key(0, 700),
+            instance_key: k,
+            element_instance_key: k + 1,
+            element_id: "e".into(),
+            message_name: "m".to_string(),
+            correlation_key: "c".to_string(),
+            kind: MessageSubscriptionKind::IntermediateCatch,
+            start_message_key: None,
+            process_id: None,
+        };
+        rig.push([start, waits, remote(k, compose_key(0, 500 + k)).1]);
+        if k == 30 {
+            // Now of another process; the correlation stays with "p", which
+            // only the definitions say.
+            let mut moves = migrated(k, 44);
+            if let Event::ProcessInstanceMigrated {
+                target_process_id, ..
+            } = &mut moves
+            {
+                *target_process_id = "r".to_string();
+            }
+            rig.push([moves]);
+        }
+        if k < 40 {
+            rig.push([completed(k)]);
+        }
+    }
+    rig.drain();
+    assert_eq!(rig.files("segment").len(), 3);
+    let plain = plain(&rig.log);
+
+    let sees = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+    for (ids, expect) in [
+        (sees(&["p"]), vec![10, 30, 40]),
+        (sees(&["q"]), vec![20]),
+        (sees(&["p", "q"]), vec![10, 20, 30, 40]),
+        (sees(&["r"]), vec![]),
+        (sees(&[]), vec![]),
+    ] {
+        for order in [
+            CorrelationOrder::InstanceKey,
+            CorrelationOrder::MessageKey,
+            CorrelationOrder::MessageName,
+        ] {
+            for (descending, backwards) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let walked = |s: &ReadStore| {
+                    let conn = s.read_conn();
+                    let left = &mut Allowance::for_rows(100_000);
+                    let mut keys = Vec::new();
+                    let mut from = None;
+                    loop {
+                        let rows = correlations_in_order_visible(
+                            &conn,
+                            &[],
+                            (order, descending, backwards),
+                            from.as_ref(),
+                            (1, 100),
+                            Some(&ids),
+                            left,
+                        )
+                        .unwrap();
+                        let Some(last) = rows.last() else {
+                            return keys;
+                        };
+                        from = Some(order.row_pos(last));
+                        keys.extend(rows.iter().map(|r| r.instance_key));
+                    }
+                };
+                let got = walked(rig.store());
+                let what = format!("{ids:?} {order:?} {descending} {backwards}");
+                assert_eq!(got, walked(&plain), "{what}");
+                let mut got = got;
+                got.sort_unstable();
+                assert_eq!(got, expect, "{what}");
+            }
+        }
+        let all = |s: &ReadStore| {
+            s.with_read_conn(|c| correlations_visible(c, vec![], 100, false, Some(&ids)))
+                .unwrap()
+        };
+        assert_eq!(all(rig.store()), all(&plain), "{ids:?}");
+        assert_eq!(all(&plain).len(), expect.len(), "{ids:?}");
+    }
+
+    let left = &mut Allowance::for_rows(1);
+    let read = correlations_in_order_visible(
+        &rig.store().read_conn(),
+        &[],
+        (CorrelationOrder::MessageKey, false, false),
+        None,
+        (10, 100),
+        Some(&sees(&["p"])),
+        left,
+    );
+    assert!(
+        matches!(read, Err(ReadModelError::RowBudgetExceeded { .. })),
+        "{read:?}"
+    );
+    assert!(left.is_spent());
 }
 
 /// An agent is found by any of its element instances after it moved, too.

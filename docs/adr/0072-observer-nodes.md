@@ -129,7 +129,9 @@ never promotes itself.
   promoted **locally** first, without telling any peer: a staged lineage is hidden from solicit
   answers and learner reconciliation until every partition succeeds. If one fails, every partition touched so
   far is rolled back to a leaderless receiver, the request answers 500 naming the failed
-  partition, and nothing was announced; the operator retries. Only when every partition is
+  partition, and nothing was announced; the operator retries. A slow partition is not a failed one:
+  the promotion waits up to 30 seconds for each partition's election and for each seed snapshot
+  (https://github.com/nanobpm/nano-bpm/issues/5061). Only when every partition is
   promoted is each one announced and its members re-added. After a rollback, a retry reports
   `appliedIndex` as unknown (the engine state is kept, the lost lineage's index is not).
 - **Lineage.** For each partition the observer forms a fresh single-voter group on its applied
