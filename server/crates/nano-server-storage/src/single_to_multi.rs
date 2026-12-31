@@ -70,6 +70,25 @@ pub fn check_source(journal: &Path, db: Option<&Path>, partitions: u64) -> io::R
     Ok(())
 }
 
+/// A file of a read model that `db` names: its own, of its history, or one of a
+/// partition. For a node that must start without any.
+pub fn read_model_file(db: &Path) -> io::Result<Option<PathBuf>> {
+    if let Some((file, _)) = read_model_files(db, db)?.pop() {
+        return Ok(Some(file));
+    }
+    for p in 0..=nanobpmn_engine_core::MAX_PARTITION_ID {
+        let Some(shard) = shard_db_path(Some(db), p, false) else {
+            continue;
+        };
+        for file in [ReadStore::terminal_archive_path(&shard), shard] {
+            if file.try_exists()? {
+                return Ok(Some(file));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Converts `dir` and the read model at `db`. Returns whether there was anything
 /// to convert.
 ///
@@ -89,7 +108,14 @@ fn convert_until(dir: &Path, db: Option<&Path>, steps: usize) -> io::Result<bool
         _ => Vec::new(),
     };
     if snapshots.is_empty() && files.is_empty() {
-        return Ok(false);
+        // A crash can leave only the floors, which go last. Without a snapshot
+        // they then refuse the clustered start as they did the single one.
+        if !seglog::has_single_floors(dir)? {
+            return Ok(false);
+        }
+        seglog::carry_single_floors(dir)?;
+        seglog::remove_single_floors(dir)?;
+        return Ok(true);
     }
     for (from, to) in &files {
         if to.try_exists()? {
@@ -115,6 +141,12 @@ fn convert_until(dir: &Path, db: Option<&Path>, steps: usize) -> io::Result<bool
         return Ok(true);
     }
     let (engine, recovery) = seglog::recover(dir)?;
+    // Before the snapshot, which gets the identity of the floor it holds. After
+    // `recover`, which can still raise one.
+    seglog::carry_single_floors(dir)?;
+    if crashed() {
+        return Ok(true);
+    }
     for (start, _) in seglog::list_sealed(dir)? {
         seglog::write_pp_meta(&dir.join(seglog::pp_meta_name(start)), &[start])?;
     }
@@ -154,6 +186,10 @@ fn convert_until(dir: &Path, db: Option<&Path>, steps: usize) -> io::Result<bool
         }
     }
     sync_dir(dir)?;
+    if crashed() {
+        return Ok(true);
+    }
+    seglog::remove_single_floors(dir)?;
     Ok(true)
 }
 
@@ -234,6 +270,9 @@ mod tests {
             self.0.join("read-model.terminal-archive.db")
         }
     }
+
+    /// More than the steps of any conversion here.
+    const STEPS: usize = 16;
 
     /// An instance that finished before the oldest snapshot.
     const FINISHED: u64 = 42;
@@ -370,7 +409,7 @@ mod tests {
     /// nothing is lost and nothing is rewound.
     #[test]
     fn a_conversion_survives_a_crash_at_every_step() {
-        for steps in 0..12 {
+        for steps in 0..STEPS {
             let dir = Dir::new(&format!("crash-{steps}"));
             let (state, total) = single_node(&dir);
             convert_until(&dir.0, Some(&dir.db()), steps).unwrap();
@@ -380,6 +419,50 @@ mod tests {
                 !convert_single_to_multi(&dir.0, Some(&dir.db())).unwrap(),
                 "nothing is left to convert"
             );
+        }
+    }
+
+    /// The state of an adopted snapshot is not in the journal, so without the
+    /// converted snapshot the node must refuse to start, not replay the journal.
+    #[test]
+    fn the_floors_of_an_adopted_snapshot_move_too() {
+        for steps in 0..STEPS {
+            let dir = Dir::new(&format!("floor-{steps}"));
+            let process = ProcessBuilder::new("demo")
+                .start_event("start")
+                .end_event("end")
+                .connect("start", "end")
+                .build()
+                .unwrap();
+            let (mut journal, _) = Journal::open_segmented(&dir.0).unwrap();
+            journal
+                .apply_synced(Command::DeployProcess(process))
+                .unwrap();
+            // The whole history stays, so only the floor can refuse a replay.
+            let (snapshot, covered) = journal.snapshot_and_rotate().unwrap();
+            drop(journal);
+            seglog::write_rebase_floor(&dir.0, None, covered).unwrap();
+            seglog::raise_backfill_floor(&dir.0, None, covered).unwrap();
+            seglog::write_snapshot(&dir.0, snapshot, covered).unwrap();
+            read_model(&dir);
+
+            convert_until(&dir.0, Some(&dir.db()), steps).unwrap();
+            convert_single_to_multi(&dir.0, Some(&dir.db())).unwrap();
+            assert!(!convert_single_to_multi(&dir.0, Some(&dir.db())).unwrap());
+            for file in files(&dir.0).keys() {
+                let name = file.file_name().unwrap().to_string_lossy();
+                assert!(!crate::basecopy::is_other_layout(&name, true), "{name}");
+            }
+            assert_eq!(seglog::read_backfill_floor(&dir.0, Some(0)), covered);
+            let open =
+                || SharedWriter::open_segmented_log_deployed(&dir.0, &[0], 1, None, &[0]).err();
+            assert!(open().is_none(), "{steps}");
+            fs::remove_file(dir.0.join(seglog::MULTI_SNAP_NAME)).unwrap();
+            let previous =
+                crate::snapstream::previous_checkpoint_path(&dir.0.join(seglog::MULTI_SNAP_NAME));
+            let _ = fs::remove_file(previous);
+            let e = open().expect("the adopted state is lost").to_string();
+            assert!(e.contains("partition 0 was rebased"), "{e}");
         }
     }
 
@@ -408,7 +491,7 @@ mod tests {
     /// move too, also when the conversion is interrupted.
     #[test]
     fn unmerged_changes_of_a_killed_process_move_too() {
-        for steps in 0..12 {
+        for steps in 0..STEPS {
             let source = Dir::new(&format!("wal-source-{steps}"));
             single_node(&source);
             let dir = Dir::new(&format!("wal-{steps}"));
@@ -487,7 +570,7 @@ mod tests {
 
     #[test]
     fn another_partition_count_is_refused_before_and_after_a_conversion() {
-        for steps in 0..12 {
+        for steps in 0..STEPS {
             let dir = Dir::new(&format!("one-partition-{steps}"));
             single_node(&dir);
             convert_until(&dir.0, Some(&dir.db()), steps).unwrap();

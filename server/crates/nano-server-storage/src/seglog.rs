@@ -1957,6 +1957,48 @@ pub fn raise_backfill_floor(dir: &Path, partition: Option<u64>, global: u64) -> 
     fsync_dir(dir)
 }
 
+/// The floors of the single-partition layout, each with its place in the
+/// multi-partition one, where partition 0 has the same event counts.
+fn floors_to_carry(dir: &Path) -> [(PathBuf, PathBuf); 2] {
+    [rebase_floor_path, backfill_floor_path].map(|path| (path(dir, None), path(dir, Some(0))))
+}
+
+/// Whether `dir` has a floor of the single-partition layout.
+pub(crate) fn has_single_floors(dir: &Path) -> io::Result<bool> {
+    for (single, _) in floors_to_carry(dir) {
+        if single.try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Durably gives partition 0 the floors of the single-partition layout, byte for
+/// byte: the identity stays, and a malformed floor still fails closed.
+pub(crate) fn carry_single_floors(dir: &Path) -> io::Result<()> {
+    for (single, multi) in floors_to_carry(dir) {
+        let floor = match fs::read(&single) {
+            Ok(floor) => floor,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let tmp = unique_tmp_path(&multi);
+        let mut f = File::create(&tmp)?;
+        f.write_all(&floor)?;
+        sync_file(&f)?;
+        fs::rename(&tmp, &multi)?;
+    }
+    fsync_dir(dir)
+}
+
+/// Removes the floors that [`carry_single_floors`] copied.
+pub(crate) fn remove_single_floors(dir: &Path) -> io::Result<()> {
+    for (single, _) in floors_to_carry(dir) {
+        remove_if_present(&single)?;
+    }
+    fsync_dir(dir)
+}
+
 /// Reads the rebase floor, if any. An unreadable or malformed floor is an error
 /// (fail closed): it means a base was adopted and we cannot tell how far.
 fn read_rebase_floor(dir: &Path, partition: Option<u64>) -> io::Result<Option<RebaseFloor>> {

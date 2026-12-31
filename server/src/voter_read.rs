@@ -351,12 +351,20 @@ pub(crate) struct VoterReads {
 /// The file of partition `p`'s voter store, generation `g`. A copy from a
 /// peer becomes the next generation.
 fn generation_path(dir: &Path, p: u64, g: u64) -> PathBuf {
-    dir.join(format!("read-model.voter.p{p}.g{g}.sqlite"))
+    dir.join(format!("{VOTER_PREFIX}p{p}.g{g}.sqlite"))
+}
+
+/// The start of the name of every voter store's files.
+const VOTER_PREFIX: &str = "read-model.voter.";
+
+/// Whether `name` is a file of a voter store. Only a member of a cluster has them.
+pub(crate) fn is_voter_store(name: &str) -> bool {
+    name.starts_with(VOTER_PREFIX)
 }
 
 /// The newest generation of `p`'s voter store in `dir`.
 fn newest_generation(dir: &Path, p: u64) -> Option<u64> {
-    let prefix = format!("read-model.voter.p{p}.g");
+    let prefix = format!("{VOTER_PREFIX}p{p}.g");
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(|entry| {
@@ -477,7 +485,7 @@ impl VoterReads {
             // Copies a previous run was writing or receiving.
             remove_files(&dir, |name| {
                 name.starts_with(voter_copy::COPY_PREFIX)
-                    || (name.starts_with("read-model.voter.") && name.contains(".incoming"))
+                    || (is_voter_store(name) && name.contains(".incoming"))
             });
         }
         voter
@@ -560,7 +568,7 @@ impl VoterReads {
         let dir = self
             .dir()
             .ok_or("this node keeps its read models in memory")?;
-        let incoming = dir.join(format!("read-model.voter.p{p}.incoming"));
+        let incoming = dir.join(format!("{VOTER_PREFIX}p{p}.incoming"));
         // A failed attempt's write-ahead log must not apply to the new file.
         ReadStore::delete_files(&incoming);
         let node = running
@@ -1376,7 +1384,7 @@ mod tests {
             .collect();
         let read = voter.view().shards();
         for (p, projector) in [1, 2].into_iter().zip(&mut projectors) {
-            let incoming = dir.path().join(format!("read-model.voter.p{p}.incoming"));
+            let incoming = dir.path().join(format!("{VOTER_PREFIX}p{p}.incoming"));
             assert!(source.copy_to(&incoming).expect("copies"));
             voter
                 .adopt_copy(p, missing, projector, dir.path(), &incoming)

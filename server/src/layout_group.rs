@@ -291,40 +291,74 @@ fn promoted_observer(root: &Path) -> Option<String> {
     }
 }
 
-/// Refuses to begin a grow with the wrong data: the first node brings all of it,
-/// and the others bring none. Nothing was written to `root` yet.
-fn check_first_grow(root: &Path, node_id: u32) -> Result<(), String> {
-    let dir = directory(root);
+/// What a cluster member keeps in the directories of its journal and read model.
+fn is_member_data(name: &str) -> bool {
+    name == "raft"
+        || name.contains("snapshot")
+        || ["journal.", "read-model", "var-store.", "var-spill."]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+/// The first entry of `dir` whose name `matches`.
+fn find_entry(dir: &Path, matches: impl Fn(&str) -> bool) -> Result<Option<PathBuf>, String> {
     let unreadable = |e: std::io::Error| format!("cannot read {}: {e}", dir.display());
-    let mut has_data = false;
-    match std::fs::read_dir(dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let name = entry.map_err(unreadable)?.file_name();
-                let name = name.to_string_lossy();
-                has_data |= if node_id == 0 {
-                    seglog::is_journal(&name)
-                } else {
-                    name.starts_with("journal.")
-                        || name.starts_with("read-model")
-                        || name.contains("snapshot")
-                };
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(unreadable(e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(unreadable)?;
+        if matches(&entry.file_name().to_string_lossy()) {
+            return Ok(Some(entry.path()));
+        }
     }
-    match (node_id, has_data) {
-        (0, false) => Err(format!(
-            "{GROW_ENV} is set, but {} has no data of a single node (journal.jsonl). The existing \
-             node must be the first in NANOBPMN_NODES, with NANOBPMN_NODE_ID=0 and its own data directory",
-            dir.display()
-        )),
-        (0, true) | (_, false) => Ok(()),
-        (_, true) => Err(format!(
-            "{GROW_ENV} is set, but {} already has data. A node that joins starts with an empty \
-             data directory",
-            dir.display()
+    Ok(None)
+}
+
+/// Refuses to begin a grow with the wrong data: the first node brings all of it,
+/// and the others bring none. The read model `db` can be in a directory of its
+/// own. Nothing was written to either yet.
+fn check_first_grow(root: &Path, db: Option<&Path>, node_id: u32) -> Result<(), String> {
+    let dir = directory(root);
+    let db_dir = db.map(nano_server_storage::basecopy::parent_dir);
+    if node_id == 0 {
+        if find_entry(dir, seglog::is_journal)?.is_none() {
+            return Err(format!(
+                "{GROW_ENV} is set, but {} has no data of a single node (journal.jsonl). The \
+                 existing node must be the first in NANOBPMN_NODES, with NANOBPMN_NODE_ID=0 and \
+                 its own data directory",
+                dir.display()
+            ));
+        }
+        // It would answer reads instead of the node's own read model.
+        if let Some(db_dir) = db_dir
+            && let Some(old) = find_entry(db_dir, crate::voter_read::is_voter_store)?
+        {
+            return Err(format!(
+                "{GROW_ENV} is set, but {} is from a member of another cluster. Move all \
+                 read-model.voter.* files away",
+                old.display()
+            ));
+        }
+        return Ok(());
+    }
+    let mut found = find_entry(dir, is_member_data)?;
+    if let (None, Some(db), Some(db_dir)) = (&found, db, db_dir) {
+        found = find_entry(db_dir, is_member_data)?;
+        if found.is_none() {
+            found = single_to_multi::read_model_file(db)
+                .map_err(|e| format!("cannot read {}: {e}", db_dir.display()))?;
+        }
+    }
+    match found {
+        None => Ok(()),
+        Some(old) => Err(format!(
+            "{GROW_ENV} is set, but {} already has data ({}). A node that joins starts with an \
+             empty data directory",
+            old.parent().unwrap_or(dir).display(),
+            old.display()
         )),
     }
 }
@@ -392,7 +426,7 @@ pub(crate) fn check_data_dirs(
                 directory(root).display()
             ));
         }
-        None if resolved.growing => check_first_grow(root, topology.node_id)?,
+        None if resolved.growing => check_first_grow(root, db, topology.node_id)?,
         _ => {}
     }
     // Until the layout lists the others the settings can still change, so at each start.
@@ -551,17 +585,14 @@ mod tests {
     }
 
     fn start_with(journal: &Path, vars: Vars) -> Result<Option<Start>, String> {
+        start_with_db(journal, &journal.with_file_name("read-model.sqlite"), vars)
+    }
+
+    fn start_with_db(journal: &Path, db: &Path, vars: Vars) -> Result<Option<Start>, String> {
         let root = journal.parent().unwrap();
-        let dirs = [root.to_path_buf()];
+        let dirs = [root.to_path_buf(), db.parent().unwrap().to_path_buf()];
         let resolved = resolve_with(root, vars)?;
-        let db = root.join("read-model.sqlite");
-        check_data_dirs(
-            journal,
-            Some(&db),
-            &dirs,
-            &resolved,
-            ReplicationMode::Quorum,
-        )
+        check_data_dirs(journal, Some(db), &dirs, &resolved, ReplicationMode::Quorum)
     }
 
     const FIRST: Vars = &[
@@ -767,6 +798,66 @@ mod tests {
         assert!(!dir.path().join("node-identity.json").exists());
         std::fs::rename(&custom, dir.path().join("journal.jsonl")).unwrap();
         start_with(&custom, &grow("2")).unwrap().unwrap();
+    }
+
+    /// The settings of a node that joins the grow.
+    fn join() -> Vec<(&'static str, &'static str)> {
+        let mut vars = grow("1");
+        vars[1].1 = "1";
+        vars
+    }
+
+    /// Old data would count as a copy that is already there, also when it is in the
+    /// read model's own directory.
+    #[test]
+    fn a_node_with_old_data_does_not_join_a_grow() {
+        for (in_root, name) in [
+            (true, "journal.jsonl"),
+            (true, "msnapshot.bin"),
+            (true, "var-store.sqlite"),
+            (true, "raft"),
+            (false, "read-model.voter.p0.g3.sqlite"),
+            (false, "var-spill.sqlite"),
+            (false, "history.db"),
+            (false, "history.terminal-archive.db"),
+            (false, "history.history.2.sqlite"),
+            (false, "history.p2.db"),
+            (false, "history.p2.terminal-archive.db"),
+        ] {
+            let (root, reads) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (journal, db) = (
+                root.path().join("journal.jsonl"),
+                reads.path().join("history.db"),
+            );
+            let old = if in_root { root.path() } else { reads.path() }.join(name);
+            std::fs::write(&old, "").unwrap();
+            let e = start_with_db(&journal, &db, &join()).err().expect(name);
+            assert!(e.contains("already has data"), "{e}");
+            assert!(e.contains(name), "{e}");
+            assert!(!root.path().join("node-identity.json").exists());
+            std::fs::remove_file(old).unwrap();
+            // A file of something else does not matter.
+            std::fs::write(reads.path().join("history.txt"), "").unwrap();
+            start_with_db(&journal, &db, &join()).unwrap().unwrap();
+        }
+    }
+
+    /// The first node would answer reads from another cluster's voter store.
+    #[test]
+    fn the_first_node_does_not_grow_beside_an_old_voter_store() {
+        let (root, reads) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (journal, db) = (
+            root.path().join("journal.jsonl"),
+            reads.path().join("read-model.sqlite"),
+        );
+        std::fs::write(&journal, "").unwrap();
+        let old = reads.path().join("read-model.voter.p0.g3.sqlite");
+        std::fs::write(&old, "").unwrap();
+        let e = start_with_db(&journal, &db, &grow("1")).err().unwrap();
+        assert!(e.contains("from a member of another cluster"), "{e}");
+        assert!(!root.path().join("node-identity.json").exists());
+        std::fs::remove_file(old).unwrap();
+        start_with_db(&journal, &db, &grow("1")).unwrap().unwrap();
     }
 
     /// Nested directories count once, and the free space is known.

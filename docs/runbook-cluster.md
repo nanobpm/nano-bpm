@@ -71,7 +71,8 @@ lost. It was not run on three machines
 - **Back up the single node** as in [Back up](#back-up). There is no way back to a
   single node without a backup, and an older release cannot open the data afterwards.
 - All three nodes run the same release, and it has this feature.
-- The two new nodes have **empty** data directories, each with more free space than
+- The two new nodes have **empty** data directories, that of `NANOBPMN_READ_DB`
+  included, each with more free space than
   the existing node's data takes.
 - **Documents are not copied.** If the node keeps them in a directory, all three
   nodes must mount that one directory (see [Document storage](#document-storage)).
@@ -146,7 +147,8 @@ take over when it is lost, but the load is not spread.
 | `cannot read the id of its document directory: …` | Make the document directory readable and writable for that node. If member 0 is named, do it there |
 | `a cluster reads only …journal.jsonl, not the journal …` | The node ran with an unsegmented journal under another name. Rename that file as the message says, or move it away if it is out of date |
 | `NANOBPMN_PARTITIONS is …, but the data in … has …` | Set the number of partitions the existing node has, on all three nodes |
-| `already has data` | A new node needs an empty data directory |
+| `already has data` | A new node needs an empty data directory, and an empty one for `NANOBPMN_READ_DB` if that is separate. The message names a file it found |
+| `is from a member of another cluster` | Node 0 has old `read-model.voter.*` files beside its read model. Move them away |
 
 ### Cancel
 
