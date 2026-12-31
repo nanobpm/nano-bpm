@@ -435,8 +435,13 @@ replicated membership (`settle_moved_vote`). If the observer led the joint membe
 a crash, the operator repeats the command, which resumes. Automatic paths still never move the
 vote off a promoted observer.
 
+A voter that restarts before the vote moved resumes its copy although the other voters are down.
+It stays held back while another voter holds a longer copy of the same lineage, because the
+observer may be lost; the operator then hands back to that voter.
+
 - **Test.** `clustered_startup_tests::observer_rf3::durable_hand_back`, in both replication modes:
-  restarts of both nodes after the hand-back, and a crash at each row of the table.
+  restarts of both nodes after the hand-back, a crash at each row of the table, and a marker
+  retirement that fails.
 
 ### Not in this decision's first slice
 

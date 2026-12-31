@@ -3006,7 +3006,7 @@ fn cluster_admin_cli_parses_hand_back() {
     );
     assert!(
         crate::CLUSTER_ADMIN_USAGE.contains("Works with and without data directories"),
-        "the help states the accepted limit"
+        "the help covers disk-backed nodes"
     );
     for bad in [
         &["cluster", "hand-back", "--url"][..],
