@@ -352,7 +352,7 @@ impl RaftLogReader<RaftConfig> for RecordingLog {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<RaftConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<Entry>, std::io::Error> {
         self.inner.try_get_log_entries(range).await
     }
 }
@@ -360,7 +360,7 @@ impl RaftLogReader<RaftConfig> for RecordingLog {
 impl RaftLogStorage<RaftConfig> for RecordingLog {
     type LogReader = RaftLogStore;
 
-    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, std::io::Error> {
         self.inner.get_log_state().await
     }
 
@@ -368,25 +368,25 @@ impl RaftLogStorage<RaftConfig> for RecordingLog {
         self.inner.get_log_reader().await
     }
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
         self.inner.save_vote(vote).await
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
+    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
         self.inner.read_vote().await
     }
 
     async fn save_committed(
         &mut self,
-        committed: Option<LogId<NodeId>>,
-    ) -> Result<(), StorageError<NodeId>> {
+        committed: Option<LogId>,
+    ) -> Result<(), std::io::Error> {
         if let Some(id) = committed {
             self.calls.push(Call::Commit(id.index));
         }
         self.inner.save_committed(committed).await
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
+    async fn read_committed(&mut self) -> Result<Option<LogId>, std::io::Error> {
         self.inner.read_committed().await
     }
 
@@ -394,9 +394,9 @@ impl RaftLogStorage<RaftConfig> for RecordingLog {
         &mut self,
         entries: I,
         callback: LogFlushed<RaftConfig>,
-    ) -> Result<(), StorageError<NodeId>>
+    ) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<RaftConfig>> + OptionalSend,
+        I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
         let entries: Vec<_> = entries.into_iter().collect();
@@ -406,12 +406,12 @@ impl RaftLogStorage<RaftConfig> for RecordingLog {
         self.inner.append(entries, callback).await
     }
 
-    async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn truncate(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
         self.calls.push(Call::Truncate(log_id.index));
         self.inner.truncate(log_id).await
     }
 
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
         self.calls.push(Call::Purge(log_id.index));
         self.inner.purge(log_id).await
     }
@@ -428,7 +428,7 @@ impl RaftStateMachine<RaftConfig> for RecordingStateMachine {
 
     async fn applied_state(
         &mut self,
-    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>), StorageError<NodeId>>
+    ) -> Result<(Option<LogId>, StoredMembership), std::io::Error>
     {
         self.inner.applied_state().await
     }
@@ -436,9 +436,9 @@ impl RaftStateMachine<RaftConfig> for RecordingStateMachine {
     async fn apply<I>(
         &mut self,
         entries: I,
-    ) -> Result<Vec<ReplicatedResponse>, StorageError<NodeId>>
+    ) -> Result<Vec<ReplicatedResponse>, std::io::Error>
     where
-        I: IntoIterator<Item = Entry<RaftConfig>> + OptionalSend,
+        I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
         self.inner.apply(entries).await
@@ -450,15 +450,15 @@ impl RaftStateMachine<RaftConfig> for RecordingStateMachine {
 
     async fn begin_receiving_snapshot(
         &mut self,
-    ) -> Result<Box<SnapshotFile>, StorageError<NodeId>> {
+    ) -> Result<Box<SnapshotFile>, std::io::Error> {
         self.inner.begin_receiving_snapshot().await
     }
 
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
+        meta: &SnapshotMeta,
         snapshot: Box<SnapshotFile>,
-    ) -> Result<(), StorageError<NodeId>> {
+    ) -> Result<(), std::io::Error> {
         let installed = RaftStateMachine::install_snapshot(&mut self.inner, meta, snapshot).await;
         self.calls.push(Call::InstallDone);
         installed
@@ -466,7 +466,7 @@ impl RaftStateMachine<RaftConfig> for RecordingStateMachine {
 
     async fn get_current_snapshot(
         &mut self,
-    ) -> Result<Option<Snapshot<RaftConfig>>, StorageError<NodeId>> {
+    ) -> Result<Option<Snapshot>, std::io::Error> {
         self.inner.get_current_snapshot().await
     }
 }
@@ -532,8 +532,8 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
         entries,
         leader_commit: Some(commit),
     };
-    let new_lid = |index| LogId::new(openraft::CommittedLeaderId::new(100, LEADER), index);
-    let new_entry = |index| Entry::<RaftConfig> {
+    let new_lid = |index| LogId::new(crate::oraft::leader_id(100, LEADER), index);
+    let new_entry = |index| Entry {
         log_id: new_lid(index),
         payload: EntryPayload::Blank,
     };

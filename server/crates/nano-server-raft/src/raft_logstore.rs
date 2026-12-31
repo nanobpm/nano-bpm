@@ -591,6 +591,10 @@ struct Inner {
     /// Invariant: nothing below it is ever resident (purge only drops below it;
     /// truncate only drops a recent suffix; append only adds above it).
     demote_scan_from: u64,
+    /// Test-only: the largest resident footprint reached while `open` replayed
+    /// the segments (before each per-segment demotion).
+    #[cfg(test)]
+    replay_peak_ram: usize,
     last_purged: Option<LogId>,
     /// The purge marker `state.json` records (#4497). Equal to `last_purged`
     /// unless the store is gated on a snapshot directory

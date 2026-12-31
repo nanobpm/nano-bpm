@@ -3,7 +3,6 @@
 //! and the vendored range checks a gap inside one range was applied across
 //! without an error.
 
-use openraft::CommittedLeaderId;
 use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest};
 use openraft::storage::RaftLogStorage;
 
@@ -12,16 +11,16 @@ use crate::raft_logstore::RaftLogStore;
 
 pub(super) const LEADER: NodeId = 9;
 
-pub(super) fn lid(index: u64) -> LogId<NodeId> {
-    LogId::new(CommittedLeaderId::new(1, LEADER), index)
+pub(super) fn lid(index: u64) -> LogId {
+    LogId::new(crate::oraft::leader_id(1, LEADER), index)
 }
 
 /// Entry 0 forms a two-voter group, so the member under test never elects
 /// itself and applies nothing beyond what its boot re-applies.
-pub(super) fn entry(index: u64) -> Entry<RaftConfig> {
+pub(super) fn entry(index: u64) -> Entry {
     let payload = if index == 0 {
         let voters = BTreeSet::from([0, LEADER]);
-        EntryPayload::Membership(openraft::Membership::new(vec![voters], None))
+        EntryPayload::Membership(crate::oraft::Membership::new(vec![voters], None))
     } else {
         EntryPayload::Blank
     };
@@ -70,7 +69,7 @@ pub(super) async fn assert_boot_state(member: &RaftPartition, applied: u64, purg
 }
 
 /// Builds a real snapshot covering `applied` in `snap_dir` and publishes it.
-pub(super) async fn build_snapshot(snap_dir: &Path, applied: LogId<NodeId>) -> StoredSnapshot {
+pub(super) async fn build_snapshot(snap_dir: &Path, applied: LogId) -> StoredSnapshot {
     let mut sm = Arc::new(
         PartitionStateMachine::new(engine(), 0, snap_dir.to_path_buf(), None, 0)
             .expect("state machine"),
@@ -95,7 +94,7 @@ fn on_disk_indices(dir: &Path) -> Vec<u64> {
             .expect("segment")
             .lines()
         {
-            let entry: Entry<RaftConfig> = serde_json::from_str(line).expect("entry");
+            let entry: Entry = serde_json::from_str(line).expect("entry");
             out.push(entry.log_id.index);
         }
     }

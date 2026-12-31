@@ -12,7 +12,6 @@
 
 use std::time::Duration;
 
-use openraft::CommittedLeaderId;
 use openraft::error::{ClientWriteError, Fatal, RaftError};
 use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest};
 use tokio::io::AsyncWriteExt;
@@ -34,13 +33,13 @@ enum Answer {
 }
 
 /// The vote of the leader that deposes member 0.
-fn new_vote() -> Vote<NodeId> {
+fn new_vote() -> Vote {
     Vote::new_committed(50, 1)
 }
 
 /// The log id of an entry of the leader that deposes member 0.
-fn new_log_id(index: u64) -> LogId<NodeId> {
-    LogId::new(CommittedLeaderId::new(50, 1), index)
+fn new_log_id(index: u64) -> LogId {
+    LogId::new(crate::oraft::leader_id(50, 1), index)
 }
 
 async fn answer(write: JoinHandle<Answer>) -> Answer {
@@ -132,14 +131,14 @@ impl DeposedLeader {
         pending
     }
 
-    async fn committed(&self) -> LogId<NodeId> {
+    async fn committed(&self) -> LogId {
         let committed = self.part.raft.with_raft_state(|s| s.committed).await;
         committed
             .expect("the core runs")
             .expect("something is committed")
     }
 
-    async fn await_committed(&self, upto: LogId<NodeId>) {
+    async fn await_committed(&self, upto: LogId) {
         let reached = async {
             while self.committed().await != upto {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -151,13 +150,13 @@ impl DeposedLeader {
     }
 
     /// The log id of member 0's own entry at `index`.
-    async fn own_log_id(&self, index: u64) -> LogId<NodeId> {
+    async fn own_log_id(&self, index: u64) -> LogId {
         // Taken before any other leader's entry or snapshot is committed.
         LogId::new(self.committed().await.leader_id, index)
     }
 
     /// Receives a snapshot up to `upto`, without installing it.
-    async fn receive_snapshot(&self, upto: LogId<NodeId>) -> Snapshot<RaftConfig> {
+    async fn receive_snapshot(&self, upto: LogId) -> Snapshot {
         self.receive_edited_snapshot(upto, |_| {}).await
     }
 
@@ -165,9 +164,9 @@ impl DeposedLeader {
     /// by `edit` on its way.
     async fn receive_edited_snapshot(
         &self,
-        upto: LogId<NodeId>,
+        upto: LogId,
         edit: impl FnOnce(&mut Vec<u8>),
-    ) -> Snapshot<RaftConfig> {
+    ) -> Snapshot {
         let donor_dir = unique_log_dir("4969-donor");
         let donor = build_snapshot(&donor_dir, upto).await;
         let mut body = std::fs::read(donor.path()).expect("snapshot body");
@@ -185,9 +184,9 @@ impl DeposedLeader {
     /// committed up to `commit`.
     async fn append(
         &self,
-        prev: LogId<NodeId>,
-        entries: Vec<Entry<RaftConfig>>,
-        commit: LogId<NodeId>,
+        prev: LogId,
+        entries: Vec<Entry>,
+        commit: LogId,
     ) {
         let request = AppendEntriesRequest {
             vote: new_vote(),

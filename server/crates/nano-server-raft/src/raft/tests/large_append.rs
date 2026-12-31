@@ -125,7 +125,7 @@ impl std::fmt::Display for History {
     }
 }
 
-fn describe(m: &openraft::RaftMetrics<NodeId, BasicNode>) -> String {
+fn describe(m: &openraft::RaftMetrics<RaftConfig>) -> String {
     format!(
         "term {}, vote {}, leader {:?}, {:?}, last log {:?}, applied {:?}",
         m.current_term,

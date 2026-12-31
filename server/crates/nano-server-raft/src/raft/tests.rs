@@ -5101,7 +5101,6 @@ async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it()
 /// adopts its applied index and reads the engine state back from its body.
 #[tokio::test]
 async fn an_installed_snapshot_is_read_back_after_a_restart() {
-    use openraft::CommittedLeaderId;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = DirGuard(unique_log_dir("4059-install-restart"));
     let snap_dir = dir.0.join("snapshots");
@@ -5188,11 +5187,10 @@ async fn an_installed_snapshot_is_read_back_after_a_restart() {
 /// the range, and an empty/uncommitted dir are all NOT holes.
 #[tokio::test]
 async fn durable_log_purge_hole_detection_pins_the_boundary() {
-    use openraft::CommittedLeaderId;
     use openraft::storage::RaftLogStorage;
 
-    fn lid(index: u64) -> LogId<NodeId> {
-        LogId::new(CommittedLeaderId::new(1, 0), index)
+    fn lid(index: u64) -> LogId {
+        LogId::new(crate::oraft::leader_id(1, 0), index)
     }
 
     // Build a durable dir with the given committed/last_purged markers (via the
@@ -7035,7 +7033,7 @@ async fn engine_answers_while_an_adoption_reads_the_retained_history() {
     assert!(made.success());
 
     let meta = SnapshotMeta {
-        last_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 0), 1)),
+        last_log_id: Some(LogId::new(crate::oraft::leader_id(1, 0), 1)),
         ..Default::default()
     };
     let adopting = tokio::spawn({
@@ -9865,7 +9863,7 @@ async fn a_crash_drains_a_paused_snapshot_chunk_write_and_refuses_later_ones() {
 
     // A real first chunk through openraft's receive path: the stream stays
     // open (`done: false`) and its handle outlives the RPC.
-    let chunk = |offset: u64, data: &[u8]| openraft::raft::InstallSnapshotRequest {
+    let chunk = |offset: u64, data: &[u8]| openraft_legacy::network_v1::InstallSnapshotRequest {
         vote: Vote::new_committed(99, 9),
         meta: SnapshotMeta {
             last_log_id: None,
@@ -11464,7 +11462,7 @@ async fn adhoc_container_outputs_survive_a_voter_down_and_a_leader_change() {
         .expect("leader");
     let leader = &parts[leader_id as usize];
     assert!(
-        wait_until(5_000, || leader.raft.metrics().borrow().state
+        wait_until(5_000, || leader.raft.metrics().borrow_watched().state
             == openraft::ServerState::Leader)
         .await
     );
@@ -11661,7 +11659,7 @@ async fn every_latchable_gate_survives_a_voter_down_and_a_leader_change() {
         .expect("leader");
     let leader = &parts[leader_id as usize];
     assert!(
-        wait_until(5_000, || leader.raft.metrics().borrow().state
+        wait_until(5_000, || leader.raft.metrics().borrow_watched().state
             == openraft::ServerState::Leader)
         .await
     );
@@ -15087,7 +15085,7 @@ async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
 /// would make the receiver elect itself beside the leader and refuse it.
 #[tokio::test]
 async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
-    use openraft::{CommittedLeaderId, LogId, SnapshotMeta, StoredMembership, Vote};
+    use crate::oraft::{LogId, SnapshotMeta, StoredMembership, Vote};
 
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
     let part = RaftPartition::bootstrap_member(
@@ -15100,15 +15098,15 @@ async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
     .await
     .expect("empty receiver");
     let snapshot_naming = |voter: u64| {
-        let log_id = LogId::new(CommittedLeaderId::new(1, 2), 1);
+        let log_id = LogId::new(crate::oraft::leader_id(1, 2), 1);
         let voters = std::collections::BTreeSet::from([voter]);
-        crate::raft_net::RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
+        crate::raft_net::RaftRpcRequest::InstallSnapshot(openraft_legacy::network_v1::InstallSnapshotRequest {
             vote: Vote::new_committed(2, 1),
             meta: SnapshotMeta {
                 last_log_id: Some(log_id),
                 last_membership: StoredMembership::new(
                     Some(log_id),
-                    openraft::Membership::new(vec![voters], ()),
+                    crate::oraft::Membership::new(vec![voters], ()),
                 ),
                 snapshot_id: format!("names-{voter}"),
             },
@@ -15135,13 +15133,13 @@ async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
 #[tokio::test]
 async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
     use openraft::raft::AppendEntriesRequest;
-    use openraft::{CommittedLeaderId, LogId, Membership, Vote};
+    use crate::oraft::{LogId, Membership, Vote};
 
     use crate::raft_net::{RaftRpcRequest, dispatch};
 
     const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
-    let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
-    let membership = |index: u64, configs: &[u64]| Entry::<RaftConfig> {
+    let lid = |index: u64| LogId::new(crate::oraft::leader_id(1, 0), index);
+    let membership = |index: u64, configs: &[u64]| Entry {
         log_id: lid(index),
         payload: EntryPayload::Membership(Membership::new(
             configs.iter().map(|&n| BTreeSet::from([n])).collect(),
@@ -15150,7 +15148,7 @@ async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
     };
     // Node 1 starts empty and accepts `entries` from node 0, which announces
     // that it committed `commit`.
-    let receive = |entries: Vec<Entry<RaftConfig>>, commit: Option<u64>| async move {
+    let receive = |entries: Vec<Entry>, commit: Option<u64>| async move {
         let part = RaftPartition::bootstrap_member(
             1,
             0,
@@ -15259,13 +15257,13 @@ async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
 #[tokio::test]
 async fn a_member_stopped_before_it_applied_its_first_copy_holds_part_of_it() {
     use openraft::raft::AppendEntriesRequest;
-    use openraft::{CommittedLeaderId, LogId, Membership, Vote};
+    use crate::oraft::{LogId, Membership, Vote};
 
     use crate::raft_net::{RaftRpcRequest, dispatch};
 
     const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
-    let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
-    let entry = |index: u64| Entry::<RaftConfig> {
+    let lid = |index: u64| LogId::new(crate::oraft::leader_id(1, 0), index);
+    let entry = |index: u64| Entry {
         log_id: lid(index),
         payload: match index {
             0 => EntryPayload::Membership(Membership::new(vec![BTreeSet::from([0])], None)),
@@ -15639,7 +15637,7 @@ async fn no_release_reopens_a_suspended_member() {
 
 /// Parks `raft`'s core inside its own task until the returned sender fires, so
 /// everything sent to it meanwhile stays queued.
-async fn park_core(raft: &openraft::Raft<RaftConfig>) -> std::sync::mpsc::Sender<()> {
+async fn park_core(raft: &crate::oraft::Raft) -> std::sync::mpsc::Sender<()> {
     let (unpark, parked) = std::sync::mpsc::channel::<()>();
     let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
     raft.external_request(move |_| {
@@ -15697,7 +15695,7 @@ async fn a_write_queued_inside_the_core_cannot_commit_after_a_suspension() {
 async fn a_quorum_reply_queued_inside_the_core_is_not_consumed_after_a_suspension() {
     /// Grants every vote, but only once the candidate's core is parked.
     struct GrantsWhenParked {
-        candidate: std::sync::OnceLock<openraft::Raft<RaftConfig>>,
+        candidate: std::sync::OnceLock<crate::oraft::Raft>,
         parked: tokio::sync::mpsc::UnboundedSender<std::sync::mpsc::Sender<()>>,
     }
     impl RaftTransport for GrantsWhenParked {
@@ -15827,7 +15825,7 @@ async fn a_reply_that_lands_after_the_gate_closes_is_withheld() {
             Box::pin(async {
                 Ok(crate::raft_net::RaftRpcResponse::Vote(
                     openraft::raft::VoteResponse {
-                        vote: openraft::Vote::new(1, 0),
+                        vote: crate::oraft::Vote::new(1, 0),
                         vote_granted: true,
                         last_log_id: None,
                     },
@@ -15844,7 +15842,7 @@ async fn a_reply_that_lands_after_the_gate_closes_is_withheld() {
     );
     let mut conn = network.new_client(1, &BasicNode::new("local-1")).await;
     let reply = conn.vote(
-        openraft::raft::VoteRequest::new(openraft::Vote::new(1, 0), None),
+        openraft::raft::VoteRequest::new(crate::oraft::Vote::new(1, 0), None),
         RPCOption::new(std::time::Duration::from_secs(1)),
     );
     assert!(
@@ -15882,7 +15880,7 @@ async fn the_latest_rpc_decides_whether_a_target_is_failing() {
                 }
                 Ok(crate::raft_net::RaftRpcResponse::Vote(
                     openraft::raft::VoteResponse {
-                        vote: openraft::Vote::new(1, 0),
+                        vote: crate::oraft::Vote::new(1, 0),
                         vote_granted: true,
                         last_log_id: None,
                     },
@@ -15904,7 +15902,7 @@ async fn the_latest_rpc_decides_whether_a_target_is_failing() {
             let mut conn = network.new_client(target, &BasicNode::new("local")).await;
             let reply = conn
                 .vote(
-                    openraft::raft::VoteRequest::new(openraft::Vote::new(1, 0), None),
+                    openraft::raft::VoteRequest::new(crate::oraft::Vote::new(1, 0), None),
                     RPCOption::new(std::time::Duration::from_secs(1)),
                 )
                 .await;

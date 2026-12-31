@@ -8,11 +8,11 @@ use super::compacted_while_sending::{CompactingLogStore, Raft, boot};
 use super::*;
 
 async fn term_after_elect(raft: &Raft) -> u64 {
-    let before = raft.metrics().borrow().current_term;
+    let before = raft.metrics().borrow_watched().current_term;
     raft.trigger().elect().await.expect("trigger election");
-    let raised = || raft.metrics().borrow().current_term > before;
+    let raised = || raft.metrics().borrow_watched().current_term > before;
     assert!(wait_until(10_000, raised).await, "no new election");
-    raft.metrics().borrow().current_term
+    raft.metrics().borrow_watched().current_term
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -23,13 +23,13 @@ async fn a_trigger_during_every_vote_save_does_not_restart_the_election() {
     raft.runtime_config().elect(false);
     let nodes = BTreeMap::from([(0, BasicNode::new("sole voter"))]);
     raft.initialize(nodes).await.expect("initialize");
-    let leads = || raft.metrics().borrow().current_leader == Some(0);
+    let leads = || raft.metrics().borrow_watched().current_leader == Some(0);
     assert!(wait_until(10_000, leads).await, "no leader");
 
     // Another node's higher vote takes the leadership away.
-    let term = raft.metrics().borrow().current_term + 1;
-    let ahead = LogId::new(openraft::CommittedLeaderId::new(term, 1), 1_000);
-    let deposed = || raft.metrics().borrow().current_leader.is_none();
+    let term = raft.metrics().borrow_watched().current_term + 1;
+    let ahead = LogId::new(crate::oraft::leader_id(term, 1), 1_000);
+    let deposed = || raft.metrics().borrow_watched().current_leader.is_none();
     let vote = openraft::raft::VoteRequest::new(Vote::new(term, 1), Some(ahead));
     let lease_over = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !deposed() {
@@ -43,9 +43,9 @@ async fn a_trigger_during_every_vote_save_does_not_restart_the_election() {
     assert!(
         wait_until(10_000, leads).await,
         "the election never ends: {:?}",
-        raft.metrics().borrow()
+        raft.metrics().borrow_watched()
     );
-    assert_eq!(raft.metrics().borrow().current_term, term + 1);
+    assert_eq!(raft.metrics().borrow_watched().current_term, term + 1);
     raft.shutdown().await.expect("shutdown");
 }
 

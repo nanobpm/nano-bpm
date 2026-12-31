@@ -2519,7 +2519,8 @@ mod codec_tests {
     #[test]
     fn an_adhoc_container_outputs_marked_entry_requires_the_capability() {
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+        use openraft::EntryPayload;
+        use crate::oraft::{Entry, LogId, Vote};
         let req = |marked| {
             let mut item =
                 crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
@@ -2527,8 +2528,8 @@ mod codec_tests {
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                entries: vec![Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                     payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
                 }],
                 leader_commit: None,
@@ -2548,7 +2549,8 @@ mod codec_tests {
     #[test]
     fn a_capability_activating_entry_requires_the_latch_and_each_capability() {
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+        use openraft::EntryPayload;
+        use crate::oraft::{Entry, LogId, Vote};
         let req = |features: &[&'static str]| {
             let mut item =
                 crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
@@ -2556,8 +2558,8 @@ mod codec_tests {
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                entries: vec![Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                     payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
                 }],
                 leader_commit: None,
@@ -4734,7 +4736,7 @@ mod codec_tests {
             );
             // A control RPC is decoded inline and needs no slot.
             let vote = serde_json::to_string(&RaftRpcRequest::Vote(
-                openraft::raft::VoteRequest::new(openraft::Vote::new(2, 1), None),
+                openraft::raft::VoteRequest::new(crate::oraft::Vote::new(2, 1), None),
             ))
             .expect("ser");
             let (_, slot) = decode_request_offloaded(&vote, false, &gate)

@@ -186,7 +186,7 @@ async fn a_retired_member_with_late_owners_leaves_a_movable_directory() {
     let sent = member.raft.get_snapshot().await.expect("get snapshot");
     let mut sent = sent.expect("a snapshot").snapshot;
     sent.read_u8().await.expect("a live member serves");
-    let chunk = openraft::raft::InstallSnapshotRequest {
+    let chunk = openraft_legacy::network_v1::InstallSnapshotRequest {
         vote: Vote::new_committed(99, 9),
         meta: SnapshotMeta {
             last_log_id: None,

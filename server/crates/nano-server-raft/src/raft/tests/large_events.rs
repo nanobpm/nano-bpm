@@ -30,7 +30,7 @@ fn thread_bytes() -> (u64, u64) {
 /// leader does not know it and sends the deploy again.
 struct LosesAnswers {
     cluster: LocalCluster,
-    member: Arc<OnceLock<(NodeId, openraft::Raft<RaftConfig>)>>,
+    member: Arc<OnceLock<(NodeId, crate::oraft::Raft)>>,
 }
 
 impl RaftTransport for LosesAnswers {
@@ -51,7 +51,7 @@ impl RaftTransport for LosesAnswers {
             };
             let lost = oversized.is_some_and(|deploy| {
                 self.member.get().is_some_and(|(id, raft)| {
-                    *id == target && raft.metrics().borrow().last_applied < Some(deploy)
+                    *id == target && raft.metrics().borrow_watched().last_applied < Some(deploy)
                 })
             });
             let answer = self.cluster.send(target, partition, req).await;

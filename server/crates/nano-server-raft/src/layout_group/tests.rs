@@ -323,7 +323,7 @@ async fn no_message_is_over_the_limit() {
     };
     let id = |index| alias::LogIdOf::<LayoutConfig>::new(leader(1, 0), index);
     let append = |nodes, entries: u64| AppendEntriesRequest {
-        vote: openraft::Vote::new(1, 0),
+        vote: openraft::alias::VoteOf::<LayoutConfig>::new(1, 0),
         prev_log_id: None,
         entries: (0..entries)
             .map(|index| openraft::Entry {
@@ -368,7 +368,7 @@ async fn a_snapshot_larger_than_a_message_is_installed() {
     let log_id = alias::LogIdOf::<LayoutConfig>::new(leader(1, 0), 5);
     snapshot.meta.last_log_id = Some(log_id);
     snapshot.snapshot = Cursor::new(serde_json::to_vec(&Some(&layout)).unwrap());
-    let vote = openraft::Vote::new_committed(1, 0);
+    let vote = openraft::alias::VoteOf::<LayoutConfig>::new_committed(1, 0);
     let mut connection = Connection {
         transport: Arc::new(From(c.wire.clone())),
         group: r.group_id(),
@@ -648,7 +648,7 @@ async fn the_group_forms_when_the_first_candidate_dies_after_its_votes() {
     let request = serde_json::to_value(LayoutRequest::Raft {
         group: r.group_id(),
         message: RaftMessage::Vote(VoteRequest::new(
-            openraft::Vote::new(1, 0),
+            openraft::alias::VoteOf::<LayoutConfig>::new(1, 0),
             Some(openraft::LogId::default()),
         )),
     })

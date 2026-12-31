@@ -10,7 +10,7 @@ use super::*;
 
 /// Purges the store up to the armed log id right before the next read by a
 /// replication task, i.e. after the range was chosen.
-type PurgeBeforeRead = Arc<Mutex<Option<LogId<NodeId>>>>;
+type PurgeBeforeRead = Arc<Mutex<Option<LogId>>>;
 
 #[derive(Clone, Default)]
 pub(super) struct CompactingLogStore {
@@ -28,7 +28,7 @@ impl RaftLogReader<RaftConfig> for CompactingReader {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<RaftConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<Entry>, std::io::Error> {
         let armed = self.0.purge.lock().expect("purge hook").take();
         if let Some(upto) = armed {
             self.0.inner.purge(upto).await?;
@@ -41,7 +41,7 @@ impl RaftLogReader<RaftConfig> for CompactingLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<RaftConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<Entry>, std::io::Error> {
         self.inner.try_get_log_entries(range).await
     }
 }
@@ -49,7 +49,7 @@ impl RaftLogReader<RaftConfig> for CompactingLogStore {
 impl RaftLogStorage<RaftConfig> for CompactingLogStore {
     type LogReader = CompactingReader;
 
-    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, std::io::Error> {
         self.inner.get_log_state().await
     }
 
@@ -57,7 +57,7 @@ impl RaftLogStorage<RaftConfig> for CompactingLogStore {
         CompactingReader(self.clone())
     }
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
         if let Some(raft) = self.elect_during_vote_save.get()
             && !vote.is_committed()
         {
@@ -67,7 +67,7 @@ impl RaftLogStorage<RaftConfig> for CompactingLogStore {
         self.inner.save_vote(vote).await
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
+    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
         self.inner.read_vote().await
     }
 
@@ -75,35 +75,35 @@ impl RaftLogStorage<RaftConfig> for CompactingLogStore {
         &mut self,
         entries: I,
         callback: openraft::storage::LogFlushed<RaftConfig>,
-    ) -> Result<(), StorageError<NodeId>>
+    ) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<RaftConfig>> + OptionalSend,
+        I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
         self.inner.append(entries, callback).await
     }
 
-    async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn truncate(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
         self.inner.truncate(log_id).await
     }
 
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
         self.inner.purge(log_id).await
     }
 
     async fn save_committed(
         &mut self,
-        committed: Option<LogId<NodeId>>,
-    ) -> Result<(), StorageError<NodeId>> {
+        committed: Option<LogId>,
+    ) -> Result<(), std::io::Error> {
         self.inner.save_committed(committed).await
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
+    async fn read_committed(&mut self) -> Result<Option<LogId>, std::io::Error> {
         self.inner.read_committed().await
     }
 }
 
-pub(super) type Raft = openraft::Raft<RaftConfig>;
+pub(super) type Raft = crate::oraft::Raft;
 
 /// Delivers every RPC to the one follower.
 #[derive(Default)]
@@ -160,7 +160,7 @@ pub(super) async fn boot(
         .expect("raft")
 }
 
-async fn write(raft: &Raft) -> LogId<NodeId> {
+async fn write(raft: &Raft) -> LogId {
     let batch = ReplicatedBatch::new(vec![]);
     raft.client_write(batch).await.expect("write").log_id
 }
@@ -174,7 +174,7 @@ async fn follower_catches_up(max_payload_entries: u64, snapshot_exists: bool) {
     let leader = boot(0, max_payload_entries, store, transport.clone()).await;
     let nodes = BTreeMap::from([(0, BasicNode::new("leader"))]);
     leader.initialize(nodes).await.expect("initialize");
-    let elected = || leader.metrics().borrow().current_leader == Some(0);
+    let elected = || leader.metrics().borrow_watched().current_leader == Some(0);
     assert!(wait_until(10_000, elected).await, "no leader");
 
     let mut compacted = write(&leader).await;
@@ -183,7 +183,7 @@ async fn follower_catches_up(max_payload_entries: u64, snapshot_exists: bool) {
     }
     if snapshot_exists {
         leader.trigger().snapshot().await.expect("snapshot");
-        let built = || leader.metrics().borrow().snapshot == Some(compacted);
+        let built = || leader.metrics().borrow_watched().snapshot == Some(compacted);
         assert!(wait_until(10_000, built).await, "no snapshot");
     }
 
@@ -199,19 +199,19 @@ async fn follower_catches_up(max_payload_entries: u64, snapshot_exists: bool) {
 
     let caught_up = |upto| {
         let follower = follower.clone();
-        move || follower.metrics().borrow().last_applied >= Some(upto)
+        move || follower.metrics().borrow_watched().last_applied >= Some(upto)
     };
     assert!(
         wait_until(10_000, caught_up(compacted)).await,
         "the follower never got the compacted entries: {:?}",
-        follower.metrics().borrow()
+        follower.metrics().borrow_watched()
     );
     assert!(
         purge.lock().expect("purge hook").is_none(),
         "the range was compacted before it was read"
     );
     assert!(
-        follower.metrics().borrow().snapshot >= Some(compacted),
+        follower.metrics().borrow_watched().snapshot >= Some(compacted),
         "caught up by snapshot"
     );
 
@@ -219,7 +219,7 @@ async fn follower_catches_up(max_payload_entries: u64, snapshot_exists: bool) {
     assert!(
         wait_until(10_000, caught_up(next)).await,
         "log replication does not go on: {:?}",
-        follower.metrics().borrow()
+        follower.metrics().borrow_watched()
     );
     leader.shutdown().await.expect("shutdown leader");
     follower.shutdown().await.expect("shutdown follower");
