@@ -435,8 +435,8 @@ async fn a_new_leader_starts_the_first_copy_over() {
 /// newer vote: that leader steps down on this answer, but retries an error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_follower_with_a_stopped_copy_still_rejects_a_stale_leader() {
-    use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse};
-    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Vote};
+    use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest};
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, SnapshotMeta, Vote};
 
     use crate::raft_net::{RaftRpcRequest, RaftRpcResponse};
 
@@ -488,6 +488,36 @@ async fn a_follower_with_a_stopped_copy_still_rejects_a_stale_leader() {
         .await
         .expect_err("no acknowledgement");
     assert_eq!((status, why.as_str()), (500, "the first copy is cut off"));
+
+    // The same for a snapshot past the limit, none of which is received.
+    let snapshot = |vote: Vote<u64>| {
+        let leader = CommittedLeaderId::new(vote.leader_id.term, vote.leader_id.node_id);
+        let req = RaftRpcRequest::InstallSnapshot(InstallSnapshotRequest {
+            vote,
+            meta: SnapshotMeta {
+                last_log_id: Some(LogId::new(leader, last + 1)),
+                ..SnapshotMeta::default()
+            },
+            offset: 0,
+            data: vec![0; 8],
+            done: true,
+        });
+        serde_json::to_string(&req).expect("a request")
+    };
+    let answer = node
+        .dispatch_raft_rpc(0, &snapshot(Vote::new_committed(0, 0)), false)
+        .await
+        .expect("a rejection, not an error");
+    match serde_json::from_value(answer).expect("a raft answer") {
+        RaftRpcResponse::InstallSnapshot(newer) => assert_eq!(newer.vote, vote),
+        other => panic!("not a rejection: {other:?}"),
+    }
+    let (status, why) = node
+        .dispatch_raft_rpc(0, &snapshot(vote), false)
+        .await
+        .expect_err("no acknowledgement");
+    assert_eq!((status, why.as_str()), (500, "the first copy is cut off"));
+    assert_eq!(progress(node).0, Some(last), "nothing was received");
     c.end().await;
 }
 

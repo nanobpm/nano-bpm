@@ -4377,10 +4377,8 @@ impl ServerImpl {
             .map_err(|e| (500u16, e))?;
         // Debug hook (#4995): never limited in production.
         let cut = match self.copy_limit(partition) {
-            Some(limit) => {
-                crate::raft::cut_copy(limit, &mut req).map_err(|e| (500u16, e.to_string()))?
-            }
-            None => false,
+            Some(limit) => crate::raft::cut_copy(limit, &mut req),
+            None => crate::raft::Cut::Nothing,
         };
         let leader_commit = crate::raft::RaftPartition::leader_commit_of(&req);
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
@@ -4406,9 +4404,7 @@ impl ServerImpl {
             ));
         }
         part.observe_leader_commit(leader_commit, &resp);
-        if cut && crate::raft::acknowledges_all(&resp) {
-            return Err((500u16, "the first copy is cut off".to_string()));
-        }
+        let resp = cut.answer(resp).map_err(|e| (500u16, e.to_string()))?;
         serde_json::to_value(resp).map_err(|e| (500u16, format!("encode raft response: {e}")))
     }
 }

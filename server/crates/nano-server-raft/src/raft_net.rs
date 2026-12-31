@@ -773,18 +773,13 @@ impl PartitionConnection {
     async fn send(&self, mut req: RaftRpcRequest) -> Result<RaftRpcResponse, TransportError> {
         self.outbound_opened().await;
         let cut = match (self.copy_limit)(self.partition, Some(self.target)) {
-            Some(limit) => {
-                crate::raft::cut_copy(limit, &mut req).map_err(|e| TransportError(e.into()))?
-            }
-            None => false,
+            Some(limit) => crate::raft::cut_copy(limit, &mut req),
+            None => crate::raft::Cut::Nothing,
         };
         let reply = self.transport.send(self.target, self.partition, req).await;
         self.failed_targets.record(self.target, reply.is_err());
         self.outbound_opened().await;
-        if cut && reply.as_ref().is_ok_and(crate::raft::acknowledges_all) {
-            return Err(TransportError("debug: entries were held back".into()));
-        }
-        reply
+        cut.answer(reply?).map_err(|e| TransportError(e.into()))
     }
 
     /// Resolves once the outbound gate is open.
@@ -3795,9 +3790,13 @@ mod codec_tests {
         });
     }
 
-    /// Acknowledges everything, and keeps what it was asked to carry.
+    /// Acknowledges everything, or rejects each append with the newer vote, and
+    /// keeps what it was asked to carry.
     #[derive(Default)]
-    struct Carried(Mutex<Vec<RaftRpcRequest>>);
+    struct Carried(
+        Mutex<Vec<RaftRpcRequest>>,
+        Mutex<Option<openraft::Vote<NodeId>>>,
+    );
 
     impl RaftTransport for Carried {
         fn send<'a>(
@@ -3808,7 +3807,11 @@ mod codec_tests {
         ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
             let resp = match &req {
                 RaftRpcRequest::AppendEntries(_) => {
-                    RaftRpcResponse::AppendEntries(AppendEntriesResponse::Success)
+                    let newer = *self.1.lock().unwrap();
+                    RaftRpcResponse::AppendEntries(newer.map_or(
+                        AppendEntriesResponse::Success,
+                        AppendEntriesResponse::HigherVote,
+                    ))
                 }
                 RaftRpcRequest::Vote(v) => {
                     RaftRpcResponse::Vote(VoteResponse::new(v.vote, None, true))
@@ -3863,8 +3866,21 @@ mod codec_tests {
             matches!(refused, Err(RPCError::Unreachable(_))),
             "{refused:?}"
         );
-        assert!(carried.0.lock().unwrap().is_empty(), "a chunk was sent");
+        let sent = std::mem::take(&mut *carried.0.lock().unwrap());
+        assert!(
+            matches!(&sent[..], [RaftRpcRequest::AppendEntries(a)]
+                if a.vote == vote && a.entries.is_empty() && a.leader_commit.is_none()),
+            "only the vote is sent: {sent:?}"
+        );
         assert_eq!(to.snapshot_progress.bytes_sent(2), None);
+
+        // A stale leader steps down on the newer vote, but retries an error.
+        let newer = Vote::new_committed(2, 1);
+        *carried.1.lock().unwrap() = Some(newer);
+        let rejected = to.install_snapshot(snapshot(3), option()).await;
+        assert_eq!(rejected.expect("a rejection, not an error").vote, newer);
+        *carried.1.lock().unwrap() = None;
+        carried.0.lock().unwrap().clear();
 
         let cut = to.append_entries(append(0..5), option()).await;
         assert!(matches!(cut, Err(RPCError::Unreachable(_))), "{cut:?}");

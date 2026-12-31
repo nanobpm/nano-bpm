@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use openraft::raft::AppendEntriesResponse;
+use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotResponse};
 
 use crate::raft_net::{RaftRpcRequest, RaftRpcResponse};
 
@@ -47,40 +47,68 @@ fn listed(limits: &str, partition: u64, to: Option<u64>) -> Option<u64> {
     })
 }
 
-/// Drops the log entries past the first `limit` from `req`. `Ok(true)`: some
-/// were dropped, so the sender must not take the answer as an acknowledgement
-/// ([`acknowledges_all`]).
-/// `Err`: `req` is a snapshot that covers more, which must not be dispatched.
-pub fn cut_copy(limit: u64, req: &mut RaftRpcRequest) -> Result<bool, &'static str> {
+/// What [`cut_copy`] held back from a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "the answer to a cut request must pass through `Cut::answer`"]
+pub enum Cut {
+    Nothing,
+    /// Some or all of the log entries.
+    Entries,
+    /// A snapshot: only its sender's vote is left, as an append of nothing.
+    Snapshot,
+}
+
+/// Takes out of `req` what lies past the first `limit` log entries. The request
+/// is still dispatched, so that the receiver checks the sender's vote.
+pub fn cut_copy(limit: u64, req: &mut RaftRpcRequest) -> Cut {
     match req {
         RaftRpcRequest::AppendEntries(append) => {
             let sent = append.entries.len();
             append.entries.retain(|e| e.log_id.index < limit);
-            Ok(append.entries.len() < sent)
+            if append.entries.len() < sent {
+                Cut::Entries
+            } else {
+                Cut::Nothing
+            }
         }
         RaftRpcRequest::InstallSnapshot(install)
             if super::first_copy::entries_through(install.meta.last_log_id) > limit =>
         {
-            Err("debug: the snapshot covers more than this copy may hold")
+            *req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: install.vote,
+                prev_log_id: None,
+                entries: Vec::new(),
+                leader_commit: None,
+            });
+            Cut::Snapshot
         }
-        RaftRpcRequest::InstallSnapshot(_) | RaftRpcRequest::Vote(_) => Ok(false),
+        RaftRpcRequest::InstallSnapshot(_) | RaftRpcRequest::Vote(_) => Cut::Nothing,
     }
 }
 
-/// Whether openraft takes `resp` to mean that the follower holds every entry of
-/// the request, which is wrong for one that [`cut_copy`] shortened. Any other
-/// answer must reach the leader as it is: it steps down on a `HigherVote`, but
-/// only retries an error.
-pub fn acknowledges_all(resp: &RaftRpcResponse) -> bool {
-    matches!(
-        resp,
-        RaftRpcResponse::AppendEntries(AppendEntriesResponse::Success)
-    )
+impl Cut {
+    /// The answer to the request as it was before the cut. `Err`: it would tell
+    /// the leader that the follower holds what was held back. A `HigherVote`
+    /// always reaches the leader: it steps down on one, but only retries an error.
+    pub fn answer(self, resp: RaftRpcResponse) -> Result<RaftRpcResponse, &'static str> {
+        use AppendEntriesResponse::{HigherVote, Success};
+        match (self, resp) {
+            (Cut::Snapshot, RaftRpcResponse::AppendEntries(HigherVote(vote))) => {
+                Ok(RaftRpcResponse::InstallSnapshot(InstallSnapshotResponse {
+                    vote,
+                }))
+            }
+            (Cut::Snapshot, _) | (Cut::Entries, RaftRpcResponse::AppendEntries(Success)) => {
+                Err("the first copy is cut off")
+            }
+            (Cut::Entries | Cut::Nothing, resp) => Ok(resp),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest};
+    use openraft::raft::InstallSnapshotRequest;
     use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, SnapshotMeta, Vote};
 
     use super::*;
@@ -115,9 +143,13 @@ mod tests {
                 leader_commit: None,
             })
         };
-        for (sent, kept, cut) in [(0..3, 3, false), (0..5, 3, true), (3..5, 0, true)] {
+        for (sent, kept, cut) in [
+            (0..3, 3, Cut::Nothing),
+            (0..5, 3, Cut::Entries),
+            (3..5, 0, Cut::Entries),
+        ] {
             let mut req = append(sent);
-            assert_eq!(cut_copy(3, &mut req), Ok(cut));
+            assert_eq!(cut_copy(3, &mut req), cut);
             let RaftRpcRequest::AppendEntries(req) = req else {
                 unreachable!("still an append")
             };
@@ -126,34 +158,53 @@ mod tests {
     }
 
     #[test]
-    fn only_a_full_acknowledgement_is_withheld() {
+    fn only_a_full_acknowledgement_of_a_cut_append_is_withheld() {
         let answer = RaftRpcResponse::AppendEntries;
-        assert!(acknowledges_all(&answer(AppendEntriesResponse::Success)));
+        let full = || answer(AppendEntriesResponse::Success);
+        assert!(Cut::Entries.answer(full()).is_err());
+        assert!(Cut::Nothing.answer(full()).is_ok());
         for passed_on in [
             AppendEntriesResponse::HigherVote(Vote::new_committed(2, 1)),
             AppendEntriesResponse::Conflict(None),
             // It names the last entry the follower holds.
             AppendEntriesResponse::PartialSuccess(Some(at(2))),
         ] {
-            assert!(!acknowledges_all(&answer(passed_on)));
+            assert!(Cut::Entries.answer(answer(passed_on)).is_ok());
         }
     }
 
     #[test]
-    fn a_snapshot_past_the_limit_is_refused() {
+    fn a_snapshot_past_the_limit_leaves_only_the_vote() {
+        let vote = Vote::new_committed(1, 0);
         let snapshot = |last| {
             RaftRpcRequest::InstallSnapshot(InstallSnapshotRequest {
-                vote: Vote::new_committed(1, 0),
+                vote,
                 meta: SnapshotMeta {
                     last_log_id: Some(at(last)),
                     ..SnapshotMeta::default()
                 },
                 offset: 0,
-                data: Vec::new(),
+                data: vec![0; 8],
                 done: true,
             })
         };
-        assert_eq!(cut_copy(3, &mut snapshot(2)), Ok(false));
-        assert!(cut_copy(3, &mut snapshot(3)).is_err());
+        assert_eq!(cut_copy(3, &mut snapshot(2)), Cut::Nothing);
+        let mut req = snapshot(3);
+        assert_eq!(cut_copy(3, &mut req), Cut::Snapshot);
+        let RaftRpcRequest::AppendEntries(left) = req else {
+            panic!("still a snapshot: {req:?}")
+        };
+        assert_eq!((left.vote, left.prev_log_id), (vote, None));
+        assert!(left.entries.is_empty() && left.leader_commit.is_none());
+
+        let answer = |resp| Cut::Snapshot.answer(RaftRpcResponse::AppendEntries(resp));
+        let newer = Vote::new_committed(2, 1);
+        let rejected = answer(AppendEntriesResponse::HigherVote(newer));
+        assert!(
+            matches!(&rejected, Ok(RaftRpcResponse::InstallSnapshot(r)) if r.vote == newer),
+            "{rejected:?}"
+        );
+        assert!(answer(AppendEntriesResponse::Success).is_err());
+        assert!(answer(AppendEntriesResponse::Conflict(None)).is_err());
     }
 }
