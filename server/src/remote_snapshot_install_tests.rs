@@ -45,7 +45,7 @@ fn shared_prefix(journal: &mut Journal) -> (Key, Key) {
 }
 
 /// Waits until the exporter projected everything `handle`'s journal queued.
-pub(crate) async fn projected(handle: &DeepthiHandle) {
+async fn projected(handle: &DeepthiHandle) {
     handle
         .with(|j| j.projection_fence())
         .await
