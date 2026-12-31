@@ -7474,6 +7474,46 @@ type ReplicaSeedGate =
 #[cfg(test)]
 type PartitionSignal = Arc<std::sync::Mutex<Option<(u64, std::sync::mpsc::Sender<()>)>>>;
 
+/// How long a test may hold a Raft core before the hold gives up (#5061).
+#[cfg(test)]
+const CORE_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Queues a stall of `part`'s Raft core: it holds the core until the returned
+/// sender is used, and then for `stall`. The hold is bounded, and dropping the
+/// sender ends it. A stall that is never started is skipped, which a test sees
+/// as a short wait (#5061).
+#[cfg(test)]
+fn queue_core_stall(
+    part: &crate::raft::RaftPartition,
+    stall: std::time::Duration,
+) -> std::sync::mpsc::Sender<()> {
+    let (start, until_started) = std::sync::mpsc::channel::<()>();
+    part.raft.external_request(move |_| {
+        tokio::task::block_in_place(|| {
+            if until_started.recv_timeout(CORE_HOLD_LIMIT).is_ok() {
+                std::thread::sleep(stall);
+            }
+        });
+    });
+    start
+}
+
+/// Awaits `waiting` and returns how long it took. Starts the stall behind
+/// `start` once `waiting` has been polled and so has fixed its deadline: no
+/// scheduling of this task can shorten what the wait has to outlast (#5061).
+#[cfg(test)]
+async fn start_stall_once_waiting<T>(
+    start: std::sync::mpsc::Sender<()>,
+    waiting: impl std::future::Future<Output = T>,
+) -> (T, std::time::Duration) {
+    let started = std::time::Instant::now();
+    // `join!` first polls in order: the wait before the start of the stall.
+    let (output, ()) = tokio::join!(waiting, async {
+        start.send(()).ok();
+    });
+    (output, started.elapsed())
+}
+
 /// Test-only probe shared by every rebuild critical section: the live depth and
 /// its high-water mark. One per `ServerImpl` (the rebuild lock is per-partition,
 /// but the tests drive a single partition, so a node-wide probe suffices).
@@ -7520,9 +7560,12 @@ pub(crate) struct RebuildDepthProbe {
     election_stall_start: PartitionSignal,
     /// How long the leadership wait of the stalled election took (#5061).
     pub(crate) stalled_election_wait: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
-    /// Stalls the Raft core of the partition's member for the duration, from
-    /// the moment its seed-snapshot wait starts (#5061).
+    /// Stalls the Raft core of the partition's member until its seed-snapshot
+    /// wait has started and then for the duration (#5061).
     pub(crate) stall_seed_snapshot: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
+    /// How long the stalled seed-snapshot wait took (#5061).
+    pub(crate) stalled_seed_snapshot_wait:
+        Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
@@ -24922,9 +24965,6 @@ impl ServerImpl {
     /// until both are queued, and the stall lasts its duration from the start of
     /// the leadership wait ([`Self::start_election_stall_once_waiting`]), so no
     /// scheduling of this task can shorten what that wait has to outlast.
-    ///
-    /// Each hold is bounded, and dropping its sender ends it. A stall that is
-    /// never started is skipped, which the test sees as a short wait.
     #[cfg(test)]
     async fn initialize_with_stalled_election(
         &self,
@@ -24932,7 +24972,6 @@ impl ServerImpl {
         part: &crate::raft::RaftPartition,
         members: std::collections::BTreeMap<u64, openraft::BasicNode>,
     ) -> anyhow::Result<()> {
-        const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
         let armed = self
             .rebuild_depth_probe
             .stall_election
@@ -24943,25 +24982,18 @@ impl ServerImpl {
             return part.initialize(members).await;
         };
         let (queued, until_queued) = std::sync::mpsc::channel::<()>();
-        let (start, until_started) = std::sync::mpsc::channel::<()>();
-        *self
-            .rebuild_depth_probe
-            .election_stall_start
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((p, start));
         part.raft.external_request(move |_| {
-            tokio::task::block_in_place(|| until_queued.recv_timeout(HOLD_LIMIT).ok());
+            tokio::task::block_in_place(|| until_queued.recv_timeout(CORE_HOLD_LIMIT).ok());
         });
         // `join!` first polls in order: the initialization is queued before the
         // stall.
         let (initialized, ()) = tokio::join!(part.raft.initialize(members), async {
-            part.raft.external_request(move |_| {
-                tokio::task::block_in_place(|| {
-                    if until_started.recv_timeout(HOLD_LIMIT).is_ok() {
-                        std::thread::sleep(stall);
-                    }
-                });
-            });
+            let start = queue_core_stall(part, stall);
+            *self
+                .rebuild_depth_probe
+                .election_stall_start
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((p, start));
             queued.send(()).ok();
         });
         Ok(initialized?)
@@ -24985,17 +25017,43 @@ impl ServerImpl {
         let Some((_, start)) = stalled else {
             return leading.await;
         };
-        let started = std::time::Instant::now();
-        // `join!` first polls in order: the wait before the start of the stall.
-        let (led, ()) = tokio::join!(leading, async {
-            start.send(()).ok();
-        });
+        let (led, waited) = start_stall_once_waiting(start, leading).await;
         *self
             .rebuild_depth_probe
             .stalled_election_wait
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((p, started.elapsed()));
+            .unwrap_or_else(|e| e.into_inner()) = Some((p, waited));
         led
+    }
+
+    /// Awaits `compacting`, the seed-snapshot wait of `p`. When a test armed
+    /// `stall_seed_snapshot` for `p`, the core of `part` is held before the wait
+    /// starts, the stall's duration starts once the wait has fixed its deadline,
+    /// and the wait's length is recorded (#5061).
+    #[cfg(test)]
+    async fn stall_seed_snapshot_once_waiting<T>(
+        &self,
+        part: &crate::raft::RaftPartition,
+        p: u64,
+        compacting: impl std::future::Future<Output = T>,
+    ) -> T {
+        let armed = self
+            .rebuild_depth_probe
+            .stall_seed_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_if(|(at, _)| *at == p);
+        let Some((_, stall)) = armed else {
+            return compacting.await;
+        };
+        let start = queue_core_stall(part, stall);
+        let (compacted, waited) = start_stall_once_waiting(start, compacting).await;
+        *self
+            .rebuild_depth_probe
+            .stalled_seed_snapshot_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((p, waited));
+        compacted
     }
 
     /// The PEER half of [`Self::promote_partition`]: announces the promotion of
@@ -25387,21 +25445,10 @@ impl ServerImpl {
         let compaction = if purged {
             None
         } else {
+            let compacting = part.compact_to_applied(wait_ms);
             #[cfg(test)]
-            {
-                let armed = self
-                    .rebuild_depth_probe
-                    .stall_seed_snapshot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take_if(|(at, _)| *at == p);
-                if let Some((_, stall)) = armed {
-                    part.raft.external_request(move |_| {
-                        tokio::task::block_in_place(|| std::thread::sleep(stall));
-                    });
-                }
-            }
-            Some(part.compact_to_applied(wait_ms).await)
+            let compacting = self.stall_seed_snapshot_once_waiting(part, p, compacting);
+            Some(compacting.await)
         };
         if let Some(Err(e)) = &compaction {
             tracing::warn!(

@@ -4620,20 +4620,23 @@ async fn a_slow_seed_snapshot_does_not_fail_an_observer_promotion() {
     let observer = &nodes[OBSERVER as usize];
     let stall = std::time::Duration::from_millis(crate::LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS)
         + std::time::Duration::from_secs(1);
-    let probe = &observer.rebuild_depth_probe.stall_seed_snapshot;
-    // The stall starts with p0's snapshot wait, so how long the promotions
-    // before it take cannot shorten what that wait has to outlast.
-    *probe.lock().expect("probe lock") = Some((0, stall));
-    let started = std::time::Instant::now();
+    *observer
+        .rebuild_depth_probe
+        .stall_seed_snapshot
+        .lock()
+        .expect("probe lock") = Some((0, stall));
     let report = observer
         .promote_observer(1)
         .await
         .expect("a slow snapshot only delays the promotion");
-    assert!(started.elapsed() >= stall, "the snapshot was stalled");
-    assert_eq!(
-        *probe.lock().expect("probe lock"),
-        None,
-        "p0's snapshot wait took the stall"
+    let waited = *observer
+        .rebuild_depth_probe
+        .stalled_seed_snapshot_wait
+        .lock()
+        .expect("probe lock");
+    assert!(
+        waited.is_some_and(|(p, waited)| p == 0 && waited >= stall),
+        "p0's snapshot wait took the stall of {stall:?}: {waited:?}"
     );
     assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
 }
