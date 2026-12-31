@@ -15,9 +15,19 @@ use nanobpmn_read_model::{
 /// The read-model queries the shared search/get pipelines need.
 pub trait ReadSource {
     fn process_instance(&self, key: Key) -> Option<ProcessInstanceRow>;
-    /// Total number of process instances (unfiltered). Never waits for the
+    /// Total number of process instances (unfiltered), and whether there may be
+    /// more: only a split store (ADR 0075) stops counting. Never waits for the
     /// writer: while it is busy this is the last committed export's count (#4392).
-    fn instance_count(&self) -> usize;
+    fn instance_total(&self) -> (usize, bool);
+    /// Whether the history is in files of its own (ADR 0075), so that a read
+    /// can cost more than its page.
+    fn is_split(&self) -> bool;
+    /// Makes every read on this thread see one snapshot per split store until
+    /// the guard is dropped (ADR 0075, Q5). Nothing on a store in one file.
+    fn pin(&self) -> query::conn::Pins;
+    /// [`Self::pin`] for a request that may read a whole table: it takes no
+    /// connection an indexed read needs (#4392).
+    fn pin_scan(&self) -> query::conn::Pins;
     /// Unfiltered newest-first (`key DESC`) page, bounded in the store.
     fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow>;
     /// Unfiltered oldest-first (`key ASC`) page, bounded in the store (#3103).
@@ -68,9 +78,21 @@ macro_rules! impl_read_source {
                 let $s = self;
                 $inner.process_instance(key)
             }
-            fn instance_count(&self) -> usize {
+            fn instance_total(&self) -> (usize, bool) {
                 let $s = self;
-                $inner.instance_count_nonblocking()
+                $inner.instance_total()
+            }
+            fn is_split(&self) -> bool {
+                let $s = self;
+                $inner.is_split()
+            }
+            fn pin(&self) -> $crate::readstore::query::conn::Pins {
+                let $s = self;
+                $inner.pin()
+            }
+            fn pin_scan(&self) -> $crate::readstore::query::conn::Pins {
+                let $s = self;
+                $inner.pin_scan()
             }
             fn newest_process_instances(
                 &self,
@@ -210,6 +232,7 @@ mod tests {
         let opts = ReadOptions {
             budget: RowBudget(100),
             explain: false,
+            split: None,
         };
         let (page, stats) = src
             .select_keys(&JOBS_BY_KEY, &spec, opts, &mut |_, _, _| Ok(true))

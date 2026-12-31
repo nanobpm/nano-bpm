@@ -59,6 +59,7 @@ pub const ROUTES: &[SearchRoute] = &[
                     ReadOptions {
                         budget: RowBudget(limit + 2),
                         explain: false,
+                        split: None,
                     },
                     &mut |_, _, _| Ok(true),
                 )
@@ -125,6 +126,7 @@ pub const ROUTES: &[SearchRoute] = &[
                     ReadOptions {
                         budget: RowBudget(limit + 2),
                         explain: false,
+                        split: None,
                     },
                     &mut |_, _, _| Ok(true),
                 )
@@ -166,6 +168,7 @@ pub const ROUTES: &[SearchRoute] = &[
                     ReadOptions {
                         budget: RowBudget(limit + 2),
                         explain: false,
+                        split: None,
                     },
                     &mut |_, _, _| Ok(true),
                 )
@@ -210,6 +213,7 @@ pub const ROUTES: &[SearchRoute] = &[
                     ReadOptions {
                         budget: RowBudget(limit + 2),
                         explain: false,
+                        split: None,
                     },
                     &mut |_, _, _| Ok(true),
                 )
@@ -249,6 +253,7 @@ pub const ROUTES: &[SearchRoute] = &[
                     ReadOptions {
                         budget: RowBudget(limit + 2),
                         explain: false,
+                        split: None,
                     },
                     &mut |_, _, _| Ok(true),
                 )
@@ -290,6 +295,7 @@ pub const ROUTES: &[SearchRoute] = &[
                     ReadOptions {
                         budget: RowBudget(limit + 2),
                         explain: false,
+                        split: None,
                     },
                     &mut |_, _, _| Ok(true),
                 )

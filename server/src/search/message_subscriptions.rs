@@ -6,7 +6,7 @@
 
 use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_read_model::query::resources::message_subscriptions as layer;
-use nanobpmn_read_model::query::{Op, Predicate, ReadModelError, Value};
+use nanobpmn_read_model::query::{Allowance, Op, Predicate, ReadModelError, Value};
 
 #[allow(
     unused_imports,
@@ -519,6 +519,7 @@ impl ServerImpl {
         budget: usize,
         restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
+        let _snapshot = self.store.pin();
         let wants = SourceWants::of(filter, history);
         let pinned = if wants.open {
             pushed.predicates("messageSubscriptionKey", false)
@@ -1369,6 +1370,16 @@ fn walk_admitted(order: layer::CorrelationOrder, pushed: &Pushed, restricted: bo
 /// a logarithmic number of times, never once per page row.
 const WALK_CHUNK: usize = 256;
 
+/// The first chunk of a walk that keeps `keep` matches. Every store of a split
+/// shard reads a whole chunk, so a small page starts with a small one.
+fn first_chunk(shard: &ReadStore, keep: usize) -> usize {
+    if shard.is_split() && keep > 0 {
+        keep.min(WALK_CHUNK)
+    } else {
+        WALK_CHUNK
+    }
+}
+
 /// A correlated search page and its response envelope.
 struct CorrPage {
     items: Vec<CorrEntry>,
@@ -1598,6 +1609,7 @@ impl ServerImpl {
         page: Option<&models::SearchQueryPageRequest>,
         visible: Option<&[String]>,
     ) -> Result<CorrPage, CorrPageError> {
+        let _snapshot = self.store.pin();
         let rows = self.correlation_rows(pushed, true, CANDIDATE_BUDGET, false, visible, false)?;
         let matched: Vec<CorrEntry> = self
             .correlated_entries(rows)?
@@ -1618,8 +1630,8 @@ impl ServerImpl {
         shard: &ReadStore,
         walk: &CorrWalk<'_>,
         from: Option<layer::CorrelationPos>,
-        keep: usize,
-        count_upto: usize,
+        (keep, count_upto): (usize, usize),
+        split: &mut Allowance,
     ) -> Result<WalkOut<CorrEntry>, NarrowFilter> {
         let mut pos = from;
         let mut out = WalkOut {
@@ -1628,7 +1640,7 @@ impl ServerImpl {
             budget_stopped: false,
         };
         let mut scanned = 0usize;
-        let mut chunk = WALK_CHUNK;
+        let mut chunk = first_chunk(shard, keep);
         // Up to `budget + 1` rows are read: the extra row is only a probe
         // that another candidate exists, so a shard holding exactly
         // `budget` candidates is served (and counted) exactly, as the
@@ -1636,18 +1648,25 @@ impl ServerImpl {
         let reach = walk.budget.saturating_add(1);
         while out.counted < count_upto.max(keep) {
             let n = chunk.min(reach.saturating_sub(scanned));
-            let mut rows = shard
-                .with_read_conn(|c| {
-                    layer::correlations_in_order_visible(
-                        c,
-                        walk.predicates,
-                        (walk.order, walk.descending, walk.backwards),
-                        pos.as_ref(),
-                        (n, walk.budget),
-                        walk.visible,
-                    )
-                })
-                .map_err(narrow)?;
+            let read = shard.with_read_conn(|c| {
+                layer::correlations_in_order_visible(
+                    c,
+                    walk.predicates,
+                    (walk.order, walk.descending, walk.backwards),
+                    pos.as_ref(),
+                    (n, walk.budget),
+                    walk.visible,
+                    split,
+                )
+            });
+            let mut rows = match read.map_err(narrow) {
+                // Nothing is left to count with: the total is a lower bound.
+                Err(NarrowFilter::Budget(_)) if split.is_spent() && out.kept.len() >= keep => {
+                    out.budget_stopped = true;
+                    break;
+                }
+                r => r?,
+            };
             let exhausted = rows.len() < n;
             let in_budget = walk.budget.saturating_sub(scanned);
             let over = rows.len() > in_budget;
@@ -1739,6 +1758,7 @@ impl ServerImpl {
         page: Option<&models::SearchQueryPageRequest>,
         (budget, visible): (usize, Option<&[String]>),
     ) -> Result<CorrPage, CorrPageError> {
+        let _snapshot = self.store.pin();
         let window = page_window::<(u64, u64)>(page).map_err(CorrPageError::Cursor)?;
         let pinned = match window {
             PageWindow::Forward { after, .. } => after,
@@ -1796,6 +1816,9 @@ impl ServerImpl {
             budget,
             visible,
         };
+        // One allowance for all the split stores; the page is paid first.
+        let mut split = Allowance::for_files(budget.saturating_add(1));
+        let page_first = shards.iter().any(|s| s.is_split());
         // (from, backwards, keep, whether this walk also counts the total)
         let (from, backwards, keep, counts) = match window {
             PageWindow::Forward {
@@ -1820,6 +1843,7 @@ impl ServerImpl {
                 false,
             ),
         };
+        let counts = counts && !page_first;
         // Every shard counts under its own budget, exactly as the reference
         // path reads each shard under its own budget, and the counts sum
         // unclipped: a shard that stopped at its budget makes the total a
@@ -1833,8 +1857,13 @@ impl ServerImpl {
             } else {
                 keep
             };
-            let out =
-                self.walk_correlations(shard, &walk(backwards), from.clone(), keep, count_upto)?;
+            let out = self.walk_correlations(
+                shard,
+                &walk(backwards),
+                from.clone(),
+                (keep, count_upto),
+                &mut split,
+            )?;
             if counts {
                 total = total.saturating_add(out.counted);
                 capped |= out.budget_stopped;
@@ -1843,8 +1872,13 @@ impl ServerImpl {
         }
         if !counts {
             for shard in &shards {
-                let out =
-                    self.walk_correlations(shard, &walk(false), None, 0, budget.saturating_add(1))?;
+                let out = self.walk_correlations(
+                    shard,
+                    &walk(false),
+                    None,
+                    (0, budget.saturating_add(1)),
+                    &mut split,
+                )?;
                 total = total.saturating_add(out.counted);
                 capped |= out.budget_stopped;
             }
@@ -1859,6 +1893,9 @@ impl ServerImpl {
                 found.into_iter().skip(skip).collect()
             }
         };
+        if capped {
+            total = total.max(items.len());
+        }
         let mut response = query::pinned_page_response(
             i64::try_from(total).unwrap_or(i64::MAX),
             sort,
@@ -2110,7 +2147,10 @@ impl ServerImpl {
         budget: usize,
         scope: &ReadScope,
     ) -> Result<MsgSubPage, CorrPageError> {
+        let _snapshot = self.store.pin();
         let wants = SourceWants::of(filter, SubscriptionHistory::Include);
+        // One allowance for all the split stores.
+        let mut split = Allowance::for_files(budget.saturating_add(1));
         let mut matched = self.start_matches(filter, &wants, pushed, budget, Some(scope))?;
         let mut seen = std::collections::HashSet::new();
         for (wanted, source, field) in [
@@ -2133,7 +2173,8 @@ impl ServerImpl {
             };
             for (_, shard) in self.store.shards() {
                 let all = (usize::MAX, usize::MAX);
-                let out = self.walk_subscriptions(&shard, &walk, None, all, &mut seen)?;
+                let out =
+                    self.walk_subscriptions(&shard, &walk, None, all, &mut seen, &mut split)?;
                 matched.extend(out.kept);
             }
         }
@@ -2168,8 +2209,8 @@ impl ServerImpl {
         shard: &ReadStore,
         walk: &SubWalk<'_>,
         pos: Option<&layer::SubscriptionPos>,
-        n: usize,
-        in_budget: usize,
+        (n, in_budget): (usize, usize),
+        split: &mut Allowance,
     ) -> Result<SubChunk, NarrowFilter> {
         let read = layer::SubscriptionWalk {
             order: walk.order,
@@ -2182,7 +2223,7 @@ impl ServerImpl {
             SubSource::Open => {
                 let mut open = shard
                     .with_read_conn(|c| {
-                        layer::open_subscriptions_in_order(c, walk.predicates, read)
+                        layer::open_subscriptions_in_order(c, walk.predicates, read, split)
                     })
                     .map_err(narrow)?;
                 let returned = open.rows.len();
@@ -2201,7 +2242,7 @@ impl ServerImpl {
             SubSource::Settled => {
                 let mut rows = shard
                     .with_read_conn(|c| {
-                        layer::settled_correlations_in_order(c, walk.predicates, read)
+                        layer::settled_correlations_in_order(c, walk.predicates, read, split)
                     })
                     .map_err(narrow)?;
                 let returned = rows.len();
@@ -2225,7 +2266,7 @@ impl ServerImpl {
                 for part in keys.chunks(SETTLED_KEY_BATCH) {
                     let got = shard
                         .with_read_conn(|c| {
-                            layer::latest_settled_correlations(c, walk.predicates, part)
+                            layer::latest_settled_correlations(c, walk.predicates, part, split)
                         })
                         .map_err(narrow)?;
                     by_key.extend(got.into_iter().map(|r| (r.subscription_key, r)));
@@ -2264,6 +2305,7 @@ impl ServerImpl {
         from: Option<layer::SubscriptionPos>,
         (keep, count_upto): (usize, usize),
         seen: &mut std::collections::HashSet<u64>,
+        split: &mut Allowance,
     ) -> Result<WalkOut<MsgSubEntry>, NarrowFilter> {
         let mut pos = from;
         let mut out = WalkOut {
@@ -2272,7 +2314,7 @@ impl ServerImpl {
             budget_stopped: false,
         };
         let mut scanned = 0usize;
-        let mut chunk = WALK_CHUNK;
+        let mut chunk = first_chunk(shard, keep);
         let reach = walk.budget.saturating_add(1);
         while out.counted < count_upto.max(keep) {
             let in_budget = walk.budget.saturating_sub(scanned);
@@ -2281,7 +2323,15 @@ impl ServerImpl {
                 None => (chunk.min(reach.saturating_sub(scanned)), in_budget),
                 Some(_) => (chunk.min(reach.max(WALK_CHUNK)), usize::MAX),
             };
-            let mut got = self.subscription_chunk(shard, walk, pos.as_ref(), n, cut)?;
+            let read = self.subscription_chunk(shard, walk, pos.as_ref(), (n, cut), split);
+            let mut got = match read {
+                // Nothing is left to count with: the total is a lower bound.
+                Err(NarrowFilter::Budget(_)) if split.is_spent() && out.kept.len() >= keep => {
+                    out.budget_stopped = true;
+                    break;
+                }
+                r => r?,
+            };
             let exhausted = got.read < n;
             let over = match walk.scope {
                 None => {
@@ -2342,8 +2392,8 @@ impl ServerImpl {
         filter: Option<&models::MessageSubscriptionFilter>,
         (wants_open, settled, restricted): (bool, Option<&[Predicate]>, bool),
         starts: &[MsgSubEntry],
-        key: u64,
-        field: &'static str,
+        (key, field): (u64, &'static str),
+        split: &mut Allowance,
     ) -> Result<MsgSubEntry, CorrPageError> {
         let invalid = || CorrPageError::Cursor(query::InvalidCursor { field });
         if let Some(e) = starts.iter().find(|e| e.subscription_key == key) {
@@ -2370,7 +2420,7 @@ impl ServerImpl {
         };
         for (_, shard) in self.store.shards() {
             let row = shard
-                .with_read_conn(|c| layer::latest_settled_correlation(c, predicates, key))
+                .with_read_conn(|c| layer::latest_settled_correlation(c, predicates, key, split))
                 .map_err(narrow)?;
             if let Some(row) = row {
                 return self
@@ -2407,6 +2457,7 @@ impl ServerImpl {
         page: Option<&models::SearchQueryPageRequest>,
         (budget, scope, restricted): (usize, Option<&ReadScope>, bool),
     ) -> Result<MsgSubPage, CorrPageError> {
+        let _snapshot = self.store.pin();
         let window = page_window::<u64>(page).map_err(CorrPageError::Cursor)?;
         let wants = SourceWants::of(filter, SubscriptionHistory::Include);
         let open_preds = wants
@@ -2418,13 +2469,15 @@ impl ServerImpl {
             .then(|| pushed.predicates("subscriptionKey", false))
             .flatten();
         let starts = self.start_matches(filter, &wants, pushed, budget, scope)?;
-        let cursor_entry = |key: u64, field: &'static str| {
+        // One allowance for all the split stores; the page is paid first.
+        let mut split = Allowance::for_files(budget.saturating_add(1));
+        let mut cursor_entry = |key: u64, field: &'static str| {
             self.subscription_cursor_entry(
                 filter,
                 (wants.open, settled_preds.as_deref(), restricted),
                 &starts,
-                key,
-                field,
+                (key, field),
+                &mut split,
             )
         };
         // (cursor, backwards, keep, whether this walk also counts the total)
@@ -2468,6 +2521,7 @@ impl ServerImpl {
         }
         let shards: Vec<std::sync::Arc<ReadStore>> =
             self.store.shards().into_iter().map(|(_, s)| s).collect();
+        let counts = counts && !shards.iter().any(|s| s.is_split());
         // Every source and shard counts under its own budget, exactly as the
         // reference path reads each under its own budget, and the counts sum
         // unclipped: one that stopped at its budget makes the total a lower
@@ -2502,6 +2556,7 @@ impl ServerImpl {
                     from.clone(),
                     (keep, count_upto),
                     &mut seen,
+                    &mut split,
                 )?;
                 if counts {
                     total = total.saturating_add(out.counted);
@@ -2530,6 +2585,7 @@ impl ServerImpl {
                         None,
                         (0, budget.saturating_add(1)),
                         &mut seen,
+                        &mut split,
                     )?;
                     total = total.saturating_add(out.counted);
                     capped |= out.budget_stopped;
@@ -2569,6 +2625,9 @@ impl ServerImpl {
                 found.into_iter().skip(skip).collect()
             }
         };
+        if capped {
+            total = total.max(items.len());
+        }
         let mut response = query::pinned_page_response(
             i64::try_from(total).unwrap_or(i64::MAX),
             sort,
@@ -3292,6 +3351,7 @@ mod tests {
                     None,
                     (usize::MAX, usize::MAX),
                     seen,
+                    &mut Allowance::for_files(0),
                 )
                 .unwrap_or_else(|_| panic!("walk"))
         };
@@ -3358,14 +3418,28 @@ mod tests {
             let mut keys = keys;
             keys.push(42); // no correlation at all
             let batched: std::collections::HashMap<u64, (u64, u64)> = shard
-                .with_read_conn(|c| layer::latest_settled_correlations(c, &preds, &keys))
+                .with_read_conn(|c| {
+                    layer::latest_settled_correlations(
+                        c,
+                        &preds,
+                        &keys,
+                        &mut Allowance::for_files(0),
+                    )
+                })
                 .expect("batched")
                 .into_iter()
                 .map(|r| (r.subscription_key, (r.message_key, r.subscription_key)))
                 .collect();
             for k in &keys {
                 let one = shard
-                    .with_read_conn(|c| layer::latest_settled_correlation(c, &preds, *k))
+                    .with_read_conn(|c| {
+                        layer::latest_settled_correlation(
+                            c,
+                            &preds,
+                            *k,
+                            &mut Allowance::for_files(0),
+                        )
+                    })
                     .expect("single")
                     .map(|r| (r.message_key, r.subscription_key));
                 assert_eq!(batched.get(k).copied(), one, "{k}");

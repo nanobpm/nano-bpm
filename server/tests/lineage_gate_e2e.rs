@@ -344,18 +344,39 @@ fn an_empty_replacement_of_the_missing_node_leads_its_partition() {
 }
 
 /// A cluster that does not form names the reason (#4993): a member that exited
-/// at boot, with the end of its log, and what the running ones answer.
+/// at boot, with the end of its log, and what the running ones answer. The
+/// staging directories that node 1 deletes at boot, more than a report has log
+/// lines, do not push the rest of its log out of the report (#5134).
 #[test]
 fn a_failure_report_tells_an_exited_member_from_a_running_one() {
-    let mut c = Cluster::new(GRACE_TICKS, &[]);
+    // The sweep logs at INFO, whatever filter the test itself runs under, and
+    // its fields are matched as plain text.
+    let env = [("RUST_LOG", "info,openraft=warn"), ("NO_COLOR", "1")];
+    let mut c = Cluster::new(GRACE_TICKS, &env);
     // port-owner: the test, to its end. Node 0 cannot bind its port.
     let _taken = std::net::TcpListener::bind(("127.0.0.1", c.port(0))).unwrap();
+    c.leave_orphaned_staging_dirs(1, 200);
     c.start(0);
     c.start(1);
     c.wait_exited(0);
     wait_for("node 1 to answer", Duration::from_secs(60), || {
         debug_raft(&c, 1).is_some_and(|body| body.contains("partition="))
     });
+    // Only Linux can tell that the process of a staging directory is dead.
+    if cfg!(target_os = "linux") {
+        // Its summary, not the empty directory: the log is written later.
+        wait_for(
+            "node 1 to log its sweep of the staging directories",
+            Duration::from_secs(60),
+            || c.log(1).contains("removed=200"),
+        );
+        let log = c.log(1);
+        let sweep: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("orphaned raft snapshot staging dir"))
+            .collect();
+        assert_eq!(sweep.len(), 1, "one line for the whole sweep: {sweep:#?}");
+    }
     let report = c.report();
     let nodes: Vec<&str> = report.split("--- node ").skip(1).collect();
     assert_eq!(nodes.len(), NODES, "{report}");

@@ -189,12 +189,23 @@ impl ServerImpl {
                 )));
             }
         };
+        let _snapshot = self.store.pin();
         let page = match self.layer_page(filter, plan) {
             Ok(Ok(page)) => page,
             Ok(Err(e)) => {
                 return Ok(Ok(Resp::Status400_TheProvidedDataIsNotValid(
                     invalid_cursor_problem(&e),
                 )));
+            }
+            // The in-memory search would read what the allowance refused.
+            Err(rq::ReadModelError::RowBudgetExceeded { budget }) if self.store.is_split() => {
+                return Ok(Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
+                    format!(
+                        "this page reads too much of the history: a request may read at most \
+                         {budget} element instances. Use a smaller limit or a narrower filter"
+                    ),
+                ))));
             }
             Err(e) => {
                 tracing::debug!(error = %e, "element-instance search: query layer fallback");
@@ -267,6 +278,7 @@ impl ServerImpl {
             let opts = rq::ReadOptions {
                 budget: rq::RowBudget(SEARCH_ROW_BUDGET),
                 explain: false,
+                split: None,
             };
             let mut residual = residual_fn(filter);
             // Keys and rows come from one per-shard snapshot: a row fetched
@@ -298,6 +310,11 @@ impl ServerImpl {
                 total = i64::try_from(page.items.len()).unwrap_or(i64::MAX);
                 complete = true;
             }
+            // The count of a split store can stop before the page's matches.
+            if !complete && self.store.is_split() {
+                let seen = page.items.len().saturating_add(usize::from(page.has_more));
+                total = total.max(i64::try_from(seen).unwrap_or(i64::MAX));
+            }
             rows = page.items;
         }
         super::observe_query("searchElementInstances", &cost, started.elapsed());
@@ -320,7 +337,8 @@ impl ServerImpl {
     /// [`COUNT_SCAN_CAP`] per shard when every predicate is pushed down;
     /// otherwise the matcher runs over at most
     /// [`COUNT_SCAN_CAP`] candidates per shard, and a capped count is reported
-    /// as a lower bound (`hasMoreTotalItems`). Also returns what it cost.
+    /// as a lower bound (`hasMoreTotalItems`). Split shards share one
+    /// allowance. Also returns what it cost.
     fn layer_total(
         &self,
         filter: Option<&models::ElementInstanceFilter>,
@@ -342,20 +360,15 @@ impl ServerImpl {
         let mut total: i64 = 0;
         let mut complete = true;
         let mut cost = rq::QueryStats::default();
+        let mut split = rq::Allowance::for_rows(COUNT_SCAN_CAP);
         for (_, shard) in self.store.shards() {
             let n = shard.with_read_conn(|conn| {
                 if !residual {
-                    return ei_q::count_capped(conn, &pushed, COUNT_SCAN_CAP);
+                    return ei_q::count_capped(conn, &pushed, COUNT_SCAN_CAP, &mut split);
                 }
-                let (keys, stats) = rq::candidate_keys(conn, &ei_q::ELEMENT_INSTANCES, &pushed)?;
-                let scanned = keys.len();
-                let mut matched = 0u64;
-                for row in ei_q::fetch(conn, &keys[..scanned.min(COUNT_SCAN_CAP)])? {
-                    if filter.is_none_or(|f| match_element_instance_filter(&row, f)) {
-                        matched += 1;
-                    }
-                }
-                Ok((matched, scanned <= COUNT_SCAN_CAP, stats))
+                ei_q::count_matched_capped(conn, &pushed, COUNT_SCAN_CAP, &mut split, &mut |row| {
+                    filter.is_none_or(|f| match_element_instance_filter(row, f))
+                })
             })?;
             total = total.saturating_add(i64::try_from(n.0).unwrap_or(i64::MAX));
             complete &= n.1;

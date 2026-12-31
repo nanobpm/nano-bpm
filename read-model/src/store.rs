@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nanobpmn_engine_core::{
     AgentHistoryCommitStatus, AgentHistoryContent, AgentHistoryContentType, AgentHistoryRecord,
@@ -71,7 +71,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 61;
+pub(crate) const SCHEMA_VERSION: i64 = 61;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -1548,6 +1548,8 @@ fn drop_all_user_tables(conn: &Connection) -> rusqlite::Result<()> {
 /// Creates the full [`SCHEMA`] on an empty database and stamps the current
 /// version/fingerprint with `exported_position = 0`.
 fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
+    #[cfg(all(test, feature = "native"))]
+    in_memory_open_tests::SCHEMA_BUILDS.with(|n| n.set(n.get() + 1));
     conn.execute_batch(SCHEMA)?;
     // ADR 0073 / #3933: the search families' declared indexes live outside
     // SCHEMA, so every fresh schema (first open, reset, reseed, incompatible
@@ -1582,6 +1584,12 @@ fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
         params![INSTANCE_HISTORY_DELETION_COVERAGE_KEY],
     )?;
     Ok(())
+}
+
+/// Brings an empty database to the state of a new store that was just opened.
+fn create_empty_store(conn: &Connection) -> rusqlite::Result<()> {
+    create_fresh_schema(conn)?;
+    audit::adopt_journaled_at_open(conn)
 }
 
 // --- durable terminal-audit archive (issue #831) ---
@@ -8053,6 +8061,7 @@ fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
             .entry(name)
             .or_insert_with(|| serde_json::Value::Array(Vec::new()));
         for row in &t.rows {
+            // The rowid of a correlation moves with it, but is no column.
             let cells = row.iter().map(|c| {
                 sql_cell_json(match c {
                     Cell::Null => ValueRef::Null,
@@ -8063,7 +8072,8 @@ fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
                 })
             });
             if let Some(list) = entry.as_array_mut() {
-                list.push(t.columns.iter().cloned().zip(cells).collect());
+                let row = t.columns.iter().cloned().zip(cells);
+                list.push(row.filter(|(c, _)| c != "rowid").collect());
             }
         }
     }
@@ -8978,12 +8988,12 @@ pub struct ReadStore {
     /// [`Self::with_read_conn`](crate::query::conn) (ADR 0073), so query-layer
     /// searches never hold `conn`. `None` for an in-memory store, which reads
     /// through `conn`. Declared before `conn` so its readers close first.
-    pub(crate) read_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) read_pool: Option<Arc<crate::query::conn::ReadPool>>,
     /// Read-only connections for reads that may walk a whole table
     /// (`ReadStore::scan_conn`, #4392): separate from `read_pool`, so any number of
     /// them queue behind each other and never take a reader an indexed search
     /// needs. `None` for an in-memory store.
-    pub(crate) scan_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) scan_pool: Option<Arc<crate::query::conn::ReadPool>>,
     /// The connection terminal captures run on ([`CaptureConnection`]), opened
     /// by the first capture. Lock order: write lock, then this; never taken
     /// while holding `conn`.
@@ -9043,7 +9053,7 @@ pub struct ReadStore {
     /// queueing behind an export batch that holds `conn`.
     active_count_snapshot: std::sync::atomic::AtomicUsize,
     /// Total instance count published with `active_count_snapshot`, read by
-    /// [`Self::instance_count_nonblocking`] (#4392).
+    /// [`Self::instance_total`] (#4392).
     total_count_snapshot: std::sync::atomic::AtomicUsize,
     /// The shard's on-disk path (None for `:memory:`). Retained so the decoupled
     /// adaptive pruner can open its own second connection to the same WAL file and
@@ -9054,7 +9064,7 @@ pub struct ReadStore {
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     path: Option<PathBuf>,
     /// The history side (ADR 0075), when the split is on.
-    split: Option<history::split::Split>,
+    pub(crate) split: Option<history::split::Split>,
     /// Path of the co-located **durable terminal-audit archive** (issue #831), or
     /// `None` for `:memory:` stores and for the archive store itself (which never
     /// nests an archive). Completed/terminal instances are copied here as they
@@ -9353,11 +9363,14 @@ impl ReadStore {
         with_archive: bool,
         split: Option<history::split::Split>,
     ) -> rusqlite::Result<Self> {
-        let conn = backend::open_connection(path)?;
+        let mut conn = backend::open_connection(path)?;
         if path.is_some() {
             backend::size_projection_cache(&conn)?;
+        } else {
+            backend::init_in_memory(&mut conn, create_empty_store)?;
         }
         let search_file = search_file_for(path, conn.path());
+        let sources = split.as_ref().map(|s| Arc::clone(&s.sources));
         #[cfg(feature = "native")]
         let wal_file = wal_file_for(path, conn.path())?;
         let archive_path = match (with_archive, path) {
@@ -9392,13 +9405,19 @@ impl ReadStore {
             captures_pending_estimate: std::sync::atomic::AtomicUsize::new(usize::MAX),
             last_export_stages: Mutex::new(ExportStages::default()),
             read_pool: search_file.clone().map(|file| {
-                crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+                Arc::new(
+                    crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+                        .over(sources.clone()),
+                )
             }),
             scan_pool: search_file.clone().map(|file| {
-                crate::query::conn::ReadPool::named(
-                    "scan pool",
-                    file,
-                    crate::query::conn::SCAN_POOL_SIZE,
+                Arc::new(
+                    crate::query::conn::ReadPool::named(
+                        "scan pool",
+                        file,
+                        crate::query::conn::SCAN_POOL_SIZE,
+                    )
+                    .over(sources.clone()),
                 )
             }),
             search_file,
@@ -9406,18 +9425,17 @@ impl ReadStore {
             wal_file,
             delete_on_drop: DeleteOnDrop::default(),
         };
-        store.ensure_schema()?;
-        // A persistent store whose schema already matched is opened without any
-        // write so far, so a read-only file (or directory) would not surface
-        // until the first exporter batch — where it logs "attempt to write a
-        // readonly database" every time and silently never advances the read
-        // model. Probe writability now so that case fails fast at startup.
+        // An in-memory store is new, so it is complete already.
         if path.is_some() {
+            store.ensure_schema()?;
+            // A persistent store whose schema already matched is opened without any
+            // write so far, so a read-only file (or directory) would not surface
+            // until the first exporter batch — where it logs "attempt to write a
+            // readonly database" every time and silently never advances the read
+            // model. Probe writability now so that case fails fast at startup.
             store.check_writable()?;
-        }
-        // ADR 0073: each search family's declared indexes, applied idempotently
-        // (outside SCHEMA and the migration list, so families never edit them).
-        {
+            // ADR 0073: each search family's declared indexes, applied idempotently
+            // (outside SCHEMA and the migration list, so families never edit them).
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             crate::query::resources::apply_indexes(&conn)?;
             audit::adopt_journaled_at_open(&conn)?;
@@ -12531,8 +12549,33 @@ impl ReadStore {
     /// `ProcessInstanceCreated` events over-counts the deduplicated rows and
     /// inflates the keep target until pruning silently evicts nothing.
     pub fn instance_count(&self) -> usize {
+        if self.is_split() {
+            return self.split_instance_count();
+        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         self.count_total_on(&conn)
+    }
+
+    /// The instances of a split store, wherever they are, without the writer's
+    /// connection.
+    fn split_instance_count(&self) -> usize {
+        let n = crate::query::count_matching(
+            &self.read_conn(),
+            &crate::query::resources::process::PROCESS_INSTANCES,
+            &[],
+        )
+        .or_corrupt("count the instances of a split store");
+        usize::try_from(n).unwrap_or(usize::MAX)
+    }
+
+    /// A connection that sees every row of this store: the shared one, or on a
+    /// split store one that also reads the history (ADR 0075).
+    #[track_caller]
+    fn whole_conn(&self) -> crate::query::conn::ReadConn<'_> {
+        if self.is_split() {
+            return self.read_conn();
+        }
+        crate::query::conn::ReadConn::Shared(self.conn.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn count_total_on(&self, conn: &Connection) -> usize {
@@ -12542,17 +12585,37 @@ impl ReadStore {
         n
     }
 
-    /// [`Self::instance_count`] for searches, which must never queue behind
-    /// whoever holds `conn` (#4392): the live count when `conn` is free,
-    /// otherwise the count published by the last export commit.
-    pub fn instance_count_nonblocking(&self) -> usize {
-        match self.conn.try_lock() {
+    /// [`Self::instance_count`] for searches: `(count, more)`, where `more`
+    /// means the count is a lower bound.
+    pub fn instance_total(&self) -> (usize, bool) {
+        self.instance_total_within(&mut crate::query::Allowance::for_files(0))
+    }
+
+    /// [`Self::instance_total`], where a count over several files is paid from
+    /// `split`, which the stores of one request share. One table has its count
+    /// ready and pays nothing.
+    ///
+    /// It never queues behind whoever holds `conn` (#4392): it is the live
+    /// count when `conn` is free, otherwise the one the last export published.
+    pub fn instance_total_within(&self, split: &mut crate::query::Allowance) -> (usize, bool) {
+        if self.is_split() {
+            let (n, more) = crate::query::count_matching_within(
+                &self.read_conn(),
+                &crate::query::resources::process::PROCESS_INSTANCES,
+                &[],
+                split,
+            )
+            .or_corrupt("count the instances of a split store");
+            return (usize::try_from(n).unwrap_or(usize::MAX), more);
+        }
+        let n = match self.conn.try_lock() {
             Ok(conn) => self.count_total_on(&conn),
             Err(std::sync::TryLockError::Poisoned(e)) => self.count_total_on(&e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => self
                 .total_count_snapshot
                 .load(std::sync::atomic::Ordering::Relaxed),
-        }
+        };
+        (n, false)
     }
 
     /// The number of non-terminal (Active) process instances currently in the
@@ -13105,7 +13168,7 @@ impl ReadStore {
         }
         let mut live_and_newer = Vec::with_capacity(keys.len());
         {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.whole_conn();
             let mut live = conn.prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?;
             // Same-partition keys share their high bits, so their signed (i64
             // bit-pattern) order equals their unsigned order and a range scan on
@@ -13992,7 +14055,7 @@ impl ReadStore {
     /// `(message_key, subscription_key, process_definition_key)`. Joined to
     /// [`Self::correlated_message_subscriptions`] (possibly from another shard).
     pub fn message_correlation_definitions(&self) -> Vec<(Key, Key, String)> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT message_key, subscription_key, process_definition_key \
@@ -14080,7 +14143,7 @@ impl ReadStore {
         &self,
         decision_evaluation_key: Key,
     ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let sql = format!(
             "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
              WHERE decision_evaluation_key = ?1 ORDER BY idx"
@@ -14159,7 +14222,7 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> Vec<Key> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
@@ -14186,7 +14249,7 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
              WHERE decision_requirements_key = ?1",
@@ -22688,12 +22751,24 @@ pub enum AgentSearchGuard<'a> {
     Shared(HeldGuard<'a, Connection>),
     /// A file-backed shard's dedicated read-only search connection.
     Own(HeldGuard<'a, Option<Connection>>),
+    /// A reader of a split store and its history (ADR 0075), already inside
+    /// its read transaction.
+    Split(SplitReader<'a>),
 }
 
+/// See [`AgentSearchGuard::Split`].
+pub struct SplitReader<'a>(crate::query::conn::ReadConn<'a>);
+
 impl AgentSearchGuard<'_> {
+    /// Whether the guard opened the read transaction itself, and will end it.
+    fn is_begun(&self) -> bool {
+        matches!(self, Self::Split(_))
+    }
+
     fn conn(&self) -> rusqlite::Result<&Connection> {
         match self {
             Self::Shared(conn) => Ok(conn),
+            Self::Split(reader) => Ok(&reader.0),
             Self::Own(slot) => slot.as_ref().ok_or(rusqlite::Error::InvalidQuery),
         }
     }
@@ -22727,7 +22802,7 @@ impl AgentSearchSnapshot<'_, '_> {
         impl Drop for Rollback<'_, '_> {
             fn drop(&mut self) {
                 for guard in self.guards.iter().take(self.begun) {
-                    if let Ok(conn) = guard.conn() {
+                    if let (false, Ok(conn)) = (guard.is_begun(), guard.conn()) {
                         let _ = conn.execute_batch("ROLLBACK");
                     }
                 }
@@ -22735,10 +22810,12 @@ impl AgentSearchSnapshot<'_, '_> {
         }
         let mut tx = Rollback { guards, begun: 0 };
         for guard in guards {
-            guard
-                .conn()
-                .and_then(|c| c.execute_batch("BEGIN"))
-                .map_err(E::from)?;
+            if !guard.is_begun() {
+                guard
+                    .conn()
+                    .and_then(|c| c.execute_batch("BEGIN"))
+                    .map_err(E::from)?;
+            }
             tx.begun += 1;
         }
         // A deferred transaction takes its snapshot at its first read: pin
@@ -23033,6 +23110,9 @@ impl ReadStore {
     /// open a second, empty database. The dedicated connection opens the
     /// file SQLite resolved for `conn`, so it is always the same database.
     pub fn agent_search_guard(&self) -> rusqlite::Result<AgentSearchGuard<'_>> {
+        if self.is_split() {
+            return Ok(AgentSearchGuard::Split(SplitReader(self.read_conn())));
+        }
         let mut slot = self.search_conn.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             let Some(file) = self.search_file.as_deref() else {
@@ -48387,6 +48467,7 @@ mod agent_instance_search_tests {
     #[test]
     fn element_key_lookup_reads_only_its_matches() {
         use crate::query::resources::agent_wait::agents_for_element_keys;
+        let left = &mut crate::query::Allowance::for_rows(10);
         let store = store(2_000, 0);
         store
             .with_read_conn(|c| {
@@ -48404,14 +48485,15 @@ mod agent_instance_search_tests {
                     "{plan}"
                 );
                 // A non-owning (re-entry) key finds its agent.
-                let (keys, read) = agents_for_element_keys(c, &[201_234], 10)?;
+                let (keys, read) = agents_for_element_keys(c, &[201_234], 10, &[], left)?;
                 assert_eq!(keys, Some(vec![1_234]));
                 assert_eq!(read, 1);
-                let (keys, read) = agents_for_element_keys(c, &[101_234, 100_007, 5], 10)?;
+                let (keys, read) =
+                    agents_for_element_keys(c, &[101_234, 100_007, 5], 10, &[], left)?;
                 assert_eq!(keys, Some(vec![7, 1_234]));
                 assert_eq!(read, 2);
                 // More matches than allowed: the caller keeps its own path.
-                let (keys, _) = agents_for_element_keys(c, &[100_001, 100_002], 1)?;
+                let (keys, _) = agents_for_element_keys(c, &[100_001, 100_002], 1, &[], left)?;
                 assert_eq!(keys, None);
                 Ok(())
             })
@@ -52961,5 +53043,105 @@ mod terminal_capture_tests {
         });
         assert!(hooked > 0);
         assert_eq!(evicted.count, 1);
+    }
+}
+
+/// An in-memory store opens as a copy of one empty store (#5102): a node opens
+/// one per promoted partition while it boots.
+#[cfg(all(test, feature = "native"))]
+mod in_memory_open_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use std::cell::Cell;
+
+    use rusqlite::Connection;
+
+    use super::{ReadStore, list_user_tables};
+
+    thread_local! {
+        /// How often this thread built the schema statement by statement.
+        pub(super) static SCHEMA_BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Everything a database holds: its schema, in creation order, and every
+    /// row of every table.
+    fn contents(conn: &Connection) -> Vec<String> {
+        let dump = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let columns = stmt.column_count();
+            stmt.query_map([], |r| {
+                (0..columns)
+                    .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .map(|row| format!("{sql}: {:?}", row.unwrap()))
+            .collect()
+        };
+        let mut all = dump("SELECT type, name, tbl_name, sql FROM main.sqlite_master");
+        for table in list_user_tables(conn).unwrap() {
+            all.extend(dump(&format!("SELECT * FROM main.\"{table}\"")));
+        }
+        all
+    }
+
+    #[test]
+    fn opening_an_in_memory_store_does_not_build_the_schema_again() {
+        let _first = ReadStore::open(None).expect("open");
+        let before = SCHEMA_BUILDS.with(Cell::get);
+        for _ in 0..3 {
+            ReadStore::open(None).expect("open");
+        }
+        assert_eq!(
+            SCHEMA_BUILDS.with(Cell::get) - before,
+            0,
+            "each open built the whole schema and every search index again"
+        );
+    }
+
+    #[test]
+    fn an_in_memory_store_holds_what_a_new_file_store_holds() {
+        let dir = tempfile_dir();
+        let file = ReadStore::open_inner(Some(&dir.join("read-model.sqlite")), false, None)
+            .expect("file store");
+        let memory = ReadStore::open(None).expect("in-memory store");
+        let expected = contents(&file.conn.lock().unwrap());
+        let actual = contents(&memory.conn.lock().unwrap());
+        drop(file);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(expected.len() > 100, "the dump reads the schema");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn in_memory_stores_do_not_share_their_contents() {
+        let count = |store: &ReadStore| -> i64 {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM meta WHERE k = 'only-here'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let written = ReadStore::open(None).expect("open");
+        let earlier = ReadStore::open(None).expect("open");
+        written
+            .conn
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO meta (k, v) VALUES ('only-here', 1)", [])
+            .unwrap();
+        let later = ReadStore::open(None).expect("open");
+        assert_eq!((count(&written), count(&earlier), count(&later)), (1, 0, 0));
+    }
+
+    fn tempfile_dir() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nano-in-memory-open-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

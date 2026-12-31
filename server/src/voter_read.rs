@@ -97,9 +97,8 @@ impl Requirements {
         } else if !self.on_disk {
             "a data directory (NANOBPMN_DATA_DIR): a store in memory cannot be copied between nodes"
         } else if !self.split_off {
-            // Searches do not read the history files yet (#4594), and each
-            // node moves instances at its own pace: voters would answer the
-            // same search differently.
+            // Each node moves instances at its own pace, and a store copied
+            // between voters does not bring its history files along.
             "separate history files to be off (NANOBPMN_HISTORY_SPLIT)"
         } else {
             return Ok(());

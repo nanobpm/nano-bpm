@@ -62,7 +62,7 @@ fn indexed_searches(store: &ReadStore) {
     assert_eq!(store.event_waits_counted(Some(1)).1, 0);
     assert!(store.try_agent_instance(1).unwrap().is_none());
     assert!(store.try_process_instance(1).unwrap().is_none());
-    assert_eq!(store.instance_count_nonblocking(), 0);
+    assert_eq!(store.instance_total(), (0, false));
 }
 
 /// Runs the indexed searches on another thread while the caller's holder is

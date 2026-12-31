@@ -332,6 +332,7 @@ fn keys_page(
             ReadOptions {
                 budget: RowBudget(budget),
                 explain: true,
+                split: None,
             },
             |_, _, _| Ok(false),
             |_, keys| Ok(keys.to_vec()),
@@ -591,6 +592,7 @@ fn merged_shard_pages_equal_the_single_store_page() {
     let opts = ReadOptions {
         budget: RowBudget(10_000),
         explain: false,
+        split: None,
     };
     let none = |_: &Connection, _: i64, _: &[Predicate]| Ok(true);
     for sort in [
@@ -644,6 +646,7 @@ fn walk_keys(store: &ReadStore, spec: &QuerySpec) -> Vec<i64> {
     let opts = ReadOptions {
         budget: RowBudget(10_000),
         explain: false,
+        split: None,
     };
     let mut spec = spec.clone();
     let mut out = Vec::new();
@@ -776,6 +779,7 @@ fn merged_shard_pages_deduplicate_replicated_rows() {
     let opts = ReadOptions {
         budget: RowBudget(10_000),
         explain: false,
+        split: None,
     };
     let pages = shards
         .iter()
@@ -1303,6 +1307,7 @@ fn merged_shard_pages_equal_the_single_store_page_under_a_multi_field_sort() {
     let opts = ReadOptions {
         budget: RowBudget(10_000),
         explain: false,
+        split: None,
     };
     let none = |_: &Connection, _: i64, _: &[Predicate]| Ok(true);
     let mut spec = QuerySpec {
@@ -1597,6 +1602,7 @@ fn identity_cursor_survives_its_row_changing_key() {
     let opts = ReadOptions {
         budget: RowBudget(10_000),
         explain: false,
+        split: None,
     };
     let all = |_: &Connection, _: i64, _: &[Predicate]| Ok(true);
     let identity_of = |c: &Cursor| c.sort_values[1..].to_vec();
@@ -1681,6 +1687,7 @@ fn stats_report_rows_visited_by_a_non_seekable_filter() {
     let opts = ReadOptions {
         budget: RowBudget(10_000),
         explain: false,
+        split: None,
     };
     let run = |p: Predicate| {
         let spec = QuerySpec {
@@ -1746,6 +1753,7 @@ fn merged_identity_pages_deduplicate_by_identity_not_rowid() {
         let opts = ReadOptions {
             budget: RowBudget(10_000),
             explain: false,
+            split: None,
         };
         let pages = [&shard0, &shard1]
             .iter()
