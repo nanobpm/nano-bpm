@@ -52,29 +52,39 @@ const TRIGGER_PREFIX: &str = "nano_history_";
 const ADD_FN: &str = "nano_history_add";
 
 /// Columns whose value depends on what the node itself did, not only on the
-/// events. They are no history, so two nodes may differ in them. (A base copy
-/// has the very same rows, so its check does compare them.)
-const NODE_LOCAL_COLUMNS: &[(&str, &str)] = &[
+/// events, each with the schema version whose release first left it out. They
+/// are no history, so two nodes may differ in them. (A base copy has the very
+/// same rows, so its check does compare them.)
+///
+/// Each node derives the plan with its own release, and a table's digest
+/// covers its column names. So a new entry needs a new schema version: a peer
+/// from before it still compares the column, and this release must as well.
+const NODE_LOCAL_COLUMNS: &[(i64, &str, &str)] = &[
     // How often the serving node's orphan sweep looked at the row. A standby
-    // runs no sweep.
-    ("process_instances", "sweep_retired"),
+    // runs no sweep. Every release with a live plan leaves it out.
+    (0, "process_instances", "sweep_retired"),
     // Journal positions for the recovery of this store. An upgrade stamps the
     // existing rows with the cursor the node had by then, and a row restored
     // from an old archive has none (#4554).
-    ("decision_instances", "event_position"),
-    ("sequence_flows_taken", "event_position"),
-    ("sequence_flows_taken", "origin_position"),
-    ("sequence_flow_ids_taken", "event_position"),
-    ("sequence_flow_ids_taken", "origin_position"),
+    (61, "decision_instances", "event_position"),
+    (61, "sequence_flows_taken", "event_position"),
+    (61, "sequence_flows_taken", "origin_position"),
+    (61, "sequence_flow_ids_taken", "event_position"),
+    (61, "sequence_flow_ids_taken", "origin_position"),
     // A tie-breaker each store assigns in the order it got its rows.
-    ("decision_instances", "decision_instance_key"),
+    (61, "decision_instances", "decision_instance_key"),
 ];
 
 /// The plan two live nodes compare: [`DigestPlan::between`] without the
-/// nodes' own bookkeeping ([`NODE_LOCAL_COLUMNS`]). `None` when their schemas are incomparable.
+/// bookkeeping both releases leave out ([`NODE_LOCAL_COLUMNS`]). `None` when
+/// their schemas are incomparable.
 pub fn live_plan(a: &SchemaInfo, b: &SchemaInfo) -> Option<DigestPlan> {
     let mut plan = DigestPlan::between(a, b)?;
-    for (table, column) in NODE_LOCAL_COLUMNS {
+    let older = a.version.min(b.version);
+    for (since, table, column) in NODE_LOCAL_COLUMNS {
+        if older < *since {
+            continue;
+        }
         if let Some(columns) = plan.tables.get_mut(*table) {
             columns.remove(*column);
             plan.not_compared

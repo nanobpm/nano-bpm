@@ -191,6 +191,37 @@ fn nodes_upgraded_at_different_cursors_have_the_same_history() {
     assert_eq!(differing(full(&a), full(&b)), ["sequence_flows_taken"]);
 }
 
+/// #4554 review: each node derives the plan with its own release, and a
+/// table's digest covers its column names. So a v61 node must leave out only
+/// what a v60 peer leaves out, or no go-live between the two succeeds.
+#[test]
+fn a_peer_from_before_the_flow_positions_compares_the_same_columns() {
+    let dir = Dir::new("mixed");
+    let (old, new) = (dir.store("a.sqlite", 3), dir.store("b.sqlite", 3));
+    sql(
+        &old,
+        "ALTER TABLE sequence_flows_taken DROP COLUMN event_position; \
+         ALTER TABLE sequence_flows_taken DROP COLUMN origin_position; \
+         ALTER TABLE sequence_flow_ids_taken DROP COLUMN event_position; \
+         ALTER TABLE sequence_flow_ids_taken DROP COLUMN origin_position; \
+         UPDATE meta SET v = 60 WHERE k = 'schema_version';",
+    );
+    let schema = |store: &ReadStore| schema_info(&store.conn.lock().unwrap()).unwrap();
+    let (v60, v61) = (schema(&old), schema(&new));
+    // What the v60 release does: only the sweep's count is left out.
+    let mut theirs = DigestPlan::between(&v60, &v61).unwrap();
+    let instances = theirs.tables.get_mut("process_instances").unwrap();
+    assert!(instances.remove("sweep_retired"));
+    let digest = |store: &ReadStore, plan: &DigestPlan| {
+        digest_file(store.path().unwrap(), plan).unwrap().tables
+    };
+    for ours in [live_plan(&v60, &v61), live_plan(&v61, &v60)] {
+        let ours = ours.unwrap();
+        assert_eq!(ours.tables, theirs.tables);
+        assert_eq!(digest(&new, &ours), digest(&old, &theirs));
+    }
+}
+
 /// Every history table is followed, not only the ones the test above writes.
 #[test]
 fn every_history_table_has_its_triggers() {
