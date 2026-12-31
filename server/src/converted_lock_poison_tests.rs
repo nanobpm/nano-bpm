@@ -192,7 +192,7 @@ async fn server_converted_mutexes_recover_from_poisoned_locks() {
     // --- lease digests ---
     poison(server.lease_digests.clone());
     assert!(server.lease_digests.is_poisoned());
-    server.record_lease_digest(0, vec![(1, 2)], Vec::new(), 0);
+    server.record_lease_digest(0, vec![(1, 2)], Vec::new(), Vec::new(), 0);
     assert!(
         server
             .lease_digests

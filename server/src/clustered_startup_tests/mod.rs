@@ -5252,7 +5252,10 @@ async fn protected_create_reroutes_around_a_shedding_owner() {
 /// serves both the public client `/falcon` channel and the intra-cluster
 /// `/cluster` channel (secret disabled) on one listener, so peer uplinks —
 /// which now dial `/cluster` — reach it exactly as in a real cluster.
-fn peer_facing_app(server: ServerImpl, registry: std::sync::Arc<falcon::Registry>) -> axum::Router {
+pub(crate) fn peer_facing_app(
+    server: ServerImpl,
+    registry: std::sync::Arc<falcon::Registry>,
+) -> axum::Router {
     falcon::router(server.clone(), registry.clone())
         .merge(falcon::cluster_router(server, registry, None))
 }
@@ -10435,6 +10438,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
                 Some(&type_filter("START_EVENT")),
                 SubscriptionHistory::Include,
                 0,
+                false,
             )
             .is_ok_and(|rows| rows.is_empty()),
         "a start-only search skips the over-budget process-event reads"
@@ -10445,6 +10449,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
                 Some(&type_filter("PROCESS_EVENT")),
                 SubscriptionHistory::Include,
                 0,
+                false,
             )
             .is_err(),
         "a process-event search reads the over-budget source"
@@ -10460,6 +10465,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
                 Some(&correlated_only),
                 SubscriptionHistory::Include,
                 0,
+                false,
             )
             .is_ok_and(|rows| rows.is_empty()),
         "a correlated-only search skips the over-budget open read"
@@ -10540,7 +10546,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
         ..models::MessageSubscriptionFilter::new()
     };
     let matched = server
-        .matched_message_subscriptions(Some(&wide), SubscriptionHistory::Exclude)
+        .matched_message_subscriptions(Some(&wide), SubscriptionHistory::Exclude, false)
         .unwrap_or_else(|_| panic!("the statistics read must not reject a 999-value filter"));
     assert_eq!(
         matched.iter().filter(|e| !e.is_start_event).count(),
@@ -10548,7 +10554,12 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
         "the in-memory matcher still applies the whole filter"
     );
     assert!(matches!(
-        server.matched_message_subscriptions_within(Some(&wide), SubscriptionHistory::Exclude, 100),
+        server.matched_message_subscriptions_within(
+            Some(&wide),
+            SubscriptionHistory::Exclude,
+            100,
+            false
+        ),
         Err(crate::search::message_subscriptions::NarrowFilter::TooManyValues(_))
     ));
 
@@ -16111,7 +16122,7 @@ async fn worker_pulls_and_completes_a_peer_owned_job() {
         .activate_from_peer(0, "demo-work", "w", 10, 60_000, None, false)
         .await;
     assert_eq!(pulled.len(), 1, "node 1 pulls the peer's parked job");
-    let job_key: u64 = pulled[0].job_key.0.parse().expect("numeric job key");
+    let job_key: u64 = pulled[0].job.job_key.0.parse().expect("numeric job key");
     let p = nanobpmn_engine_core::partition_of(job_key);
     assert!(
         p == 0 || p == 2,
@@ -27014,9 +27025,14 @@ async fn rest_job_statistics_is_incomplete_across_restart_boundary() {
 #[test]
 fn job_error_log_eviction_marks_incomplete() {
     let s = JobStatisticsState::with_limits(0, 1);
-    s.record_error("t".into(), None, "E".into(), "m".into(), 5);
+    let meta = || JobErrorMeta {
+        job_type: "t".into(),
+        worker: None,
+        process_id: None,
+    };
+    s.record_error(meta(), "E".into(), "m".into(), 5);
     assert!(!s.errors_incomplete(0));
-    s.record_error("t".into(), None, "E".into(), "m".into(), 9);
+    s.record_error(meta(), "E".into(), "m".into(), 9);
     assert!(s.errors_incomplete(5));
     assert!(!s.errors_incomplete(6));
     assert!(!s.metrics_incomplete(0), "metrics log is independent");

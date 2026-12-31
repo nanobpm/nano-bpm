@@ -51,6 +51,14 @@ mod lease_contract_tests {
         });
         let frame: ClientFrame = serde_json::from_value(new.clone()).unwrap();
         assert_eq!(serde_json::to_value(&frame).unwrap(), new);
+
+        // #4902: `activatedAt` is additive in the same way.
+        let new = serde_json::json!({
+            "type": "leaseDigest", "partition": 0, "leases": [[7, 1000]], "sentAt": 5,
+            "workers": [[7, "alice"]], "activatedAt": [[7, 400]]
+        });
+        let frame: ClientFrame = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&frame).unwrap(), new);
     }
 
     /// #1307: `PublishMessage` gained an additive `onlyPartitions` list (the
@@ -2058,6 +2066,24 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         job_lease_token: Option<String>,
     },
+    /// **Intra-cluster only.** A gateway gives up an activation its worker never
+    /// got (#4902); the partition's leader ends the job's lock only while exactly
+    /// this activation holds it. Sent only to a peer that advertises
+    /// [`cluster_join::FEATURE_JOB_ACTIVATION_RELEASE`]. Answered by a
+    /// `CommandResult`.
+    #[serde(rename_all = "camelCase")]
+    ReleaseJobActivation {
+        corr: u64,
+        job_key: String,
+        worker: String,
+        /// When the leader granted the activation (epoch ms, its own clock).
+        activated_at: u64,
+        /// When the lock ends, as the gateway last knew it: no lease digest can
+        /// bring this activation back after that.
+        deadline: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
+    },
     /// Forwards a canonical agent CREATE or UPDATE request to its partition leader.
     #[serde(rename_all = "camelCase")]
     ForwardAgentInstance {
@@ -2237,6 +2263,11 @@ pub enum ClientFrame {
         /// unattributed) and omitted on the wire when empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         workers: Vec<(u64, String)>,
+        /// When each lease was activated `(jobKey, epoch ms)`, so the promoted
+        /// leader can end exactly that activation (#4902). Additive like
+        /// `workers`: a lease without it can only time out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        activated_at: Vec<(u64, u64)>,
     },
     /// **Intra-cluster only.** A best-effort retirement digest broadcast by a
     /// partition leader to its followers under RF>1. Carries the instance keys the
@@ -2623,6 +2654,7 @@ impl ClientFrame {
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
             Self::UpdateJob { corr, .. } => *corr,
+            Self::ReleaseJobActivation { corr, .. } => *corr,
             Self::ForwardAgentInstance { corr, .. } => *corr,
             Self::ResolveIncident { corr, .. } => *corr,
             Self::SetVariables { corr, .. } => *corr,
@@ -2734,8 +2766,10 @@ impl ClientFrame {
             | F::ApplyIdentityCommand { .. }
             // A pause or resume.
             | F::ExportingPhase { phase: Some(_), .. } => true,
+            // The gateway's own cleanup.
+            F::ReleaseJobActivation { .. }
             // Copies and follow-ups of committed commands.
-            F::InstallDeployment { .. }
+            | F::InstallDeployment { .. }
             | F::InstallDeploymentIntoPartition { .. }
             | F::InstallDeploymentSlice { .. }
             | F::RouteSubscription { .. }
@@ -2901,6 +2935,10 @@ pub enum ServerFrame {
     Job {
         #[schemars(with = "serde_json::Map<String, Value>")]
         job: Box<serde_json::value::RawValue>,
+        /// When the job was activated (epoch ms, its leader's clock), for the
+        /// gateway to give it up if it is never written (#4902). Never sent.
+        #[serde(skip)]
+        activated_at: Option<u64>,
     },
     /// Ack/result for a create/complete/fail/throwError, correlated by `corr`.
     #[serde(rename_all = "camelCase")]
