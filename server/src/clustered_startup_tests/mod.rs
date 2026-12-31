@@ -43,7 +43,7 @@ const LEADER_SHIP_POLL_ITERS: usize = 1500;
 
 /// Deploys the demo process and creates one parked instance on `journal`,
 /// returning the new instance's key. Mirrors the storage crate's helper.
-fn deploy_and_create(journal: &mut Journal) -> Key {
+pub(crate) fn deploy_and_create(journal: &mut Journal) -> Key {
     let demo = ProcessBuilder::new("demo")
         .start_event("start")
         .service_task("work", "demo-work")
@@ -855,14 +855,14 @@ async fn deployment_seed_emits_suspension_before_any_definition() {
 async fn instances_debug_reports_pending_fanouts_and_projection() {
     let mut j = Journal::in_memory_partition(0);
     deploy_and_create(&mut j);
-    let summary = instances_debug_summary(&j, 0);
+    let summary = instances_debug_summary(&j, 0, &[]);
     assert!(
         summary.contains("\n  pending_fanouts=0 pending_fanout_keys=[]\n"),
         "{summary}"
     );
 
     let server = ServerImpl::default();
-    let body = instances_debug_body(&server).await.into_body();
+    let body = instances_debug_body(&server, &[]).await.into_body();
     let body = axum::body::to_bytes(body, usize::MAX).await.expect("body");
     let body = String::from_utf8(body.to_vec()).expect("utf-8");
     assert!(body.contains("\n  read_model_position="), "{body}");
@@ -883,7 +883,7 @@ fn instances_debug_counts_include_cold_spilled_instances() {
         j
     };
     let counts = |j: &Journal| {
-        let summary = instances_debug_summary(j, 0);
+        let summary = instances_debug_summary(j, 0, &[]);
         let (counts, _) = summary.split_once(" activated_idx=").expect("summary");
         counts.trim().to_string()
     };
@@ -895,7 +895,7 @@ fn instances_debug_counts_include_cold_spilled_instances() {
     let expected = r#"instances={"Active": 3} jobs={"Created": 3}"#;
     assert_eq!(counts(&resident), expected);
     assert_eq!(counts(&spilled), expected);
-    assert!(instances_debug_summary(&spilled, 0).contains(" cold_instances=3\n"));
+    assert!(instances_debug_summary(&spilled, 0, &[]).contains(" cold_instances=3\n"));
 
     let mut lacking = replica(2);
     assert_ne!(counts(&lacking), expected);

@@ -24,10 +24,18 @@ struct Cluster {
 impl Cluster {
     /// Node 0 leads partition 0 from its disk, both others caught up.
     async fn boot() -> Self {
+        Self::boot_at(1).await
+    }
+
+    /// The same, with node 0 leading at `epoch`: 0 is the original lineage,
+    /// which no promotion announced.
+    async fn boot_at(epoch: u64) -> Self {
         let (node0, node1, node2, handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
         let roots = gate_lineages([&node0, &node1, &node2]).await;
         // The members of this fixture are in memory; a promoted one is durable.
-        node0.promote_partition(0, 1).await;
+        if epoch > 0 {
+            node0.promote_partition(0, epoch).await;
+        }
         let keys = vec![create(&node0).await];
         let mut c = Self {
             nodes: [node0, node1, node2],
@@ -73,7 +81,14 @@ impl Cluster {
             }
             tokio::time::sleep(WAIT).await;
         }
-        panic!("nodes {followers:?} did not catch up with node {leader}");
+        let mut each = Vec::new();
+        for &n in &all {
+            let node = &self.nodes[n];
+            let whole = holds_all(node, &self.keys).await;
+            let report = node.replica_lineage_report(None).await;
+            each.push((n, progress(node), whole, report["partitions"]["0"].clone()));
+        }
+        panic!("nodes {followers:?} did not catch up with node {leader}: {each:?}");
     }
 
     /// What node `n` tells its peers about its copy of partition 0.
@@ -217,6 +232,33 @@ async fn leader_lost_during_the_first_copy() -> (Cluster, u64) {
         assert!(line.contains(&said), "no {said:?} in {line}");
     }
     (c, part)
+}
+
+/// A restarted follower says when it knows whose lineage it copies, also when
+/// that is an original one, which no promotion announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_restarted_follower_reports_the_lineage_it_follows() {
+    for epoch in [0, 1] {
+        let mut c = Cluster::boot_at(epoch).await;
+        let node = &c.nodes[1];
+        node.promotion_epoch.lock().expect("register").remove(&0);
+        node.restart_lineage_gate();
+        c.restart_empty(1).await;
+        // Boot, as in `gate_lineages`.
+        c.nodes[1].read_lineages_at_boot(|_| true).await;
+        c.nodes[1].settle_lineage_peers();
+        assert_eq!(c.nodes[1].lineage_epoch(0), None);
+        c.catch_up(0, &[1, 2]).await;
+        for _ in 0..500 {
+            if c.nodes[1].lineage_epoch(0).is_some() {
+                break;
+            }
+            c.tick(&[0, 1, 2]).await;
+            tokio::time::sleep(WAIT).await;
+        }
+        assert_eq!(c.nodes[1].lineage_epoch(0), Some(epoch));
+        c.end().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

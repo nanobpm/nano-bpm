@@ -28,7 +28,6 @@ mod leader_durable_cluster;
 mod ports;
 mod server_guard;
 
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use leader_durable_cluster::*;
@@ -349,7 +348,7 @@ fn an_empty_replacement_of_the_missing_node_leads_its_partition() {
 /// Keeps the whole log, so a first copy is made of entries, not of a snapshot
 /// an idle leader took.
 const WHOLE_LOG: (&str, &str) = ("NANOBPMN_RAFT_COMPACT_TICK_MS", "0");
-/// Keeps every instance in memory: [`held_work`] does not see the others.
+/// Keeps every instance in memory: [`held_work`] does not see the jobs of the others.
 const ALL_RESIDENT: (&str, &str) = ("NANOBPMN_COLD_SPILL", "0");
 
 /// The restarted followers of [`P`]: the one with the shorter part of the first
@@ -370,6 +369,15 @@ struct CutOff {
 fn entries(c: &Cluster, id: usize) -> Option<u64> {
     let last = raft_view(c.port(id))?.last_log;
     u64::try_from(last + 1).ok()
+}
+
+/// Whether member `id` knows that it holds the owner's lineage of [`P`]. Its log
+/// may not say: it logs that it rejoined only on an announcement, and the leader
+/// sends that only to a member it finds unmatched or out of reach.
+fn knows_its_lineage(c: &Cluster, id: usize) -> bool {
+    let epoch = |id| raft_view(c.port(id)).map(|v| v.lineage_epoch);
+    // The owner has no epoch of its own while it leads the original lineage.
+    epoch(id).is_some_and(|e| e >= 0 && epoch(OWNER).is_some_and(|owner| e == owner.max(0)))
 }
 
 const PARTIAL: &str = "it holds part of its first copy";
@@ -393,7 +401,6 @@ fn leader_lost_during_the_first_copy() -> CutOff {
     let before = entries(&c, OWNER).expect("the leader's log");
     assert!(shorter < longer && longer < before);
 
-    let rejoined = format!("rejoined partition {P} as a learner of node {OWNER} ");
     for (id, part) in [(SHORTER, shorter), (LONGER, longer)] {
         c.kill(id);
         c.limit_copy(id, Some(part));
@@ -401,8 +408,9 @@ fn leader_lost_during_the_first_copy() -> CutOff {
         wait_for(
             &format!("node {id} to follow the leader's lineage with {part} entries again"),
             Duration::from_secs(60),
-            // Until it rejoins, it ranks its copy below every lineage.
-            || c.logged(id, &rejoined) && entries(&c, id) == Some(part),
+            // Until it knows whose lineage it copies, it ranks its copy below
+            // every other.
+            || knows_its_lineage(&c, id) && entries(&c, id) == Some(part),
         );
         // What it leads itself is not under test: no copy of that is partial
         // when the next node stops.
@@ -444,37 +452,56 @@ fn leader_lost_during_the_first_copy() -> CutOff {
     CutOff { c, keys, kept }
 }
 
-/// Whether every instance of `keys` waits at its job in `held`, and none of
-/// `lost` is there. Others may be: a create whose answer was lost is made, but
-/// nobody knows its key.
-fn holds(held: &BTreeMap<u64, Vec<String>>, keys: &[u64], lost: &[u64]) -> bool {
-    keys.iter()
-        .all(|k| held.get(k).is_some_and(|jobs| jobs == &["Created"]))
-        && !lost.iter().any(|k| held.contains_key(k))
+/// Whether every instance of `keys` waits at its job in `held`, and each of
+/// `lost` is known not to be there.
+fn holds(held: &HeldWork, keys: &[u64], lost: &[u64]) -> bool {
+    let is = |k: &u64, want: Option<&[&str]>| {
+        held.get(k).is_some_and(|got| match (got, want) {
+            (Some(got), Some(want)) => got == want,
+            (None, None) => true,
+            _ => false,
+        })
+    };
+    keys.iter().all(|k| is(k, Some(&["Active", "Created"]))) && lost.iter().all(|k| is(k, None))
 }
 
+/// Only the named instances count: a create whose answer was lost is made, but
+/// nobody knows its key, and there may be more of those than a sample lists.
 #[test]
-fn an_instance_nobody_acknowledged_does_not_count_against_the_engine() {
-    let created = || vec!["Created".to_string()];
-    let held = BTreeMap::from([(1, created()), (2, created()), (3, Vec::new())]);
-    assert!(holds(&held, &[1, 2], &[]), "instance 3 is nobody's");
-    assert!(holds(&held, &[1], &[4]));
-    assert!(!holds(&held, &[1, 4], &[]), "instance 4 is gone");
-    assert!(!holds(&held, &[1, 3], &[]), "instance 3 has no job");
-    assert!(!holds(&held, &[1], &[2]), "instance 2 was to be gone");
+fn an_answer_that_does_not_account_for_an_instance_proves_nothing() {
+    let body = "node=0 now=1 partitions=3\n\
+        partition=0 owned=true led=true\n  instances={} jobs={}\n    absent=1\n\
+        partition=1 owned=true led=true\n  instances={\"Active\": 30} jobs={\"Created\": 30}\n    \
+        inst=1 state=Active elems=[\"work\"] incidents=0 \
+        jobs=[\"Created(act=0 dl=None due=none worker=None)\"]\n    \
+        inst=2 state=Active elems=[] incidents=0 jobs=[]\n    \
+        inst=3 state=Terminated elems=[] incidents=0 \
+        jobs=[\"Canceled(act=1 dl=None due=none worker=Some(\\\"w\\\"))\"]\n    \
+        absent=4\n    cold=5\n";
+    let answers = |keys: &[u64], lost: &[u64]| {
+        held_in(body, 1, &[keys, lost].concat()).map(|held| holds(&held, keys, lost))
+    };
+    assert_eq!(answers(&[1], &[4]), Some(true));
+    assert_eq!(answers(&[4], &[]), Some(false), "it is gone");
+    assert_eq!(answers(&[1, 2], &[]), Some(false), "it has no job");
+    assert_eq!(answers(&[3], &[]), Some(false), "it has ended");
+    assert_eq!(answers(&[], &[1]), Some(false), "it is still there");
+    assert_eq!(answers(&[1], &[5]), None, "it is on disk");
+    assert_eq!(answers(&[1], &[6]), None, "the answer does not name it");
 }
 
 /// The engine of [`P`]'s leader [`holds`] `keys` and nothing of `lost`. A read of
 /// an instance would not tell: every node keeps what it once exported on its own
 /// disk.
 fn assert_engine_holds(c: &Cluster, leader: usize, keys: &[u64], lost: &[u64]) {
+    let named = [keys, lost].concat();
     let mut held = None;
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         // Work in the log that is not applied yet would not show.
         held = raft_view(c.port(leader))
             .filter(|v| v.leading && v.applied == v.last_log)
-            .and_then(|_| held_work(c, leader, P as u64));
+            .and_then(|_| held_work(c, leader, P as u64, &named));
         if held.as_ref().is_some_and(|held| holds(held, keys, lost)) {
             return;
         }

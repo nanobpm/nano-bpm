@@ -28,8 +28,6 @@ pub struct Member {
     port: u16,
     data: PathBuf,
     guard: Option<ServerGuard>,
-    /// How long its log was at its last start.
-    logged_before: usize,
 }
 
 pub struct Cluster {
@@ -85,7 +83,6 @@ impl Cluster {
                     port,
                     data,
                     guard: None,
-                    logged_before: 0,
                 }
             })
             .collect();
@@ -101,7 +98,6 @@ impl Cluster {
     pub fn start(&mut self, id: usize) {
         let m = &mut self.members[id];
         assert!(m.guard.is_none(), "node {id} already running");
-        m.logged_before = member_report::log_text(&m.data).len();
         let mut cmd = server_command();
         member_report::keep_output(&mut cmd, &m.data);
         cmd.env("NANOBPMN_DATA_DIR", &m.data)
@@ -135,14 +131,6 @@ impl Cluster {
             .env_remove("NANOBPMN_CLUSTER_TLS_CA")
             .envs(self.env.iter().copied());
         m.guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
-    }
-
-    /// Whether member `id` logged `text` since its last start.
-    pub fn logged(&self, id: usize, text: &str) -> bool {
-        let m = &self.members[id];
-        member_report::log_text(&m.data)
-            .get(m.logged_before..)
-            .is_some_and(|log| log.contains(text))
     }
 
     /// Lets member `id` receive only the first `entries` log entries of [`P`],
@@ -257,6 +245,8 @@ pub struct RaftView {
     pub leader: i64,
     pub last_log: i64,
     pub applied: i64,
+    /// -1: it does not know yet whose lineage it holds.
+    pub lineage_epoch: i64,
 }
 
 /// The member's whole `/debug/raft` answer.
@@ -288,6 +278,7 @@ pub fn raft_view_of(port: u16, p: u64) -> Option<RaftView> {
             leader: num("leader")?,
             last_log: num("last_log")?,
             applied: num("applied")?,
+            lineage_epoch: num("lineage_epoch")?,
         })
     })
 }
@@ -329,13 +320,23 @@ pub fn assert_none_leads_for(c: &Cluster, ids: &[usize], p: u64, limit: Duration
     }
 }
 
-/// The active instances of partition `p` in member `id`'s own engine, each with
-/// the states of its jobs (`/debug/instances`, which changes nothing). `None`:
-/// no answer, or one that does not list them all.
-pub fn held_work(c: &Cluster, id: usize, p: u64) -> Option<BTreeMap<u64, Vec<String>>> {
-    let (200, body) = request(c.port(id), "GET", "/debug/instances", None)? else {
+/// What member `id`'s own engine of partition `p` holds of the instances `keys`:
+/// the state of the instance, then those of its jobs, or `None` when it is not
+/// there (`/debug/instances`, which changes nothing). No answer, or one that
+/// does not account for every key (one is spilled to disk), is `None` as a whole.
+pub fn held_work(c: &Cluster, id: usize, p: u64, keys: &[u64]) -> Option<HeldWork> {
+    let named: Vec<String> = keys.iter().map(u64::to_string).collect();
+    let path = format!("/debug/instances?keys={}", named.join(","));
+    let (200, body) = request(c.port(id), "GET", &path, None)? else {
         return None;
     };
+    held_in(&body, p, keys)
+}
+
+pub type HeldWork = BTreeMap<u64, Option<Vec<String>>>;
+
+/// [`held_work`] in the answer `body`.
+pub fn held_in(body: &str, p: u64, keys: &[u64]) -> Option<HeldWork> {
     let row = format!("partition={p} ");
     let part: Vec<&str> = body
         .lines()
@@ -344,25 +345,26 @@ pub fn held_work(c: &Cluster, id: usize, p: u64) -> Option<BTreeMap<u64, Vec<Str
         .take_while(|l| !l.starts_with("partition="))
         .map(str::trim)
         .collect();
-    let states = part.iter().find_map(|l| l.strip_prefix("instances={"))?;
-    let active: usize = match states.split_once('}')?.0.split_once("\"Active\": ") {
-        Some((_, n)) => n.split(',').next()?.parse().ok()?,
-        None => 0,
+    let of = |key: &u64| {
+        if part.contains(&format!("absent={key}").as_str()) {
+            return Some((*key, None));
+        }
+        let line = format!("inst={key} state=");
+        let (state, rest) = part
+            .iter()
+            .find_map(|l| l.strip_prefix(&line))?
+            .split_once(' ')?;
+        let (_, jobs) = rest.split_once(" jobs=[")?;
+        // Each job is printed as `"State(act=.. ..)"`.
+        let mut jobs: Vec<&str> = jobs
+            .split("(act=")
+            .filter_map(|j| j.rsplit('"').next())
+            .collect();
+        jobs.pop();
+        let states = std::iter::once(state).chain(jobs);
+        Some((*key, Some(states.map(str::to_string).collect())))
     };
-    let held: BTreeMap<u64, Vec<String>> = part
-        .iter()
-        .filter_map(|l| {
-            let (key, rest) = l.strip_prefix("inst=")?.split_once(' ')?;
-            let (_, jobs) = rest.split_once(" jobs=[")?;
-            // Each job is printed as `"State(act=.. ..)"`.
-            let states = jobs.split("(act=").filter_map(|j| j.rsplit('"').next());
-            let mut states: Vec<String> = states.map(str::to_string).collect();
-            states.pop();
-            Some((key.parse().ok()?, states))
-        })
-        .collect();
-    // The answer lists at most 20 instances, and none that is spilled to disk.
-    (held.len() == active).then_some(held)
+    keys.iter().map(of).collect()
 }
 
 /// Waits until every running member names `leader` as the leader of [`P`] and

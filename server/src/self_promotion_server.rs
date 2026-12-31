@@ -373,18 +373,24 @@ impl ServerImpl {
         all.into_iter().map(|(_, line)| line).collect()
     }
 
-    /// The history that ends at entry `last` of the hosted member of `p`.
-    fn history_through(&self, p: u64, last: openraft::LogId<u64>) -> History {
-        let followed = locked(&self.lineage.followed).get(&p).copied().unwrap_or(0);
+    /// The epoch at which this node ranks what it hosts of `p`. `None`: it does
+    /// not know yet whose lineage that is, and ranks it below every other.
+    pub(crate) fn lineage_epoch(&self, p: u64) -> Option<u64> {
+        let followed = locked(&self.lineage.followed).get(&p).copied();
         // While an adoption is pending the register names the next lineage,
         // not the one this member still holds.
         let registered = if self.promotion_adoption_pending(p) {
-            0
+            None
         } else {
-            self.promotion_register(p).map_or(0, |(epoch, _)| epoch)
+            self.promotion_register(p).map(|(epoch, _)| epoch)
         };
+        registered.max(followed)
+    }
+
+    /// The history that ends at entry `last` of the hosted member of `p`.
+    fn history_through(&self, p: u64, last: openraft::LogId<u64>) -> History {
         History {
-            epoch: registered.max(followed),
+            epoch: self.lineage_epoch(p).unwrap_or(0),
             term: last.leader_id.term,
             entries: last.index.saturating_add(1),
         }

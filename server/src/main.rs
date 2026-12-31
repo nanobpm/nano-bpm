@@ -46,6 +46,7 @@ mod instance_collection;
 #[cfg(test)]
 mod instance_collection_tests;
 mod instance_statistics;
+mod instances_debug;
 mod journal_compaction;
 mod json_size;
 mod keep_alive;
@@ -35821,9 +35822,8 @@ fn peers_debug_body(server: &ServerImpl) -> Response {
 /// each member spills on its own memory pressure, so resident-only counts would
 /// make replicas that agree look divergent. Every other figure, and the sample,
 /// covers resident state only; `cold_instances` says how many are not in it.
-fn instances_debug_summary(journal: &Journal, now: u64) -> String {
+fn instances_debug_summary(journal: &Journal, now: u64, named: &[Key]) -> String {
     use std::collections::BTreeMap;
-    use std::fmt::Write as _;
 
     let s = journal.engine().state();
     let mut inst_states: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -35839,8 +35839,6 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
     }
     let mut active_no_job = 0usize; // Active instance, no owning job at all
     let mut active_with_incident = 0usize;
-    let mut sample = String::new();
-    let mut sampled = 0usize;
     for inst in s.instances.values() {
         if !matches!(inst.state, ProcessInstanceState::Active) {
             continue;
@@ -35854,36 +35852,8 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
         if !has_job {
             active_no_job += 1;
         }
-        if sampled < 20 {
-            sampled += 1;
-            let elems: Vec<String> = inst.active.values().map(|e| e.to_string()).collect();
-            let jobs: Vec<String> = job_keys
-                .map(|js| {
-                    js.iter()
-                        .filter_map(|k| s.jobs.get(k))
-                        .map(|j| {
-                            let due = j
-                                .deadline
-                                .map(|d| if d <= now { "DUE" } else { "future" })
-                                .unwrap_or("none");
-                            format!(
-                                "{:?}(act={} dl={:?} due={} worker={:?})",
-                                j.state, j.activated, j.deadline, due, j.worker
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let _ = writeln!(
-                sample,
-                "    inst={} elems={:?} incidents={} jobs={:?}",
-                inst.key,
-                elems,
-                inst.incidents.len(),
-                jobs
-            );
-        }
     }
+    let sample = instances_debug::listed(journal, now, named);
     let mut job_states: BTreeMap<&'static str, usize> = BTreeMap::new();
     for state in journal.held_job_states() {
         let label = match state {
@@ -35929,14 +35899,15 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
 /// hosts (owned or replica). Characterizes "wedged" instances that remain
 /// `Active` after load drains: for each partition it reports state histograms
 /// (instances, jobs), the activated/activatable index sizes, active incidents,
-/// and a sample of `Active` instances with their parked element ids and each
-/// owning job's state / activation / lease-due flag, plus the pending fan-out
+/// and a sample of `Active` instances (or, with `?keys=`, the `named` ones) with
+/// their parked element ids and each owning job's state / activation /
+/// lease-due flag, plus the pending fan-out
 /// continuations and how far the read model projected the journal. Read-only.
 #[allow(
     clippy::expect_used,
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
 )]
-async fn instances_debug_body(server: &ServerImpl) -> Response {
+async fn instances_debug_body(server: &ServerImpl, named: &[Key]) -> Response {
     use std::fmt::Write as _;
 
     let now = now_millis();
@@ -35958,13 +35929,14 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
         let Some(handle) = server.engine_handle_for(p) else {
             continue;
         };
+        let named = named.to_vec();
         let (summary, journaled) = handle
             .with(move |journal| {
                 let journaled = journal.seg_shared().and_then(|shared| {
                     let total = shared.per_partition_total.get(p as usize)?;
                     Some(total.load(Ordering::Acquire))
                 });
-                (instances_debug_summary(journal, now), journaled)
+                (instances_debug_summary(journal, now, &named), journaled)
             })
             .await;
         let _ = writeln!(body, "partition={p} owned={owned} led={led}\n{summary}");
@@ -39959,8 +39931,11 @@ async fn main() {
         "/debug/raft",
         axum::routing::get(move || {
             let reg = raft_reg_dbg.clone();
-            let held = raft_held_dbg.held_lineage_debug();
-            async move { raft_debug::raft_debug_body(&reg, &held) }
+            let srv = raft_held_dbg.clone();
+            async move {
+                let held = srv.held_lineage_debug();
+                raft_debug::raft_debug_body(&reg, |p| srv.lineage_epoch(p), &held)
+            }
         }),
     )
     .route(
@@ -39973,10 +39948,21 @@ async fn main() {
     )
     .route(
         "/debug/instances",
-        axum::routing::get(move || {
-            let srv = dbg_server.clone();
-            async move { instances_debug_body(&srv).await }
-        }),
+        axum::routing::get(
+            move |axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| {
+                let srv = dbg_server.clone();
+                async move {
+                    match instances_debug::named_keys(q.get("keys").map(String::as_str)) {
+                        Some(named) => instances_debug_body(&srv, &named).await,
+                        None => {
+                            axum::response::IntoResponse::into_response(StatusCode::BAD_REQUEST)
+                        }
+                    }
+                }
+            },
+        ),
     )
     .route(
         "/debug/peers",

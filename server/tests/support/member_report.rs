@@ -31,8 +31,7 @@ pub fn keep_output(cmd: &mut Command, data: &Path) {
     cmd.stdout(out).stderr(log);
 }
 
-/// The whole log of the member with data directory `data`.
-pub fn log_text(data: &Path) -> String {
+fn log_text(data: &Path) -> String {
     let bytes = std::fs::read(log_path(data)).unwrap_or_default();
     String::from_utf8_lossy(&bytes).into_owned()
 }

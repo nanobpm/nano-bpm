@@ -9269,15 +9269,14 @@ fn restart_with_part(c: &mut Cluster, part: u64) {
     c.kill(COPYING);
     std::fs::write(copy_limits(c, COPYING), format!("{COPIED}:{part}")).unwrap();
     c.start(COPYING, Bin::New);
-    let rejoined = format!("rejoined partition {COPIED} as a learner of node {COPIED} ");
     wait_for(
         &format!("node {COPYING} to follow the leader's lineage with {part} entries"),
         Duration::from_secs(90),
-        // Until it rejoins, it ranks its copy below every lineage, and the old
-        // release then leads from less.
+        // Until it knows whose lineage it copies, it ranks its copy below every
+        // other, and the old release then leads from less. Its log may not
+        // say so: the leader announces itself only to a member it finds unmatched.
         || {
-            c.log_of_boot(COPYING, c.last_boot(COPYING))
-                .contains(&rejoined)
+            handed_off_row(c, COPYING, "lineage_epoch").is_some_and(|epoch| epoch != "-1")
                 && copied_entries(c, COPYING) == Some(part)
         },
         c,

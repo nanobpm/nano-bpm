@@ -339,18 +339,21 @@ impl Cluster {
         });
     }
 
-    /// The active instances member `id` holds in its own engines (at most 20
-    /// per partition), whichever member owns or leads the partition. A read
-    /// over the API does not show this: a member forwards it to the owner.
-    pub fn held_instances(&self, id: usize) -> Option<Vec<u64>> {
-        let (200, body) = request(self.port(id), "GET", "/debug/instances", None)? else {
+    /// Which of the instances `keys` are active in member `id`'s own engines,
+    /// whichever member owns or leads the partition. A read over the API does not
+    /// show this: a member forwards it to the owner.
+    pub fn held_instances(&self, id: usize, keys: &[u64]) -> Option<Vec<u64>> {
+        let named: Vec<String> = keys.iter().map(u64::to_string).collect();
+        let path = format!("/debug/instances?keys={}", named.join(","));
+        let (200, body) = request(self.port(id), "GET", &path, None)? else {
             return None;
         };
-        let keys = body.split_whitespace();
-        Some(
-            keys.filter_map(|kv| kv.strip_prefix("inst=")?.parse().ok())
-                .collect(),
-        )
+        let held = body.lines().filter_map(|l| {
+            let (key, rest) = l.trim().strip_prefix("inst=")?.split_once(' ')?;
+            rest.starts_with("state=Active ").then_some(())?;
+            key.parse().ok()
+        });
+        Some(held.collect())
     }
 
     /// Deploys `bpmn` (named `name`) through `via` (multipart), retrying until
