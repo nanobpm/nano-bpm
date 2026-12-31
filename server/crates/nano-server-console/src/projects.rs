@@ -286,15 +286,21 @@ const STOP_ALL_TIMEOUT_MS: u64 = 250;
 /// With `STOP_ALL_TIMEOUT_MS` it stays under c8ctl's 8s SIGKILL grace.
 const APP_LOG_FLUSH_TIMEOUT_MS: u64 = 1_000;
 
+/// How long `stop_all` waits for a backstop kill to finish. On Windows the kill
+/// is a `taskkill` process, which may hang.
+const KILL_CONFIRM_TIMEOUT_MS: u64 = 250;
+
 /// The longest [`ProjectSupervisor::stop_all`] waits. The server's shutdown
 /// limit must leave room for it.
-pub const STOP_ALL_BUDGET_MS: u64 = STOP_ALL_TIMEOUT_MS + APP_LOG_FLUSH_TIMEOUT_MS;
+pub const STOP_ALL_BUDGET_MS: u64 =
+    STOP_ALL_TIMEOUT_MS + KILL_CONFIRM_TIMEOUT_MS + APP_LOG_FLUSH_TIMEOUT_MS;
 
 /// Waits until `inner` reaches a terminal phase, polling until `deadline`
 /// (the run task owns the `Child`, so we poll rather than join). On timeout
 /// the run task is stuck or was dropped without reaping, so hard-kill the
 /// child's process group via the stored leader pid. With `forge_on_timeout`
-/// (shutdown) mark the project `Stopped` ourselves; without it, wait a short
+/// (shutdown) wait at most [`KILL_CONFIRM_TIMEOUT_MS`] for the kill and mark
+/// the project `Stopped` ourselves; without it, wait for the kill, then a short
 /// grace for the run task to reap and leave the phase live otherwise.
 /// Returns whether the project ended terminal. Shared
 /// by [`ProjectSupervisor::stop`] and [`ProjectSupervisor::stop_all`] (#3092).
@@ -304,6 +310,7 @@ async fn await_terminal_or_hard_kill(
     deadline: std::time::Instant,
     caller: &'static str,
     forge_on_timeout: bool,
+    kill: fn(u32),
 ) -> bool {
     loop {
         if inner.phase.lock().await.is_terminal() {
@@ -319,10 +326,9 @@ async fn await_terminal_or_hard_kill(
             );
             // On Windows `kill_group_by_pid` blocks waiting for `taskkill`,
             // so run it on a blocking thread (a no-op cost on Unix).
-            tokio::task::spawn_blocking(move || kill_group_by_pid(pid))
-                .await
-                .ok();
+            let killing = tokio::task::spawn_blocking(move || kill(pid));
             if !forge_on_timeout {
+                killing.await.ok();
                 // Fail closed (#3092): the run task may still be mid-startup
                 // (pid 0, e.g. npm install / auto-deploy) or the kill may have
                 // failed, so we cannot prove the child is gone. Give the run
@@ -339,14 +345,25 @@ async fn await_terminal_or_hard_kill(
                 }
                 return inner.phase.lock().await.is_terminal();
             }
+            // At the limit only the wait ends: the kill keeps running.
+            let confirm_limit = std::time::Duration::from_millis(KILL_CONFIRM_TIMEOUT_MS);
+            let outcome = if tokio::time::timeout(confirm_limit, killing).await.is_ok() {
+                "process group hard-killed"
+            } else {
+                tracing::warn!(
+                    project = %name,
+                    pid,
+                    caller,
+                    "hard kill not confirmed in time; process group may still be running"
+                );
+                "hard kill of the process group not confirmed"
+            };
             // The reap task never ran, so nothing else will clear the pid or
             // advance the phase: do it here so introspection doesn't report a
             // process we just killed as `Running`.
             inner.pid.store(0, Ordering::Relaxed);
             inner.detected_port.store(0, Ordering::Relaxed);
-            *inner.last_error.lock().await = Some(format!(
-                "{caller}: reap timed out; process group hard-killed"
-            ));
+            *inner.last_error.lock().await = Some(format!("{caller}: reap timed out; {outcome}"));
             *inner.phase.lock().await = Phase::Stopped;
             return true;
         }
@@ -10165,7 +10182,9 @@ impl ProjectSupervisor {
         // the project stays busy, so edits/deletes remain refused.
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
-        if await_terminal_or_hard_kill(name, &inner, deadline, "stop", false).await {
+        if await_terminal_or_hard_kill(name, &inner, deadline, "stop", false, kill_group_by_pid)
+            .await
+        {
             Ok(())
         } else {
             Err(format!(
@@ -10189,6 +10208,12 @@ impl ProjectSupervisor {
     /// process group directly via the stored leader pid as a backstop so a
     /// missed reap still can't orphan the subtree.
     pub async fn stop_all(&self) {
+        self.stop_all_with(kill_group_by_pid).await;
+    }
+
+    /// [`Self::stop_all`] with the backstop kill as a parameter, so a test can
+    /// pass one that hangs.
+    async fn stop_all_with(&self, kill: fn(u32)) {
         // Snapshot the entries so we never hold the map lock while awaiting
         // child exits (a stuck reap would otherwise deadlock every accessor).
         let entries: Vec<(String, Arc<ProjectInner>)> = {
@@ -10217,9 +10242,11 @@ impl ProjectSupervisor {
         // phase. Poll rather than join because the run task owns the `Child`.
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
-        for (name, inner) in &entries {
-            await_terminal_or_hard_kill(name, inner, deadline, "stop_all", true).await;
-        }
+        // All at once, so that no project's backstop kill waits for another's.
+        futures_util::future::join_all(entries.iter().map(|(name, inner)| {
+            await_terminal_or_hard_kill(name, inner, deadline, "stop_all", true, kill)
+        }))
+        .await;
         // Children are reaped, so no new lines arrive: drain each on-disk app
         // log (#962) with a bounded wait so accepted records survive a
         // graceful restart. `push_log` never waits on this.
@@ -19543,6 +19570,58 @@ case \"$*\" in __warm__) exit 0;; *--help*) {help_prelude}printf 'urban data [--
             Some(libc::SIGKILL),
             "child {pid} should have been killed by SIGKILL from the backstop"
         );
+    }
+
+    /// A backstop kill that hangs (`taskkill` on Windows) must neither keep
+    /// `stop_all` over its budget nor delay the kill of another project: the
+    /// server cancels `stop_all` soon after the budget. With 12 projects, even
+    /// bounded waits would exceed the budget if they ran one after another.
+    #[tokio::test]
+    async fn stop_all_starts_every_backstop_kill_within_its_budget() {
+        static KILLED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        const MARGIN_MS: u64 = 1_000;
+        fn hanging_kill(pid: u32) {
+            KILLED.lock().unwrap().push(pid);
+            std::thread::sleep(std::time::Duration::from_millis(
+                STOP_ALL_BUDGET_MS + 2 * MARGIN_MS,
+            ));
+        }
+
+        for count in [2_u32, 12] {
+            KILLED.lock().unwrap().clear();
+            let sup = ProjectSupervisor {
+                projects: tokio::sync::Mutex::new(HashMap::new()),
+            };
+            let mut inners = Vec::new();
+            for pid in 1..=count {
+                // No run task, so only the backstop can end the project.
+                let inner = ProjectInner::new();
+                *inner.phase.lock().await = Phase::Running;
+                inner.pid.store(pid, Ordering::Relaxed);
+                sup.projects
+                    .lock()
+                    .await
+                    .insert(format!("proj-{pid}"), inner.clone());
+                inners.push(inner);
+            }
+
+            let started = std::time::Instant::now();
+            sup.stop_all_with(hanging_kill).await;
+            let elapsed = started.elapsed();
+
+            let mut killed = KILLED.lock().unwrap().clone();
+            killed.sort_unstable();
+            assert_eq!(killed, (1..=count).collect::<Vec<_>>());
+            assert!(
+                elapsed < std::time::Duration::from_millis(STOP_ALL_BUDGET_MS + MARGIN_MS),
+                "stop_all took {elapsed:?} for {count} projects"
+            );
+            for inner in inners {
+                assert_eq!(*inner.phase.lock().await, Phase::Stopped);
+                let error = inner.last_error.lock().await.clone().unwrap_or_default();
+                assert!(error.contains("not confirmed"), "last_error: {error}");
+            }
+        }
     }
 }
 
