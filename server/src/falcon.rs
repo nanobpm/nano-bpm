@@ -10416,10 +10416,17 @@ mod collection_paging_tests {
             gateway_cap
         );
         // A reply between the two limits: unsliced under the owner's cap alone.
-        let body = Value::String("x".repeat(gateway_cap + (owner_cap - gateway_cap) / 2));
-        let frames =
-            nano_falcon_protocol::reply_transfer::slice_reply(7, 200, Some(body), cap).unwrap();
-        assert!(frames.len() > 1, "the reply was sliced");
+        // Sized from the gateway's cap, enough for a first, middle and last
+        // slice. The owner's cap is about 512 MiB, and a body of that order
+        // takes a debug build tens of seconds even when idle (#5148).
+        let body = Value::String("x".repeat(4 * gateway_cap));
+        let slice = |cap| {
+            nano_falcon_protocol::reply_transfer::slice_reply(7, 200, Some(body.clone()), cap)
+                .unwrap()
+        };
+        assert_eq!(slice(owner_cap).len(), 1, "the owner's cap alone fits it");
+        let frames = slice(cap);
+        assert!(frames.len() > 2, "the reply was sliced");
         for frame in &frames {
             let wire = serde_json::to_string(frame).unwrap();
             assert!(
