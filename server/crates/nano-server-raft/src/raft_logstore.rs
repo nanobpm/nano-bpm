@@ -2460,6 +2460,13 @@ mod tests {
         d
     }
 
+    /// The indices the store holds, also when they leave a gap that
+    /// [`RaftLogReader::try_get_log_entries`] refuses to read across.
+    fn held_indices(store: &RaftLogStore) -> Vec<u64> {
+        let inner = store.inner.lock().unwrap();
+        inner.log.keys().copied().collect()
+    }
+
     async fn indices_in(store: &mut RaftLogStore) -> Vec<u64> {
         store
             .try_get_log_entries(..)
@@ -2638,7 +2645,7 @@ mod tests {
         crate::raft::publish_test_snapshot(&snapshots, log_id(5));
 
         let mut store = RaftLogStore::open(&dir).unwrap();
-        assert_eq!(indices_in(&mut store).await, vec![1, 2, 6, 7, 8]);
+        assert_eq!(held_indices(&store), vec![1, 2, 6, 7, 8]);
         store.gate_purge_on_snapshot(snapshots.clone()).unwrap();
         // A second plain open must see the same state: the completion is durable.
         let mut reopened = RaftLogStore::open(&dir).unwrap();
@@ -2741,7 +2748,9 @@ mod tests {
                 s.get_log_state().await.unwrap().last_purged_log_id,
                 Some(log_id(0))
             );
-            assert_eq!(indices_in(s).await, vec![1, 2, 7, 8]);
+            assert_eq!(held_indices(s), vec![1, 2, 7, 8]);
+            let read = s.try_get_log_entries(..).await.unwrap_err();
+            assert!(read.to_string().contains("between 2 and 7"), "{read}");
         }
 
         let _ = std::fs::remove_dir_all(&dir);
