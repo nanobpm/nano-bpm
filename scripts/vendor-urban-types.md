@@ -1,51 +1,65 @@
 # Refreshing the vendored `@nanobpm/urban` types
 
-`server/src/console/urban_types.d.ts` is a single, self-contained rollup of
-`@nanobpm/urban`'s public runtime type surface. The gateway serves it at
-`GET /console/api/urban-types`, and the Studio editor registers it as a Monaco
-extra-lib so an Urban app's own APIs (`AppJobHandler`, `OperationHandler`,
-`runFromEnv`, `selectHost`, `createNanoSdkEngineClient`, `UrbanApp`, `AppApi`, …)
-light up with full IntelliSense — fully offline, no `node_modules` read.
+`server/crates/nano-server-console/src/urban_types.d.ts` is a single,
+self-contained rollup of `@nanobpm/urban`'s public runtime type surface. The
+gateway serves it at `GET /console/api/urban-types`, and the Studio editor
+registers it as a Monaco extra-lib so an Urban app's own APIs (`AppJobHandler`,
+`OperationHandler`, `runFromEnv`, `selectHost`, `createNanoSdkEngineClient`,
+`UrbanApp`, `AppApi`, …) light up with full IntelliSense — fully offline, no
+`node_modules` read.
 
-Because it's a snapshot, refresh it whenever the embedded `@nanobpm/urban`
-contract changes (a bump that adds/renames public types). It does not need to
-track every patch — only surface changes developers would author against.
+Because it's a snapshot, refresh it whenever the `@nanobpm/urban` contract
+changes (a bump that adds/renames public types). It does not need to track every
+patch — only surface changes developers would author against.
 
 ## Refresh command
 
-From any directory that has `@nanobpm/urban` (and its `@nanobpm/nano-sdk` +
-`@nanobpm/workflow` deps) installed under `node_modules` — e.g. a scaffolded
-Urban app:
+From a scratch directory outside the checkout, with `VERSION` set to the urban
+release to vendor:
 
 ```sh
-# 1. Prepare a scratch roller.
-mkdir -p /tmp/urban-dts-roll && cd /tmp/urban-dts-roll
 npm init -y >/dev/null
-npm i -D rollup rollup-plugin-dts typescript
+npm i "@nanobpm/urban@$VERSION" rollup rollup-plugin-dts typescript@5
 
-# 2. Point it at the installed urban dts graph. APP = the app whose
-#    node_modules has @nanobpm/urban installed.
-APP=/path/to/urban-app/node_modules/@nanobpm
-mkdir -p node_modules/@nanobpm
-ln -sfn "$APP/urban"    node_modules/@nanobpm/urban
-ln -sfn "$APP/nano-sdk" node_modules/@nanobpm/nano-sdk
-ln -sfn "$APP/workflow" node_modules/@nanobpm/workflow
-
-cat > rollup.config.mjs <<EOF
+cat > rollup.config.mjs <<'EOF'
 import dts from "rollup-plugin-dts";
+import ts from "typescript";
 export default {
-  input: "$APP/urban/dist/runtime/index.d.ts",
+  input: "node_modules/@nanobpm/urban/dist/runtime/index.d.ts",
   output: { file: "urban.runtime.d.ts", format: "es" },
-  plugins: [dts({ respectExternal: true })],
+  plugins: [
+    dts({
+      respectExternal: true,
+      // Resolves subpath exports such as `@nanobpm/agentic/transcript`. Without
+      // it they stay external imports, which Monaco cannot resolve.
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
+      },
+    }),
+  ],
 };
 EOF
 ./node_modules/.bin/rollup -c rollup.config.mjs
 ```
 
+Rollup must not print an "Unresolved dependencies" warning.
+
 ## Install into the repo
 
 Keep the provenance header (the first comment block) in
-`server/src/console/urban_types.d.ts`, bump its version line, then replace
-everything after the `// ---------------------------------------------------------------------------`
+`server/crates/nano-server-console/src/urban_types.d.ts`, bump its version line,
+then replace everything after the
+`// ---------------------------------------------------------------------------`
 separator line (the last line of the header comment block) with the freshly
 rolled `urban.runtime.d.ts`.
+
+Then check the result from `server/crates/nano-server-console`, as the
+`console-ts` CI job does (needs `npm ci` in `console/`).
+`src/urban_types_test.ts` checks that the file has no external imports and that
+the manifest types accept `api: { enabled: true }`:
+
+```sh
+../../../console/node_modules/.bin/tsc -p tsconfig.json
+node --experimental-strip-types --test src/urban_types_test.ts
+```
