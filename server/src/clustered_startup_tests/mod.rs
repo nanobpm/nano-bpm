@@ -4147,10 +4147,12 @@ async fn raft_mode_by_key_mutation_with_empty_registry_is_retryable_503() {
         .await;
     assert_eq!(before, after, "nothing may be applied outside the Raft log");
     assert_eq!(raft_group_missing(7).0, 503);
-    assert!(!include_str!("../main.rs").contains(concat!(
-        "(500, format!(\"partition {p} has no ",
-        "Raft group"
-    )));
+    let not_retryable = concat!("(500, format!(\"partition {p} has no ", "Raft group");
+    assert!(!include_str!("../main.rs").contains(not_retryable));
+    // Handlers moved out of `main.rs` (#3380) stay under the scan.
+    for (name, area) in crate::rest::AREA_SOURCES {
+        assert!(!area.contains(not_retryable), "rest/{name}");
+    }
 }
 
 /// #1888 red/green: a Raft-mode node whose registry is still empty
