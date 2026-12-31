@@ -53,7 +53,7 @@ fn lease() -> Duration {
 
 /// A read model's history schema, as the two nodes exchange it.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Schema {
+pub(super) struct Schema {
     version: i64,
     /// The hashing rules of the release that sends this (#4418).
     digest_rules: u32,
@@ -71,22 +71,28 @@ fn unsent_release_version() -> i64 {
     60
 }
 
-impl Schema {
-    fn of(store: &ReadStore) -> Result<Self, String> {
-        let path = store.path().ok_or("the read model is in memory")?;
-        let conn = open_for_digest(path).map_err(|e| e.to_string())?;
+impl From<SchemaInfo> for Schema {
+    fn from(info: SchemaInfo) -> Self {
         let SchemaInfo {
             version,
             digest_rules,
             release_version,
             tables,
-        } = schema_info(&conn).map_err(|e| e.to_string())?;
-        Ok(Self {
+        } = info;
+        Self {
             version,
             digest_rules,
             release_version,
             tables,
-        })
+        }
+    }
+}
+
+impl Schema {
+    fn of(store: &ReadStore) -> Result<Self, String> {
+        let path = store.path().ok_or("the read model is in memory")?;
+        let conn = open_for_digest(path).map_err(|e| e.to_string())?;
+        Ok(schema_info(&conn).map_err(|e| e.to_string())?.into())
     }
 
     fn info(self) -> SchemaInfo {
