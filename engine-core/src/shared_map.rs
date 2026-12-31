@@ -1883,6 +1883,11 @@ impl<T> SharedQueue<T> {
     pub fn iter(&self) -> Values<'_, u64, T> {
         self.items.values()
     }
+
+    /// The back (newest) element.
+    pub fn last(&self) -> Option<&T> {
+        self.items.last_key_value().map(|(_, v)| v)
+    }
 }
 
 impl<T: Clone> SharedQueue<T> {
