@@ -16,6 +16,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use nano_falcon_protocol::cluster_join::FEATURE_END_COMPLETION_WAITS;
+use nano_server_raft::peer::{PeerError, PeerLink, PeerResult};
 use nano_server_storage::ended_watch::{Ended, EndedWatch, EndsHold};
 
 use crate::*;
@@ -41,6 +43,63 @@ pub(crate) struct HeldEnds {
     ends: BTreeMap<u64, EndsHold>,
     /// The awaiting call creates the instance itself.
     creates: bool,
+}
+
+tokio::task_local! {
+    /// Turns true when the node that forwarded this create shuts down.
+    static CALLER_STOPS: tokio::sync::watch::Receiver<bool>;
+}
+
+/// Runs a forwarded create. Once `stops` turns true, its completion wait ends
+/// and the create is answered like a timeout, with the key.
+pub(crate) async fn until_caller_stops<F: Future>(
+    stops: tokio::sync::watch::Receiver<bool>,
+    create: F,
+) -> F::Output {
+    CALLER_STOPS.scope(stops, create).await
+}
+
+/// Never resolves for a create that this node did not get from a peer, or whose
+/// peer is gone without a word.
+async fn caller_stops() {
+    if let Ok(mut stops) = CALLER_STOPS.try_with(Clone::clone)
+        && stops.wait_for(|stopped| *stopped).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
+/// Waits for the peer's answer to `create`, an awaited create sent over `link`.
+/// Only the peer knows the instance key, so when this node shuts down it asks
+/// the peer to answer now (#5138). A peer that does not (an older release, or it
+/// hangs) leaves the outcome unknown, like a timeout.
+pub(crate) async fn forwarded_awaited_create(
+    link: &PeerLink,
+    create: impl Future<Output = Result<PeerResult, PeerError>>,
+) -> Result<PeerResult, PeerError> {
+    let shutdown = crate::shutdown::current();
+    tokio::pin!(create);
+    // The create is polled first, so it is on the link before the request to
+    // answer it.
+    tokio::select! {
+        biased;
+        answer = &mut create => return answer,
+        () = shutdown.started() => {}
+    }
+    let ask = async {
+        if link.supports(FEATURE_END_COMPLETION_WAITS) {
+            // Fails only on a closed link, which also fails the create.
+            let _ = link.end_completion_waits().await;
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        biased;
+        answer = &mut create => answer,
+        () = shutdown.answer_due() => Err(PeerError::Timeout),
+        () = ask => Err(PeerError::Timeout),
+    }
 }
 
 impl ServerImpl {
@@ -69,7 +128,31 @@ impl ServerImpl {
     /// whose variables cannot be recovered in time is reported the same way,
     /// never as completed without variables. `held` was taken before the create,
     /// and is released once the wait can no longer miss the end.
+    ///
+    /// For an HTTP request. It is answered like a timeout when the server shuts
+    /// down, which would otherwise wait for it (#5138), and when the node that
+    /// forwarded the create does (see [`until_caller_stops`]).
     pub(crate) async fn await_process_completion(
+        &self,
+        instance_key: Key,
+        fetch_variables: Option<&Vec<String>>,
+        request_timeout: Option<i64>,
+        held: HeldEnds,
+    ) -> (HashMap<String, types::Object>, bool) {
+        let wait =
+            self.await_completion_for_stream(instance_key, fetch_variables, request_timeout, held);
+        tokio::select! {
+            biased;
+            end = wait => end,
+            () = crate::shutdown::started() => (HashMap::new(), false),
+            () = caller_stops() => (HashMap::new(), false),
+        }
+    }
+
+    /// [`await_process_completion`](Self::await_process_completion) for a stream
+    /// (the `InstanceCompleted` frame). A stream does not hold up the shutdown,
+    /// so its wait goes on until the connection ends.
+    pub(crate) async fn await_completion_for_stream(
         &self,
         instance_key: Key,
         fetch_variables: Option<&Vec<String>>,

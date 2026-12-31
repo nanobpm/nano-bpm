@@ -1124,6 +1124,13 @@ impl PeerLink {
             .await
     }
 
+    /// Asks this peer to answer the awaited creates forwarded to it now, because
+    /// this node shuts down (#5138). The caller checks that the link supports
+    /// [`FEATURE_END_COMPLETION_WAITS`](nano_falcon_protocol::cluster_join::FEATURE_END_COMPLETION_WAITS).
+    pub async fn end_completion_waits(&self) -> Result<(), PeerError> {
+        self.send_oneway(ClientFrame::EndCompletionWaits).await
+    }
+
     /// Fire-and-forget a promotion-epoch solicitation to this peer (leader-durable
     /// reclaim): ask it to re-announce the promotion epochs it currently leads so
     /// this node can reclaim its owned partitions at incumbent+1. See
