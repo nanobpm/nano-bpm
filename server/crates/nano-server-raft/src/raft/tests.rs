@@ -3187,6 +3187,12 @@ async fn compact_to_applied_is_not_lost_while_another_build_finishes() {
         .await
         .expect("deploy");
 
+    // Hold every build permit until the core is held too. The first build could
+    // otherwise finish, and the core hear of it, before the callback below runs.
+    let permits = snapshot_build_sem()
+        .acquire_many(snapshot_build_concurrency().max(1))
+        .await
+        .expect("hold every build permit");
     let builds = leader.published_build_count();
     leader.raft.trigger().snapshot().await.expect("trigger");
     // Hold the core until the build is published, then keep it on requests.
@@ -3196,6 +3202,7 @@ async fn compact_to_applied_is_not_lost_while_another_build_finishes() {
     );
     let (raft, stopped) = (leader.raft.clone(), stop.clone());
     leader.raft.external_request(move |_| {
+        drop(permits);
         tokio::task::block_in_place(|| {
             while published.load(Ordering::SeqCst) <= builds {
                 std::thread::sleep(std::time::Duration::from_millis(1));
