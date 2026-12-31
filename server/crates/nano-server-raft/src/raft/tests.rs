@@ -3208,8 +3208,17 @@ async fn compact_to_applied_is_not_lost_while_another_build_finishes() {
     let compacting = leader.clone();
     let compaction = tokio::spawn(async move { compacting.compact_to_applied(5_000).await });
     // The compaction triggers its own build while the core is still unaware
-    // that the first one finished.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // that the first one finished. The round trip queues behind that trigger,
+    // so the core has handled it before it may learn of the finished build.
+    assert!(
+        wait_until(4_000, || leader.compaction_trigger_count() > 0).await,
+        "the compaction asked for a build"
+    );
+    leader
+        .raft
+        .with_raft_state(|_| ())
+        .await
+        .expect("the core handled the trigger");
     stop.store(true, Ordering::SeqCst);
     compaction
         .await
@@ -3253,8 +3262,12 @@ async fn compact_to_applied_builds_again_after_an_older_capture_is_published() {
         .expect("deploy");
     let compacting = leader.clone();
     let compaction = tokio::spawn(async move { compacting.compact_to_applied(5_000).await });
-    // The compaction starts waiting while the first build is still parked.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The compaction has read the published count, and asked for a build, while
+    // the first one is still parked.
+    assert!(
+        wait_until(4_000, || leader.compaction_trigger_count() > 0).await,
+        "the compaction asked for a build"
+    );
     assert_eq!(leader.published_build_count(), builds, "still parked");
     drop(permits);
     let covered = compaction
