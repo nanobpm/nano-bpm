@@ -157,6 +157,11 @@ pub struct LiteralGuard {
     /// selective one (`processInstanceKey`), or sort all of it for another
     /// sort's page.
     pub sole: bool,
+    /// The field has no full index, but a pair of partial ones led by its
+    /// column: one `WHERE` [`LiteralGuard::sql`], one `WHERE`
+    /// [`LiteralGuard::complement_sql`]. A negated filter seeks its matches
+    /// on both sides (#4180).
+    pub seeks_both_sides: bool,
 }
 
 /// The arms a [`LiteralGuard`] contributes when an `IN` on its field spans
@@ -183,6 +188,13 @@ impl LiteralGuard {
     pub fn sql(&self, column: &str) -> String {
         let vs: Vec<String> = self.values.iter().map(i64::to_string).collect();
         format!("{column} IN ({})", vs.join(", "))
+    }
+
+    /// The literal term selecting every other (non-NULL) value,
+    /// `column NOT IN (v1, v2, …)`; an unknown stored code included.
+    pub fn complement_sql(&self, column: &str) -> String {
+        let vs: Vec<String> = self.values.iter().map(i64::to_string).collect();
+        format!("{column} NOT IN ({})", vs.join(", "))
     }
 
     /// Whether `values` are all integers inside the guard's set (and there

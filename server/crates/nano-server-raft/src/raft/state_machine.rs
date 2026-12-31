@@ -13,6 +13,13 @@ pub(super) struct SmMeta {
     last_membership: StoredMembership<NodeId, BasicNode>,
 }
 
+impl SmMeta {
+    /// The membership of the last applied membership entry.
+    pub(super) fn last_membership(&self) -> &StoredMembership<NodeId, BasicNode> {
+        &self.last_membership
+    }
+}
+
 #[cfg(test)]
 impl SmMeta {
     /// Test hook: the last applied entry.
@@ -45,7 +52,7 @@ pub struct PartitionStateMachine {
     /// it. Held outside the metadata `Mutex` so `apply` can `.await` the engine
     /// round-trip without holding a std lock across the await point.
     engine: DeepthiHandle,
-    inner: Mutex<SmMeta>,
+    inner: Arc<Mutex<SmMeta>>,
     snapshot_idx: AtomicU64,
     /// Monotonic sequence for uniquely naming in-flight received snapshot files
     /// (one partition can receive successive snapshots over its lifetime).
@@ -190,11 +197,11 @@ impl PartitionStateMachine {
             .unwrap_or(1);
         Ok(Self {
             engine,
-            inner: Mutex::new(SmMeta {
+            inner: Arc::new(Mutex::new(SmMeta {
                 partition_id,
                 last_applied,
                 last_membership,
-            }),
+            })),
             snapshot_idx: AtomicU64::new(0),
             recv_idx: AtomicU64::new(0),
             current_snapshot: Mutex::new(restored),
@@ -344,6 +351,11 @@ impl PartitionStateMachine {
     /// member's snapshot publication (#4497).
     pub(super) fn bind_log_store(&self, log: &crate::raft_logstore::RaftLogStore) {
         let _ = self.deferred_purge.set(log.deferred_purge());
+    }
+
+    /// The applied metadata, shared with the partition handle.
+    pub(super) fn meta_handle(&self) -> Arc<Mutex<SmMeta>> {
+        Arc::clone(&self.inner)
     }
 
     /// The halt seam shared with the partition handle (#4497).
