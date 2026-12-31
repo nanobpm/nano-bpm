@@ -5831,6 +5831,7 @@ pub fn catch_up_shard(
             // it, as [`rebuild_from_surviving_tail`] does.
             if exported == 0 && route == TailRoute::Local {
                 shard.retract_replayed_history(surviving.iter().copied())?;
+                mark_undated_replay(shard, surviving)?;
             }
             // A store migrated from before `event_waits` (schema v9) has no rows
             // for waits armed before the upgrade: backfill them from the engine
@@ -5977,13 +5978,23 @@ fn log_definition_versions_backfill() {
 /// instances, job update timestamps, terminal history) survives, and the cursor
 /// is never touched — a failed attempt leaves the shard exactly as it was, so a
 /// retry is safe. Returns the net change in Active instance rows.
+///
+/// `skipped`: the adoption skipped entries this shard never gets. Without that
+/// the shard is as complete as before (#4603).
 pub fn reseed_from_adopted_state(
     shard: &crate::readstore::ReadStore,
     state: &nanobpmn_engine_core::State,
+    skipped: bool,
 ) -> rusqlite::Result<i64> {
-    // The adopted state's instances never flowed through this shard, so the
-    // correlation GC can no longer prove absence (#2291 review).
-    shard.disable_correlation_gc()?;
+    if skipped {
+        // Instances of the adopted state never flowed through this shard, so
+        // the correlation GC can no longer prove absence (#2291 review).
+        shard.disable_correlation_gc()?;
+        // #4603: what finished in the skipped entries is not in the snapshot,
+        // only in the stores of voters that applied them. Before the
+        // reconcile, so no crash can lose it.
+        shard.set_history_incomplete(true)?;
+    }
     // One transaction, deletions and tombstones included (#2278, #2589
     // review): a second transaction here could fail after the first
     // committed, and the retry would then report a zero gauge delta.
@@ -6012,12 +6023,14 @@ pub(crate) const RESEED_PENDING_PREFIX: &str = "read-model-reseed-pending-p";
 /// cumulative event count at the adoption (the unit of the shard's
 /// `exported_position`). Every event below it is already reflected in
 /// `state`; boot uses it to skip them (see
-/// [`restore_pending_reseeds_before_tail`]).
+/// [`restore_pending_reseeds_before_tail`]). `skipped`: see
+/// [`reseed_from_adopted_state`].
 pub fn mark_reseed_pending(
     dir: &Path,
     partition: u64,
     fence: u64,
     state: &nanobpmn_engine_core::State,
+    skipped: bool,
 ) -> io::Result<PathBuf> {
     // The name orders adoptions durably (#2589 review): by fence, then by a
     // generation one past every marker of this partition still on disk. Both
@@ -6035,7 +6048,11 @@ pub fn mark_reseed_pending(
     let written = (|| {
         let file = fs::File::create(&tmp)?;
         let mut out = io::BufWriter::new(file);
-        let marker = ReseedMarkerRef { fence, state };
+        let marker = ReseedMarkerRef {
+            fence,
+            skipped,
+            state,
+        };
         serde_json::to_writer(&mut out, &marker).map_err(io::Error::other)?;
         let file = out.into_inner().map_err(|e| e.into_error())?;
         sync_file(&file)?;
@@ -6057,6 +6074,7 @@ pub fn mark_reseed_pending(
 #[derive(serde::Serialize)]
 struct ReseedMarkerRef<'a> {
     fence: u64,
+    skipped: bool,
     state: &'a nanobpmn_engine_core::State,
 }
 
@@ -6066,8 +6084,16 @@ pub struct ReseedMarker {
     /// The journal position (cumulative partition event count) the adopted
     /// snapshot covers.
     pub fence: u64,
+    /// Whether the adoption skipped entries (#4603). A marker of an earlier
+    /// release does not say, so it counts as one that did.
+    #[serde(default = "skipped_unless_recorded")]
+    pub skipped: bool,
     /// The adopted engine state.
     pub state: nanobpmn_engine_core::State,
+}
+
+fn skipped_unless_recorded() -> bool {
+    true
 }
 
 /// Every pending reconciliation marker of `partition` in `dir` (#2589), in
@@ -6351,9 +6377,14 @@ pub fn restore_pending_reseeds_before_tail(
                 .map_err(io::Error::other)?;
             let lo = usize::try_from(from - floor).map_err(io::Error::other)?;
             let hi = usize::try_from(to - floor).map_err(io::Error::other)?;
+            if cursor == 0 {
+                mark_undated_replay(shard, &surviving[lo..hi]).map_err(io::Error::other)?;
+            }
             shard.export(&surviving[lo..hi]).map_err(io::Error::other)?;
         }
-        reseed_from_adopted_state(shard, &marker.state).map_err(io::Error::other)?;
+        // #4603: events below the fence that are gone are skipped as well.
+        let skipped = marker.skipped || (shard.exported_position() as u64) < marker.fence;
+        reseed_from_adopted_state(shard, &marker.state, skipped).map_err(io::Error::other)?;
         // #3430 review: the adoption's phase never reaches the exporting gate
         // when its marker is restored here (no snapshot batch is replayed and
         // the phase events below the fence are skipped), so record it now,
@@ -6527,7 +6558,11 @@ pub fn finish_pending_reseeds(
         }
         ReseedFinish::ReconcileAndClear => {
             if let Some(state) = state {
-                reseed_from_adopted_state(shard, state).map_err(io::Error::other)?;
+                let mut skipped = false;
+                for path in &pending {
+                    skipped |= read_reseed_pending(path)?.skipped;
+                }
+                reseed_from_adopted_state(shard, state, skipped).map_err(io::Error::other)?;
             }
             (true, None)
         }
@@ -6576,6 +6611,8 @@ fn reseed_from_engine_state(
     surviving: &[&Event],
 ) -> rusqlite::Result<()> {
     shard.reset_for_reseed()?;
+    // #4603: before the cursor is planted, so no crash can lose it.
+    shard.set_history_incomplete(true)?;
     shard.seed_from_engine_state(state)?;
     // #3206 review: the snapshot carries no traversal history, so the
     // surviving tail's taken flows are projected here, before the tail's
@@ -6607,6 +6644,20 @@ fn reseed_from_engine_state(
     // replay floor (#1347) is the planted cursor: a later re-delivery of any
     // event at or below it is held, exactly as for rows built by projection.
     shard.stamp_job_positions_to_cursor()?;
+    Ok(())
+}
+
+/// #4603: an empty store that replays entries without an instant dates them
+/// with this node's clock. Another voter's store has the original dates, so
+/// this one must not answer as its equal before it is replaced by a copy.
+/// Written before the replay, so no crash can lose it.
+fn mark_undated_replay(
+    shard: &crate::readstore::ReadStore,
+    replayed: &[&Event],
+) -> rusqlite::Result<()> {
+    if crate::readstore::has_undated_entry(replayed) {
+        shard.set_history_incomplete(true)?;
+    }
     Ok(())
 }
 
@@ -6722,11 +6773,13 @@ fn rebuild_from_surviving_tail(
     // #4534 review: the archived history of the instances the tail creates is
     // retracted, whatever the floor: the tail rebuilds them in full.
     shard.reset_for_replay(surviving.iter().copied())?;
+    mark_undated_replay(shard, surviving)?;
     if floor > 0 {
         // #2291 review: the compacted prefix is not replayed, so instances
         // created below the floor may be missing from every store; the
         // correlation GC could no longer prove absence. Fail closed.
         shard.disable_correlation_gc()?;
+        shard.set_history_incomplete(true)?;
         // #4534 review: instances that completed in that prefix survive only
         // in the archive. Restored before the cursor is planted, so a crash
         // in between rebuilds again; the tail exported below then applies its
@@ -10317,7 +10370,7 @@ pub(crate) mod tests {
             exporting_revision: 3,
             ..Default::default()
         };
-        mark_reseed_pending(&dir, 0, 5, &marker_state).unwrap();
+        mark_reseed_pending(&dir, 0, 5, &marker_state, true).unwrap();
         let engine = nanobpmn_engine_core::State {
             exporting_phase: P::Exporting,
             exporting_revision: 2,
@@ -10776,7 +10829,7 @@ pub(crate) mod tests {
         let cursor = store.exported_position();
         assert_eq!(store.active_instance_count(), 1);
 
-        let delta = ProjectionSink::reseed_from_adopted_state(&store, leader.engine_state())
+        let delta = ProjectionSink::reseed_from_adopted_state(&store, leader.engine_state(), true)
             .expect("reconcile");
 
         let leader_keys: Vec<_> = leader.engine_state().instances.keys().copied().collect();
@@ -10961,8 +11014,8 @@ pub(crate) mod tests {
             .expect("the expired job's row");
         assert_eq!(expired_before.state, JobState::Created);
 
-        let delta =
-            ProjectionSink::reseed_from_adopted_state(&store, j.engine_state()).expect("reconcile");
+        let delta = ProjectionSink::reseed_from_adopted_state(&store, j.engine_state(), true)
+            .expect("reconcile");
         assert_eq!(delta, 0, "an unchanged snapshot moves no Active row");
 
         let completed_after: Vec<_> = store
@@ -11036,7 +11089,7 @@ pub(crate) mod tests {
         let mut adopted = j.engine_state().clone();
         adopted.jobs.remove(&first[0].key);
 
-        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted, true).expect("reconcile");
 
         let first_row = store
             .element_instances()
@@ -11080,7 +11133,7 @@ pub(crate) mod tests {
         let _ = leader
             .apply_synced(Command::create_instance("demo"))
             .unwrap();
-        let marker = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, 0, leader.engine_state(), true).unwrap();
         let store = ReadStore::open(None).expect("read store");
         restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local).unwrap();
         assert_eq!(store.process_instances().len(), 1);
@@ -11149,9 +11202,9 @@ pub(crate) mod tests {
         );
         assert!(store.process_instances().is_empty());
 
-        let other = mark_reseed_pending(&dir, 1, 0, leader.engine_state()).unwrap();
-        let first = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
-        let second = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
+        let other = mark_reseed_pending(&dir, 1, 0, leader.engine_state(), true).unwrap();
+        let first = mark_reseed_pending(&dir, 0, 0, leader.engine_state(), true).unwrap();
+        let second = mark_reseed_pending(&dir, 0, 0, leader.engine_state(), true).unwrap();
         assert_ne!(first, second, "each adoption gets its own marker");
         confirm_reseed_based(&second).unwrap();
         assert!(
@@ -11169,7 +11222,7 @@ pub(crate) mod tests {
         assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
         assert!(other.exists(), "another partition's marker is untouched");
 
-        let third = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
+        let third = mark_reseed_pending(&dir, 0, 0, leader.engine_state(), true).unwrap();
         confirm_reseed_based(&third).unwrap();
         let fresh = ReadStore::open(None).expect("read store");
         assert!(
@@ -11295,7 +11348,7 @@ pub(crate) mod tests {
             }
         }
 
-        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted, true).expect("reconcile");
 
         let incident = store.incidents().into_iter().next().unwrap();
         assert_eq!(incident.state, IncidentState::Resolved);
@@ -11433,7 +11486,7 @@ pub(crate) mod tests {
         inst.process_id = "dst".into();
         inst.process_definition_key = dst_key;
 
-        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted, true).expect("reconcile");
 
         assert_eq!(
             store.decision_requirements()[0].resource_name,
@@ -11511,7 +11564,7 @@ pub(crate) mod tests {
             inst.process_definition_key = dst_key;
         }
         adopted.jobs.get_mut(&job).unwrap().element_id = "work2".into();
-        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted, true).expect("reconcile");
 
         let row = store.jobs().into_iter().find(|r| r.key == job).unwrap();
         assert_eq!(row.element_id, "work2");
@@ -11544,7 +11597,7 @@ pub(crate) mod tests {
         let key = inst.key;
         assert!(store.process_instance(key).unwrap().business_id.is_none());
         inst.business_id = Some("order-7".into());
-        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted, true).expect("reconcile");
         assert_eq!(
             store.process_instance(key).unwrap().business_id.as_deref(),
             Some("order-7")
@@ -11608,7 +11661,7 @@ pub(crate) mod tests {
             let mut adopted = leader.engine_state().clone();
             adopted.exporting_phase = phase;
             let fence = tail.len() as u64;
-            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+            let marker = mark_reseed_pending(&dir, 0, fence, &adopted, true).unwrap();
             confirm_reseed_based(&marker).unwrap();
             let store = ReadStore::open(None).expect("read store");
             let surviving: Vec<&Event> = tail.iter().collect();
@@ -11649,7 +11702,7 @@ pub(crate) mod tests {
             let mut adopted = leader.engine_state().clone();
             adopted.exporting_phase = phase;
             let fence = tail.len() as u64;
-            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+            let marker = mark_reseed_pending(&dir, 0, fence, &adopted, true).unwrap();
             confirm_reseed_based(&marker).unwrap();
             let surviving: Vec<&Event> = tail.iter().collect();
 
@@ -11689,7 +11742,7 @@ pub(crate) mod tests {
             let phased_fence = phased.len() as u64;
             let phased_dir = temp_dir("pending-reseed-redeliver-phased-3430");
             fs::create_dir_all(&phased_dir).unwrap();
-            let pm = mark_reseed_pending(&phased_dir, 0, phased_fence, &adopted).unwrap();
+            let pm = mark_reseed_pending(&phased_dir, 0, phased_fence, &adopted, true).unwrap();
             confirm_reseed_based(&pm).unwrap();
             let phased_refs: Vec<&Event> = phased.iter().collect();
             let inorder = ReadStore::open(None).expect("read store");
@@ -11787,7 +11840,7 @@ pub(crate) mod tests {
             let mut adopted = leader.engine_state().clone();
             adopted.exporting_phase = adopted_phase;
             let fence = tail.len() as u64;
-            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+            let marker = mark_reseed_pending(&dir, 0, fence, &adopted, true).unwrap();
             confirm_reseed_based(&marker).unwrap();
             tail.extend(journal_events(
                 &mut leader,
@@ -11856,12 +11909,12 @@ pub(crate) mod tests {
         let dir = temp_dir("marker-acked-3430");
         fs::create_dir_all(&dir).unwrap();
         let leader = crate::journal::Journal::in_memory_partition(0);
-        let marker = mark_reseed_pending(&dir, 0, 5, leader.engine_state()).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, 5, leader.engine_state(), true).unwrap();
         assert!(!clear_reseed_pending_once_acked(&marker, Some(4)).unwrap());
         assert!(marker.exists(), "unacknowledged fence must keep the marker");
         assert!(clear_reseed_pending_once_acked(&marker, Some(5)).unwrap());
         assert!(!marker.exists());
-        let marker = mark_reseed_pending(&dir, 0, 9, leader.engine_state()).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, 9, leader.engine_state(), true).unwrap();
         assert!(clear_reseed_pending_once_acked(&marker, None).unwrap());
         assert!(!marker.exists());
         let _ = fs::remove_dir_all(&dir);
@@ -11898,7 +11951,7 @@ pub(crate) mod tests {
         );
         // The snapshot covers every event so far; none was projected.
         let fence = tail.len() as u64;
-        let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, fence, &adopted, true).unwrap();
         confirm_reseed_based(&marker).unwrap();
         // Post-adoption: a second instance, its job activated.
         tail.extend(journal_events(
@@ -11977,7 +12030,7 @@ pub(crate) mod tests {
         adopted.exporting_phase = ExportingPhase::Paused;
         adopted.exporting_revision = 1;
         let fence = tail.len() as u64;
-        let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, fence, &adopted, true).unwrap();
         confirm_reseed_based(&marker).unwrap();
         // Post-fence, phase-free: a second instance the pause must hold.
         tail.extend(journal_events(
@@ -12049,7 +12102,7 @@ pub(crate) mod tests {
                 store.advance_exported(4).unwrap();
                 ProjectionSink::record_exporting_phase(&store, ExportingPhase::SoftPaused, 2)
                     .unwrap();
-                mark_reseed_pending(&dir, 0, 5, &stale).unwrap();
+                mark_reseed_pending(&dir, 0, 5, &stale, true).unwrap();
                 store.advance_exported(1).unwrap();
             }
             // Restart with the existing store.
@@ -12116,7 +12169,7 @@ pub(crate) mod tests {
             )],
         ));
         let adopted = leader.engine_state().clone();
-        let marker = mark_reseed_pending(&dir, 0, tail.len() as u64, &adopted).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, tail.len() as u64, &adopted, true).unwrap();
         confirm_reseed_based(&marker).unwrap();
 
         let store = ReadStore::open(None).expect("read store");
@@ -12183,7 +12236,7 @@ pub(crate) mod tests {
                 .contains_key(&target),
             "the target survives only in the deletion archive"
         );
-        let marker = mark_reseed_pending(&dir, 0, tail.len() as u64, &adopted).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, tail.len() as u64, &adopted, true).unwrap();
         confirm_reseed_based(&marker).unwrap();
 
         let store = ReadStore::open(None).expect("read store");
@@ -12209,14 +12262,14 @@ pub(crate) mod tests {
         let dir = temp_dir("pending-reseed-orphan-based-2589");
         fs::create_dir_all(&dir).unwrap();
         let state = nanobpmn_engine_core::State::default();
-        let first = mark_reseed_pending(&dir, 0, 7, &state).unwrap();
+        let first = mark_reseed_pending(&dir, 0, 7, &state, true).unwrap();
         confirm_reseed_based(&first).unwrap();
         // Crash mid-`remove_marker`: the marker is gone, its sidecar is not.
         fs::remove_file(&first).unwrap();
         assert!(based_path(&first).exists());
         assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
 
-        let second = mark_reseed_pending(&dir, 0, 7, &state).unwrap();
+        let second = mark_reseed_pending(&dir, 0, 7, &state, true).unwrap();
         assert_ne!(
             second, first,
             "the orphaned sidecar's generation is skipped"
@@ -12258,14 +12311,14 @@ pub(crate) mod tests {
         ));
         let first_state = leader.engine_state().clone();
         let first_key = *first_state.instances.keys().next().unwrap();
-        mark_reseed_pending(&dir, 0, tail.len() as u64, &first_state).unwrap();
+        mark_reseed_pending(&dir, 0, tail.len() as u64, &first_state, true).unwrap();
         tail.extend(journal_events(
             &mut leader,
             vec![Command::create_instance("demo")],
         ));
         let mut second_state = leader.engine_state().clone();
         second_state.instances.remove(&first_key);
-        let marker = mark_reseed_pending(&dir, 0, tail.len() as u64, &second_state).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, tail.len() as u64, &second_state, true).unwrap();
         confirm_reseed_based(&marker).unwrap();
 
         let store = ReadStore::open(None).expect("read store");
@@ -12292,7 +12345,7 @@ pub(crate) mod tests {
         // A stale marker behind the cursor is skipped, not re-applied.
         let mut stale = first_state.clone();
         stale.instances.get_mut(&first_key).unwrap().state = ProcessInstanceState::Active;
-        mark_reseed_pending(&dir, 0, 1, &stale).unwrap();
+        mark_reseed_pending(&dir, 0, 1, &stale, true).unwrap();
         let cursor = store.exported_position();
         restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
             .unwrap();
@@ -12316,9 +12369,9 @@ pub(crate) mod tests {
         let state = crate::journal::Journal::in_memory_partition(0)
             .engine_state()
             .clone();
-        let a = mark_reseed_pending(&dir, 0, 5, &state).unwrap();
-        let b = mark_reseed_pending(&dir, 0, 5, &state).unwrap();
-        let c = mark_reseed_pending(&dir, 0, 9, &state).unwrap();
+        let a = mark_reseed_pending(&dir, 0, 5, &state, true).unwrap();
+        let b = mark_reseed_pending(&dir, 0, 5, &state, true).unwrap();
+        let c = mark_reseed_pending(&dir, 0, 9, &state, true).unwrap();
         assert_eq!(
             pending_reseeds(&dir, 0).unwrap(),
             vec![a.clone(), b.clone(), c.clone()]
@@ -12329,7 +12382,7 @@ pub(crate) mod tests {
         clear_reseed_pending(&b).unwrap();
         assert_eq!(pending_reseeds(&dir, 0).unwrap(), vec![c.clone()]);
         // A marker made after the others were cleared still sorts last.
-        let d = mark_reseed_pending(&dir, 0, 9, &state).unwrap();
+        let d = mark_reseed_pending(&dir, 0, 9, &state, true).unwrap();
         assert_eq!(pending_reseeds(&dir, 0).unwrap(), vec![c, d]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -12358,14 +12411,14 @@ pub(crate) mod tests {
         let job = activated_job_key(&tail);
         let first_state = leader.engine_state().clone();
         let key = *first_state.instances.keys().next().unwrap();
-        mark_reseed_pending(&dir, 0, tail.len() as u64, &first_state).unwrap();
+        mark_reseed_pending(&dir, 0, tail.len() as u64, &first_state, true).unwrap();
         tail.extend(journal_events(
             &mut leader,
             vec![Command::complete_job(job)],
         ));
         let mut second_state = leader.engine_state().clone();
         second_state.instances.remove(&key);
-        mark_reseed_pending(&dir, 0, tail.len() as u64, &second_state).unwrap();
+        mark_reseed_pending(&dir, 0, tail.len() as u64, &second_state, true).unwrap();
 
         let store = ReadStore::open(None).expect("read store");
         let surviving: Vec<&Event> = tail.iter().collect();
@@ -12404,7 +12457,7 @@ pub(crate) mod tests {
             .engine_state()
             .clone();
         let missing = temp_dir("pending-reseed-missing-2589").join("absent");
-        assert!(mark_reseed_pending(&missing, 0, 0, &state).is_err());
+        assert!(mark_reseed_pending(&missing, 0, 0, &state, true).is_err());
 
         let dir = temp_dir("pending-reseed-torn-2589");
         fs::create_dir_all(&dir).unwrap();
@@ -12549,7 +12602,7 @@ pub(crate) mod tests {
 
         let engine_dir = temp_dir("pending-reseed-archive-2589-engine");
         let (engine, _) = crate::journal::Journal::open_segmented(&engine_dir).unwrap();
-        let marker = mark_reseed_pending(&dir, 0, 100, engine.engine_state()).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, 100, engine.engine_state(), true).unwrap();
         confirm_reseed_based(&marker).unwrap();
         restore_pending_reseeds_before_tail(&store, &dir, 0, 100, &[], TailRoute::Local).unwrap();
         assert_eq!(store.exported_position(), 100);
@@ -12784,7 +12837,7 @@ pub(crate) mod tests {
         assert_eq!(store.instance_variables(3).len(), 2);
         store.reset().unwrap();
         let adopted = nanobpmn_engine_core::State::default();
-        let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, fence, &adopted, true).unwrap();
         confirm_reseed_based(&marker).unwrap();
 
         restore_pending_reseeds_before_tail(&store, &dir, 0, floor, &surviving, TailRoute::Local)
@@ -12868,7 +12921,7 @@ pub(crate) mod tests {
             while store.drain_terminal_captures(16).unwrap() {}
             store.reset().unwrap();
             if case == "adoption" {
-                let marker = mark_reseed_pending(&dir, 0, 0, &adopted).unwrap();
+                let marker = mark_reseed_pending(&dir, 0, 0, &adopted, true).unwrap();
                 confirm_reseed_based(&marker).unwrap();
                 restore_pending_reseeds_before_tail(
                     &store,
@@ -12919,7 +12972,7 @@ pub(crate) mod tests {
         while store.drain_terminal_captures(16).unwrap() {}
         store.reset().unwrap();
         let adopted = nanobpmn_engine_core::State::default();
-        let marker = mark_reseed_pending(&dir, 0, 2, &adopted).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, 2, &adopted, true).unwrap();
         confirm_reseed_based(&marker).unwrap();
         let surviving = [&created, &completed];
         restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
@@ -12960,7 +13013,7 @@ pub(crate) mod tests {
         store.reset().unwrap();
         let adopted = nanobpmn_engine_core::State::default();
         for fence in [2, 6] {
-            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+            let marker = mark_reseed_pending(&dir, 0, fence, &adopted, true).unwrap();
             confirm_reseed_based(&marker).unwrap();
         }
         let surviving: Vec<&Event> = log[4..].iter().collect();
@@ -13077,6 +13130,166 @@ pub(crate) mod tests {
             "the restored instance's definition XML survives the reseed"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4603: a rebuild without the compacted events restores only what the
+    /// engine and the archive still hold; the store remembers that, until a
+    /// replay of the whole journal.
+    #[test]
+    fn a_rebuild_below_the_compaction_floor_marks_the_history_incomplete() {
+        use crate::readstore::ReadStore;
+
+        let state = nanobpmn_engine_core::State::default();
+        let created = created_with_x(1);
+        let dir = temp_dir("history-incomplete-4603");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("read-model.sqlite");
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert!(!store.history_incomplete().unwrap());
+        catch_up_shard(&store, 2, &[&created], Some(&state), TailRoute::Local).unwrap();
+        assert!(store.history_incomplete().unwrap(), "reprojected");
+        drop(store);
+
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert!(store.history_incomplete().unwrap(), "kept on reopen");
+        store.reset().unwrap();
+        catch_up_shard(&store, 0, &[&created], None, TailRoute::Local).unwrap();
+        assert!(!store.history_incomplete().unwrap(), "the whole journal");
+
+        rebuild_from_surviving_tail(&store, 2, &[&created], "tail only").unwrap();
+        assert!(store.history_incomplete().unwrap(), "rebuilt from the tail");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4603: an adopted snapshot skips entries, so whatever finished in them
+    /// is on other voters only. The live exporter and a boot that finds the
+    /// adoption unfinished both record that, a reset does not undo it, and a
+    /// store an earlier release reconciled is recognized too.
+    #[test]
+    fn an_adopted_snapshot_marks_the_history_incomplete() {
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let state = nanobpmn_engine_core::State::default();
+        let dir = temp_dir("adopted-incomplete-4603");
+        fs::create_dir_all(&dir).unwrap();
+        for case in ["live", "boot", "earlier release"] {
+            let path = dir.join(format!("{case}.sqlite"));
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert!(!store.history_incomplete().unwrap(), "{case}");
+            match case {
+                "live" => {
+                    ProjectionSink::reseed_from_adopted_state(&store, &state, true).unwrap();
+                }
+                "boot" => {
+                    mark_reseed_pending(&dir, 0, 0, &state, true).unwrap();
+                    restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local)
+                        .unwrap();
+                }
+                _ => {
+                    store.disable_correlation_gc().unwrap();
+                    store.reconcile_from_engine_state(&state).unwrap();
+                }
+            }
+            assert!(store.history_incomplete().unwrap(), "{case}");
+            drop(store);
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert!(store.history_incomplete().unwrap(), "{case}: reopened");
+            store.reset().unwrap();
+            assert!(store.history_incomplete().unwrap(), "{case}: reset");
+            // An operator accepts the loss.
+            store.set_history_incomplete(false).unwrap();
+            assert!(!store.history_incomplete().unwrap(), "{case}: accepted");
+        }
+        // In memory there is no archive to remember it.
+        let store = ReadStore::open(None).unwrap();
+        reseed_from_adopted_state(&store, &state, true).unwrap();
+        assert!(store.history_incomplete().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4603: a marker of an adoption that skipped nothing still leaves the
+    /// store incomplete when boot cannot project what is below its fence, or
+    /// cannot date it; and one that does not say counts as skipping.
+    #[test]
+    fn a_boot_marks_the_history_incomplete_unless_the_adoption_lost_nothing() {
+        use crate::readstore::ReadStore;
+
+        let state = nanobpmn_engine_core::State::default();
+        let entry = |at_ms| Event::RaftEntryApplied {
+            index: 1,
+            raft_state: String::new(),
+            start_dispatch_rr: 0,
+            at_ms,
+        };
+        let created = created_with_x(1);
+        let (dated, undated) = (entry(5), entry(0));
+        let tail = vec![&created, &dated];
+        for (case, floor, tail, recorded, lost) in [
+            ("projected", 0, tail.clone(), true, false),
+            ("undated", 0, vec![&created, &undated], true, true),
+            ("compacted", 2, vec![], true, true),
+            ("cut short", 0, vec![&created], true, true),
+            ("not recorded", 0, tail, false, true),
+        ] {
+            let dir = temp_dir("adoption-lost-nothing-4603");
+            fs::create_dir_all(&dir).unwrap();
+            let marker = mark_reseed_pending(&dir, 0, 2, &state, false).unwrap();
+            if !recorded {
+                let json = fs::read_to_string(&marker).unwrap();
+                let old = json.replace("\"skipped\":false,", "");
+                assert_ne!(old, json);
+                fs::write(&marker, old).unwrap();
+            }
+            let store = ReadStore::open(None).unwrap();
+            restore_pending_reseeds_before_tail(&store, &dir, 0, floor, &tail, TailRoute::Local)
+                .unwrap();
+            assert_eq!(store.history_incomplete().unwrap(), lost, "{case}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4603: a journal an earlier release wrote does not say when its Raft
+    /// entries happened. A replay from its start dates them with the current
+    /// clock, so the store no longer agrees with another voter's.
+    #[test]
+    fn a_replay_that_cannot_date_its_entries_needs_another_voters_store() {
+        use crate::readstore::ReadStore;
+
+        let entry = |at_ms| Event::RaftEntryApplied {
+            index: 1,
+            raft_state: String::new(),
+            start_dispatch_rr: 0,
+            at_ms,
+        };
+        let created = created_with_x(1);
+        let paused = Event::ExportingPhaseSet {
+            phase: nanobpmn_engine_core::ExportingPhase::Paused,
+            revision: 7,
+        };
+        let (dated, undated) = (entry(5), entry(0));
+        for (journal, lost) in [
+            (vec![&created, &dated], false),
+            (vec![&created, &undated], true),
+            // Left to the exporter's pause gate instead of projected here.
+            (vec![&created, &undated, &paused, &dated], true),
+            // Nothing in the entry takes a date.
+            (vec![&undated, &created, &dated], false),
+        ] {
+            let store = ReadStore::open(None).unwrap();
+            catch_up_shard(&store, 0, &journal, None, TailRoute::Local).unwrap();
+            assert_eq!(store.history_incomplete().unwrap(), lost, "{journal:?}");
+
+            let store = ReadStore::open(None).unwrap();
+            rebuild_from_surviving_tail(&store, 0, &journal, "whole journal").unwrap();
+            assert_eq!(store.history_incomplete().unwrap(), lost, "{journal:?}");
+        }
+
+        // An upgraded store that lost nothing continues where it was.
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created, &undated]).unwrap();
+        let journal = [&created, &undated, &created, &undated];
+        catch_up_shard(&store, 0, &journal, None, TailRoute::Local).unwrap();
+        assert!(!store.history_incomplete().unwrap());
     }
 
     #[test]
@@ -16047,6 +16260,7 @@ pub(crate) mod tests {
                 index,
                 raft_state,
                 start_dispatch_rr,
+                at_ms,
             } = nanobpmn_engine_core::decode_event_json(line).unwrap()
             else {
                 lines.push(if line.starts_with(r#"{"ProcessDeployed":"#) {
@@ -16068,6 +16282,7 @@ pub(crate) mod tests {
                 index,
                 raft_state: serde_json::json!({ "digest": digest }).to_string(),
                 start_dispatch_rr,
+                at_ms,
             };
             lines.push(serde_json::to_string(&record).unwrap());
             let payload = lines.join("\n") + "\n";
@@ -16250,12 +16465,14 @@ pub(crate) mod tests {
             index: index * 1000,
             raft_state: "cmd".into(),
             start_dispatch_rr: 0,
+            at_ms: 0,
         })
         .unwrap();
         let marker = serde_json::to_string(&Event::RaftEntryApplied {
             index,
             raft_state: "{}".into(),
             start_dispatch_rr: 0,
+            at_ms: 0,
         })
         .unwrap();
         (
@@ -16551,6 +16768,7 @@ pub(crate) mod tests {
                     index: 2,
                     raft_state: "{}".into(),
                     start_dispatch_rr: 0,
+                    at_ms: 0,
                 })
             );
             drop(ActiveSegment::open(Arc::clone(&shared)).unwrap());

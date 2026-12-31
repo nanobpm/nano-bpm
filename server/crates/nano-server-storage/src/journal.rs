@@ -102,12 +102,12 @@ pub struct ExportBatch {
     /// when the marker is dropped, wherever that happens (#4706 review).
     /// `None` on every other batch.
     pub fence_permit: Option<Arc<()>>,
-    /// `true` only on the empty marker batch a runtime snapshot adoption
-    /// enqueues (#2291 review): the adopted engine state holds instances that
-    /// were never projected into this shard, so the shard can no longer prove
-    /// an instance absent. The exporter permanently disables the shard's
-    /// archived-correlation GC before projecting anything queued after it.
-    pub disable_correlation_gc: bool,
+    /// `true` only on the empty marker batch of a runtime snapshot adoption
+    /// that skipped journaled entries (see [`Journal::adoption_skips_entries`]):
+    /// the shard never gets those, so it can no longer prove an instance absent
+    /// and the exporter permanently disables its archived-correlation GC
+    /// (#2291 review). It also misses what finished in them (#4603).
+    pub skipped_entries: bool,
     /// #2589: the adopted engine state, set only on the runtime snapshot
     /// adoption marker. The exporter reseeds the shard's read model from it
     /// (in channel order: after every batch queued ahead, before every batch
@@ -143,7 +143,7 @@ impl ExportBatch {
             bytes,
             fence: None,
             fence_permit: None,
-            disable_correlation_gc: false,
+            skipped_entries: false,
             adopted_state: None,
             reseed_pending: None,
             position: None,
@@ -158,7 +158,7 @@ impl ExportBatch {
             bytes: 0,
             fence: Some(fence),
             fence_permit: Some(permit),
-            disable_correlation_gc: false,
+            skipped_entries: false,
             adopted_state: None,
             reseed_pending: None,
             position: None,
@@ -167,10 +167,11 @@ impl ExportBatch {
     }
 
     /// The empty marker batch a runtime snapshot adoption enqueues: it reseeds
-    /// the shard's read model from the adopted `state` (#2589) and disables the
-    /// shard's archived-correlation GC (#2291 review).
+    /// the shard's read model from the adopted `state` (#2589). `skipped`: see
+    /// [`skipped_entries`](Self::skipped_entries).
     pub fn snapshot_adopted(
         state: Arc<nanobpmn_engine_core::State>,
+        skipped: bool,
         reseed_pending: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
@@ -178,7 +179,7 @@ impl ExportBatch {
             bytes: 0,
             fence: None,
             fence_permit: None,
-            disable_correlation_gc: true,
+            skipped_entries: skipped,
             adopted_state: Some(state),
             reseed_pending,
             position: None,
@@ -914,6 +915,12 @@ pub struct Journal {
     /// events, so the frame journals each [`Record`](nanobpmn_engine_core::Record)
     /// envelope exactly.
     raft_entry: Option<(Vec<Event>, Vec<Option<i64>>)>,
+    /// The armed Raft entry's latest command instant (#4603); see
+    /// [`Self::note_raft_entry_instant`].
+    raft_entry_at_ms: u64,
+    /// Where every applied Raft entry goes for this voter's own projection
+    /// (#4603); `None` on a member that does not project the partition.
+    voter_tap: Option<Arc<crate::voter_tap::VoterTap>>,
     /// Set by [`abort_raft_entry`](Self::abort_raft_entry) (#1405): the live
     /// engine may hold a refused entry's partial, NON-durable effects, so this
     /// journal is FENCED until the process rebuilds it from disk — no further
@@ -2162,6 +2169,8 @@ impl Journal {
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
+            raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             fence_permits: Arc::default(),
@@ -2221,6 +2230,8 @@ impl Journal {
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
+            raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             fence_permits: Arc::default(),
@@ -2305,6 +2316,19 @@ impl Journal {
             .map(|_| ())
     }
 
+    /// Whether adopting a snapshot whose last journaled entry is `adopted`
+    /// skips entries this journal never got (#4603), so that what finished in
+    /// them never reaches its exporter. A snapshot that only adds blank entries
+    /// skips none. Decided before the engine is replaced; a snapshot that does
+    /// not say where it ends, a fenced journal (it may lack an entry the engine
+    /// applied) and a diverged one count as skipping.
+    fn adoption_skips_entries(&self, adopted: Option<u64>) -> bool {
+        self.fenced
+            || self.divergence_recovery
+            || adopted.is_none()
+            || adopted != self.last_journaled_entry()
+    }
+
     /// The retained history an adoption's settlement backfill folds, for
     /// [`AdoptionHistory::read`](crate::seglog::AdoptionHistory::read). `None`
     /// when there is nothing to fold: no segmented log, or a known-diverged
@@ -2347,8 +2371,22 @@ impl Journal {
         if self.subscription_process_id_latch_to_carry() {
             snapshot.state.subscription_process_id_latched = true;
         }
+        let applied = snapshot
+            .raft_applied
+            .as_ref()
+            .map(|(index, state)| crate::digest::journaled_index(*index, state));
+        let skipped = self.adoption_skips_entries(applied);
         self.engine = Engine::from_snapshot(snapshot);
         self.projection_ledger = None;
+        if let Some(tap) = &self.voter_tap {
+            // #4603: the entries the snapshot covers never pass through here.
+            // Trailing blank entries are none of them: no projection had those.
+            tap.push_adopted(
+                self.last_journaled_entry(),
+                self.engine.exporting_phase(),
+                self.engine.exporting_revision(),
+            );
+        }
         let instances = &self.engine.state().instances;
         // The rest were projected and reaped, or their history was deleted in
         // the entries this engine skipped: only the read model can tell.
@@ -2438,8 +2476,9 @@ impl Journal {
         // event journaled after it.
         //
         // #2291 review: the same marker disables the shard's correlation GC
-        // (a newer projected creation could otherwise make it treat a
-        // snapshot-only, still live instance as provably absent).
+        // when the snapshot skipped entries (a newer projected creation could
+        // otherwise make it treat a snapshot-only, still live instance as
+        // provably absent).
         //
         // The marker rides `enqueue_export_marker`, the ordered path every
         // exporter marker shares: on the shared writer a direct send could
@@ -2479,6 +2518,7 @@ impl Journal {
                     self.partition_id,
                     fence,
                     state,
+                    skipped,
                 )?)
             }
             _ => None,
@@ -2498,7 +2538,8 @@ impl Journal {
             // there so later hard pauses stay journal-backed; without a fence
             // (no segmented log) stop stamping.
             self.export_position = self.export_position.and(adoption_fence);
-            let _ = self.enqueue_export_marker(ExportBatch::snapshot_adopted(state, pending));
+            let _ =
+                self.enqueue_export_marker(ExportBatch::snapshot_adopted(state, skipped, pending));
         }
         // #1608: a report whose supersede is DURABLE survives the adoption —
         // the snapshot the leader sent covers only settled state, so a
@@ -2734,6 +2775,8 @@ impl Journal {
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
+            raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             fence_permits: Arc::default(),
@@ -2802,6 +2845,8 @@ impl Journal {
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
+            raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             fence_permits: Arc::default(),
@@ -2878,6 +2923,8 @@ impl Journal {
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
+            raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             fence_permits: Arc::default(),
@@ -2948,6 +2995,8 @@ impl Journal {
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
             raft_entry: None,
+            raft_entry_at_ms: 0,
+            voter_tap: None,
             fenced: false,
             held: false,
             fence_permits: Arc::default(),
@@ -5810,12 +5859,32 @@ impl Journal {
         Ok((events, commit))
     }
 
+    /// Sends this partition's applied Raft entries to `tap` from now on
+    /// (#4603), and returns the last entry applied before: a store whose
+    /// cursor is behind it misses entries the tap never carried.
+    pub fn set_voter_tap(&mut self, tap: Arc<crate::voter_tap::VoterTap>) -> Option<u64> {
+        let applied = self.last_journaled_entry();
+        tap.sync_phase(
+            applied,
+            self.engine.exporting_phase(),
+            self.engine.exporting_revision(),
+        );
+        self.voter_tap = Some(tap);
+        applied
+    }
+
+    /// The voter projection fed by this journal, if any.
+    pub fn voter_tap(&self) -> Option<Arc<crate::voter_tap::VoterTap>> {
+        self.voter_tap.clone()
+    }
+
     /// Arms entry-level atomicity for one committed Raft entry (#1405): until
     /// [`commit_raft_entry`](Self::commit_raft_entry) or
     /// [`abort_raft_entry`](Self::abort_raft_entry), applied commands buffer
     /// their events instead of journaling them.
     pub fn begin_raft_entry(&mut self) {
         self.raft_entry = Some((Vec::new(), Vec::new()));
+        self.raft_entry_at_ms = 0;
         // Per entry, so neither a snapshot install (a new engine) nor an
         // exporter attached or detached later can leave the flag stale.
         self.engine.set_track_ended_vars(!self.has_exporter());
@@ -5851,6 +5920,13 @@ impl Journal {
         watch
     }
 
+    /// Notes a command instant of the armed Raft entry (#4603). The entry's
+    /// record carries the latest one, so every replica dates the entry's rows
+    /// identically whenever it projects them. `now` must be the one in the log.
+    pub fn note_raft_entry_instant(&mut self, now: u64) {
+        self.raft_entry_at_ms = self.raft_entry_at_ms.max(now);
+    }
+
     /// Journals the armed Raft entry as ONE atomic frame (#1405): every
     /// buffered event followed by an [`Event::RaftEntryApplied`] record for
     /// `index` (`raft_state` is the replication layer's opaque log-id +
@@ -5877,16 +5953,16 @@ impl Journal {
             index,
             raft_state: raft_state.clone(),
             start_dispatch_rr: self.engine.start_dispatch_rr(),
+            at_ms: self.raft_entry_at_ms,
         });
         let events = Arc::new(events);
         let shared_backed = self.shared_exporter.is_some();
+        let mut record_bytes = 0;
         let commit = if self.writer.is_some() {
             let compress = self.seg.as_ref().is_some_and(|s| s.compress);
-            let frame = crate::seglog::frame_atomic(
-                &self.serialize_events(&events, &refs),
-                events.len() as u64,
-                compress,
-            )?;
+            let records = self.serialize_events(&events, &refs);
+            record_bytes = records.len();
+            let frame = crate::seglog::frame_atomic(&records, events.len() as u64, compress)?;
             if !shared_backed && self.exporter.is_some() {
                 let batch = self.local_export_batch(&events);
                 if let Some(exporter) = self.exporter.as_ref() {
@@ -5897,10 +5973,16 @@ impl Journal {
         } else {
             // In-memory journal: nothing to frame, but the exporter still sees
             // the entry exactly as `persist` would forward it.
-            let _ = refs;
+            if self.voter_tap.is_some() {
+                record_bytes = self.serialize_events(&events, &refs).len();
+            }
             self.persist(&events)
                 .map_err(|e| io::Error::other(e.to_string()))?
         };
+        if let Some(tap) = &self.voter_tap {
+            let prev = self.last_journaled_entry();
+            tap.push_sized_entry(prev, index, Arc::clone(&events), record_bytes);
+        }
         self.ended.record(self.engine.take_ended_vars());
         // Only an ended instance can be deleted, so a deletion follows its end.
         for event in events.iter() {
@@ -6078,6 +6160,16 @@ impl Journal {
     /// (#1405): `(raft log index, opaque replication state)`.
     pub fn raft_applied(&self) -> Option<(u64, String)> {
         self.engine.raft_applied().cloned()
+    }
+
+    /// The last applied Raft entry that reached the journal, and so the voter
+    /// projection (#4603). Blank entries never do: after a snapshot that ends
+    /// in some is adopted, this stays below [`raft_applied`](Self::raft_applied).
+    /// A projection's cursor is only ever compared with this one.
+    pub fn last_journaled_entry(&self) -> Option<u64> {
+        self.engine
+            .raft_applied()
+            .map(|(index, state)| crate::digest::journaled_index(*index, state))
     }
 
     /// The authoritative ownership tuple `(element_id, process_instance_key)` of
@@ -15461,7 +15553,7 @@ mod tests {
         let marker = rx
             .try_recv()
             .expect("snapshot adoption must queue the correlation-GC disable marker");
-        assert!(marker.disable_correlation_gc && marker.events.is_empty());
+        assert!(marker.skipped_entries && marker.events.is_empty());
         // #2589: the marker carries the adopted state (taken before the
         // terminal-shell eviction) for the read-model reseed.
         let adopted = marker
@@ -15472,11 +15564,104 @@ mod tests {
         let batch = rx
             .try_recv()
             .expect("exporter must still receive events after a snapshot install");
-        assert!(!batch.disable_correlation_gc);
+        assert!(!batch.skipped_entries);
         assert!(
             batch.events.iter().any(|e| e.instance_key() == Some(key)),
             "the created instance's events must reach the preserved exporter"
         );
+    }
+
+    /// #4603 (review): the owner's store misses history only when the adopted
+    /// snapshot skipped entries this journal never got. One that only adds
+    /// blank entries leaves the store complete, whether the live exporter or
+    /// the next boot finishes the adoption.
+    #[test]
+    fn an_owned_store_stays_complete_when_a_snapshot_only_adds_blank_entries() {
+        use crate::readstore::{ProjectionSink, ReadStore};
+        use crate::seglog::{self, TailRoute};
+
+        let blank = r#"{"journaled_index":10}"#;
+        for (case, adopted, fenced, skipped) in [
+            ("blank", Some((11, blank)), false, false),
+            ("entry", Some((11, "{}")), false, true),
+            (
+                "entry and blank",
+                Some((12, r#"{"journaled_index":11}"#)),
+                false,
+                true,
+            ),
+            ("no position", None, false, true),
+            ("fenced", Some((11, blank)), true, true),
+        ] {
+            for live in [true, false] {
+                let what = format!("{case}, live: {live}");
+                let dir = std::env::temp_dir().join(format!(
+                    "nanobpmn-blank-adoption-4603-{}-{live}-{}",
+                    std::process::id(),
+                    case.replace(' ', "-")
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+                let (mut journal, recovery) = Journal::open_segmented(&dir).unwrap();
+                let (tx, rx) = mpsc::channel::<ExportBatch>();
+                journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+                journal.begin_raft_entry();
+                let (_, commit) = journal
+                    .apply_command(Command::DeployProcess(demo()))
+                    .unwrap();
+                commit.detach();
+                let (_, commit) = journal
+                    .apply_command(Command::create_instance("demo"))
+                    .unwrap();
+                commit.detach();
+                journal.note_raft_entry_instant(1_000);
+                let (_, commit) = journal.commit_raft_entry(10, String::new()).unwrap();
+                commit.blocking_wait();
+
+                let mut snapshot = journal.engine_snapshot();
+                snapshot.raft_applied = adopted.map(|(i, s)| (i, s.to_string()));
+                if fenced {
+                    journal.abort_raft_entry();
+                }
+                let permit = recovery.shared.try_checkpoint_permit().unwrap();
+                journal
+                    .adopt_snapshot_as_base(snapshot, Some(&permit))
+                    .unwrap();
+                drop(permit);
+                let batches: Vec<_> = rx.try_iter().collect();
+                assert!(batches.iter().any(|b| b.adopted_state.is_some()), "{what}");
+                for batch in batches {
+                    if let Some(state) = &batch.adopted_state {
+                        assert_eq!(batch.skipped_entries, skipped, "{what}");
+                        if live {
+                            let sink: &dyn ProjectionSink = &store;
+                            sink.reseed_from_adopted_state(state, batch.skipped_entries)
+                                .unwrap();
+                        }
+                    } else {
+                        store
+                            .export(&batch.events.iter().collect::<Vec<_>>())
+                            .unwrap();
+                    }
+                }
+                if !live {
+                    let floor = store.exported_position() as u64;
+                    let local = TailRoute::Local;
+                    let state = journal.engine_state();
+                    seglog::restore_pending_reseeds_before_tail(&store, &dir, 0, floor, &[], local)
+                        .unwrap();
+                    assert!(
+                        seglog::finish_pending_reseeds(&store, &dir, 0, Some(state), local, false)
+                            .unwrap()
+                    );
+                }
+                assert_eq!(store.history_incomplete().unwrap(), skipped, "{what}");
+                assert_eq!(store.active_instance_count(), 1, "{what}");
+                drop(journal);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 
     /// #1608 review (operator decision, option 1 — adoption arm): during a
