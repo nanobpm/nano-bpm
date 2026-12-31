@@ -167,7 +167,7 @@ async fn host_isolated(
 ) -> Arc<crate::raft::RaftPartition> {
     let me = u64::from(node.engine.topology().node_id);
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(P), P, None);
-    let part = if me == REQUESTER && crate::raft::durable_snapshot_index(dir).is_some() {
+    if me == REQUESTER && crate::raft::durable_snapshot_index(dir).is_some() {
         crate::raft::RaftPartition::bootstrap_handoff_target_member(
             me,
             P,
@@ -191,8 +191,7 @@ async fn host_isolated(
         .await
         .map(Arc::new)
         .expect("host a durable member")
-    };
-    part
+    }
 }
 
 fn applied_index(part: &crate::raft::RaftPartition) -> Option<u64> {
