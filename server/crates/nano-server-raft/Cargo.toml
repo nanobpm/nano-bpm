@@ -34,6 +34,7 @@ tokio-tungstenite = { version = "0.29", features = ["__rustls-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc"] }
 tracing = "0.1"
 anyhow = "1.0.102"
+uuid = { version = "1", features = ["v4"] }
 # Raft log frame compression in `raft_logstore` and base64 payload framing in
 # `raft_net`.
 flate2 = "1.1.9"

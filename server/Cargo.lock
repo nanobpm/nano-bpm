@@ -1751,6 +1751,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

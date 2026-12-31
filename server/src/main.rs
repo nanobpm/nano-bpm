@@ -7529,6 +7529,9 @@ pub(crate) struct RebuildDepthProbe {
     pub(crate) cut_first_copy: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
     /// Stands for `NANOBPMN_LEAD_FROM_EMPTY=1` on this node only (#4878).
     pub(crate) lead_from_empty: Arc<std::sync::atomic::AtomicBool>,
+    /// The partition whose copy becomes one of another lineage, which gave
+    /// nothing up, while this node reads what it reports (#5100).
+    pub(crate) adopt_during_report: Arc<std::sync::Mutex<Option<u64>>>,
     /// The disk refuses to commit a promoted lineage (#4684).
     pub(crate) fail_lineage_commit: Arc<std::sync::atomic::AtomicBool>,
     /// `(reached, release)` pause point of a self-promotion that retired its
@@ -23515,6 +23518,7 @@ impl ServerImpl {
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
         let view = self.lineage_view().await;
+        self.track_observed_losses().await;
         for p in topology.replica_partitions() {
             self.follow_moved_vote(p);
             if let Some(view) = &view {

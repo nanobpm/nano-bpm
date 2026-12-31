@@ -756,6 +756,10 @@ with its disk after an override, it follows, and its own copy is kept as describ
 so you do not have to copy its directory first. This needs a release with that fix on
 every replica of the partition: an older one may delete the copy.
 
+A returning node also keeps its copy when the current leader cannot say whether data
+was given up, for example because it does not answer at that moment or runs an older
+release. Such a copy may hold nothing that is missing: compare it, then delete it.
+
 - **Bring a missing node back at its old address.** To move it, wait until all are
   caught up and use the full stop.
 - **A node that is off cannot be asked.** An owner with older data of its own still

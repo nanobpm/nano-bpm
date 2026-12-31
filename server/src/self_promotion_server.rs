@@ -3,6 +3,7 @@
 //! decision is [`crate::lineage_gate`], the directory protocol
 //! [`crate::self_promotion`].
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::deepthi::DeepthiHandle;
 use crate::lineage_gate::{History, LineageVerdict, PeerLineage, decide};
 use crate::raft::{HeldPartition, PartialCopy, RaftPartition};
-use crate::self_promotion::{self, LocalKind, LocalLineage};
+use crate::self_promotion::{self, GaveUp, LocalKind, LocalLineage};
 use crate::{P0Hosting, RebuildEngineMode, ReplicationMode, ServerImpl};
 
 /// How long one peer may take to report. A slower one counts as silent.
@@ -46,9 +47,9 @@ pub(crate) struct LineageState {
     declined: Mutex<HashMap<u64, String>>,
     /// The epoch of the lineage this node follows, as its leader reported it.
     followed: Mutex<HashMap<u64, u64>>,
-    /// What that lineage gave up ([`LocalLineage::gave_up`]), as its leader
-    /// reported it: a promotion of this node continues it.
-    followed_gave_up: Mutex<HashMap<u64, Option<u64>>>,
+    /// What the lineage gave up that this node's receiver was built for: a
+    /// promotion of this node continues it.
+    followed_gave_up: Mutex<HashMap<u64, FollowedLoss>>,
     /// Promotions from their reservation until their lineage is durable.
     promotions: Mutex<HashMap<u64, Promotion>>,
     /// The epoch each led lineage is durably stamped with.
@@ -85,7 +86,7 @@ struct Promotion {
     carried: Option<History>,
     /// The promotion register when the attempt was reserved.
     register: Option<(u64, u64)>,
-    /// Only the operator's override let it win ([`LocalLineage::gave_up`]).
+    /// Only the operator's override let it win ([`GaveUp`]).
     gives_up: bool,
 }
 
@@ -95,10 +96,24 @@ struct Outranks {
     gives_up: bool,
 }
 
-/// Whether `copy` holds entries that a lineage which `gave_up` began without
-/// (#5100): then it is kept, whatever the epochs are.
-fn left_out(copy: &LocalLineage, gave_up: Option<u64>) -> bool {
-    copy.history.entries > 0 && gave_up.is_some() && copy.gave_up != gave_up
+/// What the lineage a receiver follows gave up.
+#[derive(Clone, Copy, Debug)]
+struct FollowedLoss {
+    gave_up: GaveUp,
+    /// When the receiver was installed: what a leader reported before that is
+    /// about whatever this node followed then.
+    since: tokio::time::Instant,
+}
+
+/// Whether `copy` holds, or may hold, entries that a lineage which `gave_up`
+/// began without (#5100): then it is kept, whatever the epochs are.
+fn left_out(copy: &LocalLineage, gave_up: GaveUp) -> bool {
+    copy.history.entries > 0
+        && match gave_up {
+            GaveUp::Nothing => false,
+            GaveUp::Unknown => true,
+            GaveUp::Lost(_) => copy.gave_up != gave_up,
+        }
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -124,10 +139,10 @@ struct ReportedReplica {
     /// one acts on this instead of a restart of its own (#4878).
     #[serde(default)]
     gives_up_silent: bool,
-    /// What the lineage it holds gave up ([`LocalLineage::gave_up`]), so the
-    /// peer that held it keeps its own copy (#5100).
+    /// What the lineage it holds gave up, so the peer that held it keeps its
+    /// own copy (#5100). A peer that predates this does not say.
     #[serde(default)]
-    gave_up: Option<u64>,
+    gave_up: GaveUp,
 }
 
 /// What this node holds of a partition.
@@ -158,6 +173,17 @@ pub(crate) struct LineageView {
 }
 
 impl Report {
+    /// What the lineage at `epoch` gave up, which the peer is said to lead.
+    /// Unknown when it does not lead exactly that one (any more).
+    fn loss_of(&self, p: u64, epoch: u64) -> GaveUp {
+        self.partitions
+            .as_ref()
+            .and_then(|parts| parts.get(&p))
+            .filter(|r| r.leads && !r.forming)
+            .filter(|r| r.history.is_some_and(|h| h.epoch == epoch))
+            .map_or(GaveUp::Unknown, |r| r.gave_up)
+    }
+
     /// Whether the peer does not know how much it holds of some partition.
     fn unsure(&self) -> bool {
         self.partitions
@@ -219,10 +245,11 @@ impl LineageView {
             .any(|r| r.gives_up_silent)
     }
 
-    /// What the lineage `node` holds of `p` gave up. `None`: it did not say.
-    fn gave_up(&self, node: u32, p: u64) -> Option<Option<u64>> {
-        let partitions = self.reports.get(&node)?.partitions.as_ref()?;
-        partitions.get(&p).map(|r| r.gave_up)
+    /// [`Report::loss_of`] of `node`'s report.
+    fn loss_of(&self, node: u32, p: u64, epoch: u64) -> GaveUp {
+        self.reports
+            .get(&node)
+            .map_or(GaveUp::Unknown, |r| r.loss_of(p, epoch))
     }
 
     /// Whether `node` may still be promoting itself for `p`.
@@ -341,8 +368,13 @@ impl ServerImpl {
     /// `quorum` elections compare logs themselves, and an observer never leads
     /// on its own.
     pub(crate) fn lineage_gated(&self) -> bool {
+        self.losses_tracked() && !self.engine.topology().is_local_observer()
+    }
+
+    /// Whether this node keeps track of what the lineages it holds gave up. An
+    /// observer does too: the operator can make it lead one.
+    fn losses_tracked(&self) -> bool {
         self.replication_mode == ReplicationMode::LeaderDurable
-            && !self.engine.topology().is_local_observer()
             && self.observer_promotion_root().is_some()
     }
 
@@ -522,20 +554,30 @@ impl ServerImpl {
             let held = self
                 .engine
                 .topology()
-                .replica_partitions()
+                .hosted_partitions()
                 .into_iter()
                 .filter(|&p| !unreadable(p))
                 .map(|p| async move {
+                    let before = self.lineage_identity(p);
                     let leads = self.i_lead_raft(p) && !self.promotion_adoption_pending(p);
                     let forming = self.lineage_forming(p) && !self.adopting_a_peer(p);
+                    let gave_up = self.lineage_gave_up(p);
                     let copy = self.local_copy(p).await.ok().filter(|_| growing != Some(p));
+                    #[cfg(test)]
+                    if *locked(&self.rebuild_depth_probe.adopt_during_report) == Some(p) {
+                        self.follow_loss(p, GaveUp::Nothing);
+                    }
+                    // Another lineage took its place meanwhile: the parts read
+                    // here are not of one copy, so say nothing about it.
+                    let same = self.lineage_identity(p) == before;
+                    let copy = copy.filter(|_| same);
                     let replica = ReportedReplica {
                         leads: leads && !forming,
                         forming,
                         history: copy.map(|c| c.history),
                         caught_up: copy.is_some_and(|c| c.partial.is_none()),
                         gives_up_silent: self.leads_from_empty(),
-                        gave_up: self.lineage_gave_up(p),
+                        gave_up: if same { gave_up } else { GaveUp::Unknown },
                     };
                     (p, replica)
                 });
@@ -898,46 +940,132 @@ impl ServerImpl {
             .filter(|l| l.history.entries > 0 && (not_carried || l.history.epoch > epoch))
     }
 
-    /// What the lineage this node holds of `p` gave up
-    /// ([`LocalLineage::gave_up`]).
-    fn lineage_gave_up(&self, p: u64) -> Option<u64> {
-        let followed = locked(&self.lineage.followed_gave_up).get(&p).copied();
-        followed.unwrap_or_else(|| locked(&self.lineage.disk).get(&p)?.gave_up)
+    /// What the lineage this node holds of `p` gave up.
+    fn lineage_gave_up(&self, p: u64) -> GaveUp {
+        if self.adopting_a_peer(p) {
+            return GaveUp::Unknown;
+        }
+        if let Some(followed) = locked(&self.lineage.followed_gave_up).get(&p) {
+            return followed.gave_up;
+        }
+        let Some(disk) = locked(&self.lineage.disk).get(&p).copied() else {
+            return GaveUp::Unknown;
+        };
+        // The disk held nothing, so what is here now was sent by a leader that
+        // did not say yet.
+        let sent = disk.history.entries == 0
+            && !self.i_lead_raft(p)
+            && self.applied_history(p).is_some_and(|h| h.entries > 0);
+        if sent { GaveUp::Unknown } else { disk.gave_up }
     }
 
-    /// Before this node replaces its member of `p` by a receiver of `leader`'s
-    /// lineage: asks `leader` whether that lineage began by giving a silent
-    /// peer's data up. The epochs do not tell: it may outrank the copy here
-    /// without holding what is in it (#5100). A leader that does not answer
-    /// leaves that open, so the copy is kept. The caller holds the rebuild
-    /// lock.
-    pub(crate) async fn learn_what_was_given_up(&self, p: u64, leader: u64) {
-        let Some(node) = u32::try_from(leader).ok().filter(|_| self.lineage_gated()) else {
+    /// The part of [`Self::track_lineage`] an observer needs: it holds copies
+    /// without an adoption (its first one), or its leader did not answer then.
+    /// Asks only while something is unknown.
+    pub(crate) async fn track_observed_losses(&self) {
+        let topology = self.engine.topology().clone();
+        if !topology.is_local_observer() || !self.losses_tracked() {
             return;
-        };
-        let gave_up = match self.ask_lineage(node, None).await {
-            LineageAnswer::Report(report) => {
-                let mut view = LineageView::default();
-                view.reports.insert(node, report);
-                view.gave_up(node, p)
+        }
+        let mut answers = HashMap::new();
+        for p in topology.hosted_partitions() {
+            if self.lineage_gave_up(p) != GaveUp::Unknown || self.i_lead_raft(p) {
+                continue;
             }
-            // It predates the record of what a lineage gave up.
-            LineageAnswer::Legacy => Some(None),
-            LineageAnswer::Unanswered | LineageAnswer::Unreachable => None,
+            let leader = self
+                .raft
+                .get(p)
+                .and_then(|part| part.raft.metrics().borrow().current_leader)
+                .and_then(|leader| u32::try_from(leader).ok());
+            let (Some(node), Some(copy)) = (leader, self.applied_history(p)) else {
+                continue;
+            };
+            let before = self.lineage_identity(p);
+            if let Entry::Vacant(unasked) = answers.entry(node) {
+                unasked.insert(self.ask_lineage(node, None).await);
+            }
+            let Some(LineageAnswer::Report(report)) = answers.get(&node) else {
+                continue;
+            };
+            // An adoption under way asks for itself, and one since then makes
+            // the answer one about another lineage.
+            let Ok(_guard) = self.partition_rebuild_lock(p).try_lock_owned() else {
+                continue;
+            };
+            let gave_up = report.loss_of(p, copy.epoch);
+            if gave_up != GaveUp::Unknown && self.lineage_identity(p) == before {
+                self.follow_loss(p, gave_up);
+            }
+        }
+    }
+
+    /// Changes whenever this node's copy of `p` becomes one of another
+    /// lineage.
+    fn lineage_identity(&self, p: u64) -> impl PartialEq + use<> {
+        (
+            self.raft.get(p).map(|part| Arc::as_ptr(&part) as usize),
+            self.promotion_register(p),
+            self.promotion_adoption_pending(p),
+            locked(&self.lineage.followed).get(&p).copied(),
+            self.lineage_gave_up(p),
+        )
+    }
+
+    /// The receiver of `p` that is being installed is one of a lineage that
+    /// `gave_up`. The caller holds the rebuild lock.
+    pub(crate) fn follow_loss(&self, p: u64, gave_up: GaveUp) {
+        let since = tokio::time::Instant::now();
+        locked(&self.lineage.followed_gave_up).insert(p, FollowedLoss { gave_up, since });
+    }
+
+    /// Before this node replaces its member of `p` by a receiver of the
+    /// lineage that `leader` leads at `epoch`: asks `leader` whether that
+    /// lineage began by giving a silent peer's data up. The epochs do not
+    /// tell: it may outrank the copy here without holding what is in it
+    /// (#5100). A leader that does not answer, or leads another lineage by
+    /// now, leaves that open, so the copy is kept. The caller holds the
+    /// rebuild lock, and passes the answer to [`Self::follow_loss`] once the
+    /// receiver is built.
+    pub(crate) async fn learn_what_was_given_up(&self, p: u64, leader: u64, epoch: u64) -> GaveUp {
+        if !self.losses_tracked() {
+            return GaveUp::Unknown;
+        }
+        let gave_up = match u32::try_from(leader) {
+            Ok(node) => match self.ask_lineage(node, None).await {
+                LineageAnswer::Report(report) => report.loss_of(p, epoch),
+                LineageAnswer::Legacy | LineageAnswer::Unanswered | LineageAnswer::Unreachable => {
+                    GaveUp::Unknown
+                }
+            },
+            // Nobody to ask.
+            Err(_) => GaveUp::Unknown,
         };
         let copy = locked(&self.lineage.disk).get(&p).copied();
-        let not_carried =
-            gave_up.is_none_or(|gave_up| copy.is_some_and(|copy| left_out(&copy, gave_up)));
         let mut marks = locked(&self.lineage.not_carried);
-        if not_carried {
+        if copy.is_some_and(|copy| left_out(&copy, gave_up)) {
             marks.insert(p);
         } else {
             marks.remove(&p);
         }
-        drop(marks);
-        if let Some(gave_up) = gave_up {
-            locked(&self.lineage.followed_gave_up).insert(p, gave_up);
+        gave_up
+    }
+
+    /// Before a hand-off of `p` from `incumbent`, which leads it at `epoch`, is
+    /// reserved: that discards the directory, at once or at the next boot, so
+    /// a copy in it that must be kept is marked first. `false`: do not
+    /// reserve. The caller holds the rebuild lock.
+    pub(crate) async fn keep_copy_before_handoff(
+        &self,
+        p: u64,
+        incumbent: Option<u64>,
+        epoch: u64,
+    ) -> bool {
+        if self.raft.get(p).is_none() && !self.lineage_readable(p).await {
+            return false;
         }
+        let incumbent = incumbent.unwrap_or(crate::fence::NO_LEADER);
+        self.learn_what_was_given_up(p, incumbent, epoch).await;
+        self.mark_newer_copy_kept(p, epoch.saturating_add(1))
     }
 
     /// Before an adoption of the lineage at `epoch` is recorded, which makes
@@ -994,7 +1122,7 @@ impl ServerImpl {
                 let empty = LocalLineage {
                     history: History::default(),
                     kind: LocalKind::Original,
-                    gave_up: None,
+                    gave_up: GaveUp::Nothing,
                 };
                 locked(&self.lineage.disk).insert(p, empty);
                 locked(&self.lineage.stamped).remove(&p);
@@ -1109,7 +1237,25 @@ impl ServerImpl {
                 return None;
             }
         };
-        let (verdict, peer, reason, _) = self.lineage_verdict(p, copy, view, false);
+        let (verdict, peer, reason, gives_up) = self.lineage_verdict(p, copy, view, false);
+        // `take_over` records it for a lineage that is formed again.
+        if verdict == LineageVerdict::Lead
+            && gives_up
+            && local.kind != LocalKind::Forming
+            && let Some(dir) = self.raft_member_dir(p)
+        {
+            let loss = tokio::task::spawn_blocking(move || self_promotion::record_loss(&dir))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            match loss {
+                Ok(loss) => local.gave_up = loss,
+                Err(e) => {
+                    self.hold_lineage(p, format!("what it gives up cannot be recorded: {e}"));
+                    return None;
+                }
+            }
+            locked(&self.lineage.disk).insert(p, local);
+        }
         if let Some(entry) = reserved {
             // The incumbent still leading the lineage it was transferring
             // means the vote never moved: its receiver goes on from here.
@@ -1151,9 +1297,10 @@ impl ServerImpl {
             LineageVerdict::Yield(i) => match peer {
                 Some(PeerLineage::Leads(theirs)) => match self.lineage_peers(p).0.get(i).copied() {
                     Some(leader) => {
-                        let gave_up = view.gave_up(leader, p).flatten();
+                        let gave_up = view.loss_of(leader, p, theirs.epoch);
                         let further = local.history > theirs && local.history.entries > 0;
                         let keep = further || left_out(&local, gave_up);
+                        let theirs = (theirs, gave_up);
                         self.follow_live_leader(p, local, u64::from(leader), theirs, keep)
                             .await;
                     }
@@ -1237,6 +1384,7 @@ impl ServerImpl {
             return self.hold_lineage(p, "it has no healthy engine".to_string());
         };
         let epoch = local.history.epoch;
+        locked(&self.lineage.followed_gave_up).remove(&p);
         // The register still names the lineage the hand-off came from.
         locked(&self.lineage.followed).insert(p, epoch);
         let transport = self.raft_transport_for_start().await;
@@ -1267,7 +1415,7 @@ impl ServerImpl {
         p: u64,
         local: LocalLineage,
         leader: u64,
-        theirs: History,
+        (theirs, gave_up): (History, GaveUp),
         keep: bool,
     ) {
         let repin = self.is_adopted_receiver(p);
@@ -1297,7 +1445,11 @@ impl ServerImpl {
                 return;
             };
             let transport = self.raft_transport_for_start().await;
-            match RaftPartition::bootstrap_receiver_healing(me, p, engine, transport).await {
+            let part = RaftPartition::bootstrap_receiver_healing(me, p, engine, transport).await;
+            if part.is_ok() {
+                self.follow_loss(p, gave_up);
+            }
+            match part {
                 Ok(part) if repin => {
                     self.install_recovered_receiver(p, Arc::new(part), theirs.epoch, leader);
                 }
@@ -1341,6 +1493,8 @@ impl ServerImpl {
             .retire_and_resolve_engine(p, RebuildEngineMode::Receiver)
             .await
             .ok_or_else(|| anyhow::anyhow!("no healthy engine"))?;
+        // From here on this node holds the copy on record again.
+        locked(&self.lineage.followed_gave_up).remove(&p);
         let part = match local.kind {
             LocalKind::Stamped => {
                 let epoch = local.history.epoch;
@@ -1471,9 +1625,26 @@ impl ServerImpl {
         else {
             return;
         };
+        // `leader` and `view` were read without the lock. A rebuild since, or
+        // one under way, makes this node follow another lineage than they
+        // describe: the next tick looks again.
+        let Ok(_guard) = self.partition_rebuild_lock(p).try_lock_owned() else {
+            return;
+        };
+        let current = self
+            .raft
+            .get(p)
+            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        let outdated = locked(&self.lineage.followed_gave_up)
+            .get(&p)
+            .is_some_and(|f| view.asked.is_some_and(|asked| asked < f.since));
+        if current != Some(leader) || outdated || self.adopting_a_peer(p) {
+            return;
+        }
         locked(&self.lineage.followed).insert(p, theirs.epoch);
-        if let Some(gave_up) = view.gave_up(leader as u32, p) {
-            locked(&self.lineage.followed_gave_up).insert(p, gave_up);
+        let gave_up = view.loss_of(leader as u32, p, theirs.epoch);
+        if gave_up != GaveUp::Unknown {
+            self.follow_loss(p, gave_up);
         }
         locked(&self.lineage.declined).remove(&p);
         locked(&self.lineage.promotions).remove(&p);
@@ -1868,9 +2039,9 @@ impl ServerImpl {
             .get(&p)
             .is_some_and(|promotion| promotion.gives_up);
         let gave_up = if gives_up {
-            Some(uuid::Uuid::new_v4().as_u64_pair().1)
+            GaveUp::new_loss()
         } else {
-            self.lineage_gave_up(p)
+            self.lineage_gave_up(p).settled()
         };
         let target = dir.clone();
         tokio::task::spawn_blocking(move || self_promotion::begin(&target, epoch, from, gave_up))
@@ -1993,8 +2164,19 @@ impl ServerImpl {
         if !self.lineage_gated() || !part.has_durable_log() {
             return true;
         }
-        match self_promotion::stamp(&dir, epoch, self.lineage_gave_up(p)) {
-            Ok(_) => true,
+        // The stamp may know more than this process, e.g. after a restart.
+        let stamped =
+            self_promotion::stamp(&dir, epoch, self.lineage_gave_up(p)).and_then(|gave_up| {
+                match gave_up {
+                    GaveUp::Unknown => self_promotion::stamp(&dir, epoch, gave_up.settled()),
+                    known => Ok(known),
+                }
+            });
+        match stamped {
+            Ok(gave_up) => {
+                self.follow_loss(p, gave_up);
+                true
+            }
             Err(e) => {
                 tracing::error!(
                     partition = p,
@@ -2111,6 +2293,56 @@ mod tests {
 
     fn view(node: u32, report: serde_json::Value) -> LineageView {
         LineageView::default().with_report(node, report)
+    }
+
+    /// What a peer says is about the lineage it leads at the moment. Anything
+    /// else leaves open what the lineage in question gave up.
+    #[test]
+    fn a_loss_is_read_only_from_the_leader_of_that_lineage() {
+        let told = |leads: bool, forming: bool, gave_up: serde_json::Value| {
+            let report = serde_json::json!({ "partitions": { "0": {
+                "leads": leads, "forming": forming, "gave_up": gave_up,
+                "history": { "epoch": 3, "term": 1, "entries": 5 },
+            }}});
+            view(1, report)
+        };
+        let lost = || serde_json::json!({ "Lost": 7 });
+        assert_eq!(told(true, false, lost()).loss_of(1, 0, 3), GaveUp::Lost(7));
+        let nothing = told(true, false, "Nothing".into());
+        assert_eq!(nothing.loss_of(1, 0, 3), GaveUp::Nothing);
+        assert_eq!(nothing.loss_of(1, 0, 2), GaveUp::Unknown, "another epoch");
+        assert_eq!(nothing.loss_of(1, 1, 3), GaveUp::Unknown);
+        assert_eq!(nothing.loss_of(2, 0, 3), GaveUp::Unknown, "a silent peer");
+        for (leads, forming) in [(false, false), (true, true)] {
+            let v = told(leads, forming, "Nothing".into());
+            assert_eq!(v.loss_of(1, 0, 3), GaveUp::Unknown);
+        }
+        // A peer on an older release does not say.
+        let old = serde_json::json!({ "partitions": { "0": {
+            "leads": true, "history": { "epoch": 3, "term": 1, "entries": 5 },
+        }}});
+        assert_eq!(view(1, old).loss_of(1, 0, 3), GaveUp::Unknown);
+    }
+
+    #[test]
+    fn a_copy_is_replaced_only_when_nothing_in_it_was_given_up() {
+        let copy = |entries, gave_up| LocalLineage {
+            history: History {
+                epoch: 0,
+                term: 1,
+                entries,
+            },
+            kind: LocalKind::Original,
+            gave_up,
+        };
+        let (nothing, lost) = (GaveUp::Nothing, GaveUp::Lost(7));
+        assert!(!left_out(&copy(5, nothing), nothing));
+        assert!(!left_out(&copy(5, lost), lost), "of that lineage itself");
+        assert!(left_out(&copy(5, nothing), lost));
+        assert!(left_out(&copy(5, GaveUp::Lost(8)), lost));
+        assert!(left_out(&copy(5, nothing), GaveUp::Unknown));
+        assert!(left_out(&copy(5, GaveUp::Unknown), GaveUp::Unknown));
+        assert!(!left_out(&copy(0, nothing), GaveUp::Unknown), "empty");
     }
 
     #[test]

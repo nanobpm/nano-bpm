@@ -8804,3 +8804,34 @@ mod gated_legacy_log;
 
 #[path = "observer_rf3_hand_back_failure.rs"]
 mod hand_back_failure;
+
+/// #5100: an observer learns what the lineage it copies gave up, and says so
+/// when the operator made it lead that lineage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_observer_reports_what_its_lineage_gave_up() {
+    use crate::self_promotion::GaveUp;
+    let nodes = start_served_cluster_in_mode(&[OBSERVER], ReplicationMode::LeaderDurable)
+        .await
+        .nodes;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    seed_every_partition(&nodes).await;
+    let loss = |report: &serde_json::Value| report["partitions"]["0"]["gave_up"].clone();
+    let report = observer.replica_lineage_report(None).await;
+    assert_eq!(loss(&report), "Unknown", "{report}");
+
+    let leader = observer.engine.topology().leader_of(0) as usize;
+    nodes[leader].follow_loss(0, GaveUp::Lost(7));
+    observer.track_observed_losses().await;
+    let lost = serde_json::json!({ "Lost": 7 });
+    let report = observer.replica_lineage_report(None).await;
+    assert_eq!(loss(&report), lost, "{report}");
+
+    kill_every_voter(&nodes).await;
+    observer.promote_observer(5).await.expect("promoted");
+    let report = observer.replica_lineage_report(None).await;
+    assert_eq!(loss(&report), lost, "{report}");
+    assert_eq!(report["partitions"]["0"]["leads"], true, "{report}");
+    shutdown_partitions(&[observer]).await;
+}

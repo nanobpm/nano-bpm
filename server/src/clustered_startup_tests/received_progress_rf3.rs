@@ -86,8 +86,8 @@ pub(super) async fn gate_lineages(nodes: [&ServerImpl; 3]) -> [tempfile::TempDir
             .promotion_data_root
             .lock()
             .expect("probe lock") = Some(root.path().to_path_buf());
-        // Everything is hosted already: only marks the disk as read.
-        node.read_lineages_at_boot(|_| true).await;
+        // Everything is hosted already: only reads the (empty) disk.
+        node.read_lineages_at_boot(|_| false).await;
         node.settle_lineage_peers();
     }
     roots
