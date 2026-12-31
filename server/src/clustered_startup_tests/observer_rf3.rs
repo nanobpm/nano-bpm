@@ -3675,12 +3675,19 @@ async fn a_slow_election_does_not_fail_an_observer_promotion() {
         .stall_election
         .lock()
         .expect("probe lock") = Some((0, stall));
-    let started = std::time::Instant::now();
     let report = observer
         .promote_observer(1)
         .await
         .expect("a slow election only delays the promotion");
-    assert!(started.elapsed() >= stall, "the election was stalled");
+    let waited = *observer
+        .rebuild_depth_probe
+        .stalled_election_wait
+        .lock()
+        .expect("probe lock");
+    assert!(
+        waited.is_some_and(|(p, waited)| p == 0 && waited >= stall),
+        "p0's leadership wait took the stall of {stall:?}: {waited:?}"
+    );
     assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
 }
 

@@ -7519,6 +7519,10 @@ impl Drop for RebuildDepthGuard {
 type ReplicaSeedGate =
     Arc<std::sync::Mutex<Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>>>;
 
+/// A partition and the sender that releases whatever its Raft core waits on.
+#[cfg(test)]
+type PartitionSignal = Arc<std::sync::Mutex<Option<(u64, std::sync::mpsc::Sender<()>)>>>;
+
 /// Test-only probe shared by every rebuild critical section: the live depth and
 /// its high-water mark. One per `ServerImpl` (the rebuild lock is per-partition,
 /// but the tests drive a single partition, so a node-wide probe suffices).
@@ -7551,9 +7555,14 @@ pub(crate) struct RebuildDepthProbe {
     /// `(reached, release)` pause point of a self-promotion that retired its
     /// predecessor and has no new member yet (#4684).
     pub(crate) pause_promotion: ReplicaSeedGate,
-    /// Stalls the Raft core of the partition's next promoted member for the
-    /// duration, before it counts its own vote (#5061).
+    /// Stalls the Raft core of the partition's next promoted member before it
+    /// counts its own vote, until its leadership wait has started and then for
+    /// the duration (#5061).
     pub(crate) stall_election: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
+    /// Starts the duration of the partition's stalled election (#5061).
+    election_stall_start: PartitionSignal,
+    /// How long the leadership wait of the stalled election took (#5061).
+    pub(crate) stalled_election_wait: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
     /// Stalls the Raft core of the partition's member for the duration, from
     /// the moment its seed-snapshot wait starts (#5061).
     pub(crate) stall_seed_snapshot: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
@@ -25566,7 +25575,10 @@ impl ServerImpl {
         } else {
             LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS
         });
-        match part.wait_for_self_leadership(wait).await {
+        let leading = part.wait_for_self_leadership(wait);
+        #[cfg(test)]
+        let leading = self.start_election_stall_once_waiting(p, leading);
+        match leading.await {
             Ok(true) => tracing::info!(
                 "leader-durable: node {me} promoted itself leader of partition {p} (epoch {epoch})"
             ),
@@ -25589,7 +25601,13 @@ impl ServerImpl {
     /// Initializes `part`, stalling its core before it counts its own vote when
     /// a test armed `stall_election` for `p` (#5061). The core handles queued
     /// requests before votes, so a stall queued right behind the initialization
-    /// delays the election and not the initialization's answer.
+    /// delays the election and not the initialization's answer. The core is held
+    /// until both are queued, and the stall lasts its duration from the start of
+    /// the leadership wait ([`Self::start_election_stall_once_waiting`]), so no
+    /// scheduling of this task can shorten what that wait has to outlast.
+    ///
+    /// Each hold is bounded, and dropping its sender ends it. A stall that is
+    /// never started is skipped, which the test sees as a short wait.
     #[cfg(test)]
     async fn initialize_with_stalled_election(
         &self,
@@ -25597,6 +25615,7 @@ impl ServerImpl {
         part: &crate::raft::RaftPartition,
         members: std::collections::BTreeMap<u64, openraft::BasicNode>,
     ) -> anyhow::Result<()> {
+        const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
         let armed = self
             .rebuild_depth_probe
             .stall_election
@@ -25606,12 +25625,60 @@ impl ServerImpl {
         let Some((_, stall)) = armed else {
             return part.initialize(members).await;
         };
+        let (queued, until_queued) = std::sync::mpsc::channel::<()>();
+        let (start, until_started) = std::sync::mpsc::channel::<()>();
+        *self
+            .rebuild_depth_probe
+            .election_stall_start
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((p, start));
+        part.raft.external_request(move |_| {
+            tokio::task::block_in_place(|| until_queued.recv_timeout(HOLD_LIMIT).ok());
+        });
+        // `join!` first polls in order: the initialization is queued before the
+        // stall.
         let (initialized, ()) = tokio::join!(part.raft.initialize(members), async {
             part.raft.external_request(move |_| {
-                tokio::task::block_in_place(|| std::thread::sleep(stall));
+                tokio::task::block_in_place(|| {
+                    if until_started.recv_timeout(HOLD_LIMIT).is_ok() {
+                        std::thread::sleep(stall);
+                    }
+                });
             });
+            queued.send(()).ok();
         });
         Ok(initialized?)
+    }
+
+    /// Awaits `leading`, the leadership wait of `p`. When its election is
+    /// stalled, the stall's duration starts once the wait has been polled and so
+    /// has fixed its deadline, and the wait's length is recorded (#5061).
+    #[cfg(test)]
+    async fn start_election_stall_once_waiting<T>(
+        &self,
+        p: u64,
+        leading: impl std::future::Future<Output = T>,
+    ) -> T {
+        let stalled = self
+            .rebuild_depth_probe
+            .election_stall_start
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_if(|(at, _)| *at == p);
+        let Some((_, start)) = stalled else {
+            return leading.await;
+        };
+        let started = std::time::Instant::now();
+        // `join!` first polls in order: the wait before the start of the stall.
+        let (led, ()) = tokio::join!(leading, async {
+            start.send(()).ok();
+        });
+        *self
+            .rebuild_depth_probe
+            .stalled_election_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((p, started.elapsed()));
+        led
     }
 
     /// The PEER half of [`Self::promote_partition`]: announces the promotion of
