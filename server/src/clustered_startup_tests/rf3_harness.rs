@@ -125,7 +125,7 @@ async fn a_transferred_leader_survives_a_heartbeat_gap_until_it_is_cut() {
     rf3_transfer_leadership(nodes, 0, 1).await;
     rf3_transfer_leadership(nodes, 0, 2).await;
     let leader = n2.raft_registry().get(0).expect("node 2 hosts partition 0");
-    let term = || leader.raft.metrics().borrow().current_term;
+    let term = || leader.raft.metrics().borrow_watched().current_term;
     let led_term = term();
 
     // Longer than the leader lease plus the longest election timeout.
@@ -174,14 +174,19 @@ async fn a_transfer_outlasts_an_election_still_queued_on_its_target() {
             .await
     });
     held_rx.await.expect("node 2's core is held");
-    leader.raft.trigger().elect(false).await.expect("queue election");
+    leader
+        .raft
+        .trigger()
+        .elect(false)
+        .await
+        .expect("queue election");
     let release = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         release_tx.send(()).ok();
     });
     rf3_transfer_leadership(nodes, 0, 2).await;
 
-    let term = || leader.raft.metrics().borrow().current_term;
+    let term = || leader.raft.metrics().borrow_watched().current_term;
     let led_term = term();
     let returned = std::time::Instant::now();
     while returned.elapsed() < std::time::Duration::from_secs(4) {

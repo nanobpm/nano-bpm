@@ -9974,7 +9974,7 @@ fn raft_core_survives_a_real_mixed_binary_rolling_upgrade() {
         assert_visible_everywhere(&mut c, &keys);
         // Reads may be forwarded, so prove the replaced member itself applied
         // and agrees with every peer over the committed prefix.
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
         c.assert_no_divergence(&format!("after upgrading node {id}"));
     }
 
@@ -9985,7 +9985,7 @@ fn raft_core_survives_a_real_mixed_binary_rolling_upgrade() {
     wait_ready(&c, 1);
     wait_all_partitions_led(&c);
     assert_visible_everywhere(&mut c, &keys);
-    assert_restarted_matches_prefix(&c, 1);
+    assert_restarted_matches_prefix(&c, 1, Some(&mut keys));
     c.assert_no_divergence("after the post-upgrade crash");
 }
 
@@ -10043,7 +10043,7 @@ fn raft_core_crash_recovery_soak() {
         wait_ready(&c, victim);
         wait_all_partitions_led(&c);
         assert_visible_everywhere(&mut c, &keys);
-        assert_restarted_matches_prefix(&c, victim);
+        assert_restarted_matches_prefix(&c, victim, Some(&mut keys));
         c.assert_no_divergence(&format!("soak round {round} ({bin:?})"));
         eprintln!(
             "[soak] round {round}: killed node {victim}, {} instances visible on all members",

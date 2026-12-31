@@ -222,8 +222,8 @@ async fn a_power_loss_at_any_step_of_an_adoption_never_revives_the_old_lineage()
 
 /// The index of the last entry, and the vote, in the durable log in `dir`.
 #[cfg(unix)]
-async fn log_and_vote(dir: &std::path::Path) -> (Option<u64>, Option<openraft::Vote<u64>>) {
-    use openraft::storage::RaftLogStorage;
+async fn log_and_vote(dir: &std::path::Path) -> (Option<u64>, Option<crate::oraft::Vote>) {
+    use openraft::storage::RaftLogReader as _;
 
     let mut log = crate::raft_logstore::RaftLogStore::open(dir).expect("a readable log");
     let vote = log.read_vote().await.expect("a readable vote");
@@ -254,12 +254,12 @@ async fn a_power_loss_while_a_live_voter_adopts_never_revives_the_old_lineage() 
     set_promotion_root(node, root.path());
     let (durable, dir) = rehost_on_a_durable_log(node, p).await;
     assert!(commits(&leader, 20).await, "the old lineage writes");
-    let written = leader.raft.metrics().borrow().last_log_index;
+    let written = leader.raft.metrics().borrow_watched().last_log_index;
     assert!(
         eventually(|| durable
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .map(|l| l.index)
             >= written)
@@ -267,7 +267,7 @@ async fn a_power_loss_while_a_live_voter_adopts_never_revives_the_old_lineage() 
         "the voter holds every entry"
     );
     let held = {
-        let metrics = durable.raft.metrics().borrow().clone();
+        let metrics = durable.raft.metrics().borrow_watched().clone();
         (metrics.last_log_index, Some(metrics.vote))
     };
 

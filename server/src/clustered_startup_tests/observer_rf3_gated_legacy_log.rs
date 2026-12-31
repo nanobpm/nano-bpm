@@ -63,7 +63,7 @@ async fn a_gated_legacy_log_replicates_to_its_learner_after_a_restart() {
         .propose(deploy_cmd("after-the-restart"), 1_000)
         .await
         .expect("the sole voter commits");
-    let written = leader.raft.metrics().borrow().last_log_index;
+    let written = leader.raft.metrics().borrow_watched().last_log_index;
     assert!(written.is_some());
     follower
         .raft_registry()

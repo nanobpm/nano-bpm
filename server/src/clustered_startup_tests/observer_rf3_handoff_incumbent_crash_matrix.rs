@@ -190,7 +190,11 @@ async fn host_isolated(
 }
 
 fn applied_index(part: &crate::raft::RaftPartition) -> Option<u64> {
-    part.raft.metrics().borrow().last_applied.map(|l| l.index)
+    part.raft
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .map(|l| l.index)
 }
 
 async fn holds_payloads(part: &crate::raft::RaftPartition, ids: &[&str]) -> bool {
@@ -319,7 +323,7 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> (u64, Vec<Option<DeployedPro
         eventually(|| applied_index(&receiver).is_some_and(|a| a >= committed)).await,
         "the requester catches up"
     );
-    let snapshot = receiver.raft.metrics().borrow().snapshot;
+    let snapshot = receiver.raft.metrics().borrow_watched().snapshot;
     assert!(
         snapshot.is_some_and(|s| s.index >= committed),
         "the requester caught up through a snapshot install: {snapshot:?}"
@@ -488,7 +492,7 @@ async fn crash_at(point: CrashPoint) {
         } else {
             INCUMBENT
         };
-        let m = other.raft.metrics().borrow().clone();
+        let m = other.raft.metrics().borrow_watched().clone();
         assert_ne!(
             m.current_leader,
             Some(other_id),
@@ -516,7 +520,7 @@ async fn crash_at(point: CrashPoint) {
 async fn voting_role_after_replay(part: &crate::raft::RaftPartition, me: u64) -> bool {
     let committed = part
         .raft
-        .with_raft_state(|s| s.committed.map(|l| l.index))
+        .with_raft_state(|s| s.local_committed().map(|l| l.index))
         .await
         .expect("a live core");
     assert!(

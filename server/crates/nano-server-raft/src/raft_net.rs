@@ -42,9 +42,9 @@ use openraft::raft::ConflictHint;
 use openraft::raft::{
     AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
-use openraft_legacy::network_v1::{
-    ChunkedSnapshotReceiver, InstallSnapshotRequest, InstallSnapshotResponse,
-};
+use openraft_legacy::network_v1::{ChunkedSnapshotReceiver, InstallSnapshotResponse};
+/// One chunk of a snapshot as it crosses the wire, and its metadata there.
+pub use openraft_legacy::network_v1::{InstallSnapshotRequest, SnapshotMeta as TransferMeta};
 use serde::{Deserialize, Serialize};
 
 use crate::codec_gate::{self, CodecGate, CodecSlot, SenderCodecGates};

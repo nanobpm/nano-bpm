@@ -82,7 +82,7 @@ impl MarkOriginReader {
             .get(p)
             .filter(|part| !part.is_recovering() && !part.is_retired())?;
         let metrics = part.raft.metrics();
-        let metrics = metrics.borrow();
+        let metrics = metrics.borrow_watched();
         // Unset until the member applied an entry of its own log; the engine it
         // inherited still counts the previous log's indices.
         metrics.last_applied?;

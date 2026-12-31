@@ -1016,7 +1016,7 @@ impl ServerImpl {
                 None => (PartitionLeaderHealth::NotHosted, None),
                 Some(part) => (
                     PartitionLeaderHealth::Leaderless,
-                    live_current_leader(&part.raft.metrics().borrow()),
+                    live_current_leader(&part.raft.metrics().borrow_watched()),
                 ),
             };
             let targets = status_probe_targets(local_leader, &replicas, me);

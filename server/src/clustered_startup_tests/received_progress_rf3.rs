@@ -25,7 +25,7 @@ async fn pause_application(node: &ServerImpl) -> std::sync::mpsc::Sender<()> {
 /// The indexes `node`'s member of partition 0 has received and applied up to.
 pub(super) fn progress(node: &ServerImpl) -> (Option<u64>, Option<u64>) {
     let part = node.raft_registry().get(0).expect("a member");
-    let m = part.raft.metrics().borrow().clone();
+    let m = part.raft.metrics().borrow_watched().clone();
     (m.last_log_index, m.last_applied.map(|l| l.index))
 }
 
@@ -68,7 +68,7 @@ pub(super) async fn holds_all(node: &ServerImpl, keys: &[u64]) -> bool {
 pub(super) fn leads(node: &ServerImpl, me: u64) -> bool {
     node.raft_registry()
         .get(0)
-        .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(me))
+        .is_some_and(|part| part.raft.metrics().borrow_watched().current_leader == Some(me))
 }
 
 /// Gives every node a data directory, so the lineage gate applies.
@@ -400,11 +400,22 @@ async fn a_late_election_accepts_no_write_before_the_lineage_is_durable() {
     // Back to where a promotion is whose election did not finish in time.
     part.raft.runtime_config().elect(false);
     let mut term = 50;
-    while part.raft.metrics().borrow().current_leader.is_some() {
+    while part
+        .raft
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .is_some()
+    {
         term += 1;
         assert!(term < 1_000, "the member never lost its leadership");
-        let last = part.raft.metrics().borrow().last_log_index.unwrap_or(0);
-        let ahead = openraft::LogId::new(openraft::CommittedLeaderId::new(term, 2), last + 1);
+        let last = part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_log_index
+            .unwrap_or(0);
+        let ahead = openraft::LogId::new(crate::oraft::leader_id(term, 2), last + 1);
         part.raft
             .vote(openraft::raft::VoteRequest::new(
                 openraft::Vote::new(term, 2),

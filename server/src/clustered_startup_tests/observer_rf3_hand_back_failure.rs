@@ -215,7 +215,7 @@ async fn a_bystander_that_forgot_the_hand_back_is_announced_to_again(mode: Repli
     assert!(applies_every_log(&nodes[1], &nodes[0]).await, "{at}");
     let acknowledged = |p| {
         let part = nodes[0].raft_registry().get(p).expect("member");
-        let metrics = part.raft.metrics().borrow().clone();
+        let metrics = part.raft.metrics().borrow_watched().clone();
         metrics
             .replication
             .is_some_and(|r| r.get(&1).is_some_and(Option::is_some))

@@ -1688,7 +1688,7 @@ impl ServerImpl {
             .lock()
             .await;
         let node_id = self.engine.topology().node_id as u64;
-        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+        if part.raft.metrics().borrow_watched().current_leader != Some(node_id) {
             return Err(not_led());
         }
         match self

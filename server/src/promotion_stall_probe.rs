@@ -17,18 +17,21 @@ const CORE_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// sender is used, and then for `stall`. The hold is bounded, and dropping the
 /// sender ends it. A stall that is never started is skipped, which a test sees
 /// as a short wait (#5061).
-fn queue_core_stall(
+async fn queue_core_stall(
     part: &crate::raft::RaftPartition,
     stall: std::time::Duration,
 ) -> std::sync::mpsc::Sender<()> {
     let (start, until_started) = std::sync::mpsc::channel::<()>();
-    part.raft.external_request(move |_| {
-        tokio::task::block_in_place(|| {
-            if until_started.recv_timeout(CORE_HOLD_LIMIT).is_ok() {
-                std::thread::sleep(stall);
-            }
-        });
-    });
+    part.raft
+        .external_request(move |_| {
+            tokio::task::block_in_place(|| {
+                if until_started.recv_timeout(CORE_HOLD_LIMIT).is_ok() {
+                    std::thread::sleep(stall);
+                }
+            });
+        })
+        .await
+        .expect("a running core");
     start
 }
 
@@ -71,13 +74,16 @@ impl ServerImpl {
             return part.initialize(members).await;
         };
         let (queued, until_queued) = std::sync::mpsc::channel::<()>();
-        part.raft.external_request(move |_| {
-            tokio::task::block_in_place(|| until_queued.recv_timeout(CORE_HOLD_LIMIT).ok());
-        });
+        part.raft
+            .external_request(move |_| {
+                tokio::task::block_in_place(|| until_queued.recv_timeout(CORE_HOLD_LIMIT).ok());
+            })
+            .await
+            .expect("a running core");
         // `join!` first polls in order: the initialization is queued before the
         // stall.
         let (initialized, ()) = tokio::join!(part.raft.initialize(members), async {
-            let start = queue_core_stall(part, stall);
+            let start = queue_core_stall(part, stall).await;
             *self
                 .rebuild_depth_probe
                 .election_stall_start
@@ -133,7 +139,7 @@ impl ServerImpl {
         let Some((_, stall)) = armed else {
             return compacting.await;
         };
-        let start = queue_core_stall(part, stall);
+        let start = queue_core_stall(part, stall).await;
         let (compacted, waited) = start_stall_once_waiting(start, compacting).await;
         *self
             .rebuild_depth_probe

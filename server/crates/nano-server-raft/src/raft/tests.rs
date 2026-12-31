@@ -8998,12 +8998,8 @@ async fn wait_all_applied(parts: &[RaftPartition]) {
     // metrics: openraft 0.10 answers a client write before it publishes the
     // matching `last_applied` metric, so a metrics read here can miss the
     // last proposal and let a lagging follower pass the wait (#3401).
-    let (read_log_id, _) = parts[0]
-        .raft
-        .get_read_log_id(openraft::raft::ReadPolicy::ReadIndex)
-        .await
-        .expect("leader read index");
-    let target = read_log_id.index();
+    let (read_log_id, _) = parts[0].read_log_id().await.expect("leader read index");
+    let target = read_log_id.map_or(0, |id| id.index);
     let applied_index = |p: &RaftPartition| {
         let applied = p.raft.metrics().borrow_watched().last_applied;
         applied.map_or(0, |id| id.index)
@@ -15738,8 +15734,7 @@ async fn a_write_queued_inside_the_core_cannot_commit_after_a_suspension() {
     await_leader_blank_applied(&part).await;
     let unpark = park_core(&part.raft).await;
     let batch = ReplicatedBatch::new(vec![ReplicatedCommand::new(wait_process_command(), 1)]);
-    let _queued = part
-        .raft
+    part.raft
         .client_write_ff(batch, None)
         .await
         .expect("queued");

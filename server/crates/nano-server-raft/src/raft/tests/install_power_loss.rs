@@ -279,7 +279,7 @@ async fn assert_recovers(dir: &Path, shape: &Shape, state: &Survivors) {
         })
         .await
         .unwrap_or_else(|e| panic!("{what}: append: {e}"));
-    assert!(matches!(response, Ok(_)), "{what}: {response:?}");
+    assert!(response.is_ok(), "{what}: {response:?}");
     assert_boot_state(&member, log_end + 1, purged).await;
     member.crash().await.expect("crash");
 
@@ -569,7 +569,7 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
         .expect("join")
     {
         let response = response.expect("append");
-        assert!(matches!(response, Ok(_)));
+        assert!(response.is_ok());
     }
     let applied = || raft.metrics().borrow_watched().last_applied == Some(new_lid(end + 2));
     assert!(wait_until(10_000, applied).await, "applied");

@@ -5,6 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use openraft::async_runtime::WatchReceiver as _;
+
 use crate::deepthi::DeepthiHandle;
 use crate::{
     CompletedObserverPromotion, ObserverPromotion, ObserverPromotionError, ServerImpl,
@@ -27,7 +29,7 @@ fn replicated_voters(req: &crate::raft_net::RaftRpcRequest) -> Vec<u64> {
                 _ => None,
             })
             .unwrap_or_default(),
-        R::Vote(_) => Vec::new(),
+        R::Vote(_) | R::PreVote(_) => Vec::new(),
     }
 }
 
@@ -2066,7 +2068,7 @@ pub(crate) async fn voting_role_evidence(
         Ok(v) => Some(v),
         Err(_) => {
             let metrics = part.raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             let committed = membership_provably_committed(
                 m.membership_config.log_id().as_ref().map(|l| l.index),
                 m.last_applied.as_ref().map(|l| l.index),
@@ -2105,7 +2107,7 @@ pub(crate) fn is_live_sole_voter(part: &crate::raft::RaftPartition, me: u64) -> 
         return false;
     }
     let metrics = part.raft.metrics();
-    let m = metrics.borrow();
+    let m = metrics.borrow_watched();
     let voters: Vec<u64> = m.membership_config.membership().voter_ids().collect();
     voters == [me]
 }

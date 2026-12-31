@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nano_falcon_protocol::LineageSeal;
+use openraft::async_runtime::WatchReceiver as _;
 use serde::{Deserialize, Serialize};
 
 use crate::deepthi::DeepthiHandle;
@@ -353,7 +354,7 @@ impl ServerImpl {
     }
 
     /// The history that ends at entry `last` of the hosted member of `p`.
-    fn history_through(&self, p: u64, last: openraft::LogId<u64>) -> History {
+    fn history_through(&self, p: u64, last: crate::oraft::LogId) -> History {
         let followed = locked(&self.lineage.followed).get(&p).copied().unwrap_or(0);
         // While an adoption is pending the register names the next lineage,
         // not the one this member still holds.
@@ -373,7 +374,13 @@ impl ServerImpl {
     /// for a member that leads or applied its log: any other one may have
     /// received more ([`Self::received_history`]).
     fn applied_history(&self, p: u64) -> Option<History> {
-        let applied = self.raft.get(p)?.raft.metrics().borrow().last_applied?;
+        let applied = self
+            .raft
+            .get(p)?
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_applied?;
         Some(self.history_through(p, applied))
     }
 
@@ -1796,7 +1803,12 @@ impl ServerImpl {
         }
         // The snapshot must be this member's: a member on a volatile log has
         // none of its own in the directory.
-        let live = part.raft.metrics().borrow().snapshot.map(|id| id.index);
+        let live = part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map(|id| id.index);
         #[cfg(test)]
         let injected = self
             .rebuild_depth_probe

@@ -194,7 +194,7 @@ use nano_server_raft::job_error::JobErrorMeta;
 // unchanged. (The falcon wire frames live in `nano-falcon-protocol` and are
 // re-exported inside `falcon.rs` itself.)
 pub(crate) use nano_server_raft::{
-    fence, lineage_gate, peer, raft, raft_logstore, raft_net, self_promotion,
+    fence, lineage_gate, oraft, peer, raft, raft_logstore, raft_net, self_promotion,
 };
 use nano_server_runtime::command_admission::OVERLOADED_DETAIL;
 pub(crate) use nano_server_runtime::{
@@ -4557,7 +4557,7 @@ impl ServerImpl {
             && !matches!(
                 resp,
                 crate::raft_net::RaftRpcResponse::AppendEntries(
-                    openraft::raft::AppendEntriesResponse::Conflict(_)
+                    crate::raft_net::AppendEntriesResponse::Conflict(_)
                 )
             )
         {
@@ -18553,7 +18553,7 @@ impl ServerImpl {
                 {
                     return Err(format!("this node no longer leads partition {partition}"));
                 }
-                Ok((Some(read_log_id.index()), lineage))
+                Ok((read_log_id.map(|id| id.index), lineage))
             }
             Ok(Err(e)) => Err(format!(
                 "partition {partition} leadership not confirmed: {e}"
@@ -22692,7 +22692,7 @@ impl ServerImpl {
                         engine,
                         transport.clone(),
                         log_dir,
-                    )
+                    ))
                     .await
                     .map(crate::raft::HeldPartition::from)
                 };
@@ -22807,7 +22807,7 @@ impl ServerImpl {
                             p,
                             engine,
                             transport.clone(),
-                        )
+                        ))
                         .await
                         .map(crate::raft::HeldPartition::from)
                     } else {
@@ -24431,10 +24431,13 @@ impl ServerImpl {
         for (p, epoch) in (0..n).zip(undo.epochs.clone()) {
             // The recovery point: the last entry the observer applied on the
             // lost lineage (the fresh lineage restarts its own log).
-            let applied_index = self
-                .raft
-                .get(p)
-                .and_then(|part| part.raft.metrics().borrow_watched().last_applied.map(|l| l.index));
+            let applied_index = self.raft.get(p).and_then(|part| {
+                part.raft
+                    .metrics()
+                    .borrow_watched()
+                    .last_applied
+                    .map(|l| l.index)
+            });
             // #3772 review: staging and an incumbent hand-off exclude each
             // other on the hand-off lease, so an admitted hand-off can never
             // run against (or rewrite the voters and register of) a staged
@@ -27298,7 +27301,8 @@ impl ServerImpl {
         self.raft.get(p).is_some_and(|part| {
             // A staged observer lineage (#3590) is not served yet.
             !part.proposals_held()
-                && part.raft.metrics().borrow().current_leader == Some(u64::from(topology.node_id))
+                && part.raft.metrics().borrow_watched().current_leader
+                    == Some(u64::from(topology.node_id))
                 && node_may_serve_led_partition(
                     topology.is_local_observer(),
                     self.current_app_epoch(p),
