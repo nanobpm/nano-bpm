@@ -1993,6 +1993,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlite-wasm-rs",
+ "tokio",
  "tracing",
  "windows-sys 0.61.2",
 ]
