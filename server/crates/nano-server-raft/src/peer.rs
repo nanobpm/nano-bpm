@@ -2696,6 +2696,19 @@ impl PeerSet {
             .is_some_and(|link| link.supports(feature))
     }
 
+    /// Whether `peer`'s CURRENT cached link is known NOT to advertise `feature`.
+    /// Never dials: a peer without a link is unknown and answers `false`.
+    pub async fn peer_lacks(&self, peer: u32, feature: &str) -> bool {
+        if let Some(link) = self.links.lock().await.get(&peer) {
+            return !link.supports(feature);
+        }
+        self.retired_raft
+            .lock()
+            .await
+            .get(&peer)
+            .is_some_and(|link| !link.supports(feature))
+    }
+
     /// The per-member capability verdict every envelope gate consults
     /// ([`RaftTransport::peer_supports`](crate::raft_net::RaftTransport::peer_supports)).
     /// Observers (ADR 0072, #3620) always answer `true`, exactly as

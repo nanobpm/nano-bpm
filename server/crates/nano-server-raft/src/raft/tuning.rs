@@ -421,6 +421,10 @@ pub(super) fn raft_config(retention: LogRetention) -> Config {
         heartbeat_interval: raft_env_u64("NANOBPMN_RAFT_HEARTBEAT_MS", 250),
         election_timeout_min: raft_env_u64("NANOBPMN_RAFT_ELECTION_MIN_MS", 500),
         election_timeout_max: raft_env_u64("NANOBPMN_RAFT_ELECTION_MAX_MS", 1000),
+        // A member asks whether it would win before it raises its term, so one
+        // that missed heartbeats behind its own slow I/O does not depose a
+        // healthy leader (#4711, #4156). 0.9 needed a vendored patch for this.
+        enable_pre_vote: Some(true),
         // openraft never snapshots on its own: the app-side cadence driver
         // (`snapshot_cadence`) triggers a snapshot every N applied entries
         // (`snapshot_logs_for_partition`), scaled by the recovery multiplier

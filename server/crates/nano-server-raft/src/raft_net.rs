@@ -46,6 +46,8 @@ use openraft_legacy::network_v1::{
 };
 use serde::{Deserialize, Serialize};
 
+use nano_falcon_protocol::cluster_join::FEATURE_RAFT_PRE_VOTE;
+
 use crate::codec_gate::{self, CodecGate, CodecSlot, SenderCodecGates};
 use crate::peer::PeerSet;
 use crate::raft::{NodeId, RaftConfig};
@@ -54,7 +56,7 @@ use crate::raft::{NodeId, RaftConfig};
 /// [`RaftTransport::send`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// One of the three Raft RPCs, serialized for transport. Carrying the typed
+/// One of the Raft RPCs, serialized for transport. Carrying the typed
 /// openraft requests (rather than opaque bytes) keeps the wire format
 /// self-describing and lets any transport reuse the same serde.
 #[derive(Debug, Serialize, Deserialize)]
@@ -62,6 +64,9 @@ pub enum RaftRpcRequest {
     AppendEntries(AppendEntriesRequest<RaftConfig>),
     Vote(VoteRequest<RaftConfig>),
     InstallSnapshot(InstallSnapshotRequest<RaftConfig>),
+    /// Asks whether the receiver would grant this vote; it saves nothing. Only
+    /// sent to a peer that may advertise [`FEATURE_RAFT_PRE_VOTE`].
+    PreVote(VoteRequest<RaftConfig>),
 }
 
 /// The AppendEntries response as it crosses the wire. Application-owned so
@@ -100,6 +105,7 @@ pub enum RaftRpcResponse {
     AppendEntries(AppendEntriesResponse<RaftConfig>),
     Vote(VoteResponse<RaftConfig>),
     InstallSnapshot(InstallSnapshotResponse<RaftConfig>),
+    PreVote(VoteResponse<RaftConfig>),
 }
 
 /// Serialized-JSON size (bytes) at or above which a Raft RPC payload is
@@ -479,6 +485,7 @@ impl RaftRpcRequest {
         match self {
             RaftRpcRequest::AppendEntries(_) => "append_entries",
             RaftRpcRequest::Vote(_) => "vote",
+            RaftRpcRequest::PreVote(_) => "pre_vote",
             RaftRpcRequest::InstallSnapshot(_) => "install_snapshot",
         }
     }
@@ -490,7 +497,7 @@ impl RaftRpcRequest {
     /// blocking pool (#1933 review), so it stays inline like a Vote.
     fn heavy_codec(&self) -> bool {
         match self {
-            RaftRpcRequest::Vote(_) => false,
+            RaftRpcRequest::Vote(_) | RaftRpcRequest::PreVote(_) => false,
             RaftRpcRequest::AppendEntries(r) => !r.entries.is_empty(),
             RaftRpcRequest::InstallSnapshot(_) => true,
         }
@@ -607,6 +614,11 @@ pub trait RaftTransport: Send + Sync + 'static {
     fn peer_supports<'a>(&'a self, _target: NodeId, _feature: &'static str) -> BoxFuture<'a, bool> {
         Box::pin(async { true })
     }
+    /// Whether member `target` is KNOWN to lack `feature`: it is linked and does
+    /// not advertise it. A member without a link is unknown and answers `false`.
+    fn peer_lacks<'a>(&'a self, _target: NodeId, _feature: &'static str) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
     /// Whether EVERY cluster member — not only this Raft group's — is known
     /// to support `feature` (#1949): the gate for behaviour whose effects
     /// cross partitions (a remote delivery lands on another group, possibly
@@ -631,7 +643,7 @@ pub trait RaftTransport: Send + Sync + 'static {
 pub fn sender_of(req: &RaftRpcRequest) -> Option<NodeId> {
     match req {
         RaftRpcRequest::AppendEntries(r) => Some(r.vote.leader_id().node_id),
-        RaftRpcRequest::Vote(r) => Some(r.vote.leader_id().node_id),
+        RaftRpcRequest::Vote(r) | RaftRpcRequest::PreVote(r) => Some(r.vote.leader_id().node_id),
         RaftRpcRequest::InstallSnapshot(r) => Some(r.vote.leader_id().node_id),
     }
 }
@@ -681,6 +693,7 @@ pub async fn dispatch(
             AppendEntriesResponse::from(raft.append_entries(r).await?),
         ),
         RaftRpcRequest::Vote(r) => RaftRpcResponse::Vote(raft.vote(r).await?),
+        RaftRpcRequest::PreVote(r) => RaftRpcResponse::PreVote(raft.pre_vote(r).await?),
         RaftRpcRequest::InstallSnapshot(r) => RaftRpcResponse::InstallSnapshot(
             ChunkedSnapshotReceiver::install_snapshot(raft, r).await?,
         ),
@@ -845,6 +858,12 @@ pub struct PartitionConnection {
 }
 
 impl PartitionConnection {
+    async fn lacks_pre_vote(&self) -> bool {
+        self.transport
+            .peer_lacks(self.target, FEATURE_RAFT_PRE_VOTE)
+            .await
+    }
+
     /// Sends one RPC — the single choke point every RPC kind goes through.
     /// While the outbound gate is held the RPC PARKS here (nothing reaches the
     /// transport) until released or openraft's per-RPC timeout cancels it.
@@ -1187,6 +1206,31 @@ impl RaftNetworkV2<RaftConfig> for PartitionConnection {
         }
     }
 
+    /// Pre-vote (#4156): a member that could not hear the leader for a while (a
+    /// slow append, a cut link) asks first, and a group with a live leader
+    /// refuses, so it does not depose that leader.
+    ///
+    /// A peer that cannot answer counts as granting, so a rolling upgrade elects
+    /// as before. A peer that cannot be REACHED must not: an isolated member
+    /// would grant itself a quorum.
+    async fn pre_vote(
+        &mut self,
+        req: VoteRequest<RaftConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<RaftConfig>, RPCError<RaftConfig>> {
+        let granted = VoteResponse::new(req.vote, None, true);
+        if self.lacks_pre_vote().await {
+            return Ok(granted);
+        }
+        match self.send(RaftRpcRequest::PreVote(req), &option).await {
+            Ok(RaftRpcResponse::PreVote(r)) => Ok(r),
+            Ok(_) => Err(self.mismatch()),
+            // This request may have opened the first link to the peer.
+            Err(_) if self.lacks_pre_vote().await => Ok(granted),
+            Err(e) => Err(self.failed(e)),
+        }
+    }
+
     /// App-side snapshot transfer (#3400): reads the snapshot file in
     /// `snapshot_max_chunk_size` chunks and sends each as a 0.9-wire
     /// `InstallSnapshot` RPC, which the target's [`dispatch`] feeds to
@@ -1514,6 +1558,10 @@ impl RaftTransport for PeerTransport {
                 .member_gate_supports(target as u32, feature)
                 .await
         })
+    }
+
+    fn peer_lacks<'a>(&'a self, target: NodeId, feature: &'static str) -> BoxFuture<'a, bool> {
+        Box::pin(async move { self.peers.peer_lacks(target as u32, feature).await })
     }
 
     fn local_supports(&self, feature: &'static str) -> bool {

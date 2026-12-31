@@ -703,6 +703,10 @@ pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
 /// read index before it lists `deleteHistory` history; a leader that does
 /// not advertise it is never asked, so the follower fails closed (503).
 pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
+/// Raft pre-vote (#4156): this binary answers the `PreVote` Raft RPC. A peer
+/// that does not advertise it cannot decode one, so its answer counts as
+/// granted, and the election goes on as it does without pre-vote.
+pub const FEATURE_RAFT_PRE_VOTE: &str = "raft-pre-vote-v1";
 /// Read-model peer requests (#4603): this binary answers the intra-cluster
 /// `ReadModelPeer` frame: a voter's request for a copy of a complete read
 /// model, and a client read forwarded to a voter that can answer it. A peer
@@ -933,6 +937,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_ELEMENT_LIFECYCLE_INSTANTS,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
+    FEATURE_RAFT_PRE_VOTE,
     FEATURE_READ_MODEL_PEER,
     FEATURE_LAYOUT_GROUP,
     FEATURE_USAGE_METRICS,
