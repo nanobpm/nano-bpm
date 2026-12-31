@@ -6,6 +6,7 @@
 pub(crate) mod announce_count;
 mod apply;
 pub(crate) mod element_index;
+pub(crate) mod ended_elements;
 #[cfg(any(test, kani))]
 mod kani_model;
 #[cfg(kani)]
@@ -16,6 +17,7 @@ pub(crate) mod types;
 pub mod usage;
 
 pub use apply::{apply, apply_reporting};
+pub use ended_elements::{EndedElement, EndedElements, RaftEntryId, ENDED_ELEMENTS_CAP};
 pub use types::*;
 pub use usage::{
     coverage_bound, json_str_len, OversizedUsagePage, UsageBucket, UsageLedger, UsageRecord,

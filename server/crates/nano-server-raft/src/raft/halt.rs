@@ -101,7 +101,15 @@ pub(crate) struct SmHalt {
     /// The test-only install barrier armed on this member, if any.
     #[cfg(any(test, feature = "test-hooks"))]
     install_barrier: Mutex<Option<InstallBarrier>>,
+    /// The test-only barrier the next snapshot build takes, if any.
+    #[cfg(test)]
+    build_publish_barrier: Mutex<Option<BuildPublishBarrier>>,
 }
+
+/// Test-only `(reached, release)` pair that parks a snapshot build once it is
+/// published, before openraft hears that it finished.
+#[cfg(test)]
+pub(super) type BuildPublishBarrier = (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>);
 
 impl SmHalt {
     /// Halts the member: every not-yet-published install refuses to publish.
@@ -142,6 +150,24 @@ impl SmHalt {
             .install_barrier
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(barrier);
+    }
+
+    /// Arms the test-only publish barrier of the next snapshot build.
+    #[cfg(test)]
+    pub(super) fn arm_build_publish_barrier(&self, barrier: BuildPublishBarrier) {
+        *self
+            .build_publish_barrier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(barrier);
+    }
+
+    /// Takes the armed publish barrier, so that only one build parks on it.
+    #[cfg(test)]
+    pub(super) fn take_build_publish_barrier(&self) -> Option<BuildPublishBarrier> {
+        self.build_publish_barrier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// The install-side half of the barrier: called after the received body is

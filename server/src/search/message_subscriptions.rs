@@ -4,6 +4,7 @@
 //! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
 //! read-model query layer edits this file, never `main.rs`.
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_read_model::query::resources::message_subscriptions as layer;
 use nanobpmn_read_model::query::{Op, Predicate, ReadModelError, Value};
 
@@ -476,10 +477,14 @@ impl ServerImpl {
     /// it keeps its pre-migration unbounded reach until remove-loaders-guard
     /// bounds it, so it reads through the same pushed-down path with an
     /// effectively unlimited budget.
+    ///
+    /// `restricted`: the caller may not read every process (#4136), see
+    /// [`Self::open_entries`].
     pub(crate) fn matched_message_subscriptions(
         &self,
         filter: Option<&models::MessageSubscriptionFilter>,
         history: SubscriptionHistory,
+        restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
         let mut pushed = Pushed::open(filter);
         // No search budget applies here, so a filter whose lists cannot be
@@ -489,7 +494,7 @@ impl ServerImpl {
         if pushed.value_count().saturating_add(1) > layer::MAX_CANDIDATE_PARAMS {
             pushed = Pushed::default();
         }
-        self.matched_with(filter, pushed, history, usize::MAX)
+        self.matched_with(filter, pushed, history, usize::MAX, restricted)
     }
 
     /// [`Self::matched_message_subscriptions`] under an explicit per-shard
@@ -501,8 +506,9 @@ impl ServerImpl {
         filter: Option<&models::MessageSubscriptionFilter>,
         history: SubscriptionHistory,
         budget: usize,
+        restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        self.matched_with(filter, Pushed::open(filter), history, budget)
+        self.matched_with(filter, Pushed::open(filter), history, budget, restricted)
     }
 
     fn matched_with(
@@ -511,6 +517,7 @@ impl ServerImpl {
         pushed: Pushed,
         history: SubscriptionHistory,
         budget: usize,
+        restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
         let wants = SourceWants::of(filter, history);
         let pinned = if wants.open {
@@ -518,40 +525,35 @@ impl ServerImpl {
         } else {
             None
         };
-        let subs = match pinned {
-            None => Vec::new(),
-            Some(preds) => {
-                let mut subs = Vec::new();
-                for (_, shard) in self.store.shards() {
-                    subs.extend(
-                        shard
-                            .with_read_conn(|c| layer::open_subscriptions(c, preds.clone(), budget))
-                            .map_err(narrow)?,
-                    );
-                }
-                subs
+        // Every open subscription key, including rows the instance join drops
+        // because their instance is not yet visible: the settled-history
+        // exclusion must cover all open subscriptions, or an instance that
+        // becomes visible mid-read would surface a still-open one as
+        // `CORRELATED`.
+        let mut open_keys = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        if let Some(preds) = pinned {
+            for (_, shard) in self.store.shards() {
+                let open = shard
+                    .with_read_conn(|c| layer::open_subscriptions(c, preds.clone(), budget))
+                    .map_err(narrow)?;
+                open_keys.extend(open.rows.iter().map(|s| s.subscription_key));
+                entries.extend(self.open_entries(&shard, open, restricted)?);
             }
-        };
+        }
         let start_subs = if wants.start {
-            self.start_subscription_rows(&pushed, budget)?
+            self.start_subscription_rows(&pushed, budget, None)?
         } else {
             Vec::new()
         };
 
-        // Every open subscription key, collected BEFORE the instance join drops
-        // rows whose instance is not yet visible: the settled-history exclusion
-        // must cover all open subscriptions, or an instance that becomes
-        // visible mid-read would surface a still-open one as `CORRELATED`.
-        let open_keys: std::collections::HashSet<u64> =
-            subs.iter().map(|s| s.subscription_key).collect();
-        let mut entries = self.open_entries(subs)?;
         if wants.settled {
             let membership = if wants.created {
                 OpenMembership::Read(&open_keys)
             } else {
                 OpenMembership::Lookup
             };
-            let history = self.settled_history(&pushed, membership, budget)?;
+            let history = self.settled_history(&pushed, membership, budget, restricted)?;
             entries.extend(history);
         }
         entries.extend(self.start_entries(start_subs)?);
@@ -568,16 +570,18 @@ impl ServerImpl {
         &self,
         pushed: &Pushed,
         budget: usize,
+        visible: Option<&[String]>,
     ) -> Result<Vec<readstore::MessageStartSubscriptionRow>, NarrowFilter> {
         let mut start = Vec::new();
         for (_, shard) in self.store.shards() {
             start.extend(
                 shard
                     .with_read_conn(|c| {
-                        layer::message_start_subscriptions(
+                        layer::message_start_subscriptions_visible(
                             c,
                             pushed.message_name.as_deref(),
                             budget,
+                            visible,
                         )
                     })
                     .map_err(narrow)?,
@@ -586,8 +590,32 @@ impl ServerImpl {
         Ok(start)
     }
 
-    /// The open (`CREATED`, `PROCESS_EVENT`) entries of `subs`, in `subs`
-    /// order, joined to their owning instance by key.
+    /// The `rows` read on `shard` whose process a `restricted` caller (one
+    /// who may not read every process, #4136) can be judged by: those whose
+    /// instance `shard` itself holds. Any other instance is on a shard that
+    /// commits independently, so its process may be the one it ran before a
+    /// migration the row already reflects: such a row is hidden, open or
+    /// settled (rulings R9316 and R9358). An unrestricted caller sees all.
+    fn attributable<T>(
+        &self,
+        shard: &ReadStore,
+        mut rows: Vec<T>,
+        instance: impl Fn(&T) -> u64,
+        restricted: bool,
+    ) -> Vec<T> {
+        if restricted {
+            rows.retain(|r| {
+                self.store
+                    .shard_for(instance(r))
+                    .is_some_and(|owner| std::ptr::eq(Arc::as_ptr(&owner), shard))
+            });
+        }
+        rows
+    }
+
+    /// The open (`CREATED`, `PROCESS_EVENT`) entries of `open`, read on
+    /// `shard`, in row order, each labelled with the process its instance ran
+    /// in the snapshot its row was read in (#4136 review).
     ///
     /// A subscription whose owning instance is not yet projected (eventual
     /// consistency / shard ordering) is skipped. Emitting a row with an empty
@@ -595,12 +623,43 @@ impl ServerImpl {
     /// Zeebe-parity output; surfacing the subscription only once its instance
     /// join resolves keeps definition attributes and the subscription atomic,
     /// so a partially-populated row can never escape.
+    ///
+    /// A `restricted` caller sees no row whose instance is on another shard
+    /// ([`Self::attributable`]).
     fn open_entries(
         &self,
-        subs: Vec<readstore::MessageSubscriptionRow>,
+        shard: &ReadStore,
+        open: layer::OpenSubscriptions,
+        restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        let instances = instances_by_key(&self.store, subs.iter().map(|s| s.instance_key))?;
-        Ok(subs
+        #[cfg(test)]
+        super::agent_wait::interleave::reach(
+            super::agent_wait::interleave::Point::OpenSubscriptionsRead,
+        );
+        let layer::OpenSubscriptions {
+            rows,
+            mut instances,
+        } = open;
+        let rows = self.attributable(shard, rows, |r| r.instance_key, restricted);
+        // Rows whose instance this shard does not hold. An instance this shard
+        // owns but did not yet project stays absent: re-reading it would pair
+        // the row with a later snapshot.
+        let mut foreign = std::collections::HashSet::new();
+        for (owner, keys) in by_owning_shard(
+            &self.store,
+            rows.iter()
+                .map(|r| r.instance_key)
+                .filter(|k| !instances.contains_key(k))
+                .collect::<std::collections::BTreeSet<u64>>(),
+            |k| *k,
+        ) {
+            if std::ptr::eq(Arc::as_ptr(&owner), shard) {
+                continue;
+            }
+            foreign.extend(keys);
+        }
+        instances.extend(instances_by_key(&self.store, foreign.iter().copied())?);
+        Ok(rows
             .into_iter()
             .filter_map(|sub| {
                 let inst = instances.get(&sub.instance_key)?;
@@ -664,26 +723,34 @@ impl ServerImpl {
     }
 
     /// The correlation rows matching `pushed` on every shard, in shard then
-    /// projection (`rowid`) order, under `budget` per shard.
+    /// projection (`rowid`) order, under `budget` per shard, less the ones
+    /// [`Self::attributable`] hides from a `restricted` caller.
     fn correlation_rows(
         &self,
         pushed: &Pushed,
         with_message_key: bool,
         budget: usize,
         instance_scoped_only: bool,
+        visible: Option<&[String]>,
+        restricted: bool,
     ) -> Result<Vec<readstore::CorrelatedMessageSubscriptionRow>, NarrowFilter> {
         let Some(preds) = pushed.predicates("subscriptionKey", with_message_key) else {
             return Ok(Vec::new());
         };
         let mut rows = Vec::new();
         for (_, shard) in self.store.shards() {
-            rows.extend(
-                shard
-                    .with_read_conn(|c| {
-                        layer::correlations(c, preds.clone(), budget, instance_scoped_only)
-                    })
-                    .map_err(narrow)?,
-            );
+            let read = shard
+                .with_read_conn(|c| {
+                    layer::correlations_visible(
+                        c,
+                        preds.clone(),
+                        budget,
+                        instance_scoped_only,
+                        visible,
+                    )
+                })
+                .map_err(narrow)?;
+            rows.extend(self.attributable(&shard, read, |r| r.instance_key, restricted));
         }
         Ok(rows)
     }
@@ -710,8 +777,9 @@ impl ServerImpl {
         pushed: &Pushed,
         membership: OpenMembership<'_>,
         budget: usize,
+        restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        let rows = self.correlation_rows(pushed, false, budget, true)?;
+        let rows = self.correlation_rows(pushed, false, budget, true, None, restricted)?;
         let looked_up;
         let open_keys = match membership {
             OpenMembership::Read(keys) => keys,
@@ -835,32 +903,64 @@ impl ServerImpl {
     ) -> Result<apis::message_subscription::SearchMessageSubscriptionsResponse, ()> {
         use apis::message_subscription::SearchMessageSubscriptionsResponse as Resp;
 
+        // #4136: the scope is part of the filter, so every read path below
+        // counts and pages only visible rows.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        let mut scoped = body.clone();
+        if !visible.is_all() {
+            let f = scoped
+                .get_or_insert_with(models::MessageSubscriptionSearchQuery::new)
+                .filter
+                .get_or_insert_with(models::MessageSubscriptionFilter::new);
+            crate::read_authz::restrict_string_filter(&mut f.process_definition_id, &visible);
+        }
+        let body = &scoped;
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
         let sort = query::sort_keys(
             body.as_ref().and_then(|q| q.sort.as_ref()),
             |r: &models::MessageSubscriptionSearchQuerySortRequest| (r.field.clone(), r.order),
         );
         let page_request = body.as_ref().and_then(|q| q.page.as_ref());
-        let pushed = Pushed::open(filter);
-        // A sort every source can be walked in (#4142) reads only the page's
-        // candidates; any other sort (a joined attribute, `elementId`,
-        // `lastUpdatedDate`, several keys) keeps the bounded in-memory
-        // reference path. The walk is taken only where it never sorts a whole
-        // source: the index-served `messageSubscriptionKey` order, filtered or not;
-        // a keyed filter does not bound the candidates.
-        let read = match subscription_walk_order(&sort)
-            .filter(|(order, _)| subscription_walk_admitted(*order, &pushed))
-        {
-            Some(walk_order) => self.subscription_page_walked(
-                filter,
-                &pushed,
-                &sort,
-                walk_order,
-                page_request,
-                CANDIDATE_BUDGET,
-            ),
-            None => self.subscription_page_in_memory(filter, &sort, page_request),
-        };
+        // #4136: a scope admitting no process reads no row, so hidden rows
+        // never exhaust the candidate budget.
+        if filter.is_some_and(|f| {
+            crate::read_authz::string_filter_admits_nothing(&f.process_definition_id)
+        }) {
+            let response = page_or_400!(
+                empty_page::<u64, _>(
+                    page_request,
+                    &sort,
+                    "messageSubscriptionKey",
+                    msg_sub_sort_field
+                ),
+                Resp
+            );
+            return Ok(Resp::Status200_TheMessageSubscriptionSearchResult(
+                models::MessageSubscriptionSearchQueryResult::new(response, Vec::new()),
+            ));
+        }
+        let read =
+            match self.subscription_page(filter, &sort, page_request, None, !visible.is_all()) {
+                // Hidden rows may have spent the budget: read again under scan
+                // admission, charging only the rows the caller may read (#4136).
+                Err(CorrPageError::Narrow(NarrowFilter::Budget(_))) if !visible.is_all() => {
+                    let server = self.clone();
+                    let body = scoped.clone();
+                    super::scan_blocking(move || {
+                        server.subscription_page(
+                            body.as_ref().and_then(|q| q.filter.as_ref()),
+                            &sort,
+                            body.as_ref().and_then(|q| q.page.as_ref()),
+                            Some(&visible),
+                            true,
+                        )
+                    })
+                    .await?
+                }
+                read => read,
+            };
         let page = match read {
             Ok(page) => page,
             Err(CorrPageError::Narrow(n)) => return Ok(narrow_response!(n, Resp)),
@@ -957,6 +1057,20 @@ impl ServerImpl {
     ) -> Result<apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse, ()> {
         use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as Resp;
 
+        // #4136: the scope is part of the filter, so every read path below
+        // counts and pages only visible rows.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        let mut scoped = body.clone();
+        if !visible.is_all() {
+            let f = scoped
+                .get_or_insert_with(models::CorrelatedMessageSubscriptionSearchQuery::new)
+                .filter
+                .get_or_insert_with(models::CorrelatedMessageSubscriptionFilter::new);
+            crate::read_authz::restrict_string_filter(&mut f.process_definition_id, &visible);
+        }
+        let body = &scoped;
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
         let sort = query::sort_keys(
             body.as_ref().and_then(|q| q.sort.as_ref()),
@@ -965,29 +1079,29 @@ impl ServerImpl {
             },
         );
         let page_request = body.as_ref().and_then(|q| q.page.as_ref());
-        let pushed = Pushed::correlated(filter);
-        // A sort the history can be walked in (#4126) reads only the page's
-        // candidates; any other sort (a joined attribute, several keys) keeps
-        // the bounded in-memory reference path. The walk is taken only where
-        // it never sorts the whole history: an order an existing index
-        // serves, or any native order under a keyed filter that bounds the
-        // candidates. Every other unfiltered order keeps the bounded path
-        // (and its 400 above the candidate budget).
-        // The walk's cursor seek binds extra parameters: a filter list that
-        // leaves no room for them keeps the reference path, which accepts it.
-        let read = match correlated_walk_order(&sort)
-            .filter(|(order, _)| walk_admitted(*order, &pushed))
-        {
-            Some(walk_order) => self.correlated_page_walked(
-                filter,
-                &pushed,
-                &sort,
-                walk_order,
-                page_request,
-                CANDIDATE_BUDGET,
-            ),
-            None => self.correlated_page_in_memory(filter, &pushed, &sort, page_request),
+        // #4136: a scope admitting no process reads no row.
+        if filter.is_some_and(|f| {
+            crate::read_authz::string_filter_admits_nothing(&f.process_definition_id)
+        }) {
+            let response = page_or_400!(
+                empty_page::<(u64, u64), _>(page_request, &sort, "", corr_sort_field),
+                Resp
+            );
+            return Ok(
+                Resp::Status200_TheCorrelatedMessageSubscriptionsSearchResult(
+                    models::CorrelatedMessageSubscriptionSearchQueryResult::new(
+                        response,
+                        Vec::new(),
+                    ),
+                ),
+            );
+        }
+        // #4136: the visible process ids are pushed into every SQL read.
+        let visible_ids: Option<Vec<String>> = match &visible {
+            ReadScope::All => None,
+            ReadScope::Only(ids) => Some(ids.iter().cloned().collect()),
         };
+        let read = self.correlated_page(filter, &sort, page_request, visible_ids.as_deref());
         let page = match read {
             Ok(page) => page,
             Err(CorrPageError::Narrow(n)) => return Ok(narrow_response!(n, Resp)),
@@ -1202,6 +1316,23 @@ fn sort_corr_entries(entries: &mut [CorrEntry], sort: &[query::SortKey]) {
     query::sort_items(entries, sort, corr_sort_val, corr_key);
 }
 
+/// Sorts the `matched` correlations in the reference order and pages them.
+fn page_correlations(
+    mut matched: Vec<CorrEntry>,
+    sort: &[query::SortKey],
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Result<CorrPage, CorrPageError> {
+    sort_corr_entries(&mut matched, sort);
+    let sorted: Vec<((u64, u64), CorrEntry)> =
+        matched.into_iter().map(|e| (corr_key(&e), e)).collect();
+    let page = query::paginate_pinned(sorted, page, sort, "", corr_sort_field)
+        .map_err(CorrPageError::Cursor)?;
+    Ok(CorrPage {
+        items: page.items,
+        response: page.response,
+    })
+}
+
 /// The history order a correlated search sorted by `sort` can be walked in
 /// (#4126): unsorted (the reference order is then `(messageKey,
 /// subscriptionKey)`, exactly a `messageKey` walk) or one native column.
@@ -1220,13 +1351,16 @@ fn correlated_walk_order(sort: &[query::SortKey]) -> Option<(layer::CorrelationO
 /// `order` (#4126) rather than taking the bounded reference path: only when
 /// the walk never sorts the whole history (an index-served order, or a
 /// keyed filter bounding the candidates) and its cursor seek still fits the
-/// parameter bound.
-fn walk_admitted(order: layer::CorrelationOrder, pushed: &Pushed) -> bool {
+/// parameter bound. A restricted caller's visibility clause (#4136) binds
+/// one more parameter (`restricted`), reserved here so a boundary filter
+/// takes the reference path instead of failing the walk with a 400.
+fn walk_admitted(order: layer::CorrelationOrder, pushed: &Pushed, restricted: bool) -> bool {
     (order.index_served() || pushed.keyed_bound())
         && pushed
             .value_count()
             .saturating_add(order.seek_params())
             .saturating_add(1)
+            .saturating_add(usize::from(restricted))
             <= layer::MAX_CANDIDATE_PARAMS
 }
 
@@ -1262,6 +1396,9 @@ struct CorrWalk<'a> {
     backwards: bool,
     /// Rows read per shard at most (plus one probe row).
     budget: usize,
+    /// A restricted caller's visible process ids (#4136; `None`: every
+    /// row). Applied in SQL, so hidden rows are never read or charged.
+    visible: Option<&'a [String]>,
 }
 
 /// What a walk found on one shard.
@@ -1412,6 +1549,44 @@ impl ServerImpl {
             .collect())
     }
 
+    /// One page of `searchCorrelatedMessageSubscriptions`.
+    ///
+    /// `visible` is a restricted caller's readable process ids (#4136;
+    /// `None`: every process). The restriction is part of every SQL read, so
+    /// hidden rows are never loaded and never count against the candidate or
+    /// group budget: one bounded attempt serves every caller.
+    fn correlated_page(
+        &self,
+        filter: Option<&models::CorrelatedMessageSubscriptionFilter>,
+        sort: &[query::SortKey],
+        page_request: Option<&models::SearchQueryPageRequest>,
+        visible: Option<&[String]>,
+    ) -> Result<CorrPage, CorrPageError> {
+        let pushed = Pushed::correlated(filter);
+        // A sort the history can be walked in (#4126) reads only the page's
+        // candidates; any other sort (a joined attribute, several keys) keeps
+        // the bounded in-memory reference path. The walk is taken only where
+        // it never sorts the whole history: an order an existing index
+        // serves, or any native order under a keyed filter that bounds the
+        // candidates. Every other unfiltered order keeps the bounded path
+        // (and its 400 above the candidate budget).
+        // The walk's cursor seek binds extra parameters: a filter list that
+        // leaves no room for them keeps the reference path, which accepts it.
+        match correlated_walk_order(sort)
+            .filter(|(order, _)| walk_admitted(*order, &pushed, visible.is_some()))
+        {
+            Some(walk_order) => self.correlated_page_walked(
+                filter,
+                &pushed,
+                sort,
+                walk_order,
+                page_request,
+                (CANDIDATE_BUDGET, visible),
+            ),
+            None => self.correlated_page_in_memory(filter, &pushed, sort, page_request, visible),
+        }
+    }
+
     /// The reference path: every candidate under the per-shard budget,
     /// joined, matched, sorted and paged in memory. Serves the sorts no
     /// history walk orders ([`correlated_walk_order`]).
@@ -1421,22 +1596,15 @@ impl ServerImpl {
         pushed: &Pushed,
         sort: &[query::SortKey],
         page: Option<&models::SearchQueryPageRequest>,
+        visible: Option<&[String]>,
     ) -> Result<CorrPage, CorrPageError> {
-        let rows = self.correlation_rows(pushed, true, CANDIDATE_BUDGET, false)?;
-        let mut matched: Vec<CorrEntry> = self
+        let rows = self.correlation_rows(pushed, true, CANDIDATE_BUDGET, false, visible, false)?;
+        let matched: Vec<CorrEntry> = self
             .correlated_entries(rows)?
             .into_iter()
             .filter(|e| corr_matches(filter, e))
             .collect();
-        sort_corr_entries(&mut matched, sort);
-        let sorted: Vec<((u64, u64), CorrEntry)> =
-            matched.into_iter().map(|e| (corr_key(&e), e)).collect();
-        let page = query::paginate_pinned(sorted, page, sort, "", corr_sort_field)
-            .map_err(CorrPageError::Cursor)?;
-        Ok(CorrPage {
-            items: page.items,
-            response: page.response,
-        })
+        page_correlations(matched, sort, page)
     }
 
     /// Walks `shard`'s history in `walk` order strictly after `from`, in
@@ -1470,14 +1638,13 @@ impl ServerImpl {
             let n = chunk.min(reach.saturating_sub(scanned));
             let mut rows = shard
                 .with_read_conn(|c| {
-                    layer::correlations_in_order(
+                    layer::correlations_in_order_visible(
                         c,
                         walk.predicates,
-                        walk.order,
-                        walk.descending,
-                        walk.backwards,
+                        (walk.order, walk.descending, walk.backwards),
                         pos.as_ref(),
                         (n, walk.budget),
+                        walk.visible,
                     )
                 })
                 .map_err(narrow)?;
@@ -1489,10 +1656,11 @@ impl ServerImpl {
             pos = rows.last().map(|r| walk.order.row_pos(r));
             // Count-only chunks skip the definition hydration when the
             // filter cannot observe it (#4151).
-            let entries = if out.kept.len() >= keep && !filter_needs_definition(walk.filter) {
-                self.correlated_entries_unhydrated(rows)?
-            } else {
+            let hydrate = out.kept.len() < keep || filter_needs_definition(walk.filter);
+            let entries = if hydrate {
                 self.correlated_entries(rows)?
+            } else {
+                self.correlated_entries_unhydrated(rows)?
             };
             for e in entries {
                 if !corr_matches(walk.filter, &e) {
@@ -1569,7 +1737,7 @@ impl ServerImpl {
         sort: &[query::SortKey],
         (order, descending): (layer::CorrelationOrder, bool),
         page: Option<&models::SearchQueryPageRequest>,
-        budget: usize,
+        (budget, visible): (usize, Option<&[String]>),
     ) -> Result<CorrPage, CorrPageError> {
         let window = page_window::<(u64, u64)>(page).map_err(CorrPageError::Cursor)?;
         let pinned = match window {
@@ -1607,6 +1775,7 @@ impl ServerImpl {
             .fold(0, usize::saturating_add)
             .saturating_add(order.seek_params())
             .saturating_add(1)
+            .saturating_add(usize::from(visible.is_some()))
             > layer::MAX_CANDIDATE_PARAMS
         {
             let field = predicates
@@ -1625,6 +1794,7 @@ impl ServerImpl {
             descending,
             backwards,
             budget,
+            visible,
         };
         // (from, backwards, keep, whether this walk also counts the total)
         let (from, backwards, keep, counts) = match window {
@@ -1753,6 +1923,44 @@ struct MsgSubPage {
     response: models::SearchQueryPageResponse,
 }
 
+/// The page of a search whose scope admits no process (#4136): no row, after
+/// checking the cursor as the search itself would, over its own key type `K`,
+/// `sort`, `key_field` and `sort_field` ([`query::paginate_pinned`]).
+pub(super) fn empty_page<K: query::CursorKey + Ord, R>(
+    page: Option<&models::SearchQueryPageRequest>,
+    sort: &[query::SortKey],
+    key_field: &str,
+    sort_field: impl Fn(&str) -> query::SortField<R>,
+) -> Result<models::SearchQueryPageResponse, query::InvalidCursor> {
+    let none = Vec::<(K, R)>::new();
+    query::paginate_pinned::<R, R, K>(none, page, sort, key_field, sort_field).map(|p| p.response)
+}
+
+/// Sorts the `matched` subscriptions in the reference order and pages them.
+fn page_subscriptions(
+    mut matched: Vec<MsgSubEntry>,
+    sort: &[query::SortKey],
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Result<MsgSubPage, CorrPageError> {
+    sort_msg_sub_entries(&mut matched, sort);
+    let sorted: Vec<(u64, MsgSubEntry)> = matched
+        .into_iter()
+        .map(|e| (e.subscription_key, e))
+        .collect();
+    let page = query::paginate_pinned(
+        sorted,
+        page,
+        sort,
+        "messageSubscriptionKey",
+        msg_sub_sort_field,
+    )
+    .map_err(CorrPageError::Cursor)?;
+    Ok(MsgSubPage {
+        items: page.items,
+        response: page.response,
+    })
+}
+
 /// A walked `searchMessageSubscriptions` source read from SQL. Start
 /// subscriptions are a small table, read budgeted and merged in memory.
 #[derive(Clone, Copy)]
@@ -1765,8 +1973,8 @@ enum SubSource {
 }
 
 /// Subscription keys per batched latest-correlation read of a settled chunk
-/// (#4142 review), kept under the statement's parameter limit together with
-/// the pushed predicates' own values.
+/// (#4142 review). The read itself fits any accepted filter's values next to
+/// a batch, so a wide filter never shrinks it (#4136 review).
 const SETTLED_KEY_BATCH: usize = 500;
 
 /// One ordered walk over one source of one shard.
@@ -1779,6 +1987,29 @@ struct SubWalk<'a> {
     backwards: bool,
     /// Rows read per source and shard at most (plus one probe row).
     budget: usize,
+    /// As [`CorrWalk::scope`], over entries.
+    scope: Option<&'a ReadScope>,
+    /// See [`ServerImpl::open_entries`].
+    restricted: bool,
+}
+
+/// The entries of one chunk of a restricted walk (#4136) that count against
+/// its budget: those `scope` admits, cut to the `in_budget` left. Returns
+/// them with whether one more existed. Hidden entries never match the filter
+/// (it carries the scope), so dropping them here changes no result.
+fn charge_visible<T>(
+    entries: Vec<T>,
+    scope: &ReadScope,
+    in_budget: usize,
+    process_id: impl Fn(&T) -> &str,
+) -> (Vec<T>, bool) {
+    let mut visible: Vec<T> = entries
+        .into_iter()
+        .filter(|e| scope.admits(process_id(e)))
+        .collect();
+    let over = visible.len() > in_budget;
+    visible.truncate(in_budget);
+    (visible, over)
 }
 
 /// One chunk a [`SubWalk`] read.
@@ -1794,6 +2025,121 @@ struct SubChunk {
 }
 
 impl ServerImpl {
+    /// One page of `searchMessageSubscriptions`.
+    ///
+    /// `scope` is `None` on the first attempt, where every row read counts
+    /// against the candidate budget. A restricted caller's retry passes its
+    /// scope, under scan admission: only rows it may read count, so hidden
+    /// rows never fail the search (#4136). `restricted` is whether the caller
+    /// may not read every process, on either attempt.
+    fn subscription_page(
+        &self,
+        filter: Option<&models::MessageSubscriptionFilter>,
+        sort: &[query::SortKey],
+        page_request: Option<&models::SearchQueryPageRequest>,
+        scope: Option<&ReadScope>,
+        restricted: bool,
+    ) -> Result<MsgSubPage, CorrPageError> {
+        let pushed = Pushed::open(filter);
+        // A sort every source can be walked in (#4142) reads only the page's
+        // candidates; any other sort (a joined attribute, `elementId`,
+        // `lastUpdatedDate`, several keys) keeps the bounded in-memory
+        // reference path. The walk is taken only where it never sorts a whole
+        // source: the index-served `messageSubscriptionKey` order, filtered or not;
+        // a keyed filter does not bound the candidates.
+        match (
+            subscription_walk_order(sort)
+                .filter(|(order, _)| subscription_walk_admitted(*order, &pushed)),
+            scope,
+        ) {
+            (Some(walk_order), _) => self.subscription_page_walked(
+                filter,
+                &pushed,
+                sort,
+                walk_order,
+                page_request,
+                (CANDIDATE_BUDGET, scope, restricted),
+            ),
+            (None, None) => {
+                self.subscription_page_in_memory(filter, sort, page_request, restricted)
+            }
+            (None, Some(scope)) => self.subscription_page_scoped(
+                filter,
+                &pushed,
+                sort,
+                page_request,
+                CANDIDATE_BUDGET,
+                scope,
+            ),
+        }
+    }
+
+    /// The start subscriptions matching `filter`. A restricted caller's
+    /// `scope` is pushed into the read (#4136), so a hidden subscription is
+    /// never loaded and never charged against `budget`.
+    fn start_matches(
+        &self,
+        filter: Option<&models::MessageSubscriptionFilter>,
+        wants: &SourceWants,
+        pushed: &Pushed,
+        budget: usize,
+        scope: Option<&ReadScope>,
+    ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
+        if !wants.start {
+            return Ok(Vec::new());
+        }
+        let visible: Option<Vec<String>> = match scope {
+            None | Some(ReadScope::All) => None,
+            Some(ReadScope::Only(ids)) => Some(ids.iter().cloned().collect()),
+        };
+        let rows = self.start_subscription_rows(pushed, budget, visible.as_deref())?;
+        let mut entries = self.start_entries(rows)?;
+        entries.retain(|e| msg_sub_matches(filter, e));
+        Ok(entries)
+    }
+
+    /// [`Self::subscription_page_in_memory`] for a restricted caller (#4136):
+    /// each source is walked in key order, so only the rows `scope` admits
+    /// are held and counted against `budget` (per source and shard).
+    fn subscription_page_scoped(
+        &self,
+        filter: Option<&models::MessageSubscriptionFilter>,
+        pushed: &Pushed,
+        sort: &[query::SortKey],
+        page: Option<&models::SearchQueryPageRequest>,
+        budget: usize,
+        scope: &ReadScope,
+    ) -> Result<MsgSubPage, CorrPageError> {
+        let wants = SourceWants::of(filter, SubscriptionHistory::Include);
+        let mut matched = self.start_matches(filter, &wants, pushed, budget, Some(scope))?;
+        let mut seen = std::collections::HashSet::new();
+        for (wanted, source, field) in [
+            (wants.open, SubSource::Open, "messageSubscriptionKey"),
+            (wants.settled, SubSource::Settled, "subscriptionKey"),
+        ] {
+            let Some(predicates) = wanted.then(|| pushed.predicates(field, false)).flatten() else {
+                continue;
+            };
+            let walk = SubWalk {
+                filter,
+                source,
+                predicates: &predicates,
+                order: layer::SubscriptionOrder::SubscriptionKey,
+                descending: false,
+                backwards: false,
+                budget,
+                scope: Some(scope),
+                restricted: true,
+            };
+            for (_, shard) in self.store.shards() {
+                let all = (usize::MAX, usize::MAX);
+                let out = self.walk_subscriptions(&shard, &walk, None, all, &mut seen)?;
+                matched.extend(out.kept);
+            }
+        }
+        page_subscriptions(matched, sort, page)
+    }
+
     /// The reference path: every candidate under the per-shard budget,
     /// joined, matched, sorted and paged in memory. Serves the sorts no
     /// walk orders ([`subscription_walk_order`]).
@@ -1802,29 +2148,15 @@ impl ServerImpl {
         filter: Option<&models::MessageSubscriptionFilter>,
         sort: &[query::SortKey],
         page: Option<&models::SearchQueryPageRequest>,
+        restricted: bool,
     ) -> Result<MsgSubPage, CorrPageError> {
-        let mut matched = self.matched_message_subscriptions_within(
+        let matched = self.matched_message_subscriptions_within(
             filter,
             SubscriptionHistory::Include,
             CANDIDATE_BUDGET,
+            restricted,
         )?;
-        sort_msg_sub_entries(&mut matched, sort);
-        let sorted: Vec<(u64, MsgSubEntry)> = matched
-            .into_iter()
-            .map(|e| (e.subscription_key, e))
-            .collect();
-        let page = query::paginate_pinned(
-            sorted,
-            page,
-            sort,
-            "messageSubscriptionKey",
-            msg_sub_sort_field,
-        )
-        .map_err(CorrPageError::Cursor)?;
-        Ok(MsgSubPage {
-            items: page.items,
-            response: page.response,
-        })
+        page_subscriptions(matched, sort, page)
     }
 
     /// Reads one chunk of `walk` on `shard`: at most `n` rows strictly after
@@ -1848,22 +2180,22 @@ impl ServerImpl {
         };
         match walk.source {
             SubSource::Open => {
-                let mut rows = shard
+                let mut open = shard
                     .with_read_conn(|c| {
                         layer::open_subscriptions_in_order(c, walk.predicates, read)
                     })
                     .map_err(narrow)?;
-                let returned = rows.len();
-                rows.truncate(in_budget);
-                let last = rows.last().map(|r| layer::SubscriptionPos {
+                let returned = open.rows.len();
+                open.rows.truncate(in_budget);
+                let last = open.rows.last().map(|r| layer::SubscriptionPos {
                     at: walk.order.open_value(r),
                     subscription_key: r.subscription_key,
                 });
                 Ok(SubChunk {
                     read: returned,
-                    kept_rows: rows.len(),
+                    kept_rows: open.rows.len(),
                     last,
-                    entries: self.open_entries(rows)?,
+                    entries: self.open_entries(shard, open, walk.restricted)?,
                 })
             }
             SubSource::Settled => {
@@ -1887,15 +2219,10 @@ impl ServerImpl {
                 }
                 let open = open_subscription_keys(&self.store, &keys)?;
                 keys.retain(|k| !open.contains(k));
-                // One latest-correlation read per bounded key batch (the
-                // predicates' own parameters share the statement's limit),
-                // then restored to walk order.
-                let bound: usize = walk.predicates.iter().map(|p| p.values.len()).sum();
-                let batch = SETTLED_KEY_BATCH
-                    .min(layer::MAX_CANDIDATE_PARAMS.saturating_sub(bound))
-                    .max(1);
+                // One latest-correlation read per bounded key batch, then
+                // restored to walk order.
                 let mut by_key = std::collections::HashMap::with_capacity(keys.len());
-                for part in keys.chunks(batch) {
+                for part in keys.chunks(SETTLED_KEY_BATCH) {
                     let got = shard
                         .with_read_conn(|c| {
                             layer::latest_settled_correlations(c, walk.predicates, part)
@@ -1908,7 +2235,12 @@ impl ServerImpl {
                     read: returned,
                     kept_rows: rows.len(),
                     last,
-                    entries: self.settled_entries(latest)?,
+                    entries: self.settled_entries(self.attributable(
+                        shard,
+                        latest,
+                        |r| r.instance_key,
+                        walk.restricted,
+                    ))?,
                 })
             }
         }
@@ -1943,12 +2275,27 @@ impl ServerImpl {
         let mut chunk = WALK_CHUNK;
         let reach = walk.budget.saturating_add(1);
         while out.counted < count_upto.max(keep) {
-            let n = chunk.min(reach.saturating_sub(scanned));
             let in_budget = walk.budget.saturating_sub(scanned);
-            let got = self.subscription_chunk(shard, walk, pos.as_ref(), n, in_budget)?;
+            // As in `walk_correlations`: hidden rows are read, not charged.
+            let (n, cut) = match walk.scope {
+                None => (chunk.min(reach.saturating_sub(scanned)), in_budget),
+                Some(_) => (chunk.min(reach.max(WALK_CHUNK)), usize::MAX),
+            };
+            let mut got = self.subscription_chunk(shard, walk, pos.as_ref(), n, cut)?;
             let exhausted = got.read < n;
-            let over = got.read > in_budget;
-            scanned = scanned.saturating_add(got.kept_rows);
+            let over = match walk.scope {
+                None => {
+                    scanned = scanned.saturating_add(got.kept_rows);
+                    got.read > in_budget
+                }
+                Some(scope) => {
+                    let (visible, over) =
+                        charge_visible(got.entries, scope, in_budget, |e| &e.process_definition_id);
+                    scanned = scanned.saturating_add(visible.len());
+                    got.entries = visible;
+                    over
+                }
+            };
             if got.last.is_some() {
                 pos = got.last;
             }
@@ -1993,7 +2340,7 @@ impl ServerImpl {
     fn subscription_cursor_entry(
         &self,
         filter: Option<&models::MessageSubscriptionFilter>,
-        (wants_open, settled): (bool, Option<&[Predicate]>),
+        (wants_open, settled, restricted): (bool, Option<&[Predicate]>, bool),
         starts: &[MsgSubEntry],
         key: u64,
         field: &'static str,
@@ -2003,16 +2350,16 @@ impl ServerImpl {
             return Ok(e.clone());
         }
         for (_, shard) in self.store.shards() {
-            let row = shard
+            let open = shard
                 .with_read_conn(|c| layer::open_subscription_by_key(c, key))
                 .map_err(narrow)?;
-            if let Some(row) = row {
+            if !open.rows.is_empty() {
                 // Still open: never a settled row.
                 if !wants_open {
                     return Err(invalid());
                 }
                 return self
-                    .open_entries(vec![row])?
+                    .open_entries(&shard, open, restricted)?
                     .into_iter()
                     .find(|e| msg_sub_matches(filter, e))
                     .ok_or_else(invalid);
@@ -2027,7 +2374,12 @@ impl ServerImpl {
                 .map_err(narrow)?;
             if let Some(row) = row {
                 return self
-                    .settled_entries(vec![row])?
+                    .settled_entries(self.attributable(
+                        &shard,
+                        vec![row],
+                        |r| r.instance_key,
+                        restricted,
+                    ))?
                     .into_iter()
                     .find(|e| msg_sub_matches(filter, e))
                     .ok_or_else(invalid);
@@ -2053,7 +2405,7 @@ impl ServerImpl {
         sort: &[query::SortKey],
         (order, descending): (layer::SubscriptionOrder, bool),
         page: Option<&models::SearchQueryPageRequest>,
-        budget: usize,
+        (budget, scope, restricted): (usize, Option<&ReadScope>, bool),
     ) -> Result<MsgSubPage, CorrPageError> {
         let window = page_window::<u64>(page).map_err(CorrPageError::Cursor)?;
         let wants = SourceWants::of(filter, SubscriptionHistory::Include);
@@ -2065,18 +2417,11 @@ impl ServerImpl {
             .settled
             .then(|| pushed.predicates("subscriptionKey", false))
             .flatten();
-        let starts: Vec<MsgSubEntry> = if wants.start {
-            self.start_entries(self.start_subscription_rows(pushed, budget)?)?
-                .into_iter()
-                .filter(|e| msg_sub_matches(filter, e))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let starts = self.start_matches(filter, &wants, pushed, budget, scope)?;
         let cursor_entry = |key: u64, field: &'static str| {
             self.subscription_cursor_entry(
                 filter,
-                (wants.open, settled_preds.as_deref()),
+                (wants.open, settled_preds.as_deref(), restricted),
                 &starts,
                 key,
                 field,
@@ -2151,6 +2496,8 @@ impl ServerImpl {
                         descending,
                         backwards,
                         budget,
+                        scope,
+                        restricted,
                     },
                     from.clone(),
                     (keep, count_upto),
@@ -2177,6 +2524,8 @@ impl ServerImpl {
                             descending,
                             backwards: false,
                             budget,
+                            scope,
+                            restricted,
                         },
                         None,
                         (0, budget.saturating_add(1)),
@@ -2311,6 +2660,23 @@ mod tests {
         }
     }
 
+    /// #4136 review: a restricted caller's visibility clause binds one more
+    /// parameter, so at the boundary the walk is not admitted for it and the
+    /// search takes the reference path instead of a 400 (the unrestricted
+    /// walk at the same filter still fits).
+    #[test]
+    fn restricted_walk_admission_reserves_the_visibility_parameter() {
+        let order = layer::CorrelationOrder::MessageKey;
+        let n = layer::MAX_CANDIDATE_PARAMS - order.seek_params() - 1;
+        let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
+        let pushed = Pushed::correlated(Some(
+            &serde_json::from_value(serde_json::json!({"messageName": {"$in": names}})).unwrap(),
+        ));
+        assert_eq!(pushed.value_count(), n);
+        assert!(walk_admitted(order, &pushed, false));
+        assert!(!walk_admitted(order, &pushed, true));
+    }
+
     /// #4126: the paged keyed read (history walked in order from the cursor,
     /// residual filter checked per chunk) returns exactly the reference
     /// in-memory page, cursors and total for every walkable sort, filters
@@ -2342,10 +2708,10 @@ mod tests {
         ] {
             let order = layer::CorrelationOrder::from_field(field).unwrap();
             let served = matches!(field, "messageKey" | "processInstanceKey");
-            assert_eq!(walk_admitted(order, &unfiltered), served, "{field}");
-            assert_eq!(walk_admitted(order, &by_name), served, "{field}");
-            assert!(walk_admitted(order, &by_instance), "{field}");
-            assert!(walk_admitted(order, &by_message), "{field}");
+            assert_eq!(walk_admitted(order, &unfiltered, false), served, "{field}");
+            assert_eq!(walk_admitted(order, &by_name, false), served, "{field}");
+            assert!(walk_admitted(order, &by_instance, false), "{field}");
+            assert!(walk_admitted(order, &by_message, false), "{field}");
         }
         assert_eq!(
             correlated_walk_order(&[]),
@@ -2361,9 +2727,14 @@ mod tests {
     fn unhydrated_count_join_matches_the_hydrated_join() {
         let server = ServerImpl::default();
         seed_correlations(&server);
-        let Ok(rows) =
-            server.correlation_rows(&Pushed::correlated(None), true, CANDIDATE_BUDGET, false)
-        else {
+        let Ok(rows) = server.correlation_rows(
+            &Pushed::correlated(None),
+            true,
+            CANDIDATE_BUDGET,
+            false,
+            None,
+            false,
+        ) else {
             panic!("rows");
         };
         let Ok(full) = server.correlated_entries(rows.clone()) else {
@@ -2410,7 +2781,7 @@ mod tests {
         seed_correlations(&server);
         // 90 rows, 12 of them owned by the unprojected instance 106.
         let all = server
-            .correlated_page_in_memory(None, &Pushed::correlated(None), &[], None)
+            .correlated_page_in_memory(None, &Pushed::correlated(None), &[], None, None)
             .ok()
             .expect("reference page");
         assert_eq!(all.response.total_items, 78);
@@ -2463,7 +2834,7 @@ mod tests {
                                 &sort,
                                 (order, desc),
                                 page.as_ref(),
-                                CANDIDATE_BUDGET,
+                                (CANDIDATE_BUDGET, None),
                             )
                             .ok()
                             .expect("walked page");
@@ -2473,6 +2844,7 @@ mod tests {
                                 &pushed,
                                 &sort,
                                 page.as_ref(),
+                                None,
                             )
                             .ok()
                             .expect("reference page");
@@ -2544,9 +2916,9 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                CANDIDATE_BUDGET,
+                (CANDIDATE_BUDGET, None),
             );
-            let reference = server.correlated_page_in_memory(None, &pushed, &[], Some(&p));
+            let reference = server.correlated_page_in_memory(None, &pushed, &[], Some(&p), None);
             assert!(matches!(walked, Err(CorrPageError::Cursor(_))));
             assert!(matches!(reference, Err(CorrPageError::Cursor(_))));
         }
@@ -2574,7 +2946,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                budget,
+                (budget, None),
             )
         };
         let exact = page(None, &pushed, 90).ok().expect("exact budget");
@@ -2586,7 +2958,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "processDefinitionId": "proc1" })).unwrap();
         let narrowed = Pushed::correlated(Some(&one));
         let reference = server
-            .correlated_page_in_memory(Some(&one), &narrowed, &[], None)
+            .correlated_page_in_memory(Some(&one), &narrowed, &[], None, None)
             .ok()
             .expect("reference");
         let walked = page(Some(&one), &narrowed, 90).ok().expect("exact budget");
@@ -2608,7 +2980,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                89,
+                (89, None),
             )
             .ok()
             .expect("bounded");
@@ -2693,12 +3065,18 @@ mod tests {
                             &sort,
                             (order, desc),
                             Some(&page),
-                            CANDIDATE_BUDGET,
+                            (CANDIDATE_BUDGET, None),
                         )
                         .ok()
                         .expect("walked page");
                     let reference = server
-                        .correlated_page_in_memory(filter.as_ref(), &pushed, &sort, Some(&page))
+                        .correlated_page_in_memory(
+                            filter.as_ref(),
+                            &pushed,
+                            &sort,
+                            Some(&page),
+                            None,
+                        )
                         .ok()
                         .expect("reference page");
                     assert_eq!(
@@ -2760,7 +3138,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                400,
+                (400, None),
             )
         };
         let in_budget = (0..400).filter(|i| i % 37 == 0).count();
@@ -2908,6 +3286,8 @@ mod tests {
                         descending: false,
                         backwards: false,
                         budget: CANDIDATE_BUDGET,
+                        scope: None,
+                        restricted: false,
                     },
                     None,
                     (usize::MAX, usize::MAX),
@@ -3015,11 +3395,18 @@ mod tests {
             .collect();
         let both = |page: Option<models::SearchQueryPageRequest>| {
             let walked = server
-                .subscription_page_walked(filter, &pushed, sort, order, page.as_ref(), budget)
+                .subscription_page_walked(
+                    filter,
+                    &pushed,
+                    sort,
+                    order,
+                    page.as_ref(),
+                    (budget, None, false),
+                )
                 .ok()
                 .expect("walked page");
             let reference = server
-                .subscription_page_in_memory(filter, sort, page.as_ref())
+                .subscription_page_in_memory(filter, sort, page.as_ref(), false)
                 .ok()
                 .expect("reference page");
             assert_eq!(
@@ -3072,7 +3459,7 @@ mod tests {
         let server = ServerImpl::default();
         seed_subscriptions(&server, 40, 90);
         let all = server
-            .subscription_page_in_memory(None, &[], None)
+            .subscription_page_in_memory(None, &[], None, false)
             .ok()
             .expect("reference page");
         let states: std::collections::BTreeSet<String> = all
@@ -3175,7 +3562,7 @@ mod tests {
                 &[],
                 (layer::SubscriptionOrder::SubscriptionKey, false),
                 Some(&p),
-                300,
+                (300, None, false),
             )
         };
         let bounded = page(3).ok().expect("page satisfied within the budget");
@@ -3211,9 +3598,9 @@ mod tests {
                     &[],
                     (layer::SubscriptionOrder::SubscriptionKey, false),
                     Some(&p),
-                    CANDIDATE_BUDGET,
+                    (CANDIDATE_BUDGET, None, false),
                 );
-                let reference = server.subscription_page_in_memory(filter, &[], Some(&p));
+                let reference = server.subscription_page_in_memory(filter, &[], Some(&p), false);
                 assert!(matches!(walked, Err(CorrPageError::Cursor(_))));
                 assert!(matches!(reference, Err(CorrPageError::Cursor(_))));
             }

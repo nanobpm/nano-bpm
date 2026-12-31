@@ -4540,10 +4540,14 @@ async fn fail_generation_5_at_p2(observer: &ServerImpl, root: &std::path::Path) 
         .fail_observer_promotion_at
         .lock()
         .expect("probe lock") = Some(2);
-    assert!(matches!(
-        observer.promote_observer(5).await.err(),
-        Some(crate::ObserverPromotionError::Failed { partition: 2, .. })
-    ));
+    let result = observer.promote_observer(5).await;
+    assert!(
+        matches!(
+            result,
+            Err(crate::ObserverPromotionError::Failed { partition: 2, .. })
+        ),
+        "generation 5 must fail at p2, where the failure is injected: {result:?}"
+    );
     *observer
         .rebuild_depth_probe
         .fail_observer_promotion_at
@@ -4628,6 +4632,66 @@ async fn assert_restart_resumes(
             part.raft.shutdown().await.ok();
         }
     }
+}
+
+/// #5061: an observer promotion is one operator command that nothing retries,
+/// so a member whose election is slow (a starved host, a slow disk) must be
+/// waited for. It used to share the short wait of the leader-durable recovery
+/// tick, which does retry, and rolled the whole promotion back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_election_does_not_fail_an_observer_promotion() {
+    let (nodes, _root) = observer_ready_to_promote().await;
+    let observer = &nodes[OBSERVER as usize];
+    let stall = std::time::Duration::from_millis(crate::LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS)
+        + std::time::Duration::from_secs(1);
+    *observer
+        .rebuild_depth_probe
+        .stall_election
+        .lock()
+        .expect("probe lock") = Some((0, stall));
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("a slow election only delays the promotion");
+    let waited = *observer
+        .rebuild_depth_probe
+        .stalled_election_wait
+        .lock()
+        .expect("probe lock");
+    assert!(
+        waited.is_some_and(|(p, waited)| p == 0 && waited >= stall),
+        "p0's leadership wait took the stall of {stall:?}: {waited:?}"
+    );
+    assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
+}
+
+/// #5061: the same for the seed snapshot every partition needs before the
+/// promotion is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_seed_snapshot_does_not_fail_an_observer_promotion() {
+    let (nodes, _root) = observer_ready_to_promote().await;
+    let observer = &nodes[OBSERVER as usize];
+    let stall = std::time::Duration::from_millis(crate::LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS)
+        + std::time::Duration::from_secs(1);
+    *observer
+        .rebuild_depth_probe
+        .stall_seed_snapshot
+        .lock()
+        .expect("probe lock") = Some((0, stall));
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("a slow snapshot only delays the promotion");
+    let waited = *observer
+        .rebuild_depth_probe
+        .stalled_seed_snapshot_wait
+        .lock()
+        .expect("probe lock");
+    assert!(
+        waited.is_some_and(|(p, waited)| p == 0 && waited >= stall),
+        "p0's snapshot wait took the stall of {stall:?}: {waited:?}"
+    );
+    assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
 }
 
 /// #4231: a first promotion that fails part-way at a HIGH generation, then a
@@ -7762,18 +7826,23 @@ async fn promoted_observer_never_answers_a_peer_from_a_stale_projection() {
     part.propose_result(Command::cancel_instance(ended), now_millis())
         .await
         .expect("the cancel commits");
-    let mut evicted = false;
-    for _ in 0..500 {
-        evicted = part
-            .sm_engine()
-            .with(move |j| matches!(j.instance_any(ended), Ok(None)))
-            .await;
-        if evicted {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(evicted, "the promoted engine evicts the ended instance");
+    assert!(
+        eventually(|| row(ended) == Some(ProcessInstanceState::Terminated)).await,
+        "the exporter projects the end"
+    );
+    // The promoted engine keeps its shell while it keeps its ended elements
+    // (#4957), so evict it as a member that rebuilds nothing would.
+    let evicted = part
+        .sm_engine()
+        .with(move |j| {
+            let wired = j.exporter_sender().expect("an exporter is wired");
+            j.clear_exporter();
+            j.evict_instances(&[ended]);
+            j.set_exporter(wired.0, wired.1);
+            matches!(j.instance_any(ended), Ok(None))
+        })
+        .await;
+    assert!(evicted, "the engine no longer holds the ended instance");
     assert_eq!(read(ended).await, (200, Some("TERMINATED".to_string())));
     assert!(
         observer

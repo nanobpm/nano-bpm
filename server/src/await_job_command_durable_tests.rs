@@ -223,11 +223,12 @@ async fn settled_job_proposal_yields_a_droppable_receipt_after_its_effects() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::clone(&ran);
-    let effects: super::JobEffects = Box::new(move |_| {
+    let effects: super::JobEffects = Box::new(move |_, _| {
         seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     });
     let task = tokio::spawn(super::settle_job_proposal(
         Ok((Arc::new(Vec::new()), Commit::from_ack(rx))),
+        None,
         Some(effects),
     ));
     tokio::task::yield_now().await;
@@ -244,9 +245,10 @@ async fn settled_job_proposal_yields_a_droppable_receipt_after_its_effects() {
 async fn unacknowledged_job_proposal_is_a_503_without_effects() {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     drop(tx);
-    let effects: super::JobEffects = Box::new(|_| panic!("effects must not run"));
+    let effects: super::JobEffects = Box::new(|_, _| panic!("effects must not run"));
     let out = super::settle_job_proposal(
         Ok((Arc::new(Vec::new()), Commit::from_ack(rx))),
+        None,
         Some(effects),
     )
     .await;
