@@ -1613,19 +1613,41 @@ impl ServerImpl {
     /// tick offers it again. `Ok(false)` when that activation no longer holds
     /// the job; a later activation is never touched, whether or not either of
     /// them has a lease token. `deadline` is the end of its lock as the gateway
-    /// knows it.
+    /// knows it. 503 when no leader confirmed the release: it may be repeated.
     pub(crate) async fn release_job_activation(
         &self,
         job_key: Key,
         activation: ActivationIdentity,
         deadline: u64,
     ) -> Result<bool, (u16, String)> {
-        use nano_falcon_protocol::cluster_join::FEATURE_JOB_ACTIVATION_RELEASE;
         let Some(node) = self.route_by_leader(job_key) else {
             return self
                 .release_job_activation_local(job_key, activation, deadline)
                 .await;
         };
+        let p = nanobpmn_engine_core::partition_of(job_key);
+        // A node without a member of the group does not see who leads it, only
+        // who owned it at first. It asks the other members too (#4970).
+        let order = if self.raft_replicated() && self.raft.get(p).is_none() {
+            deploy_leader_probe::probe_order(node, &self.engine.topology().members_of(p))
+        } else {
+            vec![node]
+        };
+        deploy_leader_probe::probe_forward(&order, |node| {
+            self.forward_job_activation_release(node, job_key, activation.clone(), deadline)
+        })
+        .await
+    }
+
+    /// One attempt of [`Self::release_job_activation`] on the peer `node`.
+    async fn forward_job_activation_release(
+        &self,
+        node: u32,
+        job_key: Key,
+        activation: ActivationIdentity,
+        deadline: u64,
+    ) -> Result<bool, (u16, String)> {
+        use nano_falcon_protocol::cluster_join::FEATURE_JOB_ACTIVATION_RELEASE;
         let link = self.peer_link(node).await?;
         if !link.supports(FEATURE_JOB_ACTIVATION_RELEASE) {
             return Err((
@@ -1653,6 +1675,10 @@ impl ServerImpl {
     /// the comparison to the apply, so this node cannot activate the job in
     /// between; the proposal is refused outside the leadership term of the
     /// comparison, so no other leader can have done so either.
+    ///
+    /// With lease digests a soft lock can outlive this leader: a successor recovers
+    /// it. So the release only counts once a quorum confirmed that this node still
+    /// leads (#4970); a deposed leader answers 503 and the gateway asks again.
     pub(crate) async fn release_job_activation_local(
         &self,
         job_key: Key,
@@ -1691,12 +1717,12 @@ impl ServerImpl {
         if part.raft.metrics().borrow().current_leader != Some(node_id) {
             return Err(not_led());
         }
-        match self
+        let ended_here = self
             .end_soft_hold(&handle, p, job_key, &activation, deadline)
             .await
-        {
-            ActivationHold::Soft => return Ok(true),
-            ActivationHold::Gone | ActivationHold::Durable => {}
+            == ActivationHold::Soft;
+        if ended_here && !self.lease_digest {
+            return Ok(true);
         }
         // A new leader may not have applied its predecessor's last entries. One of
         // them may be this very activation, or a later one: only the state after
@@ -1714,7 +1740,7 @@ impl ServerImpl {
             .end_soft_hold(&handle, p, job_key, &activation, deadline)
             .await
         {
-            ActivationHold::Gone => return Ok(false),
+            ActivationHold::Gone => return Ok(ended_here),
             ActivationHold::Soft => return Ok(true),
             ActivationHold::Durable => {}
         }

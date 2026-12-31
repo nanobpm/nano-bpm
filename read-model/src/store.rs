@@ -71,7 +71,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 62;
+pub(crate) const SCHEMA_VERSION: i64 = 62;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -1561,6 +1561,8 @@ fn drop_all_user_tables(conn: &Connection) -> rusqlite::Result<()> {
 /// Creates the full [`SCHEMA`] on an empty database and stamps the current
 /// version/fingerprint with `exported_position = 0`.
 fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
+    #[cfg(all(test, feature = "native"))]
+    in_memory_open_tests::SCHEMA_BUILDS.with(|n| n.set(n.get() + 1));
     conn.execute_batch(SCHEMA)?;
     // ADR 0073 / #3933: the search families' declared indexes live outside
     // SCHEMA, so every fresh schema (first open, reset, reseed, incompatible
@@ -1595,6 +1597,12 @@ fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
         params![INSTANCE_HISTORY_DELETION_COVERAGE_KEY],
     )?;
     Ok(())
+}
+
+/// Brings an empty database to the state of a new store that was just opened.
+fn create_empty_store(conn: &Connection) -> rusqlite::Result<()> {
+    create_fresh_schema(conn)?;
+    audit::adopt_journaled_at_open(conn)
 }
 
 // --- durable terminal-audit archive (issue #831) ---
@@ -9379,9 +9387,11 @@ impl ReadStore {
         with_archive: bool,
         split: Option<history::split::Split>,
     ) -> rusqlite::Result<Self> {
-        let conn = backend::open_connection(path)?;
+        let mut conn = backend::open_connection(path)?;
         if path.is_some() {
             backend::size_projection_cache(&conn)?;
+        } else {
+            backend::init_in_memory(&mut conn, create_empty_store)?;
         }
         let search_file = search_file_for(path, conn.path());
         #[cfg(feature = "native")]
@@ -9432,18 +9442,17 @@ impl ReadStore {
             wal_file,
             delete_on_drop: DeleteOnDrop::default(),
         };
-        store.ensure_schema()?;
-        // A persistent store whose schema already matched is opened without any
-        // write so far, so a read-only file (or directory) would not surface
-        // until the first exporter batch — where it logs "attempt to write a
-        // readonly database" every time and silently never advances the read
-        // model. Probe writability now so that case fails fast at startup.
+        // An in-memory store is new, so it is complete already.
         if path.is_some() {
+            store.ensure_schema()?;
+            // A persistent store whose schema already matched is opened without any
+            // write so far, so a read-only file (or directory) would not surface
+            // until the first exporter batch — where it logs "attempt to write a
+            // readonly database" every time and silently never advances the read
+            // model. Probe writability now so that case fails fast at startup.
             store.check_writable()?;
-        }
-        // ADR 0073: each search family's declared indexes, applied idempotently
-        // (outside SCHEMA and the migration list, so families never edit them).
-        {
+            // ADR 0073: each search family's declared indexes, applied idempotently
+            // (outside SCHEMA and the migration list, so families never edit them).
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             crate::query::resources::apply_indexes(&conn)?;
             audit::adopt_journaled_at_open(&conn)?;
@@ -53423,5 +53432,105 @@ mod terminal_capture_tests {
         });
         assert!(hooked > 0);
         assert_eq!(evicted.count, 1);
+    }
+}
+
+/// An in-memory store opens as a copy of one empty store (#5102): a node opens
+/// one per promoted partition while it boots.
+#[cfg(all(test, feature = "native"))]
+mod in_memory_open_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use std::cell::Cell;
+
+    use rusqlite::Connection;
+
+    use super::{ReadStore, list_user_tables};
+
+    thread_local! {
+        /// How often this thread built the schema statement by statement.
+        pub(super) static SCHEMA_BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Everything a database holds: its schema, in creation order, and every
+    /// row of every table.
+    fn contents(conn: &Connection) -> Vec<String> {
+        let dump = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let columns = stmt.column_count();
+            stmt.query_map([], |r| {
+                (0..columns)
+                    .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .map(|row| format!("{sql}: {:?}", row.unwrap()))
+            .collect()
+        };
+        let mut all = dump("SELECT type, name, tbl_name, sql FROM main.sqlite_master");
+        for table in list_user_tables(conn).unwrap() {
+            all.extend(dump(&format!("SELECT * FROM main.\"{table}\"")));
+        }
+        all
+    }
+
+    #[test]
+    fn opening_an_in_memory_store_does_not_build_the_schema_again() {
+        let _first = ReadStore::open(None).expect("open");
+        let before = SCHEMA_BUILDS.with(Cell::get);
+        for _ in 0..3 {
+            ReadStore::open(None).expect("open");
+        }
+        assert_eq!(
+            SCHEMA_BUILDS.with(Cell::get) - before,
+            0,
+            "each open built the whole schema and every search index again"
+        );
+    }
+
+    #[test]
+    fn an_in_memory_store_holds_what_a_new_file_store_holds() {
+        let dir = tempfile_dir();
+        let file = ReadStore::open_inner(Some(&dir.join("read-model.sqlite")), false, None)
+            .expect("file store");
+        let memory = ReadStore::open(None).expect("in-memory store");
+        let expected = contents(&file.conn.lock().unwrap());
+        let actual = contents(&memory.conn.lock().unwrap());
+        drop(file);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(expected.len() > 100, "the dump reads the schema");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn in_memory_stores_do_not_share_their_contents() {
+        let count = |store: &ReadStore| -> i64 {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM meta WHERE k = 'only-here'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let written = ReadStore::open(None).expect("open");
+        let earlier = ReadStore::open(None).expect("open");
+        written
+            .conn
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO meta (k, v) VALUES ('only-here', 1)", [])
+            .unwrap();
+        let later = ReadStore::open(None).expect("open");
+        assert_eq!((count(&written), count(&earlier), count(&later)), (1, 0, 0));
+    }
+
+    fn tempfile_dir() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nano-in-memory-open-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

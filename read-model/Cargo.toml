@@ -74,7 +74,8 @@ default = ["native"]
 # current backend. This is the ONLY path the `server` crate consumes. `rusqlite`
 # itself is a non-optional dep (above); this feature only turns on `bundled`.
 # `functions` backs the row hash the history tracker's triggers call (#4542).
-native = ["rusqlite/bundled", "rusqlite/functions"]
+# `backup` copies the empty in-memory store (#5102).
+native = ["rusqlite/bundled", "rusqlite/functions", "rusqlite/backup"]
 # In-memory SQLite for wasm32 via `sqlite-wasm-rs` (MemoryVFS). Declared here as a
 # fixed contract; the backend body is a compiling stub (`src/backend/wasm.rs`) a
 # sibling task fills in. `rusqlite` stays the shared query surface (no `bundled`;

@@ -53,33 +53,53 @@ fn lease() -> Duration {
 
 /// A read model's history schema, as the two nodes exchange it.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Schema {
+pub(super) struct Schema {
     version: i64,
     /// The hashing rules of the release that sends this (#4418).
     digest_rules: u32,
+    /// The newest schema version the sender's release knows (#5137). A peer
+    /// that predates the field is a release whose plan knows version 60.
+    #[serde(default = "unsent_release_version")]
+    release_version: i64,
     tables: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+/// [`Schema::release_version`] of a peer that does not send it: every
+/// release before the field leaves out only the version-0 node-local columns.
+/// A fixed value, not this build's constant.
+fn unsent_release_version() -> i64 {
+    60
+}
+
+impl From<SchemaInfo> for Schema {
+    fn from(info: SchemaInfo) -> Self {
+        let SchemaInfo {
+            version,
+            digest_rules,
+            release_version,
+            tables,
+        } = info;
+        Self {
+            version,
+            digest_rules,
+            release_version,
+            tables,
+        }
+    }
 }
 
 impl Schema {
     fn of(store: &ReadStore) -> Result<Self, String> {
         let path = store.path().ok_or("the read model is in memory")?;
         let conn = open_for_digest(path).map_err(|e| e.to_string())?;
-        let SchemaInfo {
-            version,
-            digest_rules,
-            tables,
-        } = schema_info(&conn).map_err(|e| e.to_string())?;
-        Ok(Self {
-            version,
-            digest_rules,
-            tables,
-        })
+        Ok(schema_info(&conn).map_err(|e| e.to_string())?.into())
     }
 
     fn info(self) -> SchemaInfo {
         SchemaInfo {
             version: self.version,
             digest_rules: self.digest_rules,
+            release_version: self.release_version,
             tables: self.tables,
         }
     }
@@ -656,6 +676,17 @@ pub(super) mod late_end {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5137: a peer that predates `release_version` runs a release whose
+    /// node-local list stops at version 60, whatever version its file stores.
+    #[test]
+    fn a_peer_without_a_release_version_gets_the_v60_rules() {
+        let schema: Schema =
+            serde_json::from_str(r#"{"version":61,"digest_rules":1,"tables":{}}"#).unwrap();
+        assert_eq!(schema.version, 61);
+        assert_eq!(schema.release_version, 60);
+        assert_eq!(schema.info().release_version, 60);
+    }
 
     /// The look at the lease and the end are one step under one lock: a
     /// renewed comparison stays, and only a lapsed one ends.

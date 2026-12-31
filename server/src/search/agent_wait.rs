@@ -1942,14 +1942,36 @@ mod agent_layer_tests {
         out
     }
 
-    fn sorts() -> Vec<serde_json::Value> {
-        let mut out = vec![json!(null)];
-        for f in ["agentInstanceKey", "creationDate", "lastUpdatedDate"] {
-            for o in ["ASC", "DESC"] {
-                out.push(json!([{"field": f, "order": o}]));
+    /// Declares every sort once: each entry is a value of [`sorts`] and its own
+    /// page-walk test, so the walk is spread over processes (#5144) and no sort
+    /// can be listed without being walked.
+    macro_rules! walked_sorts {
+        ($($name:ident: $sort:expr,)+) => {
+            fn sorts() -> Vec<serde_json::Value> {
+                vec![$($sort),+]
             }
-        }
-        out
+
+            mod layer_matches_the_in_memory_pipeline {
+                use super::*;
+
+                $(
+                    #[test]
+                    fn $name() {
+                        assert_walks_match(&$sort);
+                    }
+                )+
+            }
+        };
+    }
+
+    walked_sorts! {
+        unsorted: json!(null),
+        by_key_asc: json!([{"field": "agentInstanceKey", "order": "ASC"}]),
+        by_key_desc: json!([{"field": "agentInstanceKey", "order": "DESC"}]),
+        by_creation_date_asc: json!([{"field": "creationDate", "order": "ASC"}]),
+        by_creation_date_desc: json!([{"field": "creationDate", "order": "DESC"}]),
+        by_last_updated_date_asc: json!([{"field": "lastUpdatedDate", "order": "ASC"}]),
+        by_last_updated_date_desc: json!([{"field": "lastUpdatedDate", "order": "DESC"}]),
     }
 
     fn query(
@@ -1970,33 +1992,50 @@ mod agent_layer_tests {
 
     type Outcome = (i64, Option<String>, Option<String>, Vec<u64>);
 
-    fn outcome(page: nanobpmn_search::agent::AgentInstanceSearchPage) -> Outcome {
+    fn outcome(response: models::SearchQueryPageResponse, keys: Vec<u64>) -> Outcome {
         let cursor = |c: types::Nullable<String>| match c {
             types::Nullable::Present(s) => Some(s),
             types::Nullable::Null => None,
         };
         (
-            page.response.total_items,
-            cursor(page.response.start_cursor),
-            cursor(page.response.end_cursor),
-            page.rows.iter().map(|r| r.agent_instance_key).collect(),
+            response.total_items,
+            cursor(response.start_cursor),
+            cursor(response.end_cursor),
+            keys,
         )
     }
 
-    fn reference(store: &ReadModel, q: &models::AgentInstanceSearchQuery) -> Outcome {
-        let page = store
-            .with_agent_search_snapshot(|snap| {
-                Ok(nanobpmn_search::agent::search_agent_instance_page(
-                    Some(q),
-                    |p| snap.summaries(p),
-                    |k| snap.by_keys(k),
-                ))
-            })
-            .expect("snapshot");
-        match page {
-            Ok(page) => outcome(page),
+    /// The in-memory pipeline's candidate rows for `q`. They depend only on
+    /// its filter, not on the sort or the page, and the store never changes, so
+    /// a walk reads them once instead of once per page (#5144).
+    fn candidates(
+        store: &ReadModel,
+        q: &models::AgentInstanceSearchQuery,
+    ) -> Vec<crate::readstore::AgentInstanceRow> {
+        let pushdown = q
+            .filter
+            .as_ref()
+            .map(nanobpmn_search::pushdown::agent_instance_pushdown)
+            .unwrap_or_default();
+        store
+            .with_agent_search_snapshot(|snap| snap.summaries(&pushdown))
+            .expect("candidates")
+    }
+
+    /// The in-memory pipeline's page of `q` over its [`candidates`].
+    fn reference(
+        candidates: &[crate::readstore::AgentInstanceRow],
+        q: &models::AgentInstanceSearchQuery,
+    ) -> Outcome {
+        match nanobpmn_search::agent::agent_instance_page(Some(q), candidates) {
+            Ok((response, keys)) => outcome(response, keys),
             Err(_) => panic!("reference page failed for {q:?}"),
         }
+    }
+
+    fn layer_outcome(page: nanobpmn_search::agent::AgentInstanceSearchPage) -> Outcome {
+        let keys = page.rows.iter().map(|r| r.agent_instance_key).collect();
+        outcome(page.response, keys)
     }
 
     fn layer(store: &ReadModel, q: &models::AgentInstanceSearchQuery) -> Outcome {
@@ -2007,39 +2046,38 @@ mod agent_layer_tests {
                 assert_eq!(stats.rows_returned, page.rows.len() as u64);
                 assert!(stats.statements > 0, "no statement counted for {q:?}");
                 assert!(stats.rows_scanned >= stats.rows_returned);
-                outcome(page)
+                layer_outcome(page)
             }
             _ => panic!("layer page failed for {q:?}"),
         }
     }
 
-    #[test]
-    fn layer_matches_the_in_memory_pipeline() {
+    /// Walks every filter and page size in `sort` order: forward to the end,
+    /// then back from the last page.
+    fn assert_walks_match(sort: &serde_json::Value) {
         let store = model();
         for filter in filters() {
-            for sort in sorts() {
-                for limit in [1u16, 3, 100] {
-                    // Walk forward to the end, then back from the last page.
-                    let mut page = json!({"limit": limit});
-                    let mut last_start = None;
-                    for _ in 0..50 {
-                        let q = query(&filter, &sort, page.clone());
-                        let want = reference(&store, &q);
-                        assert_eq!(layer(&store, &q), want, "{q:?}");
-                        if want.3.is_empty() {
-                            break;
-                        }
-                        last_start = want.1.clone();
-                        page = json!({"limit": limit, "after": want.2});
+            let candidates = candidates(&store, &query(&filter, sort, json!({"limit": 1})));
+            for limit in [1u16, 3, 100] {
+                let mut page = json!({"limit": limit});
+                let mut last_start = None;
+                for _ in 0..50 {
+                    let q = query(&filter, sort, page.clone());
+                    let want = reference(&candidates, &q);
+                    assert_eq!(layer(&store, &q), want, "{q:?}");
+                    if want.3.is_empty() {
+                        break;
                     }
-                    let mut before = last_start;
-                    for _ in 0..50 {
-                        let Some(b) = before else { break };
-                        let q = query(&filter, &sort, json!({"limit": limit, "before": b}));
-                        let want = reference(&store, &q);
-                        assert_eq!(layer(&store, &q), want, "{q:?}");
-                        before = want.1;
-                    }
+                    last_start = want.1.clone();
+                    page = json!({"limit": limit, "after": want.2});
+                }
+                let mut before = last_start;
+                for _ in 0..50 {
+                    let Some(b) = before else { break };
+                    let q = query(&filter, sort, json!({"limit": limit, "before": b}));
+                    let want = reference(&candidates, &q);
+                    assert_eq!(layer(&store, &q), want, "{q:?}");
+                    before = want.1;
                 }
             }
         }
@@ -2154,8 +2192,9 @@ mod agent_layer_tests {
             };
         assert_eq!(stats.rows_returned, 1);
         assert!(stats.rows_scanned <= 4, "{stats:?}");
-        assert_eq!(outcome(page), reference(&store, &q));
-        assert_eq!(reference(&store, &q).3, vec![1000 + 4123 * 7]);
+        let want = reference(&candidates(&store, &q), &q);
+        assert_eq!(layer_outcome(page), want);
+        assert_eq!(want.3, vec![1000 + 4123 * 7]);
     }
 
     /// #4422: a fallback's slow-query line names the filter and sort fields,
