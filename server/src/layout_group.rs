@@ -37,7 +37,15 @@ pub(crate) struct Resolved {
     pub(crate) topology: Topology,
     /// How the settings differ from the layout. The layout wins.
     pub(crate) differences: Vec<String>,
+    /// Whether the cluster starts from node 0 alone and grows (#4337).
+    pub(crate) growing: bool,
 }
+
+/// Asks a single node and two empty ones to become a cluster of three (#4337).
+pub(crate) const GROW_ENV: &str = "NANOBPMN_GROW";
+
+/// How many nodes a grow ends with, all of them voters of every partition.
+const GROWN_NODES: u32 = 3;
 
 /// The directory of `root`: an empty path means the current one.
 fn directory(root: &Path) -> &Path {
@@ -142,6 +150,40 @@ fn from_layout(
     Ok(Resolved {
         topology,
         differences,
+        growing: false,
+    })
+}
+
+/// The cluster of a node that is to grow, before the layout lists the others:
+/// node 0 has every partition, and the others only follow (#4337).
+fn growing_cluster(
+    settings: ClusterSettings,
+    mode: ReplicationMode,
+) -> Result<Resolved, String> {
+    let refuse = |what: &str| Err(format!("{GROW_ENV} needs {what}"));
+    if mode != ReplicationMode::Quorum {
+        return refuse("NANOBPMN_REPLICATION=quorum");
+    }
+    if !settings.observers.is_empty() {
+        return refuse("a cluster without NANOBPMN_OBSERVERS");
+    }
+    if settings.peers.len() != GROWN_NODES as usize || settings.replication_factor != GROWN_NODES {
+        return refuse("three nodes in NANOBPMN_NODES, the existing one first, and NANOBPMN_RF=3");
+    }
+    Ok(Resolved {
+        topology: Topology::growing(settings),
+        differences: Vec::new(),
+        growing: true,
+    })
+}
+
+/// Whether the settings ask to grow.
+fn asks_to_grow(var: &dyn Fn(&str) -> Option<String>) -> bool {
+    var(GROW_ENV).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
     })
 }
 
@@ -157,21 +199,37 @@ fn resolve(
         Some(root) => LayoutStore::open(directory(root))?,
         None => None,
     };
-    if let Some(layout) = store.and_then(|s| s.placement()) {
-        return from_layout(&layout, var, partitions, mode);
+    let identity = root.map(node_identity::is_growing).transpose()?.flatten();
+    let growing = identity.unwrap_or_else(|| asks_to_grow(var));
+    if identity == Some(false) && asks_to_grow(var) {
+        return Err(format!(
+            "{GROW_ENV} is set, but this data directory is from a cluster that did not start \
+             from one node. Unset it"
+        ));
     }
-    ClusterSettings::try_from_config(
+    if let Some(layout) = store.and_then(|s| s.placement()) {
+        // Version 1 of a growing cluster has only the first node.
+        if !growing || layout.members.len() > 1 {
+            return from_layout(&layout, var, partitions, mode)
+                .map(|resolved| Resolved { growing, ..resolved });
+        }
+    }
+    let settings = ClusterSettings::try_from_config(
         partitions,
         var("NANOBPMN_NODES").as_deref(),
         var("NANOBPMN_NODE_ID").as_deref(),
         var("NANOBPMN_OBSERVERS").as_deref().unwrap_or_default(),
         var("NANOBPMN_RF").as_deref(),
     )
-    .map(|settings| Resolved {
+    .map_err(|(_, e)| e)?;
+    if growing {
+        return growing_cluster(settings, mode);
+    }
+    Ok(Resolved {
         topology: Topology::genesis(settings),
         differences: Vec::new(),
+        growing: false,
     })
-    .map_err(|(_, e)| e)
 }
 
 /// [`resolve`] for this process.
@@ -218,6 +276,40 @@ fn promoted_observer(root: &Path) -> Option<String> {
     }
 }
 
+/// Refuses to begin a grow with the wrong data: the first node brings all of it,
+/// and the others bring none. Nothing was written to `root` yet.
+fn check_first_grow(root: &Path, node_id: u32) -> Result<(), String> {
+    let dir = directory(root);
+    let unreadable = |e: std::io::Error| format!("cannot read {}: {e}", dir.display());
+    let mut has_data = false;
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let name = entry.map_err(unreadable)?.file_name();
+                let name = name.to_string_lossy();
+                has_data |= name.starts_with("journal.")
+                    || name.starts_with("read-model")
+                    || name.contains("snapshot");
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(unreadable(e)),
+    }
+    match (node_id, has_data) {
+        (0, false) => Err(format!(
+            "{GROW_ENV} is set, but {} has no data of a single node. The existing node must be \
+             the first in NANOBPMN_NODES, with NANOBPMN_NODE_ID=0 and its own data directory",
+            dir.display()
+        )),
+        (0, true) | (_, false) => Ok(()),
+        (_, true) => Err(format!(
+            "{GROW_ENV} is set, but {} already has data. A node that joins starts with an empty \
+             data directory",
+            dir.display()
+        )),
+    }
+}
+
 /// Checks the identity of the data directories at start, and opens the layout
 /// file if this node takes part in the layout group. An `Err` is the reason to
 /// refuse the start.
@@ -229,7 +321,18 @@ pub(crate) fn check_data_dirs(
 ) -> Result<Option<Start>, String> {
     let topology = &resolved.topology;
     check_layout_file(root)?;
-    node_identity::check_or_record(root, dirs, topology, |directory_id| {
+    match node_identity::is_growing(root)? {
+        Some(true) if topology.is_single_node() => {
+            return Err(format!(
+                "the data directory {} belongs to a node that grows, or grew, to a cluster. \
+                 Start it with the NANOBPMN_NODES list of the cluster",
+                directory(root).display()
+            ));
+        }
+        None if resolved.growing => check_first_grow(root, topology.node_id)?,
+        _ => {}
+    }
+    node_identity::check_or_record(root, dirs, topology, resolved.growing, |directory_id| {
         LayoutStore::create(directory(root), directory_id)
     })?;
     if topology.is_single_node() {
@@ -251,6 +354,8 @@ pub(crate) fn check_data_dirs(
             topology: topology.clone(),
             differences: resolved.differences.clone(),
             blocked: Arc::new(move || promoted_observer(&marker_root)),
+            growing: resolved.growing,
+            searchable: crate::voter_read::replicas_from_env()?,
         },
     }))
 }

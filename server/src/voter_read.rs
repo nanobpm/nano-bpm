@@ -68,6 +68,11 @@ pub(crate) fn parse_replicas(value: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// [`parse_replicas`] of this process's environment.
+pub(crate) fn replicas_from_env() -> Result<bool, String> {
+    parse_replicas(std::env::var(REPLICAS_ENV).ok().as_deref())
+}
+
 /// What voter read models need from the rest of the configuration.
 #[derive(Clone, Copy, Debug)]
 struct Requirements {
@@ -425,7 +430,7 @@ impl VoterReads {
     /// `None` unless [`REPLICAS_ENV`] asks for voter read models and this
     /// node is a voter of a cluster.
     pub(crate) fn from_env(owned: &ReadModel, topology: &cluster::Topology) -> Option<Arc<Self>> {
-        match parse_replicas(std::env::var(REPLICAS_ENV).ok().as_deref()) {
+        match replicas_from_env() {
             Ok(true) => {}
             Ok(false) => return None,
             Err(e) => refuse_to_start(&e),
