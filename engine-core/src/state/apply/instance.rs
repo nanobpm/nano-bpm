@@ -969,7 +969,12 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             // source flow scope, so the preserved tree stays consistent.
         }
 
-        Event::ProcessInstanceTerminated { instance_key, .. } => {
+        Event::ProcessInstanceTerminated {
+            instance_key,
+            terminated_at,
+        } => {
+            // No per-element record: every open element ends with the instance.
+            super::element::record_ended(state, *instance_key, None, *terminated_at, false);
             state.note_terminated(*instance_key);
             // #2118: a cancelled child's retained output must never release
             // its parent (a cut after `CallReleaseOutputsRetained`, then a
