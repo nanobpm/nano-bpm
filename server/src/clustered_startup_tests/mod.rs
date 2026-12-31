@@ -26,7 +26,7 @@ mod mixed_version_active_read_rf3;
 mod observer_rf3;
 mod received_progress_rf3;
 mod resource_deletion_fence_rf3;
-mod rf3_harness;
+pub(super) mod rf3_harness;
 mod signal_broadcast_rf3;
 mod staged_install_rf3;
 mod start_dispatch_rf3;
@@ -19238,7 +19238,7 @@ async fn boot_rf3_intake_cluster_cfg2(
 /// `activation` pins the activation-replication policy on every node (the
 /// env reader can't be used under parallel tests), and `extra` deploys
 /// additional processes alongside `intake`/`auto`.
-async fn boot_rf3_intake_cluster_with(
+pub(super) async fn boot_rf3_intake_cluster_with(
     digest: bool,
     leader_durable: bool,
     activation: Option<ActivationPolicy>,
@@ -20585,7 +20585,13 @@ async fn rf3_repair_fails_closed_off_leader_and_queued_tick_rechecks() {
 /// until the next transfer of `p` or a `rf3_harness::cut` (#4549). A test that
 /// fails the leader any other way must turn their elections back on first.
 pub(super) async fn rf3_transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
-    rf3_transfer_leadership_polling(nodes, p, to, std::time::Duration::from_millis(20)).await;
+    transfer_leadership_among(&nodes, p, to).await;
+}
+
+/// [`rf3_transfer_leadership`] for a group of any size: `members` are all the
+/// members of partition `p`, and `to` is the node id of one of them.
+pub(super) async fn transfer_leadership_among(members: &[&ServerImpl], p: u64, to: usize) {
+    transfer_leadership_polling(members, p, to, std::time::Duration::from_millis(20)).await;
 }
 
 /// Whether the transfer target should call an election now (#3055).
@@ -20645,13 +20651,17 @@ fn rf3_should_campaign_only_as_an_up_to_date_follower() {
     assert!(!rf3_should_campaign(S::Learner, Some(7), Some(7)));
 }
 
-/// [`rf3_transfer_leadership`] with an explicit poll interval.
-async fn rf3_transfer_leadership_polling(
-    nodes: [&ServerImpl; 3],
+/// [`transfer_leadership_among`] with an explicit poll interval.
+async fn transfer_leadership_polling(
+    members: &[&ServerImpl],
     p: u64,
     to: usize,
     poll: std::time::Duration,
 ) {
+    let target_at = members
+        .iter()
+        .position(|n| rf3_harness::node_id(n) as usize == to)
+        .expect("the target is a member");
     let metrics_of = |n: &ServerImpl| {
         n.raft_registry()
             .get(p)
@@ -20666,16 +20676,16 @@ async fn rf3_transfer_leadership_polling(
     // misses heartbeats, and a peer's timer would then depose it between two
     // of the caller's assertions. The target itself may have been held back
     // by an earlier transfer. `rf3_harness::cut` lifts the hold.
-    for (i, n) in nodes.iter().enumerate() {
+    for (i, n) in members.iter().enumerate() {
         if let Some(part) = n.raft_registry().get(p) {
-            part.raft.runtime_config().elect(i == to);
+            part.raft.runtime_config().elect(i == target_at);
         }
     }
     // The term and time of the last unacknowledged election trigger.
     let mut pending: Option<(u64, std::time::Instant)> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
-        let views: Vec<_> = nodes.iter().map(|n| metrics_of(n)).collect();
+        let views: Vec<_> = members.iter().map(|n| metrics_of(n)).collect();
         if views
             .iter()
             .all(|m| m.as_ref().and_then(|m| m.current_leader) == Some(to as u64))
@@ -20688,7 +20698,7 @@ async fn rf3_transfer_leadership_polling(
             // may also have started an election just before it was held back
             // (#5077), so each peer's core must still vote for the target too.
             let mut led_term = None;
-            for (i, n) in nodes.iter().enumerate() {
+            for (i, n) in members.iter().enumerate() {
                 let part = n.raft_registry().get(p).expect("every member hosts it");
                 let vote = part
                     .raft
@@ -20700,7 +20710,7 @@ async fn rf3_transfer_leadership_polling(
                 let term = vote.leader_id().term;
                 let for_target = vote.is_committed() && vote.leader_id().node_id == to as u64;
                 let holds = for_target
-                    && if i == to {
+                    && if i == target_at {
                         state == openraft::ServerState::Leader
                     } else {
                         led_term.is_none_or(|led| led == term)
@@ -20725,7 +20735,7 @@ async fn rf3_transfer_leadership_polling(
             .iter()
             .filter_map(|m| m.as_ref().and_then(|m| m.last_log_index))
             .max();
-        if let Some(Some(target)) = views.get(to)
+        if let Some(Some(target)) = views.get(target_at)
             && target.current_leader != Some(to as u64)
             && !rf3_trigger_outstanding(
                 pending.map(|(t, _)| t),
@@ -20733,7 +20743,7 @@ async fn rf3_transfer_leadership_polling(
                 pending.is_some_and(|(_, at)| at.elapsed() > std::time::Duration::from_secs(2)),
             )
             && rf3_should_campaign(target.state, target.last_log_index, max_peer_last_log)
-            && let Some(part) = nodes[to].raft_registry().get(p)
+            && let Some(part) = members[target_at].raft_registry().get(p)
         {
             pending = Some((target.current_term, std::time::Instant::now()));
             part.raft.trigger().elect().await.ok();
@@ -20741,7 +20751,7 @@ async fn rf3_transfer_leadership_polling(
         tokio::time::sleep(poll).await;
         tokio::task::yield_now().await;
     }
-    let views: Vec<String> = nodes
+    let views: Vec<String> = members
         .iter()
         .map(|n| match metrics_of(n) {
             Some(m) => format!(
@@ -20762,8 +20772,8 @@ async fn rf3_transfer_leadership_polling(
 async fn rf3_transfer_leadership_converges_under_a_tight_poll() {
     let (node0, node1, node2) = boot_rf3_intake_cluster().await;
     let nodes = [&node0, &node1, &node2];
-    rf3_transfer_leadership_polling(nodes, 0, 1, std::time::Duration::ZERO).await;
-    rf3_transfer_leadership_polling(nodes, 0, 2, std::time::Duration::ZERO).await;
+    transfer_leadership_polling(&nodes, 0, 1, std::time::Duration::ZERO).await;
+    transfer_leadership_polling(&nodes, 0, 2, std::time::Duration::ZERO).await;
     for node in nodes {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {
