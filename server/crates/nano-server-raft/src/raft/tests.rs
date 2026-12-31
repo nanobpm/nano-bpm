@@ -3158,6 +3158,120 @@ async fn a_held_member_replicates_nothing_until_released() {
     follower.raft.shutdown().await.ok();
 }
 
+/// #5061: a snapshot build that was already running counts as published before
+/// the core hears that it finished. Until then the core ignores a trigger, so
+/// a compaction that asked only once waited for a build nobody had started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_to_applied_is_not_lost_while_another_build_finishes() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let leader = Arc::new(
+        RaftPartition::bootstrap_member(0, 0, engine, Arc::new(NullTransport), None)
+            .await
+            .expect("boot leader"),
+    );
+    let members = BTreeMap::from([(0, BasicNode::new("local-0"))]);
+    leader.initialize(members).await.expect("form group");
+    assert!(
+        wait_until(10_000, || leader.raft.metrics().borrow().current_leader
+            == Some(0))
+        .await,
+        "leader elected"
+    );
+    leader
+        .propose(deploy_command(), 1_000)
+        .await
+        .expect("deploy");
+
+    // Park the first build once it is published. The core cannot hear that it
+    // finished until the build is released, however late this test runs.
+    let (reached, release) = (
+        Arc::new(tokio::sync::Barrier::new(2)),
+        Arc::new(tokio::sync::Barrier::new(2)),
+    );
+    leader.arm_build_publish_barrier((reached.clone(), release.clone()));
+    let builds = leader.published_build_count();
+    leader.raft.trigger().snapshot().await.expect("trigger");
+    tokio::time::timeout(std::time::Duration::from_secs(10), reached.wait())
+        .await
+        .expect("the first build is published");
+    assert_eq!(leader.published_build_count(), builds + 1);
+    let compacting = leader.clone();
+    let compaction = tokio::spawn(async move { compacting.compact_to_applied(5_000).await });
+    // The compaction triggers its own build while the core is still unaware
+    // that the first one finished. The round trip queues behind that trigger,
+    // so the core has handled it before it may learn of the finished build.
+    assert!(
+        wait_until(4_000, || leader.compaction_trigger_count() > 0).await,
+        "the compaction asked for a build"
+    );
+    leader
+        .raft
+        .with_raft_state(|_| ())
+        .await
+        .expect("the core handled the trigger");
+    release.wait().await;
+    compaction
+        .await
+        .expect("join")
+        .expect("the compaction builds its own snapshot");
+    leader.raft.shutdown().await.ok();
+}
+
+/// #5061: a build that was already running can have captured an index below the
+/// one a compaction must cover. When it publishes, a build is new but does not
+/// cover enough, so the compaction must still ask for another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_to_applied_builds_again_after_an_older_capture_is_published() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let leader = Arc::new(
+        RaftPartition::bootstrap_member(0, 0, engine, Arc::new(NullTransport), None)
+            .await
+            .expect("boot leader"),
+    );
+    let members = BTreeMap::from([(0, BasicNode::new("local-0"))]);
+    leader.initialize(members).await.expect("form group");
+    assert!(
+        wait_until(10_000, || leader.raft.metrics().borrow().current_leader
+            == Some(0))
+        .await,
+        "leader elected"
+    );
+
+    // Hold every build permit so the first build parks after its capture. The
+    // core and the state machine work in order, so the entry proposed after the
+    // trigger is applied after that capture.
+    let permits = snapshot_build_sem()
+        .acquire_many(snapshot_build_concurrency().max(1))
+        .await
+        .expect("hold every build permit");
+    let builds = leader.published_build_count();
+    leader.raft.trigger().snapshot().await.expect("trigger");
+    leader
+        .propose(deploy_command(), 1_000)
+        .await
+        .expect("deploy");
+    let compacting = leader.clone();
+    let compaction = tokio::spawn(async move { compacting.compact_to_applied(5_000).await });
+    // The compaction has read the published count, and asked for a build, while
+    // the first one is still parked.
+    assert!(
+        wait_until(4_000, || leader.compaction_trigger_count() > 0).await,
+        "the compaction asked for a build"
+    );
+    assert_eq!(leader.published_build_count(), builds, "still parked");
+    drop(permits);
+    let covered = compaction
+        .await
+        .expect("join")
+        .expect("the compaction builds a snapshot that covers the later entry");
+    assert!(leader.compaction_indices().1 >= covered);
+    assert!(
+        leader.published_build_count() >= builds + 2,
+        "the first build did not cover the later entry"
+    );
+    leader.raft.shutdown().await.ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compact_to_applied_on_a_rebooted_durable_member_covers_its_whole_log() {
     // #2241: a restarted durable member re-applies its persisted (legacy)
