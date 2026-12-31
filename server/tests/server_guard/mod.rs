@@ -3,7 +3,7 @@
 //! Included with `mod server_guard;` by the real-binary harnesses that use it,
 //! so harnesses that do not are not compiled with an unused module.
 //!
-//! [`ServerGuard`] closes two leak/stray-kill classes at once:
+//! [`ServerGuard`] closes these classes at once:
 //!
 //! * **No server outlives its test.** `Drop` SIGKILLs the server's whole process
 //!   group (the server and anything it spawned), reaps it, and then *checks*
@@ -15,6 +15,10 @@
 //!   unrelated process group. [`ServerGuard::exited`] only *peeks* at the exit
 //!   (`waitid(WNOWAIT)`), so the zombie keeps holding the pid until `Drop` has
 //!   sent the group kill, and only then reaps it.
+//! * **No server crashes unnoticed (#4891).** A server that aborted, for example
+//!   because a Raft core task panicked, fails the test when it is stopped or
+//!   dropped ([`check_exit`]). A cluster keeps working without one member, so
+//!   the test itself may never notice.
 //! * **A lost SIGKILL does not hang the test (#4895).** macOS can lose one that
 //!   arrives while the server replaces itself with `exec`, as a fenced standby
 //!   source does. `Drop` sends it until the server has ended.
@@ -88,6 +92,51 @@ impl ServerGuard {
     )]
     pub fn child_mut(&mut self) -> &mut Child {
         self.child.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Whether `status` is a crash: an abort or a fault, which no test asks for.
+/// A SIGKILL (exit code 1 on Windows) is how the harnesses stop a server and how
+/// the crash-point hooks end one, and an exit code is how a server refuses to
+/// start. `nano-server-storage`'s `crash_point` test checks the hooks against this.
+pub fn crashed(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        matches!(
+            status.signal(),
+            Some(
+                libc::SIGABRT
+                    | libc::SIGSEGV
+                    | libc::SIGBUS
+                    | libc::SIGILL
+                    | libc::SIGFPE
+                    | libc::SIGTRAP
+            )
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        // An NTSTATUS error (0xC.......), e.g. the fail-fast code of `abort`.
+        status
+            .code()
+            .is_some_and(|code| code.cast_unsigned() >> 28 == 0xC)
+    }
+}
+
+/// Fails the test when a reaped server had [`crashed`] before it was stopped,
+/// or when its status is unknown. Call it with what `wait` returned; never
+/// discard that.
+pub fn check_exit(status: std::io::Result<ExitStatus>) {
+    let problem = match status {
+        Ok(status) if crashed(status) => format!("a server crashed during the test ({status})"),
+        Ok(_) => return,
+        Err(e) => format!("cannot tell how a server ended: {e}"),
+    };
+    if std::thread::panicking() {
+        eprintln!("{problem}");
+    } else {
+        panic!("{problem}");
     }
 }
 
@@ -186,7 +235,9 @@ impl Drop for ServerGuard {
         }
         #[cfg(not(unix))]
         let _ = self.child_mut().kill();
-        let _ = self.child_mut().wait();
+        // The status of a server that had already ended is its own, not the
+        // kill's.
+        let status = self.child_mut().wait();
         #[cfg(unix)]
         {
             let deadline = Instant::now() + GROUP_GONE_DEADLINE;
@@ -197,6 +248,7 @@ impl Drop for ServerGuard {
                 panic!("server process group {pid} still has live processes after the test");
             }
         }
+        check_exit(status);
     }
 }
 

@@ -77,7 +77,8 @@ A new optional manifest block names the spec and its generation/eject policy (AD
 `openapi.yaml`. An explicit `spec` still works, with or without `enabled`, and `enabled: false`
 turns the surface off whatever else is declared. A block with neither key is rejected by the schema.
 `readApiBinding` in `@nanobpm/nano-app-schema` (`spec-app/src/api-binding.ts`) resolves these
-defaults, taking them from the schema; the console reads an app's binding through it.
+defaults, taking them from the schema; the console and Urban (from 1.5.1) read an app's binding
+through it.
 
 **`operationId` is mandatory** on every operation — it is the delegate module key and the type name
 stem. `urban check` fails closed (ADR 0027 §4) when the referenced spec does not parse, an operation
