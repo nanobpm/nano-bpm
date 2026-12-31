@@ -444,25 +444,45 @@ fn leader_lost_during_the_first_copy() -> CutOff {
     CutOff { c, keys, kept }
 }
 
-/// Exactly the instances `keys` of [`P`] wait at their job in the engine of its
-/// leader. A read of an instance would not tell: every node keeps what it once
-/// exported on its own disk.
-fn assert_engine_holds(c: &Cluster, leader: usize, keys: &[u64]) {
-    let waiting = vec!["Created".to_string()];
-    let want: BTreeMap<u64, _> = keys.iter().map(|&k| (k, waiting.clone())).collect();
+/// Whether every instance of `keys` waits at its job in `held`, and none of
+/// `lost` is there. Others may be: a create whose answer was lost is made, but
+/// nobody knows its key.
+fn holds(held: &BTreeMap<u64, Vec<String>>, keys: &[u64], lost: &[u64]) -> bool {
+    keys.iter()
+        .all(|k| held.get(k).is_some_and(|jobs| jobs == &["Created"]))
+        && !lost.iter().any(|k| held.contains_key(k))
+}
+
+#[test]
+fn an_instance_nobody_acknowledged_does_not_count_against_the_engine() {
+    let created = || vec!["Created".to_string()];
+    let held = BTreeMap::from([(1, created()), (2, created()), (3, Vec::new())]);
+    assert!(holds(&held, &[1, 2], &[]), "instance 3 is nobody's");
+    assert!(holds(&held, &[1], &[4]));
+    assert!(!holds(&held, &[1, 4], &[]), "instance 4 is gone");
+    assert!(!holds(&held, &[1, 3], &[]), "instance 3 has no job");
+    assert!(!holds(&held, &[1], &[2]), "instance 2 was to be gone");
+}
+
+/// The engine of [`P`]'s leader [`holds`] `keys` and nothing of `lost`. A read of
+/// an instance would not tell: every node keeps what it once exported on its own
+/// disk.
+fn assert_engine_holds(c: &Cluster, leader: usize, keys: &[u64], lost: &[u64]) {
     let mut held = None;
     let deadline = Instant::now() + Duration::from_secs(60);
-    while held.as_ref() != Some(&want) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
+    while Instant::now() < deadline {
         // Work in the log that is not applied yet would not show.
         held = raft_view(c.port(leader))
             .filter(|v| v.leading && v.applied == v.last_log)
             .and_then(|_| held_work(c, leader, P as u64));
+        if held.as_ref().is_some_and(|held| holds(held, keys, lost)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(
-        held,
-        Some(want),
-        "the engine of partition {P} on node {leader} holds other work"
+    panic!(
+        "the engine of partition {P} on node {leader} must hold {keys:?} at their jobs and \
+         none of {lost:?}, but holds {held:?}"
     );
 }
 
@@ -476,7 +496,7 @@ fn a_leader_lost_during_the_first_copy_is_waited_for() {
     }
     c.start(OWNER);
     wait_leads(&c, OWNER, "the owner to lead its partition again");
-    assert_engine_holds(&c, OWNER, &keys);
+    assert_engine_holds(&c, OWNER, &keys, &[]);
     assert_whole(&mut c, &mut keys);
     wait_caught_up(&c, OWNER, "at the end");
     for id in 0..NODES {
@@ -505,7 +525,7 @@ fn a_restart_with_the_override_lets_the_longest_part_left_lead() {
     ]);
     c.start(SHORTER);
     wait_leads(&c, LONGER, "the node with the longest part left to lead");
-    assert_engine_holds(&c, LONGER, &keys[..kept]);
+    assert_engine_holds(&c, LONGER, &keys[..kept], &keys[kept..]);
     let mut left = keys[..kept].to_vec();
     ack_creates_on_p(&c, LONGER, "given up", &mut left);
     assert_visible_everywhere(&c, "given up", &left);
