@@ -23,6 +23,13 @@
 //!   the observer is killed after a promotion raised its formed-epoch
 //!   watermarks and before the marker commit (#4622). The restart restores
 //!   them, so a lower generation promotes, and the next restart resumes it.
+//! - [`assert_adoption_survives_a_kill`], one test per crash point: a returning
+//!   voter is killed at each step of its step-down to the promoted lineage
+//!   (#4943). Restarted, it adopts, and its old quorum never re-forms.
+//! - [`a_voter_restarted_before_its_adoption_is_durable_is_fenced_by_the_reannouncement`]:
+//!   the restart window of ADR 0072 (#4943): with no record and the promoted
+//!   observer away, the voters lead their old lineage again, until the
+//!   observer's next announcement fences them.
 
 #![allow(
     clippy::unwrap_used,
@@ -38,7 +45,7 @@ mod server_guard;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -156,6 +163,7 @@ impl Cluster {
         let m = &mut self.members[id];
         assert!(m.guard.is_none(), "node {id} already running");
         let mut cmd = server_command();
+        // Many boots of five members: keep their banners out of the test output.
         cmd.stdout(Stdio::null())
             .env("NANOBPMN_DATA_DIR", &m.data)
             .env("NANOBPMN_NODES", &self.nodes)
@@ -343,33 +351,46 @@ fn hosted_raft_views(port: u16) -> Option<Vec<Option<RaftView>>> {
 /// leader reports the `Leader` state, and (when `leader` is given) it is that
 /// node for every partition. Returns each partition's leader.
 fn wait_leaders(c: &Cluster, leader: Option<usize>, what: &str, limit: Duration) -> Vec<usize> {
-    let mut out = Vec::new();
-    wait_for(what, limit, || {
+    let deadline = Instant::now() + limit;
+    loop {
         c.assert_running();
-        let views: Option<Vec<_>> = c
+        let views: Vec<_> = c
             .running()
             .iter()
-            .map(|&id| raft_views(c.port(id)))
+            .map(|&id| (id, raft_views(c.port(id))))
             .collect();
-        let Some(views) = views else { return false };
-        let mut leaders = Vec::new();
-        for p in 0..PARTITIONS as usize {
-            let l = views[0][p].leader;
-            let Ok(lu) = usize::try_from(l) else {
-                return false;
-            };
-            if leader.is_some_and(|want| want != lu)
-                || !views.iter().all(|v| v[p].leader == l)
-                || !raft_views(c.port(lu)).is_some_and(|v| v[p].leading)
-            {
-                return false;
-            }
-            leaders.push(lu);
+        if let Some(leaders) = agreed_leaders(c, leader, &views) {
+            return leaders;
         }
-        out = leaders;
-        true
-    });
-    out
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}: {views:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The leader of each partition that every one of `views` names, if each
+/// reports the `Leader` state and is `leader` (when given).
+fn agreed_leaders(
+    c: &Cluster,
+    leader: Option<usize>,
+    views: &[(usize, Option<Vec<RaftView>>)],
+) -> Option<Vec<usize>> {
+    let views: Vec<&Vec<RaftView>> = views
+        .iter()
+        .map(|(_, v)| v.as_ref())
+        .collect::<Option<_>>()?;
+    (0..PARTITIONS as usize)
+        .map(|p| {
+            let l = views.first()?[p].leader;
+            let id = usize::try_from(l).ok()?;
+            let agreed = leader.is_none_or(|want| want == id)
+                && views.iter().all(|v| v[p].leader == l)
+                && raft_views(c.port(id)).is_some_and(|v| v[p].leading);
+            agreed.then_some(id)
+        })
+        .collect()
 }
 
 /// Waits until every running member other than each partition's leader has
@@ -875,4 +896,264 @@ fn an_observer_killed_before_its_marker_commit_promotes_at_a_lower_generation_an
     );
     c.assert_running();
     assert_visible_everywhere(&c, "after the restart", &keys);
+}
+
+/// Copies the directory `from` to `to`, replacing what is there.
+fn copy_dir(from: &Path, to: &Path) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+impl Cluster {
+    /// The partitions whose adoption `id` recorded
+    /// (`<data>/raft/adopted-lineage.json`), sorted.
+    fn adopted_partitions(&self, id: usize) -> Vec<u64> {
+        let path = self.members[id].data.join("raft/adopted-lineage.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => panic!("{}: {e}", path.display()),
+        };
+        let record: serde_json::Value = serde_json::from_slice(&bytes).expect("a whole record");
+        let mut adopted: Vec<u64> = record["partitions"]
+            .as_array()
+            .expect("partitions")
+            .iter()
+            .map(|e| {
+                assert_eq!(e["leader"], VOTERS as u64, "{record}");
+                e["partition"].as_u64().expect("partition")
+            })
+            .collect();
+        adopted.sort_unstable();
+        adopted
+    }
+
+    /// The partitions whose voting log `id` still has, sorted.
+    fn voting_logs(&self, id: usize) -> Vec<u64> {
+        let raft = self.members[id].data.join("raft");
+        (0..PARTITIONS)
+            .filter(|p| raft.join(format!("p{p}")).is_dir())
+            .collect()
+    }
+
+    /// Kills every member and saves its disk.
+    fn stop_and_save(&mut self) {
+        for id in 0..self.len() {
+            self.kill(id);
+            copy_dir(&self.members[id].data, &self.saved(id));
+        }
+    }
+
+    /// Kills every member and puts its saved disk back.
+    fn restore(&mut self) {
+        for id in 0..self.len() {
+            self.kill(id);
+            copy_dir(&self.saved(id), &self.members[id].data);
+        }
+    }
+
+    fn saved(&self, id: usize) -> PathBuf {
+        self._dir.path().join(format!("saved{id}"))
+    }
+}
+
+/// The voter under test, another voter, and the observer that gets promoted.
+const VOTER: usize = 1;
+const OTHER: usize = 0;
+const PROMOTED: usize = VOTERS;
+
+/// A cluster whose observer was promoted after every voter was lost, and wrote
+/// on the new lineage. Every member is stopped and its disk saved; the voters
+/// have not heard of the promotion. Also returns the keys the observer serves.
+fn promoted_while_the_voters_were_away() -> (Cluster, Vec<u64>) {
+    let mut c = Cluster::new::<4>();
+    let mut keys = Vec::new();
+    boot_and_seed(&mut c, &mut keys);
+    kill_every_voter(&mut c);
+    promote(&c, PROMOTED, 1);
+    ack_creates(&c, PROMOTED, 1, "promoted lineage", &mut keys);
+    c.stop_and_save();
+    (c, keys)
+}
+
+/// Runs `VOTER` until its old cores are hosted, then starts the promoted
+/// observer, whose announcement kills the voter at the crash point `at`.
+fn crash_the_adopting_voter(c: &mut Cluster, at: &str) {
+    c.start_armed(VOTER, at);
+    wait_for(
+        "the voter to host its old lineage",
+        Duration::from_secs(60),
+        || raft_views(c.port(VOTER)).is_some(),
+    );
+    c.start(PROMOTED);
+    c.reap_crash(VOTER, at);
+}
+
+/// The partitions `id` reports leading when it runs alone on its saved disk. It
+/// cannot win an election, so these are the ones it led when it was killed:
+/// openraft restores a leader's own committed vote as `Leader` at startup,
+/// before any quorum answers. The label alone is no sign of a re-formed quorum.
+fn restored_leaderships(c: &mut Cluster, id: usize) -> Vec<usize> {
+    c.restore();
+    let watch = LeaderWatch::start(c.port(id));
+    c.start(id);
+    wait_for("the lone voter to answer", Duration::from_secs(60), || {
+        watch.answered() >= 20
+    });
+    c.kill(id);
+    watch.finish()
+}
+
+/// No create through any of `ids` is acknowledged. Two per partition and node,
+/// at once: an unanswered one waits out its bound.
+fn assert_no_write_is_acknowledged(c: &Cluster, ids: &[usize], step: &str) {
+    let creates: Vec<_> = ids
+        .iter()
+        .flat_map(|&id| (0..2 * PARTITIONS).map(move |_| id))
+        .map(|id| {
+            let port = c.port(id);
+            (id, std::thread::spawn(move || try_create(port)))
+        })
+        .collect();
+    for (id, create) in creates {
+        let key = create.join().unwrap();
+        assert_eq!(key, None, "{step}: the old lineage acknowledged via {id}");
+    }
+}
+
+/// Waits until `id` follows the promoted observer on every partition, with the
+/// adoption recorded and its old logs gone.
+fn wait_adopted(c: &Cluster, id: usize, step: &str) {
+    wait_leaders(
+        c,
+        Some(PROMOTED),
+        &format!("{step}: every member to follow the promoted observer"),
+        Duration::from_secs(60),
+    );
+    let every: Vec<u64> = (0..PARTITIONS).collect();
+    assert_eq!(c.adopted_partitions(id), every, "{step}");
+    assert_eq!(c.voting_logs(id), Vec::<u64>::new(), "{step}: old logs");
+}
+
+/// #4943: a voter that returns to a promoted observer is SIGKILLed at the step
+/// `at` of its first adoption. Its disk then has a partition recorded or not
+/// (`recorded`), and an old log discarded or not (`discarded`). Restarted, it
+/// adopts every partition on the re-announcement. Afterwards the observer goes
+/// away and a second voter returns with its old log: the two are a majority of
+/// the old group, and they never lead it or acknowledge a write.
+fn assert_adoption_survives_a_kill(at: &str, recorded: bool, discarded: bool) {
+    let (mut c, keys) = promoted_while_the_voters_were_away();
+    let restored = [VOTER, OTHER].map(|id| restored_leaderships(&mut c, id));
+    c.restore();
+    assert_eq!(c.voting_logs(VOTER).len(), PARTITIONS as usize);
+    crash_the_adopting_voter(&mut c, at);
+    assert_eq!(!c.adopted_partitions(VOTER).is_empty(), recorded, "{at}");
+    let logs = c.voting_logs(VOTER).len();
+    assert_eq!(logs < PARTITIONS as usize, discarded, "{at}: {logs} logs");
+
+    // Until it adopts, it may report what it led when it died, and no more.
+    let watch = LeaderWatch::start(c.port(VOTER));
+    c.start(VOTER);
+    wait_adopted(&c, VOTER, at);
+    let led = watch.finish();
+    assert!(
+        led.iter().all(|p| restored[0].contains(p)),
+        "{at}: led {led:?}, restored {restored:?}"
+    );
+    assert_visible_everywhere(&c, at, &keys);
+    c.assert_running();
+
+    // The old quorum is back, without the observer to fence it.
+    c.kill(PROMOTED);
+    c.kill(VOTER);
+    let watches = [VOTER, OTHER].map(|id| LeaderWatch::start(c.port(id)));
+    c.start(VOTER);
+    c.start(OTHER);
+    let observed = |reads: usize| {
+        wait_for(
+            "the watch to observe both voters",
+            Duration::from_secs(60),
+            || watches.iter().all(|w| w.answered() >= reads),
+        );
+    };
+    // Both host every partition; then the creates run while they are watched.
+    observed(1);
+    assert_no_write_is_acknowledged(&c, &[VOTER, OTHER], at);
+    // 50 ms apart: several election timeouts.
+    observed(100);
+    c.assert_running();
+    let [voter, other] = watches.map(LeaderWatch::finish);
+    assert!(voter.is_empty(), "{at}: the adopted voter led {voter:?}");
+    assert!(
+        other.iter().all(|p| restored[1].contains(p)),
+        "{at}: voter {OTHER} led {other:?}, restored {restored:?}"
+    );
+}
+
+// One test per crash point: each boots its own cluster, and all of them in one
+// test would not fit the per-test time limit on a slow runner.
+
+#[test]
+fn a_voter_killed_once_its_old_core_stopped_hosts_only_the_adopted_lineage() {
+    assert_adoption_survives_a_kill("adoption-core-stopped", false, false);
+}
+
+#[test]
+fn a_voter_killed_with_its_adoption_record_staged_hosts_only_the_adopted_lineage() {
+    assert_adoption_survives_a_kill("adoption-record-staged", false, false);
+}
+
+#[test]
+fn a_voter_killed_with_its_adoption_record_renamed_hosts_only_the_adopted_lineage() {
+    assert_adoption_survives_a_kill("adoption-record-renamed", true, false);
+}
+
+#[test]
+fn a_voter_killed_after_discarding_its_old_log_hosts_only_the_adopted_lineage() {
+    assert_adoption_survives_a_kill("adoption-log-discarded", true, true);
+}
+
+/// #4943, the restart window ADR 0072 documents: a pending adoption is marked
+/// in memory only. A voter that dies before the record is durable, and restarts
+/// while the promoted observer is away, is an ordinary member of its old group:
+/// with a second voter it leads and acknowledges writes there. The observer's
+/// next announcement fences both: they record the adoption and drop the old logs.
+#[test]
+fn a_voter_restarted_before_its_adoption_is_durable_is_fenced_by_the_reannouncement() {
+    let (mut c, keys) = promoted_while_the_voters_were_away();
+    crash_the_adopting_voter(&mut c, "adoption-record-staged");
+    assert_eq!(c.adopted_partitions(VOTER), Vec::<u64>::new());
+    c.kill(PROMOTED);
+
+    c.start(VOTER);
+    c.start(OTHER);
+    let old = wait_leaders(
+        &c,
+        None,
+        "the two voters to lead their old lineage again",
+        Duration::from_secs(60),
+    );
+    assert!(old.iter().all(|&l| l < VOTERS), "{old:?}");
+    let mut abandoned = Vec::new();
+    ack_creates(&c, VOTER, 1, "the window", &mut abandoned);
+
+    c.start(PROMOTED);
+    for id in [VOTER, OTHER] {
+        wait_adopted(&c, id, "re-announced");
+    }
+    assert_visible_everywhere(&c, "re-announced", &keys);
+    // The promoted lineage still accepts writes, and both voters follow them.
+    let mut after = Vec::new();
+    ack_creates(&c, PROMOTED, 1, "after the window", &mut after);
+    assert_visible_everywhere(&c, "after the window", &after);
+    c.assert_running();
 }

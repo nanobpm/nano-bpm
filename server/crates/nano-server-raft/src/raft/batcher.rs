@@ -1241,6 +1241,12 @@ impl Batcher {
         let _ = self.held.subscribe().wait_for(|held| !*held).await;
     }
 
+    /// Commands holding a slot on either lane (#4020).
+    #[cfg(test)]
+    pub(super) fn queued(&self) -> usize {
+        self.hi_lane.depth.load(Ordering::Relaxed) + self.lo_lane.depth.load(Ordering::Relaxed)
+    }
+
     /// The single submission boundary of the partition: every proposal,
     /// public or internal, enters the log through it, so the proposal hold is
     /// enforced here ([`ProposeError::Leader`], retryable). So is a `term`: the
