@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
 use crate::clustered_startup_tests::{serve_router, versioned_cluster_request};
-use crate::resource_deletion_tests::eventually;
+use crate::rest::eventually;
 
 /// Parks `engine`'s actor until the returned sender is used or dropped.
 fn stall(engine: &DeepthiHandle) -> mpsc::Sender<()> {
