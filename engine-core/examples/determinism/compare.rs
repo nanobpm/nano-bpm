@@ -1493,6 +1493,9 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/state/types.rs"),
     // `UsageLedger::buckets` (#3278), the usage ledger carried by `State`.
     include_str!("../../src/state/usage.rs"),
+    // `EndedElements::by_position` (#4957) serializes as a sequence; listed so
+    // the map-field coverage guard stays a superset.
+    include_str!("../../src/state/ended_elements.rs"),
     include_str!("../../src/engine/mod.rs"),
     include_str!("../../src/engine/memory.rs"),
     // `EventGatewayRaceIndex::owners` (moved out of mod.rs, #2265); not

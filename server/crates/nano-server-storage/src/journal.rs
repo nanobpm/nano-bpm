@@ -21620,8 +21620,8 @@ mod tests {
     /// none of them holds back the mark this member broadcasts.
     #[test]
     fn a_backfilled_member_restarts_with_its_ended_elements() {
-        let rows = |engine: &EngineSnapshot| {
-            let store = ReadStore::open(None).expect("opens");
+        let rows = |engine: &nanobpmn_engine_core::EngineSnapshot| {
+            let store = nanobpmn_read_model::ReadStore::open(None).expect("opens");
             store.seed_from_engine_state(&engine.state).expect("seeds");
             let mut rows: Vec<_> = store
                 .element_instances()

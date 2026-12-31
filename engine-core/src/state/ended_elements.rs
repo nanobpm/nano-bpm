@@ -94,7 +94,7 @@ struct Mark {
 #[derive(Clone, Debug, Default)]
 pub struct EndedElements {
     /// By position: how many were appended before it.
-    records: SharedMap<u64, EndedElement>,
+    by_position: SharedMap<u64, EndedElement>,
     /// Records ever appended.
     appended: u64,
     /// Every record below this position is projected. Such a record is only
@@ -111,15 +111,15 @@ pub struct EndedElements {
 impl EndedElements {
     /// The records, oldest first.
     pub fn iter(&self) -> impl Iterator<Item = &EndedElement> {
-        self.records.values()
+        self.by_position.values()
     }
 
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.by_position.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.by_position.is_empty()
     }
 
     pub(crate) fn is_recording(&self) -> bool {
@@ -130,10 +130,10 @@ impl EndedElements {
         if !self.recording {
             return;
         }
-        self.records.insert(self.appended, record);
+        self.by_position.insert(self.appended, record);
         self.appended = self.appended.saturating_add(1);
-        if self.records.len() > ENDED_ELEMENTS_CAP {
-            self.records.pop_first();
+        if self.by_position.len() > ENDED_ELEMENTS_CAP {
+            self.by_position.pop_first();
             self.settle();
         }
     }
@@ -209,11 +209,11 @@ impl EndedElements {
     /// Drops the records of `instances` and of the instances they called:
     /// their history is deleted.
     pub(crate) fn delete_instances(&mut self, instances: &BTreeSet<Key>) {
-        if self.records.is_empty() {
+        if self.by_position.is_empty() {
             return;
         }
         let mut called: BTreeMap<Key, BTreeSet<Key>> = BTreeMap::new();
-        for record in self.records.values() {
+        for record in self.by_position.values() {
             if record.parent_instance_key != 0 {
                 called
                     .entry(record.parent_instance_key)
@@ -230,7 +230,7 @@ impl EndedElements {
                 }
             }
         }
-        self.records
+        self.by_position
             .retain(|_, record| !deleted.contains(&record.instance_key));
         self.settle();
     }
@@ -238,7 +238,7 @@ impl EndedElements {
     /// Drops every record.
     pub(crate) fn clear(&mut self) {
         self.projected = self.appended;
-        self.records.clear();
+        self.by_position.clear();
         self.marks.clear();
     }
 
@@ -258,11 +258,11 @@ impl EndedElements {
         self.projected = self.projected.max(to);
         while !keep
             && self
-                .records
+                .by_position
                 .first_key_value()
                 .is_some_and(|(position, _)| *position < self.projected)
         {
-            self.records.pop_first();
+            self.by_position.pop_first();
         }
         self.settle();
     }
@@ -271,7 +271,7 @@ impl EndedElements {
     /// the entries before it: they await nothing.
     fn settle(&mut self) {
         self.projected = self
-            .records
+            .by_position
             .range(self.projected..)
             .next()
             .map_or(self.appended, |(position, _)| *position);
@@ -298,7 +298,7 @@ impl Eq for EndedElements {}
 #[cfg(feature = "serde")]
 impl serde::Serialize for EndedElements {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(self.records.values())
+        s.collect_seq(self.by_position.values())
     }
 }
 
@@ -308,7 +308,7 @@ impl<'de> serde::Deserialize<'de> for EndedElements {
         let records: Vec<EndedElement> = serde::Deserialize::deserialize(d)?;
         Ok(Self {
             appended: records.len() as u64,
-            records: (0..).zip(records).collect(),
+            by_position: (0..).zip(records).collect(),
             ..Self::default()
         })
     }
