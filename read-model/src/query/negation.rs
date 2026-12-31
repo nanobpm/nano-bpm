@@ -10,7 +10,10 @@
 //! A presence floor (`col > 0`, see [`is_presence_floor`]) is one such range.
 //! It usually matches nearly every row, so the compiler leaves it in the
 //! order walk, which passes every absent row when few are present. Any other
-//! range is already planned as a seek and needs no choice here.
+//! range is already planned as a seek and needs no choice here, and neither
+//! does a floor the ordinary plan seeks: beside a tighter filter on its field
+//! ([`superseded`]), or alone in a read that needs no other order
+//! ([`seeks_alone`]).
 //!
 //! Neither plan is right for both cases and nothing in the query tells them
 //! apart, so [`choose`] looks: it reads at most [`SPARSE_ROWS`] entries of
@@ -22,7 +25,7 @@
 use rusqlite::Connection;
 
 use super::ReadModelError;
-use super::compiler::{Predicate, ROWID, is_presence_floor, operand};
+use super::compiler::{Predicate, ROWID, Sort, is_presence_floor, operand};
 use super::field::{ColumnType, Op, ResourceDecl, Value};
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
 
@@ -137,7 +140,68 @@ fn scoped_by_key(resource: &ResourceDecl, predicates: &[Predicate]) -> bool {
     })
 }
 
-/// The driver for a read of `predicates` (already validated) that may spend
+/// The least value a lower bound on an integer column admits.
+fn least_admitted(p: &Predicate) -> Option<i64> {
+    match (p.op, p.values.as_slice()) {
+        (Op::Gt, [Value::Int(v)]) => Some(v.saturating_add(1)),
+        (Op::Gte, [Value::Int(v)]) => Some(*v),
+        _ => None,
+    }
+}
+
+/// Whether the ordinary plan seeks inside the presence floor at `at` through
+/// another filter on the same field: an equality or a tighter lower bound
+/// implies the floor, and an upper bound closes its range. Of equal floors
+/// the first stands for the rest.
+fn superseded(resource: &ResourceDecl, predicates: &[Predicate], at: usize) -> bool {
+    let Some(floor) = predicates.get(at) else {
+        return false;
+    };
+    let (Some(f), Some(least)) = (resource.field(&floor.field), least_admitted(floor)) else {
+        return false;
+    };
+    is_presence_floor(f, floor)
+        && predicates.iter().enumerate().any(|(i, p)| {
+            i != at
+                && p.field == floor.field
+                && f.ops.contains(&p.op)
+                && match p.op {
+                    Op::Eq | Op::In => p
+                        .values
+                        .iter()
+                        .all(|v| matches!(v, Value::Int(v) if *v >= least)),
+                    Op::Gt | Op::Gte => {
+                        least_admitted(p).is_some_and(|l| l > least || (l == least && i < at))
+                    }
+                    Op::Lt | Op::Lte => true,
+                    _ => false,
+                }
+        })
+}
+
+/// Whether the ordinary plan reads the lone filter `p` as one index range,
+/// stopping at its `LIMIT`: a presence floor, when the rows are wanted in no
+/// order or in the order of its own field.
+fn seeks_alone(resource: &ResourceDecl, p: &Predicate, order: Order<'_>) -> bool {
+    resource
+        .field(&p.field)
+        .is_some_and(|f| is_presence_floor(f, p))
+        && match order {
+            Order::Any => true,
+            Order::By(sort) => matches!(sort, [s] if s.field == p.field),
+        }
+}
+
+/// The order a read wants its rows in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Order<'a> {
+    /// None: a count.
+    Any,
+    /// A page's sort; the key order when empty.
+    By(&'a [Sort]),
+}
+
+/// The driver for a read of `predicates` (already validated) in `order` that may spend
 /// `steps` VM instructions: the first candidate filter with few enough matches, or
 /// `None` for the ordinary plan. Also returns the steps the probes spent,
 /// at most a quarter of `steps`.
@@ -145,6 +209,7 @@ pub(crate) fn choose(
     conn: &Connection,
     resource: &ResourceDecl,
     predicates: &[Predicate],
+    order: Order<'_>,
     steps: u64,
 ) -> Result<(Option<Driver>, Probe), ReadModelError> {
     let mut probe = Probe::default();
@@ -152,9 +217,18 @@ pub(crate) fn choose(
     if resource.key_column == ROWID || scoped_by_key(resource, predicates) {
         return Ok((None, probe));
     }
+    let candidates: Vec<&Predicate> = predicates
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !superseded(resource, predicates, *i))
+        .map(|(_, p)| p)
+        .collect();
+    if matches!(candidates.as_slice(), [p] if seeks_alone(resource, p, order)) {
+        return Ok((None, probe));
+    }
     let rows = SPARSE_ROWS.min(steps / BUDGET_STEPS_PER_ROW);
     let mut left = (steps / 4).min(steps_for_rows(SPARSE_ROWS));
-    for driver in predicates.iter().filter_map(|p| ranges(resource, p)) {
+    for driver in candidates.into_iter().filter_map(|p| ranges(resource, p)) {
         let mut stmt = conn.prepare_cached(&format!("{} LIMIT ?", driver.sql))?;
         stmt.reset_status(rusqlite::StatementStatus::VmStep);
         let mut params = driver.params.clone();
@@ -204,8 +278,8 @@ mod tests {
     use crate::query::resources::jobs::{CLOSED_STATES, JOBS, OPEN_STATES};
     use crate::query::step_budget::steps_for_rows;
     use crate::query::{
-        PageDirection, QuerySpec, QueryStats, ReadOptions, RowBudget, Sort, candidate_keys,
-        count_matching, select_page,
+        PageDirection, QuerySpec, QueryStats, ReadOptions, RowBudget, candidate_keys,
+        count_matching, count_matching_capped_stats, select_page,
     };
 
     /// `n` jobs with ascending keys, `(type, state)` picked by `cell`.
@@ -245,7 +319,7 @@ mod tests {
     }
 
     fn driver(c: &Connection, p: &[Predicate]) -> Option<Driver> {
-        choose(c, &JOBS, p, u64::MAX).unwrap().0
+        choose(c, &JOBS, p, Order::By(&[]), u64::MAX).unwrap().0
     }
 
     /// Every set of stored state codes, one unknown to this build included,
@@ -407,9 +481,15 @@ mod tests {
                     }
                     let floor = |op| Predicate::new(field, op, vec![Value::Int(0)]);
                     let choice = |op| {
-                        choose(c, &DECISION_INSTANCES, &[floor(op)], u64::MAX)
-                            .unwrap()
-                            .0
+                        choose(
+                            c,
+                            &DECISION_INSTANCES,
+                            &[floor(op)],
+                            Order::By(&[]),
+                            u64::MAX,
+                        )
+                        .unwrap()
+                        .0
                     };
                     let mut steps = Vec::new();
                     for direction in [PageDirection::After, PageDirection::Before] {
@@ -445,6 +525,147 @@ mod tests {
         }
     }
 
+    /// A floor the ordinary plan already seeks is not probed (#5072): a
+    /// tighter filter on its field, a count of nothing else, or a page sorted
+    /// by it. None of these reads costs more as the dated rows grow, and each
+    /// returns exactly its matches.
+    #[test]
+    fn a_floor_the_ordinary_plan_seeks_is_not_probed() {
+        let int = |op, v: &[i64]| {
+            Predicate::new(
+                "creationTime",
+                op,
+                v.iter().copied().map(Value::Int).collect(),
+            )
+        };
+        let run = |n: i64| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed(c, n, |_| ("a".into(), 4));
+                    // Every job is dated, in the reverse of key order.
+                    c.execute("UPDATE jobs SET created_at_ms = ?1 + 100 - key", [n])?;
+                    let floor = || int(Op::Gt, &[0]);
+                    let mut costs = Vec::new();
+                    for (tight, want) in [
+                        (vec![int(Op::Eq, &[n + 100])], vec![]),
+                        (vec![int(Op::Eq, &[n + 99])], vec![1]),
+                        (vec![int(Op::In, &[n + 98, n + 99])], vec![1, 2]),
+                        (vec![int(Op::Gt, &[n + 97])], vec![1, 2]),
+                        (vec![int(Op::Gte, &[n + 98])], vec![1, 2]),
+                        (vec![int(Op::Lt, &[102])], vec![n - 1, n]),
+                        (vec![int(Op::Lte, &[100])], vec![n]),
+                        // `$exists: true` beside a value repeats the floor.
+                        (vec![int(Op::Gt, &[n + 98]), floor()], vec![1]),
+                    ] {
+                        for floor_first in [false, true] {
+                            let mut p = tight.clone();
+                            p.insert(if floor_first { 0 } else { p.len() }, floor());
+                            let (keys, stats) = page(
+                                c,
+                                &QuerySpec {
+                                    predicates: p.clone(),
+                                    limit: 20,
+                                    ..QuerySpec::default()
+                                },
+                            );
+                            assert_eq!(keys, want, "{p:?}");
+                            let (count, _, cost) =
+                                count_matching_capped_stats(c, &JOBS, &p, 1_000)?;
+                            assert_eq!(count, want.len() as u64, "{p:?}");
+                            costs.extend([stats.vm_steps, cost.vm_steps]);
+                        }
+                    }
+                    for p in [vec![floor()], vec![floor(), floor()]] {
+                        let (count, capped, cost) = count_matching_capped_stats(c, &JOBS, &p, 10)?;
+                        assert_eq!((count, capped), (10, true));
+                        costs.push(cost.vm_steps);
+                    }
+                    for descending in [false, true] {
+                        let mut s = spec(floor());
+                        s.sort = vec![Sort {
+                            field: "creationTime".into(),
+                            descending,
+                        }];
+                        let (keys, stats) = page(c, &s);
+                        let mut want: Vec<i64> = (1..=n).collect();
+                        if !descending {
+                            want.reverse();
+                        }
+                        want.truncate(20);
+                        assert_eq!(keys, want);
+                        costs.push(stats.vm_steps);
+                    }
+                    Ok(costs)
+                })
+                .unwrap()
+        };
+        let costs = run(2_000);
+        // Reading the probe's `SPARSE_ROWS` entries alone costs more.
+        assert!(costs.iter().all(|c| *c < SPARSE_ROWS), "{costs:?}");
+        assert_eq!(costs, run(8_000));
+    }
+
+    /// The same reads when few rows are dated: without a probe they still
+    /// never walk the undated history.
+    #[test]
+    fn an_unprobed_floor_never_walks_the_absent_rows() {
+        let run = |n: i64| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed(c, n, |_| ("a".into(), 4));
+                    c.execute(
+                        "UPDATE jobs SET created_at_ms = ?1 + 100 - key WHERE key > ?1 - 5",
+                        [n],
+                    )?;
+                    let int = |op, v| Predicate::new("creationTime", op, vec![Value::Int(v)]);
+                    let dated: Vec<i64> = (n - 4..=n).collect();
+                    let mut costs = Vec::new();
+                    for beside in [
+                        None,
+                        Some(int(Op::Lt, i64::MAX)),
+                        Some(int(Op::Lte, i64::MAX)),
+                        Some(int(Op::Gt, 1)),
+                    ] {
+                        let mut p = vec![int(Op::Gt, 0)];
+                        p.extend(beside);
+                        let (count, _, cost) = count_matching_capped_stats(c, &JOBS, &p, 1_000)?;
+                        assert_eq!(count, 5, "{p:?}");
+                        costs.push(cost.vm_steps);
+                        for (sort, descending) in [
+                            (None, false),
+                            (Some("creationTime"), false),
+                            (Some("creationTime"), true),
+                        ] {
+                            let s = QuerySpec {
+                                predicates: p.clone(),
+                                sort: sort
+                                    .map(|f| Sort {
+                                        field: f.into(),
+                                        descending,
+                                    })
+                                    .into_iter()
+                                    .collect(),
+                                limit: 20,
+                                ..QuerySpec::default()
+                            };
+                            let (keys, stats) = page(c, &s);
+                            let mut want = dated.clone();
+                            if sort.is_some() && !descending {
+                                want.reverse();
+                            }
+                            assert_eq!(keys, want, "{s:?}");
+                            costs.push(stats.vm_steps);
+                        }
+                    }
+                    Ok(costs)
+                })
+                .unwrap()
+        };
+        assert_eq!(run(2_000), run(8_000));
+    }
+
     /// Only a presence floor is a candidate: any other range is already
     /// planned as a seek, and a key range is compared unsigned.
     #[test]
@@ -473,7 +694,8 @@ mod tests {
                     vec![Value::Text("b".into())],
                 )];
                 assert!(driver(c, &p).is_some());
-                let (small, probe) = choose(c, &JOBS, &p, steps_for_rows(100)).unwrap();
+                let (small, probe) =
+                    choose(c, &JOBS, &p, Order::By(&[]), steps_for_rows(100)).unwrap();
                 assert!(small.is_none());
                 assert!(probe.budget_steps < steps_for_rows(100));
                 Ok(())

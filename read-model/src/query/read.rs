@@ -15,7 +15,7 @@ use super::compiler::{
     row_order_resolved,
 };
 use super::field::{ResourceDecl, Value};
-use super::negation;
+use super::negation::{self, Order};
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
 
 /// Candidate rows read per phase-1 chunk when residual predicates must be
@@ -201,7 +201,13 @@ fn select_page_in_batches<T>(
     // A negated filter or presence floor with few matches is read through
     // them (#4180, #5072). The probe is part of this read: its steps count
     // against the same budget.
-    let (driver, probe) = negation::choose(conn, resource, &spec.predicates, steps_left)?;
+    let (driver, probe) = negation::choose(
+        conn,
+        resource,
+        &spec.predicates,
+        Order::By(&spec.sort),
+        steps_left,
+    )?;
     stats.vm_steps = probe.vm_steps;
     steps_left = steps_left.saturating_sub(probe.budget_steps);
     loop {
@@ -411,7 +417,13 @@ pub fn candidate_keys(
     resource: &ResourceDecl,
     spec: &QuerySpec,
 ) -> Result<(Vec<i64>, QueryStats), ReadModelError> {
-    let (driver, probe) = negation::choose(conn, resource, &spec.predicates, u64::MAX)?;
+    let (driver, probe) = negation::choose(
+        conn,
+        resource,
+        &spec.predicates,
+        Order::By(&spec.sort),
+        u64::MAX,
+    )?;
     let q = compile_driven(resource, spec, None, spec.limit, driver.as_ref())?;
     let mut stmt = conn.prepare(&q.sql)?;
     let keys = stmt
@@ -436,7 +448,7 @@ fn count_source(
     steps: u64,
 ) -> Result<(String, Vec<Value>, negation::Probe), ReadModelError> {
     let mut w = exact_clauses(resource, predicates)?;
-    let (driver, probe) = negation::choose(conn, resource, predicates, steps)?;
+    let (driver, probe) = negation::choose(conn, resource, predicates, Order::Any, steps)?;
     if driver.is_none()
         && let Some(rows) = matching_rows_sql(resource, predicates, &w)
     {
