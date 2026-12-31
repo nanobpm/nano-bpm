@@ -186,9 +186,7 @@ async fn restart_the_bystander(
     for n in [0, 2, 3] {
         node.peers.fail_node(n).await;
     }
-    tokio::time::timeout(std::time::Duration::from_secs(90), node.raft_bootstrap())
-        .await
-        .expect("the restarted bystander boots");
+    boot_restarted(&node).await;
     node
 }
 

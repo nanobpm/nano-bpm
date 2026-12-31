@@ -90,6 +90,10 @@ where
     /// If a log is in use by a replication task, the purge is postponed and is stored in this
     /// field.
     pub(crate) purge_upto: Option<LogId<NID>>,
+
+    /// nanobpmn patch (nano-bpm#5040): the greatest log id a leader said it committed, in an
+    /// append-entries request this node accepted. Unlike `committed`, it can be past the last log.
+    pub(crate) leader_committed: Option<LogId<NID>>,
 }
 
 impl<NID, N, I> Default for RaftState<NID, N, I>
@@ -110,6 +114,7 @@ where
             accepted: Accepted::default(),
             io_state: IOState::default(),
             purge_upto: None,
+            leader_committed: None,
         }
     }
 }
@@ -376,6 +381,33 @@ where
     /// [Determine Server State]: crate::docs::data::vote#vote-and-membership-define-the-server-state
     pub(crate) fn is_leading(&self, id: &NID) -> bool {
         self.membership_state.contains(id) && self.vote.leader_id().voted_for().as_ref() == Some(id)
+    }
+
+    /// nanobpmn patch (nano-bpm#5040): whether the membership that names `id`, this node, as the
+    /// only voter is an old one, from the part of another leader's log received so far.
+    ///
+    /// While this node really is the only voter, nobody else can lead and nothing commits without
+    /// it. So the membership is old if this node accepted logs from another leader that is newer
+    /// than the leader that wrote it, or that committed logs this node does not have. A leader
+    /// that hands the group to this node writes the membership itself, and does neither.
+    ///
+    /// The vote alone does not tell: a node that is the only voter can learn the higher vote of an
+    /// unrelated leader. What was accepted is not persisted, so this is `false` after a restart
+    /// until the leader is heard again.
+    pub fn is_replaying_own_sole_vote(&self, id: &NID) -> bool {
+        let effective = self.membership_state.effective();
+        if !effective.voter_ids().eq([id.clone()]) {
+            return false;
+        }
+
+        let source = self.accepted.leader_id();
+        let is_me = |leader: Option<NID>| leader.as_ref() == Some(id);
+        if is_me(source.voted_for()) || is_me(self.vote_ref().leader_id().voted_for()) {
+            return false;
+        }
+
+        let written_by_older = effective.log_id().as_ref().map_or(false, |l| l.leader_id < source.to_committed());
+        written_by_older || self.leader_committed.as_ref() > self.last_log_id()
     }
 
     /// The node is leader
