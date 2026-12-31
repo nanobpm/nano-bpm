@@ -120,6 +120,7 @@ fn wait_state_sort_field<'a>(field: &str) -> query::SortField<WaitSortRow<'a>> {
             query::SortField::Num(|(ws, root)| root(ws.process_instance_key) as i128)
         }
         "elementId" => query::SortField::Text(|(ws, _)| ws.element_id.clone()),
+        "elementInstanceKey" => query::SortField::Num(|(ws, _)| ws.element_instance_key as i128),
         _ => query::SortField::Num(|(ws, _)| ws.element_instance_key as i128),
     }
 }
