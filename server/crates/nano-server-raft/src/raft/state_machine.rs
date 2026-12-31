@@ -1262,7 +1262,7 @@ pub struct PartitionSnapshotBuilder {
     /// cache publish, before the reap — so a test can prove a competing
     /// publisher cannot publish until this one releases the lock.
     #[cfg(test)]
-    test_publish_barrier: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
+    test_publish_barrier: Option<super::halt::BuildPublishBarrier>,
 }
 
 #[cfg(test)]
@@ -2052,7 +2052,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
             #[cfg(test)]
             test_writer_barrier: None,
             #[cfg(test)]
-            test_publish_barrier: None,
+            test_publish_barrier: self.halt.take_build_publish_barrier(),
         }
     }
 

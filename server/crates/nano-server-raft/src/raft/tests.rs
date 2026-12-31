@@ -3152,17 +3152,6 @@ async fn a_held_member_replicates_nothing_until_released() {
     follower.raft.shutdown().await.ok();
 }
 
-/// Keeps the core of `raft` handling requests, which go before notifications,
-/// until `stop` is set.
-fn keep_core_on_requests(raft: openraft::Raft<RaftConfig>, stop: Arc<AtomicBool>) {
-    raft.clone().external_request(move |_| {
-        if !stop.load(Ordering::SeqCst) {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            keep_core_on_requests(raft, stop);
-        }
-    });
-}
-
 /// #5061: a snapshot build that was already running counts as published before
 /// the core hears that it finished. Until then the core ignores a trigger, so
 /// a compaction that asked only once waited for a build nobody had started.
@@ -3187,33 +3176,19 @@ async fn compact_to_applied_is_not_lost_while_another_build_finishes() {
         .await
         .expect("deploy");
 
-    // Hold every build permit until the core is held too. The first build could
-    // otherwise finish, and the core hear of it, before the callback below runs.
-    let permits = snapshot_build_sem()
-        .acquire_many(snapshot_build_concurrency().max(1))
-        .await
-        .expect("hold every build permit");
+    // Park the first build once it is published. The core cannot hear that it
+    // finished until the build is released, however late this test runs.
+    let (reached, release) = (
+        Arc::new(tokio::sync::Barrier::new(2)),
+        Arc::new(tokio::sync::Barrier::new(2)),
+    );
+    leader.arm_build_publish_barrier((reached.clone(), release.clone()));
     let builds = leader.published_build_count();
     leader.raft.trigger().snapshot().await.expect("trigger");
-    // Hold the core until the build is published, then keep it on requests.
-    let (published, stop) = (
-        leader.published_builds_for_test(),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let (raft, stopped) = (leader.raft.clone(), stop.clone());
-    leader.raft.external_request(move |_| {
-        drop(permits);
-        tokio::task::block_in_place(|| {
-            while published.load(Ordering::SeqCst) <= builds {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        });
-        keep_core_on_requests(raft, stopped);
-    });
-    assert!(
-        wait_until(10_000, || leader.published_build_count() > builds).await,
-        "the first build is published"
-    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), reached.wait())
+        .await
+        .expect("the first build is published");
+    assert_eq!(leader.published_build_count(), builds + 1);
     let compacting = leader.clone();
     let compaction = tokio::spawn(async move { compacting.compact_to_applied(5_000).await });
     // The compaction triggers its own build while the core is still unaware
@@ -3228,7 +3203,7 @@ async fn compact_to_applied_is_not_lost_while_another_build_finishes() {
         .with_raft_state(|_| ())
         .await
         .expect("the core handled the trigger");
-    stop.store(true, Ordering::SeqCst);
+    release.wait().await;
     compaction
         .await
         .expect("join")

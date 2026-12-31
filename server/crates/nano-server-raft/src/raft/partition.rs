@@ -298,10 +298,11 @@ impl RaftPartition {
         self.published_builds.load(Ordering::SeqCst)
     }
 
-    /// Test hook: the counter of published snapshot builds itself.
+    /// Test hook: parks this member's next snapshot build once it is published,
+    /// before the core hears that it finished.
     #[cfg(test)]
-    pub(crate) fn published_builds_for_test(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.published_builds)
+    pub(super) fn arm_build_publish_barrier(&self, barrier: super::halt::BuildPublishBarrier) {
+        self.sm_halt.arm_build_publish_barrier(barrier);
     }
 
     /// Test hook: how many builds compactions have asked for. Once it moves, the
