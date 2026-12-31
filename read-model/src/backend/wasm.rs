@@ -56,6 +56,15 @@ pub(crate) fn open_connection(path: Option<&Path>) -> rusqlite::Result<Connectio
     Ok(conn)
 }
 
+/// Brings the empty in-memory database `conn` to what `build` makes of one. A
+/// test engine opens a single store, so there is nothing to copy it from.
+pub(crate) fn init_in_memory(
+    conn: &mut Connection,
+    build: fn(&Connection) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    build(conn)
+}
+
 /// SQLite's built-in WAL autocheckpoint threshold: the in-memory store has no
 /// WAL, so this only keeps the seam identical to the `native` backend's.
 pub(crate) fn wal_autocheckpoint_pages() -> i64 {

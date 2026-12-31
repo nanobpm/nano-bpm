@@ -377,6 +377,7 @@ fn schema(version: i64, tables: &[(&str, &[&str])]) -> SchemaInfo {
     SchemaInfo {
         version,
         digest_rules: HISTORY_DIGEST_RULES,
+        release_version: version,
         tables: tables
             .iter()
             .map(|(t, cols)| (t.to_string(), cols.iter().map(|c| c.to_string()).collect()))
@@ -543,6 +544,7 @@ fn no_plan_spans_the_deletion_reconcile() {
     let a = SchemaInfo {
         version: 29,
         digest_rules: HISTORY_DIGEST_RULES,
+        release_version: 29,
         tables: BTreeMap::from([("jobs".to_string(), BTreeSet::from(["key".to_string()]))]),
     };
     let b = SchemaInfo {
@@ -669,11 +671,13 @@ fn a_cross_version_plan_compares_lease_columns_by_text() {
     let old = SchemaInfo {
         digest_rules: HISTORY_DIGEST_RULES,
         version: 53,
+        release_version: 53,
         tables: tables.clone(),
     };
     let new = SchemaInfo {
         digest_rules: HISTORY_DIGEST_RULES,
         version: 54,
+        release_version: 54,
         tables,
     };
     let cross = DigestPlan::between(&old, &new).unwrap();
