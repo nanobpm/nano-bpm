@@ -112,6 +112,9 @@ base64 = "0.22.1"
 # Document content hashes and signed document links (#2905); also the mock
 # IdP's PKCE `code_verifier` check in tests (#2706).
 sha2 = "0.10"
+# `ServiceExt::oneshot`: a read forwarded by another voter runs through the
+# router in process (#4603). Tests drive the response-contract guard with it.
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7.0", features = ["cors"] }
 # Security config file (epic #2533): `--security-config <path>` TOML.
 toml = "0.8"
@@ -131,11 +134,6 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["use_std", "stats"] }
 
 [dev-dependencies]
 serde_json = "1.0.157"
-# Drives the response-contract guard end-to-end in unit tests: `ServiceExt::oneshot`
-# feeds a crafted request through a real axum Router + the guard layer so the
-# middleware's routing (MatchedPath), status/schema lookup, and 500-on-violation
-# rewrite are exercised exactly as in production.
-tower = { version = "0.5", features = ["util"] }
 # Test builds link the storage crate as a normal (non-test) library, so the
 # `#[cfg(test)]` hooks this binary's inline tests used to call in-crate (e.g.
 # `Journal::cold_spill_configured`) would vanish. `test-hooks` recompiles them

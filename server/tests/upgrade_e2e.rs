@@ -803,6 +803,73 @@ fn raft_last_purged(data: &Path, partition: u64) -> Option<u64> {
     state["last_purged"]["index"].as_u64()
 }
 
+/// Per partition, the last Raft log index the member with data directory `data`
+/// holds, applied or not: its last entry, else its purge point (-1 for an empty
+/// log). This, and not its applied index, decides whether a restarted member
+/// needs a snapshot: a peer that still has the next entry just sends it.
+fn held_log_ends(data: &Path) -> Vec<i128> {
+    (0..PARTITIONS)
+        .map(|p| {
+            raft_batches(data, p)
+                .last()
+                .map(|(i, _)| *i)
+                .or_else(|| raft_last_purged(data, p))
+                .map_or(-1, i128::from)
+        })
+        .collect()
+}
+
+/// [`held_log_ends`] of member `id`, which must be stopped: a running member
+/// can still receive entries after the read.
+fn held_by_stopped(c: &Cluster, id: usize) -> Vec<i128> {
+    assert!(
+        c.members[id].child.is_none(),
+        "node {id} must be stopped before its log end is read"
+    );
+    held_log_ends(&c.members[id].data)
+}
+
+/// Whether every member's purge points are past `held` on every partition.
+fn all_purged_past(purged: &[Vec<i128>], held: &[i128]) -> bool {
+    purged
+        .iter()
+        .all(|member| member.iter().zip(held).all(|(purged, held)| purged > held))
+}
+
+/// #5091, with the indices of the failed run: the stopped member applied
+/// through 4 on partition 0 but held entry 5. A peer purged through 5 still has
+/// entry 6, the next one the member needs, so no snapshot is due yet.
+#[test]
+fn a_member_is_behind_the_purge_point_only_past_its_last_held_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |p: u64, purged: Option<u64>, log: &str| {
+        let part = dir.path().join("raft").join(format!("p{p}"));
+        std::fs::create_dir_all(&part).unwrap();
+        let purged = purged.map(|index| serde_json::json!({ "index": index }));
+        let state = serde_json::json!({ "last_purged": purged });
+        std::fs::write(part.join("state.json"), state.to_string()).unwrap();
+        std::fs::write(part.join("seg-0.ndjson"), log).unwrap();
+    };
+    let entry = |i: u64| format!("{{\"log_id\":{{\"index\":{i}}},\"payload\":\"Blank\"}}\n");
+    // Entries past the applied index 4, the last one torn by the SIGKILL.
+    let torn = r#"{"log_id":{"index":6},"payl"#;
+    write(0, None, &format!("{}{}{torn}", entry(4), entry(5)));
+    write(1, None, &entry(3));
+    // Purged through its last entry, whose line is still in the segment.
+    write(2, Some(5), &entry(5));
+
+    let held = held_log_ends(dir.path());
+    assert_eq!(held, [5, 3, 5]);
+    let applied = [4, 3, 5];
+    let purged = [vec![5, 8, 8], vec![8, 8, 8]];
+    assert!(all_purged_past(&purged, &applied));
+    assert!(!all_purged_past(&purged, &held));
+    assert!(all_purged_past(&[vec![6, 8, 8], vec![8, 8, 8]], &held));
+
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(held_log_ends(empty.path()), [-1, -1, -1]);
+}
+
 /// The variant name of every replicated item in a `payload.Normal` batch
 /// (the externally-tagged key, or the bare string of a unit variant), and
 /// `"<empty batch>"` for a batch with no items (a leader's blank entry).
@@ -1803,9 +1870,8 @@ fn member_killed_mid_snapshot_install_from_an_old_peer_recovers() {
     // from a snapshot one of them streams.
     let lagging = NODES - 1;
     let up: Vec<usize> = (0..lagging).collect();
-    let behind = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
     kill_and_await_reelection(&mut c, lagging);
-    drive_until_purged_past(&c, &up, lagging, &behind, &mut keys);
+    let held = drive_until_purged_past(&c, &up, lagging, &mut keys);
     await_tip_snapshots(&c, &up, &mut keys);
 
     // Upgrade boot with the park armed; kill it once an install is in flight.
@@ -1841,10 +1907,10 @@ fn member_killed_mid_snapshot_install_from_an_old_peer_recovers() {
         let installed = raft_last_purged(&c.members[lagging].data, p)
             .expect("the restarted member purged its log through an installed snapshot");
         assert!(
-            i128::from(installed) > behind[p as usize],
+            i128::from(installed) > held[p as usize],
             "partition {p}: node {lagging} purged only through {installed}, not past its \
-             applied {}: it did not catch up by snapshot install",
-            behind[p as usize]
+             log end {}: it did not catch up by snapshot install",
+            held[p as usize]
         );
     }
     assert_restarted_matches_prefix(&c, lagging, Some(&mut keys));
@@ -1881,16 +1947,15 @@ fn restarted_member_behind_purge_point_needs_fresh_entries_to_match_prefix() {
 
     let lagging = 2;
     let up = [0, 1];
-    let behind = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
     kill_and_await_reelection(&mut c, lagging);
-    drive_until_purged_past(&c, &up, lagging, &behind, &mut keys);
+    let held = drive_until_purged_past(&c, &up, lagging, &mut keys);
     await_tip_snapshots(&c, &up, &mut keys);
     c.start(lagging, Bin::New);
     wait_ready(&c, lagging);
     wait_caught_up(&c, lagging);
 
     // Precondition, judged on one read per partition: node 2 caught up by
-    // snapshot install past its pre-kill applied index (its `last_purged`).
+    // snapshot install past the last entry it held when killed (`last_purged`).
     // Whether its log is still empty when read depends on what the peers
     // commit after the install (#4465), so the starvation itself (a passive
     // check never passes) is proven on a fixture:
@@ -1907,10 +1972,10 @@ fn restarted_member_behind_purge_point_needs_fresh_entries_to_match_prefix() {
              that reached it after the install, before any create through it: {arrived:?}"
         );
         assert!(
-            i128::from(installed) > behind[p as usize],
+            i128::from(installed) > held[p as usize],
             "partition {p}: node {lagging} purged only through {installed}, not past its \
-             applied {}: it did not catch up by snapshot install",
-            behind[p as usize]
+             log end {}: it did not catch up by snapshot install",
+            held[p as usize]
         );
     }
 
@@ -1918,6 +1983,134 @@ fn restarted_member_behind_purge_point_needs_fresh_entries_to_match_prefix() {
     // shared interval, which matches.
     assert_restarted_matches_prefix(&c, lagging, Some(&mut keys));
     assert_visible_everywhere(&mut c, &keys);
+    c.assert_no_divergence("after the snapshot install");
+}
+
+/// #5091 on a real cluster: a member is killed while it holds an entry that it
+/// has not applied. Partition 0's leader gets no answers, so its followers store
+/// the entry and nobody can commit it. Once it commits, the peers purge past the
+/// member's applied index while they still hold the next entry it needs. The
+/// member must catch up by snapshot install all the same, so the purge has to
+/// be driven past the last entry it holds. Runs only this build.
+#[test]
+#[ignore = "3-node Raft cluster; run via scripts/upgrade-harness.sh"]
+fn member_killed_with_unapplied_entries_catches_up_by_snapshot_install() {
+    let mut c = Cluster::new("unapplied-tail");
+    let gate = RaftAnswerGate::default();
+    // The followers of partition 0. Partitions 1 and 2 still commit while their
+    // answers are held: node 0 answers their leaders directly.
+    c.nodes = (0..NODES)
+        .map(|id| match id {
+            0 => format!("http://127.0.0.1:{}", c.port(id)),
+            _ => gate.front(c.port(id)),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    c.env.extend(PURGE_TUNING);
+    c.env.extend([
+        // Purge through every applied entry.
+        ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "1"),
+        ("NANOBPMN_RAFT_KEEP_LOGS", "0"),
+        // No follower may start an election while the answers are held.
+        ("NANOBPMN_RAFT_ELECTION_MIN_MS", "15000"),
+        ("NANOBPMN_RAFT_ELECTION_MAX_MS", "20000"),
+    ]);
+    for id in 0..NODES {
+        c.start(id, Bin::New);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    await_owners_lead(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_on_every_partition(&c, 0, "demo");
+    assert_visible_everywhere(&mut c, &keys);
+    await_caught_up(&c, "before the answers are held");
+
+    let lagging = 2;
+    let up = [0, 1];
+    let applied = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
+    gate.set_held(true);
+    // One create at a time until every partition has a new entry. Those on
+    // partition 0 get their answer once the gate opens.
+    let port = c.port(0);
+    let mut creates = Vec::new();
+    wait_for(
+        &format!("node {lagging} to store a new entry of every partition"),
+        Duration::from_secs(10),
+        || {
+            let held = held_log_ends(&c.members[lagging].data);
+            let stored = held
+                .iter()
+                .zip(&applied)
+                .all(|(held, applied)| held > applied);
+            if !stored {
+                creates.push(std::thread::spawn(move || {
+                    let body = r#"{"processDefinitionId":"demo"}"#;
+                    request_within(
+                        Duration::from_secs(60),
+                        port,
+                        "POST",
+                        "/v2/process-instances",
+                        Some(body),
+                    )
+                }));
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            stored
+        },
+        &c,
+    );
+    let at_kill = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
+    c.kill(lagging);
+    let held = held_by_stopped(&c, lagging);
+    eprintln!("[upgrade] node {lagging} killed with applied {at_kill:?} and log end {held:?}");
+    assert_eq!(at_kill[0], applied[0], "partition 0 committed while held");
+    assert!(held[0] > at_kill[0], "no unapplied entry on partition 0");
+    gate.set_held(false);
+    kill_and_await_reelection(&mut c, lagging);
+    for create in creates {
+        // The kill can cut off the answer of a create on the member's own
+        // partition; its outcome is then unknown, so its key is not checked.
+        if let Some((200, body)) = create.join().unwrap() {
+            let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+            keys.push(created["processInstanceKey"].as_str().unwrap().to_owned());
+        }
+    }
+    // The state that ended the old wait too early.
+    wait_for(
+        "the running members to purge past the applied index",
+        Duration::from_secs(60),
+        || {
+            up.iter()
+                .map(|&j| raft_field(&c, j, "purged"))
+                .collect::<Option<Vec<_>>>()
+                .is_some_and(|purged| all_purged_past(&purged, &applied))
+        },
+        &c,
+    );
+
+    assert_eq!(drive_until_purged_past(&c, &up, lagging, &mut keys), held);
+    c.env.push(("RUST_LOG", INSTALL_LOG_FILTER));
+    c.start(lagging, Bin::New);
+    wait_ready(&c, lagging);
+    wait_caught_up(&c, lagging);
+    let installed = installed_snapshot_indices(&c.log_of_boot(lagging, c.last_boot(lagging)));
+    assert!(
+        installed.len() >= PARTITIONS as usize,
+        "node {lagging} did not install a snapshot of every partition: {installed:?}"
+    );
+    for p in 0..PARTITIONS {
+        let purged = raft_last_purged(&c.members[lagging].data, p).map(i128::from);
+        assert!(
+            purged > Some(held[p as usize]),
+            "partition {p}: node {lagging} purged only through {purged:?}, not past its log end \
+             {}: it did not catch up by snapshot install",
+            held[p as usize]
+        );
+    }
+    assert_visible_everywhere(&mut c, &keys);
+    assert_same_engine_states(&c, "after the snapshot install");
     c.assert_no_divergence("after the snapshot install");
 }
 
@@ -5083,8 +5276,8 @@ fn capability_activation_survives_a_real_rolling_upgrade() {
     assert_same_engine_states(&c, "after replaying the activation");
 
     // ---- Step 3: one member down; the gate stays open.
-    let applied_before = raft_status(&c, last).expect("node answers the raft debug view");
     kill_and_await_reelection(&mut c, last);
+    let held = held_by_stopped(&c, last);
     deploy_resource(
         &c,
         0,
@@ -5095,7 +5288,7 @@ fn capability_activation_survives_a_real_rolling_upgrade() {
 
     // ---- Step 4: the member catches up by installing a snapshot.
     wait_for(
-        &format!("every partition leader to purge its log past node {last}'s applied index"),
+        &format!("every partition leader to purge its log past node {last}'s log end"),
         Duration::from_secs(420),
         || {
             let Some(status) = raft_status(&c, 0) else {
@@ -5105,7 +5298,7 @@ fn capability_activation_survives_a_real_rolling_upgrade() {
                 usize::try_from(status[p].0)
                     .ok()
                     .and_then(|leader| raft_purged(&c, leader))
-                    .is_some_and(|purged| purged[p] > applied_before[p].1)
+                    .is_some_and(|purged| purged[p] > held[p])
             });
             if !purged {
                 keys.extend(create_instances(&c, 0, 15));
@@ -5463,30 +5656,31 @@ fn teardown_round(c: &mut Cluster, via: &[usize], phase: &str) -> Vec<String> {
 }
 
 /// Creates `demo` instances through the running members `up` until each has
-/// purged, on every partition, past `behind` (stopped member `lagging`'s
-/// applied indices), so `lagging` can only catch up by snapshot install.
+/// purged, on every partition, past the last entry the stopped member `lagging`
+/// holds, so `lagging` can only catch up by snapshot install. Returns those
+/// last entries' indices.
 fn drive_until_purged_past(
     c: &Cluster,
     up: &[usize],
     lagging: usize,
-    behind: &[i128],
     keys: &mut Vec<String>,
-) {
+) -> Vec<i128> {
+    let held = held_by_stopped(c, lagging);
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut via = 0;
     loop {
         let purged: Option<Vec<Vec<i128>>> =
             up.iter().map(|&j| raft_field(c, j, "purged")).collect();
-        if purged.as_ref().is_some_and(|all| {
-            all.iter()
-                .all(|v| (0..PARTITIONS as usize).all(|p| v[p] > behind[p]))
-        }) {
-            eprintln!("[upgrade] purge points {purged:?} past node {lagging}'s applied {behind:?}");
-            break;
+        if purged
+            .as_ref()
+            .is_some_and(|all| all_purged_past(all, &held))
+        {
+            eprintln!("[upgrade] purge points {purged:?} past node {lagging}'s log end {held:?}");
+            return held;
         }
         assert!(
             Instant::now() < deadline,
-            "the running members never purged past node {lagging}'s applied {behind:?} \
+            "the running members never purged past node {lagging}'s log end {held:?} \
              (purged {purged:?})\n{}",
             tail(&c.all_logs())
         );
@@ -5623,9 +5817,9 @@ fn scope_teardown_probe_parses_with_di_for_every_element() {
 ///    state: its log matches its peers', every probe answers COMPLETED and
 ///    the teardowns journaled after the checkpoint are unchanged;
 /// 4. **snapshot install** — a member is stopped, the others run teardowns
-///    and purge their Raft logs past its last-applied index, and on restart
+///    and purge their Raft logs past its last log entry, and on restart
 ///    it catches up by installing snapshots (its boot log reports them, past
-///    its last-applied index), then serves the same state;
+///    its last log entry), then serves the same state;
 /// 5. **rollback refusal** — the old binary started on that member's
 ///    upgraded data directory refuses it with an explicit upgraded-data
 ///    error ([`classify_rollback`]); the member then rejoins on HEAD.
@@ -5774,10 +5968,9 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
     }
     let lagging = 2;
     let up = [0, 1];
-    let behind = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
     kill_and_await_reelection(&mut c, lagging);
     let mut missed = teardown_round(&mut c, &up, "while a member is down");
-    drive_until_purged_past(&c, &up, lagging, &behind, &mut keys);
+    let held = drive_until_purged_past(&c, &up, lagging, &mut keys);
     missed.extend(teardown_round(&mut c, &up, "after the purge"));
     c.env.push(("RUST_LOG", INSTALL_LOG_FILTER));
     c.start(lagging, Bin::New);
@@ -5790,21 +5983,21 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
     keys.extend(create_on_every_partition(&c, lagging, "demo"));
     wait_caught_up(&c, lagging);
     let installed = installed_snapshot_indices(&c.log_of_boot(lagging, c.last_boot(lagging)));
-    let floor = behind.iter().copied().min().unwrap_or(-1);
+    let floor = held.iter().copied().min().unwrap_or(-1);
     assert!(
         installed.len() >= PARTITIONS as usize && installed.iter().all(|&i| i128::from(i) > floor),
-        "node {lagging} did not catch up by snapshot install past its applied {behind:?}: \
+        "node {lagging} did not catch up by snapshot install past its log end {held:?}: \
          installed {installed:?}\n{}",
         tail(&c.log_of_boot(lagging, c.last_boot(lagging)))
     );
     let snapshot = raft_field(&c, lagging, "snapshot").expect("node answers /debug/raft");
     for p in 0..PARTITIONS as usize {
         assert!(
-            snapshot[p] > behind[p],
-            "partition {p}: node {lagging}'s snapshot {} is not past its applied {} \
+            snapshot[p] > held[p],
+            "partition {p}: node {lagging}'s snapshot {} is not past its log end {} \
              (a log catch-up, not an install)",
             snapshot[p],
-            behind[p]
+            held[p]
         );
     }
     probes.extend(missed);
@@ -6465,7 +6658,7 @@ fn assert_no_version_21_entry(c: &Cluster, phase: &str) {
 ///    its journal (staged records included) to the same state as its peers,
 ///    with fresh agreeing digest claims;
 /// 4. **snapshot install** — one member is stopped, the leaders' logs are
-///    compacted past its last applied index, and on restart it catches up by
+///    compacted past its last log entry, and on restart it catches up by
 ///    installing a snapshot streamed from the leader, to the same state;
 /// 5. **rollback refusal** — the previous release's binary started on that
 ///    upgraded data directory refuses it with an explicit incompatibility
@@ -6713,13 +6906,13 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
         wait_caught_up(&c, id);
     }
     let behind = NODES - 1;
-    let applied_before = raft_status(&c, behind).expect("node answers the raft debug view");
     kill_and_await_reelection(&mut c, behind);
+    let held = held_by_stopped(&c, behind);
     // Plain traffic grows every partition's log past the stopped member. (A
     // signal broadcast is best-effort while a partition's owner is down, so it
     // is not part of this step.)
     wait_for(
-        &format!("every partition leader to purge its log past node {behind}'s applied index"),
+        &format!("every partition leader to purge its log past node {behind}'s log end"),
         Duration::from_secs(420),
         || {
             let Some(status) = raft_status(&c, 0) else {
@@ -6729,7 +6922,7 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
                 usize::try_from(status[p].0)
                     .ok()
                     .and_then(|leader| raft_purged(&c, leader))
-                    .is_some_and(|purged| purged[p] > applied_before[p].1)
+                    .is_some_and(|purged| purged[p] > held[p])
             });
             if !purged {
                 // Grow the logs until the next snapshot purges them.
@@ -9747,6 +9940,21 @@ impl RaftAnswerGate {
     }
 }
 
+/// Waits until every member sees each partition led by its owner.
+fn await_owners_lead(c: &Cluster) {
+    wait_for(
+        "every partition to be led by its owner",
+        Duration::from_secs(120),
+        || {
+            (0..c.members.len()).all(|id| {
+                raft_status(c, id)
+                    .is_some_and(|s| s.iter().enumerate().all(|(p, r)| r.0 == p as i128))
+            })
+        },
+        c,
+    );
+}
+
 /// Three voters and an observer, one of which runs this build. The observer
 /// leads no partition, so a broadcast through it knows no signal key before
 /// partition 0, led by [`FIRST_LEADER`], answered.
@@ -9814,24 +10022,9 @@ impl SlowBroadcast {
             waiters[nanobpmn_engine_core::partition_of(key) as usize] += 1;
         }
         let s = Self { c, gate, waiters };
-        s.await_owners_lead();
+        await_owners_lead(&s.c);
         s.await_deliveries("before the broadcast", |d| d == [0, 0, 0]);
         Some(s)
-    }
-
-    /// Waits until every member sees each partition led by its owner.
-    fn await_owners_lead(&self) {
-        wait_for(
-            "every partition to be led by its owner",
-            Duration::from_secs(120),
-            || {
-                (0..self.c.members.len()).all(|id| {
-                    raft_status(&self.c, id)
-                        .is_some_and(|s| s.iter().enumerate().all(|(p, r)| r.0 == p as i128))
-                })
-            },
-            &self.c,
-        );
     }
 
     fn broadcast(&self) -> (u16, String) {
@@ -9933,7 +10126,7 @@ impl SlowBroadcast {
     /// once more. It also bounds the wait for a late duplicate of the first.
     fn finish(self, first: &[usize]) {
         let c = &self.c;
-        self.await_owners_lead();
+        await_owners_lead(c);
         let (status, body) = self.broadcast();
         assert_eq!(status, 200, "{body}");
         let want: Vec<usize> = first.iter().map(|d| d + 1).collect();

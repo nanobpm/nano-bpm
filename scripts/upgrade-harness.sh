@@ -37,13 +37,13 @@
 #   scripts/upgrade-harness.sh go-live-ref            # newest v* tag whose `standby go-live` HEAD can use
 #                                                     # (until one exists: the commit that added it)
 #   scripts/upgrade-harness.sh go-live-run OUTDIR [REF] # go-live from REF to HEAD
-#                                                     # (server/tests/standby_go_live_e2e.rs, #4568);
+#                                                     # (server/tests/standby_go_live/cross_release.rs, #4568);
 #                                                     # a release tag runs its published binary (#5033),
 #                                                     # a commit is built from source
 #   scripts/upgrade-harness.sh standby-ref            # newest v* tag, if it can be a standby's source
 #                                                     # (empty: it has no standby source side yet)
 #   scripts/upgrade-harness.sh standby-run OUTDIR     # build it + upgrade through a standby
-#                                                     # (server/tests/standby_go_live_e2e.rs, #4335)
+#                                                     # (server/tests/standby_go_live/move_node.rs, #4335)
 #
 # REF is a release tag or a commit. With NANO_UPGRADE_ALLOW_UNRELEASED=1,
 # `old-ref` falls back to the newest base-branch commit in HEAD lacking
@@ -644,6 +644,18 @@ cmd_go_live_ref() {
   echo "$added"
 }
 
+# The ignored tests of standby_go_live_e2e whose function name starts with $1,
+# whatever module holds them. None is an error: cargo passes a filter that
+# matches nothing.
+go_live_tests() {
+  local listed
+  listed=$(cargo test --test standby_go_live_e2e -- --ignored --list "$1") || return 1
+  if ! sed -n 's/: test$//p' <<<"$listed" | grep -E "^(.*::)?$1[^:]*\$"; then
+    echo "::error::standby_go_live_e2e has no $1 tests" >&2
+    return 1
+  fi
+}
+
 # A release tag runs the binary that release published (#5033), any other REF a
 # build of its source. The handover crash points are in every build, switched on
 # by an environment variable, so both run every scenario.
@@ -666,14 +678,9 @@ cmd_go_live_run() {
     old=$(build_ref "$out" "$tag")
   fi
   cd "$ROOT/server"
-  # A filter that matches no test passes, so check that it matches.
-  listed=$(cargo test --test standby_go_live_e2e -- --ignored --list cross_release_)
-  if ! grep -q '^cross_release_.*: test$' <<<"$listed"; then
-    echo "::error::standby_go_live_e2e has no cross_release_ tests" >&2
-    exit 1
-  fi
+  listed=$(go_live_tests cross_release_)
   echo "these scenarios all run with $kind as the older source:" >&2
-  sed -n 's/^\(cross_release_.*\): test$/  \1/p' <<<"$listed" >&2
+  sed 's/^/  /' <<<"$listed" >&2
   NANO_UPGRADE_OLD_BIN="$old" \
     cargo test --test standby_go_live_e2e -- --ignored --test-threads=1 --nocapture cross_release_
 }
@@ -708,13 +715,15 @@ cmd_standby_ref() {
 }
 
 cmd_standby_run() {
-  local out="$1" tag old
+  local out="$1" tag old test
   tag=$(cmd_standby_ref)
   [ -n "$tag" ] || return 0
   echo "source release for the upgrade through a standby: $tag" >&2
   old=$(build_ref "$out" "$tag")
-  (cd "$ROOT/server" && NANOBPMN_PREVIOUS_RELEASE_BIN="$old" \
-    cargo test --test standby_go_live_e2e a_loaded_node_upgrades_through_a_standby -- --exact --ignored --nocapture)
+  cd "$ROOT/server"
+  test=$(go_live_tests a_loaded_node_upgrades_through_a_standby)
+  NANOBPMN_PREVIOUS_RELEASE_BIN="$old" \
+    cargo test --test standby_go_live_e2e "$test" -- --exact --ignored --nocapture
 }
 
 case "${1:-}" in
