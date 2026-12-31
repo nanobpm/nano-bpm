@@ -6499,7 +6499,7 @@ fn restore_terminal_archive_below_floor(
     skipped: &[&Event],
 ) -> rusqlite::Result<()> {
     if let Some((state, position)) = end {
-        shard.retract_lost_sequence_flows(position)?;
+        shard.retract_lost_sequence_flows(state, position)?;
         shard.retract_archived_running(state, position)?;
     }
     // Best-effort: an archive read failure must not abort boot recovery of
@@ -6637,7 +6637,7 @@ fn reseed_from_engine_state(
     shard.reset_for_reseed()?;
     // #4554: the reset carried the taken flows over, lost ones included. Drop
     // those before the tail's flows below merge into them.
-    shard.retract_lost_sequence_flows(total)?;
+    shard.retract_lost_sequence_flows(state, total)?;
     shard.seed_from_engine_state(state)?;
     // #3206 review: the snapshot carries no traversal history, so the
     // surviving tail's taken flows are projected here, before the tail's

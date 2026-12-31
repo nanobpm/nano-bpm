@@ -136,6 +136,8 @@ pub const MIGRATION_CHANGES: &[MigrationChange] = &[
     // Stamps every existing row with the warm cursor.
     col(61, "sequence_flows_taken", "event_position"),
     col(61, "sequence_flow_ids_taken", "event_position"),
+    col(61, "sequence_flows_taken", "origin_position"),
+    col(61, "sequence_flow_ids_taken", "origin_position"),
 ];
 
 /// Every change in what the *projection* stores, by the first schema version
