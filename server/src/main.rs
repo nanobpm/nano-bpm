@@ -37369,8 +37369,33 @@ async fn main() {
     // Build the generated (spec-first) console router while `server` is still
     // available — it is moved into the gateway router below.
     #[cfg(feature = "console")]
-    let gen_console_router =
-        nanobpm_console_api::server::new::<ServerImpl, ServerImpl, ()>(server.clone());
+    let gen_console_router = {
+        let routed = voter_route::ReadRouted::new(server.clone());
+        let catalog = routed.clone();
+        let app = nanobpm_console_api::server::new::<_, ServerImpl, ()>(routed);
+        let catalog_app =
+            axum::Router::new()
+                // Processes exposed as MCP tools (issue #1612): the console view of
+                // what `/mcp/processes` offers an AI agent. Built by the MCP module
+                // from the same resolver/descriptor `tools/list` uses (never
+                // re-derived in TypeScript), plus the `NANOBPM_MCP_ENABLED` state.
+                // A GET observability read, served in observe mode too.
+                .route(
+                    "/console/api/mcp/processes",
+                    axum::routing::get(move || {
+                        let routed = catalog.clone();
+                        // Scan admission on a blocking worker (#4392).
+                        async move {
+                            mcp::processes_tools::console_catalog_response(routed.as_ref()).await
+                        }
+                    }),
+                );
+        // Outside the routing: a peer's answer has the peer's enablement.
+        let catalog_app = voter_route::wrap(catalog_app, &server).layer(axum::middleware::from_fn(
+            mcp::processes_tools::with_local_enablement,
+        ));
+        voter_route::wrap(app, &server).merge(catalog_app)
+    };
 
     // Captured for the /debug/raft diagnostic route before `server` is moved into
     // the generated router below.
@@ -37492,10 +37517,6 @@ async fn main() {
     let alias_server = server.clone();
     let engine_enforcement_status = std::sync::Arc::clone(&server.engine_enforcement);
     let layout_router = layout_group::router(server.layout_group.clone());
-    // The console's read-only MCP processes view (issue #1612) reads the same
-    // tool catalog the `/mcp/processes` server lists.
-    #[cfg(feature = "console")]
-    let mcp_catalog_server = server.clone();
 
     let voter_server = server.clone();
     let mut app = nanobpm_gateway_rest::server::new::<_, ServerImpl, (), RestCaller>(
@@ -37618,8 +37639,15 @@ async fn main() {
     // deliberately outside its scope. Off/lenient/strict via
     // NANOBPM_RESPONSE_VALIDATION (default: strict).
     app = app.layer(axum::middleware::from_fn(response_contract::guard));
-    // A read goes to a voter's complete, caught-up read model (#4603).
-    app = voter_route::layer(app, &voter_server);
+    // A read goes to a voter's complete, caught-up read model (#4603), also
+    // one of the console or an MCP tool (#4808). A peer may ask for any of them,
+    // whether or not this node serves the console and MCP to clients.
+    app = voter_route::wrap(app, &voter_server);
+    let mcp_router = voter_route::wrap(mcp::mcp_router(mcp_server), &voter_server);
+    let peer_reads = app.clone().merge(mcp_router.clone());
+    #[cfg(feature = "console")]
+    let peer_reads = peer_reads.merge(gen_console_router.clone());
+    voter_route::start(peer_reads, &voter_server);
     // Document uploads may exceed axum's default 2 MiB body limit (#2905).
     app = app.layer(axum::middleware::from_fn(documents::body_limit_layer));
     // Offset paging past the maximum result window is a 400 on every search
@@ -37697,22 +37725,6 @@ async fn main() {
             // thresholds are computed once (never in TypeScript). A GET
             // observability read, served in observe (read-only) mode too, gated by
             // the console feature + `console_enabled()` like the other reads.
-            // Processes exposed as MCP tools (issue #1612): the console view of
-            // what `/mcp/processes` offers an AI agent. Built by the MCP module
-            // from the same resolver/descriptor `tools/list` uses (never
-            // re-derived in TypeScript), plus the `NANOBPM_MCP_ENABLED` state.
-            // A GET observability read, served in observe mode too.
-            {
-                let srv = mcp_catalog_server.clone();
-                console = console.route(
-                    "/console/api/mcp/processes",
-                    axum::routing::get(move || {
-                        let srv = srv.clone();
-                        // Scan admission on a blocking worker (#4392).
-                        async move { mcp::processes_tools::console_catalog_response(&srv).await }
-                    }),
-                );
-            }
             console = console.route(
                 "/console/api/provisioning",
                 axum::routing::get(|| async { axum::Json(crate::provisioning::latest()) }),
@@ -37756,7 +37768,7 @@ async fn main() {
     // `mcp_auth`, which applies the shared `ApiAuthBasic` credential
     // extraction the generated `/v2` handlers use (see server/src/mcp/mod.rs).
     if mcp::mcp_enabled() {
-        app = app.merge(mcp::mcp_router(mcp_server));
+        app = app.merge(mcp_router);
         tracing::info!(
             "MCP gateway enabled: {}",
             mcp::mcp_endpoint_paths().join(", ")
