@@ -2960,10 +2960,8 @@ impl ReadModel {
     ) -> usize {
         // Each shard reconciles only the candidates it captured itself, so a
         // shard never runs UPDATEs for keys another shard owns (2·O, not 2·S·O).
-        self.topo()
-            .shards
-            .iter()
-            .zip(candidates.per_shard.iter())
+        let scanned = candidates.per_shard.iter();
+        scanned
             .map(|(s, keys)| s.reconcile_orphaned_active(keys, live))
             .sum()
     }
@@ -2978,10 +2976,8 @@ impl ReadModel {
         live: &std::collections::BTreeSet<Key>,
         collected: &std::collections::BTreeSet<u64>,
     ) -> usize {
-        self.topo()
-            .shards
-            .iter()
-            .zip(candidates.per_shard.iter())
+        let scanned = candidates.per_shard.iter();
+        scanned
             .map(|(s, keys)| s.reconcile_orphaned_active_scoped(keys, live, Some(collected)))
             .sum()
     }
@@ -3041,7 +3037,7 @@ impl ReadModel {
                 .topo()
                 .shards
                 .iter()
-                .map(|s| s.active_instance_keys_where(suspect))
+                .map(|s| (Arc::clone(s), s.active_instance_keys_where(suspect)))
                 .collect(),
         }
     }
@@ -3055,7 +3051,7 @@ impl ReadModel {
                 .topo()
                 .shards
                 .iter()
-                .map(|s| s.active_instance_candidates())
+                .map(|s| (Arc::clone(s), s.active_instance_candidates()))
                 .collect(),
         }
     }
@@ -3111,17 +3107,19 @@ impl ReadModel {
 }
 
 /// Orphan-retire candidates captured by [`ReadModel::active_instance_candidates`],
-/// kept grouped by the shard that owns them (index-aligned with the shards) so
-/// reconciliation dispatches each key only to its own shard.
-#[derive(Debug, Clone, Default)]
+/// each group kept with the shard it was read from. A key is a suspect only in
+/// that shard: the model may swap a partition's shard before the retirement
+/// runs, and the same key may be a running instance in the successor (#4988
+/// review).
+#[derive(Clone, Default)]
 pub struct OrphanCandidates {
-    per_shard: Vec<Vec<Key>>,
+    per_shard: Vec<(Arc<ReadStore>, Vec<Key>)>,
 }
 
 impl OrphanCandidates {
     /// Total captured candidates across all shards.
     pub fn len(&self) -> usize {
-        self.per_shard.iter().map(Vec::len).sum()
+        self.per_shard.iter().map(|(_, keys)| keys.len()).sum()
     }
 
     /// Whether no candidate was captured.
@@ -3129,18 +3127,20 @@ impl OrphanCandidates {
         self.len() == 0
     }
 
-    /// The candidates whose key partition `pid` minted.
-    pub fn of_partition(&self, pid: u64) -> Vec<Key> {
-        let keys = self.per_shard.iter().flatten().copied();
-        keys.filter(|k| partition_of(*k) == pid).collect()
+    /// The candidates read from `shard`, or `None` when it was not scanned (it
+    /// replaced the scanned one since): nothing is known about its rows.
+    pub fn of_shard(&self, shard: &Arc<ReadStore>) -> Option<&[Key]> {
+        let mut scanned = self.per_shard.iter();
+        let (_, keys) = scanned.find(|(s, _)| Arc::ptr_eq(s, shard))?;
+        Some(keys)
     }
 
     /// Keeps only the candidates `keep` accepts (#3723): the orphan sweep
     /// drops every key whose partition's live set it could not collect, so an
     /// unavailable partition can never make its running instances look orphaned.
     pub fn retain(&mut self, keep: impl Fn(Key) -> bool) {
-        for shard in &mut self.per_shard {
-            shard.retain(|k| keep(*k));
+        for (_, keys) in &mut self.per_shard {
+            keys.retain(|k| keep(*k));
         }
     }
 }
@@ -4010,7 +4010,8 @@ mod tests {
         s1.export(&[&created(20)]).unwrap();
         let model = ReadModel::from_shards(vec![(0, s0), (1, s1)]);
         let candidates = model.active_instance_candidates();
-        assert_eq!(candidates.per_shard, vec![vec![10, 11], vec![20]]);
+        let keys = candidates.per_shard.iter().map(|(_, keys)| keys.as_slice());
+        assert_eq!(keys.collect::<Vec<_>>(), [&[10, 11][..], &[20]]);
         assert_eq!(candidates.len(), 3);
         let live = std::collections::BTreeSet::from([11]);
         assert_eq!(model.reconcile_orphaned_active(&candidates, &live), 2);
@@ -4050,10 +4051,9 @@ mod tests {
         let live = std::collections::BTreeSet::from([p1, unowned]);
         assert_eq!(model.restore_live_completed(&live), 1);
         assert_eq!(model.active_instance_count(), 1);
-        assert_eq!(
-            model.active_instance_candidates().per_shard,
-            vec![Vec::<Key>::new(), vec![p1]]
-        );
+        let active = model.active_instance_candidates();
+        let keys = active.per_shard.iter().map(|(_, keys)| keys.as_slice());
+        assert_eq!(keys.collect::<Vec<_>>(), [&[][..], &[p1]]);
     }
 
     #[test]

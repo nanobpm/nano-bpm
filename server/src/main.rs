@@ -5648,7 +5648,9 @@ fn restore_then_publish(
     restored
 }
 
-fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) {
+/// Returns what this call moved the gauge by, which saturation makes smaller
+/// than `delta`. Two loads around the call would count other writers too.
+fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) -> i64 {
     let mut cur = gauge.load(Ordering::Relaxed);
     loop {
         let next = if delta >= 0 {
@@ -5657,7 +5659,10 @@ fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) {
             cur.saturating_sub(delta.unsigned_abs() as usize)
         };
         match gauge.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return,
+            Ok(_) => {
+                let moved = i64::try_from(next.abs_diff(cur)).unwrap_or(i64::MAX);
+                return if delta >= 0 { moved } else { -moved };
+            }
             Err(observed) => cur = observed,
         }
     }
