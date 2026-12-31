@@ -277,6 +277,27 @@ impl ServerImpl {
     }
 }
 
+/// What a peer said about a partition, for a node that holds part of lineage
+/// `epoch` of it.
+fn said(peer: PeerLineage, epoch: u64) -> String {
+    let holds = |h: History| {
+        let lineage = if h.epoch == epoch {
+            "the same lineage".to_string()
+        } else {
+            format!("the lineage of epoch {}", h.epoch)
+        };
+        format!("holds {} log entries of {lineage}", h.entries)
+    };
+    match peer {
+        PeerLineage::Unknown => "does not answer".to_string(),
+        PeerLineage::Pending => "is still starting".to_string(),
+        PeerLineage::Empty => "holds nothing".to_string(),
+        PeerLineage::Holds(h) => holds(h),
+        PeerLineage::HoldsPart(h) => format!("{}, maybe only a part", holds(h)),
+        PeerLineage::Leads(h) => format!("leads and {}", holds(h)),
+    }
+}
+
 /// The replicas of `p` in the order in which they win a tie: the owner first,
 /// then the others, rotated so that one dead node's partitions spread over the
 /// survivors. Every node computes the same order.
@@ -698,8 +719,14 @@ impl ServerImpl {
                          that node, or give the rest up: put an empty node at its address (with \
                          NANOBPMN_LEAD_FROM_EMPTY=1 if another replica is down too), or \
                          restart another replica with NANOBPMN_LEAD_FROM_EMPTY=1 (restarting \
-                         this node drops its part)",
-                        node(from)
+                         this node drops its part); the other replicas: {}",
+                        node(from),
+                        nodes
+                            .iter()
+                            .zip(&peers)
+                            .map(|(n, peer)| format!("node {n} {}", said(*peer, local.epoch)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ),
                 )
             }

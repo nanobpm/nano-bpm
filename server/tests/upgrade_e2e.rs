@@ -8886,6 +8886,12 @@ fn leads_handed_off(c: &Cluster, id: usize) -> bool {
     handed_off_row(c, id, "state").as_deref() == Some("Leader")
 }
 
+/// Whether member `id` answers that it does not lead [`HANDED_OFF`]. No answer
+/// is not enough: it could hide a leader.
+fn says_it_does_not_lead_handed_off(c: &Cluster, id: usize) -> bool {
+    handed_off_row(c, id, "state").is_some_and(|state| state != "Leader")
+}
+
 /// Waits until all members agree on every partition's leader and applied index.
 ///
 /// In `leader-durable` mode a member that lags can take a partition over when
@@ -9003,7 +9009,7 @@ fn refused_rejoin(name: &str) -> Option<RefusedRejoin> {
     wait_for(
         "the owner to get the partition back",
         Duration::from_secs(90),
-        || leads_handed_off(&c, HANDED_OFF) && !leads_handed_off(&c, former),
+        || leads_handed_off(&c, HANDED_OFF) && says_it_does_not_lead_handed_off(&c, former),
         &c,
     );
     let logged = c.log_of_boot(HANDED_OFF, c.last_boot(HANDED_OFF));
@@ -9032,8 +9038,8 @@ fn refused_rejoin(name: &str) -> Option<RefusedRejoin> {
     let until = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until {
         assert!(
-            !leads_handed_off(&c, former),
-            "the former leader leads beside node {HANDED_OFF}\n{}",
+            says_it_does_not_lead_handed_off(&c, former),
+            "the former leader does not answer, or leads beside node {HANDED_OFF}\n{}",
             tail(&c.all_logs())
         );
         std::thread::sleep(Duration::from_millis(200));
@@ -9205,9 +9211,15 @@ fn restart_with_part(c: &mut Cluster, part: u64) {
 
 /// Kills `also` and the owner. Waits until [`COPYING`] says that it does not lead
 /// [`COPIED`] because it holds `part` entries of at least `all` and the owner is
-/// silent, and checks that nobody leads it, then and well past the takeover
-/// grace.
-fn assert_waits_for_the_owner(c: &mut Cluster, also: Option<usize>, part: u64, all: u64) {
+/// silent, and that [`OLD_PEER`] told it `old_peer_said`, and checks that nobody
+/// leads it, then and well past the takeover grace.
+fn assert_waits_for_the_owner(
+    c: &mut Cluster,
+    also: Option<usize>,
+    part: u64,
+    all: u64,
+    old_peer_said: &str,
+) {
     // The leader may add entries of its own at any time, so what it announced
     // to the restarted node lies between `all` and this.
     let at_most = copied_entries(c, COPIED).expect("the leader's log");
@@ -9218,8 +9230,8 @@ fn assert_waits_for_the_owner(c: &mut Cluster, also: Option<usize>, part: u64, a
     let no_leader = || {
         for id in (0..NODES).filter(|&id| c.members[id].child.is_some()) {
             assert!(
-                !leads_handed_off(c, id),
-                "node {id} leads partition {COPIED}\n{}",
+                says_it_does_not_lead_handed_off(c, id),
+                "node {id} does not answer, or leads partition {COPIED}\n{}",
                 tail(&c.all_logs())
             );
         }
@@ -9227,9 +9239,12 @@ fn assert_waits_for_the_owner(c: &mut Cluster, also: Option<usize>, part: u64, a
     let row = format!("partition={COPIED} node={COPYING} ");
     let held = format!("{FIRST_COPY_MARK} ({part} of ");
     let missing = format!(" log entries) and node {COPIED}, ");
+    let told = format!("node {OLD_PEER} {old_peer_said}");
     let gives_reason = |l: &str| {
+        let others = l.split_once("; the other replicas: ").map(|(_, said)| said);
         l.starts_with("lineage_gate=")
             && l.contains(&row)
+            && others.is_some_and(|said| said.contains(&told))
             && l.split_once(&held)
                 .and_then(|(_, rest)| rest.split_once(&missing))
                 .and_then(|(of, _)| of.parse().ok())
@@ -9274,7 +9289,7 @@ fn a_follower_completes_its_first_copy_from_an_older_leader_before_it_leads() {
 
     restart_with_part(&mut c, part);
     // The old release takes over from any copy, so its follower is stopped too.
-    assert_waits_for_the_owner(&mut c, Some(OLD_PEER), part, all);
+    assert_waits_for_the_owner(&mut c, Some(OLD_PEER), part, all, "does not answer");
 
     std::fs::remove_file(copy_limits(&c, COPYING)).unwrap();
     for id in [COPIED, OLD_PEER] {
@@ -9328,7 +9343,10 @@ fn an_older_peer_does_not_vouch_for_its_copy() {
 
     restart_with_part(&mut c, part);
     assert_eq!(copied_entries(&c, OLD_PEER), Some(shorter));
-    assert_waits_for_the_owner(&mut c, None, part, all);
+    // It decoded the old peer's report, so it is not only the silent owner that
+    // makes it wait.
+    let said = format!("holds {shorter} log entries of the same lineage, maybe only a part");
+    assert_waits_for_the_owner(&mut c, None, part, all, &said);
     assert_eq!(copied_entries(&c, OLD_PEER), Some(shorter));
 
     for id in [COPIED, COPYING] {

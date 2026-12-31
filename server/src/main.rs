@@ -4539,14 +4539,7 @@ impl ServerImpl {
             ));
         }
         part.observe_leader_commit(leader_commit, &resp);
-        if cut
-            && !matches!(
-                resp,
-                crate::raft_net::RaftRpcResponse::AppendEntries(
-                    openraft::raft::AppendEntriesResponse::Conflict(_)
-                )
-            )
-        {
+        if cut && crate::raft::acknowledges_all(&resp) {
             return Err((500u16, "the first copy is cut off".to_string()));
         }
         serde_json::to_value(resp).map_err(|e| (500u16, format!("encode raft response: {e}")))

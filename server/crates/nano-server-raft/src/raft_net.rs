@@ -837,11 +837,10 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
         let cut = crate::raft::debug_copy_limit(self.partition, Some(self.target))
             .is_some_and(|limit| crate::raft::cut_copy(limit, &mut req) == Ok(true));
         let resp = self.send(req).await.map_err(|e| self.unreachable(e))?;
+        if cut && crate::raft::acknowledges_all(&resp) {
+            return Err(self.unreachable(TransportError("debug: entries were held back".into())));
+        }
         match resp {
-            // The target did not get all that openraft would count as matched.
-            RaftRpcResponse::AppendEntries(AppendEntriesResponse::Success) if cut => {
-                Err(self.unreachable(TransportError("debug: entries were held back".into())))
-            }
             RaftRpcResponse::AppendEntries(r) => Ok(r),
             _ => Err(self.mismatch()),
         }

@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::raft_net::RaftRpcRequest;
+use openraft::raft::AppendEntriesResponse;
+
+use crate::raft_net::{RaftRpcRequest, RaftRpcResponse};
 
 /// Names a file of limits, separated by whitespace and read again for each
 /// message, so removing one lets the copy go on:
@@ -46,7 +48,8 @@ fn listed(limits: &str, partition: u64, to: Option<u64>) -> Option<u64> {
 }
 
 /// Drops the log entries past the first `limit` from `req`. `Ok(true)`: some
-/// were dropped, so the sender must not take the answer as an acknowledgement.
+/// were dropped, so the sender must not take the answer as an acknowledgement
+/// ([`acknowledges_all`]).
 /// `Err`: `req` is a snapshot that covers more, which must not be dispatched.
 pub fn cut_copy(limit: u64, req: &mut RaftRpcRequest) -> Result<bool, &'static str> {
     match req {
@@ -62,6 +65,17 @@ pub fn cut_copy(limit: u64, req: &mut RaftRpcRequest) -> Result<bool, &'static s
         }
         RaftRpcRequest::InstallSnapshot(_) | RaftRpcRequest::Vote(_) => Ok(false),
     }
+}
+
+/// Whether openraft takes `resp` to mean that the follower holds every entry of
+/// the request, which is wrong for one that [`cut_copy`] shortened. Any other
+/// answer must reach the leader as it is: it steps down on a `HigherVote`, but
+/// only retries an error.
+pub fn acknowledges_all(resp: &RaftRpcResponse) -> bool {
+    matches!(
+        resp,
+        RaftRpcResponse::AppendEntries(AppendEntriesResponse::Success)
+    )
 }
 
 #[cfg(test)]
@@ -108,6 +122,20 @@ mod tests {
                 unreachable!("still an append")
             };
             assert_eq!(req.entries.len(), kept);
+        }
+    }
+
+    #[test]
+    fn only_a_full_acknowledgement_is_withheld() {
+        let answer = RaftRpcResponse::AppendEntries;
+        assert!(acknowledges_all(&answer(AppendEntriesResponse::Success)));
+        for passed_on in [
+            AppendEntriesResponse::HigherVote(Vote::new_committed(2, 1)),
+            AppendEntriesResponse::Conflict(None),
+            // It names the last entry the follower holds.
+            AppendEntriesResponse::PartialSuccess(Some(at(2))),
+        ] {
+            assert!(!acknowledges_all(&answer(passed_on)));
         }
     }
 

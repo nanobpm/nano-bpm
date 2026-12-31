@@ -2,6 +2,7 @@
 //! directories, OS kills and disk loss, shared by the crash e2e suites.
 #![allow(dead_code, reason = "each suite uses its own subset")]
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -289,6 +290,79 @@ pub fn raft_view_of(port: u16, p: u64) -> Option<RaftView> {
             applied: num("applied")?,
         })
     })
+}
+
+/// Whether member `id` leads partition `p`, as it says itself. A member that
+/// may not host `p` yet has no row for it, but says that it holds it back.
+/// `None`: it does not answer, or says nothing about `p`.
+pub fn says_it_leads(c: &Cluster, id: usize, p: u64) -> Option<bool> {
+    let body = debug_raft(c, id)?;
+    let row = format!("partition={p} ");
+    let held = format!("lineage_gate=held {row}");
+    match body.lines().find(|l| l.starts_with(&row)) {
+        Some(l) => Some(l.split_whitespace().any(|kv| kv == "state=Leader")),
+        None => body.lines().any(|l| l.starts_with(&held)).then_some(false),
+    }
+}
+
+/// Every member of `ids` says that it does not lead partition `p`. No answer is
+/// a failure too: it could hide a leader.
+pub fn assert_none_leads(c: &Cluster, ids: &[usize], p: u64, why: &str) {
+    for &id in ids {
+        assert_eq!(
+            says_it_leads(c, id, p),
+            Some(false),
+            "node {id} must say that it does not lead partition {p}: {why}"
+        );
+    }
+}
+
+/// [`assert_none_leads`], again and again for `limit`, and at least once.
+pub fn assert_none_leads_for(c: &Cluster, ids: &[usize], p: u64, limit: Duration, why: &str) {
+    let until = Instant::now() + limit;
+    loop {
+        assert_none_leads(c, ids, p, why);
+        if Instant::now() >= until {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The active instances of partition `p` in member `id`'s own engine, each with
+/// the states of its jobs (`/debug/instances`, which changes nothing). `None`:
+/// no answer, or one that does not list them all.
+pub fn held_work(c: &Cluster, id: usize, p: u64) -> Option<BTreeMap<u64, Vec<String>>> {
+    let (200, body) = request(c.port(id), "GET", "/debug/instances", None)? else {
+        return None;
+    };
+    let row = format!("partition={p} ");
+    let part: Vec<&str> = body
+        .lines()
+        .skip_while(|l| !l.starts_with(&row))
+        .skip(1)
+        .take_while(|l| !l.starts_with("partition="))
+        .map(str::trim)
+        .collect();
+    let states = part.iter().find_map(|l| l.strip_prefix("instances={"))?;
+    let active: usize = match states.split_once('}')?.0.split_once("\"Active\": ") {
+        Some((_, n)) => n.split(',').next()?.parse().ok()?,
+        None => 0,
+    };
+    let held: BTreeMap<u64, Vec<String>> = part
+        .iter()
+        .filter_map(|l| {
+            let (key, rest) = l.strip_prefix("inst=")?.split_once(' ')?;
+            let (_, jobs) = rest.split_once(" jobs=[")?;
+            // Each job is printed as `"State(act=.. ..)"`.
+            let states = jobs.split("(act=").filter_map(|j| j.rsplit('"').next());
+            let mut states: Vec<String> = states.map(str::to_string).collect();
+            states.pop();
+            Some((key.parse().ok()?, states))
+        })
+        .collect();
+    // The answer lists at most 20 instances, and none that is spilled to disk.
+    (held.len() == active).then_some(held)
 }
 
 /// Waits until every running member names `leader` as the leader of [`P`] and

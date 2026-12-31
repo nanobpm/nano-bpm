@@ -730,6 +730,8 @@ say how far the copy got and which node to start:
 lineage_gate=declined partition=1 node=0 reason="this node's first copy of it is not complete (120 of 4500 log entries) and node 1, which may hold the rest, does not answer; ..."
 ```
 
+The end of that reason lists what each other replica said it holds.
+
 If two nodes wait, one can name the other because that one holds more: follow the one
 that says `first copy`. If the leader never returns, the most that is left is the part
 that node holds, **in memory: restarting it drops that part**. So do not restart it.
