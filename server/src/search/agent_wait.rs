@@ -817,8 +817,8 @@ impl ServerImpl {
                     ));
                 }
                 Err(AgentLayerError::Store) => return Err(()),
-                // Too many associated agents to bind: the in-memory
-                // pipeline below answers it (#4422).
+                // More than the layer's bounds allow: the in-memory
+                // pipeline below answers it (#4422, #4476).
                 Err(AgentLayerError::TooBroad) => {}
             }
         }
@@ -964,9 +964,22 @@ pub(crate) struct AgentLayerPlan {
 pub(crate) enum AgentLayerError {
     InvalidCursor(nanobpmn_search::query::InvalidCursor),
     Store,
-    /// The `elementInstanceKeys` filter matches more agents than one search
-    /// binds: the in-memory pipeline answers it (#4422).
+    /// The query layer cannot answer within its bounds: the
+    /// `elementInstanceKeys` filter matches more agents than one search binds
+    /// (#4422), or the page needs more work than its row and step budget pays
+    /// for (a wide date range sorted by another field, #4476). The in-memory
+    /// pipeline answers it.
     TooBroad,
+}
+
+impl From<nanobpmn_read_model::query::ReadModelError> for AgentLayerError {
+    fn from(e: nanobpmn_read_model::query::ReadModelError) -> Self {
+        use nanobpmn_read_model::query::ReadModelError;
+        match e {
+            ReadModelError::RowBudgetExceeded { .. } => Self::TooBroad,
+            _ => Self::Store,
+        }
+    }
 }
 
 /// Filter fields the layer pushes down, with their REST JSON names.
@@ -1257,7 +1270,6 @@ pub(crate) fn agent_layer_page(
         Cursor, PageDirection, QuerySpec, ReadOptions, RowBudget, count_matching,
         cursor_sort_values, merge_key_pages, select_page, validate,
     };
-    let store_err = |_| AgentLayerError::Store;
     let conns = snapshot.connections().map_err(|_| AgentLayerError::Store)?;
     let (predicates, association_reads) = agent_element_key_predicates(&conns, plan)?;
     let cursor = match plan.cursor {
@@ -1285,7 +1297,7 @@ pub(crate) fn agent_layer_page(
                 }
                 sort_values =
                     cursor_sort_values(conn, &AGENT_INSTANCES, &predicates, key as i64, &sort)
-                        .map_err(store_err)?;
+                        .map_err(AgentLayerError::from)?;
             }
             let sort_values = sort_values.ok_or(AgentLayerError::InvalidCursor(
                 nanobpmn_search::query::InvalidCursor { field },
@@ -1306,7 +1318,7 @@ pub(crate) fn agent_layer_page(
         cursor: cursor.map(|c| c.0),
         limit: plan.limit,
     };
-    validate(&AGENT_INSTANCES, &spec).map_err(store_err)?;
+    validate(&AGENT_INSTANCES, &spec).map_err(AgentLayerError::from)?;
     // Every predicate is pushed (no residual), so phase 1 reads at most
     // `limit + 1` index entries per shard.
     let opts = ReadOptions {
@@ -1324,7 +1336,7 @@ pub(crate) fn agent_layer_page(
                 |_, _, _| Ok(true),
                 |_, keys| Ok(keys.to_vec()),
             )
-            .map_err(store_err)?,
+            .map_err(AgentLayerError::from)?,
         );
     }
     let (keys, mut stats) = merge_key_pages(&AGENT_INSTANCES, &spec, pages);
@@ -1353,7 +1365,7 @@ pub(crate) fn agent_layer_page(
     let mut total: u64 = 0;
     for conn in &conns {
         total = total.saturating_add(
-            count_matching(conn, &AGENT_INSTANCES, &predicates).map_err(store_err)?,
+            count_matching(conn, &AGENT_INSTANCES, &predicates).map_err(AgentLayerError::from)?,
         );
     }
     let response = nanobpmn_search::query::pinned_page_response(
@@ -2012,5 +2024,40 @@ mod agent_layer_tests {
             .with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan)))
             .expect("snapshot");
         assert!(matches!(got, Err(super::AgentLayerError::TooBroad)));
+    }
+
+    /// #4476: a date range that must sort more agents than the step budget
+    /// pays for is answered by the in-memory pipeline, never failed.
+    #[tokio::test]
+    async fn a_wide_date_range_sorted_by_another_field_falls_back() {
+        use crate::apis::agent_instance::SearchAgentInstancesResponse as Resp;
+        let mut server = ServerImpl::default();
+        server.store = Arc::new(ReadModel::from_shards(vec![(1, shard(0..20_000))]));
+        for (field, sort) in [
+            ("creationDate", "lastUpdatedDate"),
+            ("lastUpdatedDate", "creationDate"),
+            ("completionDate", "creationDate"),
+        ] {
+            let q = query(
+                &json!({field: {"$gt": "1970-01-01T00:00:00.001Z"}}),
+                &json!([{"field": sort, "order": "ASC"}]),
+                json!({"limit": 50}),
+            );
+            let plan = agent_layer_plan(Some(&q)).expect("layer-eligible query");
+            let got = server
+                .store
+                .with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan)))
+                .expect("snapshot");
+            assert!(
+                matches!(got, Err(super::AgentLayerError::TooBroad)),
+                "{field} sorted by {sort} must exceed the layer's budget"
+            );
+            let Ok(Resp::Status200_TheAgentInstanceSearchResult(page)) =
+                server.search_agent_instances_impl(&Some(q)).await
+            else {
+                panic!("{field} sorted by {sort} must be answered");
+            };
+            assert_eq!(page.items.len(), 50, "{field} sorted by {sort}");
+        }
     }
 }

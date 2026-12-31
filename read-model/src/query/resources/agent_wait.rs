@@ -168,6 +168,19 @@ macro_rules! agent_desc_index {
     };
 }
 
+/// A partial index of the completed agents only (#4476), in the page order of
+/// a sort on `lead` (or of the key alone).
+macro_rules! agent_completed_index {
+    ($name:literal, $($lead:literal),*) => {
+        IndexDecl {
+            name: $name,
+            table: "agent_instances",
+            columns: &[$($lead,)* "(agent_instance_key < 0)", "agent_instance_key"],
+            where_clause: Some("completion_date_ms IS NOT NULL"),
+        }
+    };
+}
+
 /// A shape admitted for agent instances (#3887): `filter` `$eq`, sorted by
 /// `sort` in both directions.
 const fn admit(filter: Option<&'static str>, sort: &'static str, descending: bool) -> QueryShape {
@@ -369,12 +382,25 @@ pub const INDEXES: &[IndexDecl] = &[
     // `$exists: true`) carries no range hint, so it walks the key order;
     // this one skips the running agents. Any value comparison implies the
     // partial predicate, so SQLite proves it unaided.
-    IndexDecl {
-        name: "qx_agent_instances_completed_key",
-        table: "agent_instances",
-        columns: &["(agent_instance_key < 0)", "agent_instance_key"],
-        where_clause: Some("completion_date_ms IS NOT NULL"),
-    },
+    agent_completed_index!("qx_agent_instances_completed_key",),
+    // The same floor under each admitted date sort: the completed agents in
+    // that sort's page order, so running agents are never walked there either.
+    agent_completed_index!(
+        "qx_agent_instances_completed_key_created",
+        "creation_date_ms"
+    ),
+    agent_completed_index!(
+        "qx_agent_instances_completed_key_created_desc",
+        "creation_date_ms DESC"
+    ),
+    agent_completed_index!(
+        "qx_agent_instances_completed_key_updated",
+        "last_updated_date_ms"
+    ),
+    agent_completed_index!(
+        "qx_agent_instances_completed_key_updated_desc",
+        "last_updated_date_ms DESC"
+    ),
     agent_index!(
         "qx_agent_instances_created_updated",
         "creation_date_ms",
@@ -984,8 +1010,8 @@ mod tests {
     }
 
     /// #4476: a floor every dated row passes reads one page, not the
-    /// history, in key order and under its own date's sort; a
-    /// `completionDate` floor also skips the running agents unread.
+    /// history, under every admitted sort and direction; a `completionDate`
+    /// floor also skips the running agents unread.
     #[test]
     fn a_date_floor_does_not_scale_with_history() {
         let steps = |history: i64, field: &str, running_first: bool| -> Vec<i32> {
@@ -1005,7 +1031,6 @@ mod tests {
                             rusqlite::params![i + 1, 1_000 + i, (i >= running).then_some(1_000 + i)],
                         )?;
                     }
-                    let sortable = AGENT_INSTANCES.field(field).unwrap().sortable;
                     let mut out = Vec::new();
                     for (op, values) in [
                         (Op::Gt, vec![Value::Int(0)]),
@@ -1016,13 +1041,10 @@ mod tests {
                         if !AGENT_INSTANCES.field(field).unwrap().ops.contains(&op) {
                             continue;
                         }
-                        for sort in [None, sortable.then_some(field)] {
+                        for sort in sorts() {
                             let spec = QuerySpec {
                                 predicates: vec![Predicate::new(field, op, values.clone())],
-                                sort: sort
-                                    .map(|f| Sort { field: f.into(), descending: true })
-                                    .into_iter()
-                                    .collect(),
+                                sort: sort.into_iter().collect(),
                                 limit: 50,
                                 ..QuerySpec::default()
                             };
@@ -1070,7 +1092,7 @@ mod tests {
                     )
             })
             .collect();
-        assert_eq!(new.len(), 42, "{new:?}");
+        assert_eq!(new.len(), 46, "{new:?}");
         let (store, dir) = super::super::tests::reopen_without_indexes("3887", &new);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
