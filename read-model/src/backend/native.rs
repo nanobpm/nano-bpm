@@ -127,8 +127,8 @@ static EMPTY_STORE: Mutex<Option<Connection>> = Mutex::new(None);
 ///
 /// Parsing the schema and creating the search indexes is all CPU time, and far
 /// more than copying the pages they leave. A node opens such a store for each
-/// partition it was promoted to while its boot waits, and on a host short of
-/// CPU that kept it from booting for over a minute (#5102).
+/// partition it was promoted to while its boot waits, and building the schema
+/// each time was most of the CPU time of that boot (#5102).
 pub(crate) fn init_in_memory(
     conn: &mut Connection,
     build: fn(&Connection) -> rusqlite::Result<()>,
