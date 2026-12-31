@@ -11,6 +11,7 @@ mod elements;
 mod incidents;
 mod jobs;
 mod messaging;
+mod user_tasks;
 
 #[cfg(test)]
 pub(crate) use cluster_admin::{
@@ -43,4 +44,5 @@ pub(crate) const AREA_SOURCES: &[(&str, &str)] = &[
     ("incidents.rs", include_str!("incidents.rs")),
     ("jobs.rs", include_str!("jobs.rs")),
     ("messaging.rs", include_str!("messaging.rs")),
+    ("user_tasks.rs", include_str!("user_tasks.rs")),
 ];
