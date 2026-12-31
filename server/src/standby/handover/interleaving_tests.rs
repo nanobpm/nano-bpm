@@ -429,8 +429,7 @@ impl Harness {
             .unwrap();
         let end = self.source.shared.total_events.load(Ordering::Acquire);
         let started = Instant::now();
-        // Retention deletes only what the capture worker archived (#4495).
-        while (self.shard.exported_position() as u64) < end || self.shard.captures_pending() {
+        while (self.shard.exported_position() as u64) < end {
             assert!(started.elapsed() < Duration::from_secs(60));
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -439,11 +438,14 @@ impl Harness {
     /// Runs retention, which keeps one ended instance; how many it deleted.
     async fn retention(&self) -> usize {
         let shard = Arc::clone(&self.shard);
-        tokio::task::spawn_blocking(move || shard.prune_terminal_instances(1, 0))
-            .await
-            .unwrap()
-            .unwrap()
-            .count
+        tokio::task::spawn_blocking(move || {
+            // Retention deletes only archived instances (#4495). Archive them
+            // here: the capture worker waits for a quiet projection first.
+            while shard.drain_terminal_captures(1).unwrap() {}
+            shard.prune_terminal_instances(1, 0).unwrap().count
+        })
+        .await
+        .unwrap()
     }
 
     fn instances(&self) -> i64 {
