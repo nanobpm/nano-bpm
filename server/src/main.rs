@@ -107,6 +107,8 @@ mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
 mod promotion_lineage_discovery;
+#[cfg(test)]
+mod promotion_stall_probe;
 mod self_promotion_server;
 use mark_origin::{PromotionRegister, promotion_lineage};
 use promoted_projection::{
@@ -7352,6 +7354,14 @@ const LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS: u64 = 3000;
 /// fresh lineage's log up to it (#3689), before it adds learners.
 const LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS: u64 = 5000;
 
+/// How long a manual observer promotion waits for each partition's election,
+/// and for each seed snapshot, before it fails and rolls back (#5061). The two
+/// budgets above suit callers that a recovery tick retries. An observer
+/// promotion is one operator command, and one late partition undoes all of
+/// them, so on a starved host or a slow disk it waits longer. A Raft core that
+/// stopped fails the election wait at once.
+const OBSERVER_PROMOTION_WAIT_MS: u64 = 30_000;
+
 /// Learner-admission gate for a promoted lineage (#3689): admit only once the
 /// log has been purged up to a seed snapshot (`purged`), or the compaction
 /// attempted just now succeeded. An attempt that failed or timed out, or no
@@ -7550,6 +7560,20 @@ pub(crate) struct RebuildDepthProbe {
     /// `(reached, release)` pause point of a self-promotion that retired its
     /// predecessor and has no new member yet (#4684).
     pub(crate) pause_promotion: ReplicaSeedGate,
+    /// Stalls the Raft core of the partition's next promoted member before it
+    /// counts its own vote, until its leadership wait has started and then for
+    /// the duration (#5061).
+    pub(crate) stall_election: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
+    /// Starts the duration of the partition's stalled election (#5061).
+    election_stall_start: promotion_stall_probe::PartitionSignal,
+    /// How long the leadership wait of the stalled election took (#5061).
+    pub(crate) stalled_election_wait: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
+    /// Stalls the Raft core of the partition's member until its seed-snapshot
+    /// wait has started and then for the duration (#5061).
+    pub(crate) stall_seed_snapshot: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
+    /// How long the stalled seed-snapshot wait took (#5061).
+    pub(crate) stalled_seed_snapshot_wait:
+        Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
@@ -24151,7 +24175,11 @@ impl ServerImpl {
             me,
             openraft::BasicNode::new(topology.peer_addr(me as u32).unwrap_or("").to_string()),
         );
-        if let Err(e) = part.initialize(members).await {
+        #[cfg(not(test))]
+        let initialize = part.initialize(members);
+        #[cfg(test)]
+        let initialize = self.initialize_with_stalled_election(p, &part, members);
+        if let Err(e) = initialize.await {
             tracing::error!("leader-durable: promote partition {p} failed to initialize: {e}");
             self_promotion_server::retire_uninstalled_member(&part).await;
             return None;
@@ -24178,20 +24206,32 @@ impl ServerImpl {
         // is already established it never re-promotes `p` at a climbing epoch
         // while the metric merely lags. The budget comfortably exceeds the raft
         // election ceiling (`NANOBPMN_RAFT_ELECTION_MAX_MS`, default 1s).
-        if let Err(e) = part
-            .wait_for_self_leadership(std::time::Duration::from_millis(
-                LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS,
-            ))
-            .await
-        {
-            tracing::warn!(
-                "leader-durable: node {me} could not promote itself leader of partition {p} (epoch {epoch}): {e}"
-            );
-            return None;
+        // No tick retries an observer promotion, so it waits longer (#5061).
+        let wait = std::time::Duration::from_millis(if require_seeded {
+            OBSERVER_PROMOTION_WAIT_MS
+        } else {
+            LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS
+        });
+        let leading = part.wait_for_self_leadership(wait);
+        #[cfg(test)]
+        let leading = self.start_election_stall_once_waiting(p, leading);
+        match leading.await {
+            Ok(true) => tracing::info!(
+                "leader-durable: node {me} promoted itself leader of partition {p} (epoch {epoch})"
+            ),
+            // Still electing: the caller checks the leadership again.
+            Ok(false) => tracing::warn!(
+                "leader-durable: node {me} does not lead partition {p} (epoch {epoch}) yet: its \
+                 election did not finish within {wait:?}"
+            ),
+            Err(e) => {
+                tracing::warn!(
+                    "leader-durable: node {me} could not promote itself leader of partition {p} \
+                     (epoch {epoch}): {e}"
+                );
+                return None;
+            }
         }
-        tracing::info!(
-            "leader-durable: node {me} promoted itself leader of partition {p} (epoch {epoch})"
-        );
         Some(part)
     }
 
@@ -24569,14 +24609,25 @@ impl ServerImpl {
         part: &crate::raft::RaftPartition,
         p: u64,
     ) -> bool {
+        self.ensure_promotion_seed_snapshot_within(part, p, LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS)
+            .await
+    }
+
+    /// [`Self::ensure_promotion_seed_snapshot`] with an explicit bound.
+    async fn ensure_promotion_seed_snapshot_within(
+        &self,
+        part: &crate::raft::RaftPartition,
+        p: u64,
+        wait_ms: u64,
+    ) -> bool {
         let purged = part.raft.metrics().borrow().purged.is_some();
         let compaction = if purged {
             None
         } else {
-            Some(
-                part.compact_to_applied(LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS)
-                    .await,
-            )
+            let compacting = part.compact_to_applied(wait_ms);
+            #[cfg(test)]
+            let compacting = self.stall_seed_snapshot_once_waiting(part, p, compacting);
+            Some(compacting.await)
         };
         if let Some(Err(e)) = &compaction {
             tracing::warn!(
