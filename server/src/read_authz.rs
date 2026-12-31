@@ -21,8 +21,7 @@ use nanobpmn_engine_core::identity::read_scope::{
 };
 use nanobpmn_engine_core::identity::{AuthorizationResourceType, PermissionType};
 
-use crate::ServerImpl;
-use crate::models;
+use crate::{JobErrorEntry, ServerImpl, instance_collection, models};
 
 /// The read families and the permission each one needs (Camunda's
 /// `AuthorizationResourceType` table). One definition per family, shared by
@@ -41,6 +40,17 @@ pub(crate) enum ReadFamily {
     /// Decision instances: `DECISION_DEFINITION` `READ_DECISION_INSTANCE` on
     /// the decision id.
     DecisionInstance,
+    /// The aggregate job metrics (counts by status, type, worker and time):
+    /// `SYSTEM` `READ_JOB_METRIC`. They name no process, so only a wildcard
+    /// grant shows them ([`ServerImpl::job_metrics_readable`]).
+    JobMetrics,
+    /// Audit-log entries: `AUDIT_LOG` `READ` on the entry's category.
+    AuditLog,
+    /// Batch operations and their items: `BATCH` `READ` on the batch
+    /// operation key.
+    BatchOperation,
+    /// Forms read by key: `RESOURCE` `READ` on the form id.
+    Form,
 }
 
 impl ReadFamily {
@@ -52,6 +62,10 @@ impl ReadFamily {
             ReadFamily::ProcessDefinition => (T::ProcessDefinition, P::ReadProcessDefinition),
             ReadFamily::DecisionDefinition => (T::DecisionDefinition, P::ReadDecisionDefinition),
             ReadFamily::DecisionInstance => (T::DecisionDefinition, P::ReadDecisionInstance),
+            ReadFamily::JobMetrics => (T::System, P::ReadJobMetric),
+            ReadFamily::AuditLog => (T::AuditLog, P::Read),
+            ReadFamily::BatchOperation => (T::Batch, P::Read),
+            ReadFamily::Form => (T::Resource, P::Read),
         }
     }
 
@@ -104,6 +118,69 @@ impl ServerImpl {
             self.identity_read(move |s| read_scope(s, &s.enforcement, caller.as_ref(), rt, perm)),
         )
         .await
+    }
+
+    /// [`Self::read_scope`] that answers `None` instead of panicking when the
+    /// engine actor is gone, for a route that must fail with a structured
+    /// unavailable response.
+    pub(crate) async fn try_read_scope(&self, family: ReadFamily) -> Option<ReadScope> {
+        let caller = request_caller();
+        let (rt, perm) = family.requirement();
+        nanobpmn_read_model::hold::waiting_for("the engine actor (read authorization)", async {
+            self.state_read_handle()
+                .await
+                .try_with(move |j| {
+                    let s = &j.engine().state().identity;
+                    read_scope(s, &s.enforcement, caller.as_ref(), rt, perm)
+                })
+                .await
+        })
+        .await
+    }
+
+    /// The processes whose instances the caller may read (#4136), bounded by
+    /// [`Self::statistics_read_timeout`]: a stalled engine actor fails the
+    /// statistics request closed instead of hanging it.
+    pub(crate) async fn statistics_read_scope(&self) -> Result<ReadScope, (u16, String)> {
+        let deadline = self.statistics_read_timeout();
+        tokio::time::timeout(deadline, self.try_read_scope(ReadFamily::ProcessInstance))
+            .await
+            .map_err(|_| {
+                (
+                    503,
+                    format!(
+                        "the engine did not answer within {deadline:?}; cannot read the \
+                         caller's authorizations, retry later"
+                    ),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    503,
+                    "the engine is unavailable; cannot read the caller's authorizations, \
+                     retry later"
+                        .to_string(),
+                )
+            })
+    }
+
+    /// Every active process instance on EVERY owner, of the processes the
+    /// caller may read (#4136): the facts both process-definition instance
+    /// statistics endpoints (#3206) aggregate. Fails closed.
+    pub(crate) async fn active_instance_facts(
+        &self,
+    ) -> Result<Vec<instance_collection::InstanceFact>, (u16, String)> {
+        let visible = self.statistics_read_scope().await?;
+        let mut facts: Vec<instance_collection::InstanceFact> = self
+            .statistics_instance_facts(instance_collection::InstanceFactQuery::ActiveInstances)
+            .await?;
+        facts.retain(|f| visible.admits(&f.process_definition_id));
+        Ok(facts)
+    }
+
+    /// Whether the request's caller may read the aggregate job metrics.
+    pub(crate) async fn job_metrics_readable(&self) -> bool {
+        self.read_scope(ReadFamily::JobMetrics).await.is_all()
     }
 
     /// The user tasks the request's caller may read.
@@ -209,6 +286,107 @@ impl ServerImpl {
             ))),
         }
     }
+}
+
+impl JobErrorEntry {
+    /// Whether `scope` admits the job's process (#4136). An unresolved
+    /// process is visible only to a caller who may read every one.
+    pub(crate) fn visible_in(&self, scope: &ReadScope) -> bool {
+        scope.is_all()
+            || self
+                .meta
+                .process_id
+                .as_deref()
+                .is_some_and(|p| scope.admits(p))
+    }
+}
+
+/// The `$in` list that keeps, of `requested` (every id when `None`), the ids
+/// `granted` holds. Empty: the filter matches nothing.
+fn granted_in<T: PartialEq>(requested: Option<Vec<T>>, granted: Vec<T>) -> Vec<T> {
+    match requested {
+        Some(ids) => ids.into_iter().filter(|id| granted.contains(id)).collect(),
+        None => granted,
+    }
+}
+
+/// Narrow a request's string filter (a process id) to the ids `scope`
+/// admits. The scope becomes part of the filter, so every path that serves
+/// the search (query layer, index walk or in memory) counts and pages only
+/// visible rows, and a row without the field is hidden.
+pub(crate) fn restrict_string_filter(
+    filter: &mut Option<models::StringFilterProperty>,
+    scope: &ReadScope,
+) {
+    let ReadScope::Only(ids) = scope else { return };
+    let granted: Vec<String> = ids.iter().cloned().collect();
+    let mut advanced = match filter.take() {
+        None => models::AdvancedStringFilter::new(),
+        Some(models::StringFilterProperty::String(s)) => {
+            let mut a = models::AdvancedStringFilter::new();
+            a.dollar_eq = Some(s);
+            a
+        }
+        Some(models::StringFilterProperty::AdvancedStringFilter(a)) => a,
+    };
+    // `$eq` folds into the list, so an equality filter stays one operator
+    // (the shape the query layer pushes down).
+    let mut allowed = granted_in(advanced.dollar_in.take(), granted);
+    if let Some(eq) = advanced.dollar_eq.take() {
+        allowed.retain(|id| *id == eq);
+    }
+    advanced.dollar_in = Some(allowed);
+    *filter = Some(models::StringFilterProperty::AdvancedStringFilter(advanced));
+}
+
+/// Whether a filter [`restrict_string_filter`] scoped admits no id: the
+/// search can answer an empty page without reading a row, so hidden rows
+/// never count against a scan budget (#4136).
+pub(crate) fn string_filter_admits_nothing(filter: &Option<models::StringFilterProperty>) -> bool {
+    matches!(
+        filter,
+        Some(models::StringFilterProperty::AdvancedStringFilter(a))
+            if a.dollar_in.as_ref().is_some_and(|ids| ids.is_empty())
+    )
+}
+
+/// [`string_filter_admits_nothing`] for the audit-log category.
+pub(crate) fn category_filter_admits_nothing(
+    filter: &Option<models::CategoryFilterProperty>,
+) -> bool {
+    matches!(
+        filter,
+        Some(models::CategoryFilterProperty::AdvancedCategoryFilter(a))
+            if a.dollar_in.as_ref().is_some_and(|ids| ids.is_empty())
+    )
+}
+
+/// [`restrict_string_filter`] for the audit-log category, the resource id of
+/// an `AUDIT_LOG` grant. A granted id that names no category admits nothing.
+pub(crate) fn restrict_category_filter(
+    filter: &mut Option<models::CategoryFilterProperty>,
+    scope: &ReadScope,
+) {
+    let ReadScope::Only(ids) = scope else { return };
+    let granted: Vec<models::AuditLogCategoryEnum> =
+        ids.iter().filter_map(|id| id.parse().ok()).collect();
+    let mut advanced = match filter.take() {
+        None => models::AdvancedCategoryFilter::new(),
+        Some(models::CategoryFilterProperty::AuditLogCategoryEnum(c)) => {
+            let mut a = models::AdvancedCategoryFilter::new();
+            a.dollar_eq = Some(c);
+            a
+        }
+        Some(models::CategoryFilterProperty::AdvancedCategoryFilter(a)) => a,
+    };
+    let mut allowed = granted_in(advanced.dollar_in.take(), granted);
+    if let Some(eq) = advanced.dollar_eq.take() {
+        allowed.retain(|c| *c == eq);
+    }
+    advanced.dollar_in = Some(allowed);
+    *filter = Some(models::CategoryFilterProperty::AdvancedCategoryFilter(
+        advanced,
+    ));
 }
 
 /// Whether `visible` admits a user task a peer returned.
