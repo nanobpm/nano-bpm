@@ -5921,6 +5921,9 @@ pub fn project_files(name: &str) -> ApiResult {
 /// streamed back (the editor cannot render them): instead the body is a small
 /// JSON descriptor `{ absPath, size }` so the UI can show a placeholder. Every
 /// response carries `X-File-Binary` (`true`/`false`) and `X-File-Size` (bytes).
+///
+/// `404` means the file does not exist. A file that exists but cannot be read
+/// is a `500`, so a client never mistakes it for an absent one.
 async fn project_file_get(Path(name): Path<String>, Query(q): Query<FilePathQuery>) -> Response {
     let path = match projects::file_api_path(&name, &q.path) {
         Ok(p) => p,
@@ -5928,7 +5931,21 @@ async fn project_file_get(Path(name): Path<String>, Query(q): Query<FilePathQuer
     };
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(_) => return (StatusCode::NOT_FOUND, "no such file").into_response(),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return (StatusCode::NOT_FOUND, "no such file").into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not read file: {e}"),
+            )
+                .into_response();
+        }
     };
     let size = bytes.len();
     // A file is treated as binary if it contains a NUL byte or is not valid
@@ -8090,6 +8107,36 @@ mod inbox_memo_invalidation_tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A client reads 404 as "the project has no such file" (the console then
+    /// skips its OpenAPI check), so a file that exists but cannot be read must
+    /// answer with another status. A directory stands in for the unreadable
+    /// file: opening it for reading fails even for root.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn file_api_read_answers_404_only_for_an_absent_file() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        projects::create_project("fread", "", "starter").unwrap();
+        let dir = projects::project_dir("fread").unwrap();
+        std::fs::write(dir.join("plain.txt"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("unreadable.json")).unwrap();
+        for (path, expected) in [
+            ("plain.txt", StatusCode::OK),
+            ("missing.json", StatusCode::NOT_FOUND),
+            ("plain.txt/child.json", StatusCode::NOT_FOUND),
+            ("unreadable.json", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let resp = project_file_get(
+                Path("fread".to_string()),
+                Query(FilePathQuery {
+                    path: path.to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), expected, "{path}");
+        }
     }
 
     // Holds the std env-lock across `.await` (`project_rename` reads the

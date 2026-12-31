@@ -158,6 +158,11 @@ export default defineConfig({
       "preact",
       "preact/hooks",
       "preact/jsx-runtime",
+      // Imported by urban's OpenAPI validator (src/lib/apiSpecDiagnostics.ts),
+      // which loads on the first spec save: finding them only then would reload
+      // the page under the open editor.
+      "yaml",
+      "@cfworker/json-schema",
     ],
   },
   build: {

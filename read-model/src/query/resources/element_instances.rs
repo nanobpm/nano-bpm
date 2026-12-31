@@ -17,12 +17,14 @@ use std::ops::ControlFlow;
 
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
+use crate::query::compiler::drive;
+use crate::query::negation;
 use crate::query::read::where_sql;
 use crate::query::step_budget::settle;
 use crate::query::testing::QueryShape;
 use crate::query::{
     Allowance, ColumnType, FieldDecl, IndexDecl, Op, QuerySpec, QueryStats, ReadModelError,
-    ResourceDecl, Value, compile, count_matching_capped_within, predicate_clauses,
+    ResourceDecl, Value, candidate_keys, compile, count_matching_capped_within, predicate_clauses,
 };
 use crate::store::history::sources;
 use crate::store::{ELEMENT_INSTANCE_COLS, map_element_instance};
@@ -536,12 +538,12 @@ pub fn count_matched_capped(
     let mut stats = QueryStats::default();
     let mut matched = 0_u64;
     let Some(request) = sources::placed(conn, &ELEMENT_INSTANCES) else {
-        let q = compile(&ELEMENT_INSTANCES, spec, None, cap.saturating_add(1))?;
-        let mut stmt = conn.prepare(&q.sql)?;
-        let mut keys: Vec<i64> = stmt
-            .query_map(params_from_iter(q.params.iter()), |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        stats.add_statement(&stmt, keys.len());
+        let spec = QuerySpec {
+            limit: cap.saturating_add(1),
+            ..spec.clone()
+        };
+        let (mut keys, cost) = candidate_keys(conn, &ELEMENT_INSTANCES, &spec)?;
+        stats.add(&cost);
         let complete = keys.len() <= cap;
         keys.truncate(cap);
         for row in fetch(conn, &keys)? {
@@ -559,13 +561,16 @@ pub fn count_matched_capped(
         &|_| false,
         &mut |c, named, left| {
             let room = left.rows().min(cap);
+            let budget = left.steps();
             let more = left.pay(|cost| {
                 // What SQL cannot decide, `matches` does.
-                let w = predicate_clauses(named, &spec.predicates)?;
+                let mut w = predicate_clauses(named, &spec.predicates)?;
+                let (driver, probe) = negation::choose(c, named, &spec.predicates, budget)?;
+                cost.vm_steps = probe.cost();
+                let from = drive(named, driver.as_ref(), &mut w.clauses, &mut w.params);
                 // One candidate more shows that the count is not complete.
                 let mut stmt = c.prepare(&format!(
-                    "SELECT {ELEMENT_INSTANCE_COLS} FROM {}{} LIMIT {}",
-                    named.table,
+                    "SELECT {ELEMENT_INSTANCE_COLS} FROM {from}{} LIMIT {}",
                     where_sql(&w.clauses),
                     i64::try_from(room).unwrap_or(i64::MAX).saturating_add(1),
                 ))?;

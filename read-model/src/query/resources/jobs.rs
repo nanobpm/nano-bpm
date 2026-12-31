@@ -209,6 +209,7 @@ pub const RETRIES_LEFT_GUARD: LiteralGuard = LiteralGuard {
     field: "hasFailedWithRetriesLeft",
     values: &[1],
     mixed: MixedArms::Whole,
+    seeks_both_sides: false,
 };
 
 /// The retries-left partial-index predicate: exactly
@@ -229,6 +230,7 @@ pub const OPEN_GUARD: LiteralGuard = LiteralGuard {
     field: "state",
     values: OPEN_STATES,
     mixed: MixedArms::Together,
+    seeks_both_sides: false,
 };
 
 /// The open-jobs partial-index predicate: exactly `OPEN_GUARD.sql("state")`
@@ -285,11 +287,16 @@ pub const CLOSED_GUARD: LiteralGuard = LiteralGuard {
     field: "state",
     values: CLOSED_STATES,
     mixed: MixedArms::PerValue,
+    seeks_both_sides: true,
 };
 
 /// The closed-jobs partial-index predicate: exactly
 /// `CLOSED_GUARD.sql("state")` (pinned by a test).
 pub const CLOSED_WHERE: &str = "state IN (2, 3, 4, 5)";
+
+/// The other side of [`CLOSED_WHERE`]: exactly
+/// `CLOSED_GUARD.complement_sql("state")` (pinned by a test).
+pub const NOT_CLOSED_WHERE: &str = "state NOT IN (2, 3, 4, 5)";
 
 /// `created_at_ms` as `crate::store::map_job` reads it: a negative stored
 /// value is clamped to 0.
@@ -360,6 +367,15 @@ pub const INDEXES: &[IndexDecl] = &[
         table: "jobs",
         columns: &["state", "(key < 0)", "key"],
         where_clause: Some(CLOSED_WHERE),
+    },
+    // Its other side (#4180): `state != <closed>` seeks the jobs not closed.
+    // Spelled as the complement, so no `state IN (0, 1)` reader can pick it
+    // and lose the key order of `qx_jobs_open_key_order`.
+    IndexDecl {
+        name: "qx_jobs_not_closed_state",
+        table: "jobs",
+        columns: &["state", "(key < 0)", "key"],
+        where_clause: Some(NOT_CLOSED_WHERE),
     },
     // Closed jobs by state, then a time (#4577): `state = <closed>` with a
     // one-sided time range seeks its matches instead of walking every job
@@ -944,129 +960,9 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
     },
     crate::query::cost_scaling::CostGap {
         resource: "jobs",
-        shape: "filter jobKey Neq",
-        reason: "only one row of a unique column can fail `!=`: the match set is the table",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter jobKey NotIn",
-        reason: "only one row of a unique column can fail `!=`: the match set is the table",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter processInstanceKey Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter processInstanceKey NotIn",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter elementInstanceKey Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter elementInstanceKey NotIn",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter processDefinitionKey Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter processDefinitionKey NotIn",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter type Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter type NotIn",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter elementId Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter elementId NotIn",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter processDefinitionId Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter processDefinitionId NotIn",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter state Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter state NotIn",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter creationTime Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter lastUpdateTime Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
         shape: "filter lastUpdateTime IsNotNull",
         reason: "no index seeks the predicate: the page and the count walk every job",
         issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter endTime Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter deadline Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
     },
     crate::query::cost_scaling::CostGap {
         resource: "jobs",
@@ -1076,27 +972,9 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
     },
     crate::query::cost_scaling::CostGap {
         resource: "jobs",
-        shape: "filter priority Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
         shape: "filter priority IsNotNull",
         reason: "no index seeks the predicate: the page and the count walk every job",
         issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter errorCode Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter errorCode NotIn",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
     },
     crate::query::cost_scaling::CostGap {
         resource: "jobs",
@@ -1109,18 +987,6 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
         shape: "filter errorCode IsNotNull",
         reason: "no index seeks the predicate: the page and the count walk every job",
         issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter errorMessage Neq",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter errorMessage NotIn",
-        reason: "SQLite cannot seek a negated operator: it walks every index entry",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
     },
     crate::query::cost_scaling::CostGap {
         resource: "jobs",

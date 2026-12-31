@@ -8,6 +8,7 @@
 
 use super::ReadModelError;
 use super::field::{ColumnType, FieldDecl, LiteralGuard, MixedArms, Op, ResourceDecl, Value};
+use super::negation::Driver;
 
 /// One filter predicate: `field op values`.
 ///
@@ -386,6 +387,25 @@ pub(crate) fn matching_rows_sql(
     Some(arms.join(" UNION ALL "))
 }
 
+/// The `FROM` source of a read of `resource`, through `driver` when there is
+/// one: its join term leads `clauses` and its values lead `params`, as the
+/// source precedes the `WHERE` in the statement.
+pub(crate) fn drive(
+    resource: &ResourceDecl,
+    driver: Option<&Driver>,
+    clauses: &mut Vec<String>,
+    params: &mut Vec<Value>,
+) -> String {
+    match driver {
+        None => resource.table.to_owned(),
+        Some(d) => {
+            clauses.insert(0, d.join_sql(resource));
+            params.splice(0..0, d.params.iter().cloned());
+            d.source_sql(resource)
+        }
+    }
+}
+
 /// Result-column alias of the `i`-th selected sort value (the first is
 /// [`SORT_ALIAS`], so a single-field sort compiles exactly as before).
 fn sort_alias(i: usize) -> String {
@@ -463,12 +483,25 @@ pub fn compile(
     cursor: Option<&Cursor>,
     fetch: usize,
 ) -> Result<CompiledQuery, ReadModelError> {
+    compile_driven(resource, spec, cursor, fetch, None)
+}
+
+/// [`compile`], reading the table through `driver`'s keys when there is one
+/// (#4180). The rows and their order are exactly [`compile`]'s.
+pub(crate) fn compile_driven(
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    cursor: Option<&Cursor>,
+    fetch: usize,
+    driver: Option<&Driver>,
+) -> Result<CompiledQuery, ReadModelError> {
     let key = resource.key_column;
     let WhereClauses {
-        clauses,
+        mut clauses,
         mut params,
         residual,
     } = predicate_clauses(resource, &spec.predicates)?;
+    let from = drive(resource, driver, &mut clauses, &mut params);
 
     let criteria = sort_fields(resource, spec)?;
     let fields: Vec<&'static FieldDecl> = criteria.iter().map(|(f, _)| *f).collect();
@@ -652,13 +685,14 @@ pub fn compile(
     // A mixed guarded `IN` in key order reads one arm per partial index
     // (#4190), crossed with the cursor's arms. Under another sort it stays
     // whole: that sort's own index gives the page order, which the guards'
-    // partial indexes do not, so an arm could sort all its matches.
+    // partial indexes do not, so an arm could sort all its matches. A driven
+    // read already has few rows, which each arm would only read again.
     let key_ordered = match fields.as_slice() {
         [] => true,
         [f] => f.column == key,
         _ => false,
     };
-    let split = if key_ordered {
+    let split = if key_ordered && driver.is_none() {
         mixed_split(resource, &spec.predicates)
     } else {
         None
@@ -697,10 +731,7 @@ pub fn compile(
             .join(", ")
     };
     let arm_sql = |arm: &str, key_alias: &str| {
-        let mut sql = format!(
-            "SELECT {key}{key_alias}, {select_sorts} FROM {}",
-            resource.table
-        );
+        let mut sql = format!("SELECT {key}{key_alias}, {select_sorts} FROM {from}");
         let mut all: Vec<&str> = clauses.iter().map(String::as_str).collect();
         if !arm.is_empty() {
             all.push(arm);

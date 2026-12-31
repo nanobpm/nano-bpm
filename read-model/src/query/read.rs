@@ -7,6 +7,8 @@
 //! returned page and nothing else.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::ops::ControlFlow;
 
 use rusqlite::{Connection, Statement, StatementStatus};
@@ -14,9 +16,11 @@ use rusqlite::{Connection, Statement, StatementStatus};
 use super::ReadModelError;
 use super::compiler::{
     CompiledQuery, Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile,
-    matching_rows_sql, order_criteria, predicate_clauses, resolved_order, row_order_resolved,
+    compile_driven, drive, matching_rows_sql, order_criteria, predicate_clauses, resolved_order,
+    row_order_resolved,
 };
 use super::field::{ResourceDecl, Value};
+use super::negation::{self, Driver};
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
 use crate::store::history::sources;
 
@@ -369,6 +373,21 @@ fn select_page_in_batches<T>(
     let leading = order_criteria(resource, &spec.sort)
         .first()
         .and_then(|s| Some((resource.field(&s.field)?.column, s.descending != backwards)));
+    // A negated filter with few matches is read through them (#4180). The
+    // probe is part of this read: its steps count against the same budget.
+    let driver = match placed {
+        // Every store of a request has its own, chosen when it is read.
+        Some(_) => None,
+        None => {
+            let (driver, probe) =
+                negation::choose(conn, resource, &spec.predicates, allowed.steps)?;
+            stats.vm_steps = probe.vm_steps;
+            allowed.steps = allowed.steps.saturating_sub(probe.budget_steps);
+            driver
+        }
+    };
+    // By file and table name: a later chunk does not probe again.
+    let mut drivers: BTreeMap<(String, &str), Option<Driver>> = BTreeMap::new();
     loop {
         // Conservative: a full chunk that ends exactly on the budget errors
         // even if the table happened to end there too.
@@ -382,19 +401,11 @@ fn select_page_in_batches<T>(
             want.saturating_sub(hits.len())
         };
         let fetch_n = chunk.min(left);
-        let q = compile(resource, spec, cursor.as_ref(), fetch_n)?;
+        let q = compile_driven(resource, spec, cursor.as_ref(), fetch_n, driver.as_ref())?;
         if stats.statements == 0 {
             stats.residual_predicates = q.residual.len() as u64;
-            if opts.explain {
-                stats.plan = match &placed {
-                    None => explain(conn, &q.sql, &q.params)?,
-                    // As on the hot store: a segment has the same indexes.
-                    Some(_) => {
-                        let q =
-                            compile(&sources::on_hot(resource), spec, cursor.as_ref(), fetch_n)?;
-                        explain(conn, &q.sql, &q.params)?
-                    }
-                };
+            if opts.explain && placed.is_none() {
+                stats.plan = explain(conn, &q.sql, &q.params)?;
             }
         }
         let rows = match &placed {
@@ -446,7 +457,32 @@ fn select_page_in_batches<T>(
                         // What each store returns is charged, also what the
                         // merge drops. One row more shows an overrun.
                         let left = budget.saturating_sub(scanned).saturating_add(1);
-                        let q = compile(named, spec, cursor.as_ref(), fetch_n.min(left))?;
+                        let file = (c.path().unwrap_or_default().to_owned(), named.table);
+                        let driver = match drivers.entry(file) {
+                            Entry::Occupied(known) => known.into_mut(),
+                            Entry::Vacant(new) => {
+                                let (driver, probe) =
+                                    negation::choose(c, named, &spec.predicates, allowed.steps)?;
+                                stats.vm_steps = stats.vm_steps.saturating_add(probe.vm_steps);
+                                allowed.steps = allowed.steps.saturating_sub(probe.cost());
+                                new.insert(driver)
+                            }
+                        };
+                        // Opened again, a segment can have become a view.
+                        let driver = driver
+                            .as_ref()
+                            .filter(|_| sources::is_indexed(c, named.table));
+                        let q = compile_driven(
+                            named,
+                            spec,
+                            cursor.as_ref(),
+                            fetch_n.min(left),
+                            driver,
+                        )?;
+                        // The hot store comes first; a segment has the same indexes.
+                        if opts.explain && stats.statements == 0 {
+                            stats.plan = explain(c, &q.sql, &q.params)?;
+                        }
                         let (rows, exhausted) =
                             run_chunk(c, named, &q, width, true, &mut allowed.steps, &mut stats)?;
                         let rows = match rows {
@@ -577,24 +613,6 @@ pub(crate) fn where_sql(clauses: &[String]) -> String {
     }
 }
 
-/// The statement and parameters of [`count_matching`] (also what the
-/// cost-scaling guard measures).
-pub(crate) fn count_sql(
-    resource: &ResourceDecl,
-    predicates: &[Predicate],
-) -> Result<(String, Vec<Value>), ReadModelError> {
-    let w = exact_clauses(resource, predicates)?;
-    let sql = match matching_rows_sql(resource, predicates, &w) {
-        Some(rows) => format!("SELECT COUNT(*) FROM ({rows})"),
-        None => format!(
-            "SELECT COUNT(*) FROM {}{}",
-            resource.table,
-            where_sql(&w.clauses)
-        ),
-    };
-    Ok((sql, w.params))
-}
-
 /// `COUNT(*)` of `resource`'s rows matching every one of `predicates` (each
 /// must have an exact SQL form). The one count both a search handler's
 /// `totalItems` and its benchmark probe run.
@@ -603,14 +621,71 @@ pub fn count_matching(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<u64, ReadModelError> {
+    count_matching_stats(conn, resource, predicates).map(|(n, _)| n)
+}
+
+/// [`count_matching`], also returning what the count cost.
+pub(crate) fn count_matching_stats(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<(u64, QueryStats), ReadModelError> {
     if sources::placed(conn, resource).is_some() {
-        return capped_count(conn, resource, predicates, u64::MAX, u64::MAX).map(|(n, ..)| n);
+        return capped_count(conn, resource, predicates, u64::MAX, u64::MAX)
+            .map(|(n, _, _, stats)| (n, stats));
     }
-    let (sql, params) = count_sql(resource, predicates)?;
-    let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
-        r.get(0)
-    })?;
-    Ok(u64::try_from(n).unwrap_or(0))
+    let (source, params, probe) = count_source(conn, resource, predicates, u64::MAX)?;
+    let mut stmt = conn.prepare(&format!("SELECT COUNT(*) FROM {source}"))?;
+    let n: i64 = stmt.query_row(rusqlite::params_from_iter(params.iter()), |r| r.get(0))?;
+    let mut stats = QueryStats {
+        vm_steps: probe.vm_steps,
+        ..QueryStats::default()
+    };
+    stats.add_statement(&stmt, 1);
+    Ok((u64::try_from(n).unwrap_or(0), stats))
+}
+
+/// The first `spec.limit` keys the pushed predicates of `spec` admit, for a
+/// caller that decides the rest itself, and what reading them cost. Chooses
+/// its plan like [`select_page`] (#4180).
+pub fn candidate_keys(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+) -> Result<(Vec<i64>, QueryStats), ReadModelError> {
+    let (driver, probe) = negation::choose(conn, resource, &spec.predicates, u64::MAX)?;
+    let q = compile_driven(resource, spec, None, spec.limit, driver.as_ref())?;
+    let mut stmt = conn.prepare(&q.sql)?;
+    let keys = stmt
+        .query_map(rusqlite::params_from_iter(q.params.iter()), |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let mut stats = QueryStats {
+        vm_steps: probe.vm_steps,
+        ..QueryStats::default()
+    };
+    stats.add_statement(&stmt, keys.len());
+    Ok((keys, stats))
+}
+
+/// The source (`FROM` body) of a count that may spend `steps` VM instructions,
+/// with its bound values: through a sparse negated filter's matches when
+/// there is one (#4180), like the page read, else split per partial index
+/// when the filter mixes guards (#4190).
+fn count_source(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    steps: u64,
+) -> Result<(String, Vec<Value>, negation::Probe), ReadModelError> {
+    let mut w = exact_clauses(resource, predicates)?;
+    let (driver, probe) = negation::choose(conn, resource, predicates, steps)?;
+    if driver.is_none()
+        && let Some(rows) = matching_rows_sql(resource, predicates, &w)
+    {
+        return Ok((format!("({rows})"), w.params, probe));
+    }
+    let from = drive(resource, driver.as_ref(), &mut w.clauses, &mut w.params);
+    Ok((format!("{from}{}", where_sql(&w.clauses)), w.params, probe))
 }
 
 /// [`count_matching`], where a count over several files is paid from `split`,
@@ -756,11 +831,9 @@ fn capped_count_in(
     cap: u64,
     steps: u64,
 ) -> Result<(u64, bool, u64, QueryStats), ReadModelError> {
-    let w = exact_clauses(resource, predicates)?;
-    let rows = matching_rows_sql(resource, predicates, &w)
-        .unwrap_or_else(|| format!("SELECT 1 FROM {}{}", resource.table, where_sql(&w.clauses)));
-    let sql = format!("{rows} LIMIT ?");
-    let mut params = w.params;
+    let (source, mut params, probe) = count_source(conn, resource, predicates, steps)?;
+    let steps = steps.saturating_sub(probe.budget_steps);
+    let sql = format!("SELECT 1 FROM {source} LIMIT ?");
     params.push(Value::Int(
         i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX),
     ));
@@ -776,16 +849,20 @@ fn capped_count_in(
         }
         Ok(())
     });
-    let mut stats = QueryStats::default();
+    let spent_steps = probe.budget_steps.saturating_add(spent.steps);
+    let mut stats = QueryStats {
+        vm_steps: probe.vm_steps,
+        ..QueryStats::default()
+    };
     stats.add_statement(&stmt, usize::try_from(n).unwrap_or(usize::MAX));
     match r {
         Ok(()) => {}
         Err(e) if spent.exhausted && is_interrupt(&e) => {
-            return Ok((n.min(cap), true, spent.steps, stats));
+            return Ok((n.min(cap), true, spent_steps, stats));
         }
         Err(e) => return Err(e),
     }
-    Ok((n.min(cap), n > cap, spent.steps, stats))
+    Ok((n.min(cap), n > cap, spent_steps, stats))
 }
 
 /// The sort values of the row `key`, if that row exists AND matches every

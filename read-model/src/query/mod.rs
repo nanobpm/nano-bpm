@@ -18,6 +18,7 @@ pub mod conn;
 pub mod cost_scaling;
 pub mod error;
 pub mod field;
+mod negation;
 pub mod read;
 pub mod resources;
 pub mod step_budget;
@@ -42,7 +43,7 @@ pub use field::{
 };
 pub use read::{
     Allowance, Page, QueryStats, RESIDUAL_BATCH, RESIDUAL_CHUNK, ReadOptions, RowBudget,
-    count_matching, count_matching_capped, count_matching_capped_stats,
+    candidate_keys, count_matching, count_matching_capped, count_matching_capped_stats,
     count_matching_capped_steps, count_matching_capped_within, count_matching_within,
     cursor_sort_values, explain, merge_key_pages, merge_key_pages_sourced, select_page,
     select_page_batched,
