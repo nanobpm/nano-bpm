@@ -2749,6 +2749,92 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// #4808: a read of the voter stores covers every partition, but a
+    /// directory holds only the archives of the partitions this node owns. What
+    /// it does not list is unknown, not absent: 503 by key, an incomplete list.
+    #[tokio::test]
+    async fn an_archive_held_by_another_owner_is_unavailable_not_empty() {
+        use nano_server_storage::history_cold::ColdSource;
+        use nanobpmn_engine_core::compose_key;
+
+        use crate::cluster::{ClusterSettings, Topology};
+
+        let dir = tempfile::tempdir().unwrap();
+        // Node 0 of two owns partition 0.
+        let topology = Topology::genesis(ClusterSettings {
+            node_id: 0,
+            peers: vec!["localhost:1".into(), "localhost:2".into()],
+            ..ClusterSettings::single(2)
+        });
+        let mut srv =
+            crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(0)], topology);
+        let voters = nano_server_storage::readstore::ReadModel::in_memory_partitions(&[0, 1]);
+        srv.store = std::sync::Arc::new(voters);
+        srv.local_reads = true;
+        srv.history_cold = ColdSource::Dir(dir.path().to_path_buf());
+        let gone = compose_key(1, 78);
+        let (_, remote) = srv.store.shards().remove(1);
+        remote
+            .export(&[
+                &nanobpmn_engine_core::Event::ProcessInstanceHistoryDeleted { instance_key: gone },
+            ])
+            .unwrap();
+
+        // Nothing was archived here, and then only this node's partition.
+        for archived in [false, true] {
+            if archived {
+                let line = serde_json::json!({
+                    "format": 1, "instanceKey": compose_key(0, 77),
+                    "tables": {"process_instances": [{
+                        "key": compose_key(0, 77), "process_id": "order",
+                        "process_definition_id": "order", "process_definition_key": "4",
+                        "version": 2, "state": 1, "start_date_ms": 1_700_000_000_000u64,
+                        "has_incident": 0, "tags": "", "business_id": null,
+                        "parent_process_instance_key": null,
+                        "parent_element_instance_key": null, "suspended_date_ms": null
+                    }]}
+                });
+                nano_server_storage::history_archive::DirArchive::open(dir.path(), 0, 1 << 20)
+                    .unwrap()
+                    .append(&[line.to_string()], 1_700_000_100_000)
+                    .unwrap();
+            }
+            let look = |key: u64| {
+                let srv = &srv;
+                async move { nano_server_console::instance_detail(srv, &key.to_string()).await }
+            };
+            // Another owner's archive may hold it.
+            let unknown = look(compose_key(1, 77)).await;
+            assert!(unknown.is_err(), "archived {archived}");
+            // Deleted, whatever the archive holds; never archived; no such
+            // partition.
+            for key in [gone, compose_key(0, 79), compose_key(9, 1)] {
+                assert!(matches!(look(key).await, Ok(None)), "{key}");
+            }
+            assert_eq!(
+                matches!(look(compose_key(0, 77)).await, Ok(Some(_))),
+                archived
+            );
+            let page = nano_server_console::instances_with_archive(
+                &srv,
+                0,
+                50,
+                None,
+                None,
+                |_| true,
+                |_, _| (Vec::new(), 0),
+            )
+            .await;
+            let page = serde_json::to_value(page).unwrap();
+            assert_eq!(page["total"], u64::from(archived), "{page}");
+            let notice = &page["archive"];
+            assert_eq!(notice["complete"], false, "{notice}");
+            let missing = notice["unavailable"].as_array().unwrap();
+            assert_eq!(missing.len(), 1, "{notice}");
+            assert_eq!(missing[0]["file"], "manifest-p1.ndjson", "{notice}");
+        }
+    }
+
     /// #2715 regression: a warm v31->v32 read-model upgrade creates the
     /// instance-history tombstone table empty and keeps `exported_position`,
     /// so a deletion projected before the upgrade has no tombstone. An archived

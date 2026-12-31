@@ -39740,8 +39740,9 @@ async fn main() {
     let gen_console_router = {
         let routed = voter_route::ReadRouted::new(server.clone());
         let catalog = routed.clone();
-        let app =
-            nanobpm_console_api::server::new::<_, ServerImpl, ()>(routed)
+        let app = nanobpm_console_api::server::new::<_, ServerImpl, ()>(routed);
+        let catalog_app =
+            axum::Router::new()
                 // Processes exposed as MCP tools (issue #1612): the console view of
                 // what `/mcp/processes` offers an AI agent. Built by the MCP module
                 // from the same resolver/descriptor `tools/list` uses (never
@@ -39757,7 +39758,11 @@ async fn main() {
                         }
                     }),
                 );
-        voter_route::wrap(app, &server)
+        // Outside the routing: a peer's answer has the peer's enablement.
+        let catalog_app = voter_route::wrap(catalog_app, &server).layer(axum::middleware::from_fn(
+            mcp::processes_tools::with_local_enablement,
+        ));
+        voter_route::wrap(app, &server).merge(catalog_app)
     };
 
     // Captured for the /debug/raft diagnostic route before `server` is moved into

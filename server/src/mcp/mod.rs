@@ -170,19 +170,26 @@ impl ToolServer {
     }
 
     /// Whether `frame` only reads projected data, so any complete voter can
-    /// answer it (#4808). A notification (no `id`) is never answered.
+    /// answer it (#4808). A notification (no `id`) is never answered, and an
+    /// invalid frame is refused by the node that got it.
     fn reads_projected_data(&self, frame: &Value) -> bool {
-        frame.get("id").is_some()
-            && match frame.get("method").and_then(Value::as_str) {
-                // The per-process tools come from the deployed definitions.
-                Some("tools/list") => self.dynamic.is_some(),
-                Some("tools/call") => frame
-                    .pointer("/params/name")
-                    .and_then(Value::as_str)
-                    .and_then(|name| self.find(name))
-                    .is_some_and(Tool::reads_projected_data),
-                _ => false,
-            }
+        let Ok(Envelope {
+            id: Some(_),
+            method,
+        }) = parse_envelope(frame)
+        else {
+            return false;
+        };
+        match method {
+            // The per-process tools come from the deployed definitions.
+            "tools/list" => self.dynamic.is_some(),
+            "tools/call" => frame
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .and_then(|name| self.find(name))
+                .is_some_and(Tool::reads_projected_data),
+            _ => false,
+        }
     }
 
     /// Build the `tools/list` result payload: dynamic tools (resolved now)
@@ -494,51 +501,55 @@ async fn peer_answer(frame: &Value, response: axum::response::Response) -> Value
 }
 
 /// A validated JSON-RPC 2.0 envelope. `id` is `None` for a notification.
-struct Envelope {
-    id: Option<Value>,
-    method: String,
-    params: Value,
+struct Envelope<'a> {
+    id: Option<&'a Value>,
+    method: &'a str,
 }
 
 /// Validate a JSON-RPC 2.0 request envelope: an object with
 /// `jsonrpc: "2.0"`, a string `method`, and (if present) a string or integer
 /// `id`. Anything else is `-32600 Invalid Request` — never dispatched.
-fn parse_envelope(frame: Value) -> Result<Envelope, Value> {
+fn parse_envelope(frame: &Value) -> Result<Envelope<'_>, Value> {
     let invalid = |msg: &str| rpc_error(Value::Null, -32600, &format!("Invalid Request: {msg}"));
-    let Value::Object(mut obj) = frame else {
+    let Value::Object(obj) = frame else {
         return Err(invalid("frame must be a JSON object"));
     };
     if obj.get("jsonrpc").and_then(Value::as_str) != Some(JSONRPC) {
         return Err(invalid("`jsonrpc` must be \"2.0\""));
     }
-    let id = match obj.remove("id") {
+    let id = match obj.get("id") {
         None => None,
         Some(v @ Value::String(_)) => Some(v),
         Some(v @ Value::Number(_)) if v.is_i64() || v.is_u64() => Some(v),
         Some(_) => return Err(invalid("`id` must be a string or integer")),
     };
-    let Some(Value::String(method)) = obj.remove("method") else {
+    let Some(Value::String(method)) = obj.get("method") else {
         return Err(match id {
-            Some(id) => rpc_error(id, -32600, "Invalid Request: `method` must be a string"),
+            Some(id) => rpc_error(
+                id.clone(),
+                -32600,
+                "Invalid Request: `method` must be a string",
+            ),
             None => invalid("`method` must be a string"),
         });
     };
-    let params = obj.remove("params").unwrap_or(Value::Null);
-    Ok(Envelope { id, method, params })
+    Ok(Envelope { id, method })
 }
 
 /// Dispatch one parsed JSON-RPC frame. Returns `None` for a notification
 /// (no `id`): notifications are accepted and never answered.
-async fn handle_frame(server: &ServerImpl, srv: &ToolServer, frame: Value) -> Option<Value> {
-    let env = match parse_envelope(frame) {
+async fn handle_frame(server: &ServerImpl, srv: &ToolServer, mut frame: Value) -> Option<Value> {
+    let env = match parse_envelope(&frame) {
         Ok(env) => env,
         Err(err) => return Some(err),
     };
     // A notification never gets a response, whatever its method. Only
     // side-effect-free notifications are defined for this server, so none is
     // dispatched (in particular a `tools/call` without an id is NOT executed).
-    let id = env.id?;
-    Some(match env.method.as_str() {
+    let id = env.id?.clone();
+    let method = env.method.to_string();
+    let params = frame.get_mut("params").map(Value::take).unwrap_or_default();
+    Some(match method.as_str() {
         "initialize" => rpc_result(id, initialize_result()),
         "ping" => rpc_result(id, json!({})),
         "tools/list" => match srv.tools_list_admitted(server).await {
@@ -546,7 +557,7 @@ async fn handle_frame(server: &ServerImpl, srv: &ToolServer, frame: Value) -> Op
             // JSON-RPC internal error: the catalogue could not be read.
             Err(msg) => rpc_error(id, -32603, &msg),
         },
-        "tools/call" => handle_tool_call(server, srv, id, env.params).await,
+        "tools/call" => handle_tool_call(server, srv, id, params).await,
         other => rpc_error(id, -32601, &format!("Method not found: {other}")),
     })
 }
@@ -751,6 +762,42 @@ mod tests {
         let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string();
         assert!(is_projected_read("/mcp/processes", list.as_bytes()));
         assert!(!is_projected_read("/mcp/cluster", list.as_bytes()));
+    }
+
+    /// A malformed frame is refused by the asked node, not by whichever voter
+    /// can answer: routed, it would come back as a tool result (#4808).
+    #[tokio::test]
+    async fn a_malformed_frame_is_never_routed() {
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "getProcessInstance", "arguments": { "processInstanceKey": "1" } } });
+        let srv = cluster_server();
+        assert!(srv.reads_projected_data(&call));
+        let mut malformed = Vec::new();
+        for (field, values) in [
+            ("id", vec![json!(true), json!(null), json!({}), json!(1.5)]),
+            ("jsonrpc", vec![json!("1.0"), json!(2), json!(null)]),
+            ("method", vec![json!(7), json!(null)]),
+        ] {
+            for value in values {
+                let mut frame = call.clone();
+                frame[field] = value;
+                malformed.push(frame);
+            }
+        }
+        for field in ["jsonrpc", "method"] {
+            let mut frame = call.clone();
+            frame.as_object_mut().unwrap().remove(field);
+            malformed.push(frame);
+        }
+        malformed.push(json!([call]));
+        // Its voter stores never start, so no voter can answer a routed read.
+        let mut server = ServerImpl::default();
+        server.voter_reads = Some(crate::voter_read::VoterReads::new(&server.store, None));
+        let routed = ReadRouted::new(server);
+        for frame in malformed {
+            assert!(!srv.reads_projected_data(&frame), "{frame}");
+            let answer = answer_frame(&routed, &srv, frame.clone()).await.unwrap();
+            assert_eq!(answer["error"]["code"], -32600, "{frame} -> {answer}");
+        }
     }
 
     /// A voter that cannot be reached is a failed call with the request's id,

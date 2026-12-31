@@ -728,6 +728,44 @@ pub(crate) async fn console_catalog_response(server: &ServerImpl) -> axum::respo
     }
 }
 
+/// A routed catalog response with THIS node's enablement: a peer that read the
+/// tools reports its own, but the console asks whether the node it talks to
+/// serves the endpoint (#4808). A middleware around the routing.
+#[cfg_attr(
+    not(feature = "console"),
+    allow(
+        dead_code,
+        reason = "the console catalog is served by console builds only"
+    )
+)]
+pub(crate) async fn with_local_enablement(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // The answer to a HEAD has no body.
+    let get = req.method() == axum::http::Method::GET;
+    let response = next.run(req).await;
+    if !get || response.status() != axum::http::StatusCode::OK {
+        return response;
+    }
+    // Bounded where a peer's answer was read (`voter_route`).
+    let catalog = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let Some(Value::Object(mut catalog)) = catalog else {
+        return crate::error_parity::problem_response(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "another node sent an answer that is not a tool catalog",
+            "/console/api/mcp/processes",
+            None,
+        );
+    };
+    catalog.insert("enabled".to_string(), json!(crate::mcp::mcp_enabled()));
+    axum::Json(catalog).into_response()
+}
+
 /// `tools/list` provider: the current dynamic tools.
 fn list_tools(server: &ServerImpl) -> Result<Vec<Value>, String> {
     Ok(open_tools(server, None)?.iter().map(descriptor).collect())
@@ -970,6 +1008,40 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Whoever reads the tools, `enabled` is about the asked node (#4808); an
+    /// error and the empty answer to a HEAD pass through.
+    #[tokio::test]
+    async fn a_routed_catalog_has_this_nodes_enablement() {
+        use axum::http::{Method, StatusCode};
+        use tower::ServiceExt as _;
+
+        let here = crate::mcp::mcp_enabled();
+        let answer = |method: Method, status: StatusCode, body: String| async move {
+            let peer = axum::routing::get(move || async move { (status, body) });
+            let app = axum::Router::new()
+                .route("/", peer)
+                .layer(axum::middleware::from_fn(with_local_enablement));
+            let mut req = axum::extract::Request::new(axum::body::Body::empty());
+            *req.method_mut() = method;
+            let response = app.oneshot(req).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+            (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+        };
+        let catalog = json!({ "enabled": !here, "tools": [{ "name": "t" }] }).to_string();
+        let (status, body) = answer(Method::GET, StatusCode::OK, catalog.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body, json!({ "enabled": here, "tools": [{ "name": "t" }] }));
+        let head = answer(Method::HEAD, StatusCode::OK, catalog).await;
+        assert_eq!(head, (StatusCode::OK, String::new()));
+        let refused = (StatusCode::SERVICE_UNAVAILABLE, "no voter".to_string());
+        let passed = answer(Method::GET, refused.0, refused.1.clone()).await;
+        assert_eq!(passed, refused);
+        let garbled = answer(Method::GET, StatusCode::OK, "[]".to_string()).await;
+        assert_eq!(garbled.0, StatusCode::BAD_GATEWAY);
     }
 
     /// Issue #1612: the console catalog is the `tools/list` descriptor plus

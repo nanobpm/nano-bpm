@@ -300,6 +300,22 @@ fn owns_archive(
     store.owns_partition(p) && readable.is_none_or(|r| r.contains(&p))
 }
 
+/// Reports in `coverage` every partition of `partitions` that `store` covers
+/// and whose archive this node cannot read (#4808). The archive itself does
+/// not tell: a directory without another owner's files just lists none.
+fn mark_unreadable(
+    store: &nano_server_storage::readstore::ReadModel,
+    readable: Option<&std::collections::BTreeSet<u64>>,
+    partitions: impl IntoIterator<Item = u64>,
+    coverage: &mut Coverage,
+) {
+    for p in partitions {
+        if store.owns_partition(p) && !owns_archive(store, readable, p) {
+            coverage.mark_not_owned(p);
+        }
+    }
+}
+
 /// Get-by-key fallback: `key` is not in the hot read model, so look it up in
 /// the archive. `Ok(None)` (404) when there is no archive or a complete read
 /// shows it does not hold the key; `Err` (503) when the read was incomplete,
@@ -333,7 +349,9 @@ pub(crate) async fn archived_instance_detail(
     // after it (#2734).
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
         let owned = |p| owns_archive(&store, readable.as_ref(), p);
-        let (found, coverage) = history_cold::find_instance_in(&archive, &owned, key, b);
+        let (found, mut coverage) = history_cold::find_instance_in(&archive, &owned, key, b);
+        let partition = nanobpmn_engine_core::partition_of(key);
+        mark_unreadable(&store, readable.as_ref(), [partition], &mut coverage);
         store.record_instance_history_deletion_boundaries(&coverage.manifest_entries);
         (
             found.map(|(rec, at)| (decode_archived(key, &rec, &at), at)),
@@ -746,6 +764,8 @@ pub async fn instances_with_archive(
                             }
                             ControlFlow::Continue(())
                         });
+                    let partitions = store.shards().into_iter().map(|(p, _)| p);
+                    mark_unreadable(&store, readable.as_ref(), partitions, &mut coverage);
                     coverage.corrupt_records = coverage.corrupt_records.saturating_add(undecodable);
                     store.record_instance_history_deletion_boundaries(&coverage.manifest_entries);
                     (rows, deferred, coverage, generation)

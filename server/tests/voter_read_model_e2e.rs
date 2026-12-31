@@ -820,7 +820,27 @@ fn a_forwarded_read_obeys_the_callers_authorizations_as_on_the_owner() {
         let (status, found) = same("root", "/console/api/instances?pageSize=500", None);
         assert_eq!(status, 200, "{found}");
         assert_eq!(found["total"], open.len() + closed.len(), "{found}");
+        same("root", "/console/api/mcp/processes", None);
     }
     assert!(needs_a_peer(&c, asked), "node {asked} answered by itself");
+
+    // Whether MCP is served is about the asked node, whoever reads the tools.
+    #[cfg(feature = "console")]
+    {
+        c.stop(asked);
+        c.wait_converged("the node to leave");
+        c.set_env("NANOBPM_MCP_ENABLED", "false");
+        c.start(asked);
+        c.wait_converged("the node to return without MCP");
+        wait_for("the node to notice what it misses", RECOVERY, || {
+            needs_a_peer(&c, asked)
+        });
+        for (id, enabled) in [(asked, false), (0, true)] {
+            let (status, found) = ask_as(&c, id, "root", "/console/api/mcp/processes", None);
+            assert_eq!(status, 200, "node {id}: {found}");
+            assert_eq!(found["enabled"], enabled, "node {id}: {found}");
+        }
+        assert!(needs_a_peer(&c, asked), "node {asked} answered by itself");
+    }
     c.assert_running();
 }
