@@ -207,6 +207,20 @@ pub trait ConsoleServer: Send + Sync + 'static {
     /// The read-model projection backing every list/detail view.
     fn store(&self) -> &Arc<ReadModel>;
 
+    /// The store whose progress tells the live feed that data changed. It can
+    /// cover more partitions than [`store`](Self::store), and never answers a
+    /// read.
+    fn change_signal(&self) -> &Arc<ReadModel> {
+        self.store()
+    }
+
+    /// The partitions whose archived history this node can read, when they are
+    /// fewer than those of [`store`](Self::store). An archive never claims to
+    /// be complete for any other partition.
+    fn archive_partitions(&self) -> Option<std::collections::BTreeSet<u64>> {
+        None
+    }
+
     /// The in-memory instance-trace store (studio "Traces" tab).
     fn trace_store(&self) -> &trace::TraceStore;
 
@@ -4573,7 +4587,7 @@ async fn stream(
     State(server): State<ConsoleServerRef>,
     session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let store = server.store().clone();
+    let store = server.change_signal().clone();
     // `usize::MAX` as the seed guarantees the first poll differs, emitting an
     // immediate snapshot on connect.
     let s = unfold((store, usize::MAX), |(store, last)| async move {

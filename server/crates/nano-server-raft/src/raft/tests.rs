@@ -26,6 +26,8 @@ mod late_membership_change;
 mod promotion_crash;
 /// #4891: a leader that campaigns again while its membership changes.
 mod reelect_membership;
+/// #4925: the same in a group of three voters, whose votes arrive late.
+mod reelect_three_voters;
 /// #5052: elections triggered faster than a vote is saved.
 mod repeated_elect;
 #[path = "tests/replayed_sole_voter.rs"]

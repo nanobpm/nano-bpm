@@ -5369,6 +5369,10 @@ fn build_server(
         let signals = server.store.export_signals(pid).unwrap_or_default();
         let boot_pause_revision = boot_pause_revisions.get(&pid).copied().unwrap_or(0);
         let suffix_reader = suffix_readers.remove(&pid);
+        let capture_worker = match start_capture_worker(pid, &shard) {
+            Ok(worker) => worker,
+            Err(e) => refuse_to_start(&format!("cannot start the archive capture thread: {e}")),
+        };
         let (sink, remote_index) = exporter_mode.build_sink(pid, shard, active_seed);
         if let Some(index) = remote_index {
             server
@@ -5409,6 +5413,7 @@ fn build_server(
             boot_pause_revision,
             suffix_reader,
             None,
+            capture_worker,
             #[cfg(feature = "console")]
             server.trace_store.clone(),
         );
@@ -5709,6 +5714,19 @@ fn suffix_reader(journal: &Journal) -> Option<exporting_gate::ChunkReader> {
     }))
 }
 
+/// Starts the thread that copies the shard's completed instances into its
+/// terminal archive (#4495), so the exporter never waits for that. `None` for a
+/// shard without an archive. Give it to [`spawn_exporter`], which stops it.
+fn start_capture_worker(
+    partition: u64,
+    shard: &Arc<ReadStore>,
+) -> std::io::Result<Option<nanobpmn_read_model::CaptureWorker>> {
+    shard.start_capture_worker(Box::new(move |took| {
+        use crate::metrics::ProjectionStage;
+        crate::metrics::record_projection_stage(partition, ProjectionStage::Capture, took);
+    }))
+}
+
 /// Spawns one read-model exporter thread for a single partition's shard. It
 /// drains the shard's channel (batching queued commands' events), projects the
 /// batch into the shard's [`ReadStore`], then evicts any now-completed instances
@@ -5742,6 +5760,7 @@ fn spawn_exporter(
     boot_pause_revision: u64,
     suffix_reader: Option<exporting_gate::ChunkReader>,
     promoted_engine: Option<(u64, DeepthiHandle)>,
+    capture_worker: Option<nanobpmn_read_model::CaptureWorker>,
     #[cfg(feature = "console")] trace_store: Arc<nano_trace_store::TraceStore>,
 ) {
     // Read-model history retention (per shard): how many terminal
@@ -5759,6 +5778,8 @@ fn spawn_exporter(
     std::thread::Builder::new()
         .name("nanobpmn-exporter".into())
         .spawn(move || {
+            // Stopped with this thread, before the sink's store goes (#4495).
+            let _capture_worker = capture_worker;
             let mut since_prune = 0usize;
             // #3276: the exporting-phase gate holds every batch after a hard
             // pause (boot tail included) until the matching resume.
@@ -5877,6 +5898,11 @@ fn spawn_exporter(
                                 store.boot_redelivered();
                             }
                             // A sweep may have paused for this segment.
+                            fixed_retention(&mut gate, false, &mut since_prune);
+                            continue;
+                        }
+                        Some(exporting_gate::GateItem::Sweep) => {
+                            since_prune = since_prune.max(prune_threshold);
                             fixed_retention(&mut gate, false, &mut since_prune);
                             continue;
                         }
@@ -6131,11 +6157,11 @@ fn spawn_exporter(
                     &engine,
                     promoted_engine.as_ref(),
                 );
-                // #4534: archive what the export queued, but only when that is
-                // worth its fixed cost and never ahead of waiting batches.
-                let before_capture = std::time::Instant::now();
-                gate.pace_capture(&rx, store.as_ref(), carried.is_some());
-                record_stage(ProjectionStage::Capture, before_capture.elapsed());
+                // #4534: archiving lets waiting batches go first. #4495: it
+                // runs in the shard's capture worker, never here.
+                store.set_projection_behind(
+                    carried.is_some() || gate.has_waiting(&rx, store.as_ref()),
+                );
                 // History retention: the count-capped `Fixed` policy runs here,
                 // in bounded steps with projection between them (#4618): a
                 // sweep that finds batches waiting continues after the next
@@ -39841,8 +39867,33 @@ async fn main() {
     // Build the generated (spec-first) console router while `server` is still
     // available — it is moved into the gateway router below.
     #[cfg(feature = "console")]
-    let gen_console_router =
-        nanobpm_console_api::server::new::<ServerImpl, ServerImpl, ()>(server.clone());
+    let gen_console_router = {
+        let routed = voter_route::ReadRouted::new(server.clone());
+        let catalog = routed.clone();
+        let app = nanobpm_console_api::server::new::<_, ServerImpl, ()>(routed);
+        let catalog_app =
+            axum::Router::new()
+                // Processes exposed as MCP tools (issue #1612): the console view of
+                // what `/mcp/processes` offers an AI agent. Built by the MCP module
+                // from the same resolver/descriptor `tools/list` uses (never
+                // re-derived in TypeScript), plus the `NANOBPM_MCP_ENABLED` state.
+                // A GET observability read, served in observe mode too.
+                .route(
+                    "/console/api/mcp/processes",
+                    axum::routing::get(move || {
+                        let routed = catalog.clone();
+                        // Scan admission on a blocking worker (#4392).
+                        async move {
+                            mcp::processes_tools::console_catalog_response(routed.as_ref()).await
+                        }
+                    }),
+                );
+        // Outside the routing: a peer's answer has the peer's enablement.
+        let catalog_app = voter_route::wrap(catalog_app, &server).layer(axum::middleware::from_fn(
+            mcp::processes_tools::with_local_enablement,
+        ));
+        voter_route::wrap(app, &server).merge(catalog_app)
+    };
 
     // Captured for the /debug/raft diagnostic route before `server` is moved into
     // the generated router below.
@@ -39964,10 +40015,6 @@ async fn main() {
     let alias_server = server.clone();
     let engine_enforcement_status = std::sync::Arc::clone(&server.engine_enforcement);
     let layout_router = layout_group::router(server.layout_group.clone());
-    // The console's read-only MCP processes view (issue #1612) reads the same
-    // tool catalog the `/mcp/processes` server lists.
-    #[cfg(feature = "console")]
-    let mcp_catalog_server = server.clone();
 
     let voter_server = server.clone();
     let mut app = nanobpm_gateway_rest::server::new::<_, ServerImpl, (), RestCaller>(
@@ -40090,8 +40137,15 @@ async fn main() {
     // deliberately outside its scope. Off/lenient/strict via
     // NANOBPM_RESPONSE_VALIDATION (default: strict).
     app = app.layer(axum::middleware::from_fn(response_contract::guard));
-    // A read goes to a voter's complete, caught-up read model (#4603).
-    app = voter_route::layer(app, &voter_server);
+    // A read goes to a voter's complete, caught-up read model (#4603), also
+    // one of the console or an MCP tool (#4808). A peer may ask for any of them,
+    // whether or not this node serves the console and MCP to clients.
+    app = voter_route::wrap(app, &voter_server);
+    let mcp_router = voter_route::wrap(mcp::mcp_router(mcp_server), &voter_server);
+    let peer_reads = app.clone().merge(mcp_router.clone());
+    #[cfg(feature = "console")]
+    let peer_reads = peer_reads.merge(gen_console_router.clone());
+    voter_route::start(peer_reads, &voter_server);
     // Document uploads may exceed axum's default 2 MiB body limit (#2905).
     app = app.layer(axum::middleware::from_fn(documents::body_limit_layer));
     // Offset paging past the maximum result window is a 400 on every search
@@ -40169,22 +40223,6 @@ async fn main() {
             // thresholds are computed once (never in TypeScript). A GET
             // observability read, served in observe (read-only) mode too, gated by
             // the console feature + `console_enabled()` like the other reads.
-            // Processes exposed as MCP tools (issue #1612): the console view of
-            // what `/mcp/processes` offers an AI agent. Built by the MCP module
-            // from the same resolver/descriptor `tools/list` uses (never
-            // re-derived in TypeScript), plus the `NANOBPM_MCP_ENABLED` state.
-            // A GET observability read, served in observe mode too.
-            {
-                let srv = mcp_catalog_server.clone();
-                console = console.route(
-                    "/console/api/mcp/processes",
-                    axum::routing::get(move || {
-                        let srv = srv.clone();
-                        // Scan admission on a blocking worker (#4392).
-                        async move { mcp::processes_tools::console_catalog_response(&srv).await }
-                    }),
-                );
-            }
             console = console.route(
                 "/console/api/provisioning",
                 axum::routing::get(|| async { axum::Json(crate::provisioning::latest()) }),
@@ -40228,7 +40266,7 @@ async fn main() {
     // `mcp_auth`, which applies the shared `ApiAuthBasic` credential
     // extraction the generated `/v2` handlers use (see server/src/mcp/mod.rs).
     if mcp::mcp_enabled() {
-        app = app.merge(mcp::mcp_router(mcp_server));
+        app = app.merge(mcp_router);
         tracing::info!(
             "MCP gateway enabled: {}",
             mcp::mcp_endpoint_paths().join(", ")
