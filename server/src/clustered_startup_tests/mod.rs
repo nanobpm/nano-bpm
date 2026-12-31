@@ -4147,10 +4147,12 @@ async fn raft_mode_by_key_mutation_with_empty_registry_is_retryable_503() {
         .await;
     assert_eq!(before, after, "nothing may be applied outside the Raft log");
     assert_eq!(raft_group_missing(7).0, 503);
-    assert!(!include_str!("../main.rs").contains(concat!(
-        "(500, format!(\"partition {p} has no ",
-        "Raft group"
-    )));
+    let not_retryable = concat!("(500, format!(\"partition {p} has no ", "Raft group");
+    assert!(!include_str!("../main.rs").contains(not_retryable));
+    // Handlers moved out of `main.rs` (#3380) stay under the scan.
+    for (name, area) in crate::rest::AREA_SOURCES {
+        assert!(!area.contains(not_retryable), "rest/{name}");
+    }
 }
 
 /// #1888 red/green: a Raft-mode node whose registry is still empty
@@ -23074,6 +23076,76 @@ async fn raft_rest_create_persists_operation_reference_on_the_leader() {
         }
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #4603: a proof made for the metrics or an earlier read admits no later one,
+/// because the projection can have stalled since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_proof_admits_no_voter_read_after_the_projection_stalled() {
+    let (mut node0, _node1, _node2) = boot_rf3_intake_cluster().await;
+    // Stores that nothing fills: a projection that stalls right away.
+    let partitions = 0..node0.engine.topology().num_partitions;
+    let stores: Vec<_> = partitions
+        .map(|p| {
+            let store = readstore::ReadStore::open(None).expect("opens");
+            (p, Arc::new(store))
+        })
+        .collect();
+    let owned = readstore::ReadModel::from_shards(stores.clone());
+    let voter = voter_read::VoterReads::new(&owned, None);
+    for (p, _) in &stores {
+        let voter = voter.clone();
+        node0
+            .engine_handle_for(*p)
+            .expect("node 0 holds every partition")
+            .with(move |journal| voter.attach_owned(journal))
+            .await;
+    }
+    node0.voter_reads = Some(voter.clone());
+    // Creates rotate over the partitions: each gets an entry its store lacks
+    // (one without entries has nothing to miss).
+    for _ in &stores {
+        node0
+            .create_for_stream(Some("intake".into()), None, Default::default())
+            .await
+            .expect("the create commits");
+    }
+    voter.note_all_verified();
+    // A read is refused until every store caught up: a definition is in all of
+    // them, and a lookup can meet the one that lags.
+    for (_, store) in &stores {
+        let refused = node0.voter_stores_current().await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("did not reach entry")),
+            "{refused:?}"
+        );
+        store.cover_raft_index(u64::MAX >> 1).expect("records");
+    }
+    assert_eq!(node0.voter_stores_current().await, Ok(()));
+    // A replica that changed while the read waited: the applied position came
+    // from another engine or another log than the one the store follows.
+    let retired: Arc<dyn Fn(&ServerImpl) + Send + Sync> = Arc::new(|node: &ServerImpl| {
+        node.raft.remove_for_test(0);
+    });
+    let promoted: Arc<dyn Fn(&ServerImpl) + Send + Sync> = Arc::new(|node: &ServerImpl| {
+        node.promotion_epoch
+            .lock()
+            .expect("not poisoned")
+            .entry(0)
+            .or_insert((0, 0))
+            .0 += 1;
+    });
+    for replace in [promoted, retired] {
+        let refused = voter_read::VOTER_READ_BEFORE_RECHECK
+            .scope(replace, node0.voter_stores_current())
+            .await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("was replaced")),
+            "{refused:?}"
+        );
+    }
 }
 
 /// #2054: once its partitions are registered, a Raft node's real tick

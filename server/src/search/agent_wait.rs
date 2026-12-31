@@ -966,8 +966,8 @@ impl ServerImpl {
                     ));
                 }
                 Err(AgentLayerError::Store) => return Err(()),
-                // Too many associated agents to bind: the in-memory
-                // pipeline below answers it (#4422).
+                // More than the layer's bounds allow: the in-memory
+                // pipeline below answers it (#4422, #4476).
                 Err(AgentLayerError::TooBroad) => {}
             }
         }
@@ -1113,9 +1113,22 @@ pub(crate) struct AgentLayerPlan {
 pub(crate) enum AgentLayerError {
     InvalidCursor(nanobpmn_search::query::InvalidCursor),
     Store,
-    /// The `elementInstanceKeys` filter matches more agents than one search
-    /// binds: the in-memory pipeline answers it (#4422).
+    /// The query layer cannot answer within its bounds: the
+    /// `elementInstanceKeys` filter matches more agents than one search binds
+    /// (#4422), or the page needs more work than its row and step budget pays
+    /// for (a wide date range sorted by another field, #4476). The in-memory
+    /// pipeline answers it.
     TooBroad,
+}
+
+impl From<nanobpmn_read_model::query::ReadModelError> for AgentLayerError {
+    fn from(e: nanobpmn_read_model::query::ReadModelError) -> Self {
+        use nanobpmn_read_model::query::ReadModelError;
+        match e {
+            ReadModelError::RowBudgetExceeded { .. } => Self::TooBroad,
+            _ => Self::Store,
+        }
+    }
 }
 
 /// Filter fields the layer pushes down, with their REST JSON names.
@@ -1130,7 +1143,33 @@ const AGENT_LAYER_FIELDS: &[&str] = &[
     "tenantId",
     "elementId",
     "elementInstanceKeys",
+    "creationDate",
+    "lastUpdatedDate",
+    "completionDate",
 ];
+
+/// Pushes the date filters (#4476) as the matcher decides them, or `None`
+/// for a `$neq`: no index seeks it, so like every other `$neq` it stays on
+/// the in-memory pipeline.
+fn push_agent_dates(
+    f: &models::AgentInstanceFilter,
+    out: &mut Vec<nanobpmn_read_model::query::Predicate>,
+) -> Option<()> {
+    use super::jobs::{Absent, push_time};
+    for (field, prop, absent) in [
+        ("creationDate", &f.creation_date, Absent::Never),
+        ("lastUpdatedDate", &f.last_updated_date, Absent::Never),
+        ("completionDate", &f.completion_date, Absent::Null),
+    ] {
+        if let Some(models::DateTimeFilterProperty::AdvancedDateTimeFilter(a)) = prop
+            && a.dollar_neq.is_some()
+        {
+            return None;
+        }
+        push_time(out, field, prop.as_ref(), absent);
+    }
+    Some(())
+}
 
 /// The exact values of an equality form (see [`agent_filter_value_is_exact`]):
 /// a bare string, `$eq` or `$in`.
@@ -1187,8 +1226,9 @@ fn agent_filter_value_is_exact(v: &serde_json::Value, key: bool) -> bool {
 }
 
 /// The layer plan for an agent-instance search, or `None` when some part of
-/// the request (a non-equality operator, an unpushed field, a multi-field or
-/// undeclared sort, an offset) needs the in-memory pipeline.
+/// the request (a non-equality operator on a non-date field, a `$neq`, an
+/// unpushed field, a multi-field or undeclared sort, an offset) needs the
+/// in-memory pipeline.
 pub(crate) fn agent_layer_plan(
     body: Option<&models::AgentInstanceSearchQuery>,
 ) -> Option<AgentLayerPlan> {
@@ -1221,6 +1261,10 @@ pub(crate) fn agent_layer_plan(
                         .map(Value::Text)
                         .collect(),
                 ));
+                continue;
+            }
+            if name.ends_with("Date") {
+                // `push_agent_dates` below.
                 continue;
             }
             let key = name.ends_with("Key");
@@ -1279,6 +1323,7 @@ pub(crate) fn agent_layer_plan(
             &p.process_definition_ids,
         )?;
         push_text("tenantId", f.tenant_id.is_some(), &p.tenant_ids)?;
+        push_agent_dates(f, &mut predicates)?;
         // Each pushed value is one SQLite bind parameter; an oversized set
         // would hit the bind-variable limit, so it keeps the in-memory
         // pipeline, as the pre-layer pushdown does (`PUSHDOWN_MAX_IN`).
@@ -1374,7 +1419,6 @@ pub(crate) fn agent_layer_page(
         Cursor, PageDirection, QuerySpec, ReadOptions, RowBudget, count_matching,
         cursor_sort_values, merge_key_pages, select_page, validate,
     };
-    let store_err = |_| AgentLayerError::Store;
     let conns = snapshot.connections().map_err(|_| AgentLayerError::Store)?;
     let (predicates, association_reads) = agent_element_key_predicates(&conns, plan)?;
     let cursor = match plan.cursor {
@@ -1402,7 +1446,7 @@ pub(crate) fn agent_layer_page(
                 }
                 sort_values =
                     cursor_sort_values(conn, &AGENT_INSTANCES, &predicates, key as i64, &sort)
-                        .map_err(store_err)?;
+                        .map_err(AgentLayerError::from)?;
             }
             let sort_values = sort_values.ok_or(AgentLayerError::InvalidCursor(
                 nanobpmn_search::query::InvalidCursor { field },
@@ -1423,7 +1467,7 @@ pub(crate) fn agent_layer_page(
         cursor: cursor.map(|c| c.0),
         limit: plan.limit,
     };
-    validate(&AGENT_INSTANCES, &spec).map_err(store_err)?;
+    validate(&AGENT_INSTANCES, &spec).map_err(AgentLayerError::from)?;
     // Every predicate is pushed (no residual), so phase 1 reads at most
     // `limit + 1` index entries per shard.
     let opts = ReadOptions {
@@ -1441,7 +1485,7 @@ pub(crate) fn agent_layer_page(
                 |_, _, _| Ok(true),
                 |_, keys| Ok(keys.to_vec()),
             )
-            .map_err(store_err)?,
+            .map_err(AgentLayerError::from)?,
         );
     }
     let (keys, mut stats) = merge_key_pages(&AGENT_INSTANCES, &spec, pages);
@@ -1470,7 +1514,7 @@ pub(crate) fn agent_layer_page(
     let mut total: u64 = 0;
     for conn in &conns {
         total = total.saturating_add(
-            count_matching(conn, &AGENT_INSTANCES, &predicates).map_err(store_err)?,
+            count_matching(conn, &AGENT_INSTANCES, &predicates).map_err(AgentLayerError::from)?,
         );
     }
     let response = nanobpmn_search::query::pinned_page_response(
@@ -1775,8 +1819,9 @@ mod agent_layer_tests {
                          element_instance_key, element_id, process_instance_key, \
                          root_process_instance_key, process_definition_key, \
                          process_definition_id, tenant_id, status, agent_type, system_prompt, \
-                         creation_date_ms, last_updated_date_ms, element_instance_keys_json) \
-                         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'llm', 'p', ?, ?, ?)",
+                         creation_date_ms, last_updated_date_ms, completion_date_ms, \
+                         element_instance_keys_json) \
+                         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'llm', 'p', ?, ?, ?, ?)",
                         nanobpmn_read_model::query::rusqlite::params![
                             1000 + i * 7,
                             i % 3,
@@ -1789,6 +1834,8 @@ mod agent_layer_tests {
                             STATUSES[(i % 5) as usize],
                             (i * 7) % 11,
                             (i * 5) % 13,
+                            // Every third agent is still running.
+                            (i % 3 != 0).then_some((i * 3) % 17),
                             serde_json::to_string(&element_keys(i)).expect("json")
                         ],
                     )?;
@@ -1854,6 +1901,45 @@ mod agent_layer_tests {
             json!({"elementInstanceKeys": ["700"], "agentInstanceKey": {"$in": ["1000", "1007", "1014"]}}),
             json!({"elementInstanceKeys": ["500"], "status": "IDLE", "elementId": "agent"}),
         ]
+        .into_iter()
+        .chain(date_filters())
+        .collect()
+    }
+
+    /// The date filters (#4476): every pushed form on every date field,
+    /// all-rows and no-rows bounds included, and combined with others.
+    fn date_filters() -> Vec<serde_json::Value> {
+        let at = |ms: i64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+                .expect("timestamp")
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        let mut out = Vec::new();
+        for field in ["creationDate", "lastUpdatedDate", "completionDate"] {
+            for value in [
+                json!(at(6)),
+                json!({"$eq": at(3)}),
+                json!({"$in": [at(2), at(9), at(99)]}),
+                json!({"$in": []}),
+                json!({"$exists": true}),
+                json!({"$exists": false}),
+                json!({"$exists": false, "$gt": at(1)}),
+                json!({"$gte": at(3), "$lt": at(9)}),
+                json!({"$gt": at(8), "$lte": at(4)}),
+                json!({}),
+            ] {
+                out.push(json!({ field: value }));
+            }
+            for op in ["$gt", "$gte", "$lt", "$lte"] {
+                for ms in [-1, 0, 5, 99] {
+                    out.push(json!({ field: {op: at(ms)} }));
+                }
+            }
+        }
+        out.push(json!({"status": "IDLE", "creationDate": {"$gte": at(4)}}));
+        out.push(json!({"creationDate": {"$gt": at(1)}, "completionDate": {"$lt": at(12)}}));
+        out.push(json!({"elementInstanceKeys": ["700"], "lastUpdatedDate": {"$lt": at(7)}}));
+        out
     }
 
     fn sorts() -> Vec<serde_json::Value> {
@@ -2007,7 +2093,8 @@ mod agent_layer_tests {
             json!({"filter": {"elementId": {"$neq": "agent"}}}),
             json!({"filter": {"elementInstanceKeys": [{"$neq": "501"}]}}),
             json!({"filter": {"elementInstanceKeys": ["0501"]}}),
-            json!({"filter": {"creationDate": {"$gt": "2026-01-01T00:00:00Z"}}}),
+            json!({"filter": {"creationDate": {"$neq": "2026-01-01T00:00:00Z"}}}),
+            json!({"filter": {"completionDate": {"$neq": "2026-01-01T00:00:00Z"}}}),
             json!({"filter": {"agentInstanceKey": {"$neq": "1"}}}),
             json!({"filter": {"agentInstanceKey": "007"}}),
             json!({"filter": {"status": "INITIALIZING"}}),
@@ -2125,5 +2212,42 @@ mod agent_layer_tests {
             .with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan)))
             .expect("snapshot");
         assert!(matches!(got, Err(super::AgentLayerError::TooBroad)));
+    }
+
+    /// #4476: a date range that must sort more agents than the step budget
+    /// pays for is answered by the in-memory pipeline, never failed.
+    #[tokio::test]
+    async fn a_wide_date_range_sorted_by_another_field_falls_back() {
+        use crate::apis::agent_instance::SearchAgentInstancesResponse as Resp;
+        let server = ServerImpl {
+            store: Arc::new(ReadModel::from_shards(vec![(1, shard(0..20_000))])),
+            ..Default::default()
+        };
+        for (field, sort) in [
+            ("creationDate", "lastUpdatedDate"),
+            ("lastUpdatedDate", "creationDate"),
+            ("completionDate", "creationDate"),
+        ] {
+            let q = query(
+                &json!({field: {"$gt": "1970-01-01T00:00:00.001Z"}}),
+                &json!([{"field": sort, "order": "ASC"}]),
+                json!({"limit": 50}),
+            );
+            let plan = agent_layer_plan(Some(&q)).expect("layer-eligible query");
+            let got = server
+                .store
+                .with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan)))
+                .expect("snapshot");
+            assert!(
+                matches!(got, Err(super::AgentLayerError::TooBroad)),
+                "{field} sorted by {sort} must exceed the layer's budget"
+            );
+            let Ok(Resp::Status200_TheAgentInstanceSearchResult(page)) =
+                server.search_agent_instances_impl(&Some(q)).await
+            else {
+                panic!("{field} sorted by {sort} must be answered");
+            };
+            assert_eq!(page.items.len(), 50, "{field} sorted by {sort}");
+        }
     }
 }

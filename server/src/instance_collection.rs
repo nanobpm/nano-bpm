@@ -692,10 +692,13 @@ impl ServerImpl {
         &self,
         query: InstanceFactQuery,
     ) -> Result<Vec<T>, (u16, String)> {
-        let peers = self.engine.peer_nodes();
-        // Not `peers.is_empty()` (#4716): the only owner in a cluster has no
-        // peer to ask, but it may lag behind another leader.
-        let local = if self.engine.topology().is_single_node() {
+        let every_partition = self.reads_every_partition();
+        let peers = if every_partition {
+            Vec::new()
+        } else {
+            self.engine.peer_nodes()
+        };
+        let local = if every_partition {
             self.local_instance_facts_blocking(&query).await?
         } else {
             self.local_instance_facts_with(
