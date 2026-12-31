@@ -4,10 +4,12 @@
 //!
 //! `cargo run --release --example history_drain -- <instances> <off|split> [batch]`
 //!
-//! With `batch`, the projection is behind from the start (#4974): all events of
-//! the drain are queued first and projected in batches of that many (`0`: all
-//! that is queued), and the result says how the projection and the mover share
-//! the write lock.
+//! With `batch`, the projection is behind from the start (#4974): instances are
+//! created and completed first, then all their events are projected in batches
+//! of that many (`0`: all that is queued), and the result says how the
+//! projection and the mover share the write lock, and what an event costs in
+//! each stage. On a busy machine the elapsed times vary more than the
+//! projector's CPU time.
 //!
 //! An engine creates all instances first, each with one job. The drain then
 //! completes the jobs in batches of 2048 and exports every batch, while a
@@ -27,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{Command, Engine, Event, ProcessBuilder, Value};
-use nanobpmn_read_model::ReadStore;
+use nanobpmn_read_model::{ExportStages, ReadStore};
 
 const BATCH: usize = 2048;
 
@@ -90,7 +92,11 @@ fn mover(store: &ReadStore, done: &AtomicBool) {
 
 fn main() {
     let n: usize = std::env::args().nth(1).unwrap().parse().unwrap();
-    let split = std::env::args().nth(2).as_deref() == Some("split");
+    let split = match std::env::args().nth(2).as_deref() {
+        Some("split") => true,
+        Some("off") => false,
+        other => panic!("expected `off` or `split`, got {other:?}"),
+    };
     let dir = std::env::temp_dir().join(format!("nano-history-drain-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Arc::new(open(&dir.join("read-model.sqlite"), split));
@@ -109,11 +115,24 @@ fn main() {
         &engine.apply_command(Command::DeployProcess(def)).unwrap(),
     );
     let variables = BTreeMap::from([("data".to_string(), Value::Str("x".repeat(256)))]);
+    let create = |engine: &mut Engine| {
+        let command = Command::create_instance_with("bench", variables.clone());
+        engine.apply_command_at(command, 1_000).unwrap()
+    };
+    let behind = std::env::args().nth(3).map(|batch| {
+        let mut queued = Vec::new();
+        for i in 1..=n {
+            queued.extend(create(&mut engine));
+            if i % BATCH == 0 || i == n {
+                queued.extend(complete_all(&mut engine));
+            }
+        }
+        (queued, batch.parse().unwrap())
+    });
     let mut events = Vec::new();
     let began = Instant::now();
-    for i in 1..=n {
-        let command = Command::create_instance_with("bench", variables.clone());
-        events.extend(engine.apply_command_at(command, 1_000).unwrap());
+    for i in 1..=if behind.is_none() { n } else { 0 } {
+        events.extend(create(&mut engine));
         if i % BATCH == 0 || i == n {
             export(&store, &events);
             events.clear();
@@ -127,8 +146,8 @@ fn main() {
         let (store, done) = (Arc::clone(&store), Arc::clone(&done));
         std::thread::spawn(move || mover(&store, &done))
     });
-    if let Some(batch) = std::env::args().nth(3) {
-        backlog(&store, &mut engine, batch.parse().unwrap());
+    if let Some((events, batch)) = behind {
+        backlog(&store, n, &events, batch);
         done.store(true, Ordering::Release);
         if let Some(t) = thread {
             t.join().unwrap();
@@ -189,43 +208,77 @@ fn main() {
     }
 }
 
-/// Completes every job, then projects the queued events `batch` at a time.
-fn backlog(store: &ReadStore, engine: &mut Engine, batch: usize) {
+/// Completes every job there is.
+fn complete_all(engine: &mut Engine) -> Vec<Event> {
     let mut events = Vec::new();
     loop {
         let (activated, jobs) = activate(engine);
         events.extend(activated);
         if jobs.is_empty() {
-            break;
+            return events;
         }
         for job in jobs {
             let command = Command::complete_job(job);
             events.extend(engine.apply_command_at(command, 3_000).unwrap());
         }
     }
+}
+
+/// Projects the queued `events` of `n` completed instances, `batch` at a time.
+fn backlog(store: &ReadStore, n: usize, events: &[Event], batch: usize) {
     let batch = if batch == 0 { events.len() } else { batch };
-    let hot = || store.instance_count();
-    let (before, start) = (hot(), Instant::now());
-    let (mut waited, mut longest) = (Duration::ZERO, Duration::ZERO);
+    let encoded: usize = events
+        .iter()
+        .map(|e| serde_json::to_vec(e).unwrap().len())
+        .sum();
+    let (cpu, start) = (thread_cpu(), Instant::now());
+    let mut longest = Duration::ZERO;
+    let mut sum = ExportStages::default();
+    let mut capture = Duration::ZERO;
+    let mut left = events.len();
     for part in events.chunks(batch) {
-        export(store, part);
+        // As the server's exporter does it, archive capture included.
+        let refs: Vec<_> = part.iter().collect();
+        store.export_at_deferring_capture(None, &refs).unwrap();
         let stages = store.last_export_stages();
-        waited += stages.lock_wait;
+        sum.lock_wait += stages.lock_wait;
+        sum.apply += stages.apply;
+        sum.commit += stages.commit;
+        sum.after += stages.after;
         longest = longest.max(stages.apply + stages.commit + stages.after);
+        left -= part.len();
+        let captured = Instant::now();
+        store.pace_terminal_captures(left > 0).unwrap();
+        capture += captured.elapsed();
     }
-    let took = start.elapsed();
+    let (took, cpu) = (start.elapsed(), thread_cpu().saturating_sub(cpu));
     // Read before the mover can go on with what is left.
-    let moved = before.saturating_sub(hot());
+    let moved = n.saturating_sub(store.instance_count());
     let secs = took.as_secs_f64();
+    let per_event = |d: Duration| d.as_secs_f64() * 1e3 / events.len() as f64;
     println!(
-        "events={} batch={batch} events/s={:.0} events/s-of-hold={:.0} waited={:.1}% \
-         longest-hold={longest:?} moved/s={:.0}",
+        "events={} bytes/event={} batch={batch} events/s={:.0} waited={:.1}% \
+         longest-hold={longest:.2?} moved/s={:.0} ms/event: cpu={:.4} apply={:.4} \
+         commit={:.4} after={:.4} capture={:.4}",
         events.len(),
+        encoded / events.len(),
         events.len() as f64 / secs,
-        events.len() as f64 / (took - waited).as_secs_f64(),
-        100.0 * waited.as_secs_f64() / secs,
+        100.0 * sum.lock_wait.as_secs_f64() / secs,
         moved as f64 / secs,
+        per_event(cpu),
+        per_event(sum.apply),
+        per_event(sum.commit),
+        per_event(sum.after),
+        per_event(capture),
     );
+}
+
+/// CPU time of this thread so far; 0 where the system does not tell.
+fn thread_cpu() -> Duration {
+    let ns = std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok());
+    Duration::from_nanos(ns.unwrap_or(0))
 }
 
 fn activate(engine: &mut Engine) -> (Vec<Event>, Vec<u64>) {
