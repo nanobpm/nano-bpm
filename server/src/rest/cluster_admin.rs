@@ -1482,7 +1482,12 @@ impl ServerImpl {
             .parse::<u64>()
             .ok()
             .and_then(|k| self.store.audit_log(k));
+        // #4136: an entry of a category the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::AuditLog).await;
         Ok(match row {
+            Some(row) if !visible.admits(&row.category) => {
+                Resp::Status403_Forbidden(ReadFamily::AuditLog.forbidden())
+            }
             Some(row) => Resp::Status200_TheAuditLogEntryIsSuccessfullyReturned(
                 nanobpmn_search::audit_log::audit_log_result(&row),
             ),

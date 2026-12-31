@@ -1754,19 +1754,6 @@ impl ReadModel {
         Ok(rows)
     }
 
-    /// The open message subscriptions (MESSAGE wait states) — every one, or
-    /// one process instance's through the `instance_key` index — like
-    /// [`Self::open_jobs`] and [`Self::open_user_tasks`] (#4310). The table
-    /// holds open subscriptions only (a correlated one leaves it), so the
-    /// read is bounded by the live wait states, never the retained history.
-    pub fn open_message_subscriptions(&self, instance: Option<Key>) -> Vec<MessageSubscriptionRow> {
-        self.topo()
-            .shards
-            .iter()
-            .flat_map(|s| s.open_message_subscriptions(instance))
-            .collect()
-    }
-
     /// Every open message subscription across all shards (MESSAGE wait states).
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn message_subscriptions(&self) -> Vec<MessageSubscriptionRow> {
@@ -1823,26 +1810,6 @@ impl ReadModel {
             .collect()
     }
 
-    /// The OPEN jobs (`Created`/`Activated`) of every shard — or of one
-    /// process instance — read through each shard's open-row partial index
-    /// (#3634), never the retained terminal history.
-    pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
-        self.topo()
-            .shards
-            .iter()
-            .flat_map(|s| s.open_jobs(instance))
-            .collect()
-    }
-
-    /// The OPEN (`Created`) user tasks, like [`Self::open_jobs`] (#3634).
-    pub fn open_user_tasks(&self, instance: Option<Key>) -> Vec<UserTaskRow> {
-        self.topo()
-            .shards
-            .iter()
-            .flat_map(|s| s.open_user_tasks(instance))
-            .collect()
-    }
-
     pub fn user_tasks_of_instance(&self, key: Key) -> Vec<UserTaskRow> {
         self.topo()
             .shards
@@ -1867,20 +1834,6 @@ impl ReadModel {
             .collect()
     }
 
-    /// The open event waits (of one instance, or all) across every shard plus
-    /// the raw rows read, counted before unrecognised wait types are dropped
-    /// (#3830 review).
-    pub fn event_waits_counted(&self, instance: Option<Key>) -> (Vec<EventWaitRow>, usize) {
-        let mut waits = Vec::new();
-        let mut read = 0usize;
-        for s in &self.topo().shards {
-            let (w, n) = s.event_waits_counted(instance);
-            waits.extend(w);
-            read = read.saturating_add(n);
-        }
-        (waits, read)
-    }
-
     pub fn event_waits_of_instance(&self, key: Key) -> Vec<EventWaitRow> {
         self.topo()
             .shards
@@ -1889,24 +1842,18 @@ impl ReadModel {
             .collect()
     }
 
-    /// The first `q.limit` open wait-state rows after `q.after` across every
-    /// shard (#3756): each shard's keyset page (O(page) index entries, on
-    /// its pooled read connection), merged in the shared page order.
-    pub fn open_waits_page(
-        &self,
-        q: &OpenWaitQuery<'_>,
-    ) -> Result<Vec<OpenWait>, nanobpmn_read_model::query::ReadModelError> {
-        self.open_waits_page_counted(q).map(|(rows, _)| rows)
-    }
-
-    /// [`open_waits_page`](Self::open_waits_page) plus the source rows read
-    /// across every shard, summed **before** the shards' pages are merged
-    /// and truncated (#3830), so the count is the real read amplification.
+    /// The first `q.limit` open wait states after `q.after` across every
+    /// shard (#3756): each shard's keyset page (O(page) index entries, on its
+    /// pooled read connection), merged in the shared page order, plus the
+    /// source rows read across every shard, summed **before** the pages are
+    /// merged and truncated (#3830), so the count is the real read
+    /// amplification.
     pub fn open_waits_page_counted(
         &self,
         q: &OpenWaitQuery<'_>,
     ) -> Result<(Vec<OpenWait>, usize), nanobpmn_read_model::query::ReadModelError> {
         let mut pages = Vec::with_capacity(self.topo().shards.len());
+        let mut foreign = std::collections::BTreeSet::new();
         let mut read = 0usize;
         for shard in &self.topo().shards {
             // The row budget is shared across the shards (#3835): each shard
@@ -1926,9 +1873,85 @@ impl ReadModel {
                     e => e,
                 })?;
             read = read.saturating_add(n);
+            foreign.extend(self.foreign_waits(shard, &page));
             pages.push(page);
         }
-        Ok((merge_open_wait_pages(pages, q.limit), read))
+        let waits = merge_open_wait_pages(pages, q.limit);
+        Ok((self.identify_foreign_waits(waits, &foreign)?, read))
+    }
+
+    /// The order keys of the waits in `page`, read on `shard`, whose instance
+    /// another shard of this node owns: a MESSAGE wait is held on the message
+    /// partition. An instance `shard` itself owns but did not project is not
+    /// one: re-reading it would pair the row with a later snapshot.
+    fn foreign_waits(&self, shard: &Arc<ReadStore>, page: &[OpenWait]) -> Vec<(Key, Key)> {
+        page.iter()
+            .filter(|w| w.process_id.is_none())
+            .filter(|w| {
+                self.shard_for(w.instance_key())
+                    .is_some_and(|owner| !Arc::ptr_eq(&owner, shard))
+            })
+            .map(OpenWait::order_key)
+            .collect()
+    }
+
+    /// `waits` with the process and element of the `foreign` ones (#4136
+    /// review), both read in one snapshot of the instance's owning shard, so
+    /// a migration cannot pair the ids of two processes. A foreign wait whose
+    /// element that shard does not hold reports its own element id, which no
+    /// snapshot ties to the instance's process: it stays unattributed, so
+    /// only a caller who may read every process sees it (ruling R9358).
+    fn identify_foreign_waits(
+        &self,
+        waits: Vec<OpenWait>,
+        foreign: &std::collections::BTreeSet<(Key, Key)>,
+    ) -> Result<Vec<OpenWait>, nanobpmn_read_model::query::ReadModelError> {
+        if foreign.is_empty() {
+            return Ok(waits);
+        }
+        let mut out = Vec::with_capacity(waits.len());
+        let mut by_partition: BTreeMap<u64, Vec<OpenWait>> = BTreeMap::new();
+        for w in waits {
+            if foreign.contains(&w.order_key()) {
+                by_partition
+                    .entry(partition_of(w.instance_key()))
+                    .or_default()
+                    .push(w);
+            } else {
+                out.push(w);
+            }
+        }
+        for (partition, mut waits) in by_partition {
+            if let Some(owner) = self.shard_for_partition(partition) {
+                owner.identify_open_waits(&mut waits)?;
+                for w in &mut waits {
+                    w.unattributed = w.element.is_none();
+                }
+            }
+            out.extend(waits);
+        }
+        out.sort_by_key(OpenWait::order_key);
+        Ok(out)
+    }
+
+    /// Every open wait state of `kinds` (of one `instance`, or all) across
+    /// every shard, plus the source rows read.
+    pub fn all_open_waits_counted(
+        &self,
+        kinds: OpenWaitKinds,
+        instance: Option<Key>,
+    ) -> Result<(Vec<OpenWait>, usize), nanobpmn_read_model::query::ReadModelError> {
+        let mut pages = Vec::new();
+        let mut foreign = std::collections::BTreeSet::new();
+        let mut read = 0usize;
+        for shard in &self.topo().shards {
+            let (page, n) = shard.all_open_waits_counted(kinds, instance)?;
+            read = read.saturating_add(n);
+            foreign.extend(self.foreign_waits(shard, &page));
+            pages.push(page);
+        }
+        let waits = merge_open_wait_pages(pages, usize::MAX);
+        Ok((self.identify_foreign_waits(waits, &foreign)?, read))
     }
 
     /// How many per-source reads one page of `q` fans out to across every

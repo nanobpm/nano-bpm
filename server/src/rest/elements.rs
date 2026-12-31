@@ -462,7 +462,12 @@ impl ServerImpl {
                 self.store.try_agent_instance(k)
             })
             .map_err(|_| ())?;
+        // #4136: an agent of a process the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
         Ok(match lookup {
+            Lookup::Found(r) if !visible.admits(&r.process_definition_id) => {
+                Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden())
+            }
             Lookup::Found(r) => Resp::Status200_TheAgentInstanceIsSuccessfullyReturned(r),
             Lookup::NotFound { title, detail } => {
                 Resp::Status404_TheAgentInstanceWithTheGivenKeyWasNotFound(problem(

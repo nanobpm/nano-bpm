@@ -122,6 +122,19 @@ const PARTITIONS: u64 = 3;
 /// The observer's member id in a [`Cluster::with_observer`] cluster.
 const OBSERVER: usize = NODES;
 
+const ELECTION_MAX_ENV: &str = "NANOBPMN_RAFT_ELECTION_MAX_MS";
+/// Election timers for a scenario that holds back Raft answers: no follower
+/// may start an election meanwhile. They also slow down every election the
+/// scenario needs, so its waits go through [`Cluster::through_elections`].
+const SLOW_ELECTIONS: [(&str, &str); 2] = [
+    ("NANOBPMN_RAFT_ELECTION_MIN_MS", "15000"),
+    (ELECTION_MAX_ENV, "20000"),
+];
+/// How many election rounds a wait for a leader allows for. A split vote costs
+/// one round, and so does a peer with a shorter log that campaigns first and
+/// loses, so a single lost round must not use up the wait (#5126).
+const ELECTION_ROUNDS: u32 = 5;
+
 /// Log line a new member writes when it refuses an old peer because the
 /// replicated state already depends on the latched capability
 /// (`JoinRejection::MissingFeature`, `src/falcon.rs`).
@@ -408,6 +421,20 @@ impl Cluster {
         m.boots.push((bin, log));
     }
 
+    /// `limit` for a wait that can include an election (#5126): extended by
+    /// [`ELECTION_ROUNDS`] rounds of the election timeout this scenario set.
+    /// Before the first round, the lease of the lost leader also has to expire;
+    /// openraft makes it as long as the longest timeout. Unchanged with the
+    /// default timers: their rounds take a second and fit in every limit.
+    fn through_elections(&self, limit: Duration) -> Duration {
+        // As in a member's environment, the last entry wins.
+        let timeout = self.env.iter().rev().find(|(k, _)| *k == ELECTION_MAX_ENV);
+        let timeout = timeout.map_or(Duration::ZERO, |(_, ms)| {
+            Duration::from_millis(ms.parse().expect("an election timeout in ms"))
+        });
+        limit + timeout * (1 + ELECTION_ROUNDS)
+    }
+
     /// SIGKILL (crash) — recovery must come from snapshot + journal.
     fn kill(&mut self, id: usize) {
         self.members[id].child = None;
@@ -637,7 +664,7 @@ fn create_instances(c: &Cluster, via: usize, n: usize) -> Vec<String> {
         let mut key = None;
         wait_for(
             "a committed create",
-            Duration::from_secs(60),
+            c.through_elections(Duration::from_secs(60)),
             || match request(
                 c.port(via),
                 "POST",
@@ -684,7 +711,7 @@ fn assert_visible_everywhere(c: &mut Cluster, keys: &[String]) {
 fn wait_all_partitions_led(c: &Cluster) {
     wait_for(
         "every member to see a leader on every partition",
-        Duration::from_secs(90),
+        c.through_elections(Duration::from_secs(90)),
         || (0..NODES).all(|j| knows_every_leader(c, j)),
         c,
     );
@@ -702,9 +729,9 @@ fn knows_every_leader(c: &Cluster, id: usize) -> bool {
 /// partition's creates to its static owner, which may lead other partitions
 /// only, so a fixed number of creates can all miss a partition. Only `via` is
 /// asked: a caller may run with another member down. Panics with the placement
-/// diagnostics once `limit` passes.
+/// diagnostics once `limit`, extended by [`Cluster::through_elections`], passes.
 fn wait_ingress_knows_every_leader(limit: Duration, c: &Cluster, via: usize) {
-    if !holds_within(limit, || knows_every_leader(c, via)) {
+    if !holds_within(c.through_elections(limit), || knows_every_leader(c, via)) {
         panic!(
             "timed out waiting for node {via} to report a leader for every partition\n{}\n{}",
             placement_diagnostics(c),
@@ -1010,9 +1037,16 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
     let survivors: Vec<usize> = (0..NODES)
         .filter(|&j| j != id && c.members[j].child.is_some())
         .collect();
+    await_reelection(Duration::from_secs(60), c, id, &survivors);
+}
+
+/// Waits until each of `survivors` reports, on every partition, a leader other
+/// than the stopped member `id`. `limit` is extended by
+/// [`Cluster::through_elections`].
+fn await_reelection(limit: Duration, c: &Cluster, id: usize, survivors: &[usize]) {
     wait_for(
         &format!("the peers of node {id} to elect a leader without it"),
-        reelection_limit(&c.env),
+        c.through_elections(limit),
         || {
             survivors.iter().all(|&j| {
                 raft_status(c, j).is_some_and(|s| {
@@ -1025,26 +1059,47 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
     );
 }
 
-/// How long the peers of a killed leader may take to elect another one: a
-/// minute for a slow host, plus the elections themselves when `env` slows them.
-/// A follower campaigns at the latest two maximum election timeouts after it
-/// last heard from the leader (openraft's leader lease, then its own timeout).
-/// A peer with a shorter log can campaign first, lose, and take the term with
-/// it; the other peer then wins one more timeout later.
-fn reelection_limit(env: &[(&str, &str)]) -> Duration {
-    // A later entry overrides an earlier one.
-    let slowed = env.iter().rev().find(|(key, _)| *key == ELECTION_MAX_ENV);
-    let max = slowed.map_or(0, |(_, ms)| ms.parse().expect("an election timeout in ms"));
-    Duration::from_secs(60) + 3 * Duration::from_millis(max)
-}
-
-/// With elections of 15 to 20 s, partition 2 got its new leader 60.1 s after
-/// the kill, in the second term tried: a fixed minute was too short.
+/// #5126: with raised election timers, one split vote used up the fixed wait
+/// for a leader. The waits must last several rounds of the timers the scenario
+/// set, and still fail when nobody is elected.
 #[test]
-fn a_reelection_may_take_a_lost_term_at_the_configured_election_timeout() {
-    assert_eq!(reelection_limit(&PURGE_TUNING), Duration::from_secs(60));
-    let slowed = [(ELECTION_MAX_ENV, "1000"), (ELECTION_MAX_ENV, "20000")];
-    assert_eq!(reelection_limit(&slowed), Duration::from_secs(120));
+fn waits_for_a_leader_outlast_split_votes_with_the_scenarios_election_timers() {
+    let limit = Duration::from_secs(60);
+    let mut c = Cluster::new("slow-election");
+    assert_eq!(c.through_elections(limit), limit, "default timers");
+    c.env.extend(SLOW_ELECTIONS);
+    // The failed run: a lease and a timeout of up to 20 s each, then a split
+    // vote and another round, 60 s in all without any slack.
+    assert_eq!(c.through_elections(limit), Duration::from_secs(180));
+
+    // On stubs with short timers: node 2 is down, and its peers report the next
+    // leader a second later, past `short` but within the rounds allowed for.
+    let short = Duration::from_millis(1);
+    c.env.push((ELECTION_MAX_ENV, "1000"));
+    let killed = Instant::now();
+    for peer in [0, 1] {
+        stub_ingress(&c, peer, move |_| {
+            let elected = killed.elapsed() >= Duration::from_secs(1);
+            let leader = if elected { 0 } else { 2 };
+            (0..PARTITIONS)
+                .map(|p| format!("partition={p} node={peer} leader={leader} applied=1\n"))
+                .collect()
+        });
+    }
+    await_reelection(short, &c, 2, &[0, 1]);
+    assert!(killed.elapsed() >= Duration::from_secs(1));
+
+    // Nobody but the stopped member ever leads: the wait still fails.
+    c.env.push((ELECTION_MAX_ENV, "100"));
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        await_reelection(short, &c, 0, &[1]);
+    }))
+    .expect_err("node 0 stays the leader");
+    let failure = failure.downcast_ref::<String>().unwrap();
+    assert!(
+        failure.contains("the peers of node 0 to elect a leader without it"),
+        "{failure}"
+    );
 }
 
 /// The member every live node reports as partition 0's leader, if they agree.
@@ -2029,10 +2084,8 @@ fn member_killed_with_unapplied_entries_catches_up_by_snapshot_install() {
         // Purge through every applied entry.
         ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "1"),
         ("NANOBPMN_RAFT_KEEP_LOGS", "0"),
-        // No follower may start an election while the answers are held.
-        ("NANOBPMN_RAFT_ELECTION_MIN_MS", "15000"),
-        (ELECTION_MAX_ENV, "20000"),
     ]);
+    c.env.extend(SLOW_ELECTIONS);
     for id in 0..NODES {
         c.start(id, Bin::New);
     }
@@ -2596,7 +2649,7 @@ fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<Stri
         let mut key = None;
         wait_for(
             &format!("a committed create of {process} through node {via}"),
-            Duration::from_secs(90),
+            c.through_elections(Duration::from_secs(90)),
             || match request(c.port(via), "POST", "/v2/process-instances", Some(&body)) {
                 Some((200, resp)) => {
                     let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
@@ -5376,9 +5429,6 @@ const PURGE_TUNING: [(&str, &str); 4] = [
     ("NANOBPMN_RAFT_KEEP_LOGS", "5"),
     ("NANOBPMN_RAFT_LAGGING_RETAIN", "0"),
 ];
-/// The longest silence before a follower campaigns. A scenario that raises it
-/// also gets longer waits for a new leader ([`reelection_limit`]).
-const ELECTION_MAX_ENV: &str = "NANOBPMN_RAFT_ELECTION_MAX_MS";
 /// The log line openraft writes once a follower installed a snapshot it was
 /// sent (`core/sm/worker.rs`, info level: the server's default filter keeps
 /// openraft at `warn`, so the restarted member runs with [`INSTALL_LOG_FILTER`]).
@@ -9646,7 +9696,7 @@ impl RaftAnswerGate {
 fn await_owners_lead(c: &Cluster) {
     wait_for(
         "every partition to be led by its owner",
-        Duration::from_secs(120),
+        c.through_elections(Duration::from_secs(120)),
         || {
             (0..c.members.len()).all(|id| {
                 raft_status(c, id)
@@ -9700,10 +9750,7 @@ impl SlowBroadcast {
             .join(",");
         // The leader repeats an unanswered append only after its deadline. No
         // follower may start an election meanwhile.
-        c.env.extend([
-            ("NANOBPMN_RAFT_ELECTION_MIN_MS", "15000"),
-            (ELECTION_MAX_ENV, "20000"),
-        ]);
+        c.env.extend(SLOW_ELECTIONS);
         for id in 0..c.members.len() {
             c.start(id, Bin::Old);
         }
