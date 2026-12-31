@@ -282,6 +282,36 @@ export type InstanceDetail = {
      * The child process instances this instance spawned via call activities (parent -> child navigation). Mirrors Operate's Details-tab "Called Process Instance" row — and "View all" for a multi-instance call activity, which yields one entry per spawned child, all sharing the same `calling_element_id`. Each entry names the call-activity cell (`calling_element_id`) that spawned the child, resolved from the child's `parent_element_instance_key`, so the Explorer can jump from a call-activity cell to its called instance. Empty when this instance has no call activities or none have spawned a child yet.
      */
     called_instances: Array<CalledInstance>;
+    /**
+     * The instance's element instances (runs), active and ended, in start order. Maps a variable's `scope_key` to its element and run. Bounded: every run that owns a variable is listed, then active and the newest other runs up to 1000 in all. Compare with `element_instances_total` to detect a partial list. Absent when the mapping is unavailable (an older server, or an archived instance whose record does not carry it).
+     */
+    element_instances?: Array<ElementInstance>;
+    /**
+     * How many element instances the instance has, listed or not. Present whenever `element_instances` is.
+     */
+    element_instances_total?: number;
+};
+
+export type ElementInstance = {
+    /**
+     * Element instance key; the `scope_key` of the run's local variables.
+     */
+    key: string;
+    element_id: string;
+    element_name: string | null;
+    /**
+     * Camunda element type spelling (e.g. SERVICE_TASK).
+     */
+    element_type: string;
+    /**
+     * `Active` | `Completed` | `Terminated`.
+     */
+    state: string;
+    start_date_ms: number;
+    /**
+     * The enclosing element instance (sub-process or multi-instance body); `null` at process level.
+     */
+    parent_scope_key: string | null;
 };
 
 export type CalledInstance = {
@@ -1020,6 +1050,10 @@ export type UpdatePlan = {
      */
     conflicts: Array<string>;
     /**
+     * Why each entry of `conflicts` conflicts (same paths, same order). Omitted when there are no conflicts.
+     */
+    conflictDetails?: Array<UpdateConflict>;
+    /**
      * Files present locally but absent from the new pack — kept (never deleted), listed for review.
      */
     orphans: Array<string>;
@@ -1031,23 +1065,69 @@ export type UpdatePlan = {
      * Present only when the pre-update snapshot could not be taken (best-effort): the update still proceeded, but no restore point was created.
      */
     checkpointWarning?: string;
+    /**
+     * True when the pack ships an `npm-shrinkwrap.json`, which the overlay installs as the project's `package-lock.json`; the refresh then runs `npm ci` against it (unless `lockfileMismatch`).
+     */
+    lockfileFromPack?: boolean;
+    /**
+     * True when the pack's lockfile is taken upstream while the project keeps a `package.json` that is not the pack's. The two may disagree, which `npm ci` rejects, so the refresh runs `npm install` instead.
+     */
+    lockfileMismatch?: boolean;
+    /**
+     * True when the pack ships no lockfile but changed `package.json`, so the project's stale `package-lock.json` is discarded (removed on apply; the checkpoint keeps a copy) and re-resolved by `npm install`.
+     */
+    lockfileDiscarded?: boolean;
     postUpdate?: PostUpdateOutcome;
 };
 
 /**
- * Outcome of the automatic refresh run after a clean template apply (`npm install` + `urban gen`), so the updated project is immediately runnable without those two manual steps. Present only on a clean apply (no conflicts); omitted for a dry run or when conflicts remain.
+ * Why the overlay left one conflicted file unwritten.
+ */
+export type UpdateConflict = {
+    /**
+     * The project-relative path, as listed in `conflicts`.
+     */
+    path: string;
+    /**
+     * `diverged`: both versions differ and could not be merged. `lockfile-mismatch`: the project's `package.json` is not the pack's, so the pack's lockfile may not match it. `symlink`: the file, or a directory above it, is a symlink. `unreadable`: the file could not be read.
+     */
+    reason: 'diverged' | 'lockfile-mismatch' | 'symlink' | 'unreadable';
+    /**
+     * A sentence for the user saying what is wrong and what to do.
+     */
+    message: string;
+    /**
+     * Whether take-upstream resolves it. False for `symlink` and `unreadable`, which must be fixed by hand.
+     */
+    canTakeUpstream: boolean;
+};
+
+/**
+ * Outcome of the automatic refresh run after a clean template apply (`npm ci` / `npm install` + `urban gen`), so the updated project is immediately runnable without those manual steps. Present only on a clean apply (no conflicts); omitted for a dry run or when conflicts remain. A failed dependency install is blocking: `ok` is false and `error` says what to run.
  */
 export type PostUpdateOutcome = {
     /**
-     * True when `npm install` ran to materialise dependencies the update introduced or bumped out of the installed range.
+     * False when the refresh left the project unable to run (a failed dependency install). The overlay files are written regardless.
+     */
+    ok: boolean;
+    /**
+     * The blocking failure when `ok` is false, naming the command to run in the project.
+     */
+    error?: string;
+    /**
+     * True when `npm ci` / `npm install` ran to materialise dependencies the update introduced or bumped out of the installed range.
      */
     installedDeps: boolean;
+    /**
+     * True when the install was an exact `npm ci` from the lockfile the pack shipped (`npm-shrinkwrap.json`).
+     */
+    cleanInstall?: boolean;
     /**
      * True when `urban gen` regenerated the project's `nano-generated/` artifacts from the updated manifest/models (Urban-shaped apps only).
      */
     generated: boolean;
     /**
-     * Non-fatal problems (npm/urban unavailable, an install or gen failure). The overlay itself still succeeded; these tell the maker what to re-run by hand.
+     * Non-fatal problems (urban unavailable, a gen failure). The overlay itself still succeeded; these tell the maker what to re-run by hand.
      */
     warnings?: Array<string>;
 };

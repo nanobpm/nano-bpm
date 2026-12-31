@@ -47,12 +47,16 @@ pub fn plan_uses_index(plan: &[String], index: &str) -> bool {
     })
 }
 
-/// Whether the plan full-scans `table` (a `SCAN` with no index).
+/// Whether the plan walks all of `table`: a `SCAN` of the table itself, or
+/// of any of its indexes (covering or not). An index walk with no seek
+/// constraint reads every entry, so it costs O(table) just like a table
+/// scan (#3982: the pre-#3978 jobs `state` filter read
+/// `SCAN jobs USING COVERING INDEX qx_jobs_key_order` and passed a check
+/// that only flagged index-less scans). A `SEARCH` (a seek) is not a scan.
 pub fn plan_scans(plan: &[String], table: &str) -> bool {
     plan.iter().any(|l| {
         let l = l.trim();
-        (l == format!("SCAN {table}") || l.starts_with(&format!("SCAN {table} ")))
-            && !l.contains("USING")
+        l == format!("SCAN {table}") || l.starts_with(&format!("SCAN {table} "))
     })
 }
 
@@ -72,24 +76,26 @@ pub fn spec_matches<R>(
 }
 
 /// In-memory reference order: rows the `matcher` admits, sorted by
-/// `(sort_of, key_of)` in `spec`'s direction. Ignores the cursor.
+/// `(sort values, key_of)` in `spec`'s direction, where `sort_of(row, field)`
+/// reads one sort criterion's value. Ignores the cursor.
 pub fn reference_order<R>(
     resource: &ResourceDecl,
     rows: &[R],
     spec: &QuerySpec,
     key_of: impl Fn(&R) -> i64,
-    sort_of: impl Fn(&R) -> Value,
+    sort_of: impl Fn(&R, &str) -> Value,
     matcher: impl Fn(&R) -> bool,
-) -> Vec<(Value, i64)> {
-    let mut out: Vec<(Value, i64)> = rows
+) -> Vec<(Vec<Value>, i64)> {
+    let criteria = super::compiler::order_criteria(resource, &spec.sort);
+    let mut out: Vec<(Vec<Value>, i64)> = rows
         .iter()
         .filter(|r| matcher(r))
         .map(|r| {
             let k = key_of(r);
-            let s = if spec.sort.is_some() {
-                sort_of(r)
+            let s = if criteria.is_empty() {
+                vec![Value::Int(k)]
             } else {
-                Value::Int(k)
+                criteria.iter().map(|s| sort_of(r, &s.field)).collect()
             };
             (s, k)
         })
@@ -107,7 +113,7 @@ pub fn differential_walk<R>(
     spec: &QuerySpec,
     rows: &[R],
     key_of: impl Fn(&R) -> i64,
-    sort_of: impl Fn(&R) -> Value,
+    sort_of: impl Fn(&R, &str) -> Value,
     matcher: impl Fn(&R) -> bool,
     mut residual: impl FnMut(&Connection, i64, &[Predicate]) -> Result<bool, ReadModelError>,
 ) -> Result<(), String> {
@@ -125,7 +131,7 @@ pub fn differential_walk<R>(
         })
         .map_err(|e| format!("layer failed: {e}"))
     };
-    let keys = |xs: &[(Value, i64)]| xs.iter().map(|(_, k)| *k).collect::<Vec<_>>();
+    let keys = |xs: &[(Vec<Value>, i64)]| xs.iter().map(|(_, k)| *k).collect::<Vec<_>>();
 
     // Forwards.
     let mut cursor: Option<Cursor> = None;
@@ -268,10 +274,14 @@ pub fn shape_spec(
         .unwrap_or_default();
     QuerySpec {
         predicates,
-        sort: shape.sort.map(|field| Sort {
-            field: field.into(),
-            descending: shape.descending,
-        }),
+        sort: shape
+            .sort
+            .map(|field| Sort {
+                field: field.into(),
+                descending: shape.descending,
+            })
+            .into_iter()
+            .collect(),
         cursor: None,
         direction,
         limit: 10,
@@ -337,8 +347,15 @@ pub fn shape_is_page_bounded(
         let seeks = match filter {
             None => true,
             Some(f) => {
-                let alias = is_rowid_alias(conn, resource.table, f.column)?;
-                plan_seeks_eq(&plan, f.column, alias)
+                // A prefix-guarded field (#4363) seeks its expression index
+                // on the prefix only: rows sharing it are still tested in
+                // full before the LIMIT, so the seek is not page-bounded.
+                if resource.prefix_guards.iter().any(|g| g.field == f.name) {
+                    false
+                } else {
+                    let alias = is_rowid_alias(conn, resource.table, f.column)?;
+                    plan_seeks_eq(&plan, f.column, alias)
+                }
             }
         };
         // An unfiltered, unsorted page of a `rowid`-keyed resource walks the
@@ -395,6 +412,20 @@ mod plan_match_tests {
             }
         }
         assert!(!plan_uses_index(&["SCAN t".into()], "qx_a"));
+    }
+
+    #[test]
+    fn a_full_index_walk_counts_as_a_scan() {
+        use super::plan_scans;
+        // The pre-#3978 jobs `state` plan (#3982): a walk of a whole
+        // covering index is a scan, not a seek.
+        let walk = vec!["SCAN jobs USING COVERING INDEX qx_jobs_key_order".to_string()];
+        assert!(plan_scans(&walk, "jobs"));
+        assert!(plan_scans(&["SCAN jobs USING INDEX qx_a".into()], "jobs"));
+        assert!(plan_scans(&["SCAN jobs".into()], "jobs"));
+        assert!(!plan_scans(&["SCAN jobsx".into()], "jobs"));
+        let seek = vec!["SEARCH jobs USING INDEX qx_s (state=?)".to_string()];
+        assert!(!plan_scans(&seek, "jobs"));
     }
 
     #[test]

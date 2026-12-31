@@ -15,7 +15,7 @@ nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
 # module is the server-side facade over it and consumes the `native` backend.
 nanobpmn-read-model = { path = "../../../read-model", features = ["native"] }
 prometheus = { version = "0.13", default-features = false }
-rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1", features = ["sync", "rt", "time"] }
@@ -46,7 +46,18 @@ tikv-jemallocator = "0.6"
 tikv-jemalloc-ctl = { version = "0.6", features = ["use_std", "stats"] }
 tikv-jemalloc-sys = "0.6"
 
+# Kills this process at a named test hook (`handover::crash_point`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Directory flush and file identity (`durable_fs`), and the kill at a test hook
+# (`handover::crash_point`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
 [dev-dependencies]
+# `powerloss` watches the read model's syncs too.
+nanobpmn-read-model = { path = "../../../read-model", features = ["test-hooks"] }
 # Test-only tokio extras: `remote_sink`'s mock HTTP server binds a TcpListener
 # and reads/writes streams; `macros` provides `#[tokio::test]`.
 tokio = { version = "1", features = ["net", "io-util", "macros"] }
@@ -66,7 +77,7 @@ heapprof = ["tikv-jemallocator/profiling", "tikv-jemalloc-sys/profiling"]
 # gateway bin's dev-dependencies so its inline tests — which link this crate
 # as a non-test library — keep the access they had when everything was one
 # crate. Production builds never enable it.
-test-hooks = ["nanobpmn-engine-core/test-hooks"]
+test-hooks = ["nanobpmn-engine-core/test-hooks", "nanobpmn-read-model/test-hooks"]
 
 [lints.rust]
 # Project policy: warnings are banned. `cargo build`/`check` fail on any rustc

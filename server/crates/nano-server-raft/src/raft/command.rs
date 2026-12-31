@@ -271,6 +271,32 @@ pub struct ReplicatedCommand {
     /// recipient whole, as the previous release did; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signal_output_staging: bool,
+    /// Whether an ad-hoc sub-process completing in this entry applies its
+    /// own `zeebe:output` mappings (#4222,
+    /// [`Engine::set_adhoc_container_outputs`](nanobpmn_engine_core::Engine::set_adhoc_container_outputs)).
+    /// Decided once by the proposing leader — `true` only while every member
+    /// advertises
+    /// [`FEATURE_ADHOC_CONTAINER_OUTPUTS`](nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS)
+    /// — and applied as written on every replica; a marked entry is stamped
+    /// [`CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS`] so an older binary refuses
+    /// it on log reload. Additive: absent decodes as `false` and completes the
+    /// container as the previous release did; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adhoc_container_outputs: bool,
+    /// The capabilities this entry activates through the generic one-way
+    /// latch (#4237), by stable capability name (sorted, never empty when
+    /// present). Decided once by the proposing leader — non-empty only while
+    /// every member advertises each named capability AND
+    /// [`FEATURE_CAPABILITY_ACTIVATION_LATCH`](nano_falcon_protocol::cluster_join::FEATURE_CAPABILITY_ACTIVATION_LATCH)
+    /// — and applied as written on every replica: the first entry naming a
+    /// capability journals `CapabilitiesActivated`, after which every
+    /// replica applies every entry under it whatever later entries carry. A
+    /// marked entry is stamped [`CLUSTER_VERSION_CAPABILITY_ACTIVATION`] so
+    /// an older binary refuses it on log reload; a name this build does not
+    /// know fails the decode closed. Additive: absent decodes as empty;
+    /// omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activate_capabilities: Vec<String>,
     /// Whether a policy-bearing entry carries the #3455 policy stamp
     /// [`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`] (#3597). Not a wire
     /// field of its own: it IS the stamp, decided once by the proposing
@@ -372,6 +398,10 @@ pub(super) struct ReplicatedCommandWireOut<'a> {
     scope_teardown_stages: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     signal_output_staging: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    adhoc_container_outputs: bool,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    activate_capabilities: &'a [String],
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -419,6 +449,8 @@ impl Serialize for ReplicatedCommand {
             usage_assigned_at: self.usage_assigned_at,
             scope_teardown_stages: self.scope_teardown_stages,
             signal_output_staging: self.signal_output_staging,
+            adhoc_container_outputs: self.adhoc_container_outputs,
+            activate_capabilities: &self.activate_capabilities,
             cluster_version: self.cluster_version_latches().stamp(),
             entry_version: self.entry_version,
         }
@@ -579,7 +611,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`ClusterVersionLatches::stamp`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -696,6 +728,107 @@ pub const CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING: u32 = 21;
 /// (#4052): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
 pub(super) const SIGNAL_OUTPUT_STAGING_FIELD_BYTES: u64 = 50;
+/// The cluster version of an entry marked for the #4222 ad-hoc container
+/// output mappings (`adhoc_container_outputs`). A binary supporting at most
+/// [`CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING`] ignores the unknown flag and
+/// would complete an ad-hoc sub-process without applying its own
+/// `zeebe:output` mappings where upgraded replicas apply them, so its journal
+/// would diverge. Stamping it past that release makes the old decoder fail
+/// closed on log reload; the outbound capability gate protects replication.
+pub const CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS: u32 = 22;
+/// Serialized size of `,"adhoc_container_outputs":true,"cluster_version":22`
+/// (#4222): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+pub(super) const ADHOC_CONTAINER_OUTPUTS_FIELD_BYTES: u64 = 52;
+/// The cluster version of an entry that activates capabilities through the
+/// generic one-way latch (#4237, `activate_capabilities`). A binary
+/// supporting at most [`CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS`] ignores the
+/// unknown field and would never record the latch, so it would switch the
+/// activated features back off while a member is down where upgraded
+/// replicas keep them on. Stamping it past that release makes the old decoder
+/// fail closed on log reload; the outbound capability gate protects
+/// replication.
+pub const CLUSTER_VERSION_CAPABILITY_ACTIVATION: u32 = 23;
+/// Serialized size of `,"activate_capabilities":[],"cluster_version":23`
+/// (#4237) without the names: the field plus the cluster version it
+/// implies, an upper bound whatever other latch is also set. Each name adds
+/// its length plus [`CAPABILITY_NAME_OVERHEAD_BYTES`].
+pub(super) const CAPABILITY_ACTIVATION_FIELD_BYTES: u64 = 48;
+/// Quotes and separator around one activated capability name (#4237).
+pub(super) const CAPABILITY_NAME_OVERHEAD_BYTES: u64 = 3;
+/// The cluster version of an entry carrying a definition whose ad-hoc
+/// sub-process takes part in compensation (#633, #4730). A binary supporting
+/// at most [`CLUSTER_VERSION_CAPABILITY_ACTIVATION`] would otherwise run the
+/// container without compensating. That binary checks the version before it
+/// decodes the command, so it refuses the entry on log reload with the
+/// operator-readable cluster-version error. Content-derived through
+/// [`model_capability_cluster_version`], so it cannot drift from what the
+/// entry carries.
+pub const CLUSTER_VERSION_ADHOC_COMPENSATION: u32 = 24;
+/// The cluster version of an entry carrying a definition with an embedded
+/// sub-process tool in a nested ad-hoc container (#4729, #4730). A binary
+/// supporting at most [`CLUSTER_VERSION_ADHOC_COMPENSATION`] would otherwise
+/// decode it and resolve the tool's flow scope to the outer container.
+/// Content-derived like that version.
+pub const CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS: u32 = 25;
+/// The cluster version of an entry carrying a definition whose ad-hoc tool
+/// declares a job priority (#4663). A binary supporting at most
+/// [`CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS`] would otherwise decode it and
+/// drop the priority. Content-derived like that version.
+pub const CLUSTER_VERSION_JOB_PRIORITY: u32 = 26;
+/// The cluster version of an entry carrying a definition with an event
+/// sub-process directly inside an ad-hoc sub-process (#4717). A binary
+/// supporting at most [`CLUSTER_VERSION_JOB_PRIORITY`] would
+/// otherwise decode it, never arm the event sub-process and complete the
+/// container around it. Content-derived like that version.
+pub const CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS: u32 = 27;
+/// The cluster version of an entry carrying a definition whose nested ad-hoc
+/// container has `end` execution listeners (#4862). A binary supporting at most
+/// [`CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS`] would otherwise decode it and
+/// complete the container without running them. Content-derived like that
+/// version.
+pub const CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS: u32 = 28;
+/// Serialized size of `,"cluster_version":28` (#4730): charged whenever an
+/// entry carries a stamped model shape, an upper bound whatever other latch is
+/// set.
+pub(super) const MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
+
+/// The cluster version that introduced each
+/// [`MODEL_CAPABILITIES`](nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES)
+/// entry (#4730): the single table an entry's model-shape stamp is derived
+/// from. A new capability takes a NEW version here (one a released binary
+/// already supports would not make that binary refuse it) and becomes
+/// [`SUPPORTED_CLUSTER_VERSION`]; a test fails until it is listed. `None` for a
+/// name this build does not know.
+pub fn model_capability_cluster_version(capability: &str) -> Option<u32> {
+    use nanobpmn_engine_core::model_capability::{
+        ADHOC_COMPENSATION_CAPABILITY, ADHOC_EVENT_SUBPROCESS_CAPABILITY, JOB_PRIORITY_CAPABILITY,
+        NESTED_ADHOC_END_LISTENERS_CAPABILITY, NESTED_ADHOC_SUBPROCESS_CAPABILITY,
+        RECEIVE_TASK_CAPABILITY,
+    };
+    match capability {
+        RECEIVE_TASK_CAPABILITY => Some(CLUSTER_VERSION_RECEIVE_TASK),
+        ADHOC_COMPENSATION_CAPABILITY => Some(CLUSTER_VERSION_ADHOC_COMPENSATION),
+        NESTED_ADHOC_SUBPROCESS_CAPABILITY => Some(CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS),
+        JOB_PRIORITY_CAPABILITY => Some(CLUSTER_VERSION_JOB_PRIORITY),
+        ADHOC_EVENT_SUBPROCESS_CAPABILITY => Some(CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS),
+        NESTED_ADHOC_END_LISTENERS_CAPABILITY => Some(CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS),
+        _ => None,
+    }
+}
+
+/// The newest cluster version among `capabilities`, or
+/// [`CLUSTER_VERSION_BASE`] when none stamps the entry. Receive tasks are left
+/// to their own latch (`receive_task`): released builds write their install
+/// fragments unstamped, and those entries must still reload.
+pub(super) fn model_shape_cluster_version(capabilities: &[&str]) -> u32 {
+    capabilities
+        .iter()
+        .filter(|cap| **cap != nanobpmn_engine_core::model_capability::RECEIVE_TASK_CAPABILITY)
+        .filter_map(|cap| model_capability_cluster_version(cap))
+        .max()
+        .unwrap_or(CLUSTER_VERSION_BASE)
+}
 /// Serialized size of `,"deployment_reused_definition":true,"cluster_version":13`
 /// (#3080): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -823,6 +956,12 @@ pub struct ClusterVersionLatches {
     pub distribution_revision: bool,
     pub scope_teardown_stages: bool,
     pub signal_output_staging: bool,
+    pub adhoc_container_outputs: bool,
+    pub capability_activation: bool,
+    /// The newest cluster version among the model shapes the entry carries
+    /// (#4730, [`model_capability_cluster_version`]); the base version when
+    /// it carries none.
+    pub model_shape_version: u32,
 }
 
 impl ClusterVersionLatches {
@@ -830,7 +969,24 @@ impl ClusterVersionLatches {
     /// single derivation used when encoding an entry and when validating a
     /// decoded one, so the stamp cannot drift from the flags.
     pub fn stamp(&self) -> u32 {
-        if self.signal_output_staging {
+        // #4730: a model shape raises the stamp to the version that introduced
+        // it, whatever else the entry carries.
+        self.latch_stamp().max(self.model_shape_version)
+    }
+
+    /// The stamp of everything but the entry's model shapes.
+    fn latch_stamp(&self) -> u32 {
+        if self.capability_activation {
+            // #4237: newer than every latch, so a release that predates the
+            // generic activation latch refuses an activating entry whatever
+            // else it carries.
+            CLUSTER_VERSION_CAPABILITY_ACTIVATION
+        } else if self.adhoc_container_outputs {
+            // #4222: newer than every latch, so a release that predates the
+            // ad-hoc container output mappings refuses a marked entry
+            // whatever else it carries.
+            CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS
+        } else if self.signal_output_staging {
             // #4052: newer than every latch, so a release that predates the
             // staged signal output refuses a marked entry whatever else it
             // carries.
@@ -869,7 +1025,10 @@ impl ClusterVersionLatches {
             && !self.boundary_canceling_listeners
             && !self.distribution_revision
             && !self.scope_teardown_stages
-            && !self.signal_output_staging)
+            && !self.signal_output_staging
+            && !self.adhoc_container_outputs
+            && !self.capability_activation
+            && self.model_shape_version == CLUSTER_VERSION_BASE)
             .then(|| self.pre_enforcement_stamp())
     }
 
@@ -881,14 +1040,35 @@ impl ClusterVersionLatches {
             && !self.boundary_canceling_listeners
             && !self.distribution_revision
             && !self.scope_teardown_stages
-            && !self.signal_output_staging)
+            && !self.signal_output_staging
+            && !self.adhoc_container_outputs
+            && !self.capability_activation
+            && self.model_shape_version == CLUSTER_VERSION_BASE)
             .then_some(CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2)
     }
 
     /// Whether a decoded entry's `found` stamp is legal for these latches:
     /// [`Self::stamp`], [`Self::legacy_stamp`] or [`Self::fenced_stamp`].
     /// The single validation rule.
+    ///
+    /// An entry with ad-hoc compensation (#633) or a nested ad-hoc sub-process
+    /// tool (#4729) is also legal under the stamp it had before #4730: `main`
+    /// builds between those changes and #4730 (never a release) wrote it
+    /// without the model-shape version, and this build applies it the same.
+    /// A later shape is stamped from its first build, so do not extend this.
     pub fn accepts(&self, found: u32) -> bool {
+        self.accepts_exactly(found)
+            || (matches!(
+                self.model_shape_version,
+                CLUSTER_VERSION_ADHOC_COMPENSATION | CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS
+            ) && Self {
+                model_shape_version: CLUSTER_VERSION_BASE,
+                ..*self
+            }
+            .accepts_exactly(found))
+    }
+
+    fn accepts_exactly(&self, found: u32) -> bool {
         found == self.stamp()
             || self.legacy_stamp() == Some(found)
             || self.fenced_stamp() == Some(found)
@@ -965,6 +1145,8 @@ pub struct EnvelopeLatchFlags {
     pub config_distribution: bool,
     pub scope_teardown_stages: bool,
     pub signal_output_staging: bool,
+    pub adhoc_container_outputs: bool,
+    pub capability_activation: bool,
 }
 
 impl ClusterVersionLatches {
@@ -991,6 +1173,8 @@ impl ClusterVersionLatches {
             config_distribution,
             scope_teardown_stages,
             signal_output_staging,
+            adhoc_container_outputs,
+            capability_activation,
         } = flags;
         ClusterVersionLatches {
             start_dispatch_ack,
@@ -1016,6 +1200,13 @@ impl ClusterVersionLatches {
             distribution_revision: config_distribution || command.carries_distribution_revision(),
             scope_teardown_stages,
             signal_output_staging,
+            adhoc_container_outputs,
+            capability_activation,
+            model_shape_version: model_shape_cluster_version(
+                &command.required_model_capabilities_with(
+                    nanobpmn_engine_core::model_capability::element_kind_capability,
+                ),
+            ),
         }
     }
 }
@@ -1057,6 +1248,8 @@ impl ReplicatedCommand {
             config_distribution: self.config_distribution,
             scope_teardown_stages: self.scope_teardown_stages,
             signal_output_staging: self.signal_output_staging,
+            adhoc_container_outputs: self.adhoc_container_outputs,
+            capability_activation: !self.activate_capabilities.is_empty(),
         }
     }
 
@@ -1159,7 +1352,13 @@ impl ReplicatedCommand {
         } else {
             0
         };
-        let distribution = if self.cluster_version_latches().distribution_revision {
+        let latches = self.cluster_version_latches();
+        let model_shape = if latches.model_shape_version == CLUSTER_VERSION_BASE {
+            0
+        } else {
+            MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
+        };
+        let distribution = if latches.distribution_revision {
             CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES
         } else {
             0
@@ -1204,6 +1403,20 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let container_outputs = if self.adhoc_container_outputs {
+            ADHOC_CONTAINER_OUTPUTS_FIELD_BYTES
+        } else {
+            0
+        };
+        let activation = if self.activate_capabilities.is_empty() {
+            0
+        } else {
+            self.activate_capabilities
+                .iter()
+                .fold(CAPABILITY_ACTIVATION_FIELD_BYTES, |sum, name| {
+                    sum + name.len() as u64 + CAPABILITY_NAME_OVERHEAD_BYTES
+                })
+        };
         let sync_correlation = if self.command.carries_synchronous_correlation() {
             MESSAGE_CORRELATION_AUTHZ_CLUSTER_VERSION_FIELD_BYTES
         } else {
@@ -1213,6 +1426,8 @@ impl ReplicatedCommand {
             + subscription_carried
             + scope_stages
             + output_staging
+            + container_outputs
+            + activation
             + distribution
             + config_mark
             + sync_correlation
@@ -1223,6 +1438,7 @@ impl ReplicatedCommand {
             + identity_revision
             + byte_bounds
             + receive_task
+            + model_shape
             + adhoc_boundaries
             + caller
             + policy
@@ -1405,6 +1621,33 @@ impl ReplicatedCommand {
         }
     }
 
+    /// Marks this command for the #4222 ad-hoc container output mappings:
+    /// called by the propose batcher only once every member advertises
+    /// [`FEATURE_ADHOC_CONTAINER_OUTPUTS`](nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS).
+    /// A policy-bearing entry is left unmarked: it cannot complete an ad-hoc
+    /// sub-process, and its stamp is the #3455 / #3597 policy stamp.
+    pub(super) fn enable_adhoc_container_outputs(&mut self) {
+        if !self.command.carries_enforcement_policy() {
+            self.adhoc_container_outputs = true;
+        }
+    }
+
+    /// Records on this command the capabilities it activates through the
+    /// generic one-way latch (#4237): called by the propose batcher only once
+    /// every member advertises each of them and the latch capability. A
+    /// policy-bearing entry is left unmarked (its stamp is the #3455 /
+    /// #3597 policy stamp); returns whether the command took the list.
+    pub(crate) fn activate_capabilities(&mut self, features: &[&'static str]) -> bool {
+        if features.is_empty() || self.command.carries_enforcement_policy() {
+            return false;
+        }
+        let mut names: Vec<String> = features.iter().map(|f| (*f).to_string()).collect();
+        names.sort();
+        names.dedup();
+        self.activate_capabilities = names;
+        true
+    }
+
     /// Marks this command for the #3080 reused-definition record: called by
     /// the propose batcher only once every member advertises
     /// [`FEATURE_DEPLOYMENT_REUSED_DEFINITION`](nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION).
@@ -1535,6 +1778,10 @@ pub(super) struct ReplicatedCommandWire {
     scope_teardown_stages: bool,
     #[serde(default)]
     signal_output_staging: bool,
+    #[serde(default)]
+    adhoc_container_outputs: bool,
+    #[serde(default)]
+    activate_capabilities: Vec<String>,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -1629,6 +1876,8 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 config_distribution: wire.config_distribution,
                 scope_teardown_stages: wire.scope_teardown_stages,
                 signal_output_staging: wire.signal_output_staging,
+                adhoc_container_outputs: wire.adhoc_container_outputs,
+                capability_activation: !wire.activate_capabilities.is_empty(),
             },
         );
         if !latches.accepts(wire.cluster_version) {
@@ -1637,6 +1886,15 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 "replicated entry cluster version {} does not match its latch flags \
                  (expected {expected_cluster_version})",
                 wire.cluster_version
+            ));
+        }
+        // #4237: fail closed on a capability name this build does not know,
+        // rather than record a latch it cannot honour.
+        if let Some(unknown) = super::capability_activation::first_unknown(
+            wire.activate_capabilities.iter().map(String::as_str),
+        ) {
+            return Err(format!(
+                "replicated entry activates unknown capability `{unknown}`"
             ));
         }
         let enforcement_policy_fenced = latches.stamp_records_fence(wire.cluster_version);
@@ -1676,6 +1934,8 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             usage_assigned_at: wire.usage_assigned_at,
             scope_teardown_stages: wire.scope_teardown_stages,
             signal_output_staging: wire.signal_output_staging,
+            adhoc_container_outputs: wire.adhoc_container_outputs,
+            activate_capabilities: wire.activate_capabilities,
             enforcement_policy_fenced,
             entry_version: wire.entry_version,
             budget_semantics,
@@ -1712,6 +1972,8 @@ impl ReplicatedCommand {
             usage_assigned_at: false,
             scope_teardown_stages: false,
             signal_output_staging: false,
+            adhoc_container_outputs: false,
+            activate_capabilities: Vec::new(),
             enforcement_policy_fenced: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }

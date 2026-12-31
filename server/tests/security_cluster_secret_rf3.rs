@@ -74,9 +74,11 @@ struct Member {
 }
 
 struct Cluster {
-    _dir: tempfile::TempDir,
     nodes: String,
     members: Vec<Member>,
+    /// Last: fields drop in order, and a server whose data directory is deleted
+    /// while it runs aborts.
+    _dir: tempfile::TempDir,
 }
 
 impl Cluster {
@@ -158,9 +160,9 @@ impl Cluster {
         self.members[id].port
     }
 
-    fn assert_running(&mut self) {
-        for (id, m) in self.members.iter_mut().enumerate() {
-            let guard = m.guard.as_mut().expect("member started");
+    fn assert_running(&self) {
+        for (id, m) in self.members.iter().enumerate() {
+            let guard = m.guard.as_ref().expect("member started");
             assert!(guard.exited().is_none(), "node {id} exited unexpectedly");
         }
     }
@@ -249,6 +251,7 @@ fn leaders(port: u16) -> Option<Vec<i64>> {
 /// Every member answers and agrees on a leader for every partition.
 fn wait_converged(c: &Cluster, what: &str) {
     wait_for(what, Duration::from_secs(90), || {
+        c.assert_running();
         let views: Option<Vec<_>> = (0..NODES).map(|id| leaders(c.port(id))).collect();
         views.is_some_and(|v| v[0].iter().all(|&l| l >= 0) && v.iter().all(|view| view == &v[0]))
     });
@@ -426,6 +429,8 @@ fn assert_outbound_presents(c: &mut Cluster, id: usize, expected: &str, step: &s
         c.stop(o);
     }
     let target = internal_port(c.port(others[0]));
+    // port-owner: this function, until the capture ends. The port is leased to
+    // the stopped peer, which binds it again.
     let listener = std::net::TcpListener::bind(("127.0.0.1", target)).expect("bind capture port");
     listener.set_nonblocking(true).unwrap();
     let header = nano_server_net::secret::CLUSTER_SECRET_HEADER.to_ascii_lowercase();

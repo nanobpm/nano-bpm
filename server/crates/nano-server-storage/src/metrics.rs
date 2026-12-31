@@ -123,6 +123,10 @@ struct Metrics {
     history_archive_stalled: prometheus::IntGaugeVec,
     history_archive_last_success_seconds: IntGauge,
     history_archive_lag_seconds: prometheus::IntGaugeVec,
+    projection_latency_seconds: prometheus::HistogramVec,
+    projection_stage_seconds: prometheus::HistogramVec,
+    projection_batch_events: prometheus::HistogramVec,
+    read_model_wal_bytes: prometheus::IntGaugeVec,
     history_archive_retries_total: IntCounter,
     history_archive_uploaded_bytes_total: IntCounter,
     history_storage_bytes: prometheus::IntGaugeVec,
@@ -339,6 +343,11 @@ struct Metrics {
     /// accumulated in memory, and which rail is doing the shedding.
     admission_shed_total: prometheus::IntCounterVec,
     admission_shed_probe_total: prometheus::IntCounterVec,
+    /// Active-backlog rail trips by the cap term that bound (#4353), labelled by
+    /// `reason` (`active_backlog`, `create_backlog`), `term` (`fixed`, `auto`,
+    /// `memory`, `recovery`) and `evaluation` (`enforce` = a rejected create,
+    /// `observe` = a load probe). A breakdown of the two counters above.
+    admission_backlog_shed_total: prometheus::IntCounterVec,
 
     // ---- Admission-ceiling input signals (the numbers behind the LED) ----
     /// Live depth of the submitted-but-not-yet-applied create queue — the
@@ -347,12 +356,6 @@ struct Metrics {
     /// number for "is the engine gathering creates toward OOM?"; plot against
     /// `nanobpm_admission_limit{limit="create_queue"}`.
     pending_create_queue: IntGauge,
-    /// Live active-instance backlog (the read-model exporter's projected
-    /// `created − completed`) — the `active_backlog` latency-rail signal. Stays ~0
-    /// for fast create→complete workloads; climbs when instances park (absent/slow
-    /// workers, timers, waiting events). Plot against
-    /// `nanobpm_admission_limit{limit="backlog"}`.
-    active_backlog: IntGauge,
     /// Cached resident-memory estimate (refreshed by the mem-pressure tick) that the
     /// `mem_watermark` rail keys off. Plot against
     /// `nanobpm_admission_limit{limit="mem_watermark"}`.
@@ -402,6 +405,11 @@ struct Metrics {
     /// `mem_watermark` — bytes; `0` = rail disabled). Reference lines so a dashboard
     /// can show each pressure signal's headroom to its shed point.
     admission_limit: prometheus::IntGaugeVec,
+    /// Which term binds each active-backlog cap (`1` = binding), labelled by `cap`
+    /// (`setpoint` = the credit servo's, `shed` / `create_shed` = the reject
+    /// thresholds for runnable jobs / queued creates) and `term`
+    /// (`fixed`, `auto`, `memory`, `recovery`). All `0` = that cap is off (#4353).
+    backlog_cap_term: prometheus::IntGaugeVec,
     /// Live state of the auto-mode active-backlog governor, labelled by `field`
     /// (`floor`/`ceiling` — the static AIMD cap bounds in runnable jobs;
     /// `baseline_latency_us`/`window_latency_us` — the self-calibrated baseline and
@@ -723,6 +731,52 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         &["partition"],
     )
     .expect("valid gauge");
+    let projection_latency_seconds = prometheus::HistogramVec::new(
+        HistogramOpts::new(
+            "nanobpm_projection_latency_seconds",
+            "Time from a command's events being queued for projection to being searchable \
+             in the partition's read model, by partition. Compare partitions: one with a \
+             higher tail is lagging (#4571).",
+        )
+        .buckets(vec![
+            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+        ]),
+        &["partition"],
+    )
+    .expect("valid histogram vec");
+    let projection_stage_seconds = prometheus::HistogramVec::new(
+        HistogramOpts::new(
+            "nanobpm_projection_stage_seconds",
+            "Time one exported batch spent in each projection stage, by partition (#4571): \
+             queue (queued to taken by the exporter), trace_ingest, lock_wait (write lock and \
+             connection), apply, commit (including any WAL auto-checkpoint), after (archive \
+             retractions and correlation write-through), capture (paced archive capture) \
+             and prune. The stage whose sum grows names where a lagging partition waits.",
+        )
+        .buckets(vec![
+            0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+        ]),
+        &["partition", "stage"],
+    )
+    .expect("valid histogram vec");
+    let projection_batch_events = prometheus::HistogramVec::new(
+        HistogramOpts::new(
+            "nanobpm_projection_batch_events",
+            "Events in each batch the exporter projected, by partition (#4571).",
+        )
+        .buckets(vec![1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0]),
+        &["partition"],
+    )
+    .expect("valid histogram vec");
+    let read_model_wal_bytes = prometheus::IntGaugeVec::new(
+        prometheus::Opts::new(
+            "nanobpm_read_model_wal_bytes",
+            "Size of the partition's read-model (file=\"read_model\") and terminal-archive \
+             (file=\"archive\") write-ahead logs after the last exported batch (#4571).",
+        ),
+        &["partition", "file"],
+    )
+    .expect("valid gauge vec");
     let history_archive_retries_total = IntCounter::new(
         "nanobpm_history_archive_retries_total",
         "History archive uploads retried after a transient failure (object-storage \
@@ -738,9 +792,9 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let history_storage_bytes = prometheus::IntGaugeVec::new(
         prometheus::Opts::new(
             "nanobpm_history_storage_bytes",
-            "Read-model history storage figures (#1781): `read_model` (live bytes \
-             across shards), `budget` (retention budget), `disk_free` (free bytes on \
-             the data volume), `reserve` (free-space floor kept for journal/snapshots/OS), \
+            "Read-model history storage figures (#1781): `read_model` (bytes \
+             across shards, with their history files), `budget` (retention budget), \
+             `disk_free` (free bytes on the data volume), `reserve` (free-space floor kept for journal/snapshots/OS), \
              `terminal_archive` (never-pruned terminal-audit archive bytes, #2274).",
         ),
         &["kind"],
@@ -1126,14 +1180,18 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     )
     .expect("valid counter vec");
 
+    let admission_backlog_shed_total = prometheus::IntCounterVec::new(
+        Opts::new(
+            "nanobpm_admission_backlog_shed_total",
+            "Active-backlog rail trips by the term that bound the cap (term=fixed|auto|memory|recovery; evaluation=enforce is a rejected create, observe a placement load probe). Breaks down the active_backlog/create_backlog reasons of nanobpm_admission_shed_total and nanobpm_admission_shed_probe_total (#4353).",
+        ),
+        &["reason", "term", "evaluation"],
+    )
+    .expect("valid counter vec");
+
     let pending_create_queue = IntGauge::new(
         "nanobpm_pending_create_queue",
         "Submitted-but-not-yet-applied create-queue depth: the create-apply backlog that holds resident memory under an arrival flood (the create_queue/create_backlog shed signal).",
-    )
-    .expect("valid gauge");
-    let active_backlog = IntGauge::new(
-        "nanobpm_active_backlog",
-        "Active-instance backlog (exporter-projected created-minus-completed); the active_backlog latency-rail signal. ~0 for fast create->complete; climbs when instances park (absent/slow workers).",
     )
     .expect("valid gauge");
     let mem_pressure_bytes = IntGauge::new(
@@ -1182,9 +1240,17 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let admission_limit = prometheus::IntGaugeVec::new(
         Opts::new(
             "nanobpm_admission_limit",
-            "Configured admission shed thresholds (limit=backlog|create_queue are counts; pipeline_bytes|mem_watermark are bytes; 0 = disabled). Reference lines for each pressure signal's headroom.",
+            "Configured admission shed thresholds (limit=backlog|backlog_effective|backlog_shed|create_backlog_shed|backlog_recovery|create_queue are counts; pipeline_bytes|mem_watermark are bytes; 0 = disabled). Reference lines for each pressure signal's headroom.",
         ),
         &["limit"],
+    )
+    .expect("valid gauge vec");
+    let backlog_cap_term = prometheus::IntGaugeVec::new(
+        Opts::new(
+            "nanobpm_backlog_cap_term",
+            "Which term binds each active-backlog cap (1 = binding; cap=setpoint is nanobpm_admission_limit{limit=\"backlog_effective\"}, cap=shed is limit=\"backlog_shed\" (runnable jobs), cap=create_shed is limit=\"create_backlog_shed\" (queued creates); term=fixed|auto|memory|recovery). All 0 = that cap is off (#4353).",
+        ),
+        &["cap", "term"],
     )
     .expect("valid gauge vec");
     let backlog_governor = prometheus::IntGaugeVec::new(
@@ -1277,6 +1343,10 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(history_archive_stalled.clone())))
         .and(registry.register(Box::new(history_archive_last_success_seconds.clone())))
         .and(registry.register(Box::new(history_archive_lag_seconds.clone())))
+        .and(registry.register(Box::new(projection_latency_seconds.clone())))
+        .and(registry.register(Box::new(projection_stage_seconds.clone())))
+        .and(registry.register(Box::new(projection_batch_events.clone())))
+        .and(registry.register(Box::new(read_model_wal_bytes.clone())))
         .and(registry.register(Box::new(history_archive_retries_total.clone())))
         .and(registry.register(Box::new(history_archive_uploaded_bytes_total.clone())))
         .and(registry.register(Box::new(history_storage_bytes.clone())))
@@ -1327,8 +1397,8 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(actor_lo_depth.clone())))
         .and(registry.register(Box::new(admission_shed_total.clone())))
         .and(registry.register(Box::new(admission_shed_probe_total.clone())))
+        .and(registry.register(Box::new(admission_backlog_shed_total.clone())))
         .and(registry.register(Box::new(pending_create_queue.clone())))
-        .and(registry.register(Box::new(active_backlog.clone())))
         .and(registry.register(Box::new(mem_pressure_bytes.clone())))
         .and(registry.register(Box::new(runnable_backlog.clone())))
         .and(registry.register(Box::new(active_worker_target.clone())))
@@ -1338,6 +1408,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(drain_mint_permille.clone())))
         .and(registry.register(Box::new(drain_guard_paced_total.clone())))
         .and(registry.register(Box::new(admission_limit.clone())))
+        .and(registry.register(Box::new(backlog_cap_term.clone())))
         .and(registry.register(Box::new(backlog_governor.clone())))
         .and(registry.register(Box::new(tier2_pressure.clone())))
         .and(registry.register(Box::new(tier1_pressure.clone())))
@@ -1380,6 +1451,10 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         history_archive_stalled,
         history_archive_last_success_seconds,
         history_archive_lag_seconds,
+        projection_latency_seconds,
+        projection_stage_seconds,
+        projection_batch_events,
+        read_model_wal_bytes,
         history_archive_retries_total,
         history_archive_uploaded_bytes_total,
         history_storage_bytes,
@@ -1430,8 +1505,8 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         actor_lo_depth,
         admission_shed_total,
         admission_shed_probe_total,
+        admission_backlog_shed_total,
         pending_create_queue,
-        active_backlog,
         mem_pressure_bytes,
         runnable_backlog,
         active_worker_target,
@@ -1441,6 +1516,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         drain_mint_permille,
         drain_guard_paced_total,
         admission_limit,
+        backlog_cap_term,
         backlog_governor,
         tier2_pressure,
         tier1_pressure,
@@ -1733,20 +1809,39 @@ pub fn set_sla_mode(mode: &str) {
 }
 
 /// Publishes the admission-ceiling input signals — the raw numbers behind the
-/// `nanobpm_ceiling_active` LED: the create-apply queue depth, the active-instance
-/// backlog, and the resident-memory estimate. Called ~1 Hz from the monitor loop,
+/// `nanobpm_ceiling_active` LED: the create-apply queue depth and the
+/// resident-memory estimate. The active-instance backlog is not sampled here: see
+/// [`active_backlog_text`]. Called ~1 Hz from the monitor loop,
 /// off the hot path. Pair each with its `nanobpm_admission_limit` reference line to
 /// watch pressure climb toward (and headroom shrink to) the shed point.
 pub fn set_admission_signals(
     pending_create_queue: i64,
-    active_backlog: i64,
     mem_pressure_bytes: i64,
     runnable_backlog: i64,
 ) {
     METRICS.pending_create_queue.set(pending_create_queue);
-    METRICS.active_backlog.set(active_backlog);
     METRICS.mem_pressure_bytes.set(mem_pressure_bytes);
     METRICS.runnable_backlog.set(runnable_backlog);
+}
+
+/// `nanobpm_active_backlog` in Prometheus text format, for the scrape handler to
+/// append with the live in-flight count: the read-model exporter's projected
+/// `created − completed`, the `active_backlog` latency-rail signal. Stays ~0 for
+/// fast create→complete workloads; climbs when instances park (absent/slow
+/// workers, timers, waiting events). Plot against
+/// `nanobpm_admission_limit{limit="backlog"}`.
+///
+/// Deliberately not a registry gauge (#4500): a copy set by the ~1 Hz monitor
+/// tick returned a count up to a second old, so members scraped together
+/// reported different moments and a gauge rose with nothing created.
+pub fn active_backlog_text(active_backlog: i64) -> String {
+    format!(
+        "# HELP nanobpm_active_backlog Active-instance backlog (exporter-projected \
+         created-minus-completed), read on scrape; the active_backlog latency-rail signal. \
+         ~0 for fast create->complete; climbs when instances park (absent/slow workers).\n\
+         # TYPE nanobpm_active_backlog gauge\n\
+         nanobpm_active_backlog {active_backlog}\n"
+    )
 }
 
 /// Publishes the worker-concurrency governor's live active dispatch width
@@ -1797,6 +1892,14 @@ pub fn set_admission_limit(limit: &str, value: i64) {
         .admission_limit
         .with_label_values(&[limit])
         .set(value);
+}
+
+/// Publishes whether `term` binds the active-backlog `cap` (`setpoint`|`shed`).
+pub fn set_backlog_cap_term(cap: &str, term: &str, binding: bool) {
+    METRICS
+        .backlog_cap_term
+        .with_label_values(&[cap, term])
+        .set(i64::from(binding));
 }
 
 /// Publishes one field of the auto-mode active-backlog governor's live state,
@@ -2040,6 +2143,23 @@ pub fn record_admission_shed_probe(reason: &str) {
         .admission_shed_probe_total
         .with_label_values(&[reason])
         .inc();
+}
+
+/// Counts one trip of the active-backlog rail `reason` by the cap `term` that
+/// bound it (#4353); `evaluation` is `enforce` or `observe`.
+pub fn record_admission_backlog_shed(reason: &str, term: &str, evaluation: &str) {
+    METRICS
+        .admission_backlog_shed_total
+        .with_label_values(&[reason, term, evaluation])
+        .inc();
+}
+
+/// The `nanobpm_admission_backlog_shed_total` count for one label set (#4353).
+pub fn admission_backlog_shed_count(reason: &str, term: &str, evaluation: &str) -> u64 {
+    METRICS
+        .admission_backlog_shed_total
+        .with_label_values(&[reason, term, evaluation])
+        .get()
 }
 
 /// The `nanobpm_admission_shed_probe_total` count for `reason` (#2304).
@@ -2320,6 +2440,87 @@ pub fn history_archive_lag_seconds(partition: u64) -> i64 {
         .get()
 }
 
+/// Records how long each of `partition`'s just-projected batches took from
+/// being queued to being searchable (#4571).
+pub fn record_projection_latency(
+    partition: u64,
+    queued: impl IntoIterator<Item = std::time::Instant>,
+) {
+    let histogram = METRICS
+        .projection_latency_seconds
+        .with_label_values(&[&partition.to_string()]);
+    for at in queued {
+        histogram.observe(at.elapsed().as_secs_f64());
+    }
+}
+
+/// The stages [`record_projection_stage`] reports (#4571), in pipeline order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionStage {
+    Queue,
+    TraceIngest,
+    LockWait,
+    Apply,
+    Commit,
+    After,
+    Capture,
+    Prune,
+}
+
+impl ProjectionStage {
+    pub const ALL: [ProjectionStage; 8] = [
+        Self::Queue,
+        Self::TraceIngest,
+        Self::LockWait,
+        Self::Apply,
+        Self::Commit,
+        Self::After,
+        Self::Capture,
+        Self::Prune,
+    ];
+
+    /// The metric's `stage` label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::TraceIngest => "trace_ingest",
+            Self::LockWait => "lock_wait",
+            Self::Apply => "apply",
+            Self::Commit => "commit",
+            Self::After => "after",
+            Self::Capture => "capture",
+            Self::Prune => "prune",
+        }
+    }
+}
+
+/// Records the time one of `partition`'s batches spent in `stage` (#4571).
+pub fn record_projection_stage(partition: u64, stage: ProjectionStage, took: std::time::Duration) {
+    METRICS
+        .projection_stage_seconds
+        .with_label_values(&[&partition.to_string(), stage.label()])
+        .observe(took.as_secs_f64());
+}
+
+/// Records the size of one of `partition`'s projected batches (#4571).
+pub fn record_projection_batch_events(partition: u64, events: usize) {
+    METRICS
+        .projection_batch_events
+        .with_label_values(&[&partition.to_string()])
+        .observe(events as f64);
+}
+
+/// Publishes `partition`'s read-model and archive WAL sizes (#4571).
+pub fn set_read_model_wal_bytes(partition: u64, read_model: u64, archive: u64) {
+    let p = partition.to_string();
+    for (file, bytes) in [("read_model", read_model), ("archive", archive)] {
+        METRICS
+            .read_model_wal_bytes
+            .with_label_values(&[&p, file])
+            .set(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+}
+
 /// Records one retried history archive upload (#2270).
 pub fn record_history_archive_retry() {
     METRICS.history_archive_retries_total.inc();
@@ -2564,7 +2765,6 @@ pub struct MetricsSnapshot {
     pub ceiling_flow_control_active: bool,
     pub exporter_fill_permille: i64,
     pub pending_create_queue: i64,
-    pub active_backlog: i64,
     pub admission_backlog_limit: i64,
     pub admission_create_queue_limit: i64,
     pub admission_shed_total: u64,
@@ -2622,7 +2822,6 @@ pub fn snapshot() -> MetricsSnapshot {
             != 0,
         exporter_fill_permille: m.exporter_fill_permille.get(),
         pending_create_queue: m.pending_create_queue.get(),
-        active_backlog: m.active_backlog.get(),
         admission_backlog_limit: m.admission_limit.with_label_values(&["backlog"]).get(),
         admission_create_queue_limit: m.admission_limit.with_label_values(&["create_queue"]).get(),
         admission_shed_total: SHED_REASONS

@@ -1,7 +1,8 @@
 # ADR 0019 — Leadership hand-off reclaim for a rejoining static owner
 
-Status: **Proposed — phased implementation in progress (opt-in behind
-`NANOBPMN_RECLAIM_HANDOFF`, default-off).** Phases A–C + E landed on branch
+Status: **Accepted. On by default in `leader-durable` with a data directory since
+#4684; `NANOBPMN_RECLAIM_HANDOFF=0` restores the legacy self-promote, which the
+lineage gate (ADR 0003, amendment) still applies to.** Phases A–C + E landed on branch
 `fix/rebalance-recovered-node-backlog`; the fresh-receiver + no-self-promote-
 under-incumbent + bounded write-pause work described here is being implemented.
 Date: 2026-07-15.
@@ -405,7 +406,7 @@ degraded RF + a peer AppendEntries storm).
 no segment replay) plus the current-snapshot pointer, and flags the hole iff
 `committed` is beyond the snapshot AND the reapply range is purged. When the
 replica-hosting loop (`raft_bootstrap`) sees a hole for a partition this node
-**replicates but does not own** (`evict_terminal` — such a partition always has a
+**replicates but does not own** (`follows` — such a partition always has a
 leader elsewhere to install a snapshot), it hosts a **fresh receiver**
 (`log_dir = None`) so the leader installs a snapshot, instead of resuming the
 unusable on-disk log. An **owned** partition reaching that loop (only when the

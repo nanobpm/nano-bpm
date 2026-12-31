@@ -184,9 +184,156 @@ engine work outside any request scope. A refusal is
 the server's `engine_forbidden` layer answers it with HTTP 403 on every
 endpoint, whatever response variants the generated handler declares.
 
-The gateway's simplified authorizer stays in force: reducing it to the checks
-that are not commands (console, cluster peer, Falcon session upgrade) is gated
-on search filtering, https://github.com/nanobpm/nano-bpm/issues/2704.
+### The gateway check once enforcement is effective (#3519)
+
+**Once engine enforcement is effective, the commands the engine authorizes
+use the engine grants, and the file grants (`[security.authorizations]`) no
+longer apply to them.** Until then the gateway checks every command against
+the file grants exactly as before; nothing changes while enforcement is off,
+and file grants are not copied into the engine.
+
+The gateway leaves a command to the engine only when all of these hold (one
+decision, `engine_enforcement::engine_decides_command`, used by REST and by
+each Falcon frame alike):
+
+- enforcement is *effective*, not merely requested: this node has read the
+  policy in force from its own applied replica of **every** partition of the
+  cluster (a command may be forwarded to any of them). A partition this node
+  does not host, or cannot read, is unknown, so a node that hosts only some
+  partitions keeps the gateway check. Every cluster peer must also advertise
+  caller retention (`authz-caller-retention-v1`): an older leader may strip a
+  forwarded command's caller, which would leave it unchecked, so a
+  mixed-version cluster keeps the gateway check, and once the flag latches
+  this node refuses links to a peer without it. The flag only latches on, as
+  the policy only rolls forward, so there is no moment, during a rolling
+  upgrade or while enforcement is being switched on, when neither layer checks;
+- the caller has engine caller claims (a cluster peer, the metrics-exempt or
+  an exempt caller has none, and a command without claims is not checked by
+  the engine);
+- the request is a command the engine checks with the caller
+  (`server/src/security_mapping.rs`, `ENGINE_CHECKED_REST` and
+  `falcon_engine_checked`): process instance create / cancel / delete /
+  migrate / modify / suspend / resume (by key), element-instance variables,
+  incident resolution, message publish and correlate, decision evaluation,
+  conditional evaluation.
+
+Deploy, resource deletion, job complete / fail / throw error / update, user
+task complete / assign / unassign / update and decision instance deletion are
+checked by the engine too, but keep the gateway check: their adapters do not
+yet carry the engine's refusal through as a 403, so delegating them would turn
+a denial into a 400 or 500.
+
+These keep the gateway check even when enforcement is effective, because the
+engine does not authorize them with the caller: job activation (and Falcon job
+subscriptions and credits), signal broadcast, the filter-based batch
+operations (`/process-instances/cancellation`, `/migration`, `/modification`,
+`/suspension`, `/resumption`, `/deletion`, `/incident-resolution`, and
+`/process-definitions/suspension` / `/resumption`), per-instance incident
+resolution (`/process-instances/{key}/incident-resolution`), business-id
+assignment, ad-hoc activation, agents, documents, batch-operation control,
+cluster variables and identity administration. The console, cluster-peer,
+Falcon session-upgrade and every read and search check are never skipped.
+
+### Read filtering of searches and gets (#2704)
+
+With the enforcement policy on, the top-level searches and gets of each
+family below return only what the caller may read, as Camunda's search client applies its authorized-ids filter.
+The decision is the engine's (`engine-core/src/identity/read_scope.rs`), over
+the same replicated identity state and policy as the command check; the server
+maps each read family to its permission once (`server/src/read_authz.rs`).
+The instance-keyed reads take the same scope and `403` as the instance get:
+sequence flows, element and wait-state statistics, the call hierarchy (which
+stops at the first ancestor the caller cannot read), element-instance incident
+searches, and a definition's element statistics (`READ_PROCESS_INSTANCE` on
+its process). A user task's form takes the user-task scope of the task get.
+Each taken sequence flow is authorized by the process it was taken under,
+as Camunda filters on the flow row's own process id, rather than by the
+instance's current process: after a migration from `A` to `B`, a reader of
+`B` only does not see the flows taken under `A`, a reader of `A` only still
+does, and flows taken after the migration are visible to a reader of `B`.
+A migration re-stamps only the flows on which a token is still parked at
+an open parallel or inclusive join: as Zeebe re-takes those flows under the
+target process, they move to the target, so after a migration from `A` to
+`B` a reader of `B` sees them and a reader of `A` only does not
+(https://github.com/nanobpm/nano-bpm/issues/4207).
+
+**Limit: only exactly known waiting flows are re-stamped.** The read model
+(from schema 57) re-stamps a flow only when it saw the flow's token arrive at
+the join, with the flow scope of the join, and saw everything that happened
+to that join since. When it cannot tell which tokens of a join still wait, it
+forgets the join's tokens instead of guessing. That happens:
+
+- on a legacy join event that names no flow scope, or a legacy migration that
+  merged an element's joins across scopes;
+- on an arrival over a flow whose taking the read model did not record by flow
+  id: a legacy event, or a flow defined without an id, names only its
+  endpoints, which the target process may not have;
+- when the read model skipped events, for example when it was below the
+  compaction floor (a flow replayed from the journal tail is not tracked
+  either);
+- after a reseed or an adopted engine snapshot, for every join whose tokens do
+  not match the engine's one to one, or whose instance the snapshot omits.
+
+Such a flow is not re-stamped: it stays readable under the process it was
+taken under, and a reader of the target process only does not see it. A flow
+whose token was already consumed is never re-stamped, because that would
+change who can read it.
+
+A flow whose origin is unknown (taken before read-model schema 52, or
+replayed from a journal tail that cannot name its process) is shown only to a
+caller who may read every process.
+
+Aggregate statistics (#4136) count only what the caller may read, and answer
+zeros or an empty list, not `403`, without a grant. A thrown job error whose
+process is unknown is counted only for a caller who may read every process. An
+agent instance's history takes the scope of the agent's get, and a user task's
+audit entries take the user-task scope of the task get. A restricted
+process-instance search still loads every instance before filtering
+(https://github.com/nanobpm/nano-bpm/issues/4121).
+
+| Read family | Permission needed |
+|---|---|
+| Process instances, variables, incidents, jobs, element instances and their wait states, agent instances and their history, message subscriptions (open and correlated), process-instance, incident and message-subscription statistics, job error statistics | `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE` on the BPMN process id |
+| Process definitions (and their XML and start form) | `PROCESS_DEFINITION` `READ_PROCESS_DEFINITION` |
+| User tasks | `PROCESS_DEFINITION` `READ_USER_TASK`, or `USER_TASK` `READ` on the task key or by property (`assignee`, `candidateUsers`, `candidateGroups`) |
+| Decision definitions (and their XML) | `DECISION_DEFINITION` `READ_DECISION_DEFINITION` on the decision id |
+| Decision instances | `DECISION_DEFINITION` `READ_DECISION_INSTANCE` on the decision id |
+| Job metrics (global, by type, by worker, time series) | `SYSTEM` `READ_JOB_METRIC` |
+| Audit logs | `AUDIT_LOG` `READ` on the category (`ADMIN`, `DEPLOYED_RESOURCES`, `USER_TASKS`) |
+| Batch operations and their items | `BATCH` `READ` on the batch operation key |
+| Forms by key | `RESOURCE` `READ` on the form id |
+
+- **Searches** restrict rows inside the query, before sorting and paging, so
+  `totalItems` and pages count only visible rows. Jobs push the restriction
+  into SQL as an `IN` predicate on `processDefinitionId`; agent instances,
+  message subscriptions and audit logs add it to the request's own filter, so
+  every read path applies it; the other families
+  apply it in the match over the candidate rows (a restricted caller skips
+  the query-layer fast path, which has no restriction predicate). With
+  enforcement off, or a wildcard grant, every read is unchanged and keeps the
+  fast path.
+- **Message subscriptions across partitions (accepted limit).** In a
+  multi-partition cluster, a message subscription can be held on another
+  partition than its process instance. The two partitions commit independently,
+  so after a migration the process known for the instance can be out of date.
+  A caller limited to certain processes therefore never sees such a row in the
+  open or correlated message subscription searches, and it is not counted, so
+  they may see fewer rows and lower counts. Rows held on the instance's own
+  partition, and callers who may read every process, are unaffected.
+  Follow-up for correlations: https://github.com/nanobpm/nano-bpm/issues/4692.
+- **Message wait states across partitions (accepted limit).** The wait-state
+  search and statistics take the process and element of a message wait from the
+  partition that holds its instance. If that partition holds no such element
+  instance, or no partition on the answering node holds the instance, the wait
+  is hidden from a caller limited to certain processes and not counted. If it
+  does hold the element instance, the wait is shown under the process recorded
+  there. Until that partition has applied a migration, this is the source
+  process, so a caller who may read only the source process can briefly see the
+  message name and correlation key of a wait opened under the target process.
+- **Gets** of a row the caller cannot read answer `403` with Camunda's
+  `Unauthorized to perform operation '<PERMISSION>' on resource '<TYPE>'`
+  detail, as Camunda does (`ResourceAccessDeniedException`). A row forwarded
+  from a peer is checked on the gateway the same way.
 
 ### Replicated enforcement policy (ADR 0071 rule 4, #2827)
 
@@ -338,3 +485,22 @@ policy only rolls forward.
 4. Set the key (or variable) on every node and restart them. The policy is
    cluster state, so after it commits the setting on other nodes no longer
    matters; keep it set so a restart reports any mismatch.
+
+## Upgrading an enforcing cluster from v0.29.0 (#3519)
+
+On a multi-node cluster that already enforces engine grants, a member still
+running v0.29.0 that leads a partition can skip the engine check for a
+command while another member is restarting or not yet linked: that release
+drops the caller from the replicated batch in that state, so its engine has
+no caller to check. The gateway check on the member that received the
+request still applies. This behaviour is in the released v0.29.0 binary and
+cannot be changed from a newer one. Partitions led by a member on the new
+version keep the caller and check it.
+
+The exposure ends once every node runs the new version. Until then:
+
+- finish the rolling upgrade promptly, one member after another, without
+  leaving members on v0.29.0 longer than needed;
+- keep the gateway file grants (`[security.authorizations]`) no wider than the
+  engine grants until the roll is done, so the gateway check refuses what the
+  engine would refuse.

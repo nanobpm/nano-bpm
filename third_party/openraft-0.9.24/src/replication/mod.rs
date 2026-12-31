@@ -7,6 +7,8 @@ pub(crate) mod request;
 pub(crate) mod request_id;
 pub(crate) mod response;
 
+use std::future::Future;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +27,8 @@ use tokio::sync::Mutex;
 use tracing_futures::Instrument;
 
 use crate::config::Config;
+use crate::config::RuntimeConfig;
+use crate::core::io_heartbeat_limit;
 use crate::core::notify::Notify;
 use crate::core::sm::handle::SnapshotReader;
 use crate::display_ext::DisplayOptionExt;
@@ -48,7 +52,6 @@ use crate::replication::callbacks::SnapshotCallback;
 use crate::replication::hint::ReplicationHint;
 use crate::replication::request_id::RequestId;
 use crate::storage::RaftLogReader;
-use crate::storage::RaftLogStorage;
 use crate::storage::Snapshot;
 use crate::type_config::alias::InstantOf;
 use crate::type_config::alias::JoinHandleOf;
@@ -57,6 +60,7 @@ use crate::type_config::TypeConfigExt;
 use crate::AsyncRuntime;
 use crate::LogId;
 use crate::MessageSummary;
+use crate::OptionalSend;
 use crate::RaftLogId;
 use crate::RaftTypeConfig;
 use crate::StorageError;
@@ -79,11 +83,10 @@ where C: RaftTypeConfig
 /// NOTE: we do not stack replication requests to targets because this could result in
 /// out-of-order delivery. We always buffer until we receive a success response, then send the
 /// next payload from the buffer.
-pub(crate) struct ReplicationCore<C, N, LS>
+pub(crate) struct ReplicationCore<C, N>
 where
     C: RaftTypeConfig,
     N: RaftNetworkFactory<C>,
-    LS: RaftLogStorage<C>,
 {
     /// The ID of the target Raft node which replication events are to be sent to.
     target: C::NodeId,
@@ -124,14 +127,14 @@ where
     /// It will be reset to `None` when an successful response is received.
     backoff: Option<Backoff>,
 
-    /// The `RaftLogReader` of a `RaftStorage` interface.
-    log_reader: LS::LogReader,
-
     /// The handle to get a snapshot directly from state machine.
     snapshot_reader: SnapshotReader<C>,
 
     /// The Raft's runtime config.
     config: Arc<Config>,
+
+    /// nanobpmn patch (#4711): tells whether heartbeats are enabled.
+    runtime_config: Arc<RuntimeConfig>,
 
     /// The log id of the highest log entry which is known to be committed in the cluster.
     committed: Option<LogId<C::NodeId>>,
@@ -147,11 +150,10 @@ where
     entries_hint: ReplicationHint,
 }
 
-impl<C, N, LS> ReplicationCore<C, N, LS>
+impl<C, N> ReplicationCore<C, N>
 where
     C: RaftTypeConfig,
     N: RaftNetworkFactory<C>,
-    LS: RaftLogStorage<C>,
 {
     /// Spawn a new replication task for the target node.
     #[tracing::instrument(level = "trace", skip_all,fields(target=display(&target), session_id=display(&session_id)))]
@@ -161,11 +163,12 @@ where
         target: C::NodeId,
         session_id: ReplicationSessionId<C::NodeId>,
         config: Arc<Config>,
+        runtime_config: Arc<RuntimeConfig>,
         committed: Option<LogId<C::NodeId>>,
         matching: Option<LogId<C::NodeId>>,
         network: N::Network,
         snapshot_network: N::Network,
-        log_reader: LS::LogReader,
+        log_reader: impl RaftLogReader<C>,
         snapshot_reader: SnapshotReader<C>,
         tx_raft_core: mpsc::UnboundedSender<Notify<C>>,
         span: tracing::Span,
@@ -188,9 +191,9 @@ where
             snapshot_network: Arc::new(Mutex::new(snapshot_network)),
             snapshot_state: None,
             backoff: None,
-            log_reader,
             snapshot_reader,
             config,
+            runtime_config,
             committed,
             matching,
             tx_raft_core,
@@ -200,7 +203,7 @@ where
             entries_hint: Default::default(),
         };
 
-        let join_handle = C::AsyncRuntime::spawn(this.main().instrument(span));
+        let join_handle = C::AsyncRuntime::spawn(this.main(log_reader).instrument(span));
 
         ReplicationHandle {
             join_handle,
@@ -208,8 +211,8 @@ where
         }
     }
 
-    #[tracing::instrument(level="debug", skip(self), fields(session=%self.session_id, target=display(&self.target), cluster=%self.config.cluster_name))]
-    async fn main(mut self) -> Result<(), ReplicationClosed> {
+    #[tracing::instrument(level="debug", skip(self, log_reader), fields(session=%self.session_id, target=display(&self.target), cluster=%self.config.cluster_name))]
+    async fn main(mut self, mut log_reader: impl RaftLogReader<C>) -> Result<(), ReplicationClosed> {
         loop {
             let action = self.next_action.take();
 
@@ -232,11 +235,11 @@ where
                     let d = DataWithId::new(RequestId::new_heartbeat(), LogIdRange::new(m.clone(), m.clone()));
 
                     log_data = Some(d.clone());
-                    self.send_log_entries(d).await
+                    self.send_log_entries(&mut log_reader, d).await
                 }
                 Data::Logs(log) => {
                     log_data = Some(log.clone());
-                    self.send_log_entries(log).await
+                    self.send_log_entries(&mut log_reader, log).await
                 }
                 Data::Snapshot(snap) => self.stream_snapshot(snap).await,
                 Data::SnapshotCallback(resp) => self.handle_snapshot_callback(resp),
@@ -361,6 +364,7 @@ where
     #[tracing::instrument(level = "debug", skip_all)]
     async fn send_log_entries(
         &mut self,
+        log_reader: &mut impl RaftLogReader<C>,
         log_ids: DataWithId<LogIdRange<C::NodeId>>,
     ) -> Result<Option<Data<C>>, ReplicationError<C::NodeId, C::Node>> {
         let request_id = log_ids.request_id();
@@ -394,13 +398,25 @@ where
                 (vec![], r)
             } else {
                 // limited_get_log_entries will return logs smaller than the range [start, end).
-                let logs = self.log_reader.limited_get_log_entries(start, end).await?;
+                let logs = self.heartbeat_during_read(log_reader.limited_get_log_entries(start, end)).await??;
 
-                let first = logs.first().map(|x| x.get_log_id().clone()).unwrap();
-                let last = logs.last().map(|x| x.get_log_id().clone()).unwrap();
+                // The logs may have been purged after RaftCore chose the range. Sending what is
+                // left would panic (nothing left) or leave a gap on the follower (head lost).
+                let Some((first, last)) = Self::contiguous_bounds(&logs, start) else {
+                    tracing::warn!(
+                        target = display(&self.target),
+                        "logs [{}..{}) to replicate are no longer in the log store, got {} entries; \
+                        ask RaftCore to replicate by snapshot",
+                        start,
+                        end,
+                        logs.len(),
+                    );
+                    self.send_logs_missing(request_id);
+                    return Ok(None);
+                };
 
                 debug_assert!(
-                    !logs.is_empty() && logs.len() <= (end - start) as usize,
+                    logs.len() <= (end - start) as usize,
                     "expect logs ⊆ [{}..{}) but got {} entries, first: {}, last: {}",
                     start,
                     end,
@@ -414,6 +430,91 @@ where
             }
         };
 
+        self.send_append_entries(log_ids, sending_range, logs).await
+    }
+
+    /// nanobpmn patch (#4711): await a log read, and send the heartbeats that fall due meanwhile.
+    ///
+    /// A read may have to wait for a slow log write, e.g. RaftCore's append of the next entry. Without
+    /// heartbeats the target would elect another leader. This task times them itself: RaftCore asks for
+    /// none while a request with payload is in flight.
+    /// They stop after [`io_heartbeat_limit`]: a leader that can not read its log must lose its
+    /// leadership in the end.
+    ///
+    /// The read is polled all the time, because it may hold a place in the queue for the log store.
+    async fn heartbeat_during_read<T>(
+        &mut self,
+        read: impl Future<Output = T> + OptionalSend,
+    ) -> Result<T, ReplicationError<C::NodeId, C::Node>> {
+        let mut read = std::pin::pin!(read);
+        let interval = Duration::from_millis(self.config.heartbeat_interval);
+        let started = C::now();
+        let give_up_at = started + io_heartbeat_limit(&self.config);
+        let mut next_heartbeat = started + interval;
+
+        loop {
+            select! {
+                biased;
+
+                res = &mut read => return Ok(res),
+                event = self.rx_event.recv() => {
+                    match event.ok_or(ReplicationClosed::new("rx_repl is closed in heartbeat_during_read()"))? {
+                        Replicate::Heartbeat => {}
+                        event => self.process_event(event),
+                    }
+                    continue;
+                }
+                _ = C::sleep_until(next_heartbeat) => {}
+            }
+
+            let now = C::now();
+            next_heartbeat = now + interval;
+            if now >= give_up_at {
+                tracing::error!(target = display(&self.target), "log read has not finished, heartbeat skipped");
+                continue;
+            }
+            if !self.runtime_config.enable_heartbeat.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            let range = LogIdRange::new(self.matching.clone(), self.matching.clone());
+            let heartbeat = DataWithId::new(RequestId::new_heartbeat(), range.clone());
+
+            let mut read_res = None;
+            let sent = {
+                let mut rpc = std::pin::pin!(self.send_append_entries(heartbeat, range, vec![]));
+                loop {
+                    select! {
+                        biased;
+
+                        sent = &mut rpc => break sent,
+                        res = &mut read, if read_res.is_none() => read_res = Some(res),
+                    }
+                }
+            };
+            match sent {
+                Ok(_) => {}
+                Err(ReplicationError::RPCError(err)) => {
+                    tracing::warn!(target = display(&self.target), "heartbeat error during a log read: {}", err);
+                }
+                Err(err) => return Err(err),
+            }
+            if let Some(res) = read_res {
+                return Ok(res);
+            }
+        }
+    }
+
+    /// Send one AppendEntries RPC with `logs`, which cover `sending_range`, and handle the response.
+    ///
+    /// `log_ids` is the whole range requested. If there is more of it to send, it is returned.
+    async fn send_append_entries(
+        &mut self,
+        log_ids: DataWithId<LogIdRange<C::NodeId>>,
+        sending_range: LogIdRange<C::NodeId>,
+        logs: Vec<C::Entry>,
+    ) -> Result<Option<Data<C>>, ReplicationError<C::NodeId, C::Node>> {
+        let request_id = log_ids.request_id();
         let leader_time = C::now();
 
         // Build the heartbeat frame to be sent to the follower.
@@ -516,6 +617,30 @@ where
                 Ok(None)
             }
         }
+    }
+
+    /// Return the first and last log id of `logs`, if they are contiguous from index `start`.
+    ///
+    /// A log reader is allowed to return only the first few of the requested logs, but never none
+    /// of them, nor to skip one.
+    fn contiguous_bounds(logs: &[C::Entry], start: u64) -> Option<(LogIdOf<C>, LogIdOf<C>)> {
+        let contiguous = logs.iter().zip(start..).all(|(ent, index)| ent.get_log_id().index == index);
+        if !contiguous {
+            return None;
+        }
+        Some((logs.first()?.get_log_id().clone(), logs.last()?.get_log_id().clone()))
+    }
+
+    /// Inform RaftCore that the logs of a request are gone from the local log store.
+    /// RaftCore will then replicate to this target by snapshot.
+    fn send_logs_missing(&mut self, request_id: RequestId) {
+        let _ = self.tx_raft_core.send(Notify::Network {
+            response: Response::LogsMissing {
+                target: self.target.clone(),
+                request_id,
+                session_id: self.session_id.clone(),
+            },
+        });
     }
 
     /// Send the error result to RaftCore.

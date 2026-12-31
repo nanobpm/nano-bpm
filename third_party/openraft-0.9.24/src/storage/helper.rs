@@ -1,14 +1,13 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use anyerror::AnyError;
-
 use crate::display_ext::DisplayOptionExt;
 use crate::engine::LogIdList;
 use crate::entry::RaftPayload;
 use crate::log_id::RaftLogId;
 use crate::raft_state::io_state::log_io_id::LogIOId;
 use crate::raft_state::IOState;
+use crate::storage::RaftLogReaderExt;
 use crate::storage::RaftLogStorage;
 use crate::storage::RaftStateMachine;
 use crate::type_config::TypeConfigExt;
@@ -17,12 +16,10 @@ use crate::AsyncRuntime;
 use crate::EffectiveMembership;
 use crate::LogIdOptionExt;
 use crate::MembershipState;
-use crate::RaftLogReader;
 use crate::RaftSnapshotBuilder;
 use crate::RaftState;
 use crate::RaftTypeConfig;
 use crate::StorageError;
-use crate::StorageIOError;
 use crate::StoredMembership;
 
 /// StorageHelper provides additional methods to access a [`RaftLogStorage`] and
@@ -189,27 +186,9 @@ where
 
         while start < end {
             let chunk_end = std::cmp::min(end, start + chunk_size);
-            let entries = log_reader.try_get_log_entries(start..chunk_end).await?;
-
-            let first = entries.first().map(|x| x.get_log_id().index);
-            let last = entries.last().map(|x| x.get_log_id().index);
-
-            let make_err = || {
-                let err = AnyError::error(format!(
-                    "Failed to get log entries, expected index: [{}, {}), got [{:?}, {:?})",
-                    start, chunk_end, first, last
-                ));
-
-                tracing::error!("{}", err);
-                err
-            };
-
-            if first != Some(start) {
-                return Err(StorageIOError::read_log_at_index(start, make_err()).into());
-            }
-            if last != Some(chunk_end - 1) {
-                return Err(StorageIOError::read_log_at_index(chunk_end - 1, make_err()).into());
-            }
+            // nano-bpm local patch: `get_log_entries` rejects a gap anywhere in the chunk; the upstream
+            // check here covered only its first and last entry.
+            let entries = log_reader.get_log_entries(start..chunk_end).await?;
 
             tracing::info!(
                 "re-apply {} log entries: [{}, {}),",

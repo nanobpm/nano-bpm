@@ -197,3 +197,21 @@ test("a conflicted project that fails to restart appears in both conflicts and f
     failed: ["e"],
   });
 });
+
+test("#4427: a blocking post-update failure is update-failed and is not restarted", async () => {
+  const failed = plan({
+    overwrite: ["package.json"],
+    postUpdate: {
+      ok: false,
+      error: "npm ci failed",
+      installedDeps: false,
+      generated: false,
+    },
+  });
+  const { calls, ops } = harness({ plan: failed });
+  const out = await runProjectUpdate({ name: "p", running: true }, ops);
+  assert.equal(out.status, "update-failed");
+  assert.equal(out.restarted, false);
+  assert.equal(out.error, "npm ci failed");
+  assert.deepEqual(calls, ["stop:p", "apply:p"]);
+});

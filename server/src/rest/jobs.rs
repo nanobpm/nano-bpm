@@ -5,7 +5,29 @@
 //! generated `stub_impls` can still call them. `searchJobs` lives in
 //! `search/jobs.rs`.
 
+use nano_server_runtime::activation::activate_across;
+use nanobpmn_engine_core::{ActivationHold, ActivationIdentity};
+
 use crate::*;
+
+/// The property changes of one job update; an absent one keeps its value.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct JobChanges {
+    pub(crate) retries: Option<i32>,
+    pub(crate) timeout: Option<i64>,
+    /// Any 32-bit integer (#4663).
+    pub(crate) priority: Option<i32>,
+}
+
+/// The refusal of a priority update some member would ignore (#4663).
+fn job_priority_unavailable() -> (u16, String) {
+    (
+        503,
+        "job priority updates unavailable: a peer does not support them yet \
+         (rolling upgrade in progress) or is unreachable"
+            .to_string(),
+    )
+}
 
 impl ServerImpl {
     pub(crate) async fn complete_job_impl(
@@ -130,7 +152,7 @@ impl ServerImpl {
             // Settlement accounting + long-poll wake run once the write is
             // durable, even after a 503 reply timeout (#3270).
             let server = self.clone();
-            let on_durable: JobEffects = Box::new(move |events: &[Event]| {
+            let on_durable: JobEffects = Box::new(move |events: &[Event], _| {
                 if settles_a_job(events) {
                     server.note_job_completion("rest");
                     if let Some((job_type, worker)) = metadata {
@@ -173,12 +195,12 @@ impl ServerImpl {
                     Err((503, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(
                         rejection(ProblemKind::Unavailable, detail),
                     ),
-                    Err((_, detail)) => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                            "Job completion failed",
-                            500,
-                            detail,
-                        ))
+                    Err((status, detail)) => {
+                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                            engine_forbidden::or_forbidden(status, detail, |d| {
+                                problem("Job completion failed", 500, d)
+                            }),
+                        )
                     }
                 },
             );
@@ -305,21 +327,19 @@ impl ServerImpl {
                     ),
                 )))
             }
-            Err(e) => {
-                Ok(match business_id_rejection_status(&e) {
-                    Some(400) => Resp::Status400_TheProvidedDataIsNotValid(problem(
-                        "Invalid business id",
-                        400,
-                        e.to_string(),
-                    )),
-                    Some(_) => Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(
-                        rejection(ProblemKind::InvalidState, e.to_string()),
-                    ),
-                    None => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        problem("Internal error", 500, e.to_string()),
-                    ),
-                })
-            }
+            Err(e) => Ok(match business_id_rejection_status(&e) {
+                Some(400) => Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    "Invalid business id",
+                    400,
+                    e.to_string(),
+                )),
+                Some(_) => Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(
+                    rejection(ProblemKind::InvalidState, e.to_string()),
+                ),
+                None => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_problem(&e, "Internal error"),
+                ),
+            }),
         }
     }
 
@@ -414,7 +434,7 @@ impl ServerImpl {
             // Settlement accounting + long-poll wakes run once the write is
             // durable, even after a 503 reply timeout (#3270).
             let server = self.clone();
-            let on_durable: JobEffects = Box::new(move |events: &[Event]| {
+            let on_durable: JobEffects = Box::new(move |events: &[Event], _| {
                 if settles_a_job(events) {
                     server.note_job_completion("rest");
                     if let Some((job_type, worker)) = metadata {
@@ -462,12 +482,12 @@ impl ServerImpl {
                     Err((503, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(
                         rejection(ProblemKind::Unavailable, detail),
                     ),
-                    Err((_, detail)) => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                            "Job failure failed",
-                            500,
-                            detail,
-                        ))
+                    Err((status, detail)) => {
+                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                            engine_forbidden::or_forbidden(status, detail, |d| {
+                                problem("Job failure failed", 500, d)
+                            }),
+                        )
                     }
                 },
             );
@@ -571,10 +591,9 @@ impl ServerImpl {
                 ),
             )),
             Err(e) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(engine_problem(
+                    &e,
                     "Internal error",
-                    500,
-                    e.to_string(),
                 )),
             ),
         }
@@ -646,17 +665,17 @@ impl ServerImpl {
         let stat_error_code = body_error_code.clone();
         let stat_error_message = error_message.clone();
         if self.raft_replicated() {
-            let metadata = self.job_worker_metadata(job_key).await;
             // Settlement accounting + long-poll wake run once the write is
             // durable, even after a 503 reply timeout (#3270).
             let server = self.clone();
-            let on_durable: JobEffects = Box::new(move |events: &[Event]| {
+            let on_durable: JobEffects = Box::new(move |events: &[Event], job_error| {
                 if settles_a_job(events) {
                     server.note_job_completion("rest");
-                    if let Some((job_type, worker)) = metadata {
+                    // Read by the apply itself, so a migration committed
+                    // meanwhile cannot misattribute the error (#4136).
+                    if let Some(meta) = job_error {
                         server.job_statistics.record_error(
-                            job_type,
-                            worker,
+                            meta,
                             stat_error_code,
                             stat_error_message,
                             now_millis(),
@@ -699,12 +718,12 @@ impl ServerImpl {
                     Err((503, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(
                         rejection(ProblemKind::Unavailable, detail),
                     ),
-                    Err((_, detail)) => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                            "Job error failed",
-                            500,
-                            detail,
-                        ))
+                    Err((status, detail)) => {
+                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                            engine_forbidden::or_forbidden(status, detail, |d| {
+                                problem("Job error failed", 500, d)
+                            }),
+                        )
                     }
                 },
             );
@@ -726,15 +745,8 @@ impl ServerImpl {
                     lease_token,
                 ),
                 None,
-                move |engine| {
-                    engine
-                        .state()
-                        .jobs
-                        .get(&job_key)
-                        .map(|j| (Some(j.job_type.clone()), j.worker.clone()))
-                },
+                move |engine| JobErrorMeta::of(engine.state(), job_key),
                 move |engine_meta, result| {
-                    let error_meta = engine_meta.unwrap_or((None, None));
                     result.map(|(events, commit)| {
                         let applied = Arc::clone(&events);
                         let commit = run_after_durable(commit, move || {
@@ -743,11 +755,9 @@ impl ServerImpl {
                             // error, feeding `/v2/jobs/statistics/errors`, attributed to the
                             // worker that held the job (captured before the command dropped
                             // it). An idempotent settlement replay (#1181) settles nothing.
-                            if let Some(job_type) = error_meta.0.filter(|_| settles_a_job(&events))
-                            {
+                            if let Some(meta) = engine_meta.filter(|_| settles_a_job(&events)) {
                                 server.job_statistics.record_error(
-                                    job_type,
-                                    error_meta.1,
+                                    meta,
                                     stat_error_code,
                                     stat_error_message,
                                     now_millis(),
@@ -785,7 +795,10 @@ impl ServerImpl {
                     format!("No job with key {job_key}."),
                 )),
             ),
-            Err(e @ EngineError::JobLeaseMismatch { .. }) => Ok(
+            Err(
+                e @ (EngineError::JobLeaseMismatch { .. }
+                | EngineError::JobKindCannotThrowError { .. }),
+            ) => Ok(
                 Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
                     ProblemKind::InvalidState,
                     e.to_string(),
@@ -804,10 +817,9 @@ impl ServerImpl {
                 )),
             ),
             Err(e) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(engine_problem(
+                    &e,
                     "Internal error",
-                    500,
-                    e.to_string(),
                 )),
             ),
         }
@@ -822,18 +834,33 @@ impl ServerImpl {
     // (the read model discards a job's worker on completion, so those metrics
     // can't be derived from it).
 
-    /// `(job_type, created_at_ms)` for every job created within `[from_ms,
-    /// to_ms]` (inclusive). Jobs with an unknown creation instant (`0`, e.g.
-    /// created before this column existed) are excluded.
-    pub(crate) fn created_jobs_in_window(&self, from_ms: u64, to_ms: u64) -> Vec<(String, u64)> {
-        self.store
-            .jobs()
-            .into_iter()
-            .filter(|j| {
-                j.created_at_ms > 0 && j.created_at_ms >= from_ms && j.created_at_ms <= to_ms
-            })
-            .map(|j| (j.job_type, j.created_at_ms))
-            .collect()
+    /// The `created` aggregates of the jobs created within `[from_ms, to_ms]`
+    /// whose type is `job_type` (any when `None`), grouped as `grouping` says
+    /// (#3949): SQL aggregates on a blocking worker, never a row visit, so no
+    /// row budget applies. Empty for a caller who may not read job metrics
+    /// (#4136). The outer `Err(())` only if the worker failed.
+    async fn created_job_stats(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        job_type: Option<String>,
+        grouping: nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping,
+    ) -> Result<
+        Result<
+            Vec<nanobpmn_read_model::query::resources::jobs::CreatedJobAgg>,
+            models::ProblemDetail,
+        >,
+        (),
+    > {
+        if !self.job_metrics_readable().await {
+            return Ok(Ok(Vec::new()));
+        }
+        self.run_bulk_job_read(move |server| {
+            server
+                .created_job_aggregates(from_ms, to_ms, job_type.as_deref(), grouping)
+                .map_err(|e| problem("Job statistics read failed", 500, e.to_string()))
+        })
+        .await
     }
 
     pub(crate) async fn update_jobs_batch_operation_impl(
@@ -862,15 +889,6 @@ impl ServerImpl {
                 400,
                 "The changeset must set at least one of `priority`, `retries` or `timeout`."
                     .to_string(),
-            )));
-        }
-        if let Some(p) = priority
-            && !(0..=100).contains(&p)
-        {
-            return Ok(Resp::Status400_TheJobBatchUpdateOperationFailed(problem(
-                "Invalid priority",
-                400,
-                format!("Job priority must be between 0 and 100, got {p}."),
             )));
         }
         // The upstream `JobChangeset` types retries/timeout as signed integers,
@@ -911,43 +929,84 @@ impl ServerImpl {
         // the single-job `update_job_core`, via the shared batch seam, with the
         // request's `operationReference` stamped on every per-item record.
         let op_type = models::BatchOperationTypeEnum::UpdateJob;
-        let mut jobs: Vec<BatchItem> = self
-            .store
-            .jobs()
-            .iter()
-            .filter(|job| job_matches_filter(&body.filter, job))
-            .map(|job| BatchItem {
-                item_key: job.key,
-                process_instance_key: Some(job.instance_key),
+        // A bounded, filter-compiled read (#3949 A): the filter's pushdown
+        // (the same compilation `POST /v2/jobs/search` uses) narrows in SQL,
+        // and `job_matches_filter` decides whatever stays residual.
+        let filter = body.filter.clone();
+        let read = self
+            .run_bulk_job_read(move |server| {
+                let mut jobs: Vec<BatchItem> = Vec::new();
+                if let Some(pushdown) = crate::search::jobs::job_pushdown(&filter) {
+                    let matches = |job: &readstore::JobRow| job_matches_filter(&filter, job);
+                    server.for_each_matching_job(
+                        pushdown.predicates,
+                        pushdown.exact,
+                        &matches,
+                        &mut |job| {
+                            jobs.push(BatchItem {
+                                item_key: job.key,
+                                process_instance_key: Some(job.instance_key),
+                            })
+                        },
+                    )?;
+                }
+                Ok(jobs)
             })
-            .collect();
+            .await?;
+        let mut jobs = match read {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                let problem =
+                    match crate::search::jobs::bulk_read_problem(e, "this job batch update") {
+                        Ok(p) => Resp::Status400_TheJobBatchUpdateOperationFailed(p),
+                        Err(p) => {
+                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
+                        }
+                    };
+                return Ok(problem);
+            }
+        };
         jobs.sort_unstable_by_key(|item| item.item_key);
         let operation_reference = body.operation_reference;
         let key =
             self.drive_process_instance_batch(op_type, jobs, move |server, job_key| async move {
-                // Nano models no job priority (every job projects priority 0), so a
-                // non-zero priority cannot be applied: the item FAILS with that
-                // reason instead of reporting a silent success.
-                if let Some(p) = priority
-                    && p != 0
-                {
-                    return Err(format!(
-                        "Job priority is not supported: cannot set priority {p} on job '{job_key}'."
-                    ));
-                }
-                // No no-op shortcut: even a priority-0-only changeset goes
-                // through `update_job_core`, whose engine command runs the
-                // single-job eligibility check (job exists and is not terminal)
-                // with the same error as `PATCH /v2/jobs/{key}` — so a terminal
-                // job FAILS rather than reporting a blanket success.
+                // `update_job_core`'s engine command runs the single-job
+                // eligibility check (job exists and is not terminal) with the
+                // same error as `PATCH /v2/jobs/{key}`, so a terminal job
+                // FAILS rather than reporting a blanket success.
                 server
-                    .update_job_core(job_key, retries, timeout, operation_reference, None)
+                    .update_job_core(
+                        job_key,
+                        JobChanges {
+                            retries,
+                            timeout,
+                            priority,
+                        },
+                        operation_reference,
+                        None,
+                    )
                     .await
                     .map_err(|(_, detail)| detail)
             });
         Ok(Resp::Status200_TheBatchOperationWasCreated(
             models::BatchOperationCreatedResult::new(key.to_string(), op_type),
         ))
+    }
+
+    /// The completed/failed metrics in the window, empty for a caller who
+    /// may not read job metrics (#4136). Every metrics endpoint reads the log
+    /// through here.
+    async fn visible_job_metrics(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        job_type: Option<&str>,
+    ) -> Vec<JobMetricEntry> {
+        if !self.job_metrics_readable().await {
+            return Vec::new();
+        }
+        self.job_statistics
+            .metrics_in_window(from_ms, to_ms, job_type)
     }
 
     pub(crate) async fn get_global_job_statistics_impl(
@@ -971,15 +1030,24 @@ impl ServerImpl {
         let mut completed = (0u64, None);
         let mut failed = (0u64, None);
 
-        for (t, at) in self.created_jobs_in_window(from_ms, to_ms) {
-            if job_type.map(|jt| jt == t).unwrap_or(true) {
-                bump(&mut created, at);
+        let grouping = nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping {
+            by_type: false,
+            buckets: None,
+        };
+        match self
+            .created_job_stats(from_ms, to_ms, job_type.map(str::to_string), grouping)
+            .await?
+        {
+            Ok(groups) => {
+                for g in groups {
+                    merge_agg(&mut created, g.count, g.last_ms);
+                }
+            }
+            Err(p) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
             }
         }
-        for e in self
-            .job_statistics
-            .metrics_in_window(from_ms, to_ms, job_type)
-        {
+        for e in self.visible_job_metrics(from_ms, to_ms, job_type).await {
             match e.status {
                 JobMetricStatus::Completed => bump(&mut completed, e.at_ms),
                 JobMetricStatus::Failed => bump(&mut failed, e.at_ms),
@@ -1024,12 +1092,37 @@ impl ServerImpl {
 
         let mut by_type: std::collections::BTreeMap<String, JobTypeAgg> =
             std::collections::BTreeMap::new();
-        for (t, at) in self.created_jobs_in_window(from_ms, to_ms) {
-            if query::match_string(&filter.job_type, &t) {
-                bump(&mut by_type.entry(t).or_default().created, at);
+        // Grouped by type in SQL, with an equality type filter (a plain value
+        // or `$eq`) pushed down into the aggregate; the matcher then decides
+        // the full filter (any operator) over the grouped type names, never
+        // per job.
+        let grouping = nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping {
+            by_type: true,
+            buckets: None,
+        };
+        let pushed_type = job_type_equality(&filter.job_type);
+        match self
+            .created_job_stats(from_ms, to_ms, pushed_type, grouping)
+            .await?
+        {
+            Ok(groups) => {
+                for g in groups {
+                    let Some(t) = g.job_type else { continue };
+                    if !query::match_string(&filter.job_type, &t) {
+                        continue;
+                    }
+                    merge_agg(
+                        &mut by_type.entry(t).or_default().created,
+                        g.count,
+                        g.last_ms,
+                    );
+                }
+            }
+            Err(p) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
             }
         }
-        for e in self.job_statistics.metrics_in_window(from_ms, to_ms, None) {
+        for e in self.visible_job_metrics(from_ms, to_ms, None).await {
             if !query::match_string(&filter.job_type, &e.job_type) {
                 continue;
             }
@@ -1087,8 +1180,8 @@ impl ServerImpl {
         let mut by_worker: std::collections::BTreeMap<String, JobWorkerAgg> =
             std::collections::BTreeMap::new();
         for e in self
-            .job_statistics
-            .metrics_in_window(from_ms, to_ms, Some(&filter.job_type))
+            .visible_job_metrics(from_ms, to_ms, Some(&filter.job_type))
+            .await
         {
             let worker = match e.worker {
                 Some(w) => w,
@@ -1175,14 +1268,9 @@ impl ServerImpl {
             )));
         }
 
-        let created: Vec<(String, u64)> = self
-            .created_jobs_in_window(from_ms, to_ms)
-            .into_iter()
-            .filter(|(t, _)| *t == filter.job_type)
-            .collect();
         let metrics = self
-            .job_statistics
-            .metrics_in_window(from_ms, to_ms, Some(&filter.job_type));
+            .visible_job_metrics(from_ms, to_ms, Some(&filter.job_type))
+            .await;
 
         // Pre-aggregate in a single pass over the (already window-filtered)
         // `created`/`metrics` inputs instead of rescanning every event for every
@@ -1201,8 +1289,26 @@ impl ServerImpl {
         let mut created_acc = vec![(0u64, None); num_buckets];
         let mut done_acc = vec![(0u64, None); num_buckets];
         let mut fail_acc = vec![(0u64, None); num_buckets];
-        for (_, at) in &created {
-            bump(&mut created_acc[bucket_index(*at)], *at);
+        // `created` per bucket is a SQL `GROUP BY` of the same bucket index.
+        let grouping = nanobpmn_read_model::query::resources::jobs::CreatedJobGrouping {
+            by_type: false,
+            buckets: Some((resolution_ms, bucket_count - 1)),
+        };
+        match self
+            .created_job_stats(from_ms, to_ms, Some(filter.job_type.clone()), grouping)
+            .await?
+        {
+            Ok(groups) => {
+                for g in groups {
+                    let i = usize::try_from(g.bucket)
+                        .unwrap_or(usize::MAX)
+                        .min(num_buckets - 1);
+                    merge_agg(&mut created_acc[i], g.count, g.last_ms);
+                }
+            }
+            Err(p) => {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+            }
         }
         for e in &metrics {
             let i = bucket_index(e.at_ms);
@@ -1253,6 +1359,10 @@ impl ServerImpl {
             )));
         }
 
+        // #4136: only errors of processes the caller may read.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
         // Group thrown business errors by (errorCode, errorMessage), counting the
         // distinct workers that hit each.
         let mut by_error: std::collections::BTreeMap<
@@ -1263,6 +1373,9 @@ impl ServerImpl {
             .job_statistics
             .errors_in_window(from_ms, to_ms, &filter.job_type)
         {
+            if !e.visible_in(&visible) {
+                continue;
+            }
             if !query::match_string(&filter.error_code, &e.error_code) {
                 continue;
             }
@@ -1270,7 +1383,7 @@ impl ServerImpl {
                 continue;
             }
             let workers = by_error.entry((e.error_code, e.error_message)).or_default();
-            if let Some(w) = e.worker {
+            if let Some(w) = e.meta.worker {
                 workers.insert(w);
             }
         }
@@ -1323,14 +1436,19 @@ impl ServerImpl {
             }
         };
 
-        // A changeset may carry `retries`, `timeout`, both, or neither. Each
-        // present field is applied to the job; an empty changeset is a no-op.
+        // A changeset may carry `retries`, `timeout` and `priority` (#4663), or
+        // none. Each present field is applied to the job; an empty changeset is a no-op.
         let retries = match body.changeset.retries.as_ref() {
             Some(types::Nullable::Present(r)) => Some(*r),
             _ => None,
         };
         let timeout = match body.changeset.timeout.as_ref() {
             Some(types::Nullable::Present(t)) => Some(*t),
+            _ => None,
+        };
+
+        let priority = match body.changeset.priority.as_ref() {
+            Some(types::Nullable::Present(p)) => Some(*p),
             _ => None,
         };
 
@@ -1366,15 +1484,24 @@ impl ServerImpl {
             // variant — but we preserve the real upstream status in the
             // ProblemDetail body for troubleshooting, mirroring the other
             // forwarders in this file (see `forward_resolve_incident`).
-            other => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Upstream error",
-                other,
-                detail,
-            )),
+            other => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                engine_forbidden::or_forbidden(other, detail, |d| {
+                    problem("Upstream error", other, d)
+                }),
+            ),
         };
 
         if let Err((status, detail)) = self
-            .update_job_core(job_key, retries, timeout, operation_reference, lease_token)
+            .update_job_core(
+                job_key,
+                JobChanges {
+                    retries,
+                    timeout,
+                    priority,
+                },
+                operation_reference,
+                lease_token,
+            )
             .await
         {
             return Ok(to_resp(status, detail));
@@ -1383,21 +1510,59 @@ impl ServerImpl {
         Ok(Resp::Status204_TheJobWasUpdatedSuccessfully)
     }
 
+    /// Rolling-upgrade gate of a priority update (#4663): refused 503
+    /// (retryable, before any proposal) until the job's partition activated
+    /// `job-priority-v1`, or every peer advertises it, because an older
+    /// replica ignores the priority and diverges. Once activated it stays
+    /// open while a member is down. Trivially ready on a single node.
+    async fn job_priority_update_ready(&self, job_key: Key) -> Result<(), (u16, String)> {
+        use nano_falcon_protocol::cluster_join::FEATURE_JOB_PRIORITY as F;
+        if !self.raft_replicated() || self.engine.topology().is_single_node() {
+            return Ok(());
+        }
+        if let Some(handle) = self.engine_handle_for(nanobpmn_engine_core::partition_of(job_key)) {
+            let activated = tokio::time::timeout(
+                ENGINE_HEALTH_PROBE_BOUND,
+                handle.try_with(|journal| journal.capability_activated(F)),
+            )
+            .await;
+            if matches!(activated, Ok(Some(true))) {
+                return Ok(());
+            }
+        }
+        if self.peers.all_peers_support(F).await {
+            return Ok(());
+        }
+        Err(job_priority_unavailable())
+    }
+
     pub(crate) async fn update_job_core(
         &self,
         job_key: Key,
-        retries: Option<i32>,
-        timeout: Option<i64>,
+        changes: JobChanges,
         operation_reference: Option<i64>,
         lease_token: Option<String>,
     ) -> Result<(), (u16, String)> {
+        let JobChanges {
+            retries,
+            timeout,
+            priority,
+        } = changes;
         if let Some(node) = self.route_by_leader(job_key) {
             let link = self.peer_link(node).await?;
+            // #4663: an older owner would acknowledge the update and drop the
+            // priority.
+            if priority.is_some()
+                && !link.supports(nano_falcon_protocol::cluster_join::FEATURE_JOB_PRIORITY)
+            {
+                return Err(job_priority_unavailable());
+            }
             let response = link
                 .update_job(
                     job_key.to_string(),
                     retries,
                     timeout,
+                    priority,
                     operation_reference,
                     lease_token,
                 )
@@ -1409,10 +1574,14 @@ impl ServerImpl {
                 Err((response.status, peer_detail(&response)))
             };
         }
+        if priority.is_some() {
+            self.job_priority_update_ready(job_key).await?;
+        }
         let command = Command::UpdateJob {
             job_key,
             retries,
             timeout,
+            priority,
             lease_token,
         };
         let commit = if !self.raft_replicated() {
@@ -1437,6 +1606,204 @@ impl ServerImpl {
         commit.wait().await;
         self.signal_jobs_available();
         Ok(())
+    }
+
+    /// Gives up `activation` of `job_key`, which its worker never got (#4902):
+    /// ends the job's lock on the partition's CURRENT leader, so the next expiry
+    /// tick offers it again. `Ok(false)` when that activation no longer holds
+    /// the job; a later activation is never touched, whether or not either of
+    /// them has a lease token. `deadline` is the end of its lock as the gateway
+    /// knows it.
+    pub(crate) async fn release_job_activation(
+        &self,
+        job_key: Key,
+        activation: ActivationIdentity,
+        deadline: u64,
+    ) -> Result<bool, (u16, String)> {
+        use nano_falcon_protocol::cluster_join::FEATURE_JOB_ACTIVATION_RELEASE;
+        let Some(node) = self.route_by_leader(job_key) else {
+            return self
+                .release_job_activation_local(job_key, activation, deadline)
+                .await;
+        };
+        let link = self.peer_link(node).await?;
+        if !link.supports(FEATURE_JOB_ACTIVATION_RELEASE) {
+            return Err((
+                503,
+                "The partition's leader does not support the release yet.".into(),
+            ));
+        }
+        let response = link
+            .release_job_activation(job_key.to_string(), activation, deadline)
+            .await
+            .map_err(|error| (error.http_status(), error.to_string()))?;
+        match response.status {
+            409 => Ok(false),
+            status if is_ok_status(status) => Ok(true),
+            status => Err((status, peer_detail(&response))),
+        }
+    }
+
+    /// [`Self::release_job_activation`] on this node, which must lead the
+    /// partition.
+    ///
+    /// A soft lock is ended in memory only: no other replica has it, so a
+    /// replicated change would be refused by them and diverge the group. A
+    /// durable lock is ended through the log. The activation guard is held from
+    /// the comparison to the apply, so this node cannot activate the job in
+    /// between; the proposal is refused outside the leadership term of the
+    /// comparison, so no other leader can have done so either.
+    pub(crate) async fn release_job_activation_local(
+        &self,
+        job_key: Key,
+        activation: ActivationIdentity,
+        deadline: u64,
+    ) -> Result<bool, (u16, String)> {
+        let end_lock = Command::UpdateJob {
+            job_key,
+            retries: None,
+            timeout: Some(0),
+            priority: None,
+            lease_token: activation.lease_token.clone(),
+        };
+        let p = nanobpmn_engine_core::partition_of(job_key);
+        let not_led = || (503, format!("This node does not lead partition {p}."));
+        let handle = self.engine_handle_for(p).ok_or_else(not_led)?;
+        if !self.raft_replicated() {
+            let (released, commit) = handle
+                .with(move |journal| {
+                    Self::end_activation_direct(journal, job_key, &activation, end_lock)
+                })
+                .await
+                .map_err(|e| (500, e.to_string()))?;
+            commit.wait().await;
+            return Ok(released);
+        }
+
+        let part = self.raft.get(p).ok_or_else(not_led)?;
+        let _guard = self
+            .activation_guards
+            .get(p as usize)
+            .ok_or_else(not_led)?
+            .lock()
+            .await;
+        let node_id = self.engine.topology().node_id as u64;
+        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+            return Err(not_led());
+        }
+        match self
+            .end_soft_hold(&handle, p, job_key, &activation, deadline)
+            .await
+        {
+            ActivationHold::Soft => return Ok(true),
+            ActivationHold::Gone | ActivationHold::Durable => {}
+        }
+        // A new leader may not have applied its predecessor's last entries. One of
+        // them may be this very activation, or a later one: only the state after
+        // them decides.
+        // The read index is never older than this leadership's first entry, so its
+        // term is the one this node leads in.
+        let term =
+            tokio::time::timeout(crate::falcon::job_ack_timeout(), part.ensure_linearizable())
+                .await
+                .map_err(|_| (503, "The partition's log did not catch up in time.".into()))?
+                .map_err(|e| (503, e))?
+                .map(|read_index| read_index.leader_id.term)
+                .ok_or_else(not_led)?;
+        match self
+            .end_soft_hold(&handle, p, job_key, &activation, deadline)
+            .await
+        {
+            ActivationHold::Gone => return Ok(false),
+            ActivationHold::Soft => return Ok(true),
+            ActivationHold::Durable => {}
+        }
+        #[cfg(test)]
+        JobPark::pause(&BEFORE_LOCK_END).await;
+        // Awaited to its end under the guard, like `activate_on_raft`.
+        let applied = part
+            .propose_result_in_term(end_lock, now_millis(), term)
+            .await
+            .map_err(|e| (503, e.to_string()))?;
+        match applied.error {
+            // The lock ended between the comparison and the apply.
+            Some(_) => Ok(false),
+            None => Ok(true),
+        }
+    }
+
+    /// How `activation` holds `job_key` now; a soft lock is ended in the same
+    /// engine turn. A lease this leader has only in its predecessor's digest is
+    /// soft too. The release is remembered in the same turn, whatever the hold: no
+    /// digest, not even one still on its way here, brings the lease back.
+    async fn end_soft_hold(
+        &self,
+        handle: &DeepthiHandle,
+        p: u64,
+        job_key: Key,
+        activation: &ActivationIdentity,
+        deadline: u64,
+    ) -> ActivationHold {
+        let activation = activation.clone();
+        let uses_digests = self.lease_digest;
+        let digests = self.lease_digests.clone();
+        let released = self.released_leases.clone();
+        handle
+            .with(move |journal| {
+                let hold = journal.engine().activation_hold(job_key, &activation);
+                let in_digest = uses_digests && {
+                    // An `UpdateJob` may have moved either deadline since the offer.
+                    let held_until = (hold != ActivationHold::Gone)
+                        .then(|| journal.state().jobs.get(&job_key)?.deadline)
+                        .flatten();
+                    let digest_until = digests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&p)
+                        .and_then(|digest| digest.lease_until(job_key, &activation));
+                    let until = deadline
+                        .max(held_until.unwrap_or(0))
+                        .max(digest_until.unwrap_or(0));
+                    let newly_released = released
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(p)
+                        .or_default()
+                        .add(job_key, &activation, until);
+                    newly_released && digest_until.is_some()
+                };
+                match hold {
+                    ActivationHold::Soft => {
+                        journal.end_soft_activation(job_key, &activation, now_millis());
+                        ActivationHold::Soft
+                    }
+                    ActivationHold::Gone if in_digest => ActivationHold::Soft,
+                    hold => hold,
+                }
+            })
+            .await
+    }
+
+    /// Compares and ends an activation's lock in ONE engine turn, so no later
+    /// activation can come in between (#4902). Non-Raft only: under Raft a durable
+    /// lock is ended by a proposal (see `release_job_activation_local`).
+    fn end_activation_direct(
+        journal: &mut Journal,
+        job_key: Key,
+        activation: &ActivationIdentity,
+        end_lock: Command,
+    ) -> Result<(bool, Commit), EngineError> {
+        let now = now_millis();
+        match journal.engine().activation_hold(job_key, activation) {
+            ActivationHold::Gone => Ok((false, Commit::ready())),
+            ActivationHold::Soft => Ok((
+                journal.end_soft_activation(job_key, activation, now),
+                Commit::ready(),
+            )),
+            ActivationHold::Durable => journal
+                .apply_command_at(end_lock, now)
+                .map(|(_, commit)| (true, commit)),
+        }
     }
 
     pub(crate) async fn activate_jobs_impl(
@@ -1520,17 +1887,17 @@ impl ServerImpl {
             })
             .flatten();
 
-        // Remote nodes to draw the shortfall from once local partitions are
-        // drained (REST job aggregation, the analog of the stream dispatcher's
-        // peer pull). Empty on a single-node cluster ⇒ the whole peer path is
-        // skipped and this method is byte-identical to the pre-cluster long poll.
-        let peers = self.peer_nodes();
         let with_lease = matches!(
             body.with_lease.as_ref(),
             Some(types::Nullable::Present(true))
         );
 
         loop {
+            // Remote nodes to draw the shortfall from once local partitions are
+            // drained (REST job aggregation, the analog of the stream dispatcher's
+            // peer pull). Empty on a single-node cluster ⇒ the whole peer path is
+            // skipped. Read on every pass: a long poll may outlive a leader (#4716).
+            let peers = self.job_peers();
             let mut jobs = self
                 .try_activate(
                     &job_type,
@@ -1576,7 +1943,7 @@ impl ServerImpl {
                 // drained-and-gone one-shot client doesn't keep counting as a live
                 // worker until timeout + grace (masking starvation).
                 return Ok(Resp::Status200_TheListOfActivatedJobs(
-                    models::JobActivationResult::new(jobs),
+                    models::JobActivationResult::new(jobs.into_iter().map(|j| j.job).collect()),
                 ));
             }
 
@@ -1598,10 +1965,13 @@ impl ServerImpl {
                     // Wait for a wake-up or the remaining window, then retry. The
                     // `jobs_available` notify only fires for LOCAL job arrivals, so
                     // when peers exist we cap the wait to a short poll interval to
-                    // re-pull from them within bounded latency. Single-node keeps
-                    // the original unbounded wait (no peers, nothing to re-poll).
+                    // re-pull from them within bounded latency. The cap depends on
+                    // the topology, not on the peers of this pass: a node that
+                    // leads everything now has none, and may lose the leadership
+                    // while it waits (#4716). Single-node keeps the original
+                    // unbounded wait (nothing to re-poll).
                     let remaining = deadline - now;
-                    let wait = if peers.is_empty() {
+                    let wait = if self.engine.topology().is_single_node() {
                         remaining
                     } else {
                         remaining.min(Duration::from_millis(PEER_ACTIVATION_POLL_MS))
@@ -1620,10 +1990,9 @@ impl ServerImpl {
     /// one's definition identity — while the 50 KB variable encoding runs here,
     /// off the engine thread, in parallel across cores.
     ///
-    /// With multiple partitions the request fans out across them in turn,
-    /// accumulating up to `max_jobs` total (jobs of a type can live on any
-    /// partition). A single partition takes exactly one pass — identical to the
-    /// pre-partitioning path.
+    /// With multiple partitions the request fans out across them, accumulating
+    /// up to `max_jobs` total: it returns fewer only when no partition has more
+    /// (see [`activate_across`]). A single partition takes exactly one pass.
     pub(crate) async fn try_activate(
         &self,
         job_type: &str,
@@ -1632,7 +2001,7 @@ impl ServerImpl {
         timeout: u64,
         fetch_variable: Option<&[String]>,
         with_lease: bool,
-    ) -> Vec<models::ActivatedJobResult> {
+    ) -> Vec<GrantedJob> {
         // Drain demand for the drain-stall guard (#2839): any activation attempt
         // with capacity, even one that returns no job, means a consumer is
         // present. A zero-capacity poll can drain nothing, so it is not demand.
@@ -1642,109 +2011,53 @@ impl ServerImpl {
             self.drain_guard.note_activation_demand();
             self.drain_guard.begin_drain_work()
         });
-        let handles = self.engine.all();
-        let n = handles.len();
-        // Raft path: activation is a state mutation (it locks jobs), so when this
-        // node hosts Raft groups it MUST replicate through the leader's log — else
-        // the lock never reaches followers and a later replicated `CompleteJob`
-        // hits `JobNotActivated` on them, diverging the replica. We fan out the
-        // per-partition shares to `activate_on_raft`, which proposes `ActivateJobs`
-        // on partitions this node leads and skips the rest (their leader activates).
-        if self.raft_replicated() {
+        // Jobs of a type can live on any partition, so the demand is spread over
+        // all of them concurrently, in exact shares (a job leased here but not
+        // returned to the worker stays locked until its lease expires), and
+        // re-asked until it is met or every partition has run dry (#4585): with
+        // less demand than partitions, one fan-out would leave some unasked.
+        let activated = if self.raft_replicated() {
+            // Raft path: activation is a state mutation (it locks jobs), so when
+            // this node hosts Raft groups it MUST replicate through the leader's
+            // log — else the lock never reaches followers and a later replicated
+            // `CompleteJob` hits `JobNotActivated` on them, diverging the replica.
+            // `activate_on_raft` proposes `ActivateJobs` on the partitions this
+            // node leads; the rest are activated by their own leader.
             let led = self.led_partitions();
-            let ln = led.len();
-            if ln == 0 {
-                return Vec::new();
-            }
-            let start = self.engine.activate_start() % ln;
-            let base = max_jobs / ln;
-            let rem = max_jobs % ln;
-            let mut futures = Vec::with_capacity(ln);
-            for off in 0..ln {
-                let want = base + usize::from(off < rem);
-                if want == 0 {
-                    continue;
-                }
-                let p = led[(start + off) % ln];
-                futures.push(self.activate_on_raft(
-                    p,
+            let start = self.engine.activate_start(led.len());
+            activate_across(led.len(), start, max_jobs, |i, share| {
+                self.activate_on_raft(
+                    led[i],
                     job_type,
                     worker,
-                    want,
+                    share,
                     timeout,
                     fetch_variable,
                     with_lease,
-                ));
-            }
-            let activated: Vec<ActivatedJobWithIdentity> = futures_util::future::join_all(futures)
-                .await
-                .into_iter()
-                .flatten()
-                .collect();
-            let activated = self.resolve_activated_secrets(activated).await;
-            return activated
-                .into_iter()
-                .map(|activated| activated_job_result(activated, fetch_variable))
-                .collect();
-        }
-        let activated: Vec<ActivatedJobWithIdentity> = if n == 1 {
-            self.activate_on(
-                &handles[0],
-                job_type,
-                worker,
-                max_jobs,
-                timeout,
-                fetch_variable,
-                with_lease,
-            )
+                )
+            })
             .await
         } else {
-            // Fan out across partitions CONCURRENTLY so every partition's engine
-            // thread runs its activation pass in parallel, instead of one
-            // round-trip at a time (which serialized N engine threads behind the
-            // single dispatcher and added N× round-trip latency per activation —
-            // the chief reason partitioning did not lift dispatch throughput).
-            //
-            // Each partition is asked for an exact share of `max_jobs` (an even
-            // `base`, with the remainder handed to the first few in rotated
-            // order) so the shares sum to exactly `max_jobs` and NO partition
-            // ever leases more than its slice. Over-leasing would be worse than
-            // under-delivering: a job leased here but not returned to the worker
-            // is locked and cannot be redelivered until its lease expires.
-            // CreateInstance round-robins across partitions, so the pool is
-            // balanced and the even split rarely under-delivers; when it does,
-            // continuous dispatch tops it up on the next pass.
-            let start = self.engine.activate_start();
-            let base = max_jobs / n;
-            let rem = max_jobs % n;
-            let mut futures = Vec::with_capacity(n);
-            for off in 0..n {
-                let want = base + usize::from(off < rem);
-                if want == 0 {
-                    continue;
-                }
-                let handle = &handles[(start + off) % n];
-                futures.push(self.activate_on(
-                    handle,
+            let handles = self.engine.all();
+            let start = self.engine.activate_start(handles.len());
+            activate_across(handles.len(), start, max_jobs, |i, share| {
+                self.activate_on(
+                    &handles[i],
                     job_type,
                     worker,
-                    want,
+                    share,
                     timeout,
                     fetch_variable,
                     with_lease,
-                ));
-            }
-            futures_util::future::join_all(futures)
-                .await
-                .into_iter()
-                .flatten()
-                .collect()
+                )
+            })
+            .await
         };
 
         self.resolve_activated_secrets(activated)
             .await
             .into_iter()
-            .map(|activated| activated_job_result(activated, fetch_variable))
+            .map(|activated| GrantedJob::project(activated, fetch_variable))
             .collect()
     }
 
@@ -1941,29 +2254,44 @@ impl ServerImpl {
             Ok(r) if r.error.is_none() => r,
             _ => return Vec::new(),
         };
-        let job_keys: Vec<Key> = response
-            .events
-            .iter()
-            .filter_map(|e| match e {
-                Event::JobActivated { job_key, .. } => Some(*job_key),
-                _ => None,
-            })
-            .collect();
-        if job_keys.is_empty() {
+        let granted = granted_activations(&response.events);
+        if granted.is_empty() {
             return Vec::new();
         }
-        let activated: Vec<ActivatedJobWithIdentity> = handle
-            .with(move |journal| {
-                let jobs = job_keys
-                    .into_iter()
-                    .filter_map(|key| journal.resident_activated_job(key))
-                    .collect();
-                activated_jobs_with_identity(journal, jobs)
-            })
-            .await;
+        #[cfg(test)]
+        JobPark::pause(&BEFORE_PROJECTION).await;
+        let activated = Self::project_activated(&handle, granted).await;
         #[cfg(feature = "console")]
         self.record_trace_activations(&activated, worker);
         activated
+    }
+
+    /// Reads the jobs of a committed activation for their worker. A later engine
+    /// turn than the activation itself: their deadlines may have been moved since.
+    /// Another leader may even have given a job to its next worker, so a job that
+    /// this activation no longer holds is left out: read by its key alone, it
+    /// would carry the next worker's identity, and giving up the failed push would
+    /// end that worker's lock (#4902).
+    pub(crate) async fn project_activated(
+        handle: &DeepthiHandle,
+        granted: Vec<(Key, ActivationIdentity)>,
+    ) -> Vec<ActivatedJobWithIdentity> {
+        handle
+            .with(move |journal| {
+                let jobs = granted
+                    .into_iter()
+                    .filter_map(|(key, activation)| {
+                        match journal.engine().activation_hold(key, &activation) {
+                            ActivationHold::Gone => None,
+                            ActivationHold::Soft | ActivationHold::Durable => {
+                                journal.resident_activated_job(key)
+                            }
+                        }
+                    })
+                    .collect();
+                activated_jobs_with_identity(journal, jobs)
+            })
+            .await
     }
 
     /// Feeds a batch of just-activated jobs into the console trace projection.
@@ -1987,5 +2315,98 @@ impl ServerImpl {
             .collect();
         self.trace_store
             .record_activations(&acts, worker, now_millis());
+    }
+}
+
+/// The job type an equality type filter (a plain value or `$eq`) pins, pushed
+/// down into the statistics aggregate (#3949). `None` for any other shape:
+/// those are decided by the matcher over the grouped types.
+fn job_type_equality(filter: &Option<models::StringFilterProperty>) -> Option<String> {
+    match filter {
+        Some(models::StringFilterProperty::String(v)) => Some(v.clone()),
+        Some(models::StringFilterProperty::AdvancedStringFilter(a)) => a.dollar_eq.clone(),
+        None => None,
+    }
+}
+
+/// The activations a committed `ActivateJobs` granted, as its own events name
+/// them.
+fn granted_activations(events: &[Event]) -> Vec<(Key, ActivationIdentity)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::JobActivated {
+                job_key,
+                worker,
+                activated_at: Some(activated_at),
+                lease_token,
+                ..
+            } => Some((
+                *job_key,
+                ActivationIdentity {
+                    worker: worker.clone(),
+                    activated_at: *activated_at,
+                    lease_token: lease_token.clone(),
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Parks a job's activation or release at a point where another leader can take
+/// the job (#4902).
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct JobPark {
+    pub(crate) reached: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) resume: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+impl JobPark {
+    async fn pause(at: &'static tokio::task::LocalKey<Self>) {
+        if let Ok(park) = at.try_with(Clone::clone) {
+            park.reached.notify_one();
+            park.resume.notified().await;
+        }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Between a release's last comparison and its proposal.
+    pub(crate) static BEFORE_LOCK_END: JobPark;
+    /// Between a committed activation and the read of its jobs.
+    pub(crate) static BEFORE_PROJECTION: JobPark;
+}
+
+#[cfg(test)]
+mod job_type_equality_tests {
+    use super::*;
+
+    #[test]
+    fn pushes_down_only_equality_filters() {
+        assert_eq!(job_type_equality(&None), None);
+        assert_eq!(
+            job_type_equality(&Some(models::StringFilterProperty::String("a".into()))),
+            Some("a".to_string())
+        );
+        let adv: models::AdvancedStringFilter =
+            serde_json::from_value(serde_json::json!({"$eq": "b", "$neq": "c"})).unwrap();
+        assert_eq!(
+            job_type_equality(&Some(models::StringFilterProperty::AdvancedStringFilter(
+                adv
+            ))),
+            Some("b".to_string())
+        );
+        let like: models::AdvancedStringFilter =
+            serde_json::from_value(serde_json::json!({"$like": "b*"})).unwrap();
+        assert_eq!(
+            job_type_equality(&Some(models::StringFilterProperty::AdvancedStringFilter(
+                like
+            ))),
+            None
+        );
     }
 }

@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-use nanobpmn_engine_core::{Event, Key};
+use nanobpmn_engine_core::{Event, Key, State};
 
 use crate::readstore::{ExportOutcome, ProjectionSink, ReadStore};
 
@@ -208,6 +208,36 @@ pub struct InflightIndex {
     /// tail completes but the post-tail gauge seed already excludes, so the
     /// reconcile sweep must not see them as candidates.
     booting: std::sync::atomic::AtomicBool,
+    /// The engine's recovered live set, when seeded through [`BootSeed`]
+    /// (#2775). The boot tail can recreate keys a snapshot adopted before the
+    /// crash already dropped (no terminal ever follows); the gauge is seeded
+    /// with the live count and never counted them, so
+    /// [`finish_boot`](Self::finish_boot) moves every Active key outside this
+    /// set to `retired` WITHOUT a gauge decrement, leaving the index equal to
+    /// the gauge seed.
+    boot_live: Mutex<Option<BTreeSet<Key>>>,
+}
+
+/// Boot state for a remote sink's in-flight index (#2634, #2775): the Active
+/// set at the ack watermark plus the engine's recovered live set, derived from
+/// one `(live, tail)` pair so the two can never disagree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootSeed {
+    /// Active at the ack watermark (see [`active_at_watermark`]).
+    pub active: BTreeSet<Key>,
+    /// The engine's live set after full replay (the gauge seed).
+    pub live: BTreeSet<Key>,
+}
+
+impl BootSeed {
+    /// Derives the boot seed from the engine's recovered `live` set and the
+    /// unacknowledged `tail` about to be redelivered.
+    pub fn new(live: BTreeSet<Key>, tail: &[Event]) -> Self {
+        Self {
+            active: active_at_watermark(&live, tail),
+            live,
+        }
+    }
 }
 
 impl InflightIndex {
@@ -231,7 +261,7 @@ impl InflightIndex {
                     }
                 }
                 Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } => {
+                | Event::ProcessInstanceTerminated { instance_key, .. } => {
                     if active.remove(instance_key) {
                         inflight_delta -= 1;
                         terminal_keys.push(*instance_key);
@@ -255,6 +285,38 @@ impl InflightIndex {
         }
     }
 
+    /// Aligns the index with an engine `state` adopted from a leader's Raft
+    /// snapshot at runtime (#4499), returning the net in-flight delta. The
+    /// adopted instances' creates are never exported here, so without this
+    /// they would stay uncounted for good.
+    ///
+    /// Must run in exporter order, after every event journaled before the
+    /// adoption. Each instance `state` holds live becomes Active (`+1` unless
+    /// already tracked); each one it holds terminal stops being Active (`-1`
+    /// if tracked) and is kept as retired, so a terminal that still arrives is
+    /// reported without a second decrement. A tracked key `state` does not
+    /// hold is left to the reconcile sweep, as the local projection does.
+    /// Idempotent: a repeated adoption of the same state returns zero.
+    pub fn adopt(&self, state: &State) -> i64 {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inflight_delta: i64 = 0;
+        for inst in state.instances.values() {
+            if crate::journal::live_instance_state(inst.state) {
+                if active.insert(inst.key) {
+                    retired.remove(&inst.key);
+                    inflight_delta += 1;
+                    self.unpublished
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+            } else if active.remove(&inst.key) {
+                retired.insert(inst.key);
+                inflight_delta -= 1;
+            }
+        }
+        inflight_delta
+    }
+
     /// An index whose Active set starts at `seed` (#2634): boot recovery seeds
     /// it with the instances that were Active as of the acknowledged prefix
     /// (see [`active_at_watermark`]) so the redelivered tail's terminals are
@@ -266,11 +328,39 @@ impl InflightIndex {
             retired: Mutex::new(BTreeSet::new()),
             booting: std::sync::atomic::AtomicBool::new(true),
             unpublished: std::sync::atomic::AtomicBool::new(false),
+            boot_live: Mutex::new(None),
         }
     }
 
+    /// An index seeded from a [`BootSeed`] (#2775): as [`seeded`](Self::seeded),
+    /// and [`finish_boot`](Self::finish_boot) then trims the Active set to the
+    /// recovered live set, so keys the boot tail recreated for instances the
+    /// engine already dropped are never decremented from the gauge.
+    pub fn seeded_for_boot(seed: BootSeed) -> Self {
+        let index = Self::seeded(seed.active);
+        *index.boot_live.lock().unwrap_or_else(|e| e.into_inner()) = Some(seed.live);
+        index
+    }
+
     /// Marks the boot tail as fully redelivered, enabling the reconcile sweep.
+    /// With a [`BootSeed`], every Active key absent from the recovered live
+    /// set is moved to `retired` (no gauge change: the gauge seed never
+    /// counted it; a terminal that still arrives is reported with zero delta).
     pub fn finish_boot(&self) {
+        if let Some(live) = self
+            .boot_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            let gone: Vec<Key> = active.difference(&live).copied().collect();
+            for key in gone {
+                active.remove(&key);
+                retired.insert(key);
+            }
+        }
         self.booting
             .store(false, std::sync::atomic::Ordering::Release);
     }
@@ -389,6 +479,25 @@ struct AckState {
     early: std::collections::BTreeMap<u64, (u64, usize)>,
     /// Events acknowledged contiguously but not yet committed (a commit failed).
     uncommitted: usize,
+    /// Callbacks to run once every batch below their sequence number is
+    /// committed, in issue order: at most [`WAITING_CAP`].
+    waiting: std::collections::VecDeque<(u64, Box<dyn FnOnce() + Send>)>,
+}
+
+/// Most callbacks waiting behind an unacknowledged batch. Past it the newest
+/// replaces the one before it, which it covers; the older ones stay, so a batch
+/// stream that never drains still runs some.
+const WAITING_CAP: usize = 64;
+
+impl AckState {
+    /// Takes the callbacks whose batches are all committed.
+    fn take_due(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
+        if self.uncommitted > 0 {
+            return Vec::new();
+        }
+        let due = self.waiting.partition_point(|(seq, _)| *seq <= self.floor);
+        self.waiting.drain(..due).map(|(_, then)| then).collect()
+    }
 }
 
 impl AckTracker {
@@ -417,8 +526,34 @@ impl AckTracker {
         st.next.saturating_sub(st.floor)
     }
 
+    /// Runs `then` once every batch issued so far is acknowledged and
+    /// committed, on the thread that commits the last one. Behind a stalled
+    /// batch, a later callback may replace `then` (see
+    /// [`ProjectionSink::once_acknowledged`]).
+    fn once_committed(&self, then: Box<dyn FnOnce() + Send>) {
+        let due = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let next = st.next;
+            if st.waiting.len() >= WAITING_CAP {
+                st.waiting.pop_back();
+            }
+            st.waiting.push_back((next, then));
+            st.take_due()
+        };
+        due.into_iter().for_each(|then| then());
+    }
+
     fn acknowledge(&self, seq: u64, events: usize) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let due = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.commit_acknowledged(&mut st, seq, events);
+            st.take_due()
+        };
+        // Outside the lock: a callback may use the tracker.
+        due.into_iter().for_each(|then| then());
+    }
+
+    fn commit_acknowledged(&self, st: &mut AckState, seq: u64, events: usize) {
         if seq >= st.floor {
             let mut start = seq;
             let mut end = seq.saturating_add(1);
@@ -771,7 +906,7 @@ pub fn active_at_watermark(live: &BTreeSet<Key>, tail: &[Event]) -> BTreeSet<Key
                 created_in_tail.insert(*instance_key);
             }
             Event::ProcessInstanceCompleted { instance_key }
-            | Event::ProcessInstanceTerminated { instance_key }
+            | Event::ProcessInstanceTerminated { instance_key, .. }
                 if !created_in_tail.contains(instance_key) =>
             {
                 seed.insert(*instance_key);
@@ -824,8 +959,8 @@ impl RemoteSink {
     /// Seeds the in-flight index with the instances Active at the ack
     /// watermark (#2634, see [`active_at_watermark`]). Boot only: call before
     /// the first export.
-    pub fn with_active_seed(mut self, seed: BTreeSet<Key>) -> Self {
-        self.index = Arc::new(InflightIndex::seeded(seed));
+    pub fn with_active_seed(mut self, seed: BootSeed) -> Self {
+        self.index = Arc::new(InflightIndex::seeded_for_boot(seed));
         self
     }
 
@@ -872,6 +1007,10 @@ impl ProjectionSink for RemoteSink {
         Some(self.watermark.exported_position() as u64)
     }
 
+    fn once_acknowledged(&self, then: Box<dyn FnOnce() + Send>) {
+        self.acks.once_committed(then);
+    }
+
     fn boot_redelivered(&self) {
         self.index.finish_boot();
     }
@@ -882,6 +1021,11 @@ impl ProjectionSink for RemoteSink {
 
     fn outcome_published(&self) {
         self.index.outcome_published();
+    }
+
+    fn reseed_from_adopted_state(&self, state: &State, _skipped: bool) -> anyhow::Result<i64> {
+        // Only the in-flight index: the local shard holds no projection.
+        Ok(self.index.adopt(state))
     }
 
     fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
@@ -908,7 +1052,7 @@ impl ProjectionSink for RemoteSink {
         Ok(outcome)
     }
 
-    // `prune_terminal` keeps the default no-op: the remote target owns retention
+    // `prune_terminal_step` keeps the default no-op: the remote target owns retention
     // of its own store; this node holds no projected history to prune.
 }
 
@@ -960,14 +1104,43 @@ impl ProjectionSink for TeeSink {
         Ok(outcome)
     }
 
-    fn prune_terminal(
+    fn pace_capture(&self, behind: bool) -> bool {
+        self.local.pace_capture(behind)
+    }
+
+    fn capture_when_idle(&self) -> bool {
+        self.local.capture_when_idle()
+    }
+
+    fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
+        self.local.last_export_stages()
+    }
+
+    fn wal_bytes(&self) -> Option<nanobpmn_read_model::WalBytes> {
+        self.local.wal_bytes()
+    }
+
+    fn acknowledged_watermark(&self) -> Option<u64> {
+        // The local sink owns the watermark; the mirror never moves it.
+        self.local.acknowledged_watermark()
+    }
+
+    fn once_acknowledged(&self, then: Box<dyn FnOnce() + Send>) {
+        self.local.once_acknowledged(then)
+    }
+
+    fn outcome_published(&self) {
+        self.local.outcome_published()
+    }
+
+    fn prune_terminal_step(
         &self,
         max_keep: usize,
-        max_delete: usize,
-    ) -> anyhow::Result<nanobpmn_read_model::EvictionSummary> {
+        sweep: &mut nanobpmn_read_model::RetentionSweep,
+    ) -> anyhow::Result<Option<nanobpmn_read_model::EvictionSummary>> {
         // Retention applies to the local authoritative store; the remote target
         // manages its own history.
-        self.local.prune_terminal(max_keep, max_delete)
+        self.local.prune_terminal_step(max_keep, sweep)
     }
 
     fn disable_correlation_gc(&self) -> anyhow::Result<()> {
@@ -977,8 +1150,9 @@ impl ProjectionSink for TeeSink {
     fn reseed_from_adopted_state(
         &self,
         state: &nanobpmn_engine_core::State,
+        skipped: bool,
     ) -> anyhow::Result<i64> {
-        self.local.reseed_from_adopted_state(state)
+        self.local.reseed_from_adopted_state(state, skipped)
     }
 
     fn exporting_state(
@@ -1009,6 +1183,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nanobpmn_engine_core::Event;
+    use nanobpmn_engine_core::ProcessInstanceState;
 
     use super::*;
 
@@ -1072,7 +1247,10 @@ mod tests {
     }
 
     fn terminated(key: Key) -> Event {
-        Event::ProcessInstanceTerminated { instance_key: key }
+        Event::ProcessInstanceTerminated {
+            instance_key: key,
+            terminated_at: 0,
+        }
     }
 
     /// The engine's authoritative live set after replaying `journal`.
@@ -1084,7 +1262,7 @@ mod tests {
                     live.insert(*instance_key);
                 }
                 Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } => {
+                | Event::ProcessInstanceTerminated { instance_key, .. } => {
                     live.remove(instance_key);
                 }
                 _ => {}
@@ -1107,8 +1285,8 @@ mod tests {
     ) -> (RemoteSink, usize, ExportOutcome) {
         let live = engine_live(journal);
         let tail = &journal[store.exported_position() - base..];
-        let seed = active_at_watermark(&live, tail);
-        let gauge_base = seed.len();
+        let seed = BootSeed::new(live.clone(), tail);
+        let gauge_base = seed.active.len();
         let sink = RemoteSink::new(0, store.clone(), transport).with_active_seed(seed);
         let mut total = ExportOutcome {
             terminal_keys: Vec::new(),
@@ -1369,8 +1547,12 @@ mod tests {
     #[test]
     fn remote_sink_boot_redelivered_enables_reconcile() {
         let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
-        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()))
-            .with_active_seed([1].into_iter().collect());
+        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default())).with_active_seed(
+            BootSeed {
+                active: [1].into_iter().collect(),
+                live: [1].into_iter().collect(),
+            },
+        );
         assert!(sink.index_handle().candidates().is_empty());
         sink.boot_redelivered();
         assert_eq!(sink.index_handle().candidates(), vec![1]);
@@ -1707,6 +1889,58 @@ mod tests {
         assert_eq!(tracker.outstanding(), 2);
     }
 
+    /// #5018 review: with one batch stuck and later ones delivered, a callback
+    /// per batch does not pile up. The oldest and the newest still run.
+    #[test]
+    fn callbacks_behind_a_stalled_batch_are_bounded() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let tracker = AckTracker::new(|_| Ok(()));
+        let stalled = tracker.issue(1);
+        for n in 0..10_000 {
+            let ran = ran.clone();
+            tracker.issue(1).ack();
+            tracker.once_committed(Box::new(move || ran.lock().unwrap().push(n)));
+        }
+        assert_eq!(tracker.state.lock().unwrap().waiting.len(), WAITING_CAP);
+        assert!(ran.lock().unwrap().is_empty());
+        stalled.ack();
+        let ran = ran.lock().unwrap();
+        assert_eq!((ran.first(), ran.last()), (Some(&0), Some(&9_999)));
+        assert_eq!(ran.len(), WAITING_CAP);
+    }
+
+    /// #5018 review: what waits for durable delivery runs once every batch
+    /// issued before it is acknowledged and committed, and not earlier.
+    #[test]
+    fn callbacks_wait_for_every_earlier_batch() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let fail = Arc::new(AtomicBool::new(false));
+        let f = fail.clone();
+        let tracker = AckTracker::new(move |_| {
+            anyhow::ensure!(!f.load(SeqCst), "injected");
+            Ok(())
+        });
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let wait = |name: &'static str| {
+            let ran = ran.clone();
+            tracker.once_committed(Box::new(move || ran.lock().unwrap().push(name)));
+        };
+        wait("idle");
+        assert_eq!(*ran.lock().unwrap(), ["idle"]);
+        let (first, second) = (tracker.issue(1), tracker.issue(1));
+        wait("both");
+        let third = tracker.issue(1);
+        wait("all");
+        second.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle"]);
+        fail.store(true, SeqCst);
+        first.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle"], "not committed");
+        fail.store(false, SeqCst);
+        third.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle", "both", "all"]);
+    }
+
     #[test]
     fn failed_commit_is_retried_on_the_next_ack() {
         let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1778,6 +2012,57 @@ mod tests {
         assert_ne!(name.as_deref(), Some("nanobpmn-exporter-http"));
     }
 
+    /// #4534: exporting through a sink over a local store only queues the
+    /// archive capture. The pacing step leaves a lone one queued while the
+    /// exporter is busy, and the idle step archives it, also through a tee.
+    #[test]
+    fn local_sinks_archive_when_paced_not_with_each_export() {
+        for teed in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "nano-4534-paced-sink-{}-{teed}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = Arc::new(ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap());
+            let archive = store.terminal_archive().unwrap().to_path_buf();
+            let archived = || {
+                rusqlite::Connection::open(&archive)
+                    .unwrap()
+                    .query_row("SELECT COUNT(*) FROM process_instances", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .unwrap_or(0)
+            };
+            let local = store.clone() as Arc<dyn ProjectionSink>;
+            let sink: Arc<dyn ProjectionSink> = if teed {
+                Arc::new(TeeSink::new(0, local, Arc::new(NullTransport::default())))
+            } else {
+                local
+            };
+            let evs = [created(5), completed(5)];
+            sink.export_at(None, &evs.iter().collect::<Vec<_>>())
+                .expect("export");
+            assert!(!sink.pace_capture(false));
+            assert_eq!(archived(), 0, "teed={teed}: archived with the export");
+            while sink.capture_when_idle() {}
+            assert_eq!(archived(), 1, "teed={teed}: not archived when idle");
+            // A full hold is worth its cost: the pacing step runs it.
+            let evs: Vec<Event> = (100..200)
+                .flat_map(|k| [created(k), completed(k)])
+                .collect();
+            sink.export_at(None, &evs.iter().collect::<Vec<_>>())
+                .expect("export");
+            assert!(!sink.pace_capture(true), "teed={teed}: ran while behind");
+            assert_eq!(archived(), 1);
+            assert!(sink.pace_capture(false), "teed={teed}: no hold ran");
+            assert!(archived() > 1);
+            drop(sink);
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn tee_returns_local_outcome_and_mirrors() {
         let local = Arc::new(ReadStore::open(None).unwrap());
@@ -1795,6 +2080,55 @@ mod tests {
         assert_eq!(local.exported_position(), 1);
         // Batch mirrored to the transport exactly once.
         assert_eq!(transport.dropped(), 1);
+    }
+
+    /// #4619 review: a tee projects into the same local store as the default
+    /// sink, so it reports that store's export stages and WAL sizes.
+    #[test]
+    fn tee_reports_the_local_stages_and_wal() {
+        let dir = std::env::temp_dir().join(format!("nano-4619-tee-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = Arc::new(ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap());
+        let tee = TeeSink::new(
+            0,
+            local.clone() as Arc<dyn ProjectionSink>,
+            Arc::new(NullTransport::default()),
+        );
+        let evs = [created(5), created(6)];
+        tee.export_at(None, &evs.iter().collect::<Vec<_>>())
+            .expect("tee export");
+        assert_eq!(tee.last_export_stages().map(|s| s.events), Some(2));
+        assert!(tee.wal_bytes().is_some_and(|w| w.read_model > 0));
+        drop(tee);
+        drop(local);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4619 review, the defect class: a defaulted [`ProjectionSink`] method
+    /// the tee does not define silently answers for the local store. So the
+    /// tee must define every method of the trait.
+    #[test]
+    fn tee_defines_every_projection_sink_method() {
+        // The names of the methods directly inside the block opened by `head`.
+        fn methods<'a>(source: &'a str, head: &str) -> Vec<&'a str> {
+            let (_, body) = source.split_once(head).expect("the block exists");
+            let (body, _) = body.split_once("\n}\n").expect("the block ends");
+            body.lines()
+                .filter_map(|l| l.strip_prefix("    fn ")?.split('(').next())
+                .collect()
+        }
+        let declared = methods(
+            include_str!("readstore.rs"),
+            "\npub trait ProjectionSink: Send + Sync {",
+        );
+        let defined = methods(
+            include_str!("remote_sink.rs"),
+            "\nimpl ProjectionSink for TeeSink {",
+        );
+        assert!(declared.contains(&"export_at") && declared.contains(&"wal_bytes"));
+        let missing: Vec<_> = declared.iter().filter(|m| !defined.contains(m)).collect();
+        assert!(missing.is_empty(), "TeeSink does not forward {missing:?}");
     }
 
     /// #3611: the tee hands the batch's journal position to its local store,
@@ -2208,5 +2542,148 @@ mod tests {
         assert!(is_auth_rejection(reqwest::StatusCode::FORBIDDEN));
         assert!(!is_auth_rejection(reqwest::StatusCode::PAYLOAD_TOO_LARGE));
         assert!(!is_auth_rejection(reqwest::StatusCode::BAD_REQUEST));
+    }
+
+    /// #2775: the boot tail recreates a key a snapshot adopted before the
+    /// crash already dropped (no terminal follows). The gauge is seeded with
+    /// the live count and never counted it, so finishing boot must take it out
+    /// of the Active set without the sweep decrementing the gauge for it.
+    #[test]
+    fn boot_tail_recreating_a_dropped_key_is_not_decremented() {
+        let tail = vec![created(7), created(8)];
+        // Key 7 was dropped by an adopted snapshot: not live.
+        let live: BTreeSet<Key> = [8].into_iter().collect();
+        let index = InflightIndex::seeded_for_boot(BootSeed::new(live.clone(), &tail));
+        let refs: Vec<&Event> = tail.iter().collect();
+        index.apply(&refs);
+        index.outcome_published();
+        index.finish_boot();
+        assert_eq!(index.active_count(), live.len());
+        let candidates = index.candidates();
+        assert_eq!(
+            index.retire_absent(&candidates, &live, &live, true, &|_| true),
+            0,
+            "a dropped key replayed at boot was decremented from the gauge"
+        );
+        assert_eq!(index.active_count(), live.len());
+    }
+
+    /// A state holding `keys`, each in the given instance state.
+    fn adopted(keys: &[(Key, ProcessInstanceState)]) -> State {
+        let mut journal = crate::journal::Journal::in_memory();
+        let process = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("s")
+            .user_task("wait")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .build()
+            .expect("valid process");
+        let _ = journal
+            .apply_synced(nanobpmn_engine_core::Command::DeployProcess(process))
+            .unwrap();
+        let _ = journal
+            .apply_synced(nanobpmn_engine_core::Command::create_instance("p"))
+            .unwrap();
+        let mut state = journal.state().clone();
+        let template = state.instances.values().next().expect("instance").clone();
+        state.instances.clear();
+        for (key, instance_state) in keys {
+            let mut inst = template.clone();
+            inst.key = *key;
+            inst.state = *instance_state;
+            state.instances.insert(*key, inst);
+        }
+        state
+    }
+
+    fn sink_with(events: &[Event]) -> RemoteSink {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()));
+        sink.export_at(None, &events.iter().collect::<Vec<_>>())
+            .unwrap();
+        sink.outcome_published();
+        sink
+    }
+
+    /// #4499: a snapshot install adopts instances without exporting their
+    /// creates, so the index takes them from the adopted state: every live
+    /// state counts once, a repeated adoption counts nothing, and a later
+    /// terminal is a genuine transition.
+    #[test]
+    fn adopted_live_instances_are_tracked_once() {
+        use ProcessInstanceState::*;
+        let sink = sink_with(&[created(1)]);
+        let state = adopted(&[
+            (1, Active),
+            (2, Active),
+            (3, Suspended),
+            (4, Terminating),
+            (5, Completed),
+            (6, Terminated),
+        ]);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 3);
+        assert_eq!(sink.active_count(), 4);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 0);
+        // A create replicated again after the adoption is not counted twice.
+        let again = sink.export_at(None, &[&created(2)]).unwrap();
+        assert_eq!(again.inflight_delta, 0);
+        let done = sink.export_at(None, &[&completed(2)]).unwrap();
+        assert_eq!((done.inflight_delta, done.terminal_keys), (-1, vec![2]));
+    }
+
+    /// #4499: an instance the adopted state holds terminal is uncounted once
+    /// (its terminal event is never exported here), by the adoption or by the
+    /// sweep but not both. One it does not hold at all is left to the sweep.
+    #[test]
+    fn adopted_terminal_instances_are_uncounted_once() {
+        let sink = sink_with(&[created(1), created(2), created(3)]);
+        let index = sink.index_handle();
+        let before = index.candidates();
+        let state = adopted(&[
+            (1, ProcessInstanceState::Active),
+            (2, ProcessInstanceState::Completed),
+        ]);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), -1);
+        assert_eq!(sink.active_count(), 2, "key 3 is left to the sweep");
+        let live: BTreeSet<Key> = [1].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(&before, &live, &live, true, &|_| true),
+            1,
+            "only key 3: key 2 was uncounted by the adoption"
+        );
+        let late = sink.export_at(None, &[&completed(2)]).unwrap();
+        assert_eq!(late.inflight_delta, 0);
+    }
+
+    /// #4499: the sweep must not decrement an adopted key before the exporter
+    /// published its increment.
+    #[test]
+    fn adopted_keys_are_not_candidates_until_published() {
+        let sink = sink_with(&[]);
+        let index = sink.index_handle();
+        let state = adopted(&[(1, ProcessInstanceState::Active)]);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 1);
+        assert!(index.candidates().is_empty());
+        sink.outcome_published();
+        assert_eq!(index.candidates(), vec![1]);
+    }
+
+    /// #4499: an adopted live state overrides an earlier retirement, so the
+    /// key is counted again and its terminal decrements exactly once.
+    #[test]
+    fn adopted_live_key_leaves_the_retired_set() {
+        let sink = sink_with(&[created(1)]);
+        let index = sink.index_handle();
+        let none = BTreeSet::new();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &none, &none, false, &|_| true),
+            1
+        );
+        let state = adopted(&[(1, ProcessInstanceState::Active)]);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 1);
+        assert_eq!(index.retired_count(), 0);
+        let done = sink.export_at(None, &[&completed(1)]).unwrap();
+        assert_eq!((done.inflight_delta, done.terminal_keys), (-1, vec![1]));
     }
 }

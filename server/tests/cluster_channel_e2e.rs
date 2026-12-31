@@ -23,15 +23,17 @@ clippy.toml allow-unwrap-in-tests does not cover non-#[test] helper fns in tests
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+mod server_guard;
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::server_command;
+use server_guard::ServerGuard;
 
 const SECRET: &str = "e2e-cluster-secret";
 
@@ -59,37 +61,6 @@ impl ScratchDir {
 impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn reserve_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-/// A booted gateway child, killed (with its process group) and reaped on drop.
-struct Gateway {
-    child: Child,
-}
-
-impl Drop for Gateway {
-    fn drop(&mut self) {
-        // Never shell out to `/bin/kill -KILL -<pgid>`: procps-ng 4.0.4
-        // (Ubuntu 24.04) turns that into kill(-1, SIGKILL), which kills every
-        // process of the user, including the systemd user manager. Signal the
-        // group with the syscall instead.
-        #[cfg(unix)]
-        // SAFETY: the gateway is spawned by `common::server_command()` as a
-        // process-group leader and is not reaped yet, so its pid names its own
-        // group; `kill` only sends a signal and touches no memory.
-        unsafe {
-            libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL);
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -163,24 +134,24 @@ fn cluster_upgrade(port: u16, secret: Option<&str>) -> Option<u16> {
     )
 }
 
-fn boot(scratch: &ScratchDir, port: u16, env: &[(&str, &str)]) -> Gateway {
+fn boot(scratch: &ScratchDir, port: u16, env: &[(&str, &str)]) -> ServerGuard {
     let child = base_command(scratch, port, env)
         .spawn()
         .expect("spawn server binary");
-    let gw = Gateway { child };
+    let gw = ServerGuard::new(child);
     wait_ready(port);
     gw
 }
 
-fn exit_code_within(mut child: Child, timeout: Duration) -> Option<i32> {
+fn exit_code_within(child: Child, timeout: Duration) -> Option<i32> {
+    let gw = ServerGuard::new(child);
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = gw.exited() {
             return status.code();
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    drop(Gateway { child });
     panic!("gateway did not exit within {timeout:?}");
 }
 
@@ -231,7 +202,7 @@ fn multi_node_without_secret_refuses_to_start() {
 #[test]
 fn single_node_never_upgrades_cluster_channel() {
     let scratch = ScratchDir::new();
-    let port = reserve_port();
+    let [port] = ports::reserve_ports::<1>();
     let _gw = boot(&scratch, port, &[("NANOBPMN_CLUSTER_SECRET", SECRET)]);
     for secret in [None, Some(SECRET)] {
         let status = cluster_upgrade(port, secret).expect("request /cluster");

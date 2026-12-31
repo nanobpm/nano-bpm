@@ -66,6 +66,7 @@ impl RaftRegistry {
 
     /// Hosts `part`, keyed by its partition id.
     pub fn insert(&self, part: Arc<RaftPartition>) {
+        super::debug_stall::watch(&part);
         let mut partitions = self.partitions.lock().unwrap_or_else(|e| e.into_inner());
         if partitions.is_empty() {
             tracing::info!(target: super::LOG_TARGET, "{FIRST_REGISTRATION_LOG} partition={}", part.partition_id);
@@ -80,6 +81,16 @@ impl RaftRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .get(&partition)
             .cloned()
+    }
+
+    /// Stops hosting `partition` and returns its group (test seam for an
+    /// unhosted partition, e.g. between boot recovery and hosting).
+    #[doc(hidden)]
+    pub fn remove_for_test(&self, partition: u64) -> Option<Arc<RaftPartition>> {
+        self.partitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&partition)
     }
 
     /// Whether this node hosts no Raft groups (the non-Raft default).

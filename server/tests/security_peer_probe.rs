@@ -15,7 +15,6 @@
 #[path = "support/ports.rs"]
 mod ports;
 #[allow(dead_code, reason = "shared helpers this harness does not use")]
-mod server_guard;
 #[allow(
     unused_imports,
     reason = "support re-exports helpers this harness does not use"
@@ -28,8 +27,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use ports::reserve_node_ports;
-use server_guard::ServerGuard;
 use support::mock_idp::MockIdp;
+use support::security_parity::server_guard::ServerGuard;
 
 const SECRET: &str = "peer-probe-cluster-secret-0123456789";
 

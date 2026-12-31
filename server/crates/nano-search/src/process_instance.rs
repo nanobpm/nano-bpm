@@ -3,6 +3,7 @@
 //! gateway's process-instance batch operations share with it.
 
 use nanobpmn_engine_core::ProcessInstanceState;
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_read_model as readstore;
 
 use crate::{convert::epoch, models, query, source::ReadSource, types};
@@ -13,12 +14,27 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::ProcessInstanceSearchQuery>,
 ) -> Result<models::ProcessInstanceSearchQueryResult, query::InvalidCursor> {
+    search_process_instances_visible(store, body, &ReadScope::All)
+}
+
+/// [`search_process_instances`] restricted to the instances of the process
+/// ids `visible` admits (#2704: `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE`).
+/// The restriction is part of the match, before sorting and paging, so the
+/// total and the pages count only visible instances.
+pub fn search_process_instances_visible<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::ProcessInstanceSearchQuery>,
+    visible: &ReadScope,
+) -> Result<models::ProcessInstanceSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
-    if let Some(result) = unfiltered_store_page(store, body) {
+    if visible.is_all()
+        && let Some(result) = unfiltered_store_page(store, body)
+    {
         return Ok(result);
     }
     let instances = process_instance_candidates(store, filter);
     let mut matched = matched_process_instances(store, &instances, filter);
+    matched.retain(|inst| visible.admits(&inst.process_id));
 
     let sort = query::sort_keys(
         body.and_then(|q| q.sort.as_ref()),
@@ -33,7 +49,16 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
 
     let sorted: Vec<(u64, &readstore::ProcessInstanceRow)> =
         matched.into_iter().map(|inst| (inst.key, inst)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
+    // Cursors pin a mutable sort field's value (#4638), so a boundary row
+    // whose `state` or `hasIncident` changes between pages does not move the
+    // walk.
+    let page = query::paginate_pinned(
+        sorted,
+        body.and_then(|q| q.page.as_ref()),
+        &sort,
+        "processInstanceKey",
+        process_instance_sort_field,
+    )?;
     // Build result models only for the returned page, never the whole
     // (potentially very large) matched set. One memoised root resolver spans
     // the page so instances sharing a parent chain walk it once.
@@ -58,20 +83,7 @@ fn unfiltered_store_page<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::ProcessInstanceSearchQuery>,
 ) -> Option<models::ProcessInstanceSearchQueryResult> {
-    let filter = body.and_then(|q| q.filter.as_ref());
-    if filter.is_some_and(|f| *f != models::ProcessInstanceFilter::new()) {
-        return None;
-    }
-    let sort = query::sort_keys(
-        body.and_then(|q| q.sort.as_ref()),
-        |r: &models::ProcessInstanceSearchQuerySortRequest| (r.field.clone(), r.order),
-    );
-    let descending = match sort.as_slice() {
-        [] => false,
-        [only] if only.field == "processInstanceKey" => only.descending,
-        _ => return None,
-    };
-    let (offset, limit) = query::positional_window(body.and_then(|q| q.page.as_ref()))?;
+    let (descending, offset, limit) = unfiltered_store_window(body)?;
     let rows = if limit == 0 {
         // Count-only request: the total comes from `instance_count`.
         Vec::new()
@@ -95,16 +107,56 @@ fn unfiltered_store_page<S: ReadSource + ?Sized>(
     ))
 }
 
+/// The most rows (`offset + limit`) an unfiltered key-ordered page may walk
+/// and still skip scan admission. The fast path's `LIMIT/OFFSET` steps over
+/// every skipped row while holding an indexed reader, so a deep offset is a
+/// table walk in all but name and must queue like one (#4392 review).
+pub const MAX_UNADMITTED_PAGE_ROWS: usize = 10_000;
+
+/// Whether an unrestricted search is served by the unfiltered key-ordered
+/// fast path (an indexed page plus the O(1) count) **and** its walk is
+/// bounded by [`MAX_UNADMITTED_PAGE_ROWS`], so it may skip scan admission.
+/// A count-only window (`limit == 0`) fetches no rows and walks no offset,
+/// so it is bounded at any `from`. Derived from the fast path's own
+/// eligibility check (#4392), so the two cannot drift.
+pub fn is_bounded_unfiltered_store_page(body: Option<&models::ProcessInstanceSearchQuery>) -> bool {
+    unfiltered_store_window(body).is_some_and(|(_, offset, limit)| {
+        limit == 0 || offset.saturating_add(limit) <= MAX_UNADMITTED_PAGE_ROWS
+    })
+}
+
+/// The fast path's `(descending, offset, limit)`, or `None` when the request
+/// needs the general filter/sort/cursor pipeline.
+fn unfiltered_store_window(
+    body: Option<&models::ProcessInstanceSearchQuery>,
+) -> Option<(bool, usize, usize)> {
+    let filter = body.and_then(|q| q.filter.as_ref());
+    if filter.is_some_and(|f| *f != models::ProcessInstanceFilter::new()) {
+        return None;
+    }
+    let sort = query::sort_keys(
+        body.and_then(|q| q.sort.as_ref()),
+        |r: &models::ProcessInstanceSearchQuerySortRequest| (r.field.clone(), r.order),
+    );
+    let descending = match sort.as_slice() {
+        [] => false,
+        [only] if only.field == "processInstanceKey" => only.descending,
+        _ => return None,
+    };
+    let (offset, limit) = query::positional_window(body.and_then(|q| q.page.as_ref()))?;
+    Some((descending, offset, limit))
+}
+
 /// The indexed candidate rows for `filter` (#1890): every instance when
 /// unfiltered, else the superset its key / definition-key predicates admit.
 fn process_instance_candidates<S: ReadSource + ?Sized>(
     store: &S,
     filter: Option<&models::ProcessInstanceFilter>,
 ) -> Vec<readstore::ProcessInstanceRow> {
-    match filter {
-        Some(f) => store.process_instances_matching(&crate::pushdown::process_instance_pushdown(f)),
-        None => store.process_instances(),
-    }
+    let pushdown = filter
+        .map(crate::pushdown::process_instance_pushdown)
+        .unwrap_or_default();
+    store.process_instances_matching(&pushdown)
 }
 
 /// The rows of `instances` matched by `filter` (all of them when `None`), in
@@ -172,34 +224,43 @@ pub fn process_instance_rows_page<S: ReadSource + ?Sized>(
 }
 
 /// The `searchProcessInstances` sort projection: every spec sort field.
+pub fn process_instance_sort_field(field: &str) -> query::SortField<readstore::ProcessInstanceRow> {
+    match field {
+        "processDefinitionId" => query::SortField::Text(|inst| inst.process_definition_id.clone()),
+        "processDefinitionKey" => query::SortField::Key(|inst| &inst.process_definition_key),
+        "state" => {
+            query::SortField::Text(|inst| process_instance_state_enum(inst.state).to_string())
+        }
+        "businessId" => query::SortField::OptText(|inst| inst.business_id.as_deref()),
+        "startDate" => query::SortField::Num(|inst| inst.start_date_ms as i128),
+        "suspendedDate" => {
+            query::SortField::OptNum(|inst| inst.suspended_date_ms.map(|ms| ms as i128))
+        }
+        "endDate" => query::SortField::OptNum(|inst| inst.end_date_ms.map(|ms| ms as i128)),
+        "hasIncident" => query::SortField::Num(|inst| i128::from(inst.has_incident)),
+        "parentProcessInstanceKey" => {
+            query::SortField::OptNum(|inst| inst.parent_process_instance_key.map(|k| k as i128))
+        }
+        "parentElementInstanceKey" => {
+            query::SortField::OptNum(|inst| inst.parent_element_instance_key.map(|k| k as i128))
+        }
+        "processDefinitionVersion" => query::SortField::Num(|inst| i128::from(inst.version)),
+        // Constant in Nano: the result always projects these as null
+        // (`process_instance_result`), so every row ties and the
+        // entity-key tiebreak orders them.
+        "processDefinitionName" | "processDefinitionVersionTag" => query::SortField::Num(|_| 0),
+        "processInstanceKey" => query::SortField::Num(|inst| inst.key as i128),
+        "tenantId" => query::SortField::Text(|_| "<default>".to_string()),
+        _ => query::SortField::Num(|inst| inst.key as i128),
+    }
+}
+
+/// The value of `inst` on `field` (see [`process_instance_sort_field`]).
 pub fn process_instance_sort_val(
     inst: &readstore::ProcessInstanceRow,
     field: &str,
 ) -> query::SortVal {
-    match field {
-        "processDefinitionId" => query::SortVal::Str(inst.process_definition_id.clone()),
-        "processDefinitionKey" => query::key_sort_val(&inst.process_definition_key),
-        "state" => query::SortVal::Str(process_instance_state_enum(inst.state).to_string()),
-        "businessId" => query::opt_str_sort_val(inst.business_id.as_deref()),
-        "startDate" => query::SortVal::Num(inst.start_date_ms as i128),
-        "suspendedDate" => query::opt_num_sort_val(inst.suspended_date_ms.map(|ms| ms as i128)),
-        "endDate" => query::opt_num_sort_val(inst.end_date_ms.map(|ms| ms as i128)),
-        "hasIncident" => query::SortVal::Num(i128::from(inst.has_incident)),
-        "parentProcessInstanceKey" => {
-            query::opt_num_sort_val(inst.parent_process_instance_key.map(|k| k as i128))
-        }
-        "parentElementInstanceKey" => {
-            query::opt_num_sort_val(inst.parent_element_instance_key.map(|k| k as i128))
-        }
-        "processDefinitionVersion" => query::SortVal::Num(i128::from(inst.version)),
-        // Constant in Nano: the result always projects these as null
-        // (`process_instance_result`), so every row ties and the
-        // entity-key tiebreak orders them.
-        "processDefinitionName" | "processDefinitionVersionTag" => query::SortVal::Num(0),
-        "processInstanceKey" => query::SortVal::Num(inst.key as i128),
-        "tenantId" => query::SortVal::Str("<default>".to_string()),
-        _ => query::SortVal::Num(inst.key as i128),
-    }
+    process_instance_sort_field(field).value(inst)
 }
 
 /// How a process-instance batch matcher treats the call-activity hierarchy
@@ -392,10 +453,12 @@ impl InstanceCrossEntityIndex {
         filters: &[&models::ProcessInstanceFilter],
         store: &S,
     ) -> CrossEntitySources {
+        let all = readstore::RowPushdown::default();
         CrossEntitySources {
-            element_instances: Self::needs_elements_any(filters).then(|| store.element_instances()),
-            jobs: Self::needs_jobs_any(filters).then(|| store.jobs()),
-            incidents: Self::needs_incidents_any(filters).then(|| store.incidents()),
+            element_instances: Self::needs_elements_any(filters)
+                .then(|| store.element_instances_matching(&all)),
+            jobs: Self::needs_jobs_any(filters).then(|| store.jobs_matching(&all)),
+            incidents: Self::needs_incidents_any(filters).then(|| store.incidents_matching(&all)),
         }
     }
 }
@@ -568,6 +631,26 @@ pub enum ProcessInstanceStatePolicy {
     /// narrow. A completed instance's historical elements never stay in the
     /// totals.
     RunningHonourFilter,
+}
+
+impl ProcessInstanceStatePolicy {
+    /// The process-instance states this policy can ever admit, as a
+    /// superset-safe candidate narrowing pushed into the read model's
+    /// `state` index (#4308). `None` = unconstrained (the caller's `state`
+    /// predicate alone decides). Derived from the same gate as
+    /// [`ProcessInstanceMatcher::matches`]; `candidate_states_cover_the_gate`
+    /// pins the two together.
+    pub fn candidate_states(self) -> Option<Vec<ProcessInstanceState>> {
+        use ProcessInstanceState as S;
+        match self {
+            Self::HonourFilter => None,
+            Self::ActiveOnly | Self::ActiveHonourFilter => Some(vec![S::Active]),
+            Self::LiveOnly => Some(vec![S::Active, S::Suspended]),
+            Self::SuspendedOnly => Some(vec![S::Suspended]),
+            Self::EndedOnly => Some(vec![S::Completed, S::Terminated]),
+            Self::RunningHonourFilter => Some(vec![S::Active, S::Terminating, S::Suspended]),
+        }
+    }
 }
 
 /// One AND-group of a process-instance filter (the top-level fields, or one
@@ -1111,7 +1194,10 @@ mod rows_page_tests {
         for event in [
             Event::ProcessInstanceCompleted { instance_key: 2 },
             Event::ProcessInstanceCompleted { instance_key: 4 },
-            Event::ProcessInstanceTerminated { instance_key: 1 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: 0,
+            },
             Event::IncidentRaised {
                 incident_key: 900,
                 instance_key: 5,
@@ -1226,6 +1312,46 @@ mod rows_page_tests {
         );
     }
 
+    /// #4308: every state a policy's gate admits is in its pushed-down
+    /// candidate set, so narrowing the candidates never drops a match.
+    #[test]
+    fn candidate_states_cover_the_gate() {
+        use nanobpmn_engine_core::ProcessInstanceState as S;
+
+        use crate::process_instance::{
+            BatchHierarchyPolicy, ProcessInstanceMatcher, ProcessInstanceStatePolicy as P,
+        };
+        let store = store_with(1..=1);
+        let row = store.process_instances().remove(0);
+        let empty = models::ProcessInstanceFilter::new();
+        let m = ProcessInstanceMatcher::new(&empty, &store);
+        let policies = [
+            P::HonourFilter,
+            P::ActiveOnly,
+            P::LiveOnly,
+            P::SuspendedOnly,
+            P::ActiveHonourFilter,
+            P::EndedOnly,
+            P::RunningHonourFilter,
+        ];
+        let states = [
+            S::Active,
+            S::Completed,
+            S::Terminated,
+            S::Terminating,
+            S::Suspended,
+        ];
+        for p in policies {
+            for state in states {
+                let mut r = row.clone();
+                r.state = state;
+                let admitted = m.matches(&r, p, BatchHierarchyPolicy::HonourFilters);
+                let candidate = p.candidate_states().is_none_or(|c| c.contains(&state));
+                assert_eq!(admitted, candidate, "{p:?} / {state:?}");
+            }
+        }
+    }
+
     /// #3206 review: definition statistics count only running instances —
     /// a COMPLETED or TERMINATED instance never contributes, with or without
     /// a `state` predicate — while the predicate still narrows.
@@ -1240,7 +1366,10 @@ mod rows_page_tests {
         store
             .export(&[
                 &Event::ProcessInstanceCompleted { instance_key: 2 },
-                &Event::ProcessInstanceTerminated { instance_key: 3 },
+                &Event::ProcessInstanceTerminated {
+                    instance_key: 3,
+                    terminated_at: 0,
+                },
                 &Event::ProcessInstanceSuspended {
                     instance_key: 4,
                     at: 1_700_000_000_000,
@@ -1363,9 +1492,6 @@ mod scan_guard_tests {
     }
 
     impl ReadSource for Counting<'_> {
-        fn process_instances(&self) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
-            self.n(self.inner.process_instances())
-        }
         fn process_instance(&self, key: Key) -> Option<nanobpmn_read_model::ProcessInstanceRow> {
             self.inner.process_instance(key)
         }
@@ -1386,20 +1512,8 @@ mod scan_guard_tests {
         ) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
             self.n(self.inner.oldest_process_instances(offset, limit))
         }
-        fn suspended_process_instance_keys(&self) -> Vec<Key> {
-            self.inner.suspended_process_instance_keys()
-        }
-        fn element_instances(&self) -> Vec<nanobpmn_read_model::ElementInstanceRow> {
-            self.n(self.inner.element_instances())
-        }
-        fn jobs(&self) -> Vec<nanobpmn_read_model::JobRow> {
-            self.n(self.inner.jobs())
-        }
-        fn incidents(&self) -> Vec<nanobpmn_read_model::IncidentRow> {
-            self.n(self.inner.incidents())
-        }
-        fn user_tasks(&self) -> Vec<nanobpmn_read_model::UserTaskRow> {
-            self.n(self.inner.user_tasks())
+        fn suspended_among(&self, keys: &[Key]) -> Vec<Key> {
+            self.inner.suspended_among(keys)
         }
         fn variables_matching(
             &self,
@@ -1431,6 +1545,12 @@ mod scan_guard_tests {
         ) -> Vec<nanobpmn_read_model::IncidentRow> {
             self.n(self.inner.incidents_matching(p))
         }
+        fn user_tasks_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::UserTaskRow> {
+            self.n(self.inner.user_tasks_matching(p))
+        }
         fn select_keys(
             &self,
             resource: &nanobpmn_read_model::query::ResourceDecl,
@@ -1445,6 +1565,15 @@ mod scan_guard_tests {
             nanobpmn_read_model::query::ReadModelError,
         > {
             self.inner.select_keys(resource, spec, opts, residual)
+        }
+        fn audit_logs_by_keys(&self, keys: &[Key]) -> Vec<nanobpmn_read_model::AuditLogRow> {
+            self.inner.audit_logs_by_keys(keys)
+        }
+        fn resources_meta_by_keys(
+            &self,
+            keys: &[Key],
+        ) -> Vec<nanobpmn_read_model::ResourceMetaRow> {
+            self.inner.resources_meta_by_keys(keys)
         }
         fn form_by_key(&self, key: Key) -> Option<nanobpmn_read_model::FormRow> {
             self.inner.form_by_key(key)

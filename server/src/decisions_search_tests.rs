@@ -292,7 +292,48 @@ async fn multi_shard_default_search_keeps_latest_version_per_id() {
             default_ids(&server, defs_route).await,
             "defs_route={defs_route}"
         );
+        // #4310: the in-memory fallback (a sort the layer does not page)
+        // reads the filtered rows through the query layer per shard and
+        // reconciles them alike — and a filter only the stale version
+        // matches answers nothing, as the loader reconciled then filtered.
+        for filter in [json!({}), json!({ "version": 1 })] {
+            assert_eq!(
+                sorted_ids(&multi, defs_route, filter.clone()).await,
+                sorted_ids(&server, defs_route, filter.clone()).await,
+                "defs_route={defs_route} filter={filter}"
+            );
+        }
     }
+}
+
+/// The ids of every item of a page sorted on `name` (the in-memory fallback).
+async fn sorted_ids(server: &ServerImpl, defs_route: bool, filter: J) -> Vec<(String, i64)> {
+    let body = json!({
+        "filter": filter,
+        "sort": [{ "field": "name", "order": "ASC" }],
+        "page": { "limit": 100 }
+    });
+    let (items, _) = if defs_route {
+        defs(server, body).await
+    } else {
+        reqs(server, body).await
+    };
+    let id = if defs_route {
+        "decisionDefinitionId"
+    } else {
+        "decisionRequirementsId"
+    };
+    let mut ids: Vec<(String, i64)> = items
+        .iter()
+        .map(|i| {
+            (
+                i[id].as_str().unwrap_or_default().to_owned(),
+                i["version"].as_i64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    ids.sort();
+    ids
 }
 
 /// Sets bit 63 of `k` when `k` is even: a mix of high-bit (stored as a
@@ -518,4 +559,31 @@ async fn unmatchable_filter_with_cursor_answers_alike_on_every_path() {
         assert_eq!(layer, mem, "{filter} defs_route={defs_route}");
         assert_eq!(layer.0, 400, "{filter} defs_route={defs_route}");
     }
+}
+
+/// #4310: a matching read that exhausts its row budget is a 400 (narrow the
+/// filter), never a storage failure (500); other read errors stay failures.
+#[test]
+fn fallback_rows_classifies_budget_exhaustion_apart_from_failure() {
+    use readstore::query::ReadModelError;
+    let budget: Result<(Vec<u8>, bool), ReadModelError> =
+        Err(ReadModelError::RowBudgetExceeded { budget: 7 });
+    assert!(matches!(
+        super::fallback_rows(budget),
+        super::FallbackRows::BudgetExceeded(7)
+    ));
+    assert!(matches!(
+        super::fallback_rows(Ok((vec![1u8], true))),
+        super::FallbackRows::TooMany
+    ));
+    assert!(matches!(
+        super::fallback_rows(Ok((vec![1u8], false))),
+        super::FallbackRows::Rows(_)
+    ));
+    let other: Result<(Vec<u8>, bool), ReadModelError> =
+        Err(ReadModelError::UnsupportedColumnValue { column: "x" });
+    assert!(matches!(
+        super::fallback_rows(other),
+        super::FallbackRows::Failed
+    ));
 }

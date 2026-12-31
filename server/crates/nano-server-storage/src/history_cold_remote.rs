@@ -75,10 +75,7 @@ pub fn ensure_coverage_marker(dir: &Path, now_ms: u64) -> io::Result<Option<u64>
         f.sync_all()?;
     }
     std::fs::rename(&tmp, dir.join(COVERAGE_MARKER_FILE))?;
-    // Directory handles cannot be opened/fsynced on Windows (see
-    // `history_archive::sync_dir`); the marker file itself is synced.
-    #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
+    crate::durable_fs::sync_dir(dir)?;
     Ok(Some(now_ms))
 }
 

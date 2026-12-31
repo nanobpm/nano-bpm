@@ -118,6 +118,12 @@ permissions:
 env:
   PLUGIN_REPO: jwulf/c8ctl-plugin-nano
   BIN_NAME: nanobpm-gateway-rest-server
+  # nano-exporter (#4599) ships with every server release: built in the same
+  # cargo invocation of every leg (it shares the dependency graph, so the extra
+  # cost is its own crate's codegen and link, not a second build), staged as
+  # `nano-exporter-<platform>` next to `nanobpm-gateway-rest-server-<platform>`.
+  # The platform list is the server matrix itself; there is no second list.
+  EXPORTER_BIN: nano-exporter
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -463,7 +469,7 @@ jobs:
           # The `.<glibc>` suffix pins the minimum glibc; zigbuild writes to the
           # unsuffixed target dir (server/target/<triple>/release/).
           cargo zigbuild --release --target "${{ matrix.target }}.${{ matrix.glibc }}" \
-            --features console --bin "$BIN_NAME"
+            --features console --bin "$BIN_NAME" --bin "$EXPORTER_BIN"
 
       - name: Build gateway (release, native)
         if: ${{ !matrix.zig }}
@@ -480,23 +486,63 @@ jobs:
             export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
           fi
           cargo build --release --target "${{ matrix.target }}" \
-            --features console --bin "$BIN_NAME"
+            --features console --bin "$BIN_NAME" --bin "$EXPORTER_BIN"
 
-      - name: Stage asset
+      - name: Stage assets (server + nano-exporter)
         shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
         run: |
           set -euo pipefail
-          src="server/target/${{ matrix.target }}/release/${BIN_NAME}"
-          if [ -f "${src}.exe" ]; then
-            src="${src}.exe"
-          fi
+          # The exporter's asset name is derived from the leg's server asset
+          # (same platform suffix), so the matrix stays the one list (#4599).
+          case "$ASSET" in "$BIN_NAME"-*) ;; *) echo "::error::asset $ASSET does not start with $BIN_NAME-" >&2; exit 1 ;; esac
+          exporter_asset="${EXPORTER_BIN}-${ASSET#"$BIN_NAME"-}"
           mkdir -p dist
-          cp "$src" "dist/${{ matrix.asset }}"
+          for pair in "$BIN_NAME:$ASSET" "$EXPORTER_BIN:$exporter_asset"; do
+            src="server/target/${{ matrix.target }}/release/${pair%%:*}"
+            if [ -f "${src}.exe" ]; then
+              src="${src}.exe"
+            fi
+            cp "$src" "dist/${pair#*:}"
+          done
+          ls -l dist
+
+      # `--version` on the staged release binaries (#4599), on every leg whose
+      # binary runs on its runner (the host target; cross-built legs cannot
+      # execute here). On a tag build both must report the tag's version.
+      - name: Check --version of the staged binaries
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          TARGET: ${{ matrix.target }}
+          WANT: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          set -euo pipefail
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ "$host" != "$TARGET" ]; then
+            echo "cross-built $TARGET on $host: binaries cannot run here, skipping"
+            exit 0
+          fi
+          exporter_asset="${EXPORTER_BIN}-${ASSET#"$BIN_NAME"-}"
+          for pair in "$BIN_NAME:$ASSET" "$EXPORTER_BIN:$exporter_asset"; do
+            name="${pair%%:*}"; file="dist/${pair#*:}"
+            chmod +x "$file"
+            out="$("$file" --version | tr -d '\r')"
+            echo "$out"
+            case "$out" in "$name "?*) ;; *) echo "::error::$file --version printed '$out', want '$name <version>'" >&2; exit 1 ;; esac
+            if [ -n "$WANT" ] && [ "$out" != "$name ${WANT#v}" ]; then
+              echo "::error::$file --version printed '$out', want '$name ${WANT#v}'" >&2
+              exit 1
+            fi
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          # Both binaries of the leg in one artifact: `publish` downloads it by
+          # the server asset name pattern and gets the exporter with it.
+          path: dist/
           retention-days: 1
 
   # ---------------------------------------------------------------------------
@@ -552,7 +598,7 @@ jobs:
           # shellcheck disable=SC2086
           ../scripts/run-unless-superseded.sh \
             cargo build --release $DARWIN_CARGO_TARGETS \
-            --features console --bin "$BIN_NAME"
+            --features console --bin "$BIN_NAME" --bin "$EXPORTER_BIN"
 
   # ---------------------------------------------------------------------------
   # Post-tag housekeeping (#1801): the previous-release determinism gate
@@ -581,7 +627,7 @@ jobs:
       # an actionable error) when the App is not configured.
       - name: Mint the release-automation GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -759,7 +805,9 @@ jobs:
       - name: Verify every platform was downloaded
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: scripts/verify-release-artifacts.sh dist
+        # The second argument also requires the nano-exporter asset of every
+        # leg (#4599): a missing exporter fails like a missing platform.
+        run: scripts/verify-release-artifacts.sh dist "$BIN_NAME-=$EXPORTER_BIN-"
 
       # SHA256SUMS ships with every release (#2288) so the plugin's release can
       # detect a replaced binary: `sha256sum --check --strict SHA256SUMS`.
@@ -789,7 +837,7 @@ jobs:
       # permissions the steps below need. Fails closed when unconfigured.
       - name: Mint the plugin-repo GitHub App token
         id: plugin-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           client-id: ${{ vars.PLUGIN_RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.PLUGIN_RELEASE_APP_PRIVATE_KEY }}

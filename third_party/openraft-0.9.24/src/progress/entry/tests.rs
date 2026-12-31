@@ -411,3 +411,22 @@ fn test_next_send() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn test_fallback_to_snapshot() -> anyhow::Result<()> {
+    // The snapshot covers the first missing log: send it with a new request id.
+    let mut pe = ProgressEntry::empty(20).with_curr_inflight_id(3);
+    pe.inflight = inflight_logs(5, 10).with_id(3);
+    let snapshot = Inflight::snapshot(Some(log_id(6))).with_id(4);
+    assert_eq!(Some(&snapshot), pe.fallback_to_snapshot(6, Some(log_id(6))));
+    assert_eq!(snapshot, pe.inflight);
+
+    // It does not: nothing is left in flight, so a later retry is possible.
+    for snapshot_last in [None, Some(log_id(5))] {
+        pe.inflight = inflight_logs(5, 10).with_id(4);
+        assert_eq!(None, pe.fallback_to_snapshot(6, snapshot_last));
+        assert_eq!(Inflight::None, pe.inflight);
+    }
+
+    Ok(())
+}

@@ -73,6 +73,8 @@ mod agent;
 mod caller;
 mod cluster_vars;
 mod command;
+#[cfg(feature = "serde")]
+pub mod digest;
 mod engine;
 mod event;
 mod global_listeners;
@@ -131,8 +133,10 @@ pub use engine::resource_deletion::{fence_frame_command, DeletedResourceKind, Re
 pub use engine::EngineSnapshot;
 pub use engine::STRANDED_AUDIT_BUDGET;
 pub use engine::{
-    snapshot_format_version, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+    snapshot_format_version, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
+    PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
     PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+    PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION,
     PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
@@ -160,20 +164,25 @@ pub use engine::exporting_record::{
 pub use engine::install_stage::{
     InstallFragment, InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES,
 };
+pub use engine::EndedInstance;
 pub use engine::InstallReceipt;
 pub use engine::{adhoc_inner_instance_id, PendingDistribution, ADHOC_INNER_INSTANCE_ID_POSTFIX};
 pub use engine::{
     check_business_id, message_already_exists_deadline, message_already_exists_key,
-    message_already_exists_remaining_ttl, message_retry_mismatch_field, ActivatedJob, Engine,
-    EngineError, BUSINESS_ID_MAX_CHARS,
+    message_already_exists_remaining_ttl, message_retry_mismatch_field, ActivatedJob,
+    ActivationHold, ActivationIdentity, Engine, EngineError, BUSINESS_ID_MAX_CHARS,
 };
 pub use engine::{
-    limit_error_message, BudgetScope, ENTRY_OUTPUT_AMPLIFICATION, LEGACY_FANOUT_BYTE_BUDGET,
-    MAX_ACTIVATIONS_PER_COMMAND, MAX_ERROR_MESSAGE_LEN, MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
-    MAX_FANOUT_PER_COMMAND, MAX_JOB_TYPE_LENGTH, MAX_MULTI_INSTANCE_CARDINALITY,
+    limit_error_message, BudgetScope, ADHOC_CANCELLED_END_LISTENERS_CAPABILITY,
+    ADHOC_COMPLETION_WAIT_CAPABILITY, ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY,
+    ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY, ENTRY_OUTPUT_AMPLIFICATION,
+    EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY, LEGACY_FANOUT_BYTE_BUDGET,
+    LISTENER_JOB_ERROR_REJECTION_CAPABILITY, MAX_ACTIVATIONS_PER_COMMAND, MAX_ERROR_MESSAGE_LEN,
+    MAX_FANOUT_EMITTED_BYTES_PER_COMMAND, MAX_FANOUT_PER_COMMAND, MAX_JOB_TYPE_LENGTH,
+    MAX_MULTI_INSTANCE_CARDINALITY, SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY,
     UNBOUNDED_FANOUT_BYTE_BUDGET,
 };
-pub use engine::{BreakCondition, DebugSession};
+pub use engine::{BreakCondition, DebugSession, Replay};
 pub use engine::{ColdTopology, NoColdTopology};
 #[cfg(feature = "serde")]
 pub use event::decode_event_json;
@@ -181,7 +190,9 @@ pub use event::Event;
 pub use event::EventDecodeError;
 pub use event::Record;
 #[cfg(feature = "serde")]
-pub use event::{decode_record_json, encode_record_json};
+pub use event::{
+    decode_record_json, encode_record_json, event_api_json, may_be_loss_lifecycle_json,
+};
 pub use event::{
     DistributionTarget, MessageStartCorrelation, MigratedChildInstance,
     MigratedCompensationSubscription, MigratedElementInstance, MigratedSubscription,
@@ -203,7 +214,7 @@ pub use problem::{EngineProblem, ProblemKind};
 pub use read_query::ReadQuery;
 pub use state::staged_output;
 pub use state::{
-    compose_key, local_of, partition_of, restore_instance_snapshot, stable_hash,
+    activation_order, compose_key, local_of, partition_of, restore_instance_snapshot, stable_hash,
     subscription_partition, AwaitingAck, BufferedMessage, CarriedRow, ConditionalSubscription,
     DeployedProcess, DeployedResource, FanoutContinuation, Incident, IncidentKind, IncidentState,
     InstanceMigrationRecord, InstanceSnapshot, IoMappingRedrive, Job, JobKind, JobSettlement,
@@ -215,6 +226,7 @@ pub use state::{
     PARTITION_BITS, ROUTED_DELIVERY_LEDGER_CAP, SETTLED_JOB_LEDGER_CAP, SETTLED_TOKENS_PER_JOB_CAP,
 };
 pub use state::{
-    json_str_len, OversizedUsagePage, UsageBucket, UsageLedger, UsageRecord, UsageTotals,
-    COVERAGE_UNKNOWN, USAGE_BUCKET_MS,
+    coverage_bound, json_str_len, OversizedUsagePage, UsageBucket, UsageLedger, UsageRecord,
+    UsageTotals, COVERAGE_UNKNOWN, USAGE_BUCKET_MS, USAGE_METRICS_CAPABILITY,
 };
+pub use state::{EndedElement, EndedElements, RaftEntryId, ENDED_ELEMENTS_CAP};

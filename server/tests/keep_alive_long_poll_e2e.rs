@@ -24,17 +24,18 @@
 )]
 
 mod common;
+mod server_guard;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::Child;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::server_command;
 use serde_json::Value;
+use server_guard::ServerGuard;
 
 // ----------------------------------------------------------------------------
 // Server harness
@@ -65,38 +66,25 @@ impl Drop for ScratchDir {
     }
 }
 
-fn kill_child_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        // SAFETY: server children are spawned as process-group leaders.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = child.kill();
-}
-
 /// The real server binary on an ephemeral port, killed and reaped on drop.
 struct Server {
-    child: Child,
+    _server: ServerGuard,
     port: u16,
-    stdout_thread: Option<std::thread::JoinHandle<()>>,
     _scratch: ScratchDir,
 }
 
 impl Server {
     fn boot() -> Self {
         let scratch = ScratchDir::new();
-        let mut child = server_command()
+        let child = server_command()
             .env("NANOBPMN_JOURNAL", scratch.0.join("test.journal"))
             .env("PORT", "0")
             .spawn()
             .expect("spawn server binary");
-        let stdout = child.stdout.take().unwrap();
+        let mut server = ServerGuard::new(child);
+        let stdout = server.child_mut().stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let stdout_thread = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
             // Drain to EOF: dropping the pipe would SIGPIPE later output.
@@ -111,16 +99,11 @@ impl Server {
         });
         let port = match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(port) => port,
-            Err(e) => {
-                kill_child_tree(&mut child);
-                let _ = child.wait();
-                panic!("server never reported its listening port: {e}");
-            }
+            Err(e) => panic!("server never reported its listening port: {e}"),
         };
         let server = Self {
-            child,
+            _server: server,
             port,
-            stdout_thread: Some(stdout_thread),
             _scratch: scratch,
         };
         server.wait_until_ready();
@@ -147,47 +130,101 @@ impl Server {
     }
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        kill_child_tree(&mut self.child);
-        let _ = self.child.wait();
-        if let Some(t) = self.stdout_thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
 // ----------------------------------------------------------------------------
 // Counting loopback proxy: measures how many TCP connections reach the gateway
 // ----------------------------------------------------------------------------
 
+/// Counts the TCP connections that reach the gateway **from this test's own
+/// clients**. The listener is an ephemeral loopback port, so a client in an
+/// unrelated test process that still dials a port its own (now closed) server
+/// used can land here (#4251). Every client the test opens goes through
+/// [`CountingProxy::connect`], which records its local address; only accepted
+/// peers whose address is one of those count. A client that opens a second
+/// connection still goes through `connect`, so it is still counted.
 struct CountingProxy {
     port: u16,
-    accepted: Arc<AtomicUsize>,
+    /// Peer address of every accepted connection, in accept order.
+    peers: Arc<Mutex<Vec<SocketAddr>>>,
+    /// Local addresses of the connections this test's clients opened.
+    own: Mutex<Vec<SocketAddr>>,
 }
 
 impl CountingProxy {
     fn start(upstream: u16) -> Self {
+        // port-owner: the accept thread, until the process exits.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let accepted = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&accepted);
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&peers);
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { break };
+                if let Ok(peer) = client.peer_addr() {
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).push(peer);
+                }
                 let Ok(server) = TcpStream::connect(("127.0.0.1", upstream)) else {
                     continue;
                 };
-                count.fetch_add(1, Ordering::SeqCst);
                 pipe(client.try_clone().unwrap(), server.try_clone().unwrap());
                 pipe(server, client);
             }
         });
-        Self { port, accepted }
+        Self {
+            port,
+            peers,
+            own: Mutex::new(Vec::new()),
+        }
     }
 
+    /// Opens a client connection through the proxy and records it as ours.
+    fn connect(&self) -> KeepAliveConn {
+        let conn = KeepAliveConn::connect(self.port);
+        let local = conn.reader.get_ref().local_addr().unwrap();
+        self.own
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(local);
+        conn
+    }
+
+    /// Connections accepted from this test's own clients.
     fn accepted(&self) -> usize {
-        self.accepted.load(Ordering::SeqCst)
+        let own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        peers.iter().filter(|p| own.contains(p)).count()
+    }
+
+    /// Blocks until the proxy has accepted the peer at `addr`. Waiting on a
+    /// specific address (not a total count) keeps stray loopback dials from
+    /// satisfying the wait before the connection under test is accepted.
+    fn wait_for_peer(&self, addr: SocketAddr) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&addr)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "proxy never accepted peer {addr}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Asserts the test's own clients opened at most `max` connections; on
+    /// failure prints every accepted peer and which ones were ours.
+    fn assert_accepted_at_most(&self, max: usize, what: &str) {
+        let accepted = self.accepted();
+        if accepted > max {
+            let own = self.own.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            panic!(
+                "{what}: own clients opened {accepted} gateway connections (max {max}); \
+                 own client addresses {own:?}; all accepted peers {peers:?}"
+            );
+        }
     }
 }
 
@@ -378,15 +415,11 @@ fn concurrent_long_polls_reuse_a_bounded_keep_alive_pool() {
     const CYCLES: usize = 3;
     let server = Server::boot();
     let proxy = CountingProxy::start(server.port);
-    let conns: Vec<_> = (0..N).map(|_| KeepAliveConn::connect(proxy.port)).collect();
+    let conns: Vec<_> = (0..N).map(|_| proxy.connect()).collect();
 
     run_long_poll_cycles(conns, CYCLES, 1500);
 
-    let accepted = proxy.accepted();
-    assert!(
-        accepted <= N,
-        "{N} keep-alive clients over {CYCLES} cycles opened {accepted} gateway connections"
-    );
+    proxy.assert_accepted_at_most(N, &format!("{N} keep-alive clients over {CYCLES} cycles"));
 }
 
 /// `nano work`'s default request shape: `requestTimeout` 10000, many job types
@@ -396,13 +429,11 @@ fn nano_work_default_shape_holds_the_full_window() {
     const TYPES: usize = 6;
     let server = Server::boot();
     let proxy = CountingProxy::start(server.port);
-    let conns: Vec<_> = (0..TYPES)
-        .map(|_| KeepAliveConn::connect(proxy.port))
-        .collect();
+    let conns: Vec<_> = (0..TYPES).map(|_| proxy.connect()).collect();
 
     run_long_poll_cycles(conns, 1, 10_000);
 
-    assert!(proxy.accepted() <= TYPES);
+    proxy.assert_accepted_at_most(TYPES, &format!("{TYPES} concurrent long polls"));
 }
 
 /// Activation and job-command responses (complete, fail, and an error answer)
@@ -411,7 +442,7 @@ fn nano_work_default_shape_holds_the_full_window() {
 fn job_commands_keep_the_connection_alive() {
     let server = Server::boot();
     let proxy = CountingProxy::start(server.port);
-    let mut conn = KeepAliveConn::connect(proxy.port);
+    let mut conn = proxy.connect();
 
     let mut job_keys = Vec::new();
     for _ in 0..2 {
@@ -461,4 +492,35 @@ fn job_commands_keep_the_connection_alive() {
     assert_eq!(resp.status, 200, "{}", resp.body);
 
     assert_eq!(proxy.accepted(), 1, "every request reused one connection");
+}
+
+/// Regression for #4251: a connection the test did not open through
+/// [`CountingProxy::connect`] (another process on the loopback) is excluded,
+/// while an extra registered connection still breaks the bound.
+#[test]
+fn counting_proxy_counts_only_registered_clients() {
+    // Upstream need only accept TCP; the kernel backlog does that.
+    // port-owner: the test, to its end.
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = CountingProxy::start(upstream.local_addr().unwrap().port());
+
+    let stranger = TcpStream::connect(("127.0.0.1", proxy.port)).unwrap();
+    proxy.wait_for_peer(stranger.local_addr().unwrap());
+    assert_eq!(proxy.accepted(), 0, "unregistered peer must not count");
+
+    let first = proxy.connect();
+    proxy.wait_for_peer(first.reader.get_ref().local_addr().unwrap());
+    assert_eq!(proxy.accepted(), 1);
+    proxy.assert_accepted_at_most(1, "one registered client");
+
+    let second = proxy.connect();
+    proxy.wait_for_peer(second.reader.get_ref().local_addr().unwrap());
+    assert_eq!(proxy.accepted(), 2);
+    let over = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        proxy.assert_accepted_at_most(1, "two registered clients")
+    }));
+    assert!(
+        over.is_err(),
+        "an extra registered connection must fail the bound"
+    );
 }

@@ -148,6 +148,11 @@ const NANO_ZEEBE_MAPPING: &[Mapping] = &[
         origin: "#856",
     },
     Mapping {
+        nano: "InvalidJobPriorityDefinition",
+        zeebe: "INVALID_ARGUMENT (ZeebeJobPriorityDefinitionValidator)",
+        origin: "#4663",
+    },
+    Mapping {
         nano: "InvalidAgentDefinition",
         zeebe: "INVALID_ARGUMENT (AgentDefinitionValidator agentType placement)",
         origin: "agent-instance-parity S1",
@@ -184,6 +189,7 @@ fn nano_category(err: &ParseError) -> &'static str {
         ParseError::InvalidEndEvent { .. } => "InvalidEndEvent",
         ParseError::DuplicateStartEvent { .. } => "DuplicateStartEvent",
         ParseError::InvalidTaskDefinition { .. } => "InvalidTaskDefinition",
+        ParseError::InvalidJobPriorityDefinition { .. } => "InvalidJobPriorityDefinition",
         ParseError::InvalidAgentDefinition { .. } => "InvalidAgentDefinition",
         ParseError::UnsupportedExecutionListener { .. } => "UnsupportedExecutionListener",
         ParseError::UnsupportedTaskListener { .. } => "UnsupportedTaskListener",
@@ -684,6 +690,11 @@ fn parse_error_witnesses() -> Vec<ParseError> {
             attribute: String::new(),
             reason: String::new(),
         },
+        ParseError::InvalidJobPriorityDefinition {
+            process_id: String::new(),
+            element_id: String::new(),
+            reason: String::new(),
+        },
         ParseError::InvalidAgentDefinition {
             process_id: String::new(),
             element_id: String::new(),
@@ -736,6 +747,7 @@ fn parse_error_witnesses() -> Vec<ParseError> {
             | ParseError::InvalidEndEvent { .. }
             | ParseError::DuplicateStartEvent { .. }
             | ParseError::InvalidTaskDefinition { .. } => {}
+            ParseError::InvalidJobPriorityDefinition { .. } => {}
             ParseError::InvalidAgentDefinition { .. } => {}
             ParseError::UnsupportedExecutionListener { .. } => {}
             ParseError::UnsupportedTaskListener { .. } => {}

@@ -10,6 +10,7 @@ use crate::RaftTypeConfig;
 use crate::StorageError;
 use crate::Violation;
 
+/// Check that `entries` are exactly the entries of `range`: both ends present and no gap between.
 pub fn check_range_matches_entries<C: RaftTypeConfig, RB: RangeBounds<u64> + Debug + OptionalSend>(
     range: RB,
     entries: &[C::Entry],
@@ -60,6 +61,22 @@ pub fn check_range_matches_entries<C: RaftTypeConfig, RB: RangeBounds<u64> + Deb
                     .into(),
                 );
             }
+        }
+    }
+
+    // nano-bpm local patch: the ends alone do not prove the range is complete. Without this, a gap
+    // in the middle of the log is applied across silently.
+    for pair in entries.windows(2) {
+        let want = pair[0].get_log_id().index + 1;
+        let got = pair[1].get_log_id().index;
+        if got != want {
+            return Err(
+                DefensiveError::new(ErrorSubject::LogIndex(want), Violation::LogIndexNotFound {
+                    want,
+                    got: Some(got),
+                })
+                .into(),
+            );
         }
     }
 

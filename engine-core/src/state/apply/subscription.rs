@@ -513,6 +513,26 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
         Event::StartDispatchAckActivated { .. } => {
             state.start_dispatch_ack_latched = true;
         }
+        Event::AdhocContainerOutputsActivated { .. } => {
+            state.adhoc_container_outputs_latched = true;
+        }
+        Event::CapabilitiesActivated {
+            features,
+            activated_at,
+            ..
+        } => {
+            for feature in features {
+                state.activated_capabilities.insert(feature.clone());
+            }
+            // #4426: the usage-metrics latch bounds the ledger's coverage at
+            // the latch command's replicated instant, on every partition.
+            let usage = crate::state::usage::USAGE_METRICS_CAPABILITY;
+            if let Some(at) = activated_at {
+                if features.iter().any(|f| f == usage) {
+                    state.usage.establish_coverage(*at);
+                }
+            }
+        }
 
         Event::MessageStartSubscriptionCreated {
             process_definition_key,

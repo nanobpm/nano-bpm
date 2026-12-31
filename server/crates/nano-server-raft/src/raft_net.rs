@@ -25,7 +25,7 @@
 // Additive until leader routing mounts it; see `raft.rs` for the rationale.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +46,7 @@ use openraft_legacy::network_v1::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::codec_gate::{self, CodecGate, CodecSlot, SenderCodecGates};
 use crate::peer::PeerSet;
 use crate::raft::{NodeId, RaftConfig};
 
@@ -498,9 +499,11 @@ impl RaftRpcRequest {
 
 /// Serializes and (when large) compresses `req` for the wire. Heavy RPCs run
 /// on the blocking pool so the codec CPU never occupies an async worker that
-/// other partitions' replication tasks need (#1933); a Vote stays inline.
+/// other partitions' replication tasks need (#1933); a Vote stays inline. An
+/// offloaded RPC first waits for a slot of `gate` (#4706 review).
 pub async fn encode_request_offloaded(
     req: RaftRpcRequest,
+    gate: &CodecGate,
 ) -> Result<(String, bool), TransportError> {
     fn encode(req: &RaftRpcRequest) -> Result<(String, bool), TransportError> {
         #[cfg(test)]
@@ -511,18 +514,31 @@ pub async fn encode_request_offloaded(
     if !req.heavy_codec() {
         return encode(&req);
     }
-    tokio::task::spawn_blocking(move || encode(&req))
+    let slot = gate.slot().await.map_err(TransportError)?;
+    let (encoded, _slot) = codec_gate::run(slot, move || encode(&req))
         .await
-        .map_err(|e| TransportError(format!("raft rpc encode task: {e}")))?
+        .map_err(TransportError)?;
+    encoded
+}
+
+/// Why an inbound RPC was not decoded.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Too many large RPCs are held already; nothing was queued.
+    Refused,
+    Malformed(String),
 }
 
 /// Inverse of [`encode_request_offloaded`] for the receiving side: inflates
 /// (iff `compressed`) and parses the RPC, on the blocking pool when the wire
-/// payload is large enough to be compressed-sized (#1933).
+/// payload is large enough to be compressed-sized (#1933). Such a payload is
+/// copied and queued only with a slot of `gate`, and refused at once without
+/// one; hold the returned slot for as long as the request (#4706 review).
 pub async fn decode_request_offloaded(
-    payload: String,
+    payload: &str,
     compressed: bool,
-) -> Result<RaftRpcRequest, String> {
+    gate: &CodecGate,
+) -> Result<(RaftRpcRequest, Option<CodecSlot>), DecodeError> {
     fn decode(payload: &str, compressed: bool) -> Result<RaftRpcRequest, String> {
         #[cfg(test)]
         codec_tests::note_codec_on_this_thread();
@@ -530,11 +546,18 @@ pub async fn decode_request_offloaded(
         serde_json::from_str(&json).map_err(|e| e.to_string())
     }
     if !compressed && payload.len() < RAFT_RPC_COMPRESS_THRESHOLD {
-        return decode(&payload, compressed);
+        return decode(payload, compressed)
+            .map(|req| (req, None))
+            .map_err(DecodeError::Malformed);
     }
-    tokio::task::spawn_blocking(move || decode(&payload, compressed))
+    let slot = gate.try_slot().ok_or(DecodeError::Refused)?;
+    let payload = payload.to_owned();
+    let (decoded, slot) = codec_gate::run(slot, move || decode(&payload, compressed))
         .await
-        .map_err(|e| format!("raft rpc decode task: {e}"))?
+        .map_err(DecodeError::Malformed)?;
+    decoded
+        .map(|req| (req, Some(slot)))
+        .map_err(DecodeError::Malformed)
 }
 
 /// A transport failure — the peer could not be reached or did not answer. Raft
@@ -603,6 +626,16 @@ pub trait RaftTransport: Send + Sync + 'static {
     }
 }
 
+/// The node an inbound RPC names as its leader or candidate (`None` when its
+/// vote names no node). The single source every inbound lineage guard reads.
+pub fn sender_of(req: &RaftRpcRequest) -> Option<NodeId> {
+    match req {
+        RaftRpcRequest::AppendEntries(r) => Some(r.vote.leader_id().node_id),
+        RaftRpcRequest::Vote(r) => Some(r.vote.leader_id().node_id),
+        RaftRpcRequest::InstallSnapshot(r) => Some(r.vote.leader_id().node_id),
+    }
+}
+
 /// Feeds an inbound RPC into a local Raft instance and returns its response. The
 /// receiving half of any transport — the falcon server handler will call
 /// this with the partition's hosted Raft once leader routing mounts the groups.
@@ -614,11 +647,7 @@ pub async fn dispatch(
     raft: &crate::oraft::Raft,
     req: RaftRpcRequest,
 ) -> anyhow::Result<RaftRpcResponse> {
-    let sender = match &req {
-        RaftRpcRequest::AppendEntries(r) => Some(r.vote.leader_id().node_id),
-        RaftRpcRequest::Vote(r) => Some(r.vote.leader_id().node_id),
-        RaftRpcRequest::InstallSnapshot(r) => Some(r.vote.leader_id().node_id),
-    };
+    let sender = sender_of(&req);
     // Read the membership from the Raft core itself, not its metrics: right
     // after `initialize()` the metrics may not be published yet, and an
     // empty voter set would let a superseded lineage's RPC through.
@@ -637,6 +666,15 @@ pub async fn dispatch(
             "raft rpc from node {sender:?} refused: node {me} is the sole voter of this \
              group, so the sender leads another lineage (#4105)"
         );
+    }
+    if let RaftRpcRequest::InstallSnapshot(r) = &req {
+        let carried: Vec<NodeId> = r.meta.last_membership.membership().voter_ids().collect();
+        if crate::lineage_guard::refuses_snapshot(me, &carried, sender) {
+            anyhow::bail!(
+                "snapshot from node {sender:?} refused: it names node {me} as the only voter, \
+                 so it predates the lineage the sender leads (#4854)"
+            );
+        }
     }
     Ok(match req {
         RaftRpcRequest::AppendEntries(r) => RaftRpcResponse::AppendEntries(
@@ -682,6 +720,35 @@ impl SnapshotSendProgress {
     }
 }
 
+/// The replication targets whose latest Raft RPC failed: unreachable, or
+/// refused by the member. openraft's leader-side metrics keep a target's
+/// matched log id across RPC errors, so a member that acknowledged us once and
+/// refuses us now still reads as caught up there (#4104). Written by
+/// [`PartitionConnection`] at its single send choke point; read via
+/// [`crate::raft::RaftPartition::last_rpc_failed`].
+#[derive(Default)]
+pub struct FailedTargets(Mutex<HashSet<NodeId>>);
+
+impl FailedTargets {
+    /// Records the outcome of the latest answered RPC to `target`.
+    fn record(&self, target: NodeId, failed: bool) {
+        let mut targets = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if failed {
+            targets.insert(target);
+        } else {
+            targets.remove(&target);
+        }
+    }
+
+    /// Whether the latest RPC to `target` failed. `false` when none was sent.
+    pub fn contains(&self, target: NodeId) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&target)
+    }
+}
+
 /// The openraft [`RaftNetworkFactory`] for one partition: every connection it
 /// mints carries that partition's RPCs over the shared [`RaftTransport`].
 #[derive(Clone)]
@@ -696,6 +763,9 @@ pub struct PartitionNetwork {
     /// cannot replicate (#2241: a legacy partition-0 owner
     /// must not ship its legacy log before compacting it).
     outbound_open: Arc<AtomicBool>,
+    /// The capped payload size checks of each target (#4706 review).
+    size_checks: SenderCodecGates,
+    failed_targets: Arc<FailedTargets>,
 }
 
 impl PartitionNetwork {
@@ -724,7 +794,15 @@ impl PartitionNetwork {
             partition,
             snapshot_progress,
             outbound_open,
+            size_checks: SenderCodecGates::default(),
+            failed_targets: Arc::default(),
         }
+    }
+
+    /// The targets whose latest RPC failed, shared with the owning
+    /// [`RaftPartition`](crate::raft::RaftPartition).
+    pub fn failed_targets(&self) -> Arc<FailedTargets> {
+        self.failed_targets.clone()
     }
 }
 
@@ -741,6 +819,8 @@ impl RaftNetworkFactory<RaftConfig> for PartitionNetwork {
             target,
             snapshot_progress: self.snapshot_progress.clone(),
             outbound_open: self.outbound_open.clone(),
+            size_checks: self.size_checks.of(self.partition, target),
+            failed_targets: self.failed_targets.clone(),
         }
     }
 }
@@ -760,6 +840,8 @@ pub struct PartitionConnection {
     target: NodeId,
     snapshot_progress: Arc<SnapshotSendProgress>,
     outbound_open: Arc<AtomicBool>,
+    size_checks: CodecGate,
+    failed_targets: Arc<FailedTargets>,
 }
 
 impl PartitionConnection {
@@ -864,11 +946,16 @@ impl PartitionConnection {
         let rpc = loop {
             let rpc = RaftRpcRequest::AppendEntries(next);
             let checked = if rpc.heavy_codec() {
-                tokio::task::spawn_blocking(move || check_append_entries_size(rpc, cap))
+                let slot = self
+                    .size_checks
+                    .slot()
                     .await
-                    .map_err(|e| {
-                        self.unreachable(TransportError(format!("raft rpc size task: {e}")))
-                    })?
+                    .map_err(|e| self.unreachable(TransportError(e)))?;
+                let (checked, _slot) =
+                    codec_gate::run(slot, move || check_append_entries_size(rpc, cap))
+                        .await
+                        .map_err(|e| self.unreachable(TransportError(e)))?;
+                checked
             } else {
                 Ok(rpc)
             };
@@ -922,10 +1009,10 @@ impl PartitionConnection {
 /// forwarded unchanged: the prefix keeps the original `prev_log_id` and vote,
 /// so a `Conflict`, `HigherVote` or `PartialSuccess` means the same for the
 /// original request.
-pub(crate) fn prefix_response(
-    resp: AppendEntriesResponse<RaftConfig>,
-    truncated: Option<Option<crate::oraft::LogId>>,
-) -> AppendEntriesResponse<RaftConfig> {
+pub(crate) fn prefix_response<C: openraft::RaftTypeConfig>(
+    resp: AppendEntriesResponse<C>,
+    truncated: Option<Option<openraft::alias::LogIdOf<C>>>,
+) -> AppendEntriesResponse<C> {
     match (resp, truncated) {
         (AppendEntriesResponse::Success, Some(last)) => AppendEntriesResponse::PartialSuccess(last),
         (r, _) => r,
@@ -938,11 +1025,11 @@ pub(crate) fn prefix_response(
 /// `Conflict` on a request with no `prev_log_id` is impossible from a correct
 /// follower (the empty prefix always matches), so it is reported as `None`, a
 /// protocol fault the caller maps to a retryable network error.
-pub(crate) fn append_result(
-    resp: AppendEntriesResponse<RaftConfig>,
-    prev_log_id: Option<crate::oraft::LogId>,
-    last_log_id: Option<crate::oraft::LogId>,
-) -> Option<AppendResult<RaftConfig>> {
+pub(crate) fn append_result<C: openraft::RaftTypeConfig>(
+    resp: AppendEntriesResponse<C>,
+    prev_log_id: Option<openraft::alias::LogIdOf<C>>,
+    last_log_id: Option<openraft::alias::LogIdOf<C>>,
+) -> Option<AppendResult<C>> {
     Some(match resp {
         AppendEntriesResponse::Success => Ok(last_log_id),
         AppendEntriesResponse::PartialSuccess(log_id) => Ok(log_id),
@@ -1121,81 +1208,100 @@ impl PartitionConnection {
     async fn send_snapshot_chunked(
         &self,
         vote: crate::oraft::Vote,
-        mut snapshot: crate::oraft::Snapshot,
+        snapshot: crate::oraft::Snapshot,
         cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         per_chunk: std::time::Duration,
         chunk_size: usize,
     ) -> Result<SnapshotResponse<RaftConfig>, StreamingError<RaftConfig>> {
-        use std::io::SeekFrom;
+        send_snapshot_in_chunks(vote, snapshot, cancel, chunk_size, |req, total| {
+            let deadline =
+                snapshot_chunk_deadline(per_chunk, total, chunk_size as u64, req.done);
+            self.install_snapshot_chunk(req, deadline)
+        })
+        .await
+    }
+}
 
-        use futures_util::FutureExt;
-        use openraft::{ErrorSubject, ErrorVerb, ToStorageResult};
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+/// Sends `snapshot` as 0.9-wire `InstallSnapshot` chunks of `chunk_size` bytes.
+/// `send` carries one chunk; it also gets the size of the whole snapshot.
+pub(crate) async fn send_snapshot_in_chunks<C, SD, F, Fut>(
+    vote: openraft::alias::VoteOf<C>,
+    mut snapshot: openraft::alias::SnapshotOf<C, SD>,
+    cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
+    chunk_size: usize,
+    send: F,
+) -> Result<SnapshotResponse<C>, StreamingError<C>>
+where
+    C: openraft::RaftTypeConfig,
+    openraft::alias::VoteOf<C>: PartialOrd,
+    SD: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin + Send + 'static,
+    F: Fn(InstallSnapshotRequest<C>, u64) -> Fut + Send,
+    Fut: Future<Output = Result<InstallSnapshotResponse<C>, StreamingError<C>>> + Send,
+{
+    use std::io::SeekFrom;
 
-        // One id per transfer: a retransmission must never be taken for the
-        // continuation of an earlier aborted transfer.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        let snapshot_id = format!(
-            "{}-{}-{nanos}",
-            snapshot.meta.last_log_id.map(|l| l.index).unwrap_or(0),
-            std::process::id(),
-        );
-        let meta =
-            openraft_legacy::network_v1::SnapshotMeta::new(snapshot.meta.clone(), snapshot_id);
-        let subject = || {
-            (
-                ErrorSubject::Snapshot(Some(snapshot.meta.signature())),
-                ErrorVerb::Read,
-            )
-        };
-        let chunk_size = chunk_size.max(1);
-        let file = &mut snapshot.snapshot;
-        let end = file.seek(SeekFrom::End(0)).await.sto_res(subject)?;
-        file.seek(SeekFrom::Start(0)).await.sto_res(subject)?;
+    use futures_util::FutureExt;
+    use openraft::{ErrorSubject, ErrorVerb, ToStorageResult};
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-        let mut cancel = std::pin::pin!(cancel);
-        let mut offset: u64 = 0;
-        loop {
-            if let Some(closed) = cancel.as_mut().now_or_never() {
-                return Err(closed.into());
-            }
-            let mut buf = Vec::with_capacity(chunk_size);
-            while buf.len() < chunk_size {
-                if file.read_buf(&mut buf).await.sto_res(subject)? == 0 {
-                    break;
-                }
-            }
-            let n_read = buf.len() as u64;
-            let done = offset.saturating_add(n_read) >= end;
-            let req = InstallSnapshotRequest {
-                vote,
-                meta: meta.clone(),
-                offset,
-                data: buf,
-                done,
-            };
-            let deadline = snapshot_chunk_deadline(per_chunk, end, chunk_size as u64, done);
-            // Race the chunk RPC against cancellation: a cancel that lands
-            // while a (possibly size-scaled) RPC is pending must release the
-            // obsolete transfer at once, not after the deadline expires.
-            let resp = tokio::select! {
-                biased;
-                closed = cancel.as_mut() => return Err(closed.into()),
-                resp = self.install_snapshot_chunk(req, deadline) => resp?,
-            };
-            // Only a strictly HIGHER vote ends the transfer early (openraft
-            // turns it into HigherVote). A non-final chunk may legitimately
-            // answer a lower vote: the chunked receiver adopts the sender's
-            // vote only when the final chunk installs, so stopping on `!=`
-            // would report success before the snapshot is installed.
-            if done || resp.vote > vote {
-                return Ok(SnapshotResponse::new(resp.vote));
-            }
-            offset = offset.saturating_add(n_read);
+    // One id per transfer: a retransmission must never be taken for the
+    // continuation of an earlier aborted transfer.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let last_index = snapshot.meta.last_log_id.as_ref().map(|l| l.index);
+    let snapshot_id = format!("{}-{}-{nanos}", last_index.unwrap_or(0), std::process::id());
+    let meta = openraft_legacy::network_v1::SnapshotMeta::new(snapshot.meta.clone(), snapshot_id);
+    let subject = || {
+        (
+            ErrorSubject::Snapshot(Some(snapshot.meta.signature())),
+            ErrorVerb::Read,
+        )
+    };
+    let chunk_size = chunk_size.max(1);
+    let file = &mut snapshot.snapshot;
+    let end = file.seek(SeekFrom::End(0)).await.sto_res(subject)?;
+    file.seek(SeekFrom::Start(0)).await.sto_res(subject)?;
+
+    let mut cancel = std::pin::pin!(cancel);
+    let mut offset: u64 = 0;
+    loop {
+        if let Some(closed) = cancel.as_mut().now_or_never() {
+            return Err(closed.into());
         }
+        let mut buf = Vec::with_capacity(chunk_size);
+        while buf.len() < chunk_size {
+            if file.read_buf(&mut buf).await.sto_res(subject)? == 0 {
+                break;
+            }
+        }
+        let n_read = buf.len() as u64;
+        let done = offset.saturating_add(n_read) >= end;
+        let req = InstallSnapshotRequest {
+            vote: vote.clone(),
+            meta: meta.clone(),
+            offset,
+            data: buf,
+            done,
+        };
+        // Race the chunk RPC against cancellation: a cancel that lands
+        // while a (possibly size-scaled) RPC is pending must release the
+        // obsolete transfer at once, not after the deadline expires.
+        let resp = tokio::select! {
+            biased;
+            closed = cancel.as_mut() => return Err(closed.into()),
+            resp = send(req, end) => resp?,
+        };
+        // Only a strictly HIGHER vote ends the transfer early (openraft
+        // turns it into HigherVote). A non-final chunk may legitimately
+        // answer a lower vote: the chunked receiver adopts the sender's
+        // vote only when the final chunk installs, so stopping on `!=`
+        // would report success before the snapshot is installed.
+        if done || resp.vote > vote {
+            return Ok(SnapshotResponse::new(resp.vote));
+        }
+        offset = offset.saturating_add(n_read);
     }
 }
 
@@ -1236,6 +1342,15 @@ impl LocalCluster {
             .unwrap_or_else(|e| e.into_inner())
             .insert((partition, node), raft);
     }
+
+    /// Cuts `node` off: peers can no longer reach it until it registers again.
+    #[cfg(test)]
+    pub(crate) fn unregister(&self, partition: u64, node: NodeId) {
+        self.nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(partition, node));
+    }
 }
 
 impl RaftTransport for LocalCluster {
@@ -1275,6 +1390,8 @@ pub struct PeerTransport {
     /// This node's own feature support (#2585), the answer to
     /// [`RaftTransport::local_supports`].
     local: LocalFeatureSupport,
+    /// The capped encodes of each partition and target (#4706 review).
+    encodes: SenderCodecGates,
 }
 
 /// Whether this node's own binary supports a cluster feature (#2585). Always
@@ -1284,7 +1401,11 @@ pub type LocalFeatureSupport = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 impl PeerTransport {
     pub fn new(peers: PeerSet, local: LocalFeatureSupport) -> Self {
-        Self { peers, local }
+        Self {
+            peers,
+            local,
+            encodes: SenderCodecGates::default(),
+        }
     }
 }
 
@@ -1321,7 +1442,8 @@ impl PeerTransport {
         // this future on the AppendEntries deadline, and those misses
         // must land in the series as `outcome="cancelled"`.
         let encode_timer = crate::metrics::RaftRpcStageTimer::start("leader", "encode");
-        let (rpc, compressed) = encode_timer.finish(encode_request_offloaded(req).await)?;
+        let (rpc, compressed) = encode_timer
+            .finish(encode_request_offloaded(req, &self.encodes.of(partition, target)).await)?;
         crate::metrics::observe_raft_rpc_wire_bytes(kind, rpc.len());
         // Link acquisition (connect lock / handshake) can itself consume
         // the deadline; time it as its own guarded stage (#1933 review).
@@ -1406,7 +1528,7 @@ pub fn required_features_for_with(
     capability_of: nanobpmn_engine_core::model_capability::CapabilityOf,
 ) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_ADHOC_SCRIPT_TOOLS, FEATURE_ADHOC_TOOL_BOUNDARIES,
+        FEATURE_ADHOC_CONTAINER_OUTPUTS, FEATURE_ADHOC_SCRIPT_TOOLS, FEATURE_ADHOC_TOOL_BOUNDARIES,
         FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
         FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE, FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD,
         FEATURE_BOUNDARY_CANCELING_LISTENERS, FEATURE_CALLER_ATTRIBUTION,
@@ -1416,10 +1538,10 @@ pub fn required_features_for_with(
         FEATURE_EXPORTING_CONTROL, FEATURE_EXPORTING_REVISION, FEATURE_EXPORTING_SOFT_PAUSE,
         FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS, FEATURE_FANOUT_BYTE_BOUNDS,
         FEATURE_FANOUT_TEARDOWN_CONTINUATIONS, FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY,
-        FEATURE_IDENTITY_REVISION, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
-        FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_MESSAGE_CORRELATION_AUTHZ,
-        FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_RECEIVE_TASK,
-        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
+        FEATURE_IDENTITY_REVISION, FEATURE_JOB_PRIORITY, FEATURE_MESSAGE_BUFFERING,
+        FEATURE_MESSAGE_CORRELATION_ACK, FEATURE_MESSAGE_CORRELATION_ACK_V2,
+        FEATURE_MESSAGE_CORRELATION_AUTHZ, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
+        FEATURE_RECEIVE_TASK, FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY, FEATURE_RESOURCE_DELETION_DRAIN,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         FEATURE_SCOPE_TEARDOWN_STAGES, FEATURE_SIGNAL_OUTPUT_STAGING,
@@ -1598,6 +1720,33 @@ pub fn required_features_for_with(
             {
                 required.push(FEATURE_DEPLOYMENT_REUSED_DEFINITION);
             }
+            // #4222: an entry marked for the ad-hoc container output mappings
+            // would complete the container without them on a peer without
+            // the capability.
+            if item.adhoc_container_outputs && !required.contains(&FEATURE_ADHOC_CONTAINER_OUTPUTS)
+            {
+                required.push(FEATURE_ADHOC_CONTAINER_OUTPUTS);
+            }
+            // #4237: an activating entry is cluster version 23, and every
+            // replica latches each named capability on applying it, so a
+            // peer must advertise the latch AND every capability it names.
+            if !item.activate_capabilities.is_empty() {
+                let latch = crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH;
+                if !required.contains(&latch) {
+                    required.push(latch);
+                }
+                for name in &item.activate_capabilities {
+                    // A name outside the table cannot decode; the decoder
+                    // already refused it, so nothing to map here.
+                    if let Some(feature) = crate::raft::LATCHABLE_FEATURES
+                        .iter()
+                        .find(|f| **f == name.as_str())
+                        && !required.contains(feature)
+                    {
+                        required.push(feature);
+                    }
+                }
+            }
             // #3278 (#3357 review): an entry marked `usage_assigned_at` is
             // cluster version 14, undecodable on a peer without usage
             // metrics; a retained marked entry must not ship to one.
@@ -1763,6 +1912,10 @@ pub fn required_features_for_with(
                     terminate_suspended: true,
                     ..
                 } => FEATURE_CANCEL_SUSPENDED_INSTANCE,
+                // #4663: a legacy peer ignores the priority and diverges.
+                Command::UpdateJob {
+                    priority: Some(_), ..
+                } => FEATURE_JOB_PRIORITY,
                 // #2614: a legacy peer ignores failure variables and diverges.
                 Command::FailJob { ref variables, .. } if !variables.is_empty() => {
                     FEATURE_FAIL_JOB_VARIABLES
@@ -2359,6 +2512,69 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #4222: an entry marked for the ad-hoc container output mappings never
+    /// ships to a peer without `adhoc-container-outputs-v1` (it would
+    /// complete the container without them and diverge); an unmarked one
+    /// requires nothing.
+    #[test]
+    fn an_adhoc_container_outputs_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.adhoc_container_outputs = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #4237: an entry activating capabilities never ships to a peer that
+    /// lacks the latch or any capability it names (the peer would not
+    /// record the latch, or would apply the feature differently); an entry
+    /// activating nothing requires nothing.
+    #[test]
+    fn a_capability_activating_entry_requires_the_latch_and_each_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |features: &[&'static str]| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.activate_capabilities(features);
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert!(required_features_for(&req(&[])).is_empty());
+        for feature in crate::raft::LATCHABLE_FEATURES {
+            let mut required = required_features_for(&req(&[feature]));
+            required.sort_unstable();
+            let mut expected = vec![crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH, feature];
+            expected.sort_unstable();
+            assert_eq!(required, expected);
+        }
+        let all = required_features_for(&req(&crate::raft::LATCHABLE_FEATURES));
+        assert_eq!(all.len(), crate::raft::LATCHABLE_FEATURES.len() + 1);
+    }
+
     /// #3733: a configuration entry marked for the ordered distribution
     /// semantics never ships to a peer without `config-distribution-v1` (it
     /// would journal the previous release's records and diverge); the same
@@ -2762,6 +2978,8 @@ mod codec_tests {
                     usage_assigned_at: false,
                     scope_teardown_stages: false,
                     signal_output_staging: false,
+                    adhoc_container_outputs: false,
+                    activate_capabilities: Vec::new(),
                     subscription_process_id: false,
                     enforcement_policy_fenced: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
@@ -3785,6 +4003,8 @@ mod codec_tests {
                         usage_assigned_at: false,
                         scope_teardown_stages: false,
                         signal_output_staging: false,
+                        adhoc_container_outputs: false,
+                        activate_capabilities: Vec::new(),
                         subscription_process_id: false,
                         enforcement_policy_fenced: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
@@ -4376,7 +4596,9 @@ mod codec_tests {
     async fn heavy_rpc_codec_runs_off_the_async_worker() {
         let req = heavy_append_entries(16, 256 * 1024);
         let before = codec_on_this_thread();
-        let (wire, compressed) = encode_request_offloaded(req).await.expect("encode");
+        let (wire, compressed) = encode_request_offloaded(req, &CodecGate::inbound())
+            .await
+            .expect("encode");
         assert_eq!(
             codec_on_this_thread(),
             before,
@@ -4387,7 +4609,7 @@ mod codec_tests {
             "a multi-MB AppendEntries is compressed for the wire"
         );
 
-        let back = decode_request_offloaded(wire, compressed)
+        let (back, _) = decode_request_offloaded(&wire, compressed, &CodecGate::inbound())
             .await
             .expect("decode");
         assert_eq!(
@@ -4411,8 +4633,10 @@ mod codec_tests {
             None,
         ));
         let before = codec_on_this_thread();
-        let (wire, compressed) = encode_request_offloaded(req).await.expect("encode");
-        decode_request_offloaded(wire, compressed)
+        let (wire, compressed) = encode_request_offloaded(req, &CodecGate::inbound())
+            .await
+            .expect("encode");
+        decode_request_offloaded(&wire, compressed, &CodecGate::inbound())
             .await
             .expect("decode");
         assert_eq!(codec_on_this_thread(), before + 2);
@@ -4427,9 +4651,11 @@ mod codec_tests {
             None,
         ));
         assert_eq!(req.kind(), "vote");
-        let (wire, compressed) = encode_request_offloaded(req).await.expect("encode");
+        let (wire, compressed) = encode_request_offloaded(req, &CodecGate::inbound())
+            .await
+            .expect("encode");
         assert!(!compressed);
-        let back = decode_request_offloaded(wire, compressed)
+        let (back, _) = decode_request_offloaded(&wire, compressed, &CodecGate::inbound())
             .await
             .expect("decode");
         assert_eq!(back.kind(), "vote");
@@ -4443,17 +4669,135 @@ mod codec_tests {
         let req = heavy_append_entries(0, 0);
         assert!(!req.heavy_codec(), "empty AppendEntries is not heavy");
         let before = codec_on_this_thread();
-        let (wire, compressed) = encode_request_offloaded(req).await.expect("encode");
+        let (wire, compressed) = encode_request_offloaded(req, &CodecGate::inbound())
+            .await
+            .expect("encode");
         assert_eq!(
             codec_on_this_thread(),
             before + 1,
             "heartbeat encode hopped to the blocking pool"
         );
         assert!(!compressed);
-        let back = decode_request_offloaded(wire, compressed)
+        let (back, _) = decode_request_offloaded(&wire, compressed, &CodecGate::inbound())
             .await
             .expect("decode");
         assert_eq!(back.kind(), "append_entries");
         assert!(heavy_append_entries(1, 8).heavy_codec());
+    }
+
+    /// A runtime whose one blocking thread is held until the sender is dropped
+    /// or used, so every codec job queues behind it.
+    fn stalled_pool() -> (tokio::runtime::Runtime, std::sync::mpsc::Sender<()>) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        rt.spawn_blocking(move || {
+            let _ = held.recv();
+        });
+        (rt, release)
+    }
+
+    /// Codec jobs that ran on the pool's one thread, once its queue is empty.
+    async fn pool_codecs() -> usize {
+        let ran = tokio::task::spawn_blocking(codec_on_this_thread)
+            .await
+            .expect("the pool drains");
+        usize::try_from(ran).expect("small")
+    }
+
+    const DEADLINE: std::time::Duration = std::time::Duration::from_millis(5);
+
+    /// #4706 review: decodes whose callers gave up stay queued with their
+    /// payload while the blocking pool is stalled, so they keep their slots
+    /// and the next one is refused. Red before the fix: all of them queued.
+    #[test]
+    fn decodes_queued_on_a_stalled_pool_are_bounded() {
+        let cap = codec_gate::MAX_LARGE_INBOUND_RPCS;
+        let json = serde_json::to_string(&heavy_append_entries(1, 4096)).expect("ser");
+        let (wire, zip) = encode_rpc_payload(json);
+        assert!(zip);
+        let gate = CodecGate::inbound();
+        let (rt, release) = stalled_pool();
+        rt.block_on(async {
+            for _ in 0..cap {
+                let decode = decode_request_offloaded(&wire, zip, &gate);
+                assert!(tokio::time::timeout(DEADLINE, decode).await.is_err());
+            }
+            let extra = decode_request_offloaded(&wire, zip, &gate);
+            let extra = tokio::time::timeout(DEADLINE, extra).await;
+            assert!(
+                matches!(extra, Ok(Err(DecodeError::Refused))),
+                "refused at once"
+            );
+            // A control RPC is decoded inline and needs no slot.
+            let vote = serde_json::to_string(&RaftRpcRequest::Vote(
+                openraft::raft::VoteRequest::new(openraft::Vote::new(2, 1), None),
+            ))
+            .expect("ser");
+            let (_, slot) = decode_request_offloaded(&vote, false, &gate)
+                .await
+                .expect("a vote is decoded");
+            assert!(slot.is_none());
+
+            drop(release);
+            assert_eq!(pool_codecs().await, cap);
+            // The slot stays with the decoded request.
+            let held = decode_request_offloaded(&wire, zip, &gate)
+                .await
+                .expect("a drained pool decodes again");
+            assert_eq!(gate.available(), cap - 1);
+            drop(held);
+            assert_eq!(gate.available(), cap);
+        });
+    }
+
+    /// The sending side of the same class: timed-out retries wait for a slot
+    /// instead of queueing one more encode each.
+    #[test]
+    fn encodes_queued_on_a_stalled_pool_are_bounded() {
+        let cap = codec_gate::MAX_SENDER_CODEC_JOBS;
+        let gates = SenderCodecGates::default();
+        let (rt, release) = stalled_pool();
+        rt.block_on(async {
+            for _ in 0..cap * 3 {
+                let gate = gates.of(0, 1);
+                let encode = encode_request_offloaded(heavy_append_entries(1, 4096), &gate);
+                assert!(tokio::time::timeout(DEADLINE, encode).await.is_err());
+            }
+            assert_eq!(gates.of(0, 2).available(), cap, "targets are independent");
+            drop(release);
+            assert_eq!(pool_codecs().await, cap);
+            encode_request_offloaded(heavy_append_entries(1, 4096), &gates.of(0, 1))
+                .await
+                .expect("a drained pool encodes again");
+        });
+    }
+
+    /// The same for the size check in front of every AppendEntries.
+    #[test]
+    fn size_checks_queued_on_a_stalled_pool_are_bounded() {
+        let mut network = PartitionNetwork::new(Arc::new(NullTransport), 0, Arc::default());
+        let (rt, release) = stalled_pool();
+        rt.block_on(async {
+            for _ in 0..codec_gate::MAX_SENDER_CODEC_JOBS * 3 {
+                // A fresh connection each time, as a leader change makes one.
+                let mut conn = network.new_client(1, &BasicNode::default()).await;
+                let RaftRpcRequest::AppendEntries(req) = heavy_append_entries(1, 4096) else {
+                    unreachable!("an AppendEntries");
+                };
+                let send = conn.append_entries(req, RPCOption::new(DEADLINE));
+                assert!(tokio::time::timeout(DEADLINE, send).await.is_err());
+            }
+            assert_eq!(network.size_checks.of(0, 1).available(), 0);
+            drop(release);
+            pool_codecs().await;
+            assert_eq!(
+                network.size_checks.of(0, 1).available(),
+                codec_gate::MAX_SENDER_CODEC_JOBS
+            );
+        });
     }
 }

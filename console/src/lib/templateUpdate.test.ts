@@ -5,12 +5,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  conflictNotes,
+  lockfileMismatchWarning,
   planChangeCount,
   planIsClean,
   planNothingToDo,
   projectsNewlyUpdatable,
   projectsUsingPack,
+  postUpdateFailure,
   summarizeBatch,
+  takeableConflicts,
   targetTitle,
   toUpdateTarget,
   updatableProjectsUsingPack,
@@ -240,4 +244,53 @@ test("projectsNewlyUpdatable is empty when no target changed (unrelated update)"
     }),
   ];
   assert.deepEqual(projectsNewlyUpdatable(before, after), []);
+});
+
+test("#4427: a blocking post-update failure counts as errored, never updated", () => {
+  const failed = plan({
+    overwrite: ["package.json"],
+    applied: true,
+    postUpdate: {
+      ok: false,
+      error: "npm ci failed",
+      installedDeps: false,
+      generated: false,
+    },
+  });
+  assert.equal(postUpdateFailure(failed), "npm ci failed");
+  assert.equal(postUpdateFailure(plan({ applied: true })), null);
+  assert.deepEqual(summarizeBatch([{ name: "a", plan: failed }]), {
+    updated: [],
+    conflicted: [],
+    errored: ["a"],
+  });
+});
+
+test("takeableConflicts excludes what take-upstream cannot resolve", () => {
+  const p = plan({
+    conflicts: ["a", "b", "c"],
+    conflictDetails: [
+      { path: "a", reason: "diverged", message: "A", canTakeUpstream: true },
+      { path: "b", reason: "symlink", message: "B", canTakeUpstream: false },
+    ],
+  });
+  assert.deepEqual(takeableConflicts(p), ["a", "c"]);
+  assert.deepEqual(conflictNotes(p), { b: "B" });
+});
+
+test("lockfileMismatchWarning names the install that will (or must) run (#4434)", () => {
+  assert.equal(lockfileMismatchWarning(plan({})), null);
+  const clean = lockfileMismatchWarning(plan({ lockfileMismatch: true }));
+  assert.match(clean ?? "", /will run npm install instead of npm ci/);
+  const partial = lockfileMismatchWarning(
+    plan({ lockfileMismatch: true, conflicts: ["package.json"] }),
+  );
+  assert.match(partial ?? "", /not installed while conflicts remain/);
+  // The refresh outcome replaces the warning.
+  const done = plan({
+    lockfileMismatch: true,
+    applied: true,
+    postUpdate: { ok: true, installedDeps: true, generated: false },
+  });
+  assert.equal(lockfileMismatchWarning(done), null);
 });

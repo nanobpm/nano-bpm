@@ -534,12 +534,18 @@
     "apiBinding": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["spec"],
-      "description": "The OpenAPI endpoint surface (ADR 0058): a contract-first API where the toolkit derives the controller layer (typed request/response contracts + runtime validators + route table) from an OpenAPI document and the author writes only the delegated implementation per `operationId`. Coexists with `actions[]` (both mount together, first-match-wins) and is ejectable — `eject` (whole surface) or an `x-urban-eject: true` vendor extension on an operation skips generated validation and hands the delegate the raw request. Every operation MUST carry a unique `operationId` (the delegate module key + type stem); `urban check` fails closed otherwise.",
+      "if": { "not": { "required": ["enabled"] } },
+      "then": { "required": ["spec"] },
+      "description": "The OpenAPI endpoint surface (ADR 0058): a contract-first API where the toolkit derives the controller layer (typed request/response contracts + runtime validators + route table) from an OpenAPI document and the author writes only the delegated implementation per `operationId`. Coexists with `actions[]` (both mount together, first-match-wins) and is ejectable — `eject` (whole surface) or an `x-urban-eject: true` vendor extension on an operation skips generated validation and hands the delegate the raw request. Every operation MUST carry a unique `operationId` (the delegate module key + type stem); `urban check` fails closed otherwise. Declare `enabled: true` to use the conventional `openapi.yaml`, or name the document with `spec` (ADR 0059).",
       "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Turn the surface on (`true`, with `spec` defaulting to the conventional \"openapi.yaml\") or off (`false`, whatever else is declared). Optional when `spec` is given (ADR 0059)."
+        },
         "spec": {
           "type": "string",
-          "description": "OpenAPI 3.x document, app-root-relative (e.g. \"openapi.json\"). JSON is supported first; YAML is a fast-follow (ADR 0058 open questions)."
+          "default": "openapi.yaml",
+          "description": "OpenAPI 3.x document (YAML or JSON), app-root-relative. Optional with `enabled: true`, where it defaults to \"openapi.yaml\"."
         },
         "dir": {
           "type": "string",

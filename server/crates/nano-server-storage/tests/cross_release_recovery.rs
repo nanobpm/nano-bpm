@@ -16,7 +16,8 @@
 //!    must meet a record it cannot decode during replay. The test applies that
 //!    frozen contract to the storage this build writes and runs recovery over
 //!    it: the result must be the typed `UnknownVariant` error, never a silent
-//!    skip or rewind.
+//!    skip or rewind. `server/tests/downgrade_refusal_e2e.rs` checks the same
+//!    property with the previous release's own binary (nightly, #4005).
 //!
 //! # Refreshing the fixture at each release
 //!

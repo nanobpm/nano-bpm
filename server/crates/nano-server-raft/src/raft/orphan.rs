@@ -127,7 +127,7 @@ pub(super) async fn propose_orphan(
     };
     // No caller operationReference for an internal quarantine proposal (#1556).
     let failure = match batcher
-        .submit(command, orphan_now_millis(), None, None)
+        .submit(command, orphan_now_millis(), None, None, None)
         .await
     {
         Ok(item) => item
@@ -265,6 +265,10 @@ pub(super) fn wire_orphan_propose(
     let drainer = tokio::spawn(async move {
         let work = async move {
             while let Some((key, kind)) = rx.recv().await {
+                // #3772: a held member refuses every submission. Keep the
+                // report queued until the release instead of failing it back
+                // to the backlog, where nothing would re-drain it.
+                batcher.released().await;
                 if !propose_orphan(&batcher, &engine, epoch, key, kind).await {
                     break; // retired: the successor wires its own channel
                 }

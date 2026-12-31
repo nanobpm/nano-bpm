@@ -52,6 +52,15 @@ test("scopeKeyOptions appends distinct non-instance scopes, sorted", () => {
   assert.deepEqual(options, ["100", "200", "300"]);
 });
 
+test("scopeKeyOptions offers the viewed scope even when it holds no variables", () => {
+  assert.deepEqual(scopeKeyOptions("100", vars([["b", "300"]]), "200"), [
+    "100",
+    "200",
+    "300",
+  ]);
+  assert.deepEqual(scopeKeyOptions("100", [], "100"), ["100"]);
+});
+
 test("scopeKeyOptions orders non-instance scopes numerically, not lexically", () => {
   const options = scopeKeyOptions(
     "100",

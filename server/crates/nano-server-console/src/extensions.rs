@@ -1361,8 +1361,10 @@ pub fn save_trust(t: &TrustStore) -> std::io::Result<()> {
     std::fs::write(trust_path(), format!("{json}\n"))
 }
 
-/// Whether a pack's out-of-process code — a `lang`/`app` toolchain command, or
-/// a `trigger`/connector driver/worker child — may run without prompting.
+/// Whether an extension's `lang`/`app` toolchain command may run without
+/// prompting. Built-ins are pre-trusted. For code shipped **by an installed
+/// pack** (driver/worker children) use [`is_pack_code_trusted`]: a pack declares
+/// its own id, so the built-in shortcut must not apply to it.
 pub fn is_trusted(id: &str) -> bool {
     let t = load_trust();
     t.yolo || t.approved.contains(id) || builtin_ids().contains(id)
@@ -1372,19 +1374,25 @@ fn builtin_ids() -> BTreeSet<String> {
     builtin_extensions().into_iter().map(|e| e.id).collect()
 }
 
-/// Whether a **freshly downloaded** marketplace pack may run npm lifecycle
-/// scripts during its guarded dependency install ([`install_pack_deps`]).
+/// Whether code shipped by an **installed pack** (a trigger driver, a connector
+/// worker, npm lifecycle scripts during [`install_pack_deps`]) may run.
 ///
 /// Pure over an explicit [`TrustStore`] so the supply-chain policy is unit
 /// testable without a live trust file. Unlike [`is_trusted`], it deliberately
-/// omits the built-in-id shortcut: a pack fetched from npm is by definition
-/// **not** one of the bundled built-ins, so honouring a self-declared built-in
-/// id here would let any third-party pack spoof a built-in id (e.g. `node`) in
-/// its manifest and gain implicit trust to execute arbitrary install scripts.
-/// Trust therefore comes only from explicit user consent — the global `yolo`
-/// bypass or a prior approve-always of this exact pack id.
-fn install_scripts_trusted(trust: &TrustStore, id: &str) -> bool {
+/// omits the built-in-id shortcut: an installed pack is by definition **not**
+/// one of the bundled built-ins, so honouring a self-declared built-in id here
+/// would let any third-party pack spoof one (e.g. `node`) in its manifest and
+/// gain implicit trust to execute arbitrary code. Trust therefore comes only
+/// from explicit user consent — the global `yolo` bypass or a prior
+/// approve-always of this exact pack id.
+fn pack_code_trusted(trust: &TrustStore, id: &str) -> bool {
     trust.yolo || trust.approved.contains(id)
+}
+
+/// [`pack_code_trusted`] against the live trust store: the launch gate for a
+/// pack's out-of-process driver/worker (#460).
+pub fn is_pack_code_trusted(id: &str) -> bool {
+    pack_code_trusted(&load_trust(), id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1532,14 +1540,14 @@ pub fn install_from_npm(pkg: &str) -> Result<ExtManifest, String> {
             // `--ignore-scripts` by default (supply-chain guardrail). npm still
             // writes the `.bin/*` shims without running scripts, so the CLI resolves.
             //
-            // Trust is decided by [`install_scripts_trusted`], NOT [`is_trusted`]:
+            // Trust is decided by [`pack_code_trusted`], NOT [`is_trusted`]:
             // `m.id` is self-declared by the just-downloaded manifest, and
             // `is_trusted` treats any built-in id as trusted — so a third-party pack
             // could spoof a built-in id (e.g. `node`) to gain implicit trust and run
             // arbitrary npm lifecycle scripts. A pack fetched from npm is by
             // definition never a bundled built-in, so that shortcut must not apply
             // here; only explicit consent (yolo / a prior approve of this id) counts.
-            install_pack_deps(staging, install_scripts_trusted(&load_trust(), &m.id))?;
+            install_pack_deps(staging, pack_code_trusted(&load_trust(), &m.id))?;
         }
         Ok(m)
     })
@@ -3081,7 +3089,7 @@ mod tests {
         let none = TrustStore::default();
         assert!(is_trusted("node"), "built-in id trusted via is_trusted");
         assert!(
-            !install_scripts_trusted(&none, "node"),
+            !pack_code_trusted(&none, "node"),
             "a downloaded pack spoofing a built-in id must not be install-trusted"
         );
 
@@ -3090,7 +3098,7 @@ mod tests {
             yolo: true,
             approved: BTreeSet::new(),
         };
-        assert!(install_scripts_trusted(&yolo, "node"));
+        assert!(pack_code_trusted(&yolo, "node"));
 
         // An explicit approve-always of this exact pack id trusts it; a
         // different id (including a built-in one) stays untrusted.
@@ -3098,8 +3106,8 @@ mod tests {
             yolo: false,
             approved: ["evil-pack".to_string()].into_iter().collect(),
         };
-        assert!(install_scripts_trusted(&approved, "evil-pack"));
-        assert!(!install_scripts_trusted(&approved, "node"));
+        assert!(pack_code_trusted(&approved, "evil-pack"));
+        assert!(!pack_code_trusted(&approved, "node"));
     }
 
     #[test]

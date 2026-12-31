@@ -616,8 +616,10 @@ keeping every command serialized within its partition.
 A deployment is one or more **nodes** (processes). Every node is both a **broker**
 (owning a subset of partitions) and a **gateway** (accepts client connections for
 the *whole* cluster, forwarding operations it does not own to the node that does).
-Partition→node placement is deterministic (`partition_id % num_nodes`), so every
-node computes the same ownership map from static config with no coordinator.
+On the first start every node computes the same partition→node placement from its
+settings (`partition_id % num_nodes`). The nodes then store it as the **cluster
+layout**, and from then on the layout alone places partitions: the settings no
+longer do ([runbook](docs/runbook-cluster.md#the-stored-cluster-layout)).
 Single-node (the default, `NANOBPMN_NODES` unset) is byte-for-byte the historical
 behaviour.
 
@@ -661,8 +663,12 @@ is **3** (quorum 2, tolerates 1).
 ### What happens when a node is lost
 
 nanobpmn is **CP** (consistency over availability): a partition without a quorum
-refuses to commit rather than diverge — so there is **no split-brain and no data
-loss**, ever. Behaviour depends on which side of the cut you are on:
+refuses to commit rather than diverge — so there is **no split-brain and no loss
+of acknowledged work**. This holds for the server's default `quorum` replication,
+**not** for `leader-durable`, which `c8ctl nano start` uses unless you set
+`NANOBPMN_REPLICATION=quorum`. For operating steps, see the
+[three-machine cluster runbook](docs/runbook-cluster.md). Behaviour depends on
+which side of the cut you are on:
 
 - **Majority side (e.g. lose 1 of 3, `RF=3`).** The survivors hold quorum (2/3),
   **re-elect a new leader for the lost node's partitions within the election
@@ -688,16 +694,18 @@ a transient outage, so no operator action is needed.
 
 | Variable | Effect |
 | --- | --- |
-| `NANOBPMN_NODES=<url,url,…>` | Comma-separated node base URLs, **index = node id** (e.g. `http://10.0.0.1:8080,http://10.0.0.2:8080`). Unset (or one entry) ⇒ single node. |
+| `NANOBPMN_NODES=<url,url,…>` | Comma-separated node base URLs, **index = node id** (e.g. `http://10.0.0.1:8080,http://10.0.0.2:8080`). Unset (or one entry) ⇒ single node. Once the cluster layout is stored, the list only finds the other nodes. |
 | `NANOBPMN_INTERNAL_ADDR=<ip:port>` | Multi-node only: overrides the **bind address** of the dedicated internal cluster listener. `/cluster` is never served on the client port; it is always on this node's `NANOBPMN_NODES` port + 1000 (e.g. 8080 → 9080), which must be open between nodes, and an override must use that port (ADR 0070). The default bind is loopback only, so a cluster with nodes on different hosts needs `--listen <ip>` / `NANOBPM_LISTEN` or this override set to a reachable address; a loopback-bound node with peers on other hosts warns at startup (see [Cluster security](docs/security/cluster.md#ports-the-internal-cluster-listener)). |
-| `NANOBPMN_NODE_ID=<i>` | This node's id (index into `NANOBPMN_NODES`). Default `0`. |
+| `NANOBPMN_NODE_ID=<i>` | This node's id (index into `NANOBPMN_NODES`). Default `0`. A clustered node records it in its data directory (`node-identity.json`) on its first start, and refuses to start later with another id. A clustered node never starts with an id that is not an index into the list. |
 | `NANOBPMN_CLUSTER_SECRET=<secret>` | Shared secret peers present on the intra-cluster `/cluster` channel. **Required** for a multi-node topology: the node refuses to start without it. |
 | `NANOBPMN_CLUSTER_TLS=auto\|files\|off` | Cluster transport mode (#2575, ADR 0068). **Default `auto`** on a node with peers: every node derives the same ECDSA P-384 cluster CA from `NANOBPMN_CLUSTER_SECRET`, issues itself a short-lived certificate in memory and speaks **mutual TLS** on `/cluster`, whatever the scheme of the `NANOBPMN_NODES` URLs (plaintext is refused). `files` uses the PEM files below; `off` is plaintext with a startup warning (trusted networks only). `[cluster.mtls] mode` in the config file wins. See [`docs/security/cluster.md`](docs/security/cluster.md). |
 | `NANOBPMN_CLUSTER_TLS_CERT` / `NANOBPMN_CLUSTER_TLS_KEY` / `NANOBPMN_CLUSTER_TLS_CA` | PEM files for files-mode peer TLS on `/cluster` (#2302); setting them selects `files`. Generate P-384 material with `nanobpm-gateway-rest-server cluster-tls init/issue`. Cert + key: the internal cluster listener serves TLS and peers dial `wss://` (give `https://` URLs in `NANOBPMN_NODES`). Adding the CA turns on **mutual TLS**. A P-256 CA refuses to start; an expired node certificate refuses to start. An incomplete configuration refuses to start. |
 | `NANOBPMN_RAFT=on` | Enable per-partition Raft replication. Off ⇒ the single-homed, byte-identical path. |
-| `NANOBPMN_RF=<k>` | Replication factor: nodes per partition. Default `1`. Clamped to `[1, num_nodes]`. Use an odd node count with `RF=num_nodes` for fault tolerance. |
+| `NANOBPMN_RF=<k>` | Replication factor: nodes per partition. Default `1`. Clamped to `[1, num_nodes]`. Use an odd node count with `RF=num_nodes` for fault tolerance. Ignored, with a warning if it differs, once the cluster layout is stored. |
 | `NANOBPMN_REPLICATE_ACTIVATION=<mode>` | How the job-activation lock is handled under Raft (RF>1). Default under `quorum` ⇒ **`auto`**: a zero-config alias for **leader-local + soft digest** (identical to `digest`) — validated healthy across the whole payload/throughput range (2,400/s @ 50 KB, ~36k/s @ negligible payload; see PERFORMANCE.md). `1`/`quorum` ⇒ always **replicated** (strict lease; a per-activation quorum commit that collapses throughput at scale — unsafe at any non-trivial load, kept only for parity/testing). `0`/`off` ⇒ **leader-local** (lease in the leader's RAM only; immediate redelivery on failover). `digest` ⇒ leader-local **plus** a best-effort lease broadcast that narrows the failover redelivery window. All modes are at-least-once. See [`docs/adr/0002-leader-local-activation-and-lease-digest.md`](docs/adr/0002-leader-local-activation-and-lease-digest.md). |
-| `NANOBPMN_REPLICATION=<tier>` | Replication durability tier under Raft (RF>1). Default ⇒ **quorum** (acks after a majority commits + applies; zero data loss on node loss). `leader-durable` (`acks=1`) ⇒ the leader acks after its own local durable append+apply and ships to learners asynchronously (lowest latency; a just-acked tail can be lost on ungraceful leader loss, bounded — never divergent). See [`docs/adr/0003-write-path-durability-tiers.md`](docs/adr/0003-write-path-durability-tiers.md). |
+| `NANOBPMN_REPLICATION=<tier>` | Replication durability tier under Raft (RF>1). Default ⇒ **quorum** (acks after a majority commits + applies; zero data loss on node loss). `leader-durable` (`acks=1`) ⇒ the leader acks after its own local durable append+apply and ships to learners asynchronously (lowest latency; a just-acked tail can be lost on ungraceful leader loss, and more after some restarts or a network split: see the [runbook](docs/runbook-cluster.md#if-the-cluster-runs-leader-durable)). See [`docs/adr/0003-write-path-durability-tiers.md`](docs/adr/0003-write-path-durability-tiers.md). |
+| `NANOBPMN_READ_MODEL_REPLICAS=owner\|voters` | Which nodes keep the searchable data of a partition (#4603). Default **`owner`**: only its owner, so losing the owner makes that data unsearchable. `voters`: every voter, so any node can be lost. Needs quorum replication, `NANOBPMN_RF` equal to the number of nodes, history retention and `NANOBPMN_HISTORY_SPLIT` off, the local SQLite read model and a data directory; the node refuses to start otherwise. See the [runbook](docs/runbook-cluster.md#keep-searches-working-when-a-node-is-lost). |
+| `NANOBPMN_READ_MODEL_LOG_HOLD_MS=<ms>` | With `voters`: how long log cleanup waits for a voter's slow projection before it goes ahead and raises an alert. Default `60000`. |
 | `NANOBPMN_RAFT_HEARTBEAT_MS` / `_ELECTION_MIN_MS` / `_ELECTION_MAX_MS` | Leader heartbeat (default `250`) and randomized election window (defaults `500`/`1000`). |
 | `NANOBPMN_RAFT_SNAPSHOT_LOGS=<n>` | Snapshot every `n` applied entries (log compaction). Default `5000`. |
 | `NANOBPMN_ACTIVATION_FAIRNESS=off\|1\|2` | Fairness-aware job-activation routing across nodes. **Default `2`** (self-optimizing: caps each source by its live backlog, steering a worker's lease budget toward where the jobs are). `1` ⇒ rotation+quota only; `off` ⇒ strict local-first (historical). No-op on a single node. See [`docs/adr/0001-cluster-job-activation-fairness.md`](docs/adr/0001-cluster-job-activation-fairness.md). |
@@ -1189,7 +1197,7 @@ deliberately orthogonal — pick each axis independently for your workload.
 
 | If you want… | Tune | To |
 | --- | --- | --- |
-| **Lowest write latency** (small/medium concurrency) | `NANOBPMN_DURABILITY=async` + `NANOBPMN_REPLICATION=leader-durable` | Ack on the leader's local durable append+apply — no fsync-before-ack wait and no follower round-trip. Cost: a just-acked tail can be lost on an ungraceful leader loss (bounded, never divergent). |
+| **Lowest write latency** (small/medium concurrency) | `NANOBPMN_DURABILITY=async` + `NANOBPMN_REPLICATION=leader-durable` | Ack on the leader's local durable append+apply — no fsync-before-ack wait and no follower round-trip. Cost: a just-acked tail can be lost on an ungraceful leader loss, and more after some restarts or a network split ([runbook](docs/runbook-cluster.md#if-the-cluster-runs-leader-durable)). |
 | **Zero-data-loss durability** (the default) | leave `NANOBPMN_DURABILITY=sync`, `NANOBPMN_REPLICATION=quorum` | `200`/`204` means fsync'd locally **and** majority-committed. Strongest guarantee; highest per-write latency. |
 | **High throughput under worker over-provisioning** | Handled automatically by the default `NANOBPMN_REPLICATE_ACTIVATION=auto`; force with `=0` (leader-local) or `=digest` | `auto` already keeps activation off the Raft log for large-payload partitions (avoiding the ~125× collapse) while keeping strict leases for small ones. Force `=0`/`=digest` to keep the lease off the log unconditionally (~3× activation throughput). All modes stay at-least-once. |
 | **Even job drain across nodes** | on by default (`NANOBPMN_ACTIVATION_FAIRNESS=2`); set `=off` to disable | Default `2` caps each source by its live backlog so the deepest node drains fastest; `1` is rotation+quota only; `off` restores strict local-first. |
@@ -1207,7 +1215,8 @@ deliberately orthogonal — pick each axis independently for your workload.
   with a persistent `NANOBPMN_DATA_DIR` per node.
 - **Low latency (interactive workflows, modest concurrency):** `RF=3`,
   `NANOBPMN_DURABILITY=async`, `NANOBPMN_REPLICATION=leader-durable`,
-  `NANOBPMN_REPLICATE_ACTIVATION=digest`. Bounded-loss, self-healing failover.
+  `NANOBPMN_REPLICATE_ACTIVATION=digest`. Failover can lose
+  acknowledged work ([when, and how to avoid it](docs/runbook-cluster.md#if-the-cluster-runs-leader-durable)).
 - **Max throughput / benchmarking:** one partition led per node,
   `NANOBPMN_REPLICATE_ACTIVATION=0`. Job-drain fairness (`=2`) and create placement
   (`balanced`) are already on by default; set `NANOBPMN_CREATE_PLACEMENT=off` only

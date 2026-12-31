@@ -29,8 +29,8 @@
 //! `NANOBPMN_CLUSTER_TLS_SIG`; a release that predates it ignores the variable
 //! and signs with P-384 anyway, so pinning it is safe for every candidate.
 //!
-//! Ignored by default: it needs the old binary. Nightly workflow
-//! `upgrade-harness-nightly.yml`, job `cluster-tls-interop`.
+//! Ignored by default: it needs the old binary. Workflow
+//! `upgrade-harness.yml` (nightly and on merge batches), job `cluster-tls-interop`.
 
 #![allow(
     clippy::unwrap_used,
@@ -42,6 +42,7 @@ non-#[test] helper fns in tests/*.rs"
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+mod server_guard;
 #[path = "support/tls_cluster.rs"]
 mod tls_cluster;
 

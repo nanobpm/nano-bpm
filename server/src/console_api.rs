@@ -531,9 +531,13 @@ impl apis::instances::Instances for ServerImpl {
         _cookies: &CookieJar,
         query_params: &models::ListProcessDefinitionsQueryParams,
     ) -> Result<apis::instances::ListProcessDefinitionsResponse, ()> {
-        let rows = self.store.process_definitions();
+        // One summary per process id, aggregated in SQL (#4309): the
+        // version rows are never materialised.
+        let groups = self.store.process_definition_groups().map_err(|e| {
+            tracing::error!(error = %e, "console: reading process definition groups failed");
+        })?;
         let dto = nano_server_console::process_definition_groups(
-            &rows,
+            &groups,
             query_params.page.map(i64::from).unwrap_or(0),
             query_params.page_size.map(i64::from).unwrap_or(50),
             query_params.search.as_deref(),
@@ -552,7 +556,15 @@ impl apis::instances::Instances for ServerImpl {
         _cookies: &CookieJar,
         query_params: &models::ListProcessDefinitionVersionsQueryParams,
     ) -> Result<apis::instances::ListProcessDefinitionVersionsResponse, ()> {
-        let rows = self.store.process_definitions();
+        // Only the requested id's versions, read keyed by process id (#4309).
+        let rows = self
+            .store
+            .process_definitions_by_process_ids(std::slice::from_ref(
+                &query_params.process_definition_id,
+            ))
+            .map_err(|e| {
+                tracing::error!(error = %e, "console: reading process definition versions failed");
+            })?;
         let dto = nano_server_console::process_definition_versions(
             &rows,
             &query_params.process_definition_id,
@@ -1282,8 +1294,14 @@ impl apis::projects::Projects for ServerImpl {
                     // deps/gen internally, so a non-Urban builtin starter is a
                     // cheap no-op, and a flaky install/gen only logs a warning —
                     // it never fails the create the maker already succeeded at.
-                    let outcome =
-                        nano_server_console::projects::finalize_after_update(&project).await;
+                    let outcome = nano_server_console::projects::finalize_after_update(
+                        &project,
+                        nano_server_console::projects::DepsRefresh::Auto,
+                    )
+                    .await;
+                    if let Some(error) = &outcome.error {
+                        tracing::warn!(project = %project, error = %error, "post-create dependency install failed");
+                    }
                     for warning in &outcome.warnings {
                         tracing::warn!(project = %project, warning = %warning, "post-create refresh");
                     }
@@ -1533,11 +1551,18 @@ impl apis::projects::Projects for ServerImpl {
             Ok(Ok(mut plan)) => {
                 // On a clean apply, refresh the project (npm install + `urban gen`)
                 // so it runs without the maker manually re-installing deps and
-                // regenerating artifacts after a pack update. Best-effort: any
-                // problem is reported as a warning on the plan, not a failure.
+                // regenerating artifacts after a pack update. A failed install
+                // is reported as `postUpdate.ok: false` + `error` (the files are
+                // written but the app cannot boot, #4427); a failed gen is a
+                // warning.
                 if apply && plan.applied && plan.conflicts.is_empty() {
-                    plan.post_update =
-                        Some(nano_server_console::projects::finalize_after_update(&name).await);
+                    plan.post_update = Some(
+                        nano_server_console::projects::finalize_after_update(
+                            &name,
+                            plan.deps_refresh(),
+                        )
+                        .await,
+                    );
                 }
                 #[allow(
                     clippy::expect_used,
@@ -2110,6 +2135,10 @@ impl nano_server_console::ConsoleServer for ServerImpl {
         crate::raft_enabled()
     }
 
+    fn active_backlog(&self) -> i64 {
+        ServerImpl::active_backlog(self)
+    }
+
     fn recovery_counts(&self) -> crate::cluster::RecoveryCounts {
         crate::recovery_counts(self)
     }
@@ -2162,6 +2191,40 @@ impl nano_server_console::ConsoleServer for ServerImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4434: the conflict explanations and the lockfile warning flag survive
+    /// the generated wire model, which drops fields the spec does not declare.
+    #[test]
+    fn update_plan_conflict_details_round_trip_through_the_wire_model() {
+        use nano_server_console::projects::{ConflictDetail, ConflictReason, UpdatePlan};
+        let reasons = [
+            (ConflictReason::Diverged, "diverged"),
+            (ConflictReason::LockfileMismatch, "lockfile-mismatch"),
+            (ConflictReason::Symlink, "symlink"),
+            (ConflictReason::Unreadable, "unreadable"),
+        ];
+        let plan = UpdatePlan {
+            lockfile_mismatch: true,
+            conflict_details: reasons
+                .iter()
+                .map(|(reason, _)| ConflictDetail {
+                    path: "f".into(),
+                    reason: *reason,
+                    message: "why".into(),
+                    can_take_upstream: false,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let sent = serde_json::to_value(&plan).unwrap();
+        let wire: models::UpdatePlan = from_val(sent.clone());
+        let wire = serde_json::to_value(wire).unwrap();
+        assert_eq!(wire["lockfileMismatch"], true);
+        assert_eq!(wire["conflictDetails"], sent["conflictDetails"]);
+        for (i, (_, name)) in reasons.iter().enumerate() {
+            assert_eq!(wire["conflictDetails"][i]["reason"], *name);
+        }
+    }
 
     /// #3085: serialises every test here that points the process-global
     /// `NANOBPMN_PROJECTS_DIR` at its own fixture, so in-process `cargo test`
@@ -2352,6 +2415,15 @@ mod tests {
                     "key": key + 1, "instance_key": key, "scope_key": key, "name": "orderId",
                     "value": "\"o-1\"", "process_definition_id": "order",
                     "process_definition_key": "4"
+                }],
+                "element_instances": [{
+                    "element_instance_key": key + 2, "instance_key": key,
+                    "process_definition_id": "order", "process_definition_key": "4",
+                    "element_id": "review", "element_name": "Review PR",
+                    "element_type": "SERVICE_TASK", "state": 1,
+                    "start_date_ms": 1_700_000_000_500u64, "end_date_ms": 1_700_000_000_900u64,
+                    "scope_key": key, "incident_key": null, "has_incident": 0,
+                    "tenant_id": "<default>"
                 }]
             }
         })
@@ -2400,6 +2472,12 @@ mod tests {
                 assert!(a.segment.starts_with("history-p1-"));
                 assert_eq!(a.archived_at.timestamp_millis(), 1_700_000_100_000);
                 assert_eq!(d.variables[0].name, "orderId");
+                // Archived runs still map variable scopes to elements (#4583).
+                assert_eq!(d.element_instances_total, Some(1));
+                let runs = d.element_instances.unwrap();
+                assert_eq!(runs[0].key, (key + 2).to_string());
+                assert_eq!(runs[0].element_id, "review");
+                assert_eq!(runs[0].state, "Completed");
             }
             other => panic!("expected 200, got {other:?}"),
         }

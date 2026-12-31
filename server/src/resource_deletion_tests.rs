@@ -2,7 +2,7 @@ use apis::resource::DeleteResourceResponse as Resp;
 
 use super::*;
 
-async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+pub(crate) async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
     for _ in 0..3000 {
         if ok() {
             return;
@@ -106,13 +106,13 @@ async fn bounded_deletion_copy_times_out_a_stalled_local_proposal() {
 /// is left behind anywhere.
 #[tokio::test]
 async fn deletion_drains_a_live_instance_on_another_partition_until_it_ends() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -263,13 +263,13 @@ async fn deletion_funnels_fail_when_the_journal_write_is_not_durable() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -359,13 +359,13 @@ async fn draining_repeat_fails_retryably_when_the_drain_is_not_durable() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 1,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -446,13 +446,13 @@ async fn resource_deletion_stamps_operation_reference() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -764,13 +764,13 @@ async fn deferred_history_cleanup_stamps_operation_reference() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -1020,7 +1020,7 @@ async fn deleting_latest_version_re_resolves_latest() {
 /// panicking a debug server; the owner-only entry point refuses too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deletion_via_a_gateway_without_partition_0_fails_closed_without_panicking() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1029,7 +1029,7 @@ async fn deletion_via_a_gateway_without_partition_0_fails_closed_without_panicki
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     assert!(!topology.is_local(0), "node 1 does not host partition 0");
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -1805,13 +1805,13 @@ async fn drd_delete_history_fails_closed_on_a_lagging_raft_fence() {
 /// own loop, so the drain completes within one bounded pass.
 #[tokio::test]
 async fn stalled_deployment_reconcile_does_not_delay_drained_deletion_finalize() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()

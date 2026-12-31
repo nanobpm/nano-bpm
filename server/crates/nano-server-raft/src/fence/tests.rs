@@ -26,7 +26,10 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use super::{NO_LEADER, next_epoch, wins};
+use super::{
+    NO_LEADER, RECOVERY_EPOCH_STRIDE, RecoveryGenerationError, hand_back_epoch, next_epoch,
+    next_self_promotion_epoch, recovery_epoch, wins,
+};
 
 // --- Direct truth-table anchors (ADR 0019 / main.rs doc comments) ------------
 
@@ -71,6 +74,50 @@ fn next_epoch_fails_closed_at_ceiling() {
     // would regress the strictly-monotone fence and let a stale announcement
     // win. The exhaustion policy fails closed instead of wrapping.
     let _ = next_epoch(u64::MAX, 7, 2);
+}
+
+/// #4104: a fresh self-promoted log never carries the epoch a hand-back
+/// assigns, and supersedes it on every node that applied the hand-back.
+#[test]
+fn self_promotion_over_an_observer_skips_the_hand_back_epoch() {
+    let max = u64::MAX / RECOVERY_EPOCH_STRIDE;
+    for generation in [1, 2, max] {
+        let e = recovery_epoch(generation, 0).unwrap();
+        let handed = hand_back_epoch(e).unwrap();
+        let fresh = next_self_promotion_epoch(e, 3, 0, true);
+        assert_eq!((handed, fresh), (e + 1, e + 2));
+        assert!(wins(e, 3, fresh, 0), "it fences the observer");
+        assert!(wins(handed, 0, fresh, 0), "it is not a duplicate");
+        // The operator's generations are unaffected: this one is spent, as it
+        // was before the self-promotion, and the next one still wins.
+        assert!(matches!(
+            recovery_epoch(generation, fresh),
+            Err(RecoveryGenerationError::NotAbove { min, .. }) if min == generation + 1
+        ));
+        if generation < max {
+            let next = recovery_epoch(generation + 1, fresh).unwrap();
+            assert!(wins(fresh, 0, next, 4));
+        }
+    }
+}
+
+/// #4104: without an observer in the register nothing changes.
+#[test]
+fn self_promotion_without_an_observer_is_next_epoch() {
+    for (epoch, leader, me) in [(0, NO_LEADER, 2), (4, 7, 2), (4, 2, 2), (u64::MAX, 2, 2)] {
+        assert_eq!(
+            next_self_promotion_epoch(epoch, leader, me, false),
+            next_epoch(epoch, leader, me)
+        );
+    }
+    // Re-asserting our own hold never climbs.
+    assert_eq!(next_self_promotion_epoch(4, 2, 2, true), 4);
+}
+
+#[test]
+#[should_panic(expected = "fence epoch space exhausted")]
+fn self_promotion_over_an_observer_fails_closed_at_ceiling() {
+    let _ = next_self_promotion_epoch(u64::MAX - 1, 3, 0, true);
 }
 
 // --- A faithful in-Rust mirror of RaftHandoff.tla ----------------------------
@@ -408,4 +455,34 @@ fn recovery_generation_fails_closed() {
     }
     .to_string();
     assert!(msg.contains("at least 4"), "{msg}");
+}
+
+/// #4231 review: a recovery below the retained formed-epoch watermark is
+/// refused, naming the lowest generation whose epoch reaches it; a retry at
+/// the watermark, or anything above, is admitted.
+#[test]
+fn a_recovery_below_the_formed_watermark_is_refused() {
+    use super::{RECOVERY_EPOCH_STRIDE, RecoveryGenerationError, admit_over_formed};
+    let g = |n: u64| n * RECOVERY_EPOCH_STRIDE;
+    assert_eq!(admit_over_formed(g(3), None), Ok(()));
+    assert_eq!(admit_over_formed(g(3), Some(g(2))), Ok(()));
+    assert_eq!(admit_over_formed(g(3), Some(g(3))), Ok(()), "a retry");
+    assert_eq!(
+        admit_over_formed(g(3), Some(g(5))),
+        Err(RecoveryGenerationError::BelowFormed {
+            formed_epoch: g(5),
+            min: 5
+        })
+    );
+    // A watermark between two generations needs the next one up.
+    let between = g(5) + 1;
+    assert_eq!(
+        admit_over_formed(g(5), Some(between)),
+        Err(RecoveryGenerationError::BelowFormed {
+            formed_epoch: between,
+            min: 6
+        })
+    );
+    assert_eq!(admit_over_formed(g(6), Some(between)), Ok(()));
+    assert!(admit_over_formed(g(1), Some(u64::MAX)).is_err(), "total");
 }

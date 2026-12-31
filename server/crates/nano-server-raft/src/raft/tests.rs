@@ -1,7 +1,33 @@
 use std::collections::BTreeSet;
 
+/// #4020, #4043: bounded admission of client commands to the propose batcher.
+mod bounded_admission;
+/// #4552: logs compacted between choosing a range to replicate and reading it.
+mod compacted_while_sending;
+/// #4891: a panic in a Raft core task fails the test run.
+mod core_panic;
+/// #4295: a leadership change between a batch's gate gather and its proposal.
+mod gate_term_race;
 /// #3133: identity replication across failover and snapshot recovery.
 mod identity_replication;
+/// #4531: power loss at each step of a snapshot install.
+mod install_power_loss;
+/// #4711: leadership survives a large command's own log append.
+mod large_append;
+#[cfg(not(target_env = "msvc"))]
+mod large_events;
+/// #4497: a gap in the durable log is never applied across.
+mod log_gap;
+/// #4603: a voter's projection across a restart of the whole group.
+mod voter_restart;
+
+mod promotion_crash;
+/// #4891: a leader that campaigns again while its membership changes.
+mod reelect_membership;
+/// #5052: elections triggered faster than a vote is saved.
+mod repeated_elect;
+/// #4797: writes still waiting when a snapshot covers them.
+mod snapshot_over_pending_write;
 
 /// #3675: the app-side snapshot sender across real Raft groups.
 mod snapshot_transfer;
@@ -80,43 +106,6 @@ fn exporting_phase_changes_are_proposed_alone() {
 /// #2302 review: a command over the cap-derived limit is rejected to its
 /// caller instead of being appended into an entry no follower can decode;
 /// one within the limit is admitted.
-/// #4020: a client command that outlived its queue deadline is never
-/// proposed: it gets the retryable `Overloaded` rejection, and its lane's
-/// depth and observed wait are kept current for the admission gate.
-#[test]
-fn admit_submission_sheds_a_client_command_past_its_queue_deadline() {
-    let cmd = ReplicatedCommand::new(
-        Command::CancelInstance {
-            instance_key: 1,
-            terminate_suspended: false,
-        },
-        0,
-    );
-    let lane = Arc::new(LaneStats::default());
-    lane.depth.store(2, Ordering::Relaxed);
-    let queued = std::time::Instant::now() - std::time::Duration::from_millis(50);
-    let (tx, mut rx) = tokio::sync::oneshot::channel();
-    let mut subs = Vec::new();
-    let stale = Submission::with_admission(
-        cmd.clone(),
-        tx,
-        queued,
-        Some(queued + std::time::Duration::from_millis(10)),
-        Some(Arc::clone(&lane)),
-    );
-    assert_eq!(admit_submission(stale, u64::MAX, &mut subs), 0);
-    assert!(subs.is_empty(), "a shed command is never proposed");
-    assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Overloaded))));
-    assert_eq!(lane.depth.load(Ordering::Relaxed), 1);
-    assert!(lane.last_wait_ms.load(Ordering::Relaxed) >= 50);
-    // Engine-generated work (no deadline) is never shed, however old.
-    let (tx, _rx) = tokio::sync::oneshot::channel();
-    let old = Submission::with_admission(cmd, tx, queued, None, Some(Arc::clone(&lane)));
-    assert!(admit_submission(old, u64::MAX, &mut subs) > 0);
-    assert_eq!(subs.len(), 1);
-    assert_eq!(lane.depth.load(Ordering::Relaxed), 0);
-}
-
 #[test]
 fn admit_submission_rejects_commands_over_the_limit() {
     let cmd = ReplicatedCommand::new(
@@ -1528,6 +1517,84 @@ async fn concurrent_redeploys_each_resolve_their_own_metadata() {
     assert!(other.deployment.is_none());
 }
 
+/// #4136: a thrown error is attributed to the process its job has WHEN THE
+/// ERROR APPLIES. A `pa` -> `pb` migration ordered just before it (here in the
+/// same log entry) makes it `pb`'s: a read before the proposal would
+/// still say `pa` and show the error to `pa`'s readers.
+#[tokio::test]
+async fn a_thrown_error_is_attributed_to_the_process_it_applied_under() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+        .await
+        .expect("bootstrap single-voter raft");
+    let mut target = 0;
+    for id in ["pa", "pb"] {
+        let process = ProcessBuilder::new(id)
+            .start_event("s")
+            .service_task("t", "work")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .expect("valid process");
+        let bundle = nanobpmn_engine_core::DeploymentBundle {
+            processes: vec![process],
+            decisions: Vec::new(),
+            forms: Vec::new(),
+            resources: Vec::new(),
+        };
+        let item = part
+            .propose_result(Command::DeployBundle(bundle), 1)
+            .await
+            .expect("deploy");
+        target = item.deployment.expect("resolution").processes[0].1;
+    }
+    let created = part
+        .propose_result(Command::create_instance("pa"), 2)
+        .await
+        .expect("create");
+    assert!(created.error.is_none(), "{:?}", created.error);
+    assert!(created.job_error.is_none(), "only a thrown error has one");
+    part.propose_result(Command::activate_jobs("work", "w", 1, 60_000, 3), 3)
+        .await
+        .expect("activate");
+    let (instance, job) = engine
+        .with(|j| {
+            let job = j.state().jobs.values().next().expect("a job");
+            (job.instance_key, job.key)
+        })
+        .await;
+    // One entry, so the order is fixed: the migration applies first.
+    let batch = ReplicatedBatch::new(vec![
+        ReplicatedCommand::new(
+            Command::migrate_instance(instance, target, vec![("t".into(), "t".into())]),
+            4,
+        ),
+        ReplicatedCommand::new(Command::throw_job_error(job, "E", "m"), 4),
+    ]);
+    let mut items = part
+        .raft
+        .client_write(batch)
+        .await
+        .expect("write")
+        .data
+        .items;
+    let thrown = items.pop().expect("the throw's result");
+    let migrated = items.pop().expect("the migration's result");
+    assert!(migrated.error.is_none(), "{:?}", migrated.error);
+    assert!(thrown.error.is_none(), "{:?}", thrown.error);
+    let meta = thrown.job_error.expect("the thrown error's job");
+    assert_eq!(meta.process_id.as_deref(), Some("pb"));
+    assert_eq!(meta.job_type, "work");
+    // A rejected throw settled no job.
+    let again = part
+        .propose_result(Command::throw_job_error(job, "E", "m"), 5)
+        .await
+        .expect("propose");
+    assert!(again.error.is_some());
+    assert!(again.job_error.is_none());
+}
+
 /// #1570: proposing `CancelInstance` through `RaftPartition::propose`
 /// stamps the leader's soft-job deadline onto the replicated entry so the
 /// committed `Event::JobCanceled` carries the real lock deadline.
@@ -2419,6 +2486,86 @@ async fn a_competing_publisher_waits_for_the_publication_lock() {
     );
 }
 
+/// Serves the current snapshot while `publish` replaces it, just before the
+/// body is opened. The publisher gets time to unlink the replaced body; if the
+/// serve makes it wait, the serve goes on and the publisher finishes after it.
+async fn serve_while_publishing(
+    sm: &mut Arc<PartitionStateMachine>,
+    publish: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let old = sm
+        .current_snapshot()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("a published snapshot")
+        .path()
+        .to_path_buf();
+    let (replaced_tx, replaced_rx) = std::sync::mpsc::channel();
+    let body = old.clone();
+    sm.before_next_snapshot_replacement(move || {
+        replaced_tx.send(body.exists()).ok();
+    });
+    let runtime = tokio::runtime::Handle::current();
+    let (publisher_tx, publisher_rx) = std::sync::mpsc::channel();
+    sm.before_next_snapshot_open(move || {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let publisher = runtime.spawn(async move {
+            publish.await;
+            done_tx.send(()).ok();
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .ok();
+        publisher_tx.send(publisher).ok();
+    });
+    let served = sm.get_current_snapshot().await;
+    let mut served = served
+        .expect("a replaced snapshot must not fail the read: openraft stops the core on it")
+        .expect("a current snapshot");
+    let mut body = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut served.snapshot, &mut body)
+        .await
+        .expect("read the served body");
+    assert!(!body.is_empty(), "the served body is readable");
+    publisher_rx
+        .recv()
+        .expect("the publisher ran")
+        .await
+        .expect("publisher task");
+    assert!(
+        replaced_rx.recv().expect("the snapshot was replaced"),
+        "a body is unlinked only after it is no longer the current one"
+    );
+    assert!(!old.exists(), "the publisher replaced the served snapshot");
+}
+
+/// #4943: a leader serves its snapshot to a returning member while a build
+/// publishes a newer one and unlinks the served body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serving_a_snapshot_survives_a_build_that_replaces_it() {
+    let (mut sm, _dir, _meta, _build_member, _received) = publication_race_fixture().await;
+    let mut builder = sm.get_snapshot_builder().await;
+    serve_while_publishing(&mut sm, async move {
+        builder.build_snapshot().await.expect("racing build");
+    })
+    .await;
+}
+
+/// #4943: the same for an install, which also reaps every superseded body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serving_a_snapshot_survives_an_install_that_replaces_it() {
+    let (mut sm, _dir, donor_meta, _build_member, received) = publication_race_fixture().await;
+    let installer = sm.clone();
+    serve_while_publishing(&mut sm, async move {
+        installer
+            .install_snapshot_skip_adoption_for_test(&donor_meta, received)
+            .await
+            .expect("racing install");
+    })
+    .await;
+}
+
 /// #1664 review: a snapshot build captured BEFORE a divergence latch
 /// trips, released into publication AFTER it, must not publish — the
 /// diverged state can never become the durable boot baseline again.
@@ -2543,8 +2690,6 @@ async fn a_restart_after_a_divergence_refuses_local_state_until_resync() {
             snap_dir.clone(),
             Some(journal_dir.clone()),
             0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
         )
         .expect("state machine");
         let _ = sm.fail_stop_divergence(divergence.clone()).await;
@@ -2573,8 +2718,6 @@ async fn a_restart_after_a_divergence_refuses_local_state_until_resync() {
             snap_dir.clone(),
             Some(journal_dir.clone()),
             0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
         )
         .expect("restarted state machine"),
     );
@@ -2658,8 +2801,6 @@ async fn a_restart_after_a_divergence_refuses_local_state_until_resync() {
         snap_dir.clone(),
         Some(journal_dir.clone()),
         0,
-        false,
-        Arc::new(AtomicU64::new(u64::MAX)),
     )
     .expect("rebooted state machine");
     rebooted
@@ -2805,7 +2946,6 @@ async fn every_bootstrap_constructor_refuses_a_marked_partition() {
                     engine.clone(),
                     Arc::new(NullTransport),
                     Some(raft_dir.clone()),
-                    false,
                 )
                 .await
             }
@@ -2815,7 +2955,6 @@ async fn every_bootstrap_constructor_refuses_a_marked_partition() {
                     0,
                     engine.clone(),
                     Arc::new(NullTransport),
-                    false,
                 )
                 .await
             }
@@ -2852,10 +2991,9 @@ async fn compact_to_applied_forces_an_empty_replica_onto_the_snapshot() {
     let cluster = LocalCluster::default();
     let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
     let leader_engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-    let leader =
-        RaftPartition::bootstrap_member(0, 0, leader_engine, transport.clone(), None, false)
-            .await
-            .expect("boot leader");
+    let leader = RaftPartition::bootstrap_member(0, 0, leader_engine, transport.clone(), None)
+        .await
+        .expect("boot leader");
     cluster.register(0, 0, leader.raft.clone());
     let mut members = BTreeMap::new();
     members.insert(0, BasicNode::new("local-0"));
@@ -2899,10 +3037,9 @@ async fn compact_to_applied_forces_an_empty_replica_onto_the_snapshot() {
     );
 
     let follower_engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-    let follower =
-        RaftPartition::bootstrap_member(1, 0, follower_engine, transport.clone(), None, true)
-            .await
-            .expect("boot follower");
+    let follower = RaftPartition::bootstrap_member(1, 0, follower_engine, transport.clone(), None)
+        .await
+        .expect("boot follower");
     cluster.register(0, 1, follower.raft.clone());
     leader
         .add_learner(1, BasicNode::new("local-1"))
@@ -2922,6 +3059,145 @@ async fn compact_to_applied_forces_an_empty_replica_onto_the_snapshot() {
     follower.raft.shutdown().await.ok();
 }
 
+/// #4462: a follower whose snapshot install is slow must not campaign while
+/// it installs. The install's reply is postponed at the head of openraft's
+/// command queue, so its vote requests cannot be sent and its reply to the
+/// leader is held back too; ticks used to elect() anyway, raising its term once
+/// per election timeout and then flushing every queued vote request at once,
+/// which deposed the healthy leader (and so restarted the install). That holds
+/// too when the follower's core is descheduled for longer than an election
+/// timeout, so that a tick is the first thing it handles afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_snapshot_install_never_makes_the_follower_campaign() {
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+    let boot = |id: u64| {
+        let transport = transport.clone();
+        async move {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            let part = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport, None)
+                .await
+                .expect("boot member");
+            (part, engine)
+        }
+    };
+    let (leader, _) = boot(0).await;
+    let (peer, _) = boot(2).await;
+    cluster.register(0, 0, leader.raft.clone());
+    cluster.register(0, 2, peer.raft.clone());
+    let members = (0..3)
+        .map(|id| (id, BasicNode::new(format!("local-{id}"))))
+        .collect::<BTreeMap<_, _>>();
+    leader.initialize(members).await.expect("form group");
+    assert!(
+        wait_until(5_000, || leader.raft.metrics().borrow_watched().current_leader
+            == Some(0))
+        .await,
+        "leader elected without the third voter"
+    );
+    leader
+        .propose(deploy_command(), 1_000)
+        .await
+        .expect("deploy");
+    let compacted = leader.compact_to_applied(5_000).await.expect("compact");
+
+    // The third voter starts empty, so it needs the snapshot; the install
+    // adopts it in an engine turn, held here in place of a slow adoption.
+    // Its core runs on a thread of its own, which the test can stall.
+    let (stop_core, core_stopped) = tokio::sync::oneshot::channel::<()>();
+    let core_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("follower runtime");
+    let core = core_rt.handle().clone();
+    std::thread::spawn(move || core_rt.block_on(core_stopped).ok());
+    let (follower, engine) = core.spawn(boot(1)).await.expect("boot the follower");
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (holding, held_now) = tokio::sync::oneshot::channel::<()>();
+    let turn = tokio::spawn(async move {
+        engine
+            .with(move |_| {
+                holding.send(()).ok();
+                held.recv().is_err()
+            })
+            .await
+    });
+    held_now.await.expect("the engine turn is held");
+    let term = leader.raft.metrics().borrow_watched().current_term;
+    cluster.register(0, 1, follower.raft.clone());
+    assert!(
+        wait_until(10_000, || {
+            let m = follower.raft.metrics().borrow_watched().clone();
+            m.membership_config.voter_ids().any(|v| v == 1)
+        })
+        .await,
+        "the follower accepted the snapshot and learned it is a voter: {:?}, leader {:?}",
+        follower.raft.metrics().borrow_watched(),
+        leader.raft.metrics().borrow_watched()
+    );
+    // Several election timeouts (at most lease + 1 s each).
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert!(
+        follower
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .is_none_or(|l| l.index < compacted),
+        "the install is still held"
+    );
+    assert_eq!(
+        follower.raft.metrics().borrow_watched().current_term,
+        term,
+        "the installing follower campaigned"
+    );
+
+    // Deschedule the core for longer than an election timeout (at most lease +
+    // 1 s). Its peers can not reach it, so the first thing it handles once it
+    // resumes is a tick.
+    cluster.unregister(0, 1);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    core.spawn(async { std::thread::sleep(std::time::Duration::from_secs(4)) })
+        .await
+        .expect("stall the follower's core");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        follower.raft.metrics().borrow_watched().current_term,
+        term,
+        "the installing follower campaigned after its core was descheduled"
+    );
+    cluster.register(0, 1, follower.raft.clone());
+    // The leader reaches it again before the install ends.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    drop(release);
+    assert!(turn.await.expect("the held turn ends"));
+    assert!(
+        wait_until(10_000, || follower
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .is_some_and(|l| l.index >= compacted))
+        .await,
+        "the follower catches up once the install finishes"
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    for part in [&leader, &peer, &follower] {
+        let m = part.raft.metrics().borrow_watched().clone();
+        assert_eq!(
+            (m.current_term, m.current_leader),
+            (term, Some(0)),
+            "the leader survives the follower's install"
+        );
+    }
+    for part in [leader, peer, follower] {
+        part.raft.shutdown().await.ok();
+    }
+    drop(stop_core);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compact_to_applied_publishes_a_fresh_snapshot_over_a_same_index_one() {
     // #2241: an existing snapshot can already sit at the applied index yet
@@ -2935,7 +3211,6 @@ async fn compact_to_applied_publishes_a_fresh_snapshot_over_a_same_index_one() {
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport,
         None,
-        false,
     )
     .await
     .expect("boot");
@@ -2997,7 +3272,6 @@ async fn a_held_member_replicates_nothing_until_released() {
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport.clone(),
         None,
-        false,
     )
     .await
     .expect("boot leader");
@@ -3026,7 +3300,6 @@ async fn a_held_member_replicates_nothing_until_released() {
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport.clone(),
         None,
-        true,
     )
     .await
     .expect("boot follower");
@@ -3061,6 +3334,120 @@ async fn a_held_member_replicates_nothing_until_released() {
     follower.raft.shutdown().await.ok();
 }
 
+/// #5061: a snapshot build that was already running counts as published before
+/// the core hears that it finished. Until then the core ignores a trigger, so
+/// a compaction that asked only once waited for a build nobody had started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_to_applied_is_not_lost_while_another_build_finishes() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let leader = Arc::new(
+        RaftPartition::bootstrap_member(0, 0, engine, Arc::new(NullTransport), None)
+            .await
+            .expect("boot leader"),
+    );
+    let members = BTreeMap::from([(0, BasicNode::new("local-0"))]);
+    leader.initialize(members).await.expect("form group");
+    assert!(
+        wait_until(10_000, || leader.raft.metrics().borrow_watched().current_leader
+            == Some(0))
+        .await,
+        "leader elected"
+    );
+    leader
+        .propose(deploy_command(), 1_000)
+        .await
+        .expect("deploy");
+
+    // Park the first build once it is published. The core cannot hear that it
+    // finished until the build is released, however late this test runs.
+    let (reached, release) = (
+        Arc::new(tokio::sync::Barrier::new(2)),
+        Arc::new(tokio::sync::Barrier::new(2)),
+    );
+    leader.arm_build_publish_barrier((reached.clone(), release.clone()));
+    let builds = leader.published_build_count();
+    leader.raft.trigger().snapshot().await.expect("trigger");
+    tokio::time::timeout(std::time::Duration::from_secs(10), reached.wait())
+        .await
+        .expect("the first build is published");
+    assert_eq!(leader.published_build_count(), builds + 1);
+    let compacting = leader.clone();
+    let compaction = tokio::spawn(async move { compacting.compact_to_applied(5_000).await });
+    // The compaction triggers its own build while the core is still unaware
+    // that the first one finished. The round trip queues behind that trigger,
+    // so the core has handled it before it may learn of the finished build.
+    assert!(
+        wait_until(4_000, || leader.compaction_trigger_count() > 0).await,
+        "the compaction asked for a build"
+    );
+    leader
+        .raft
+        .with_raft_state(|_| ())
+        .await
+        .expect("the core handled the trigger");
+    release.wait().await;
+    compaction
+        .await
+        .expect("join")
+        .expect("the compaction builds its own snapshot");
+    leader.raft.shutdown().await.ok();
+}
+
+/// #5061: a build that was already running can have captured an index below the
+/// one a compaction must cover. When it publishes, a build is new but does not
+/// cover enough, so the compaction must still ask for another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_to_applied_builds_again_after_an_older_capture_is_published() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let leader = Arc::new(
+        RaftPartition::bootstrap_member(0, 0, engine, Arc::new(NullTransport), None)
+            .await
+            .expect("boot leader"),
+    );
+    let members = BTreeMap::from([(0, BasicNode::new("local-0"))]);
+    leader.initialize(members).await.expect("form group");
+    assert!(
+        wait_until(10_000, || leader.raft.metrics().borrow_watched().current_leader
+            == Some(0))
+        .await,
+        "leader elected"
+    );
+
+    // Hold every build permit so the first build parks after its capture. The
+    // core and the state machine work in order, so the entry proposed after the
+    // trigger is applied after that capture.
+    let permits = snapshot_build_sem()
+        .acquire_many(snapshot_build_concurrency().max(1))
+        .await
+        .expect("hold every build permit");
+    let builds = leader.published_build_count();
+    leader.raft.trigger().snapshot().await.expect("trigger");
+    leader
+        .propose(deploy_command(), 1_000)
+        .await
+        .expect("deploy");
+    let compacting = leader.clone();
+    let compaction = tokio::spawn(async move { compacting.compact_to_applied(5_000).await });
+    // The compaction has read the published count, and asked for a build, while
+    // the first one is still parked.
+    assert!(
+        wait_until(4_000, || leader.compaction_trigger_count() > 0).await,
+        "the compaction asked for a build"
+    );
+    assert_eq!(leader.published_build_count(), builds, "still parked");
+    drop(permits);
+    let covered = compaction
+        .await
+        .expect("join")
+        .expect("the compaction builds a snapshot that covers the later entry");
+    assert!(leader.compaction_indices().1 >= covered);
+    assert!(
+        leader.published_build_count() >= builds + 2,
+        "the first build did not cover the later entry"
+    );
+    leader.raft.shutdown().await.ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compact_to_applied_on_a_rebooted_durable_member_covers_its_whole_log() {
     // #2241: a restarted durable member re-applies its persisted (legacy)
@@ -3074,7 +3461,6 @@ async fn compact_to_applied_on_a_rebooted_durable_member_covers_its_whole_log() 
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport.clone(),
         Some(raft_dir.clone()),
-        false,
     )
     .await
     .expect("boot");
@@ -3112,7 +3498,6 @@ async fn compact_to_applied_on_a_rebooted_durable_member_covers_its_whole_log() 
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport,
         Some(raft_dir.clone()),
-        false,
     )
     .await
     .expect("reboot");
@@ -3148,7 +3533,6 @@ async fn compact_to_applied_on_a_rebooted_member_with_an_uncommitted_suffix_succ
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport.clone(),
         Some(raft_dir.clone()),
-        false,
     )
     .await
     .expect("boot");
@@ -3213,7 +3597,6 @@ async fn compact_to_applied_on_a_rebooted_member_with_an_uncommitted_suffix_succ
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport,
         Some(raft_dir.clone()),
-        false,
     )
     .await
     .expect("reboot");
@@ -3248,10 +3631,9 @@ async fn a_marked_partition_self_heals_from_the_leader_snapshot() {
     // Leader: a sole voter that commits, snapshots and PURGES its log, so a
     // returning replica can only catch up from the snapshot.
     let leader_engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-    let leader =
-        RaftPartition::bootstrap_member(0, 0, leader_engine, transport.clone(), None, false)
-            .await
-            .expect("boot leader");
+    let leader = RaftPartition::bootstrap_member(0, 0, leader_engine, transport.clone(), None)
+        .await
+        .expect("boot leader");
     cluster.register(0, 0, leader.raft.clone());
     let mut members = BTreeMap::new();
     members.insert(0, BasicNode::new("local-0"));
@@ -3327,16 +3709,15 @@ async fn a_marked_partition_self_heals_from_the_leader_snapshot() {
     )
     .expect("persist marker");
     // Every NORMAL constructor still refuses it (#1691).
-    let refused =
-        RaftPartition::bootstrap_fresh_receiver(1, 0, engine.clone(), transport.clone(), true)
-            .await
-            .err()
-            .expect("a fresh receiver refuses a marked partition");
+    let refused = RaftPartition::bootstrap_fresh_receiver(1, 0, engine.clone(), transport.clone())
+        .await
+        .err()
+        .expect("a fresh receiver refuses a marked partition");
     assert!(refused.downcast_ref::<DivergedBootRefused>().is_some());
 
     // The server's receiver path heals instead of refusing.
     let recovering =
-        RaftPartition::bootstrap_receiver_healing(1, 0, engine.clone(), transport.clone(), true)
+        RaftPartition::bootstrap_receiver_healing(1, 0, engine.clone(), transport.clone())
             .await
             .expect("the recovery receiver boots a marked partition");
     assert!(recovering.is_recovering());
@@ -3404,16 +3785,11 @@ async fn a_recovery_member_refuses_entries_and_needs_a_marker() {
     let journal_dir = unique_log_dir("1701-refuse");
     std::fs::create_dir_all(&journal_dir).expect("journal dir");
     let engine = durable_engine(&journal_dir);
-    let err = RaftPartition::bootstrap_recovery_receiver(
-        0,
-        0,
-        engine.clone(),
-        Arc::new(NullTransport),
-        false,
-    )
-    .await
-    .err()
-    .expect("no marker, no recovery boot");
+    let err =
+        RaftPartition::bootstrap_recovery_receiver(0, 0, engine.clone(), Arc::new(NullTransport))
+            .await
+            .err()
+            .expect("no marker, no recovery boot");
     assert!(err.to_string().contains("no divergence marker"), "{err}");
     assert!(
         !engine.with(|j| j.is_fenced()).await,
@@ -3480,7 +3856,6 @@ async fn a_marked_partition_is_fenced_even_when_snapshot_setup_fails() {
                     engine.clone(),
                     Arc::new(NullTransport),
                     Some(blocker.clone()),
-                    false,
                 )
                 .await
             }
@@ -3490,7 +3865,6 @@ async fn a_marked_partition_is_fenced_even_when_snapshot_setup_fails() {
                     0,
                     engine.clone(),
                     Arc::new(NullTransport),
-                    false,
                 )
                 .await
             }
@@ -3615,16 +3989,8 @@ async fn a_quarantined_snapshot_survives_the_next_constructor_sweep() {
         .await;
     drop(sm);
     // The next member on the same dir runs the constructor sweep.
-    let next = PartitionStateMachine::new(
-        engine.clone(),
-        0,
-        dir.clone(),
-        None,
-        0,
-        false,
-        Arc::new(AtomicU64::new(u64::MAX)),
-    )
-    .expect("next member");
+    let next =
+        PartitionStateMachine::new(engine.clone(), 0, dir.clone(), None, 0).expect("next member");
     assert!(
         read_snapshot_ptr(&dir).is_none(),
         "no live baseline remains"
@@ -3757,8 +4123,6 @@ async fn install_snapshot_publishes_size_metric_and_reaps_superseded_files() {
             PartitionStateMachine::temp_snapshot_dir(0),
             None,
             DST_NODE,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
         )
         .expect("snapshot dir"),
     );
@@ -4117,7 +4481,6 @@ async fn fresh_receiver_starts_empty_and_the_guard_rejects_a_lineage() {
         0,
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         Arc::new(NullTransport),
-        false,
     )
     .await
     .expect("a fresh receiver boots empty");
@@ -4323,17 +4686,15 @@ async fn snapshot_captures_compact_state_and_installs_into_a_fresh_replica() {
         !dst_state.processes.is_empty(),
         "the deployed definition transferred in the snapshot"
     );
-    // Install sheds the source's terminal shells (they are done and already
-    // durable in the read model at the source; they never flow through this
-    // replica's exporter), but the live instance transfers intact.
+    // #4517: the source's ended instance transfers too, since this replica may
+    // lead next and serve the member that has yet to project it.
     assert!(
         dst_state.instances.contains_key(&active_key),
         "the in-flight instance transferred and stays resident after install"
     );
     assert_eq!(
-        dst_state.instances.len(),
-        1,
-        "only the in-flight instance is resident; the terminal shell was shed"
+        dst_state.instances, src_state.instances,
+        "the ended instance is kept until it is projected"
     );
 }
 
@@ -4683,16 +5044,7 @@ async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it()
         })
         .await;
         let mut src_sm: Arc<PartitionStateMachine> = Arc::new(
-            PartitionStateMachine::new(
-                src,
-                0,
-                snap_dir.clone(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("state machine"),
+            PartitionStateMachine::new(src, 0, snap_dir.clone(), None, 0).expect("state machine"),
         );
         src_sm
             .meta()
@@ -4717,16 +5069,8 @@ async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it()
         "the fresh engine starts empty"
     );
     let dst_sm: Arc<PartitionStateMachine> = Arc::new(
-        PartitionStateMachine::new(
-            dst.clone(),
-            0,
-            snap_dir.clone(),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("reopen state machine"),
+        PartitionStateMachine::new(dst.clone(), 0, snap_dir.clone(), None, 0)
+            .expect("reopen state machine"),
     );
 
     // The snapshot was RETAINED (not deleted) and its applied metadata adopted.
@@ -4752,6 +5096,87 @@ async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it()
     );
 }
 
+/// #4059: the snapshot an INSTALL published (not a local build) is a real
+/// restart recovery point: a brand-new engine over the same snapshot dir
+/// adopts its applied index and reads the engine state back from its body.
+#[tokio::test]
+async fn an_installed_snapshot_is_read_back_after_a_restart() {
+    use openraft::CommittedLeaderId;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = DirGuard(unique_log_dir("4059-install-restart"));
+    let snap_dir = dir.0.join("snapshots");
+    let open = |engine: &DeepthiHandle| {
+        Arc::new(
+            PartitionStateMachine::new(engine.clone(), 0, snap_dir.clone(), None, 0)
+                .expect("state machine"),
+        )
+    };
+    let applied = LogId::new(crate::oraft::leader_id(1, 0), 42);
+
+    // The leader's snapshot at index 42, as the bytes a transfer delivers.
+    let src = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    src.with(|j| {
+        j.apply_command_at(deploy_command(), 1)
+            .expect("deploy")
+            .1
+            .blocking_wait();
+    })
+    .await;
+    let mut src_sm: Arc<PartitionStateMachine> =
+        Arc::new(PartitionStateMachine::new_temp(src.clone(), 0).expect("snapshot dir"));
+    src_sm
+        .meta()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_last_applied(Some(applied));
+    let mut builder = src_sm.get_snapshot_builder().await;
+    let mut snap = builder.build_snapshot().await.expect("build snapshot");
+    let mut bytes = Vec::new();
+    snap.snapshot
+        .read_to_end(&mut bytes)
+        .await
+        .expect("read snapshot body");
+
+    // Boot 1: an empty replica receives and installs it, then stops.
+    {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let mut sm = open(&engine);
+        let mut received = sm
+            .begin_receiving_snapshot()
+            .await
+            .expect("begin receiving snapshot");
+        received.write_all(&bytes).await.expect("write body");
+        received.flush().await.expect("flush body");
+        sm.install_snapshot(&snap.meta, received)
+            .await
+            .expect("install snapshot");
+    }
+
+    // Boot 2: nothing survives but the snapshot dir.
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let sm = open(&engine);
+    let (last_applied, _) = sm.clone().applied_state().await.expect("applied state");
+    assert_eq!(
+        last_applied,
+        Some(applied),
+        "the installed index is adopted"
+    );
+    assert!(
+        engine.with(|j| j.state().processes.is_empty()).await,
+        "the fresh engine starts empty"
+    );
+    sm.restore_from_current_snapshot()
+        .await
+        .expect("restore from the installed snapshot");
+    let expected = src.with(|j| j.state().processes.clone()).await;
+    assert!(!expected.is_empty(), "the source has a deployed process");
+    assert_eq!(
+        engine.with(|j| j.state().processes.clone()).await,
+        expected,
+        "the engine state is read back from the installed snapshot"
+    );
+}
+
 /// The purge-hole → snapshot-fallback boot detector (issue #111): a node that
 /// rejoins after being down longer than the leader's log-retention window has
 /// a committed index beyond what its local snapshot covers, and the log entries
@@ -4763,10 +5188,11 @@ async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it()
 /// the range, and an empty/uncommitted dir are all NOT holes.
 #[tokio::test]
 async fn durable_log_purge_hole_detection_pins_the_boundary() {
+    use openraft::CommittedLeaderId;
     use openraft::storage::RaftLogStorage;
 
-    fn lid(index: u64) -> LogId {
-        LogId::new(crate::oraft::leader_id(1, 0), index)
+    fn lid(index: u64) -> LogId<NodeId> {
+        LogId::new(CommittedLeaderId::new(1, 0), index)
     }
 
     // Build a durable dir with the given committed/last_purged markers (via the
@@ -4951,6 +5377,47 @@ async fn apply_entry(
     sm.apply_entries(vec![entry]).await
 }
 
+/// #4603: an entry's journaled record carries the latest instant its commands
+/// were proposed with, never the applying replica's clock, so every voter's
+/// read model dates the entry's rows identically.
+#[tokio::test]
+async fn applied_entry_records_the_proposed_instant_on_every_replica() {
+    let mut recorded = Vec::new();
+    for replica in 0..2 {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine
+            .with(move |j| j.set_exporter(tx, Arc::new(AtomicU64::new(0))))
+            .await;
+        let sm = Arc::new(PartitionStateMachine::new_temp(engine, 0).expect("snapshot dir"));
+        let command = ReplicatedCommand::new;
+        apply_entry(
+            &sm,
+            1,
+            vec![
+                command(wait_process_command(), 9_000),
+                command(Command::create_instance("w"), 7_000),
+            ],
+        )
+        .await
+        .expect("applies");
+        apply_entry(&sm, 2, vec![command(Command::create_instance("w"), 9_500)])
+            .await
+            .expect("applies");
+        let instants: Vec<(u64, u64)> = rx
+            .try_iter()
+            .flat_map(|b| b.events.iter().cloned().collect::<Vec<_>>())
+            .filter_map(|e| match e {
+                Event::RaftEntryApplied { index, at_ms, .. } => Some((index, at_ms)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(instants, [(1, 9_000), (2, 9_500)], "replica {replica}");
+        recorded.push(instants);
+    }
+    assert_eq!(recorded[0], recorded[1]);
+}
+
 /// `parent` calls `child`, which runs a chain of `len` pass-through
 /// gateways: each instance fits a small budget the call tree exceeds.
 fn budget_call_chain(len: usize) -> Vec<Command> {
@@ -5035,7 +5502,7 @@ async fn budget_semantics_stamp_yields_identical_events_on_every_replica() {
             out.push(Some(
                 applied
                     .into_iter()
-                    .flat_map(|r| r.items.into_iter().map(|i| i.events))
+                    .flat_map(|r| r.items.into_iter().map(|i| Arc::unwrap_or_clone(i.events)))
                     .collect(),
             ));
         }
@@ -6038,16 +6505,7 @@ async fn durable_snapshot_index_probes_the_log_dirs_snapshot_subdir() {
     assert_eq!(durable_snapshot_index(&dir), None);
     let engine = durable_engine(&dir.join("journal"));
     let mut sm = Arc::new(
-        PartitionStateMachine::new(
-            engine.clone(),
-            0,
-            snap_dir.clone(),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("sm"),
+        PartitionStateMachine::new(engine.clone(), 0, snap_dir.clone(), None, 0).expect("sm"),
     );
     apply_entry(
         &sm,
@@ -6065,6 +6523,106 @@ async fn durable_snapshot_index_probes_the_log_dirs_snapshot_subdir() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #4303 review: the hand-off target probe discards ONLY a positively
+/// unseeded directory; unreadable, corrupt or ambiguous state is an error,
+/// never "unseeded" (the infallible `durable_snapshot_index` folds all of
+/// these into `None`).
+#[test]
+fn handoff_target_probe_fails_closed_on_unclassifiable_state() {
+    let dir = unique_log_dir("4303-probe");
+    // Missing and empty directories are unseeded.
+    assert_eq!(
+        probe_handoff_target_dir(&dir).expect("missing"),
+        HandoffTargetDir::Unseeded
+    );
+    std::fs::create_dir_all(dir.join("snapshots")).expect("mkdir");
+    std::fs::write(dir.join("vote.json"), b"").expect("vote");
+    std::fs::write(
+        dir.join("state.json"),
+        br#"{"last_purged":null,"committed":null}"#,
+    )
+    .expect("state");
+    assert_eq!(
+        probe_handoff_target_dir(&dir).expect("empty"),
+        HandoffTargetDir::Unseeded
+    );
+    // A commit marker without a published snapshot is ambiguous.
+    std::fs::write(
+        dir.join("state.json"),
+        br#"{"last_purged":null,"committed":{"leader_id":{"term":1,"node_id":1},"index":3}}"#,
+    )
+    .expect("state");
+    assert!(probe_handoff_target_dir(&dir).is_err());
+    std::fs::write(dir.join("state.json"), b"{not json").expect("state");
+    assert!(probe_handoff_target_dir(&dir).is_err());
+    // A purge marker is recorded history too, even with no commit.
+    std::fs::write(
+        dir.join("state.json"),
+        br#"{"last_purged":{"leader_id":{"term":1,"node_id":1},"index":2},"committed":null}"#,
+    )
+    .expect("state");
+    assert!(probe_handoff_target_dir(&dir).is_err());
+    // Valid JSON that is not an object is unclassifiable.
+    for non_object in [&b"[]"[..], b"null", b"1", b"\"x\""] {
+        std::fs::write(dir.join("state.json"), non_object).expect("state");
+        assert!(probe_handoff_target_dir(&dir).is_err());
+    }
+    std::fs::remove_file(dir.join("state.json")).expect("rm");
+    // Replicated entries without a published snapshot are ambiguous.
+    std::fs::write(dir.join("seg-00000000000000000001.ndjson"), b"{}\n").expect("seg");
+    assert!(probe_handoff_target_dir(&dir).is_err());
+    std::fs::remove_file(dir.join("seg-00000000000000000001.ndjson")).expect("rm");
+    // A malformed pointer is corrupt, not unseeded.
+    let ptr = dir.join("snapshots").join("current-snapshot.json");
+    std::fs::write(&ptr, b"garbage").expect("ptr");
+    assert!(probe_handoff_target_dir(&dir).is_err());
+    assert_eq!(
+        durable_snapshot_index(&dir),
+        None,
+        "the infallible probe folds it"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4303 review: a published pointer whose body is present classifies as
+/// seeded at its index; the same pointer naming a missing body is an error.
+#[tokio::test]
+async fn handoff_target_probe_classifies_a_published_snapshot() {
+    let dir = unique_log_dir("4303-probe-seeded");
+    let snap_dir = dir.join("snapshots");
+    let engine = durable_engine(&dir.join("journal"));
+    let mut sm = Arc::new(
+        PartitionStateMachine::new(engine.clone(), 0, snap_dir.clone(), None, 0).expect("sm"),
+    );
+    apply_entry(
+        &sm,
+        1,
+        vec![ReplicatedCommand::new(wait_process_command(), 1)],
+    )
+    .await
+    .expect("1");
+    let mut builder = sm.get_snapshot_builder().await;
+    let _ = builder.build_snapshot().await.expect("snapshot at 1");
+    drop(builder);
+    drop(sm);
+    shutdown_engine(engine).await;
+    assert_eq!(
+        probe_handoff_target_dir(&dir).expect("seeded"),
+        HandoffTargetDir::Seeded(1)
+    );
+    for entry in std::fs::read_dir(&snap_dir).expect("ls") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_some_and(|e| e == "bin") {
+            std::fs::remove_file(path).expect("rm body");
+        }
+    }
+    assert!(
+        probe_handoff_target_dir(&dir).is_err(),
+        "a pointer naming a missing body"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Boot-state selection (#1405): a durable journal AHEAD of the Raft
 /// snapshot must win. Restoring the older snapshot over the journal-rebuilt
 /// engine would discard the journaled suffix and make openraft re-execute
@@ -6076,16 +6634,7 @@ async fn boot_prefers_a_journal_ahead_of_an_older_snapshot() {
     let snap_dir = dir.join("snapshots");
     let new_sm = |engine: &DeepthiHandle| -> Arc<PartitionStateMachine> {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snap_dir.clone(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
+            PartitionStateMachine::new(engine.clone(), 0, snap_dir.clone(), None, 0).expect("sm"),
         )
     };
     let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
@@ -6153,16 +6702,8 @@ async fn adopted_snapshot_becomes_the_journal_recovery_base() {
     let snap_dir = dir.join("snapshots");
     let new_sm = |engine: &DeepthiHandle, snaps: &std::path::Path| {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snaps.to_path_buf(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
+            PartitionStateMachine::new(engine.clone(), 0, snaps.to_path_buf(), None, 0)
+                .expect("sm"),
         )
     };
     let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
@@ -6238,16 +6779,8 @@ async fn runtime_installed_snapshot_becomes_the_journal_recovery_base() {
     let dir = unique_log_dir("1405-install-base");
     let new_sm = |engine: &DeepthiHandle, snaps: &std::path::Path| {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snaps.to_path_buf(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
+            PartitionStateMachine::new(engine.clone(), 0, snaps.to_path_buf(), None, 0)
+                .expect("sm"),
         )
     };
     let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
@@ -6329,16 +6862,8 @@ async fn legacy_snapshot_adoption_interrupted_before_pointer_keeps_applied_index
     let dir = unique_log_dir("1405-legacy-adopt");
     let new_sm = |engine: &DeepthiHandle, snaps: &std::path::Path| {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snaps.to_path_buf(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
+            PartitionStateMachine::new(engine.clone(), 0, snaps.to_path_buf(), None, 0)
+                .expect("sm"),
         )
     };
     let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
@@ -6409,16 +6934,8 @@ async fn adoption_holds_checkpoint_permit_across_restore_and_publication() {
     let dir = unique_log_dir("1405-adopt-permit");
     let new_sm = |engine: &DeepthiHandle, snaps: &std::path::Path| {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snaps.to_path_buf(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
+            PartitionStateMachine::new(engine.clone(), 0, snaps.to_path_buf(), None, 0)
+                .expect("sm"),
         )
     };
     let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
@@ -6484,6 +7001,73 @@ async fn adoption_holds_checkpoint_permit_across_restore_and_publication() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #4569: an adoption reads the journal's retained history off the engine
+/// thread, so the partition answers however long that takes. Barrier: a cold
+/// archive file that is a FIFO, which blocks its reader until the test closes
+/// it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_answers_while_an_adoption_reads_the_retained_history() {
+    let dir = unique_log_dir("4569-adopt-responsive");
+    let engine = durable_engine(&dir.join("replica"));
+    let sm = Arc::new(
+        PartitionStateMachine::new(engine.clone(), 0, dir.join("snapshots"), None, 0).expect("sm"),
+    );
+    apply_entry(
+        &sm,
+        1,
+        vec![ReplicatedCommand::new(wait_process_command(), 1)],
+    )
+    .await
+    .expect("1");
+    let captured = engine.with(|j| j.engine_snapshot()).await;
+    let seg = engine
+        .with(|j| j.seg_shared())
+        .await
+        .expect("segmented journal");
+    let fifo = seg
+        .dir
+        .join("journal.cold.00000000000000000000.00000000000000000001.jsonl.z");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+
+    let meta = SnapshotMeta {
+        last_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 0), 1)),
+        ..Default::default()
+    };
+    let adopting = tokio::spawn({
+        let sm = Arc::clone(&sm);
+        async move { sm.adopt_engine_snapshot(captured, &meta).await }
+    });
+    // Opening the write end returns once the adoption has opened the file.
+    let writer = tokio::task::spawn_blocking(move || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo)
+            .expect("open the FIFO")
+    })
+    .await
+    .expect("join");
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        engine.with(|j| j.raft_applied()),
+    )
+    .await;
+    assert!(!adopting.is_finished(), "the history is still being read");
+    drop(writer);
+    adopting.await.expect("join").expect("adopt");
+    assert!(
+        answered.is_ok(),
+        "the engine must answer while the history is read"
+    );
+    drop(sm);
+    shutdown_engine(engine).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The round-robin start-dispatch cursor is the one engine field not
 /// derived from events, so a replica seeding `last_applied` from its
 /// journal (skipping command re-execution) must restore it from the
@@ -6495,18 +7079,7 @@ async fn restarted_replica_routes_round_robin_starts_like_its_peer() {
     let dir = unique_log_dir("1405-rr");
     let snaps = dir.join("snapshots");
     let new_sm = |engine: &DeepthiHandle| {
-        Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snaps.clone(),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
-        )
+        Arc::new(PartitionStateMachine::new(engine.clone(), 0, snaps.clone(), None, 0).expect("sm"))
     };
     let boot = |path: std::path::PathBuf| async move {
         let engine = durable_engine(&path);
@@ -6867,7 +7440,6 @@ async fn rf3_leader_and_followers_record_the_same_caller() {
             DeepthiHandle::spawn(journal, 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -6962,7 +7534,6 @@ async fn three_voters_replicate_and_commit() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -7076,7 +7647,6 @@ async fn capability_gates_count_the_local_member() {
                 DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
                 transport.clone(),
                 None,
-                false,
             )
             .await
             .expect("boot member");
@@ -7181,7 +7751,6 @@ async fn perturbed_follower_fail_stops(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -7266,7 +7835,6 @@ async fn cancel_suspended_on_group(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -7392,7 +7960,6 @@ async fn remote_open_on_group(
             DeepthiHandle::spawn(journal, 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -7532,7 +8099,6 @@ async fn event_gateway_runtime_on_group(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -7685,7 +8251,6 @@ async fn capability_gate_open_matches_what_an_idle_activation_entry_latches() {
                 DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
                 transport.clone(),
                 None,
-                false,
             )
             .await
             .expect("boot member");
@@ -7713,8 +8278,11 @@ async fn capability_gate_open_matches_what_an_idle_activation_entry_latches() {
             parts[0]
                 .capability_gate_open(cj::FEATURE_MESSAGE_CORRELATION_ACK_V2)
                 .await,
+            parts[0]
+                .capability_gate_open(cj::FEATURE_ADHOC_CONTAINER_OUTPUTS)
+                .await,
         ];
-        assert_eq!(gates, [expect_open; 2], "{name}: gate verdicts");
+        assert_eq!(gates, [expect_open; 3], "{name}: gate verdicts");
         assert_eq!(
             parts[0]
                 .capability_gate_open(cj::FEATURE_EVENT_GATEWAY_RUNTIME)
@@ -7736,13 +8304,14 @@ async fn capability_gate_open_matches_what_an_idle_activation_entry_latches() {
                     [
                         s.remote_buffered_delivery_latched,
                         s.message_correlation_ack_v2_latched,
+                        s.adhoc_container_outputs_latched,
                         s.event_gateway_runtime_latched,
                     ]
                 })
                 .await;
             assert_eq!(
                 latched,
-                [gates[0], gates[1], false],
+                [gates[0], gates[1], gates[2], false],
                 "{name}: replica latches match the gate verdict; the #2004 \
                  event-gateway latch is never recorded by an idle entry, so \
                  the server tick must not try to activate it"
@@ -7883,10 +8452,9 @@ async fn policy_stamp_follows_the_applied_fence_not_peer_readiness() {
     let mut engines = Vec::new();
     for id in 0u64..3 {
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -8045,7 +8613,6 @@ async fn a_rolling_upgrade_cutover_restores_divergence_detection() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -8178,7 +8745,6 @@ async fn cutover_waits_for_pre_cutover_followers_then_rebases_all() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -8252,7 +8818,6 @@ async fn an_idle_join_re_arms_the_cutover_on_membership_change() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -8288,7 +8853,6 @@ async fn an_idle_join_re_arms_the_cutover_on_membership_change() {
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport.clone(),
         None,
-        false,
     )
     .await
     .expect("boot learner");
@@ -8370,6 +8934,47 @@ fn cutover_latch_records_the_checked_membership_not_a_concurrent_join() {
     );
 }
 
+/// How long a member may go without applying anything before
+/// [`wait_all_applied`] calls it stalled.
+const APPLY_STALL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Waits until `applied` reaches `target`; `false` once it has not advanced for
+/// [`APPLY_STALL`].
+///
+/// The bound is on a stall, not on the whole catch-up: a quorum commits without
+/// the slowest voter, so how far that voter trails when a load ends (and how
+/// long it needs to catch up) depends only on the machine.
+async fn applied_up_to(target: u64, applied: impl Fn() -> u64) -> bool {
+    let mut best = applied();
+    let mut advanced_at = tokio::time::Instant::now();
+    while best < target {
+        if advanced_at.elapsed() >= APPLY_STALL {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let now = applied();
+        if now > best {
+            best = now;
+            advanced_at = tokio::time::Instant::now();
+        }
+    }
+    true
+}
+
+/// A voter that trails but keeps applying is not a failure, however long the
+/// whole catch-up takes; one that stops short of the target is.
+#[tokio::test(start_paused = true)]
+async fn applied_barrier_tells_a_slow_member_from_a_stalled_one() {
+    let start = tokio::time::Instant::now();
+    // One entry every 2 s: 20 s in total, never APPLY_STALL without progress.
+    assert!(applied_up_to(10, || start.elapsed().as_secs() / 2).await);
+
+    let start = tokio::time::Instant::now();
+    assert!(!applied_up_to(10, || (start.elapsed().as_secs() / 2).min(4)).await);
+    // The last entry landed at 8 s.
+    assert!(start.elapsed() < std::time::Duration::from_secs(8) + APPLY_STALL * 2);
+}
+
 /// Waits until every member has applied up to the leader's (node 0's)
 /// current `last_applied` — the applied-index barrier a test needs before
 /// touching a FOLLOWER's state (`propose` only waits for the leader).
@@ -8385,17 +8990,15 @@ async fn wait_all_applied(parts: &[RaftPartition]) {
         .expect("leader read index");
     let target = read_log_id.index();
     for (id, p) in parts.iter().enumerate() {
-        let raft = &p.raft;
-        let applied = wait_until(3_000, || {
-            raft.metrics()
-                .borrow_watched()
-                .last_applied
-                .map(|l| l.index)
-                .unwrap_or(0)
-                >= target
-        })
-        .await;
-        assert!(applied, "node {id} did not apply up to index {target}");
+        // Lagging, cut off or fail-stopped look alike without the group's state.
+        assert!(
+            applied_up_to(target, || applied_index(p)).await,
+            "node {id} stalled before applying up to index {target}: {:#?}",
+            parts
+                .iter()
+                .map(|p| (p.divergence(), p.raft.metrics().borrow_watched().clone()))
+                .collect::<Vec<_>>()
+        );
     }
 }
 
@@ -8438,7 +9041,7 @@ async fn orphan_detected_in_apply_is_leader_proposed_with_replicated_timestamp()
             .await;
         engines.push(engine.clone());
         store_paths.push(store_path);
-        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None, false)
+        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None)
             .await
             .expect("boot member");
         cluster.register(0, id, p.raft.clone());
@@ -8673,31 +9276,26 @@ async fn orphan_detected_in_apply_is_leader_proposed_with_replicated_timestamp()
     }
 }
 
-/// A **follower replica** (`evict_eligible = true`, not currently leader) has
-/// no read-model exporter to reclaim terminal instances, so `apply` evicts
-/// the shell the moment an instance turns terminal — otherwise completed
-/// instances accumulate in a follower's hot state without bound (the RF>1
-/// leak). The **leader** keeps the shell resident (it serves reads/status
-/// from its engine, per ADR-0012).
+/// #4517: no replica reaps an ended instance when it applies the ending entry.
+/// Any of them may lead next and serve the snapshot the projecting member
+/// catches up from. The retirement mark reaps it once it is projected, which
+/// keeps a follower's hot state bounded.
 #[tokio::test]
-async fn follower_replica_evicts_terminal_instances() {
+async fn every_replica_keeps_an_ended_instance_until_it_is_projected() {
     use crate::raft_net::LocalCluster;
 
     let cluster = LocalCluster::default();
     let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
 
-    // Three voters of partition 0. The leader (node 0) is not evict-eligible
-    // (an owned partition defers to its exporter); the two followers are.
+    // Three voters of partition 0, led by node 0.
     let mut parts = Vec::new();
     let mut engines = Vec::new();
     for id in 0u64..3 {
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
         engines.push(engine.clone());
-        let evict_eligible = id != 0;
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None, evict_eligible)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
     }
@@ -8740,30 +9338,37 @@ async fn follower_replica_evicts_terminal_instances() {
         .await
         .expect("create");
 
-    // The leader retains the terminal shell; both followers evict it (their
-    // eviction is a fire-and-forget actor hop after apply, so poll to drain).
-    let resident = |engine: DeepthiHandle| async move {
-        engine.with(|j| j.engine().state().instances.len()).await
+    let ended = |engine: DeepthiHandle| async move {
+        engine
+            .with(|j| {
+                let applied = j.engine().raft_applied().map_or(0, |(index, _)| *index);
+                (j.engine().state().instances.len(), applied)
+            })
+            .await
     };
-    let mut followers_evicted = false;
-    for _ in 0..300 {
-        let f1 = resident(engines[1].clone()).await;
-        let f2 = resident(engines[2].clone()).await;
-        if f1 == 0 && f2 == 0 {
-            followers_evicted = true;
-            break;
+    let (_, index) = ended(engines[0].clone()).await;
+    for engine in &engines {
+        let mut applied = false;
+        for _ in 0..300 {
+            if ended(engine.clone()).await.1 >= index {
+                applied = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(applied, "every replica applies the ending entry");
+        assert_eq!(ended(engine.clone()).await.0, 1, "the ended instance stays");
     }
-    assert!(
-        followers_evicted,
-        "both followers evict the terminal instance shell"
-    );
-    assert_eq!(
-        resident(engines[0].clone()).await,
-        1,
-        "the leader keeps the terminal shell resident for its serving path"
-    );
+    for engine in &engines[1..] {
+        let reaped = engine
+            .with(move |j| {
+                let low_water = j.retirement_low_water();
+                let early = j.retire_projected(Some(index - 1), low_water, 100);
+                (early, j.retire_projected(Some(index), low_water, 100))
+            })
+            .await;
+        assert_eq!(reaped, (0, 1), "reaped exactly once it is projected");
+    }
 
     for p in parts {
         p.raft.shutdown().await.expect("clean shutdown");
@@ -8906,16 +9511,7 @@ async fn state_machine_survives_poisoned_inner_and_snapshot_locks() {
     // snapshot dir, i.e. the reboot path), the applied log id and membership
     // still match the snapshot metadata.
     let restored: Arc<PartitionStateMachine> = Arc::new(
-        PartitionStateMachine::new(
-            engine,
-            0,
-            snap_dir,
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("reopen state machine"),
+        PartitionStateMachine::new(engine, 0, snap_dir, None, 0).expect("reopen state machine"),
     );
     let (restored_applied, restored_membership) = restored
         .clone()
@@ -9038,6 +9634,10 @@ async fn retire_reclaims_a_volatile_snapshot_dir_but_never_a_durable_one() {
     let durable_snap_dir = durable.snapshot_dir().to_path_buf();
     durable.retire().await.expect("retire the durable member");
     assert!(durable.is_retired());
+    assert!(
+        durable.log_is_closed(),
+        "no log flush may outlive the retirement: a rebuild replaces the directory (#4684)"
+    );
     assert!(
         durable_snap_dir.exists(),
         "a durable snapshot dir is a recovery point — never reclaimed on retire"
@@ -9246,6 +9846,192 @@ async fn retire_drains_in_flight_work_and_fails_closed_past_the_bound() {
             .expect("fan-out proceeds after the swap");
 }
 
+/// #4497 (review): the chunk writes of a snapshot being received run on the
+/// inbound RPC's task, outside the engine lifecycle lock. A crash must wait for
+/// a chunk write already under way and refuse every later one, so nothing
+/// writes into the durable directory after `crash` returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_drains_a_paused_snapshot_chunk_write_and_refuses_later_ones() {
+    use tokio::io::AsyncWriteExt;
+
+    let raft_dir = unique_log_dir("4497-receive-crash");
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let member =
+        RaftPartition::bootstrap_single_durable(0, 0, "n0".to_string(), engine.clone(), &raft_dir)
+            .await
+            .expect("boot a durable member");
+    // A sole voter would elect itself between the two chunks and refuse the second.
+    member.raft.runtime_config().elect(false);
+
+    // A real first chunk through openraft's receive path: the stream stays
+    // open (`done: false`) and its handle outlives the RPC.
+    let chunk = |offset: u64, data: &[u8]| openraft::raft::InstallSnapshotRequest {
+        vote: Vote::new_committed(99, 9),
+        meta: SnapshotMeta {
+            last_log_id: None,
+            last_membership: StoredMembership::default(),
+            snapshot_id: "4497".into(),
+        },
+        offset,
+        data: data.to_vec(),
+        done: false,
+    };
+    member
+        .raft
+        .install_snapshot(chunk(0, b"first"))
+        .await
+        .expect("the first chunk is received");
+    let incoming = std::fs::read_dir(member.snapshot_dir())
+        .expect("snapshot dir")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("incoming-"))
+        .expect("the receive opened its incoming file");
+    // The chunk is acknowledged before it lands; pausing the gate ahead of it
+    // would park the next RPC on it.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while std::fs::read(&incoming).expect("read the partial") != b"first" {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first chunk lands");
+    // A handle a paused RPC task still holds across the crash.
+    let held_path = member.snapshot_dir().join("incoming-held.tmp");
+    let mut held = SnapshotFile::receiving(
+        std::fs::File::create(&held_path).expect("create the held body"),
+        held_path.clone(),
+        InFlightSnapshot::register(&Arc::default(), &held_path),
+        &member.snapshot_gate(),
+    );
+    held.write_all(b"live").await.expect("a live member writes");
+    held.flush().await.expect("a live member writes");
+
+    // Pause a chunk write inside the member's gate; the RPC's next chunk is
+    // acknowledged meanwhile.
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let handle = held.handle();
+    let paused = std::thread::spawn(move || {
+        handle.with(|_| {
+            entered_tx.send(()).expect("signal");
+            released.recv().expect("release");
+            Ok(())
+        })
+    });
+    entered.recv().expect("the write is under way");
+    member
+        .raft
+        .install_snapshot(chunk(5, b"second"))
+        .await
+        .expect("the second chunk is acknowledged");
+
+    let member = Arc::new(member);
+    let crash = tokio::spawn({
+        let member = Arc::clone(&member);
+        async move { member.crash().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !crash.is_finished(),
+        "crash must wait for the chunk write already under way"
+    );
+    release.send(()).expect("release the paused write");
+    paused.join().expect("join").expect("a started write lands");
+    crash.await.expect("join").expect("a joined crash");
+
+    // The queued chunk either landed before the crash returned or never will.
+    let at_crash = std::fs::read(&incoming).expect("read the partial");
+    assert!(
+        at_crash == b"first" || at_crash == b"firstsecond",
+        "{at_crash:?}"
+    );
+    // The resumed RPC's handle can no longer write.
+    let resumed = async {
+        held.write_all(b"late").await?;
+        held.flush().await
+    };
+    assert!(resumed.await.is_err(), "a late chunk write is refused");
+    assert_eq!(std::fs::read(&held_path).expect("read"), b"live");
+    assert_eq!(std::fs::read(&incoming).expect("read"), at_crash);
+
+    drop(member);
+    shutdown_engine(engine).await;
+    let _ = std::fs::remove_dir_all(&raft_dir);
+}
+
+/// The receive body honours the seek/overwrite contract openraft's chunked
+/// receive relies on, including a write larger than one gated chunk.
+#[tokio::test]
+async fn a_received_body_writes_at_the_sought_offset() {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+    let dir = unique_log_dir("4497-gated-body");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("incoming-1.tmp");
+    let mut body = SnapshotFile::receiving(
+        std::fs::File::create(&path).expect("create"),
+        path.clone(),
+        InFlightSnapshot::register(&Arc::default(), &path),
+        &super::halt::SnapshotGate::default(),
+    );
+    let mut expected: Vec<u8> = (0..5 * 1024 * 1024_u32).map(|i| (i % 251) as u8).collect();
+    body.write_all(&expected).await.expect("write");
+    // A re-sent chunk at an earlier offset, with the last write outstanding.
+    assert_eq!(
+        body.seek(std::io::SeekFrom::Start(7)).await.expect("seek"),
+        7
+    );
+    body.write_all(b"again").await.expect("rewrite");
+    expected[7..12].copy_from_slice(b"again");
+    // No flush: `into_parts` itself waits for the acknowledged write.
+    let (file, _, _in_flight) = body.into_parts().await.expect("into parts");
+    drop(file);
+    assert!(std::fs::read(&path).expect("read") == expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A served body reads like the plain file across seeks, including one made
+/// with bytes read ahead and one relative to them.
+#[tokio::test]
+async fn a_served_body_reads_at_the_sought_offset() {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let dir = unique_log_dir("4828-gated-read");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("snap-1.bin");
+    let expected: Vec<u8> = (0..5 * 1024 * 1024_u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &expected).expect("write");
+    let file = tokio::fs::File::open(&path).await.expect("open");
+    let gate = super::halt::SnapshotGate::default();
+    let mut body = SnapshotFile::open(file, path, &gate).await;
+    let mut all = Vec::new();
+    body.read_to_end(&mut all).await.expect("read");
+    assert!(all == expected);
+
+    let from = std::io::SeekFrom::Start(100);
+    assert_eq!(body.seek(from).await.expect("seek"), 100);
+    // A cancelled read: its bytes are read ahead of the reader.
+    let mut buf = [0u8; 64];
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut lost = tokio::io::ReadBuf::new(&mut buf);
+    let polled = tokio::io::AsyncRead::poll_read(Pin::new(&mut body), &mut cx, &mut lost);
+    if polled.is_pending() {
+        assert_eq!(body.stream_position().await.expect("position"), 100);
+        let by = std::io::SeekFrom::Current(10);
+        assert_eq!(body.seek(by).await.expect("seek"), 110);
+    } else {
+        let to = std::io::SeekFrom::Start(110);
+        body.seek(to).await.expect("seek");
+    }
+    let mut next = [0u8; 20];
+    body.read_exact(&mut next).await.expect("read");
+    assert_eq!(next, expected[110..130]);
+    gate.close();
+    assert!(body.read_u8().await.is_err(), "closed with its member");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #1473 (review): `begin_receiving_snapshot` holds the member's
 /// epoch-checked lifecycle guard across its orphan sweep AND the
 /// `truncate(true)` file open — not a bare `is_retired()` probe — so a
@@ -9272,16 +10058,8 @@ async fn receive_holds_the_lifecycle_guard_through_the_sweep_and_file_open() {
     let dir = unique_log_dir("1473-recv");
     std::fs::create_dir_all(&dir).expect("recv dir");
     let predecessor: Arc<PartitionStateMachine> = Arc::new(
-        PartitionStateMachine::new(
-            engine.clone(),
-            0,
-            dir.clone(),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("predecessor sm"),
+        PartitionStateMachine::new(engine.clone(), 0, dir.clone(), None, 0)
+            .expect("predecessor sm"),
     );
 
     // Park a receive INSIDE the sweep+open on a detached task (the sm-worker
@@ -9334,16 +10112,8 @@ async fn receive_holds_the_lifecycle_guard_through_the_sweep_and_file_open() {
     // A SUCCESSOR bound to the new epoch receives into the same dir without
     // any predecessor open still able to truncate its file.
     let successor: Arc<PartitionStateMachine> = Arc::new(
-        PartitionStateMachine::new(
-            engine.clone(),
-            0,
-            dir.clone(),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("successor sm on the predecessor's durable dir"),
+        PartitionStateMachine::new(engine.clone(), 0, dir.clone(), None, 0)
+            .expect("successor sm on the predecessor's durable dir"),
     );
     let incoming = successor
         .begin_receiving_snapshot()
@@ -9395,7 +10165,7 @@ async fn three_voters_stay_convergent_under_concurrent_create_complete_load() {
                 j.set_replicated_apply(true);
             })
             .await;
-        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None, false)
+        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None)
             .await
             .expect("boot member");
         cluster.register(0, id, p.raft.clone());
@@ -9681,10 +10451,9 @@ async fn boot_staging_group(
     let (mut parts, mut engines) = (Vec::new(), Vec::new());
     for id in 0..voters {
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -10001,10 +10770,9 @@ async fn teardown_on_group(
                 j.set_fanout_byte_budget_ceiling_for_test(2 * 1024);
             })
             .await;
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -10162,10 +10930,9 @@ async fn scope_stages_on_group(
                 j.set_fanout_byte_budget_ceiling_for_test(2 * 1024);
             })
             .await;
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -10326,10 +11093,9 @@ async fn signal_output_staging_on_group(
         engine
             .with(|j| j.set_fanout_byte_budget_ceiling_for_test(100_000))
             .await;
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -10471,6 +11237,612 @@ async fn signal_output_staging_mark_reaches_raft_apply() {
     assert_eq!(latched, vec![true; 3]);
 }
 
+/// A transport over which one member is unreachable once `down` names it:
+/// every RPC to it fails and it is not known to advertise any capability,
+/// exactly what a leader sees while a voter restarts (#4222).
+struct VoterDown {
+    inner: crate::raft_net::LocalCluster,
+    down: Arc<std::sync::Mutex<Option<NodeId>>>,
+}
+
+impl VoterDown {
+    fn is_down(&self, target: NodeId) -> bool {
+        *self.down.lock().unwrap_or_else(|e| e.into_inner()) == Some(target)
+    }
+}
+
+impl RaftTransport for VoterDown {
+    fn send<'a>(
+        &'a self,
+        target: NodeId,
+        partition: u64,
+        req: crate::raft_net::RaftRpcRequest,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+    > {
+        if self.is_down(target) {
+            return Box::pin(async move {
+                Err(crate::raft_net::TransportError(format!(
+                    "node {target} unreachable"
+                )))
+            });
+        }
+        self.inner.send(target, partition, req)
+    }
+
+    fn peer_supports<'a>(
+        &'a self,
+        target: NodeId,
+        _feature: &'static str,
+    ) -> futures_util::future::BoxFuture<'a, bool> {
+        let ok = !self.is_down(target);
+        Box::pin(async move { ok })
+    }
+}
+
+/// A declarative ad-hoc sub-process over `=tools` whose own output mapping
+/// counts the propagated output collection into `toolCount` (#4222).
+fn adhoc_container_outputs_model() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                    xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+    <bpmn:process id="p">
+      <bpmn:startEvent id="s" />
+      <bpmn:adHocSubProcess id="agent">
+        <bpmn:extensionElements>
+          <zeebe:adHoc activeElementsCollection="=tools" outputCollection="results" outputElement="=result" />
+          <zeebe:ioMapping>
+            <zeebe:output source="=count(results)" target="toolCount" />
+          </zeebe:ioMapping>
+        </bpmn:extensionElements>
+        <bpmn:serviceTask id="toolA">
+          <bpmn:extensionElements><zeebe:taskDefinition type="tool" /></bpmn:extensionElements>
+        </bpmn:serviceTask>
+      </bpmn:adHocSubProcess>
+      <bpmn:serviceTask id="after">
+        <bpmn:extensionElements><zeebe:taskDefinition type="after" /></bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+      <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="after" />
+    </bpmn:process>
+  </bpmn:definitions>"#,
+    )
+    .expect("valid model")
+    .remove(0)
+}
+
+/// Runs one ad-hoc container to completion through `leader` and returns,
+/// per member in `live`, the root `toolCount` the container's output mapping
+/// wrote (`None`: the mapping was dropped) and the partition's latch.
+async fn adhoc_container_completion(
+    leader: &RaftPartition,
+    live: &[&RaftPartition],
+    now: u64,
+) -> Vec<(Option<nanobpmn_engine_core::Value>, bool)> {
+    use nanobpmn_engine_core::Value;
+    leader
+        .propose(Command::DeployProcess(adhoc_container_outputs_model()), now)
+        .await
+        .expect("deploy");
+    let vars = BTreeMap::from([(
+        "tools".to_string(),
+        Value::List(vec![Value::Str("toolA".into())]),
+    )]);
+    leader
+        .propose(Command::create_instance_with("p", vars), now + 1)
+        .await
+        .expect("create");
+    // Replicated activation, so every replica holds the activated job the
+    // completion below refers to.
+    leader
+        .propose(
+            Command::activate_jobs("tool", "w", 8, 60_000, now + 2),
+            now + 2,
+        )
+        .await
+        .expect("activate");
+    let jobs = leader
+        .sm_engine()
+        .with(|j| {
+            j.engine()
+                .state()
+                .jobs
+                .values()
+                .map(|job| job.key)
+                .collect::<Vec<_>>()
+        })
+        .await;
+    assert_eq!(jobs.len(), 1, "the tool job");
+    let item = leader
+        .propose_result(
+            Command::complete_job_with(
+                jobs[0],
+                BTreeMap::from([("result".to_string(), Value::Str("toolA".into()))]),
+            ),
+            now + 3,
+        )
+        .await
+        .expect("complete");
+    assert!(item.error.is_none(), "{:?}", item.error);
+    let idx = last_log_index(leader);
+    let mut seen = Vec::new();
+    for p in live {
+        assert!(applied_at_least(p, idx).await, "every live replica applies");
+        seen.push(
+            p.sm_engine()
+                .with(|j| {
+                    let e = j.engine();
+                    let count = e
+                        .state()
+                        .instances
+                        .values()
+                        .find_map(|i| i.variables.get("toolCount").cloned());
+                    (count, e.adhoc_container_outputs_latched())
+                })
+                .await,
+        );
+    }
+    seen
+}
+
+/// #4222 (operator ruling on https://github.com/nanobpm/nano-bpm/pull/4226):
+/// activation of the ad-hoc container output mappings is a replicated
+/// one-way latch. An idle entry records it on every replica as soon as the
+/// gate is first open (no ad-hoc completion needed); then the leader dies,
+/// so the NEW leader sees a voter unreachable and its gate is closed — and
+/// an ad-hoc completion still applies its output mappings on every live
+/// replica. Without the latch, the closed gate leaves the entry unmarked
+/// and the completion silently drops the mapped outputs (the
+/// `ai_agent_connector_survives_a_non_leader_restart_mid_loop` data loss).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adhoc_container_outputs_survive_a_voter_down_and_a_leader_change() {
+    use nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS as ACO;
+    use nanobpmn_engine_core::Value;
+
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let down = Arc::new(std::sync::Mutex::new(None));
+    let transport: Arc<dyn RaftTransport> = Arc::new(VoterDown {
+        inner: cluster.clone(),
+        down: down.clone(),
+    });
+    let mut parts = Vec::new();
+    for id in 0u64..3 {
+        let p = RaftPartition::bootstrap_member(
+            id,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport.clone(),
+            None,
+        )
+        .await
+        .expect("boot member");
+        cluster.register(0, id, p.raft.clone());
+        parts.push(p);
+    }
+    let mut members = BTreeMap::new();
+    for id in 0u64..3 {
+        members.insert(id, BasicNode::new(format!("local-{id}")));
+    }
+    parts[0].initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
+            == Some(0))
+        .await
+    );
+    assert!(parts[0].capability_gate_open(ACO).await, "all capable");
+    // The idle activation entry the server tick proposes.
+    parts[0]
+        .propose(Command::TriggerTimers { now: 1_000 }, 1_000)
+        .await
+        .expect("activation entry");
+    wait_all_applied(&parts).await;
+    for p in &parts {
+        assert!(
+            p.sm_engine()
+                .with(|j| j.engine().adhoc_container_outputs_latched())
+                .await,
+            "activated on every replica without an ad-hoc completion"
+        );
+    }
+    // The leader goes away: a voter is unavailable and leadership changes.
+    *down.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
+    parts[0].raft.shutdown().await.ok();
+    let new_leader =
+        |p: &RaftPartition| matches!(p.raft.metrics().borrow_watched().current_leader, Some(1) | Some(2));
+    assert!(wait_until(10_000, || new_leader(&parts[1]) && new_leader(&parts[2])).await);
+    let leader_id = parts[1]
+        .raft
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .expect("leader");
+    let leader = &parts[leader_id as usize];
+    assert!(
+        wait_until(5_000, || leader.raft.metrics().borrow().state
+            == openraft::ServerState::Leader)
+        .await
+    );
+    assert!(
+        !leader.capability_gate_open(ACO).await,
+        "precondition: with a voter down the new leader's gate is closed"
+    );
+    let seen = adhoc_container_completion(leader, &[&parts[1], &parts[2]], 2_000).await;
+    assert_eq!(
+        seen,
+        vec![(Some(Value::Int(1)), true); 2],
+        "every live replica applies the container's output mappings"
+    );
+    for p in &parts[1..] {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #4222 (iv): in a mixed-version group the gate never opens, so no entry
+/// is marked, no replica records the latch and an ad-hoc completion stays
+/// the previous release's (the output mappings are not applied), so a
+/// v0.28.0 replica never receives an entry it cannot read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mixed_version_group_never_activates_adhoc_container_outputs() {
+    use nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS as ACO;
+
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let transport: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+        inner: cluster.clone(),
+        legacy: 2,
+        feature: ACO,
+    });
+    let mut parts = Vec::new();
+    for id in 0u64..3 {
+        let p = RaftPartition::bootstrap_member(
+            id,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport.clone(),
+            None,
+        )
+        .await
+        .expect("boot member");
+        cluster.register(0, id, p.raft.clone());
+        parts.push(p);
+    }
+    let mut members = BTreeMap::new();
+    for id in 0u64..3 {
+        members.insert(id, BasicNode::new(format!("local-{id}")));
+    }
+    parts[0].initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            == Some(0))
+        .await
+    );
+    assert!(!parts[0].capability_gate_open(ACO).await);
+    parts[0]
+        .propose(Command::TriggerTimers { now: 1_000 }, 1_000)
+        .await
+        .expect("idle entry");
+    let seen =
+        adhoc_container_completion(&parts[0], &[&parts[0], &parts[1], &parts[2]], 2_000).await;
+    assert_eq!(seen, vec![(None, false); 3], "unactivated on every replica");
+    for p in parts {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// Boots a 3-voter p0 group over `transport` with an exporter per replica,
+/// and waits for node 0 to lead.
+async fn latch_group(
+    cluster: &crate::raft_net::LocalCluster,
+    transport: Arc<dyn RaftTransport>,
+) -> (
+    Vec<RaftPartition>,
+    Vec<std::sync::mpsc::Receiver<nano_server_storage::journal::ExportBatch>>,
+) {
+    let mut parts = Vec::new();
+    let mut exports = Vec::new();
+    for id in 0u64..3 {
+        let mut journal = Journal::in_memory_partition(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        journal.set_exporter(tx, Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        exports.push(rx);
+        let p = RaftPartition::bootstrap_member(
+            id,
+            0,
+            DeepthiHandle::spawn(journal, 0, None),
+            transport.clone(),
+            None,
+        )
+        .await
+        .expect("boot member");
+        cluster.register(0, id, p.raft.clone());
+        parts.push(p);
+    }
+    let mut members = BTreeMap::new();
+    for id in 0u64..3 {
+        members.insert(id, BasicNode::new(format!("local-{id}")));
+    }
+    parts[0].initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            == Some(0))
+        .await
+    );
+    (parts, exports)
+}
+
+/// How many `CallerAttributed` records `rx` exported up to and including
+/// the next `ProcessDeployed`.
+fn attributed_until_deploy(
+    rx: &std::sync::mpsc::Receiver<nano_server_storage::journal::ExportBatch>,
+) -> usize {
+    let mut exported = Vec::new();
+    while let Ok(batch) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        exported.extend(batch.events.iter().cloned());
+        if exported
+            .iter()
+            .any(|e| matches!(e, Event::ProcessDeployed { .. }))
+        {
+            break;
+        }
+    }
+    assert!(
+        exported
+            .iter()
+            .any(|e| matches!(e, Event::ProcessDeployed { .. })),
+        "the replica exports the deploy: {exported:?}"
+    );
+    exported
+        .iter()
+        .filter(|e| matches!(e, Event::CallerAttributed { .. }))
+        .count()
+}
+
+/// #4237 (operator ruling on https://github.com/nanobpm/nano-bpm/pull/4256):
+/// every one of the 11 audited capability gates is activated through the
+/// generic one-way latch. Table-driven over `LATCHABLE_FEATURES`: an idle
+/// entry activates each on every replica; then the leader dies, so the NEW
+/// leader sees a voter unreachable and each LIVE gate is closed, yet every
+/// gate stays open (the latch, read from applied state the new leader holds
+/// without ever having seen the down peer). End to end for a stripping
+/// gate: a caller-scoped deploy after the leader change still journals its
+/// `CallerAttributed` record on every live replica instead of being
+/// stripped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_latchable_gate_survives_a_voter_down_and_a_leader_change() {
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let down = Arc::new(std::sync::Mutex::new(None));
+    let transport: Arc<dyn RaftTransport> = Arc::new(VoterDown {
+        inner: cluster.clone(),
+        down: down.clone(),
+    });
+    let (parts, exports) = latch_group(&cluster, transport).await;
+    assert!(
+        parts[0].capability_activation_pending().await,
+        "every gate is open and nothing is latched yet"
+    );
+    // The idle activation entry the server tick proposes.
+    parts[0]
+        .propose(Command::TriggerTimers { now: 1_000 }, 1_000)
+        .await
+        .expect("activation entry");
+    wait_all_applied(&parts).await;
+    for (id, p) in parts.iter().enumerate() {
+        for feature in LATCHABLE_FEATURES {
+            assert!(
+                p.sm_engine()
+                    .with(move |j| j.capability_activated(feature))
+                    .await,
+                "node {id}: {feature} activated on every replica"
+            );
+        }
+    }
+    assert!(
+        !parts[0].capability_activation_pending().await,
+        "nothing left to activate: the idle tick stops proposing"
+    );
+    // The leader goes away: a voter is unavailable and leadership changes.
+    *down.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
+    parts[0].raft.shutdown().await.ok();
+    let new_leader =
+        |p: &RaftPartition| matches!(p.raft.metrics().borrow_watched().current_leader, Some(1) | Some(2));
+    assert!(wait_until(10_000, || new_leader(&parts[1]) && new_leader(&parts[2])).await);
+    let leader_id = parts[1]
+        .raft
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .expect("leader");
+    let leader = &parts[leader_id as usize];
+    assert!(
+        wait_until(5_000, || leader.raft.metrics().borrow().state
+            == openraft::ServerState::Leader)
+        .await
+    );
+    for feature in LATCHABLE_FEATURES {
+        assert!(
+            !leader.live_latchable_gate_open(feature).await,
+            "precondition: with a voter down {feature}'s live gate is closed"
+        );
+        assert!(
+            leader.latchable_gate_open(feature).await,
+            "{feature} stays on after a voter down and a leader change"
+        );
+    }
+    crate::caller::scope(
+        Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice")),
+        leader.propose(deploy_command(), 2_000),
+    )
+    .await
+    .expect("deploy");
+    let idx = last_log_index(leader);
+    for p in &parts[1..] {
+        assert!(applied_at_least(p, idx).await, "every live replica applies");
+    }
+    for rx in &exports[1..] {
+        assert_eq!(
+            attributed_until_deploy(rx),
+            1,
+            "the caller is not stripped with a voter down"
+        );
+    }
+    for p in &parts[1..] {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #4237: in a mixed-version group (one member without
+/// `capability-activation-latch-v1`, every per-feature capability
+/// advertised) nothing is latched, so an older member never receives an
+/// activating entry; the per-entry gates keep today's behaviour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mixed_version_group_never_latches_a_capability() {
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let transport: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+        inner: cluster.clone(),
+        legacy: 2,
+        feature: FEATURE_CAPABILITY_ACTIVATION_LATCH,
+    });
+    let (parts, _exports) = latch_group(&cluster, transport).await;
+    assert!(!parts[0].capability_activation_pending().await);
+    parts[0]
+        .propose(Command::TriggerTimers { now: 1_000 }, 1_000)
+        .await
+        .expect("idle entry");
+    wait_all_applied(&parts).await;
+    for p in &parts {
+        let activated = p
+            .sm_engine()
+            .with(|j| j.engine().activated_capabilities().len())
+            .await;
+        assert_eq!(activated, 0, "unlatched on every replica");
+    }
+    for feature in LATCHABLE_FEATURES {
+        assert!(
+            parts[0].latchable_gate_open(feature).await,
+            "{feature}: the live per-entry gate still decides"
+        );
+    }
+    for p in parts {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// Activates the idle ad-hoc tool `sub` of a running container by a
+/// modification, through the log, and returns per replica whether the tool
+/// joined the container and all the events its journal exported.
+async fn adhoc_tool_activated_by_modification(
+    parts: &[RaftPartition],
+    exports: &[std::sync::mpsc::Receiver<nano_server_storage::journal::ExportBatch>],
+) -> Vec<(bool, Vec<Event>)> {
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      <bpmn:process id="p"><bpmn:startEvent id="s" />
+      <bpmn:adHocSubProcess id="host">
+        <bpmn:extensionElements><zeebe:adHoc activeElementsCollection="=[&#34;B&#34;]" /></bpmn:extensionElements>
+        <bpmn:serviceTask id="B"><bpmn:extensionElements><zeebe:taskDefinition type="B" /></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />
+          <bpmn:serviceTask id="A"><bpmn:extensionElements><zeebe:taskDefinition type="A" /></bpmn:extensionElements></bpmn:serviceTask>
+          <bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="A" />
+        </bpmn:subProcess>
+      </bpmn:adHocSubProcess>
+      <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" />
+      </bpmn:process></bpmn:definitions>"#;
+    let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+        .expect("parse")
+        .remove(0);
+    let leader = &parts[0];
+    leader
+        .propose(Command::DeployProcess(def), 2_000)
+        .await
+        .expect("deploy");
+    leader
+        .propose(Command::create_instance("p"), 2_001)
+        .await
+        .expect("create");
+    let instance_key = leader
+        .sm_engine()
+        .with(|j| j.engine().state().instances.keys().next().copied())
+        .await
+        .expect("the instance runs");
+    let item = leader
+        .propose_result(
+            Command::modify_instance(
+                instance_key,
+                vec![nanobpmn_engine_core::ActivateElementInstruction {
+                    element_id: "sub".into(),
+                    ..Default::default()
+                }],
+                Vec::new(),
+            ),
+            2_002,
+        )
+        .await
+        .expect("modify");
+    assert!(item.error.is_none(), "{:?}", item.error);
+    let idx = last_log_index(leader);
+    let mut seen = Vec::new();
+    for (p, rx) in parts.iter().zip(exports) {
+        assert!(applied_at_least(p, idx).await, "every replica applies");
+        let members = p
+            .sm_engine()
+            .with(move |j| {
+                j.engine().state().instances[&instance_key]
+                    .adhoc_instances
+                    .values()
+                    .map(|a| a.active.len())
+                    .sum::<usize>()
+            })
+            .await;
+        let events = rx.try_iter().flat_map(|b| b.events.to_vec()).collect();
+        seen.push((members == 2, events));
+    }
+    seen
+}
+
+/// #4801: a modification that activates an ad-hoc tool registers it with its
+/// container on every replica once the partition activated the capability, and
+/// on none while one member lacks it. The replicas journal the same events
+/// either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_modification_registers_an_adhoc_tool_only_once_every_member_can() {
+    use nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TERMINATED_TOOL_RELEASE;
+
+    use crate::raft_net::LocalCluster;
+    for mixed in [false, true] {
+        let cluster = LocalCluster::default();
+        let transport: Arc<dyn RaftTransport> = if mixed {
+            Arc::new(LacksFeature {
+                inner: cluster.clone(),
+                legacy: 2,
+                feature: FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
+            })
+        } else {
+            Arc::new(cluster.clone())
+        };
+        let (parts, exports) = latch_group(&cluster, transport).await;
+        parts[0]
+            .propose(Command::TriggerTimers { now: 1_000 }, 1_000)
+            .await
+            .expect("activation entry");
+        let seen = adhoc_tool_activated_by_modification(&parts, &exports).await;
+        for (id, (registered, events)) in seen.iter().enumerate() {
+            assert_eq!(*registered, !mixed, "node {id}, mixed: {mixed}");
+            assert!(!events.is_empty(), "node {id} exports its journal");
+            assert_eq!(events, &seen[0].1, "node {id} journals what node 0 does");
+        }
+        for p in parts {
+            p.raft.shutdown().await.ok();
+        }
+    }
+}
+
 /// #2700 mixed-version fence: an older replica ignores the replicated
 /// `caller` and journals no `CallerAttributed` record, so its entry
 /// digest chain would diverge from an upgraded replica's. While any group
@@ -10546,7 +11918,6 @@ async fn deploy_on_group(
             DeepthiHandle::spawn(journal, 0, None),
             transport.clone(),
             None,
-            false,
         )
         .await
         .expect("boot member");
@@ -10559,11 +11930,7 @@ async fn deploy_on_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0]
-            .raft
-            .metrics()
-            .borrow_watched()
-            .current_leader
+        wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
             == Some(0))
         .await
     );
@@ -11130,10 +12497,9 @@ async fn broadcast_on_group(
     for id in 0u64..3 {
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
         engine.with(|j| j.set_fanout_cap_ceiling_for_test(3)).await;
-        let p =
-            RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None, false)
-                .await
-                .expect("boot member");
+        let p = RaftPartition::bootstrap_member(id, 0, engine.clone(), transport.clone(), None)
+            .await
+            .expect("boot member");
         cluster.register(0, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -11276,6 +12642,293 @@ fn usage_assigned_at_marked_entry_is_rejected_by_previous_release_decoder() {
     }
 }
 
+/// A container whose tool has a compensation boundary but which holds no
+/// compensation throw (#4730): before the stamp and the definition's fence, a
+/// previous release decoded it and dropped the compensation.
+fn adhoc_process(compensating: bool) -> nanobpmn_engine_core::ProcessDefinition {
+    let compensation = if compensating {
+        r#"<bpmn:boundaryEvent id="c" attachedToRef="t"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+        <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo" /></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:association id="a" sourceRef="c" targetRef="undo" />"#
+    } else {
+        ""
+    };
+    nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
+        {compensation}</bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
+    ))
+    .unwrap()
+    .remove(0)
+}
+
+fn deployed(process: nanobpmn_engine_core::ProcessDefinition) -> Event {
+    Event::ProcessDeployed {
+        deployment_key: 1,
+        process_definition_key: 2,
+        version: 1,
+        process,
+    }
+}
+
+/// Every command that carries `process`: a deploy, and an install of its
+/// record, whole and as fragments.
+fn commands_carrying(process: nanobpmn_engine_core::ProcessDefinition) -> Vec<Command> {
+    let record = deployed(process.clone());
+    let mut commands = vec![
+        Command::DeployProcess(process.clone()),
+        Command::DeployResources(vec![process]),
+        Command::InstallDeployment {
+            events: vec![record.clone()],
+            stage: Default::default(),
+            fragment: None,
+        },
+    ];
+    let fragments = install_fragments(&record, 700).expect("the record fits in fragments");
+    assert!(fragments.len() > 1);
+    commands.extend(
+        fragments
+            .into_iter()
+            .map(|fragment| Command::InstallDeployment {
+                events: Vec::new(),
+                stage: nanobpmn_engine_core::InstallStage::Continue { unit: 1, seq: 1 },
+                fragment: Some(fragment),
+            }),
+    );
+    commands
+}
+
+/// A nested ad-hoc container with an embedded sub-process tool (#4729), whose
+/// body carries a compensation boundary when `compensating`.
+fn nested_adhoc_process(compensating: bool) -> nanobpmn_engine_core::ProcessDefinition {
+    let compensation = if compensating {
+        r#"<bpmn:boundaryEvent id="c" attachedToRef="t"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+        <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo" /></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:association id="a" sourceRef="c" targetRef="undo" />"#
+    } else {
+        ""
+    };
+    nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host"><bpmn:adHocSubProcess id="in1">
+        <bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
+        {compensation}<bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="t" /></bpmn:subProcess>
+        </bpmn:adHocSubProcess></bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
+    ))
+    .unwrap()
+    .remove(0)
+}
+
+/// An ad-hoc container whose tool declares a job priority (#4663).
+fn prioritised_adhoc_process() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /><zeebe:jobPriorityDefinition priority="7" /></bpmn:extensionElements></bpmn:serviceTask>
+        </bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#,
+    )
+    .unwrap()
+    .remove(0)
+}
+
+/// An ad-hoc container with an event sub-process directly inside it (#4717).
+fn adhoc_event_subprocess_process() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:signal id="Sig" name="sig" />
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:subProcess id="esp" triggeredByEvent="true">
+        <bpmn:startEvent id="es" isInterrupting="false"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
+        <bpmn:endEvent id="ee" /><bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" /></bpmn:subProcess>
+        </bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#,
+    )
+    .unwrap()
+    .remove(0)
+}
+
+/// An ad-hoc container with an `end` listener, nested in another one (#4862).
+fn nested_adhoc_end_listener_process() -> nanobpmn_engine_core::ProcessDefinition {
+    nanobpmn_engine_core::bpmn::parse_bpmn(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+        <bpmn:adHocSubProcess id="in"><bpmn:extensionElements><zeebe:executionListeners>
+        <zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners></bpmn:extensionElements>
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask></bpmn:adHocSubProcess>
+        </bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#,
+    )
+    .unwrap()
+    .remove(0)
+}
+
+/// #4663: an entry carrying an ad-hoc tool's job priority is stamped from its
+/// first build, so an unstamped one is refused, unlike the #4730 shapes.
+#[test]
+fn a_prioritised_adhoc_tool_is_stamped_and_never_accepted_unstamped() {
+    let stamp = format!(r#","cluster_version":{CLUSTER_VERSION_JOB_PRIORITY}"#);
+    assert_eq!(stamp.len() as u64, MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES);
+    for command in commands_carrying(prioritised_adhoc_process()) {
+        let json = serde_json::to_string(&ReplicatedCommand::new(command.clone(), 1)).unwrap();
+        assert_eq!(json.matches(&stamp).count(), 1, "{json}");
+        let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.command, command);
+        assert!(serde_json::from_str::<ReplicatedCommand>(&json.replace(&stamp, "")).is_err());
+    }
+}
+
+/// #4717, #4862: an entry carrying an event sub-process inside an ad-hoc
+/// container, or a nested container with `end` listeners, is stamped with its
+/// own version, whole and as fragments, and only that stamp is accepted: these
+/// shapes were stamped from their first build, so there is no unstamped legacy
+/// form.
+#[test]
+fn adhoc_event_subprocess_entries_are_stamped_and_accept_no_other_stamp() {
+    assert_only_stamp_accepted(
+        adhoc_event_subprocess_process(),
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS,
+    );
+}
+
+#[test]
+fn nested_adhoc_end_listener_entries_are_stamped_and_accept_no_other_stamp() {
+    assert_only_stamp_accepted(
+        nested_adhoc_end_listener_process(),
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS,
+    );
+}
+
+fn assert_only_stamp_accepted(process: nanobpmn_engine_core::ProcessDefinition, version: u32) {
+    let current = format!(r#","cluster_version":{version}"#);
+    assert_eq!(
+        current.len() as u64,
+        MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
+    );
+    for command in commands_carrying(process) {
+        let json = serde_json::to_string(&ReplicatedCommand::new(command.clone(), 1)).unwrap();
+        assert_eq!(json.matches(&current).count(), 1, "{json}");
+        let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.command, command);
+        let forged = (1..=SUPPORTED_CLUSTER_VERSION + 1)
+            .filter(|v| *v != version)
+            .map(|v| json.replace(&current, &format!(r#","cluster_version":{v}"#)))
+            .chain([json.replace(&current, "")]);
+        for entry in forged {
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&entry).is_err(),
+                "{entry}"
+            );
+        }
+    }
+}
+
+/// #4730: every entry carrying a gated ad-hoc definition is stamped with the
+/// newest version its shapes need, past v0.30.1 (which supports 23 and checks
+/// the stamp before decoding), and reloads here; only the stamp a build before
+/// #4730 wrote is accepted beside it. A container without such a shape stays
+/// unstamped, so the previous release still reads it.
+#[test]
+fn gated_adhoc_entries_are_stamped_past_the_previous_release() {
+    const V0_30_1_SUPPORTED_CLUSTER_VERSION: u32 = 23;
+    assert_eq!(
+        nested_adhoc_process(true)
+            .required_model_capabilities()
+            .len(),
+        2,
+        "the last case needs both shapes"
+    );
+    for (process, version) in [
+        (adhoc_process(true), CLUSTER_VERSION_ADHOC_COMPENSATION),
+        (
+            nested_adhoc_process(false),
+            CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,
+        ),
+        (
+            nested_adhoc_process(true),
+            CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,
+        ),
+    ] {
+        assert!(version > V0_30_1_SUPPORTED_CLUSTER_VERSION);
+        let current = format!(r#","cluster_version":{version}"#);
+        assert_eq!(
+            current.len() as u64,
+            MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
+        );
+        for command in commands_carrying(process) {
+            let entry = ReplicatedCommand::new(command.clone(), 1);
+            let json = serde_json::to_string(&entry).unwrap();
+            assert_eq!(json.matches(&current).count(), 1, "{json}");
+            let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.command, command);
+
+            // Written before #4730: no stamp.
+            let unstamped = json.replace(&current, "");
+            let back: ReplicatedCommand = serde_json::from_str(&unstamped).unwrap();
+            assert_eq!(back.command, command);
+            for other in (1..=SUPPORTED_CLUSTER_VERSION + 1).filter(|v| *v != version) {
+                let forged = json.replace(&current, &format!(r#","cluster_version":{other}"#));
+                assert!(
+                    serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                    "{forged}"
+                );
+            }
+
+            // The model shape outranks the older latches.
+            let mut activating = entry.clone();
+            activating.activate_capabilities = vec!["terminal-deadlines-v1".into()];
+            assert_eq!(activating.cluster_version_latches().stamp(), version);
+        }
+    }
+    for command in commands_carrying(adhoc_process(false)) {
+        let json = serde_json::to_string(&ReplicatedCommand::new(command, 1)).unwrap();
+        assert!(!json.contains("cluster_version"), "{json}");
+    }
+}
+
+/// #4730: the chunker charges the model-shape stamp to the record, in both
+/// admission measures, as an upper bound of the batch it writes.
+#[test]
+fn install_record_bytes_cover_the_model_shape_stamp() {
+    let record = deployed(adhoc_process(true));
+    let stage = nanobpmn_engine_core::InstallStage::Publish;
+    let (env_exact, env_approx) = install_envelope_bytes(stage);
+    let (exact, approx) = install_record_bytes(&record);
+    let batch = ReplicatedCommand::new(
+        Command::InstallDeployment {
+            events: vec![record],
+            stage,
+            fragment: None,
+        },
+        u64::MAX,
+    );
+    assert!(serialized_len(&batch) <= env_exact + exact);
+    assert!(batch.approx_bytes() <= env_approx + approx);
+}
+
+/// #4730, the defect class: every model capability is stamped with a cluster
+/// version of its own, no newer than this build supports, so a definition with
+/// a gated shape can never enter the log in a form an older binary accepts.
+#[test]
+fn every_model_capability_has_its_own_cluster_version() {
+    let versions: Vec<u32> = nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES
+        .iter()
+        .map(|cap| {
+            model_capability_cluster_version(cap)
+                .unwrap_or_else(|| panic!("`{cap}` needs a cluster version (#4730)"))
+        })
+        .collect();
+    for (i, v) in versions.iter().enumerate() {
+        assert!(*v > CLUSTER_VERSION_BASE && *v <= SUPPORTED_CLUSTER_VERSION);
+        assert!(!versions[..i].contains(v), "cluster version {v} is shared");
+    }
+}
+
 /// #2578: the fan-out latch's cluster version is single-sourced. It is
 /// the next version after every earlier latch (none shares it), it is
 /// the newest version this build supports, and the design doc quotes
@@ -11297,7 +12950,35 @@ fn fanout_cluster_version_is_single_sourced() {
     );
     assert_eq!(
         SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS
+    );
+    assert_eq!(
+        CLUSTER_VERSION_NESTED_ADHOC_END_LISTENERS,
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS + 1
+    );
+    assert_eq!(
+        CLUSTER_VERSION_ADHOC_EVENT_SUBPROCESS,
+        CLUSTER_VERSION_JOB_PRIORITY + 1
+    );
+    assert_eq!(
+        CLUSTER_VERSION_JOB_PRIORITY,
+        CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS + 1
+    );
+    assert_eq!(
+        CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,
+        CLUSTER_VERSION_ADHOC_COMPENSATION + 1
+    );
+    assert_eq!(
+        CLUSTER_VERSION_ADHOC_COMPENSATION,
+        CLUSTER_VERSION_CAPABILITY_ACTIVATION + 1
+    );
+    assert_eq!(
+        CLUSTER_VERSION_CAPABILITY_ACTIVATION,
+        CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS + 1
+    );
+    assert_eq!(
+        CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS,
+        CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING + 1
     );
     assert_eq!(
         CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING,
@@ -11949,6 +13630,189 @@ fn deployment_reused_definition_entry_is_rejected_by_previous_release_decoder() 
     }
 }
 
+/// #4222 previous-release decoder regression: a release supporting at most
+/// `CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING` ignores the unknown
+/// `adhoc_container_outputs` flag (and would complete an ad-hoc sub-process
+/// without applying its own output mappings), so a marked entry carries
+/// `CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS` whatever other latch is set. An
+/// unmarked entry keeps its previous stamp and shape, the mark's charge
+/// covers its bytes, a stripped or older stamp is refused, and a
+/// policy-bearing entry is never marked (it keeps the policy stamp).
+#[test]
+fn adhoc_container_outputs_entry_is_rejected_by_previous_release_decoder() {
+    use nanobpmn_engine_core::identity::{IdentityCommand, authz::AuthorizationPolicy};
+    const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING;
+    let cluster_version = |json: &str| -> u32 {
+        serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+            .as_u64()
+            .unwrap_or(0) as u32
+    };
+    for mask in 0u8..64 {
+        let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+        entry.start_dispatch_ack = mask & 1 != 0;
+        if mask & 2 != 0 {
+            entry.enable_fanout_byte_bounds();
+            entry.enable_signal_output_staging();
+        }
+        if mask & 4 != 0 {
+            entry.enable_adhoc_script_tools();
+        }
+        if mask & 8 != 0 {
+            entry.enable_deployment_reused_definition();
+        }
+        if mask & 16 != 0 {
+            entry.enable_usage_assigned_at();
+        }
+        if mask & 32 != 0 {
+            entry.enable_fanout_teardown_continuations();
+        }
+        let unmarked = serde_json::to_string(&entry).unwrap();
+        assert!(!unmarked.contains("adhoc_container_outputs"), "{unmarked}");
+        assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+        let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+        assert!(!back.adhoc_container_outputs);
+        let unmarked_bytes = entry.approx_bytes();
+        entry.enable_adhoc_container_outputs();
+        let marked = serde_json::to_string(&entry).unwrap();
+        assert!(
+            marked.contains(r#""adhoc_container_outputs":true"#),
+            "{marked}"
+        );
+        assert_eq!(
+            cluster_version(&marked),
+            CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS,
+            "{marked}"
+        );
+        assert!(cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+        assert!(
+            cluster_version_error(cluster_version(&marked))
+                .contains("downgrading is not supported")
+        );
+        assert!(
+            entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+            "{marked}"
+        );
+        let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+        assert!(back.adhoc_container_outputs);
+        assert_eq!(
+            back.cluster_version_latches(),
+            entry.cluster_version_latches()
+        );
+        let current = format!(r#","cluster_version":{CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS}"#);
+        for forged in [
+            marked.replace(&current, ""),
+            marked.replace(
+                &current,
+                &format!(r#","cluster_version":{PREVIOUS_SUPPORTED_CLUSTER_VERSION}"#),
+            ),
+        ] {
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+    let mut policy = ReplicatedCommand::new(
+        Command::Identity {
+            command: IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                authorizations_enabled: true,
+                multi_tenancy_checks_enabled: true,
+            }),
+            local_users_enabled: false,
+            stamp_revisions: false,
+        },
+        1,
+    );
+    policy.enable_adhoc_container_outputs();
+    assert!(!policy.adhoc_container_outputs);
+}
+
+/// #4237 previous-release decoder regression: a release supporting at most
+/// `CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS` ignores the unknown
+/// `activate_capabilities` list (and would never latch the capability), so
+/// an activating entry carries `CLUSTER_VERSION_CAPABILITY_ACTIVATION`
+/// whatever other latch is set. An entry activating nothing keeps its
+/// previous stamp and shape, the charge covers the list's bytes, a stripped
+/// or older stamp is refused, an unknown name fails closed, and a
+/// policy-bearing entry never carries the list.
+#[test]
+fn capability_activation_entry_is_rejected_by_previous_release_decoder() {
+    use nanobpmn_engine_core::identity::{IdentityCommand, authz::AuthorizationPolicy};
+    const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS;
+    let cluster_version = |json: &str| -> u32 {
+        serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+            .as_u64()
+            .unwrap_or(0) as u32
+    };
+    for mask in 0u8..16 {
+        let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+        if mask & 1 != 0 {
+            entry.enable_adhoc_container_outputs();
+        }
+        if mask & 2 != 0 {
+            entry.enable_fanout_byte_bounds();
+            entry.enable_signal_output_staging();
+        }
+        if mask & 4 != 0 {
+            entry.enable_usage_assigned_at();
+        }
+        let features: &[&'static str] = if mask & 8 != 0 {
+            &LATCHABLE_FEATURES
+        } else {
+            &LATCHABLE_FEATURES[..1]
+        };
+        let unmarked = serde_json::to_string(&entry).unwrap();
+        assert!(!unmarked.contains("activate_capabilities"), "{unmarked}");
+        assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+        let unmarked_bytes = entry.approx_bytes();
+        assert!(entry.activate_capabilities(features));
+        let marked = serde_json::to_string(&entry).unwrap();
+        assert!(marked.contains("activate_capabilities"), "{marked}");
+        assert_eq!(
+            cluster_version(&marked),
+            CLUSTER_VERSION_CAPABILITY_ACTIVATION,
+            "{marked}"
+        );
+        assert!(
+            entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+            "{marked}"
+        );
+        let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+        assert_eq!(back.activate_capabilities.len(), features.len());
+        assert_eq!(
+            back.cluster_version_latches(),
+            entry.cluster_version_latches()
+        );
+        let current = format!(r#","cluster_version":{CLUSTER_VERSION_CAPABILITY_ACTIVATION}"#);
+        for forged in [
+            marked.replace(&current, ""),
+            marked.replace(
+                &current,
+                &format!(r#","cluster_version":{PREVIOUS_SUPPORTED_CLUSTER_VERSION}"#),
+            ),
+            marked.replace(LATCHABLE_FEATURES[0], "made-up-capability-v9"),
+        ] {
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+    let mut policy = ReplicatedCommand::new(
+        Command::Identity {
+            command: IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                authorizations_enabled: true,
+                multi_tenancy_checks_enabled: true,
+            }),
+            local_users_enabled: false,
+            stamp_revisions: false,
+        },
+        1,
+    );
+    assert!(!policy.activate_capabilities(&LATCHABLE_FEATURES));
+    assert!(policy.activate_capabilities.is_empty());
+}
+
 /// #3733 previous-release decoder regression: a release supporting at most
 /// `CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS` ignores the unknown
 /// `config_distribution` flag (and would journal a configuration write
@@ -12510,7 +14374,7 @@ async fn rf3_follower_restored_from_a_mid_stage_snapshot_publishes_identically()
 
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
     let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
-    let fresh = RaftPartition::bootstrap_member(2, 0, engine.clone(), transport, None, true)
+    let fresh = RaftPartition::bootstrap_member(2, 0, engine.clone(), transport, None)
         .await
         .expect("boot fresh replica");
     cluster.register(0, 2, fresh.raft.clone());
@@ -12578,16 +14442,7 @@ async fn rf3_replica_restarted_mid_stage_publishes_identically() {
     let snaps = dir.join("snapshots");
     let new_sm = |engine: &DeepthiHandle, tag: &str| {
         Arc::new(
-            PartitionStateMachine::new(
-                engine.clone(),
-                0,
-                snaps.join(tag),
-                None,
-                0,
-                false,
-                Arc::new(AtomicU64::new(u64::MAX)),
-            )
-            .expect("sm"),
+            PartitionStateMachine::new(engine.clone(), 0, snaps.join(tag), None, 0).expect("sm"),
         )
     };
     let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
@@ -12652,7 +14507,6 @@ async fn outbound_gate_opens_only_through_release_outbound() {
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport.clone(),
         None,
-        false,
     )
     .await
     .expect("boot");
@@ -12663,7 +14517,6 @@ async fn outbound_gate_opens_only_through_release_outbound() {
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
         transport,
         None,
-        false,
     )
     .await
     .expect("boot held");
@@ -12678,6 +14531,7 @@ async fn outbound_gate_opens_only_through_release_outbound() {
     assert!(
         held.wait_for_self_leadership(std::time::Duration::from_secs(10))
             .await
+            .expect("raft core running")
     );
     let term_of = |p: &RaftPartition| {
         let raft = p.raft.clone();
@@ -12698,6 +14552,7 @@ async fn outbound_gate_opens_only_through_release_outbound() {
     assert!(
         held.wait_for_self_leadership(std::time::Duration::from_secs(1))
             .await
+            .expect("raft core running")
     );
     // Retire (not just shut down) so each member's volatile snapshot
     // directory is removed.
@@ -12713,8 +14568,11 @@ fn submission_reject_delivers_the_error_to_the_caller() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     let sub = Submission::new(ReplicatedCommand::new(deploy_command(), 1), tx);
     assert_eq!(
-        submission_bytes(sub.item()),
-        submission_bytes(&ReplicatedCommand::new(deploy_command(), 1))
+        sub.bytes(),
+        Some(submission_bytes(&ReplicatedCommand::new(
+            deploy_command(),
+            1
+        )))
     );
     sub.reject(ProposeError::Other("too big".to_string()));
     match rx.try_recv() {
@@ -12761,8 +14619,8 @@ async fn state_machine_handles_share_recovery_and_digest_state() {
     assert_eq!(sm.published_builds().load(Ordering::SeqCst), 1);
 }
 
-// Unix only: off Unix the identity is (len, mtime), which a same-size
-// replacement written within one timestamp tick cannot be told apart by.
+// Unix only: the swap unlinks the received path while its handle is open,
+// which Windows refuses for a handle opened without FILE_SHARE_DELETE.
 #[cfg(unix)]
 #[tokio::test]
 async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
@@ -12814,8 +14672,83 @@ async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
     assert!(!installed, "no installed snapshot file was promoted");
 }
 
-// Unix only: off Unix the identity falls back to (len, mtime), and this
-// same-size replacement can share a timestamp tick (#4059).
+// Windows (#4059): identity is the volume serial plus the 128-bit
+// FILE_ID_INFO id read from a handle. Run natively by
+// .github/workflows/raft-windows.yml.
+#[cfg(windows)]
+#[test]
+fn ensure_path_names_handle_on_windows_accepts_the_original_and_refuses_impostors() {
+    let dir = std::env::temp_dir().join(format!(
+        "nano-raft-identity-win-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("body.tmp");
+    std::fs::write(&path, b"a").expect("write");
+    let f = std::fs::File::open(&path).expect("open");
+    let id = FileIdentity::of(&f).expect("identity");
+    ensure_path_names_handle(&path, id).expect("original handle/path pair accepted");
+
+    // A distinct file with the same size and the same mtime is refused.
+    let mtime = f.metadata().expect("meta").modified().expect("mtime");
+    let other = dir.join("other.tmp");
+    std::fs::write(&other, b"b").expect("write other");
+    std::fs::File::options()
+        .write(true)
+        .open(&other)
+        .expect("open other")
+        .set_modified(mtime)
+        .expect("set mtime");
+    let other_meta = std::fs::metadata(&other).expect("other meta");
+    assert_eq!(other_meta.len(), 1);
+    assert_eq!(other_meta.modified().expect("mtime"), mtime);
+    assert!(
+        ensure_path_names_handle(&other, id).is_err(),
+        "distinct same-size, same-mtime file refused"
+    );
+
+    // A reparse point is never followed. A file symlink needs a privilege
+    // a runner may lack; a directory junction (`mklink /J`) does not.
+    let link = dir.join("link.tmp");
+    if std::os::windows::fs::symlink_file(&path, &link).is_ok() {
+        assert!(
+            ensure_path_names_handle(&link, id).is_err(),
+            "file symlink to the original refused"
+        );
+    }
+    let target = dir.join("target-dir");
+    std::fs::create_dir_all(&target).expect("mkdir target");
+    let junction = dir.join("junction");
+    let status = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&junction)
+        .arg(&target)
+        .status()
+        .expect("run mklink");
+    assert!(status.success(), "create junction");
+    let target_handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&target)
+            .expect("open target dir")
+    };
+    let target_id = FileIdentity::of(&target_handle).expect("target identity");
+    assert!(
+        ensure_path_names_handle(&junction, target_id).is_err(),
+        "reparse point refused"
+    );
+    let _ = std::fs::remove_dir(&junction);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Unix only: the test unlinks a path while a handle to it is open, which
+// Windows refuses for a handle opened without FILE_SHARE_DELETE. The identity
+// itself is handle-based on every platform (#4059).
 #[cfg(unix)]
 #[test]
 fn ensure_path_names_handle_accepts_the_same_file_and_refuses_a_replacement() {
@@ -12828,25 +14761,146 @@ fn ensure_path_names_handle_accepts_the_same_file_and_refuses_a_replacement() {
     let path = dir.join("body.tmp");
     std::fs::write(&path, b"a").expect("write");
     let f = std::fs::File::open(&path).expect("open");
-    let id = FileIdentity::of(&f.metadata().expect("meta"));
+    let id = FileIdentity::of(&f).expect("identity");
     ensure_path_names_handle(&path, id).expect("same file accepted");
+    let mtime = f.metadata().expect("meta").modified().expect("mtime");
     std::fs::remove_file(&path).expect("unlink");
     assert!(
         ensure_path_names_handle(&path, id).is_err(),
         "missing path refused"
     );
+    // #4059: a replacement with the SAME size and the SAME mtime is still a
+    // different file: identity never falls back to (len, mtime).
     std::fs::write(&path, b"b").expect("replace");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open replacement")
+        .set_modified(mtime)
+        .expect("set mtime");
+    let replaced = std::fs::metadata(&path).expect("replacement meta");
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced.modified().expect("mtime"), mtime);
     assert!(
         ensure_path_names_handle(&path, id).is_err(),
-        "replacement refused"
+        "same-size, same-mtime replacement refused"
+    );
+    // A symlink to the original is not the original's path.
+    let link = dir.join("link.tmp");
+    std::os::unix::fs::symlink(&path, &link).expect("symlink");
+    assert!(
+        ensure_path_names_handle(
+            &link,
+            FileIdentity::of(&std::fs::File::open(&path).expect("open")).expect("id")
+        )
+        .is_err(),
+        "a symlink is refused"
     );
     drop(f);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #4059: a failed directory sync (the barrier that makes the promotion
+/// rename and the pointer durable) must not report a successful install:
+/// openraft purges the log below an installed snapshot, so a reported
+/// success without a crash-durable recovery point could lose history.
+#[tokio::test]
+async fn install_fails_when_the_snapshot_dir_sync_fails() {
+    let (sm, dir, donor_meta, _build_member, received) = publication_race_fixture().await;
+    let published_before = sm
+        .current_snapshot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.path().to_path_buf());
+    let ptr_before = std::fs::read(dir.join("current-snapshot.json")).ok();
+    let result = {
+        let _fault = nano_server_storage::durable_fs::sync_fault::arm(&dir);
+        sm.install_snapshot_skip_adoption_for_test(&donor_meta, received)
+            .await
+    };
+    assert!(result.is_err(), "a failed sync must fail the install");
+    let published_after = sm
+        .current_snapshot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.path().to_path_buf());
+    assert_eq!(published_before, published_after, "nothing was published");
+    assert_eq!(
+        ptr_before,
+        std::fs::read(dir.join("current-snapshot.json")).ok(),
+        "the on-disk pointer is unchanged"
+    );
+}
+
+/// #4610, #4065: an install or a build whose pointer barrier fails (the
+/// promotion barrier before it passes) reports the error and reaps nothing:
+/// whichever pointer survives a crash, the body it names is still on disk.
+#[tokio::test]
+async fn a_failed_pointer_barrier_keeps_the_old_and_the_new_snapshot_body() {
+    for build in [false, true] {
+        let (sm, dir, donor_meta, mut build_member, received) = publication_race_fixture().await;
+        let named = || {
+            let stored = read_snapshot_ptr(&dir).expect("a readable pointer");
+            stored.path().to_path_buf()
+        };
+        let old = named();
+        let failed = {
+            let _fault = nano_server_storage::durable_fs::sync_fault::arm_after(&dir, 1);
+            if build {
+                let mut builder = build_member.get_snapshot_builder().await;
+                builder.build_snapshot().await.is_err()
+            } else {
+                sm.install_snapshot_skip_adoption_for_test(&donor_meta, received)
+                    .await
+                    .is_err()
+            }
+        };
+        assert!(failed, "build={build}: the failed barrier is reported");
+        let new = named();
+        assert_ne!(old, new, "build={build}: the pointer rename happened");
+        assert!(old.exists(), "build={build}: the old body was reaped");
+        assert!(new.exists(), "build={build}: the new body was reaped");
+    }
+}
+
+/// #4610: a build whose own promotion barrier fails leaves no body behind, so
+/// failed builds cannot fill the disk, and the published snapshot stays.
+#[tokio::test]
+async fn a_build_whose_promotion_barrier_fails_leaves_no_snapshot_body() {
+    let (_sm, dir, _meta, mut build_member, _received) = publication_race_fixture().await;
+    let bodies = || {
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .filter(|n| n.to_string_lossy().starts_with("snap-"))
+            .collect();
+        names.sort();
+        names
+    };
+    let before = bodies();
+    let _fault = nano_server_storage::durable_fs::sync_fault::arm(&dir);
+    let mut builder = build_member.get_snapshot_builder().await;
+    assert!(builder.build_snapshot().await.is_err());
+    assert_eq!(before, bodies());
+}
+
+/// #4303 review: the member-directory barrier syncs the directory and its
+/// parent, and fails closed when the directory is missing.
+#[test]
+fn member_dir_barrier_syncs_dir_and_parent_and_fails_closed() {
+    let dir = unique_log_dir("4303-dir-barrier");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    assert!(sync_member_dir_barrier(&dir).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+    #[cfg(unix)]
+    assert!(sync_member_dir_barrier(&dir).is_err());
+}
+
 /// The pointer's directory barrier propagates its failure instead of
-/// reporting a non-durable publication as durable.
-#[cfg(unix)]
+/// reporting a non-durable publication as durable (on every platform: the
+/// Windows barrier is a real flush, not a no-op, #4059).
 #[test]
 fn sync_dir_propagates_failure() {
     let dir = DirGuard(unique_log_dir("syncbarrier"));
@@ -13028,6 +15082,278 @@ async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
     part.raft.shutdown().await.ok();
 }
 
+/// #4854: the previous leader restarts as an empty receiver, and the new
+/// leader's newest snapshot still names it as the only voter. Installed, it
+/// would make the receiver elect itself beside the leader and refuse it.
+#[tokio::test]
+async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
+    use openraft::{CommittedLeaderId, LogId, SnapshotMeta, StoredMembership, Vote};
+
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_member(
+        2,
+        0,
+        engine,
+        Arc::new(crate::raft_net::NullTransport),
+        None,
+    )
+    .await
+    .expect("empty receiver");
+    let snapshot_naming = |voter: u64| {
+        let log_id = LogId::new(CommittedLeaderId::new(1, 2), 1);
+        let voters = std::collections::BTreeSet::from([voter]);
+        crate::raft_net::RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
+            vote: Vote::new_committed(2, 1),
+            meta: SnapshotMeta {
+                last_log_id: Some(log_id),
+                last_membership: StoredMembership::new(
+                    Some(log_id),
+                    openraft::Membership::new(vec![voters], ()),
+                ),
+                snapshot_id: format!("names-{voter}"),
+            },
+            offset: 0,
+            data: vec![0],
+            done: false,
+        })
+    };
+    let refused = crate::raft_net::dispatch(&part.raft, snapshot_naming(2)).await;
+    assert!(
+        refused.is_err_and(|e| e.to_string().contains("only voter")),
+        "a snapshot from before the hand-off is refused"
+    );
+    crate::raft_net::dispatch(&part.raft, snapshot_naming(1))
+        .await
+        .expect("a snapshot of the sender's own lineage is accepted");
+    part.raft.shutdown().await.ok();
+}
+
+/// #4878: a member that takes part in a hand-off is one half of a joint
+/// membership, so it is not the whole group and its first copy is not
+/// complete. Only a member that is every half's only voter has nothing to
+/// copy.
+#[tokio::test]
+async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
+    use openraft::raft::AppendEntriesRequest;
+    use openraft::{CommittedLeaderId, LogId, Membership, Vote};
+
+    use crate::raft_net::{RaftRpcRequest, dispatch};
+
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+    let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
+    let membership = |index: u64, configs: &[u64]| Entry::<RaftConfig> {
+        log_id: lid(index),
+        payload: EntryPayload::Membership(Membership::new(
+            configs.iter().map(|&n| BTreeSet::from([n])).collect(),
+            None,
+        )),
+    };
+    // Node 1 starts empty and accepts `entries` from node 0, which announces
+    // that it committed `commit`.
+    let receive = |entries: Vec<Entry<RaftConfig>>, commit: Option<u64>| async move {
+        let part = RaftPartition::bootstrap_member(
+            1,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            Arc::new(NullTransport),
+            None,
+        )
+        .await
+        .expect("empty receiver");
+        let req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+            vote: Vote::new_committed(1, 0),
+            prev_log_id: None,
+            entries,
+            leader_commit: commit.map(lid),
+        });
+        let announced = RaftPartition::leader_commit_of(&req);
+        let resp = dispatch(&part.raft, req).await.expect("accepted");
+        part.observe_leader_commit(announced, &resp);
+        part
+    };
+    // Node 1 must not campaign: that would change the leader it reports.
+    super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(true));
+
+    // The hand-off's joint membership, with most of the log still missing.
+    let joint = receive(vec![membership(0, &[1]), membership(1, &[1, 0])], Some(100)).await;
+    let (_, partial) = joint.received_copy(BUDGET).await.expect("the core answers");
+    assert_eq!(
+        partial,
+        Some(PartialCopy {
+            of: Some(101),
+            from: 0
+        }),
+        "one half of a joint membership is not the whole group"
+    );
+    joint.raft.shutdown().await.ok();
+
+    // The same log cut before the joint entry: node 1 once was the only voter,
+    // and that old membership is all it knows so far. That holds whether or
+    // not node 0 announced a position yet.
+    for (commit, of) in [(Some(100), Some(101)), (None, None)] {
+        let prefix = receive(vec![membership(0, &[1])], commit).await;
+        let (_, partial) = prefix
+            .received_copy(BUDGET)
+            .await
+            .expect("the core answers");
+        assert_eq!(
+            partial,
+            Some(PartialCopy { of, from: 0 }),
+            "an old membership does not complete the copy"
+        );
+        // Leading from that prefix does not complete it either.
+        if of.is_some() {
+            prefix.raft.trigger().elect().await.expect("elect");
+            assert!(
+                prefix
+                    .wait_for_self_leadership(BUDGET)
+                    .await
+                    .expect("the core runs")
+            );
+            let (_, partial) = prefix
+                .received_copy(BUDGET)
+                .await
+                .expect("the core answers");
+            assert_eq!(partial.and_then(|p| p.of), of);
+        }
+        prefix.raft.shutdown().await.ok();
+    }
+
+    // A completed hand-off to node 1, which holds all that node 0 committed.
+    let target = receive(
+        vec![
+            membership(0, &[0]),
+            membership(1, &[0, 1]),
+            membership(2, &[1]),
+        ],
+        Some(2),
+    )
+    .await;
+    let (_, partial) = target
+        .received_copy(BUDGET)
+        .await
+        .expect("the core answers");
+    assert_eq!(partial, None, "the group's only voter has nothing to copy");
+    target.raft.shutdown().await.ok();
+    super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(false));
+
+    // A leader that formed its own group.
+    let leader = RaftPartition::bootstrap_single(
+        1,
+        0,
+        "http://self".into(),
+        DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+    )
+    .await
+    .expect("bootstrap single-voter raft");
+    let (_, partial) = leader
+        .received_copy(BUDGET)
+        .await
+        .expect("the core answers");
+    assert_eq!(partial, None, "a sole leader has nothing to copy");
+    leader.raft.shutdown().await.ok();
+}
+
+/// #4878: a member that received all of its first copy but stopped before it
+/// applied it holds only what it applied, so its copy is partial again.
+#[tokio::test]
+async fn a_member_stopped_before_it_applied_its_first_copy_holds_part_of_it() {
+    use openraft::raft::AppendEntriesRequest;
+    use openraft::{CommittedLeaderId, LogId, Membership, Vote};
+
+    use crate::raft_net::{RaftRpcRequest, dispatch};
+
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+    let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
+    let entry = |index: u64| Entry::<RaftConfig> {
+        log_id: lid(index),
+        payload: match index {
+            0 => EntryPayload::Membership(Membership::new(vec![BTreeSet::from([0])], None)),
+            _ => EntryPayload::Blank,
+        },
+    };
+    // It receives 100 entries and applies `applied` of them before it stops.
+    for (applied, partial_of) in [(50, Some(100)), (100, None)] {
+        let part = RaftPartition::bootstrap_member(
+            1,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            Arc::new(NullTransport),
+            None,
+        )
+        .await
+        .expect("empty receiver");
+        // Node 0 announces 100 committed entries with the first `applied`; the
+        // rest arrives without a commit position, so it is not applied.
+        for (from, to, commit) in [(0, applied, Some(lid(99))), (applied, 100, None)] {
+            let req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: (from > 0).then(|| lid(from - 1)),
+                entries: (from..to).map(entry).collect(),
+                leader_commit: commit,
+            });
+            let announced = RaftPartition::leader_commit_of(&req);
+            let resp = dispatch(&part.raft, req).await.expect("accepted");
+            part.observe_leader_commit(announced, &resp);
+        }
+        part.raft
+            .wait(Some(BUDGET))
+            .metrics(|m| m.last_applied == Some(lid(applied - 1)), "applied")
+            .await
+            .expect("applied");
+        assert_eq!(
+            part.received_copy(BUDGET).await.expect("the core answers"),
+            (Some(lid(99)), None),
+            "a running member can still apply what it received"
+        );
+
+        part.raft.shutdown().await.expect("stops");
+        assert_eq!(
+            part.received_copy(BUDGET).await.expect("it stopped"),
+            (
+                Some(lid(applied - 1)),
+                partial_of.map(|of| PartialCopy {
+                    of: Some(of),
+                    from: 0
+                })
+            ),
+            "a stopped member holds what it applied"
+        );
+    }
+}
+
+/// #4854 review: the recovery supervisor refreshes snapshots partition by
+/// partition, so one stalled core must not keep it from the next partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshing_a_snapshot_behind_a_stalled_core_is_bounded() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_member(
+        2,
+        0,
+        engine,
+        Arc::new(crate::raft_net::NullTransport),
+        None,
+    )
+    .await
+    .expect("member");
+    let (resume, stalled) = std::sync::mpsc::channel::<()>();
+    let (entered, core_stalled) = tokio::sync::oneshot::channel();
+    part.raft.external_request(move |_| {
+        entered.send(()).ok();
+        stalled.recv().ok();
+    });
+    core_stalled.await.expect("the core is stalled");
+    let refreshed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        part.refresh_superseded_snapshot(std::time::Duration::from_millis(50)),
+    )
+    .await;
+    // Before the assertion, so a failure does not leave the core blocked.
+    resume.send(()).expect("the core still waits");
+    refreshed.expect("the refresh gives up within its budget");
+    part.raft.shutdown().await.ok();
+}
+
 /// #4105: an interrupted same-lineage hand-off survives a restart from a
 /// snapshot. The departing leader (node 1) hands the group to node 0
 /// (`change_voters_to([0])`): node 0 commits the joint configuration, which a
@@ -13099,7 +15425,6 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             Arc::new(NullTransport),
             Some(dir),
-            false,
         )
     };
     let log_dir = unique_log_dir("handoff-restart");
@@ -13244,4 +15569,594 @@ async fn held_proposals_are_refused_until_released() {
     part.propose(wait_process_command(), 2)
         .await
         .expect("released member accepts proposals");
+}
+
+/// Waits for a fresh single-voter group's own entries (membership at index 0,
+/// the leader's blank at index 1), so a later log index is a proposal's.
+async fn await_leader_blank_applied(part: &RaftPartition) {
+    assert!(
+        wait_until(5_000, || part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .is_some_and(|id| id.index >= 1))
+        .await,
+        "the leader's blank entry applied"
+    );
+}
+
+/// #4312 review: publishing a held member whose core has stopped fails, so the
+/// caller cannot report it as hosted. A member a pending adoption suspends
+/// stops on purpose: publishing it succeeds, still closed.
+#[tokio::test]
+async fn publishing_a_stopped_held_member_fails_unless_it_is_suspended() {
+    for suspend in [false, true] {
+        let held = RaftPartition::bootstrap_member_held(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            Arc::new(crate::raft_net::LocalCluster::default()),
+            None,
+        )
+        .await
+        .expect("boot held");
+        held.raft.shutdown().await.expect("the core stops");
+        let mut registered = None;
+        let published = held.publish(|p| registered = Some(p), || suspend).await;
+        let part = registered.expect("registered either way");
+        assert_eq!(published.is_ok(), suspend);
+        assert_eq!(part.is_suspended(), suspend);
+        drop(published);
+        drop(part.retire().await.expect("retires"));
+    }
+}
+
+/// #4312: a suspended member refuses proposals and no release reopens it.
+#[tokio::test]
+async fn no_release_reopens_a_suspended_member() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine)
+        .await
+        .expect("bootstrap single-voter raft");
+    await_leader_blank_applied(&part).await;
+    assert!(!part.is_suspended());
+    part.suspend().await.expect("the core stops");
+    assert!(part.is_shutdown());
+    part.release_proposals();
+    part.release_outbound().await.expect("no-op");
+    assert!(part.is_suspended());
+    assert!(part.proposals_held());
+    assert!(!part.outbound_released());
+    let before = part.raft.metrics().borrow_watched().last_log_index;
+    assert!(matches!(
+        part.propose_result(wait_process_command(), 1).await,
+        Err(ProposeError::Leader)
+    ));
+    assert_eq!(part.raft.metrics().borrow_watched().last_log_index, before);
+    drop(part.retire().await.expect("a suspended member retires"));
+}
+
+/// Parks `raft`'s core inside its own task until the returned sender fires, so
+/// everything sent to it meanwhile stays queued.
+async fn park_core(raft: &openraft::Raft<RaftConfig>) -> std::sync::mpsc::Sender<()> {
+    let (unpark, parked) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    raft.external_request(move |_| {
+        // `block_in_place` hands this worker's queued tasks to another one.
+        tokio::task::block_in_place(|| {
+            let _ = entered_tx.send(());
+            let _ = parked.recv();
+        });
+    });
+    entered.await.expect("the core is parked");
+    unpark
+}
+
+/// Suspends `part` while its core is parked, unparks it, and asserts that
+/// nothing about the member changes once the suspension has returned.
+async fn assert_suspension_freezes(part: &Arc<RaftPartition>, unpark: std::sync::mpsc::Sender<()>) {
+    let suspending = part.clone();
+    let suspension = tokio::spawn(async move { suspending.suspend().await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !suspension.is_finished(),
+        "a suspension waits for work already inside the core"
+    );
+    let _ = unpark.send(());
+    suspension.await.expect("join").expect("the core stops");
+    let frozen = part.raft.metrics().borrow_watched().clone();
+    assert_eq!(frozen.state, openraft::ServerState::Shutdown);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(*part.raft.metrics().borrow_watched(), frozen);
+}
+
+/// #4312 review: a client write already queued INSIDE the Raft core when the
+/// member is suspended cannot commit once the suspension returned. Red before
+/// the fix: the suspension only closed the gates, and the sole voter then
+/// committed the write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_queued_inside_the_core_cannot_commit_after_a_suspension() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = Arc::new(
+        RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine)
+            .await
+            .expect("bootstrap single-voter raft"),
+    );
+    await_leader_blank_applied(&part).await;
+    let unpark = park_core(&part.raft).await;
+    let batch = ReplicatedBatch::new(vec![ReplicatedCommand::new(wait_process_command(), 1)]);
+    let _queued = part.raft.client_write_ff(batch).await.expect("queued");
+    assert_suspension_freezes(&part, unpark).await;
+}
+
+/// #4312 review: a granted vote that passed the outbound gate before the
+/// suspension and is queued inside the core elects nobody once the suspension
+/// returned. Red before the fix: the parked candidate won with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quorum_reply_queued_inside_the_core_is_not_consumed_after_a_suspension() {
+    /// Grants every vote, but only once the candidate's core is parked.
+    struct GrantsWhenParked {
+        candidate: std::sync::OnceLock<openraft::Raft<RaftConfig>>,
+        parked: tokio::sync::mpsc::UnboundedSender<std::sync::mpsc::Sender<()>>,
+    }
+    impl RaftTransport for GrantsWhenParked {
+        fn send<'a>(
+            &'a self,
+            _target: NodeId,
+            _partition: u64,
+            req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            Box::pin(async move {
+                let crate::raft_net::RaftRpcRequest::Vote(req) = req else {
+                    return Err(crate::raft_net::TransportError("votes only".into()));
+                };
+                let raft = self.candidate.get().expect("candidate booted");
+                let _ = self.parked.send(park_core(raft).await);
+                Ok(crate::raft_net::RaftRpcResponse::Vote(
+                    openraft::raft::VoteResponse {
+                        vote: req.vote,
+                        vote_granted: true,
+                        last_log_id: None,
+                    },
+                ))
+            })
+        }
+    }
+    let (parked_tx, mut parked) = tokio::sync::mpsc::unbounded_channel();
+    let transport = Arc::new(GrantsWhenParked {
+        candidate: std::sync::OnceLock::new(),
+        parked: parked_tx,
+    });
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let candidate = Arc::new(
+        RaftPartition::bootstrap_member(0, 0, engine, transport.clone(), None)
+            .await
+            .expect("boot candidate"),
+    );
+    transport.candidate.set(candidate.raft.clone()).ok();
+    let members = [0, 1]
+        .into_iter()
+        .map(|n| (n, BasicNode::new(format!("local-{n}"))))
+        .collect();
+    candidate.initialize(members).await.expect("form group");
+    let unpark = tokio::time::timeout(std::time::Duration::from_secs(30), parked.recv())
+        .await
+        .expect("the candidate campaigns")
+        .expect("parked");
+    // Let the granted vote reach the parked core's queue.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_suspension_freezes(&candidate, unpark).await;
+}
+
+/// #4312: a submission already queued when the hold lands never reaches the
+/// log. Red before the fix: the hold was only checked before the enqueue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_submission_queued_before_the_hold_is_refused() {
+    refuses_a_submission_queued_before_the_hold(true).await;
+}
+
+/// The same with the core still running and leading, so only the batcher's own
+/// hold check can refuse the submission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_submission_queued_before_a_hold_on_a_live_leader_is_refused() {
+    refuses_a_submission_queued_before_the_hold(false).await;
+}
+
+async fn refuses_a_submission_queued_before_the_hold(suspend: bool) {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = Arc::new(
+        RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+            .await
+            .expect("bootstrap single-voter raft"),
+    );
+    await_leader_blank_applied(&part).await;
+    let before = part.raft.metrics().borrow_watched().last_log_index;
+    let (unstall_tx, unstall_rx) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let stalled = engine.clone();
+    let stall = tokio::spawn(async move {
+        stalled
+            .with(move |_| {
+                let _ = started_tx.send(());
+                let _ = unstall_rx.recv();
+            })
+            .await
+    });
+    started_rx.await.expect("the engine actor is stalled");
+    let proposer = part.clone();
+    let queued =
+        tokio::spawn(async move { proposer.propose_result(wait_process_command(), 1).await });
+    // The batcher reads the stalled engine before it writes the entry.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(part.raft.metrics().borrow_watched().last_log_index, before);
+    if suspend {
+        part.suspend().await.expect("the core stops");
+    } else {
+        part.hold_proposals();
+    }
+    let _ = unstall_tx.send(());
+    stall.await.ok();
+    assert!(matches!(
+        queued.await.expect("proposer"),
+        Err(ProposeError::Leader)
+    ));
+    assert_eq!(part.raft.metrics().borrow_watched().last_log_index, before);
+}
+
+/// #4312: a vote or acknowledgement that arrives after the gate closed is
+/// not delivered, so an RPC in flight at a suspension completes no quorum.
+#[tokio::test]
+async fn a_reply_that_lands_after_the_gate_closes_is_withheld() {
+    use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+    struct ClosesGate(Arc<AtomicBool>);
+    impl RaftTransport for ClosesGate {
+        fn send<'a>(
+            &'a self,
+            _target: NodeId,
+            _partition: u64,
+            _req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            self.0.store(false, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(crate::raft_net::RaftRpcResponse::Vote(
+                    openraft::raft::VoteResponse {
+                        vote: openraft::Vote::new(1, 0),
+                        vote_granted: true,
+                        last_log_id: None,
+                    },
+                ))
+            })
+        }
+    }
+    let gate = Arc::new(AtomicBool::new(true));
+    let mut network = crate::raft_net::PartitionNetwork::with_outbound_gate(
+        Arc::new(ClosesGate(gate.clone())),
+        0,
+        Arc::new(crate::raft_net::SnapshotSendProgress::default()),
+        gate.clone(),
+    );
+    let mut conn = network.new_client(1, &BasicNode::new("local-1")).await;
+    let reply = conn.vote(
+        openraft::raft::VoteRequest::new(openraft::Vote::new(1, 0), None),
+        RPCOption::new(std::time::Duration::from_secs(1)),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), reply)
+            .await
+            .is_err(),
+        "the granted vote is withheld"
+    );
+    assert!(!gate.load(Ordering::SeqCst));
+}
+
+/// #4104: the latest RPC of any connection to a target decides whether it is
+/// failing, per target, whatever it acknowledged before.
+#[tokio::test]
+async fn the_latest_rpc_decides_whether_a_target_is_failing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+
+    struct Refusing(Arc<AtomicBool>);
+    impl crate::raft_net::RaftTransport for Refusing {
+        fn send<'a>(
+            &'a self,
+            target: NodeId,
+            _partition: u64,
+            _req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            let refused = target == 1 && self.0.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if refused {
+                    return Err(crate::raft_net::TransportError("refused".into()));
+                }
+                Ok(crate::raft_net::RaftRpcResponse::Vote(
+                    openraft::raft::VoteResponse {
+                        vote: openraft::Vote::new(1, 0),
+                        vote_granted: true,
+                        last_log_id: None,
+                    },
+                ))
+            })
+        }
+    }
+    let refusing = Arc::new(AtomicBool::new(false));
+    let mut network = crate::raft_net::PartitionNetwork::new(
+        Arc::new(Refusing(refusing.clone())),
+        0,
+        Arc::default(),
+    );
+    let failed = network.failed_targets();
+    assert!(!failed.contains(1), "nothing was sent");
+    for refuse in [false, true, false, true] {
+        refusing.store(refuse, Ordering::SeqCst);
+        for target in [1, 2] {
+            let mut conn = network.new_client(target, &BasicNode::new("local")).await;
+            let reply = conn
+                .vote(
+                    openraft::raft::VoteRequest::new(openraft::Vote::new(1, 0), None),
+                    RPCOption::new(std::time::Duration::from_secs(1)),
+                )
+                .await;
+            assert_eq!(reply.is_err(), refuse && target == 1);
+        }
+        assert_eq!(failed.contains(1), refuse);
+        assert!(!failed.contains(2), "targets are independent");
+    }
+}
+
+/// #3772 review: a held member refuses a cascading proposal (one the
+/// batcher stamps through the engine actor) WITHOUT awaiting the actor, so a
+/// stalled actor cannot delay the refusal. Red before the fix: the
+/// `CancelInstance` waited on the stalled actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_cascading_proposal_is_refused_without_awaiting_the_engine() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+        .await
+        .expect("bootstrap single-voter raft");
+    part.hold_proposals();
+    let (unstall_tx, unstall_rx) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let stalled = engine.clone();
+    let stall = tokio::spawn(async move {
+        stalled
+            .with(move |_| {
+                let _ = started_tx.send(());
+                let _ = unstall_rx.recv();
+            })
+            .await
+    });
+    started_rx.await.expect("the engine actor is stalled");
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        part.propose_result(Command::cancel_instance(1), 1),
+    )
+    .await;
+    let _ = unstall_tx.send(());
+    stall.await.ok();
+    assert!(
+        matches!(res, Ok(Err(ProposeError::Leader))),
+        "held cascading proposal refused promptly (got {res:?})"
+    );
+    part.release_proposals();
+}
+
+/// #3772: the hold covers INTERNAL proposers too. A held leader's orphan
+/// drainer submits to the batcher directly, so it must be refused at the
+/// shared submission boundary; its report survives the hold and is
+/// quarantined after the release. Red before the fix: the quarantine
+/// committed while the member was held.
+#[tokio::test]
+async fn held_member_never_commits_an_orphan_quarantine_until_released() {
+    let store_dir = unique_log_dir("3772-spill");
+    std::fs::create_dir_all(&store_dir).expect("store dir");
+    let store_path = store_dir.join("var-spill.sqlite");
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let path = store_path.clone();
+    engine
+        .with(move |j| {
+            let store = nano_server_storage::varspill::VarSpillStore::open(Some(&path))
+                .expect("open spill store");
+            j.set_spill(Arc::new(store), 0);
+            j.set_replicated_apply(true);
+        })
+        .await;
+    let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+        .await
+        .expect("bootstrap single-voter raft");
+    part.propose(wait_process_command(), 1)
+        .await
+        .expect("deploy");
+    let variables = std::iter::once((
+        "data".to_string(),
+        nanobpmn_engine_core::Value::Str("payload".to_string()),
+    ))
+    .collect();
+    let key = part
+        .propose(
+            Command::CreateInstance {
+                process_id: "w".into(),
+                variables,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: None,
+                version: None,
+            },
+            2,
+        )
+        .await
+        .expect("create")
+        .iter()
+        .find_map(|e| e.instance_key())
+        .expect("instance key");
+    // Lose the instance's spill row: a definitive off-heap orphan.
+    engine
+        .with(move |j| {
+            j.force_spill_scan();
+            assert!(j.engine().is_variables_spilled(key), "spilled");
+        })
+        .await;
+    nano_server_storage::varspill::VarSpillStore::open(Some(&store_path))
+        .expect("reopen store")
+        .forget(&[key])
+        .expect("drop the row");
+
+    part.hold_proposals();
+    let before = part.raft.metrics().borrow_watched().last_log_index;
+    let kind = nanobpmn_engine_core::OrphanKind::Resident;
+    // The report reaches the leader's drainer through the journal's sink.
+    engine
+        .with(move |j| {
+            j.orphan_inbox().record(key, kind);
+            assert_eq!(j.drain_orphan_backlog(), 1, "handed to the drainer");
+        })
+        .await;
+    // And the proposer itself, run to completion while held, is refused.
+    let epoch = engine.lifecycle_epoch();
+    assert!(super::orphan::propose_orphan(part.batcher(), &engine, epoch, key, kind).await);
+    let losses = || async {
+        engine
+            .with(|j| {
+                j.incidents()
+                    .into_iter()
+                    .filter(|i| i.kind == nanobpmn_engine_core::IncidentKind::VariablesLost)
+                    .count()
+            })
+            .await
+    };
+    assert_eq!(losses().await, 0, "no quarantine applied while held");
+    assert_eq!(
+        part.raft.metrics().borrow_watched().last_log_index,
+        before,
+        "nothing entered a held member's log"
+    );
+
+    part.release_proposals();
+    let mut landed = 0;
+    for _ in 0..500 {
+        landed = losses().await;
+        if landed > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(landed, 1, "the report is quarantined after the release");
+    part.raft.shutdown().await.expect("clean shutdown");
+    let _ = std::fs::remove_dir_all(&store_dir);
+}
+
+/// #3519 review: an unreachable (unlinked) voter must never turn an
+/// attributed command into an unchecked one. With the enforcement policy in
+/// force and one voter that does not answer `caller-attribution-v1`, the
+/// leader keeps the caller: an ungranted caller is refused by the engine and
+/// a granted one succeeds. Goes through the propose batcher, not the gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enforced_policy_keeps_the_caller_when_a_voter_is_unlinked() {
+    use nanobpmn_engine_core::CallerClaims;
+    use nanobpmn_engine_core::identity::{
+        AuthorizationResourceType, AuthorizationSpec, IdentityCommand, IdentityInitialization,
+        OwnerType, PermissionType, ResourceMatcher, authz::AuthorizationPolicy,
+    };
+    let cluster = crate::raft_net::LocalCluster::default();
+    let transport: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+        inner: cluster.clone(),
+        legacy: 2,
+        feature: nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
+    });
+    let mut parts = Vec::new();
+    for id in 0u64..3 {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None)
+            .await
+            .expect("boot member");
+        cluster.register(0, id, p.raft.clone());
+        parts.push(p);
+    }
+    let mut members = BTreeMap::new();
+    for id in 0u64..3 {
+        members.insert(id, BasicNode::new(format!("local-{id}")));
+    }
+    parts[0].initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            == Some(0))
+        .await
+    );
+    let identity = |command| Command::Identity {
+        command,
+        local_users_enabled: false,
+        stamp_revisions: true,
+    };
+    for command in [
+        IdentityCommand::Initialize(IdentityInitialization::default()),
+        IdentityCommand::CreateAuthorization(AuthorizationSpec {
+            owner_type: OwnerType::User,
+            owner_id: "bob".into(),
+            resource_type: AuthorizationResourceType::Resource,
+            resource: ResourceMatcher::Any,
+            permissions: [PermissionType::Create].into_iter().collect(),
+        }),
+        IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }),
+    ] {
+        parts[0]
+            .propose(identity(command), 1_000)
+            .await
+            .expect("identity set-up");
+    }
+    let alice = crate::caller::scope(
+        Some(CallerClaims::user("alice")),
+        parts[0].propose(deploy_command(), 2_000),
+    )
+    .await;
+    assert!(
+        !matches!(&alice, Ok(events) if events.iter().any(|e| matches!(e, Event::ProcessDeployed { .. }))),
+        "an ungranted caller is refused, never stripped and run unchecked: {alice:?}"
+    );
+    let bob = crate::caller::scope(
+        Some(CallerClaims::user("bob")),
+        parts[0].propose(deploy_command(), 3_000),
+    )
+    .await
+    .expect("a granted caller succeeds");
+    assert!(
+        bob.iter()
+            .any(|e| matches!(e, Event::ProcessDeployed { .. })),
+        "a granted caller deploys: {bob:?}"
+    );
+    for p in &parts {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #3519 review, the policy-off half: the leader still strips the caller
+/// while a voter lacks `caller-attribution-v1`, as before (rolling upgrades
+/// need it), so no replica journals a `CallerAttributed` record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_off_still_strips_the_caller_for_a_voter_without_the_capability() {
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let lacking: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+        inner: cluster.clone(),
+        legacy: 2,
+        feature: nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
+    });
+    let attributed = attributed_deploy_on_group(cluster, lacking).await;
+    assert!(
+        attributed.iter().all(|n| *n == 0),
+        "policy off: the caller is stripped on every replica: {attributed:?}"
+    );
 }

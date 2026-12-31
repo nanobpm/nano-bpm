@@ -205,7 +205,10 @@ impl ReplicatedBatch {
 /// so replicas stay in lockstep; only the leader surfaces the rejection.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReplicatedItem {
-    pub events: Vec<Event>,
+    /// Shared with the apply, never deep-copied: the copy of an oversized
+    /// command's events took seconds of an async worker on EVERY replica, and
+    /// a follower only discards it (#4789).
+    pub events: Arc<Vec<Event>>,
     #[serde(default)]
     pub error: Option<(u16, String)>,
     /// The rejection class of `error` (its ProblemDetail title, e.g.
@@ -220,6 +223,12 @@ pub struct ReplicatedItem {
     /// read-back. `None` for every other command.
     #[serde(default)]
     pub deployment: Option<crate::deploy_resolution::DeploymentResolution>,
+    /// For a successfully applied `ThrowJobError`: the job it settled, read in
+    /// the SAME engine turn, just before the apply (#4136), so a migration
+    /// committed after the proposal can never misattribute the error. `None`
+    /// for every other command, and when the job was already settled.
+    #[serde(default)]
+    pub job_error: Option<crate::job_error::JobErrorMeta>,
 }
 
 /// Why a [`RaftPartition::propose_result`] failed before the command could be
@@ -238,7 +247,9 @@ pub enum ProposeError {
     /// should re-resolve the leader and retry.
     Leader,
     /// Any other propose failure (storage fault, batcher teardown, arity
-    /// mismatch, …). Not a leadership race; surfaced as an internal error.
+    /// mismatch, a snapshot installed over the pending entry (#4797), …). Not
+    /// a leadership race: the command may have been applied, so it is
+    /// surfaced as an internal error.
     Other(String),
     /// Refused by bounded command admission (#4020): the proposing lane was
     /// saturated, or the command outlived its queue deadline before it was
@@ -400,10 +411,11 @@ pub fn engine_error_status_for(kind: &str, e: &nanobpmn_engine_core::EngineError
 pub fn rejected_item(kind: &str, e: &nanobpmn_engine_core::EngineError) -> ReplicatedItem {
     let p = e.problem_for(kind);
     ReplicatedItem {
-        events: Vec::new(),
+        events: Arc::default(),
         error: Some((p.status, p.detail)),
         error_title: Some(p.kind.title().to_string()),
         deployment: None,
+        job_error: None,
     }
 }
 

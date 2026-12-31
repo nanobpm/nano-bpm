@@ -70,7 +70,10 @@ async fn seeded() -> ServerImpl {
         });
         match k % 5 {
             0 => events.push(Event::ProcessInstanceCompleted { instance_key: k }),
-            1 => events.push(Event::ProcessInstanceTerminated { instance_key: k }),
+            1 => events.push(Event::ProcessInstanceTerminated {
+                instance_key: k,
+                terminated_at: 0,
+            }),
             2 => events.push(Event::ProcessInstanceSuspended {
                 instance_key: k,
                 at: 1_700_000_900_000,
@@ -573,4 +576,347 @@ fn fetch_selected_refuses_a_misaligned_selection() {
         ),
         None
     );
+}
+
+fn offset_query(filter: serde_json::Value) -> Option<models::ProcessDefinitionSearchQuery> {
+    Some(models::ProcessDefinitionSearchQuery {
+        filter: Some(serde_json::from_value(filter).unwrap()),
+        sort: None,
+        page: Some(serde_json::from_value(serde_json::json!({"from": 0, "limit": 100})).unwrap()),
+    })
+}
+
+/// #4325: an unrestricted request the layer cannot express (here
+/// `isLatestVersion` with offset paging) is served from a bounded window of
+/// definitions, with the same items as the reference over every definition.
+#[tokio::test]
+async fn unrestricted_fallback_within_the_window_matches_reference() {
+    let server = seeded().await;
+    let total = server.store.process_definitions().len();
+    for fv in [
+        serde_json::json!({"isLatestVersion": true}),
+        serde_json::json!({"isLatestVersion": false}),
+        serde_json::json!({"name": "c"}),
+        serde_json::json!({}),
+    ] {
+        let filter: models::ProcessDefinitionFilter = serde_json::from_value(fv.clone()).unwrap();
+        let mut expected: Vec<u64> = server
+            .store
+            .process_definitions()
+            .iter()
+            .filter(|d| definition_matches(&filter, d))
+            .map(|d| d.key)
+            .collect();
+        expected.sort_unstable();
+        // Exactly at the window: served.
+        match server
+            .search_process_definitions_windowed(&offset_query(fv.clone()), total)
+            .await
+        {
+            Ok(apis::process_definition::SearchProcessDefinitionsResponse::Status200_TheProcessDefinitionSearchResult(r)) => {
+                let got: Vec<u64> = r
+                    .items
+                    .iter()
+                    .map(|d| d.process_definition_key.0.parse().unwrap())
+                    .collect();
+                assert_eq!(got, expected, "{fv}");
+            }
+            other => panic!("expected 200 for {fv}, got {other:?}"),
+        }
+    }
+}
+
+/// #4325: past the window the fallback refuses with a 400 naming the
+/// narrowing to use, instead of loading every definition.
+#[tokio::test]
+async fn unrestricted_fallback_past_the_window_is_rejected() {
+    let server = seeded().await;
+    let total = server.store.process_definitions().len();
+    match server
+        .search_process_definitions_windowed(
+            &offset_query(serde_json::json!({"isLatestVersion": true})),
+            total - 1,
+        )
+        .await
+    {
+        Ok(apis::process_definition::SearchProcessDefinitionsResponse::Status400_TheProvidedDataIsNotValid(p)) => {
+            let detail = format!("{p:?}");
+            assert!(detail.contains("process definitions are deployed"), "{detail}");
+        }
+        other => panic!("expected 400, got {other:?}"),
+    }
+}
+
+#[test]
+fn only_a_key_narrowed_instance_filter_skips_scan_admission() {
+    let q = |filter: serde_json::Value| -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(serde_json::json!({ "filter": filter })).unwrap()
+    };
+    assert!(!process_instance_fallback_is_selective(None));
+    assert!(process_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({"processInstanceKey": "7"})
+    ))));
+    assert!(!process_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({"state": "ACTIVE"})
+    ))));
+    // A secondary-table facet may read the whole variables table.
+    assert!(!process_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({
+            "processInstanceKey": "7",
+            "variables": [{"name": "x", "value": "1"}]
+        })
+    ))));
+}
+
+/// Every page the unfiltered key-ordered fast path serves skips scan
+/// admission, not just the first: a nonzero offset is an indexed page too
+/// (#4392). A filtered or field-sorted page still queues.
+#[test]
+fn an_unfiltered_offset_page_skips_scan_admission() {
+    let q = |v: serde_json::Value| -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(v).unwrap()
+    };
+    assert!(unrestricted_instance_fallback_is_selective(None));
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({"page": {"from": 20, "limit": 20}})
+    ))));
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({
+            "page": {"from": 20, "limit": 20},
+            "sort": [{"field": "processInstanceKey", "order": "DESC"}]
+        })
+    ))));
+    assert!(!unrestricted_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({"page": {"from": 20, "limit": 20}, "filter": {"state": "ACTIVE"}})
+    ))));
+    assert!(!unrestricted_instance_fallback_is_selective(Some(&q(
+        serde_json::json!({
+            "page": {"from": 20, "limit": 20},
+            "sort": [{"field": "startDate"}]
+        })
+    ))));
+}
+
+/// A deep offset walks every skipped row on an indexed reader, so it queues
+/// for scan admission like any other scan (#4392 review).
+#[test]
+fn a_deep_unfiltered_offset_page_queues_for_scan_admission() {
+    let max = nanobpmn_search::process_instance::MAX_UNADMITTED_PAGE_ROWS;
+    let q = |from: usize| -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(serde_json::json!({"page": {"from": from, "limit": 20}})).unwrap()
+    };
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(
+        max - 20
+    ))));
+    assert!(!unrestricted_instance_fallback_is_selective(Some(&q(
+        max - 19
+    ))));
+    assert!(!unrestricted_instance_fallback_is_selective(Some(&q(
+        1_000_000
+    ))));
+}
+
+/// A count-only page (`limit: 0`) fetches no rows and walks no offset, so even
+/// a deep `from` skips scan admission (#4392 review).
+#[test]
+fn a_count_only_unfiltered_page_skips_scan_admission_at_any_offset() {
+    let q = |from: usize| -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(serde_json::json!({"page": {"from": from, "limit": 0}})).unwrap()
+    };
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(0))));
+    assert!(unrestricted_instance_fallback_is_selective(Some(&q(
+        1_000_000
+    ))));
+}
+
+/// #4235: an incident created or resolved on a page's boundary row between
+/// page reads must not move the REST walk. The REST cursor pins the boundary
+/// row's sort value as read, so under a `hasIncident` sort every other
+/// instance is still returned exactly once (the toggled one at most twice),
+/// walking forward from an `endCursor` and backward from a `startCursor`.
+#[tokio::test]
+async fn boundary_row_toggled_between_pages_never_skips_or_repeats_other_rows() {
+    for descending in [false, true] {
+        for backward in [false, true] {
+            let server = seeded().await;
+            let all: Vec<u64> = server
+                .store
+                .process_instances()
+                .iter()
+                .map(|r| r.key)
+                .collect();
+            let sort: Vec<models::ProcessInstanceSearchQuerySortRequest> = vec![
+                serde_json::from_value(serde_json::json!({
+                    "field": "hasIncident",
+                    "order": if descending { "DESC" } else { "ASC" },
+                }))
+                .unwrap(),
+            ];
+            let query = |after: Option<String>, before: Option<String>| {
+                models::ProcessInstanceSearchQuery {
+                    filter: None,
+                    sort: Some(sort.clone()),
+                    page: Some(cursor_page(after, before, 5)),
+                }
+            };
+            let keys = |r: &models::ProcessInstanceSearchQueryResult| -> Vec<u64> {
+                r.items
+                    .iter()
+                    .map(|i| i.process_instance_key.0.parse().unwrap())
+                    .collect()
+            };
+            // Backward: start from the last page (the reverse walk of the
+            // forward one), then page towards the front.
+            let mut first = instances(&server, query(None, None)).await;
+            if backward {
+                loop {
+                    let next =
+                        instances(&server, query(cursor_str(&first.page.end_cursor), None)).await;
+                    if next.items.is_empty() {
+                        break;
+                    }
+                    first = next;
+                }
+            }
+            let mut walked = keys(&first);
+            let boundary = if backward {
+                *walked.first().unwrap()
+            } else {
+                *walked.last().unwrap()
+            };
+            // Toggle the boundary row's sort value before the next page.
+            server.store.shards()[0]
+                .1
+                .with_read_conn(|c| {
+                    c.execute(
+                        "UPDATE process_instances SET has_incident = 1 - has_incident \
+                         WHERE key = ?1",
+                        [boundary as i64],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let mut page = first;
+            for _ in 0..100 {
+                let r = if backward {
+                    instances(&server, query(None, cursor_str(&page.page.start_cursor))).await
+                } else {
+                    instances(&server, query(cursor_str(&page.page.end_cursor), None)).await
+                };
+                if r.items.is_empty() {
+                    break;
+                }
+                walked.extend(keys(&r));
+                page = r;
+            }
+            let ctx = format!("descending={descending} backward={backward} toggled {boundary}");
+            for k in &all {
+                let n = walked.iter().filter(|w| *w == k).count();
+                if *k == boundary {
+                    assert!((1..=2).contains(&n), "{ctx}: toggled row seen {n} times");
+                } else {
+                    assert_eq!(n, 1, "{ctx}: row {k} seen {n} times; walked {walked:?}");
+                }
+            }
+        }
+    }
+}
+
+/// An explicit `processInstanceKey` sort is immutable key order: its pages
+/// keep issuing legacy 12-character key cursors (#4235).
+#[tokio::test]
+async fn key_sorted_pages_issue_legacy_key_cursors() {
+    let server = seeded().await;
+    for order in ["ASC", "DESC"] {
+        let sort: Vec<models::ProcessInstanceSearchQuerySortRequest> = vec![
+            serde_json::from_value(serde_json::json!({
+                "field": "processInstanceKey", "order": order,
+            }))
+            .unwrap(),
+        ];
+        let r = instances(
+            &server,
+            models::ProcessInstanceSearchQuery {
+                filter: None,
+                sort: Some(sort),
+                page: Some(cursor_page(None, None, 2)),
+            },
+        )
+        .await;
+        for c in [&r.page.start_cursor, &r.page.end_cursor] {
+            let c = cursor_str(c).expect("cursor");
+            assert_eq!(c.len(), 12, "{order}: {c}");
+            assert!(nanobpmn_search::query::decode_cursor(&c).is_some());
+        }
+    }
+}
+
+/// #4182: `processDefinitionKey` with a `state` costs its matches, not the
+/// version's other instances, on the predicates the REST request compiles to.
+#[tokio::test]
+async fn definition_and_state_searches_do_not_scale_with_other_states() {
+    // Three instances in `state` of one version, among `others` of it in
+    // `other` and `others` of another version in `state`.
+    fn store(state: &str, other: &str, others: u64) -> ServerImpl {
+        let server = ServerImpl::default();
+        let mut events = Vec::new();
+        for k in 1..=2 * others + 3 {
+            events.push(Event::ProcessInstanceCreated {
+                instance_key: k,
+                process_id: "p".to_string(),
+                variables: std::collections::BTreeMap::new(),
+                created_at: k,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: if k > others && k <= 2 * others {
+                    102
+                } else {
+                    101
+                },
+                version: 1,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+            });
+            let state = if k > others { state } else { other };
+            match state {
+                "COMPLETED" => events.push(Event::ProcessInstanceCompleted { instance_key: k }),
+                "TERMINATED" => events.push(Event::ProcessInstanceTerminated {
+                    instance_key: k,
+                    terminated_at: 0,
+                }),
+                "SUSPENDED" => events.push(Event::ProcessInstanceSuspended {
+                    instance_key: k,
+                    at: 1,
+                }),
+                _ => {}
+            }
+        }
+        let refs: Vec<&Event> = events.iter().collect();
+        server.store.shards()[0].1.export(&refs).unwrap();
+        server
+    }
+    let states = ["ACTIVE", "SUSPENDED", "COMPLETED", "TERMINATED"];
+    let mut grows = Vec::new();
+    for state in states {
+        for other in states.into_iter().filter(|o| *o != state) {
+            let small = store(state, other, 300);
+            let large = store(state, other, 1_200);
+            let q: models::ProcessInstanceSearchQuery = serde_json::from_value(serde_json::json!({
+                "filter": {"processDefinitionKey": "101", "state": state},
+                "page": {"limit": 50}
+            }))
+            .unwrap();
+            let mut steps = Vec::new();
+            for server in [&small, &large] {
+                let recorder = super::super::hold::WaitRecorder::new("searchProcessInstances");
+                let r = super::super::recorded(&recorder, instances(server, q.clone())).await;
+                assert_eq!(r.items.len(), 3, "{state} among {other}");
+                steps.push(recorder.stats().unwrap().vm_steps);
+            }
+            if steps[1] > steps[0] + steps[0] / 10 {
+                grows.push(format!("{state} among {other}: {steps:?}"));
+            }
+        }
+    }
+    assert!(grows.is_empty(), "{grows:#?}");
 }

@@ -55,6 +55,7 @@ pub const MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
     name: "messageSubscriptions",
     table: "message_subscriptions",
     key_column: "subscription_key",
+    identity: &[],
     fields: &[
         field(
             "messageSubscriptionKey",
@@ -71,6 +72,8 @@ pub const MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
         field("messageName", "message_name", ColumnType::Text),
         field("correlationKey", "correlation_key", ColumnType::Text),
     ],
+    prefix_guards: &[],
+    seeds: &[],
     guards: &[],
 };
 
@@ -79,6 +82,7 @@ pub const CORRELATED_MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
     name: "correlatedMessageSubscriptions",
     table: "correlated_message_subscriptions",
     key_column: "rowid",
+    identity: &[],
     fields: &[
         field("messageKey", "message_key", ColumnType::Key),
         field("subscriptionKey", "subscription_key", ColumnType::Key),
@@ -92,6 +96,8 @@ pub const CORRELATED_MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
         field("messageName", "message_name", ColumnType::Text),
         field("correlationKey", "correlation_key", ColumnType::Text),
     ],
+    prefix_guards: &[],
+    seeds: &[],
     guards: &[],
 };
 
@@ -104,17 +110,99 @@ pub const RESOURCES: &[ResourceDecl] = &[MESSAGE_SUBSCRIPTIONS, CORRELATED_MESSA
 /// `element_instance_key` by `qx_message_subscriptions_wait_order`
 /// (`agent_wait`). The EXPLAIN tests pin every pushed field either way.
 pub const INDEXES: &[IndexDecl] = &[
+    // `OPEN_ADMITTED_SHAPES` (#3995). The layer orders open rows by unsigned
+    // key, `(subscription_key < 0), subscription_key`, so every index ends
+    // in that pair: it is the tie order (ascending, also under a `DESC`
+    // sort) and a key sort `DESC` walks the ascending pair backwards.
+    index("qx_message_subscriptions_key_order", OPEN, &[KEY_SIGN, KEY]),
     index(
         "qx_message_subscriptions_message_name",
         OPEN,
-        &["message_name"],
+        &["message_name", KEY_SIGN, KEY],
     ),
     index(
         "qx_message_subscriptions_correlation_key",
         OPEN,
-        &["correlation_key"],
+        &["correlation_key", KEY_SIGN, KEY],
     ),
-    index("qx_message_subscriptions_element_id", OPEN, &["element_id"]),
+    index(
+        "qx_message_subscriptions_element_id",
+        OPEN,
+        &["element_id", KEY_SIGN, KEY],
+    ),
+    // A `messageName` + `correlationKey` search (#3894) seeks both columns
+    // instead of walking every row of one name to match a few keys. The
+    // history table's twin is `qx_correlated_message_subscriptions_name_correlation_key`.
+    index(
+        "qx_message_subscriptions_name_correlation_key",
+        OPEN,
+        &["message_name", "correlation_key", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_name_correlation_key_desc",
+        OPEN,
+        &["message_name", "correlation_key DESC", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_element_id_correlation_key",
+        OPEN,
+        &["element_id", "correlation_key", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_element_id_correlation_key_desc",
+        OPEN,
+        &["element_id", "correlation_key DESC", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_message_name_desc",
+        OPEN,
+        &["message_name DESC", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_correlation_key_desc",
+        OPEN,
+        &["correlation_key DESC", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_element_id_desc",
+        OPEN,
+        &["element_id DESC", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_instance_order",
+        OPEN,
+        &["(instance_key < 0)", "instance_key", KEY_SIGN, KEY],
+    ),
+    index(
+        "qx_message_subscriptions_instance_order_desc",
+        OPEN,
+        &[
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            KEY_SIGN,
+            KEY,
+        ],
+    ),
+    index(
+        "qx_message_subscriptions_element_instance_order",
+        OPEN,
+        &[
+            "(element_instance_key < 0)",
+            "element_instance_key",
+            KEY_SIGN,
+            KEY,
+        ],
+    ),
+    index(
+        "qx_message_subscriptions_element_instance_order_desc",
+        OPEN,
+        &[
+            "(element_instance_key < 0) DESC",
+            "element_instance_key DESC",
+            KEY_SIGN,
+            KEY,
+        ],
+    ),
     index(
         "qx_correlated_message_subscriptions_subscription",
         HIST,
@@ -144,6 +232,54 @@ pub const INDEXES: &[IndexDecl] = &[
         "qx_correlated_message_subscriptions_scoped_name",
         HIST,
         &["message_name", "element_instance_key"],
+        INSTANCE_SCOPED,
+    ),
+    // The settled walk in subscription-key order and its per-key
+    // latest-correlation seeks (#4142 review) read only instance-scoped rows
+    // in key order, so a start-heavy history is never walked or sorted.
+    partial(
+        "qx_correlated_message_subscriptions_scoped_subscription",
+        HIST,
+        &["subscription_key"],
+        INSTANCE_SCOPED,
+    ),
+    // A single-value equality filter seeks its own (field, subscription_key)
+    // range in key order (#4142 review), so a selective filter never walks
+    // unrelated scoped history. One per `SCOPED_KEY_ORDER_INDEXES` entry.
+    partial(
+        SCOPED_KEY_ORDER_INDEXES[0].1,
+        HIST,
+        &["instance_key", "subscription_key"],
+        INSTANCE_SCOPED,
+    ),
+    partial(
+        SCOPED_KEY_ORDER_INDEXES[1].1,
+        HIST,
+        &["element_instance_key", "subscription_key"],
+        INSTANCE_SCOPED,
+    ),
+    partial(
+        SCOPED_KEY_ORDER_INDEXES[2].1,
+        HIST,
+        &["element_id", "subscription_key"],
+        INSTANCE_SCOPED,
+    ),
+    partial(
+        SCOPED_KEY_ORDER_INDEXES[3].1,
+        HIST,
+        &["message_name", "subscription_key"],
+        INSTANCE_SCOPED,
+    ),
+    partial(
+        SCOPED_KEY_ORDER_INDEXES[4].1,
+        HIST,
+        &["correlation_key", "subscription_key"],
+        INSTANCE_SCOPED,
+    ),
+    partial(
+        SCOPED_KEY_ORDER_INDEXES[5].1,
+        HIST,
+        &["message_key", "subscription_key"],
         INSTANCE_SCOPED,
     ),
     index(
@@ -282,7 +418,46 @@ pub const CORRELATED_ADMITTED_SHAPES: &[QueryShape] = &[
     admit(Some("elementId"), Some("correlationKey"), true),
 ];
 
+/// The filter × sort shapes the open subscriptions admit (#3995): the
+/// default (unsigned key) order and every sort in both directions,
+/// unfiltered; and, under a `$eq` on the low-cardinality `messageName` /
+/// `elementId` (one message or catch event can own most open
+/// subscriptions), the default order and the `messageSubscriptionKey` and
+/// `correlationKey` sorts in both directions. Each is served by an index in
+/// `INDEXES` with no temp sort; the plan guard in `resources/mod.rs` pins
+/// it. Instance-key filters match few rows each, and `correlationKey` is
+/// high-cardinality, so their shapes stay in the guard's ratchet.
+pub const OPEN_ADMITTED_SHAPES: &[QueryShape] = &[
+    admit(None, None, false),
+    admit(None, Some("messageSubscriptionKey"), false),
+    admit(None, Some("messageSubscriptionKey"), true),
+    admit(None, Some("processInstanceKey"), false),
+    admit(None, Some("processInstanceKey"), true),
+    admit(None, Some("elementInstanceKey"), false),
+    admit(None, Some("elementInstanceKey"), true),
+    admit(None, Some("elementId"), false),
+    admit(None, Some("elementId"), true),
+    admit(None, Some("messageName"), false),
+    admit(None, Some("messageName"), true),
+    admit(None, Some("correlationKey"), false),
+    admit(None, Some("correlationKey"), true),
+    admit(Some("messageName"), None, false),
+    admit(Some("messageName"), Some("messageSubscriptionKey"), false),
+    admit(Some("messageName"), Some("messageSubscriptionKey"), true),
+    admit(Some("messageName"), Some("correlationKey"), false),
+    admit(Some("messageName"), Some("correlationKey"), true),
+    admit(Some("elementId"), None, false),
+    admit(Some("elementId"), Some("messageSubscriptionKey"), false),
+    admit(Some("elementId"), Some("messageSubscriptionKey"), true),
+    admit(Some("elementId"), Some("correlationKey"), false),
+    admit(Some("elementId"), Some("correlationKey"), true),
+];
+
 const OPEN: &str = "message_subscriptions";
+/// The open table's unsigned key order, `(subscription_key < 0),
+/// subscription_key`: the tie order every `OPEN` sort index ends in.
+const KEY_SIGN: &str = "(subscription_key < 0)";
+const KEY: &str = "subscription_key";
 const HIST: &str = "correlated_message_subscriptions";
 
 const fn index(
@@ -325,6 +500,59 @@ pub const MAX_CANDIDATE_PARAMS: usize = 999;
 /// The [`ReadModelError::InvalidValue`] reason for a filter over
 /// [`MAX_CANDIDATE_PARAMS`]: callers map exactly this to a 400.
 pub const TOO_MANY_VALUES: &str = "filter lists exceed the bound on values per search";
+
+/// The `WHERE` terms of `predicates` for a statement that binds `reserved`
+/// parameters of its own (a cursor seek, a key batch, the `LIMIT`). A filter
+/// [`candidate_sql`] accepts must never fail such a read just because it binds
+/// more than a candidate read does (#4136 review), so when one parameter per
+/// value would not fit, each `$in` list is bound as a single JSON array
+/// instead. Filters over the bound on their own stay [`TOO_MANY_VALUES`].
+fn bounded_clauses(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    reserved: usize,
+) -> Result<crate::query::compiler::WhereClauses, ReadModelError> {
+    let where_ = crate::query::predicate_clauses(resource, predicates)?;
+    let fits = |n: usize, reserved: usize| n.saturating_add(reserved) <= MAX_CANDIDATE_PARAMS;
+    if !where_.residual.is_empty() || fits(where_.params.len(), reserved) {
+        return Ok(where_);
+    }
+    let too_many = || ReadModelError::InvalidValue {
+        field: predicates
+            .iter()
+            .max_by_key(|p| p.values.len())
+            .map(|p| p.field.clone())
+            .unwrap_or_default(),
+        reason: TOO_MANY_VALUES,
+    };
+    if !fits(where_.params.len(), 1) {
+        return Err(too_many());
+    }
+    let (lists, single): (Vec<Predicate>, Vec<Predicate>) = predicates
+        .iter()
+        .cloned()
+        .partition(|p| p.op == Op::In && p.values.len() > 1);
+    let mut folded = crate::query::predicate_clauses(resource, &single)?;
+    for p in &lists {
+        let f = resource
+            .field(&p.field)
+            .ok_or_else(|| ReadModelError::UnknownField {
+                resource: resource.name,
+                field: p.field.clone(),
+            })?;
+        folded.clauses.push(format!(
+            "{} IN (SELECT value FROM json_each(?))",
+            crate::query::compiler::operand(f.column)
+        ));
+        folded
+            .params
+            .push(crate::query::field::json_list(&p.values));
+    }
+    if !fits(folded.params.len(), reserved) {
+        return Err(too_many());
+    }
+    Ok(folded)
+}
 
 /// The `history` correlations of instance-scoped subscriptions only: a
 /// message-start correlation carries `element_instance_key = 0`.
@@ -394,7 +622,18 @@ fn candidate_keys(
     extra: Option<&str>,
 ) -> Result<Vec<i64>, ReadModelError> {
     let (sql, params) = candidate_sql(resource, predicates, budget, extra)?;
-    let mut stmt = conn.prepare_cached(&sql)?;
+    budgeted_keys(conn, &sql, &params, budget)
+}
+
+/// Runs a [`candidate_sql`] read: up to `budget` keys, sorted; one more
+/// fails with [`ReadModelError::RowBudgetExceeded`].
+fn budgeted_keys(
+    conn: &Connection,
+    sql: &str,
+    params: &[Value],
+    budget: usize,
+) -> Result<Vec<i64>, ReadModelError> {
+    let mut stmt = conn.prepare_cached(sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     let mut keys = Vec::new();
     while let Some(r) = rows.next()? {
@@ -449,9 +688,42 @@ fn col_count(cols: &str) -> usize {
     cols.split(',').count()
 }
 
+/// Open subscription rows with their owning instances, all read in ONE
+/// snapshot (#4136 review). A migration rewrites a subscription's `element_id`
+/// and its instance's process together, so a caller may only authorize and
+/// label a row by the instance held here; never re-read it by key.
+pub struct OpenSubscriptions {
+    pub rows: Vec<MessageSubscriptionRow>,
+    /// The instances projected on this shard, by key. A subscription routed
+    /// to the message partition has its instance on another shard: absent.
+    pub instances: std::collections::HashMap<u64, ProcessInstanceRow>,
+}
+
+/// Attaches the owning instances of `rows` from `conn`'s snapshot.
+fn with_instances(
+    conn: &Connection,
+    rows: Vec<MessageSubscriptionRow>,
+) -> Result<OpenSubscriptions, ReadModelError> {
+    let keys: Vec<u64> = rows.iter().map(|r| r.instance_key).collect();
+    let instances = process_instances_by_keys(conn, &keys)?
+        .into_iter()
+        .map(|i| (i.key, i))
+        .collect();
+    Ok(OpenSubscriptions { rows, instances })
+}
+
 /// The open subscriptions matching `predicates`, in storage (signed
 /// subscription-key) order, under `budget` (see [`candidate_keys`]).
 pub fn open_subscriptions(
+    conn: &Connection,
+    predicates: Vec<Predicate>,
+    budget: usize,
+) -> Result<OpenSubscriptions, ReadModelError> {
+    with_instances(conn, open_subscription_rows(conn, predicates, budget)?)
+}
+
+/// The rows of [`open_subscriptions`].
+fn open_subscription_rows(
     conn: &Connection,
     predicates: Vec<Predicate>,
     budget: usize,
@@ -477,14 +749,89 @@ pub fn correlations(
     budget: usize,
     instance_scoped_only: bool,
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
-    let extra = instance_scoped_only.then_some(INSTANCE_SCOPED);
-    let keys = candidate_keys(
-        conn,
-        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
-        predicates,
-        budget,
-        extra,
-    )?;
+    correlations_visible(conn, predicates, budget, instance_scoped_only, None)
+}
+
+/// The SQL condition admitting a correlation row whose attributed process id
+/// (#4136) is one of a JSON array bound as its single parameter. The process
+/// id is resolved in the same query, exactly as the search attributes it
+/// (#2045): the consumption-time definition snapshot's `process_id` when the
+/// snapshot and its definition are known, else the owning instance's current
+/// `process_definition_id`. A row whose instance is not projected on this
+/// shard resolves to no process and is hidden: only a caller that may read
+/// every process (who passes no visibility) sees it. Bound by
+/// [`correlations_visible`] and [`correlations_in_order_visible`], so hidden
+/// rows are never read and never count against a candidate or group budget.
+///
+/// The snapshot stores the definition key as unsigned decimal text while
+/// `process_definitions.key` holds its signed (`as i64`) bit pattern, so a key
+/// at or above 2^63 is converted losslessly (text - 2^64, split into a high and
+/// a low ten-digit half so no intermediate overflows) rather than `CAST`, which
+/// saturates to `i64::MAX` and would miss the definition.
+pub const CORRELATION_VISIBLE_SQL: &str = "COALESCE(\
+     (SELECT d.process_id FROM message_correlation_definitions s \
+      JOIN process_definitions d ON d.key = (CASE \
+        WHEN length(s.process_definition_key) = 20 \
+          OR (length(s.process_definition_key) = 19 \
+              AND s.process_definition_key > '9223372036854775807') \
+        THEN (CAST(substr(s.process_definition_key, 1, length(s.process_definition_key) - 10) AS INTEGER) \
+              - 1844674406) * 10000000000 \
+             + (CAST(substr(s.process_definition_key, -10) AS INTEGER) - 13709551616) \
+        ELSE CAST(s.process_definition_key AS INTEGER) END) \
+      WHERE s.message_key = correlated_message_subscriptions.message_key \
+        AND s.subscription_key = correlated_message_subscriptions.subscription_key \
+        AND EXISTS (SELECT 1 FROM process_instances i \
+                    WHERE i.key = correlated_message_subscriptions.instance_key)), \
+     (SELECT i.process_definition_id FROM process_instances i \
+      WHERE i.key = correlated_message_subscriptions.instance_key)) \
+     IN (SELECT value FROM json_each(?))";
+
+/// The JSON array parameter of [`CORRELATION_VISIBLE_SQL`].
+fn visible_param(process_ids: &[String]) -> Result<Value, ReadModelError> {
+    serde_json::to_string(process_ids)
+        .map(Value::Text)
+        .map_err(|_| ReadModelError::InvalidValue {
+            field: "processDefinitionId".to_owned(),
+            reason: "visible process ids are not encodable",
+        })
+}
+
+/// [`correlations`] restricted to the rows whose attributed process id is in
+/// `visible` (`None`: every row). The restriction is part of the SQL, so a
+/// hidden row is never read and never charged against `budget` (#4136).
+pub fn correlations_visible(
+    conn: &Connection,
+    predicates: Vec<Predicate>,
+    budget: usize,
+    instance_scoped_only: bool,
+    visible: Option<&[String]>,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let keys = match visible {
+        None => candidate_keys(
+            conn,
+            &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+            predicates,
+            budget,
+            instance_scoped_only.then_some(INSTANCE_SCOPED),
+        )?,
+        Some(ids) => {
+            let extra = if instance_scoped_only {
+                format!("{INSTANCE_SCOPED} AND {CORRELATION_VISIBLE_SQL}")
+            } else {
+                CORRELATION_VISIBLE_SQL.to_owned()
+            };
+            let (sql, mut params) = candidate_sql(
+                &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+                predicates,
+                budget,
+                Some(&extra),
+            )?;
+            // The visibility clause sits before the trailing `LIMIT ?`.
+            let at = params.len().saturating_sub(1);
+            params.insert(at, visible_param(ids)?);
+            budgeted_keys(conn, &sql, &params, budget)?
+        }
+    };
     fetch_by_keys(
         conn,
         &format!("SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS}, rowid FROM {HIST}"),
@@ -591,6 +938,52 @@ impl CorrelationOrder {
             Self::PartitionId => Value::Int(i64::from(row.partition_id)),
         }
     }
+
+    /// The walk position of `row`.
+    pub fn row_pos(self, row: &CorrelatedMessageSubscriptionRow) -> CorrelationPos {
+        CorrelationPos {
+            at: self.value(row),
+            message_key: row.message_key,
+            subscription_key: row.subscription_key,
+        }
+    }
+
+    /// The walk position where this column held the stored value `at` in
+    /// the row keyed `(message_key, subscription_key)`, whether or not that
+    /// row still exists; `None` when the column cannot hold `at`. A column
+    /// that is part of the key takes its value from the key.
+    pub fn pos(
+        self,
+        at: Value,
+        (message_key, subscription_key): (u64, u64),
+    ) -> Option<CorrelationPos> {
+        let text = matches!(
+            self,
+            Self::ElementId | Self::MessageName | Self::CorrelationKey
+        );
+        let at = match (self, at) {
+            (Self::MessageKey, Value::Int(_)) => Value::Int(message_key as i64),
+            (Self::SubscriptionKey, Value::Int(_)) => Value::Int(subscription_key as i64),
+            (_, at @ Value::Int(_)) if !text => at,
+            (_, at @ Value::Text(_)) if text => at,
+            _ => return None,
+        };
+        Some(CorrelationPos {
+            at,
+            message_key,
+            subscription_key,
+        })
+    }
+}
+
+/// A walk position in a [`CorrelationOrder`]: the stored order value (never
+/// NULL, of the column's type) and the key breaking ties. Built by
+/// [`CorrelationOrder::row_pos`] or [`CorrelationOrder::pos`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CorrelationPos {
+    at: Value,
+    message_key: u64,
+    subscription_key: u64,
 }
 
 /// One ordering term: an SQL expression, its scan direction and the value
@@ -607,7 +1000,7 @@ fn order_terms(
     order: CorrelationOrder,
     descending: bool,
     backwards: bool,
-    from: Option<&CorrelatedMessageSubscriptionRow>,
+    from: Option<&CorrelationPos>,
 ) -> Vec<OrderTerm> {
     let mut terms = Vec::new();
     let mut push = |column: &str, is_key: bool, ascending: bool, at: Option<Value>| {
@@ -633,20 +1026,28 @@ fn order_terms(
         column,
         is_key,
         descending == backwards,
-        from.map(|r| order.value(r)),
+        from.map(|p| p.at.clone()),
     );
-    for tie in [
-        CorrelationOrder::MessageKey,
-        CorrelationOrder::SubscriptionKey,
+    for (tie, at) in [
+        (CorrelationOrder::MessageKey, from.map(|p| p.message_key)),
+        (
+            CorrelationOrder::SubscriptionKey,
+            from.map(|p| p.subscription_key),
+        ),
     ] {
         let (column, is_key) = tie.column();
-        push(column, is_key, !backwards, from.map(|r| tie.value(r)));
+        push(
+            column,
+            is_key,
+            !backwards,
+            at.map(|key| Value::Int(key as i64)),
+        );
     }
     terms
 }
 
 /// The correlations matching `predicates`, in `order` (`descending` or not),
-/// starting strictly after the row `from` in walk order, at most `limit`
+/// starting strictly after the position `from` in walk order, at most `limit`
 /// rows (#4126). `backwards` walks the order in reverse (a `searchBefore`
 /// page; the caller restores ascending order). An index-served walk reads
 /// each group of rows sharing an order key whole, at most `group_budget`
@@ -662,15 +1063,43 @@ pub fn correlations_in_order(
     order: CorrelationOrder,
     descending: bool,
     backwards: bool,
-    from: Option<&CorrelatedMessageSubscriptionRow>,
-    (limit, group_budget): (usize, usize),
+    from: Option<&CorrelationPos>,
+    window: (usize, usize),
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
-    let where_ = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
+    correlations_in_order_visible(
+        conn,
+        predicates,
+        (order, descending, backwards),
+        from,
+        window,
+        None,
+    )
+}
+
+/// [`correlations_in_order`] restricted to the rows whose attributed process
+/// id is in `visible` (`None`: every row), in SQL ([`CORRELATION_VISIBLE_SQL`]):
+/// hidden rows are never read, so they never fill a chunk or count against
+/// `group_budget`, and a visible tie group is bounded exactly as for a caller
+/// that sees every row (#4136).
+pub fn correlations_in_order_visible(
+    conn: &Connection,
+    predicates: &[Predicate],
+    (order, descending, backwards): (CorrelationOrder, bool, bool),
+    from: Option<&CorrelationPos>,
+    (limit, group_budget): (usize, usize),
+    visible: Option<&[String]>,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let mut where_ =
+        crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
     if let Some(p) = where_.residual.first() {
         return Err(ReadModelError::InvalidValue {
             field: p.field.clone(),
             reason: "ordered correlation reads push every predicate into SQL",
         });
+    }
+    if let Some(ids) = visible {
+        where_.clauses.push(CORRELATION_VISIBLE_SQL.to_owned());
+        where_.params.push(visible_param(ids)?);
     }
     if order.index_served() {
         return walk_index_served(
@@ -783,26 +1212,21 @@ pub(crate) fn index_group_sql(clauses: &[String], column: &str) -> String {
     )
 }
 
-/// The walk order of two rows: `order`'s key unsigned (reversed when the
+/// An index-served walk's place of a row: its order key, message key and
+/// subscription key, all unsigned.
+type WalkKey = (u64, u64, u64);
+
+/// The walk order of two rows: the order key unsigned (reversed when the
 /// walk runs against the sort), then `(message_key, subscription_key)`
 /// unsigned (reversed for a backwards walk), as [`order_terms`] orders it.
-fn walk_cmp(
-    order: CorrelationOrder,
-    (descending, backwards): (bool, bool),
-    a: &CorrelatedMessageSubscriptionRow,
-    b: &CorrelatedMessageSubscriptionRow,
-) -> std::cmp::Ordering {
-    let key = |r: &CorrelatedMessageSubscriptionRow| match order {
-        CorrelationOrder::InstanceKey => r.instance_key,
-        _ => r.message_key,
-    };
-    let primary = key(a).cmp(&key(b));
+fn walk_cmp((descending, backwards): (bool, bool), a: WalkKey, b: WalkKey) -> std::cmp::Ordering {
+    let primary = a.0.cmp(&b.0);
     let primary = if descending == backwards {
         primary
     } else {
         primary.reverse()
     };
-    let tie = (a.message_key, a.subscription_key).cmp(&(b.message_key, b.subscription_key));
+    let tie = (a.1, a.2).cmp(&(b.1, b.2));
     primary.then(if backwards { tie.reverse() } else { tie })
 }
 
@@ -817,7 +1241,7 @@ fn walk_index_served(
     where_: crate::query::compiler::WhereClauses,
     order: CorrelationOrder,
     dirs: (bool, bool),
-    from: Option<&CorrelatedMessageSubscriptionRow>,
+    from: Option<&CorrelationPos>,
     (limit, group_budget): (usize, usize),
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
     let (descending, backwards) = dirs;
@@ -860,18 +1284,28 @@ fn walk_index_served(
         }
         Ok(rows)
     };
+    let place = |r: &CorrelatedMessageSubscriptionRow| -> WalkKey {
+        (key_of(r) as u64, r.message_key, r.subscription_key)
+    };
     let cmp = |a: &CorrelatedMessageSubscriptionRow, b: &CorrelatedMessageSubscriptionRow| {
-        walk_cmp(order, dirs, a, b)
+        walk_cmp(dirs, place(a), place(b))
     };
     let mut out: Vec<CorrelatedMessageSubscriptionRow> = Vec::new();
     let mut bound = None;
     if let Some(from) = from {
-        // The rest of the start row's own group, then strictly past it.
-        let mut rows = group(key_of(from))?;
-        rows.retain(|r| cmp(r, from) == std::cmp::Ordering::Greater);
+        let Value::Int(at) = from.at else {
+            return Err(ReadModelError::InvalidValue {
+                field: column.to_owned(),
+                reason: "a walk position holds its column's type",
+            });
+        };
+        let start = (at as u64, from.message_key, from.subscription_key);
+        // The rest of the start position's own group, then strictly past it.
+        let mut rows = group(at)?;
+        rows.retain(|r| walk_cmp(dirs, place(r), start) == std::cmp::Ordering::Greater);
         rows.sort_by(cmp);
         out.extend(rows);
-        bound = Some(key_of(from));
+        bound = Some(at);
     }
     for negative in signed_ranges(ascending) {
         // A start position in the later half skips the earlier one; past
@@ -923,6 +1357,500 @@ fn walk_index_served(
     }
     out.truncate(limit);
     Ok(out)
+}
+
+/// A native column a `searchMessageSubscriptions` page can be walked in
+/// (#4142): one whose value is constant per subscription, so a walk over
+/// the settled history (several correlations per subscription) cuts its
+/// chunks between whole subscriptions. `elementId` (a migration re-points
+/// it) and `lastUpdatedDate` (the latest correlation's time) change between
+/// correlations, and joined attributes are not stored here: those keep the
+/// in-memory reference path. Ties break by `subscription_key` ascending,
+/// unsigned, as the reference `sort_items` breaks them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriptionOrder {
+    SubscriptionKey,
+    InstanceKey,
+    ElementInstanceKey,
+    MessageName,
+    CorrelationKey,
+}
+
+impl SubscriptionOrder {
+    /// The order for the Camunda `searchMessageSubscriptions` sort field
+    /// `field`; `None` for a field this walk cannot order.
+    pub fn from_field(field: &str) -> Option<Self> {
+        Some(match field {
+            "messageSubscriptionKey" => Self::SubscriptionKey,
+            "processInstanceKey" => Self::InstanceKey,
+            "elementInstanceKey" => Self::ElementInstanceKey,
+            "messageName" => Self::MessageName,
+            "correlationKey" => Self::CorrelationKey,
+            _ => return None,
+        })
+    }
+
+    /// The column (the same name in the open table and the history) and
+    /// whether it holds a `u64` engine key as its `i64` bits.
+    fn column(self) -> (&'static str, bool) {
+        match self {
+            Self::SubscriptionKey => ("subscription_key", true),
+            Self::InstanceKey => ("instance_key", true),
+            Self::ElementInstanceKey => ("element_instance_key", true),
+            Self::MessageName => ("message_name", false),
+            Self::CorrelationKey => ("correlation_key", false),
+        }
+    }
+
+    /// Whether every source serves this order from an index: the open
+    /// table's `subscription_key` primary key and the history's
+    /// `subscription_key` index, each read one signed half at a time. Any
+    /// other order sorts its candidates, so the caller walks it only under a
+    /// keyed filter that bounds them.
+    pub fn index_served(self) -> bool {
+        matches!(self, Self::SubscriptionKey)
+    }
+
+    /// The parameters a walk's cursor seek binds (see
+    /// [`CorrelationOrder::seek_params`]).
+    pub fn seek_params(self) -> usize {
+        if self.index_served() {
+            return 1;
+        }
+        let width = |key: bool| if key { 2usize } else { 1 };
+        let n = width(self.column().1).saturating_add(2);
+        n.saturating_mul(n.saturating_add(1)) / 2
+    }
+
+    /// The stored value of this column in an open subscription row.
+    pub fn open_value(self, row: &MessageSubscriptionRow) -> Value {
+        match self {
+            Self::SubscriptionKey => Value::Int(row.subscription_key as i64),
+            Self::InstanceKey => Value::Int(row.instance_key as i64),
+            Self::ElementInstanceKey => Value::Int(row.element_instance_key as i64),
+            Self::MessageName => Value::Text(row.message_name.clone()),
+            Self::CorrelationKey => Value::Text(row.correlation_key.clone()),
+        }
+    }
+
+    /// The stored value of this column in a correlation row.
+    pub fn correlation_value(self, row: &CorrelatedMessageSubscriptionRow) -> Value {
+        match self {
+            Self::SubscriptionKey => Value::Int(row.subscription_key as i64),
+            Self::InstanceKey => Value::Int(row.instance_key as i64),
+            Self::ElementInstanceKey => Value::Int(row.element_instance_key as i64),
+            Self::MessageName => Value::Text(row.message_name.clone()),
+            Self::CorrelationKey => Value::Text(row.correlation_key.clone()),
+        }
+    }
+}
+
+/// A walk position in a [`SubscriptionOrder`]: the stored order value
+/// (never NULL) and the subscription key breaking ties.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubscriptionPos {
+    pub at: Value,
+    pub subscription_key: u64,
+}
+
+/// One ordered subscription read (#4142): `order` (`descending` or not),
+/// walked in reverse when `backwards` (a `searchBefore` page), strictly
+/// after `from` in walk order, at most `limit` rows.
+#[derive(Clone, Copy, Debug)]
+pub struct SubscriptionWalk<'a> {
+    pub order: SubscriptionOrder,
+    pub descending: bool,
+    pub backwards: bool,
+    pub from: Option<&'a SubscriptionPos>,
+    pub limit: usize,
+}
+
+/// The rows of `resource` (selected as `cols` from `table`) matching
+/// `predicates` and `extra`, read in `walk` order. A
+/// [`SubscriptionOrder::index_served`] order reads each signed half of
+/// `subscription_key` as one index range; any other order sorts the
+/// candidates by the lexicographic terms (sign, value, then the
+/// subscription-key tiebreak).
+fn subscriptions_in_order<T>(
+    conn: &Connection,
+    (resource, cols, extra): (&ResourceDecl, &str, Option<&str>),
+    predicates: &[Predicate],
+    walk: SubscriptionWalk<'_>,
+    map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, ReadModelError> {
+    let reserved = walk.order.seek_params().saturating_add(1);
+    let where_ = bounded_clauses(resource, predicates, reserved)?;
+    if let Some(p) = where_.residual.first() {
+        return Err(ReadModelError::InvalidValue {
+            field: p.field.clone(),
+            reason: "ordered subscription reads push every predicate into SQL",
+        });
+    }
+    let mut clauses = where_.clauses;
+    clauses.extend(extra.map(str::to_owned));
+    let table = resource.table;
+    let primary_ascending = walk.descending == walk.backwards;
+    let run = |sql: &str, params: Vec<Value>| -> Result<Vec<T>, ReadModelError> {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), map)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    };
+    let limit_value = |n: usize| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
+    if walk.order.index_served() {
+        let bound = walk.from.map(|p| p.subscription_key as i64);
+        let first_negative = signed_ranges(primary_ascending)[0];
+        let mut out = Vec::new();
+        for negative in signed_ranges(primary_ascending) {
+            let range_bound = match bound {
+                Some(b) if (b < 0) == negative => Some(b),
+                Some(b) if first_negative == (b < 0) => None,
+                Some(_) => continue,
+                None => None,
+            };
+            let n = walk.limit.saturating_sub(out.len());
+            if n == 0 {
+                break;
+            }
+            let mut all = clauses.clone();
+            all.extend(signed_half_clauses(table, negative));
+            let mut params = where_.params.clone();
+            if let Some(b) = range_bound {
+                all.push(format!(
+                    "subscription_key {} ?",
+                    if primary_ascending { ">" } else { "<" }
+                ));
+                params.push(Value::Int(b));
+            }
+            params.push(limit_value(n));
+            let sql = subscription_range_sql(
+                table,
+                cols,
+                &all,
+                primary_ascending,
+                settled_key_order_index(resource, predicates),
+            );
+            out.extend(run(&sql, params)?);
+        }
+        return Ok(out);
+    }
+    // (expression, ascending, start value)
+    let mut terms: Vec<(String, bool, Option<Value>)> = Vec::new();
+    let mut push = |column: &str, is_key: bool, ascending: bool, at: Option<Value>| {
+        if is_key {
+            let neg = at.as_ref().map(|v| match v {
+                Value::Int(i) => Value::Int(i64::from(*i < 0)),
+                other => other.clone(),
+            });
+            terms.push((format!("({column} < 0)"), ascending, neg));
+        }
+        terms.push((column.to_owned(), ascending, at));
+    };
+    let (column, is_key) = walk.order.column();
+    push(
+        column,
+        is_key,
+        primary_ascending,
+        walk.from.map(|p| p.at.clone()),
+    );
+    push(
+        "subscription_key",
+        true,
+        !walk.backwards,
+        walk.from.map(|p| Value::Int(p.subscription_key as i64)),
+    );
+    let mut params = where_.params;
+    if walk.from.is_some() {
+        let mut arms = Vec::new();
+        for (i, (expr, ascending, at)) in terms.iter().enumerate() {
+            let mut conj: Vec<String> = Vec::new();
+            for (prev, _, prev_at) in terms.iter().take(i) {
+                conj.push(format!("{prev} = ?"));
+                params.push(prev_at.clone().unwrap_or(Value::Null));
+            }
+            conj.push(format!("{expr} {} ?", if *ascending { ">" } else { "<" }));
+            params.push(at.clone().unwrap_or(Value::Null));
+            arms.push(format!("({})", conj.join(" AND ")));
+        }
+        clauses.push(format!("({})", arms.join(" OR ")));
+    }
+    let order_by: Vec<String> = terms
+        .iter()
+        .map(|(e, asc, _)| format!("{e} {}", if *asc { "ASC" } else { "DESC" }))
+        .collect();
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    params.push(limit_value(walk.limit));
+    let sql = format!(
+        "SELECT {cols} FROM {table}{where_sql} ORDER BY {} LIMIT ?",
+        order_by.join(", ")
+    );
+    run(&sql, params)
+}
+
+/// The settled history's `(column, subscription_key)` scoped indexes: a
+/// walk in subscription-key order under a single-value equality on
+/// `column` seeks that index's range (#4142 review).
+pub(crate) const SCOPED_KEY_ORDER_INDEXES: [(&str, &str); 6] = [
+    (
+        "instance_key",
+        "qx_correlated_message_subscriptions_scoped_instance_sub",
+    ),
+    (
+        "element_instance_key",
+        "qx_correlated_message_subscriptions_scoped_element_instance_sub",
+    ),
+    (
+        "element_id",
+        "qx_correlated_message_subscriptions_scoped_element_id_sub",
+    ),
+    (
+        "message_name",
+        "qx_correlated_message_subscriptions_scoped_name_sub",
+    ),
+    (
+        "correlation_key",
+        "qx_correlated_message_subscriptions_scoped_correlation_key_sub",
+    ),
+    (
+        "message_key",
+        "qx_correlated_message_subscriptions_scoped_message_key_sub",
+    ),
+];
+
+/// The index a settled walk in subscription-key order reads under
+/// `predicates`: the `(column, subscription_key)` index of the first
+/// single-value equality (a selective filter seeks its own range), else the
+/// scoped subscription-key index.
+pub(crate) fn settled_key_order_index(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> &'static str {
+    for p in predicates {
+        let single_eq = match p.op {
+            Op::Eq => p.values.len() == 1,
+            Op::In => p.values.len() == 1,
+            _ => false,
+        };
+        if !single_eq {
+            continue;
+        }
+        let Some(f) = resource.field(&p.field) else {
+            continue;
+        };
+        for (column, name) in SCOPED_KEY_ORDER_INDEXES {
+            if column == f.column {
+                return name;
+            }
+        }
+    }
+    "qx_correlated_message_subscriptions_scoped_subscription"
+}
+
+/// The clauses confining a walk over `table` to one signed half of
+/// `subscription_key`. The open table's indexes lead (after any filter
+/// columns) with the sign expression [`KEY_SIGN`] (#3995), so that half
+/// pins it by equality: only then does `ORDER BY subscription_key` follow
+/// the index instead of sorting every match (#4234 review). The range keeps
+/// the half exact for any other plan.
+fn signed_half_clauses(table: &str, negative: bool) -> Vec<String> {
+    let range = format!("{KEY} {} 0", if negative { "<" } else { ">=" });
+    if table == OPEN {
+        vec![format!("{KEY_SIGN} = {}", i64::from(negative)), range]
+    } else {
+        vec![range]
+    }
+}
+
+/// One signed half of an index-served (subscription-key) walk over `table`
+/// under `clauses`. The history reads `INDEXED BY` `history_index` (a
+/// [`settled_key_order_index`]), so no filter can steer the planner into
+/// sorting the matching rows before `LIMIT`; the open table is keyed by
+/// `subscription_key` itself (its rowid).
+fn subscription_range_sql(
+    table: &str,
+    cols: &str,
+    clauses: &[String],
+    ascending: bool,
+    history_index: &str,
+) -> String {
+    let indexed = if table == HIST {
+        format!(" INDEXED BY {history_index}")
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT {cols} FROM {table}{indexed} WHERE {} ORDER BY subscription_key {} LIMIT ?",
+        clauses.join(" AND "),
+        if ascending { "ASC" } else { "DESC" }
+    )
+}
+
+/// The batched latest-correlation read of `keys` subscription keys under
+/// `clauses` (which compare `subscription_key` to `wanted.subscription_key`),
+/// keeping the keys `key_clauses` admit: one indexed
+/// `ORDER BY rowid DESC LIMIT 1` seek per key (#4142 review), so a
+/// long-lived subscription's whole history is never aggregated.
+fn latest_settled_sql(keys: usize, clauses: &[String], key_clauses: &[String]) -> String {
+    let key_where = if key_clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", key_clauses.join(" AND "))
+    };
+    format!(
+        "WITH wanted(subscription_key) AS (VALUES {}) \
+         SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {HIST} WHERE rowid IN \
+         (SELECT (SELECT rowid FROM {HIST} \
+         INDEXED BY qx_correlated_message_subscriptions_scoped_subscription \
+         WHERE {} ORDER BY rowid DESC LIMIT 1) FROM wanted{key_where})",
+        vec!["(?)"; keys].join(", "),
+        clauses.join(" AND ")
+    )
+}
+
+/// The open subscriptions matching `predicates` (every one pushed into
+/// SQL), in `walk` order (#4142).
+pub fn open_subscriptions_in_order(
+    conn: &Connection,
+    predicates: &[Predicate],
+    walk: SubscriptionWalk<'_>,
+) -> Result<OpenSubscriptions, ReadModelError> {
+    let rows = subscriptions_in_order(
+        conn,
+        (&MESSAGE_SUBSCRIPTIONS, MESSAGE_SUBSCRIPTION_COLS, None),
+        predicates,
+        walk,
+        map_message_subscription,
+    )?;
+    with_instances(conn, rows)
+}
+
+/// The instance-scoped correlations matching `predicates`, in `walk` order
+/// (#4142): the rows of one subscription are adjacent (the order value is
+/// constant per subscription and the tiebreak is the subscription key), in
+/// no particular order among themselves, and `LIMIT` may split the last
+/// subscription's rows. A caller resuming strictly after that row's
+/// position skips the rest of its rows, so it reads each subscription once
+/// and picks its latest correlation with [`latest_settled_correlation`].
+pub fn settled_correlations_in_order(
+    conn: &Connection,
+    predicates: &[Predicate],
+    walk: SubscriptionWalk<'_>,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    subscriptions_in_order(
+        conn,
+        (
+            &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+            CORRELATED_MESSAGE_SUBSCRIPTION_COLS,
+            Some(INSTANCE_SCOPED),
+        ),
+        predicates,
+        walk,
+        map_correlated_message_subscription,
+    )
+}
+
+/// The latest (last projected, highest `rowid`) instance-scoped correlation
+/// of `subscription_key` matching `predicates` on this shard, by an index
+/// seek: the row the settled-history derivation keeps for the subscription.
+/// One key of [`latest_settled_correlations`].
+pub fn latest_settled_correlation(
+    conn: &Connection,
+    predicates: &[Predicate],
+    subscription_key: u64,
+) -> Result<Option<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    Ok(
+        latest_settled_correlations(conn, predicates, &[subscription_key])?
+            .into_iter()
+            .next(),
+    )
+}
+
+/// The latest (last projected, highest `rowid`) instance-scoped correlation
+/// matching `predicates` of each of `subscription_keys` on this shard, in one
+/// statement (#4142 review: one query per chunk, not per subscription). A key
+/// with no matching correlation yields no row; the rows come in no
+/// particular order. Any filter a candidate read accepts fits next to a key
+/// batch (see [`bounded_clauses`]); the keys themselves bind one parameter
+/// each, so callers bound their key batches.
+pub fn latest_settled_correlations(
+    conn: &Connection,
+    predicates: &[Predicate],
+    subscription_keys: &[u64],
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    if subscription_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A `subscriptionKey` predicate filters the requested keys themselves
+    // (the `wanted` rows, whose column shares its name); every other one
+    // filters the rows of the per-key seek. A key list inside the seek would
+    // turn its equality into a multi-range and sort it.
+    let (on_key, on_row): (Vec<Predicate>, Vec<Predicate>) = predicates
+        .iter()
+        .cloned()
+        .partition(|p| p.field == "subscriptionKey");
+    let keys = subscription_keys.len();
+    // The key filter folds to one parameter per predicate when it must.
+    let row_where = bounded_clauses(
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        &on_row,
+        keys.saturating_add(on_key.len()),
+    )?;
+    let key_where = bounded_clauses(
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        &on_key,
+        keys.saturating_add(row_where.params.len()),
+    )?;
+    if let Some(p) = key_where.residual.first().or(row_where.residual.first()) {
+        return Err(ReadModelError::InvalidValue {
+            field: p.field.clone(),
+            reason: "ordered subscription reads push every predicate into SQL",
+        });
+    }
+    let mut clauses = row_where.clauses;
+    clauses.push(INSTANCE_SCOPED.to_owned());
+    clauses.push("subscription_key = wanted.subscription_key".to_owned());
+    // Bind in statement order: the keys, the seek's predicates, then the
+    // key filter.
+    let mut params: Vec<Value> = subscription_keys
+        .iter()
+        .map(|k| Value::Int(*k as i64))
+        .collect();
+    params.extend(row_where.params);
+    params.extend(key_where.params);
+    if params.len() > MAX_CANDIDATE_PARAMS {
+        return Err(ReadModelError::InvalidValue {
+            field: "subscriptionKey".to_owned(),
+            reason: TOO_MANY_VALUES,
+        });
+    }
+    let mut stmt = conn.prepare_cached(&latest_settled_sql(
+        subscription_keys.len(),
+        &clauses,
+        &key_where.clauses,
+    ))?;
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(params.iter()),
+        map_correlated_message_subscription,
+    )?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// The open subscription `subscription_key` on this shard, by primary key
+/// (the row a `searchMessageSubscriptions` cursor may name): at most one row.
+pub fn open_subscription_by_key(
+    conn: &Connection,
+    subscription_key: u64,
+) -> Result<OpenSubscriptions, ReadModelError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {MESSAGE_SUBSCRIPTION_COLS} FROM {OPEN} WHERE subscription_key = ?"
+    ))?;
+    let rows = stmt
+        .query_map([subscription_key as i64], map_message_subscription)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    with_instances(conn, rows)
 }
 
 /// The correlation `(message_key, subscription_key)` on this shard, by
@@ -1027,7 +1955,37 @@ pub fn message_start_subscriptions(
     message_names: Option<&[String]>,
     budget: usize,
 ) -> Result<Vec<MessageStartSubscriptionRow>, ReadModelError> {
-    let head = format!("SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions");
+    message_start_subscriptions_visible(conn, message_names, budget, None)
+}
+
+/// [`message_start_subscriptions`] restricted to the subscriptions whose
+/// `process_id` is in `visible` (`None`: every row). The restriction is part
+/// of the SQL, so a hidden subscription is never read and never charged
+/// against `budget` (#4136).
+pub fn message_start_subscriptions_visible(
+    conn: &Connection,
+    message_names: Option<&[String]>,
+    budget: usize,
+    visible: Option<&[String]>,
+) -> Result<Vec<MessageStartSubscriptionRow>, ReadModelError> {
+    let base = format!("SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions");
+    let (head, and) = match visible {
+        None => (base, " WHERE"),
+        Some(_) => (
+            format!("{base} WHERE process_id IN (SELECT value FROM json_each(?))"),
+            " AND",
+        ),
+    };
+    let vis: Option<rusqlite::types::Value> = visible
+        .map(|ids| {
+            serde_json::to_string(ids)
+                .map(rusqlite::types::Value::Text)
+                .map_err(|_| ReadModelError::InvalidValue {
+                    field: "processDefinitionId".to_owned(),
+                    reason: "visible process ids are not encodable",
+                })
+        })
+        .transpose()?;
     let limit = i64::try_from(budget.saturating_add(1)).unwrap_or(i64::MAX);
     let mut out = Vec::new();
     let mut push = |row: MessageStartSubscriptionRow| {
@@ -1040,7 +1998,12 @@ pub fn message_start_subscriptions(
     match message_names {
         None => {
             let mut stmt = conn.prepare_cached(&format!("{head} LIMIT ?"))?;
-            for row in stmt.query_map([limit], map_message_start_subscription)? {
+            let mut params: Vec<rusqlite::types::Value> = vis.iter().cloned().collect();
+            params.push(rusqlite::types::Value::Integer(limit));
+            for row in stmt.query_map(
+                rusqlite::params_from_iter(params.iter()),
+                map_message_start_subscription,
+            )? {
                 push(row?)?;
             }
         }
@@ -1048,11 +2011,13 @@ pub fn message_start_subscriptions(
             for chunk in distinct(names).chunks(FETCH_CHUNK) {
                 let marks = vec!["?"; chunk.len()].join(", ");
                 let mut stmt =
-                    conn.prepare(&format!("{head} WHERE message_name IN ({marks}) LIMIT ?"))?;
-                let mut params: Vec<rusqlite::types::Value> = chunk
-                    .iter()
-                    .map(|n| rusqlite::types::Value::Text(n.clone()))
-                    .collect();
+                    conn.prepare(&format!("{head}{and} message_name IN ({marks}) LIMIT ?"))?;
+                let mut params: Vec<rusqlite::types::Value> = vis.iter().cloned().collect();
+                params.extend(
+                    chunk
+                        .iter()
+                        .map(|n| rusqlite::types::Value::Text(n.clone())),
+                );
                 params.push(rusqlite::types::Value::Integer(limit));
                 for row in stmt.query_map(
                     rusqlite::params_from_iter(params.iter()),
@@ -1062,6 +2027,52 @@ pub fn message_start_subscriptions(
                 }
             }
         }
+    }
+    Ok(out)
+}
+
+/// The message start subscriptions on this shard that carry a non-empty MCP
+/// tool name (#1499) — only those named `tool_name` when given — under
+/// `budget`: more matches fail with [`ReadModelError::RowBudgetExceeded`]
+/// after reading `budget + 1` rows. Both forms seek the partial
+/// `idx_message_start_subscriptions_tool` index, so subscriptions without a
+/// tool are never examined.
+pub fn tool_start_subscriptions(
+    conn: &Connection,
+    tool_name: Option<&str>,
+    budget: usize,
+) -> Result<Vec<MessageStartSubscriptionRow>, ReadModelError> {
+    let limit = i64::try_from(budget.saturating_add(1)).unwrap_or(i64::MAX);
+    // Two statements, not `?1 IS NULL OR …`: the OR would turn the named
+    // read's index seek into a scan of every tool.
+    let (mut stmt, params) = match tool_name {
+        None => (
+            conn.prepare_cached(&format!(
+                "SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions \
+                 WHERE tool_name <> '' LIMIT ?1"
+            ))?,
+            vec![rusqlite::types::Value::Integer(limit)],
+        ),
+        Some(name) => (
+            conn.prepare_cached(&format!(
+                "SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions \
+                 WHERE tool_name <> '' AND tool_name = ?1 LIMIT ?2"
+            ))?,
+            vec![
+                rusqlite::types::Value::Text(name.to_string()),
+                rusqlite::types::Value::Integer(limit),
+            ],
+        ),
+    };
+    let mut out = Vec::new();
+    for row in stmt.query_map(
+        rusqlite::params_from_iter(params.iter()),
+        map_message_start_subscription,
+    )? {
+        if out.len() == budget {
+            return Err(ReadModelError::RowBudgetExceeded { budget });
+        }
+        out.push(row?);
     }
     Ok(out)
 }
@@ -1092,15 +2103,21 @@ pub fn process_definitions_by_keys(
 
 /// This family's resources with an explicitly declared admitted filter ×
 /// sort shape list (#3887); see [`Family::admitted`](super::Family::admitted).
-pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] =
-    &[("correlatedMessageSubscriptions", CORRELATED_ADMITTED_SHAPES)];
+pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[
+    ("messageSubscriptions", OPEN_ADMITTED_SHAPES),
+    ("correlatedMessageSubscriptions", CORRELATED_ADMITTED_SHAPES),
+];
 
 /// This family's entries of the plan-guard ratchet (#3887); see
 /// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
+///
+/// #3995 lowered `messageSubscriptions` from 78 to 46 with
+/// [`OPEN_ADMITTED_SHAPES`]; the rest are instance-key and `correlationKey`
+/// filters (few rows each) and text sorts under a filter.
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     (
         "messageSubscriptions",
-        78,
+        42,
         "https://github.com/nanobpm/nano-bpm/issues/3995",
     ),
     (
@@ -1109,6 +2126,60 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
         "https://github.com/nanobpm/nano-bpm/issues/3996",
     ),
 ];
+
+/// This family's entries of the cost-scaling allow-list (#3982); see
+/// [`Family::cost_gaps`](super::Family::cost_gaps).
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
+    crate::query::cost_scaling::CostGap {
+        resource: "correlatedMessageSubscriptions",
+        shape: "sort messageKey asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "correlatedMessageSubscriptions",
+        shape: "sort subscriptionKey asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "correlatedMessageSubscriptions",
+        shape: "sort processInstanceKey asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "correlatedMessageSubscriptions",
+        shape: "sort elementInstanceKey asc",
+        reason: "the index cannot order a tie group: a page sorts the whole growing group",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
+    },
+];
+
+/// This family's entries of the two-field cost ratchet (#3982); see
+/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+///
+/// #4182 serves `processInstanceKey` with `messageName`, also with a
+/// `correlationKey` (7 to 6); `messageName` with `state` was flat. Accepted
+/// as residual cost: any other filter beside an instance, element-instance,
+/// message or subscription key (costs that key's few rows), and `elementId`
+/// with `messageName` (an element waits for one message name).
+pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
+    (
+        "correlatedMessageSubscriptions",
+        18,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+    (
+        "messageSubscriptions",
+        6,
+        "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+];
+
+/// This family's entries of the `$eq` × range cost ratchet (#4577); see
+/// [`Family::eq_range_cost_ratchet`](super::Family::eq_range_cost_ratchet).
+pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[];
 
 #[cfg(test)]
 mod tests;

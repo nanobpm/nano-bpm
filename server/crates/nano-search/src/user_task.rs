@@ -2,6 +2,7 @@
 //! and `engine-wasm` call.
 
 use nanobpmn_engine_core::ProcessInstanceState;
+use nanobpmn_engine_core::identity::read_scope::UserTaskReadScope;
 use nanobpmn_read_model as readstore;
 
 use crate::{
@@ -18,16 +19,38 @@ pub fn search_user_tasks<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::UserTaskSearchQuery>,
 ) -> Result<models::UserTaskSearchQueryResult, query::InvalidCursor> {
+    search_user_tasks_visible(store, body, &UserTaskReadScope::all())
+}
+
+/// Whether `visible` admits `task` (#2704).
+pub fn user_task_visible(visible: &UserTaskReadScope, task: &readstore::UserTaskRow) -> bool {
+    visible.admits(
+        task.key,
+        &task.process_definition_id,
+        task.assignee.as_deref(),
+        &task.candidate_users,
+        &task.candidate_groups,
+    )
+}
+
+/// [`search_user_tasks`] restricted to the tasks `visible` admits (#2704),
+/// inside the match so totals and pages count only visible tasks.
+pub fn search_user_tasks_visible<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::UserTaskSearchQuery>,
+    visible: &UserTaskReadScope,
+) -> Result<models::UserTaskSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
-    let tasks = store.user_tasks();
+    let tasks = store.user_tasks_matching(&readstore::RowPushdown::default());
     // Variable-store join for `processInstanceVariables` / `localVariables`
     // (#1293), built only for the names the filter references.
     let variables = filter
-        .map(|f| UserTaskVariableIndex::new(f, store))
+        .map(|f| UserTaskVariableIndex::new(f, store, &tasks))
         .unwrap_or_default();
 
     let mut matched: Vec<&readstore::UserTaskRow> = tasks
         .iter()
+        .filter(|task| user_task_visible(visible, task))
         .filter(|task| filter.is_none_or(|f| match_user_task_filter(task, f, &variables)))
         .collect();
 
@@ -44,7 +67,13 @@ pub fn search_user_tasks<S: ReadSource + ?Sized>(
 
     let sorted: Vec<(u64, &readstore::UserTaskRow)> =
         matched.into_iter().map(|task| (task.key, task)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
+    let page = query::paginate_pinned(
+        sorted,
+        body.and_then(|q| q.page.as_ref()),
+        &sort,
+        "userTaskKey",
+        user_task_sort_field,
+    )?;
     // One resolver spans the whole page so tasks sharing a parent chain walk
     // it once (mirrors the process-instance search; issue #1095).
     let roots = readstore::RootResolver::new(|k| store.process_instance(k));
@@ -57,26 +86,35 @@ pub fn search_user_tasks<S: ReadSource + ?Sized>(
 }
 
 /// The `searchUserTasks` sort projection.
-pub fn user_task_sort_val(task: &readstore::UserTaskRow, field: &str) -> query::SortVal {
+pub fn user_task_sort_field(field: &str) -> query::SortField<readstore::UserTaskRow> {
     match field {
-        "processInstanceKey" => query::SortVal::Num(task.instance_key as i128),
-        "elementId" => query::SortVal::Str(task.element_id.clone()),
-        "state" => query::SortVal::Str(user_task_state_enum(task.state).to_string()),
-        "creationDate" => query::SortVal::Num(task.created_at_ms as i128),
-        "businessId" => query::opt_str_sort_val(task.business_id.as_deref()),
+        "processInstanceKey" => query::SortField::Num(|task| task.instance_key as i128),
+        "elementId" => query::SortField::Text(|task| task.element_id.clone()),
+        "state" => query::SortField::Text(|task| user_task_state_enum(task.state).to_string()),
+        "creationDate" => query::SortField::Num(|task| task.created_at_ms as i128),
+        "businessId" => query::SortField::OptText(|task| task.business_id.as_deref()),
         // Sort on the value `user_task_result` returns (clamped to
         // 0..=100) so rows reporting equal priorities tie.
-        "priority" => query::SortVal::Num(i128::from(user_task_priority(task.priority))),
+        "priority" => query::SortField::Num(|task| i128::from(user_task_priority(task.priority))),
         // Sort on the instant, not the stored string, so differing
         // offsets/precision still order chronologically.
-        "dueDate" => query::opt_num_sort_val(rfc3339_ns(task.due_date.as_deref())),
-        "followUpDate" => query::opt_num_sort_val(rfc3339_ns(task.follow_up_date.as_deref())),
-        "completionDate" => query::opt_num_sort_val(task.completion_date_ms.map(|v| v as i128)),
+        "dueDate" => query::SortField::OptNum(|task| rfc3339_ns(task.due_date.as_deref())),
+        "followUpDate" => {
+            query::SortField::OptNum(|task| rfc3339_ns(task.follow_up_date.as_deref()))
+        }
+        "completionDate" => {
+            query::SortField::OptNum(|task| task.completion_date_ms.map(|v| v as i128))
+        }
         // Constant in Nano: `user_task_result` always projects `name` as null,
         // so every row ties and the task-key tiebreak orders them.
-        "name" => query::SortVal::Num(0),
-        _ => query::SortVal::Num(task.key as i128),
+        "name" => query::SortField::Num(|_| 0),
+        _ => query::SortField::Num(|task| task.key as i128),
     }
+}
+
+/// The value of `task` on `field` (see [`user_task_sort_field`]).
+pub fn user_task_sort_val(task: &readstore::UserTaskRow, field: &str) -> query::SortVal {
+    user_task_sort_field(field).value(task)
 }
 
 /// The user-task filter predicate over one AND-group of fields, shared by the
@@ -182,7 +220,12 @@ pub struct UserTaskVariableIndex {
 }
 
 impl UserTaskVariableIndex {
-    pub fn new<S: ReadSource + ?Sized>(f: &models::UserTaskFilter, store: &S) -> Self {
+    /// Joins for filter `f` over the candidate `tasks`.
+    pub fn new<S: ReadSource + ?Sized>(
+        f: &models::UserTaskFilter,
+        store: &S,
+        tasks: &[readstore::UserTaskRow],
+    ) -> Self {
         let mut groups = vec![user_task_filter_base(f)];
         groups.extend(f.dollar_or.iter().flatten().cloned());
         let names = |pick: fn(
@@ -199,12 +242,12 @@ impl UserTaskVariableIndex {
         let local_names = names(|g| &g.local_variables);
         let mut idx = UserTaskVariableIndex::default();
         if groups.iter().any(|g| g.is_suspended.is_some()) {
-            // One bulk query, not a task-table rescan plus a point lookup per
-            // owning instance.
-            idx.suspended_instances = store
-                .suspended_process_instance_keys()
-                .into_iter()
-                .collect();
+            // One keyed bulk read of the owning instances, not a point lookup
+            // per task.
+            let owners: std::collections::BTreeSet<u64> =
+                tasks.iter().map(|t| t.instance_key).collect();
+            let owners: Vec<u64> = owners.into_iter().collect();
+            idx.suspended_instances = store.suspended_among(&owners).into_iter().collect();
         }
         if root_names.is_empty() && local_names.is_empty() {
             return idx;
@@ -508,9 +551,13 @@ mod suspension_tests {
             ])
             .unwrap();
         assert!(instance_row_suspended(&store.process_instance(1).unwrap()));
-        assert_eq!(store.suspended_process_instance_keys(), vec![1]);
+        assert_eq!(store.suspended_among(&[1, 2]), vec![1]);
+        assert!(store.suspended_among(&[2]).is_empty());
         store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 1 }])
+            .export(&[&Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: 0,
+            }])
             .unwrap();
         let row = store.process_instance(1).unwrap();
         assert!(
@@ -519,7 +566,7 @@ mod suspension_tests {
         );
         assert!(!instance_row_suspended(&row));
         // The bulk index the `isSuspended` filter uses shares the derivation.
-        assert!(store.suspended_process_instance_keys().is_empty());
+        assert!(store.suspended_among(&[1]).is_empty());
     }
 }
 

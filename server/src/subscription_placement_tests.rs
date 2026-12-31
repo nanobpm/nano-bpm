@@ -5,13 +5,13 @@ use super::*;
 /// them without a peer hop. This exercises the cross-partition placement
 /// machinery end-to-end inside one process.
 pub(super) fn single_node_multi_partition() -> ServerImpl {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -1163,7 +1163,7 @@ async fn rest_publish_with_time_to_live_buffers_for_a_later_instance() {
         .await
         .expect("create succeeds");
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(
         completed,
@@ -1185,13 +1185,13 @@ async fn cross_shard_correlation_is_searchable_after_a_message_shard_reseed() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -1254,7 +1254,7 @@ async fn cross_shard_correlation_is_searchable_after_a_message_shard_reseed() {
                 apis::message::PublishMessageResponse::Status200_TheMessageWasPublished(_)
             ));
             let (_vars, done) = server
-                .await_completion_for_stream(instance_key, None, Some(100))
+                .await_completion_for_stream(instance_key, None, Some(100), Default::default())
                 .await;
             if done {
                 completed = true;
@@ -1354,7 +1354,7 @@ async fn rest_publish_without_time_to_live_is_not_buffered() {
         .await
         .expect("create succeeds");
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(300))
+        .await_completion_for_stream(instance_key, None, Some(300), Default::default())
         .await;
     assert!(!completed, "an unbuffered publish was dropped");
 }
@@ -1482,7 +1482,7 @@ async fn cross_partition_message_catch_completes_via_the_pump() {
     );
 
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(
         completed,
@@ -1509,13 +1509,13 @@ async fn rest_create_stamps_operation_reference_on_every_record() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
 
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -1624,13 +1624,13 @@ async fn batch_operations_execute_and_stamp_operation_reference() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -1778,9 +1778,10 @@ async fn batch_operations_execute_and_stamp_operation_reference() {
     })
     .await;
 
-    // --- Non-zero priority batch: every item FAILS, jobs unchanged. ---
+    // --- Priority batch (#4663): applied to every job, and to nothing else.
+    // Any 32-bit integer is valid, so one outside 0..=100 is used. ---
     let mut changeset = models::JobChangeset::new();
-    changeset.priority = Some(types::Nullable::Present(5));
+    changeset.priority = Some(types::Nullable::Present(-250));
     let apis::job::UpdateJobsBatchOperationResponse::Status200_TheBatchOperationWasCreated(created) =
         server
             .update_jobs_batch_operation_impl(&models::JobBatchUpdateRequest::new(
@@ -1793,10 +1794,9 @@ async fn batch_operations_execute_and_stamp_operation_reference() {
         panic!("priority batch must be created");
     };
     let priority_key = created.batch_operation_key;
-    assert_ne!(
+    assert_eq!(
         settle(priority_key.clone()).await,
-        models::BatchOperationStateEnum::Completed,
-        "an unsupported priority must not report success"
+        models::BatchOperationStateEnum::Completed
     );
     let GetResp::Status200_TheBatchOperationWasFound(priority_batch) = server
         .get_batch_operation_impl(&models::GetBatchOperationPathParams {
@@ -1808,17 +1808,17 @@ async fn batch_operations_execute_and_stamp_operation_reference() {
         panic!("priority batch must be found");
     };
     assert_eq!(priority_batch.operations_total_count, 2);
-    assert_eq!(priority_batch.operations_failed_count, 2);
-    assert_eq!(priority_batch.operations_completed_count, 0);
-    assert!(
+    assert_eq!(priority_batch.operations_failed_count, 0);
+    assert_eq!(priority_batch.operations_completed_count, 2);
+    eventually("every job carries the batch's priority", || {
         server
             .store
             .jobs()
             .iter()
             .filter(|j| instances.contains(&j.instance_key))
-            .all(|j| j.retries == 7),
-        "a failed priority batch leaves job properties unchanged"
-    );
+            .all(|j| j.priority == Some(-250) && j.retries == 7)
+    })
+    .await;
 
     // --- Resolve-incident batch: the open incident is resolved. ---
     const RESOLVE_REF: i64 = 0x0018_6302;
@@ -1894,8 +1894,8 @@ async fn batch_operations_execute_and_stamp_operation_reference() {
     assert_eq!(timeout_state, models::BatchOperationStateEnum::Completed);
     assert_eq!(timeout_batch.operations_total_count, 2);
 
-    // --- Priority-0-only batch: an effective no-op still runs the single-
-    // job eligibility check per item, so a terminal (COMPLETED) job FAILS
+    // --- Priority-only batch: each item runs the single-job update's
+    // eligibility check per item, so a terminal (COMPLETED) job FAILS
     // with the same reason as `PATCH /v2/jobs/{key}` while an eligible job
     // completes — never a blanket success over every matched job. ---
     let first_job = server
@@ -2085,13 +2085,13 @@ async fn rest_instance_mutations_stamp_operation_reference_on_every_record() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
 
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -2407,13 +2407,13 @@ async fn cross_partition_publish_stamps_operation_reference_on_every_partition()
     ));
     let _ = std::fs::remove_dir_all(&dir);
 
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -2481,7 +2481,7 @@ async fn cross_partition_publish_stamps_operation_reference_on_every_partition()
         .expect("correlation with a valid business id");
     assert_eq!(correlated, Some(instance_key));
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(completed, "the routed correlation completes the instance");
 
@@ -2777,14 +2777,13 @@ async fn create_routing_survives_cancellation_before_submission() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -2839,14 +2838,13 @@ async fn detached_create_reports_apply_errors() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     std::collections::BTreeMap::new(),
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -2889,14 +2887,13 @@ async fn detached_create_reports_durable_failure() {
             let mut created = apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     std::collections::BTreeMap::new(),
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))?;
@@ -2991,14 +2988,13 @@ async fn cancelled_create_holds_admission_charge_until_actor_finishes() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     std::collections::BTreeMap::new(),
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -3095,14 +3091,13 @@ async fn detached_create_publish_right_after_answer_correlates() {
             let mut created = apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))?;
@@ -3212,14 +3207,13 @@ async fn detached_create_answers_at_commit_while_subscription_target_stalls() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -3273,13 +3267,13 @@ async fn detached_create_answers_at_commit_while_subscription_target_stalls() {
 /// already routed, so an immediate publish on any node correlates.
 #[tokio::test]
 async fn multi_node_create_routes_before_answering() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into(), "http://n1".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let local = topology.local_partitions();
     assert!(
         local.len() >= 2,
@@ -3338,14 +3332,13 @@ async fn multi_node_create_routes_before_answering() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -3418,14 +3411,13 @@ async fn publish_waits_on_a_pending_subscription_open() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -3484,14 +3476,13 @@ async fn create_await_payment_detached(server: &ServerImpl, order: &str) -> u64 
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -3798,13 +3789,13 @@ async fn in_flight_scan_exposes_nothing_before_its_journal_write_is_durable() {
             .map_or(0, |d| d.as_nanos())
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -4219,14 +4210,13 @@ async fn two_target_stall_past_gate_deadline_fails_retryably_instead_of_losing_m
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -4438,14 +4428,13 @@ async fn drain_buffered_backlog_remotely(
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -4564,13 +4553,13 @@ async fn restart_after_create_before_subscription_open_recovers_and_gates_publis
         }
     }
     let _dir_guard = DirGuard(dir.clone());
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
 
     // Boot 1: deploy the message-catch process and create an instance on a
@@ -4656,14 +4645,13 @@ async fn restart_after_create_before_subscription_open_recovers_and_gates_publis
                 apply_create_instance_direct(
                     engine,
                     Command::create_instance_versioned(
-                        process_id.clone(),
+                        process_id,
                         variables,
                         Vec::new(),
                         None,
                         sel_key,
                         sel_ver,
                     ),
-                    &process_id,
                     None,
                 )
                 .map_err(|e| (500, e.to_string()))
@@ -4928,8 +4916,8 @@ fn only_keyed_routed_commands_are_observation_bounded() {
 /// #1582: the observer of a detached proposal never sees routable
 /// follow-ups — the proposer task alone routes them, so a result that
 /// races the observer's timeout cannot drop them nor route them twice.
-#[test]
-fn observed_proposal_result_excludes_routable_follow_ups() {
+#[tokio::test]
+async fn observed_proposal_result_excludes_routable_follow_ups() {
     let opening = Event::MessageSubscriptionOpening {
         start_message_key: None,
         subscription_key: 1,
@@ -4947,14 +4935,14 @@ fn observed_proposal_result_excludes_routable_follow_ups() {
         decision_evaluation_key: 4,
     };
     assert!(ServerImpl::is_routable_event(&opening));
-    let item = crate::raft::ReplicatedItem {
-        events: vec![opening, other.clone()],
-        error: None,
-        error_title: None,
-        deployment: None,
-    };
-    let stripped = ServerImpl::strip_routable(Ok(item)).expect("ok preserved");
-    assert_eq!(stripped.events, vec![other]);
+    let events = Arc::new(vec![opening.clone(), other.clone()]);
+    // Whether the events are the task's own or still shared with the apply.
+    for shared in [Some(Arc::clone(&events)), None] {
+        let given = shared.unwrap_or_else(|| Arc::new(events.to_vec()));
+        let (observed, follow_ups) = ServerImpl::split_routable(given).await;
+        assert_eq!(*observed, vec![other.clone()]);
+        assert_eq!(follow_ups, vec![opening.clone()]);
+    }
 }
 
 /// #1582: transient non-delivery (5xx, the 503 leader race, transport
@@ -5173,7 +5161,7 @@ async fn cross_partition_message_boundary_interrupts_via_the_pump() {
     );
 
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(
         completed,
@@ -5454,7 +5442,7 @@ async fn cross_partition_catch_after_job_completion_completes() {
     );
 
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(
         completed,
@@ -5601,7 +5589,7 @@ async fn signal_broadcast_follow_ups_survive_submitter_cancellation() {
         .expect("correlation with a valid business id");
     assert_eq!(correlated, Some(instance_key), "the catch correlates");
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(completed, "instance completes after the correlation");
 }
@@ -5659,9 +5647,9 @@ async fn unrouted_start_dispatch_is_redriven_from_durable_state() {
         else {
             panic!("the publish applies on partition 0");
         };
-        dispatch = events.into_iter().find(|e| {
+        dispatch = events.iter().find(|e| {
                 matches!(e, Event::StartInstanceDispatched { delivery_key, .. } if *delivery_key != 0)
-            });
+            }).cloned();
         if dispatch.is_some() {
             break;
         }
@@ -5849,7 +5837,7 @@ async fn single_partition_message_catch_is_byte_identical() {
     assert_eq!(correlated, Some(instance_key));
 
     let (_vars, completed) = server
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(completed, "single-partition correlation completes inline");
 }
@@ -5891,13 +5879,13 @@ pub(super) async fn n_node_cluster(count: u32) -> Vec<ServerImpl> {
         .collect();
     let mut nodes = Vec::new();
     for (node_id, listener) in (0..count).zip(listeners) {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: urls.clone(),
             num_partitions: 4,
             replication_factor: 1,
             observers: Vec::new(),
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -6062,7 +6050,7 @@ async fn delete_history_collection_rejects_a_peer_with_an_unfenced_listing() {
 /// collection closed (503) instead of returning a partial set.
 #[tokio::test]
 async fn delete_history_collection_fails_closed_on_an_unreachable_peer() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -6071,7 +6059,7 @@ async fn delete_history_collection_fails_closed_on_an_unreachable_peer() {
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -6610,14 +6598,13 @@ async fn publish_via_other_node_waits_for_a_pending_open_on_the_create_node() {
             apply_create_instance_direct(
                 engine,
                 Command::create_instance_versioned(
-                    process_id.clone(),
+                    process_id,
                     variables,
                     Vec::new(),
                     None,
                     sel_key,
                     sel_ver,
                 ),
-                &process_id,
                 None,
             )
             .map_err(|e| (500, e.to_string()))
@@ -7296,7 +7283,7 @@ async fn decision_requirements_history_collection_rejects_an_older_peer() {
 /// decision history collection closed instead of returning a partial set.
 #[tokio::test]
 async fn decision_requirements_history_collection_fails_closed() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -7305,7 +7292,7 @@ async fn decision_requirements_history_collection_fails_closed() {
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()

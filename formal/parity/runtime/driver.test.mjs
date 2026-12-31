@@ -19,7 +19,7 @@ import {
 } from "./nano-backend.mjs";
 import { CamundaBackend, BackendCleanupError } from "./camunda-backend.mjs";
 import { runScenario, startInstance } from "./driver.mjs";
-import { discoverScenarios, installSignalCleanup, backendEligible } from "./run.mjs";
+import { discoverScenarios, installSignalCleanup, backendEligible, runScenarios } from "./run.mjs";
 import { EventEmitter } from "node:events";
 import {
   checkExpectations,
@@ -535,7 +535,8 @@ test("a failed scenario aborts the in-flight awaitCompletion create (no hang unt
     };
     await assert.rejects(() => runScenario(backend, scenario));
     const started = Date.now();
-    await backend.close();
+    // The instance never yielded a job, so cleanup cannot confirm it is gone.
+    await assert.rejects(() => backend.close(), BackendCleanupError);
     // The create must have been aborted client-side: the server sees the socket close.
     if (!createReq.destroyed) await once(createReq, "close");
     assert.ok(Date.now() - started < 2000, "create was not aborted by cleanup");
@@ -1257,9 +1258,10 @@ test("CamundaBackend message start: publishes as given, observes the root instan
       seen.includes('POST /variables/search {"filter":{"processInstanceKey":"11","scopeKey":"11"},"page":{"limit":1000}}'),
     );
     assert.ok(!seen.some((l) => l.includes('"processInstanceKey":"12"')));
-    // The child is still ACTIVE, so the handle stays cancellable by reset().
+    // The root is finished, so nothing is left to cancel; the child's exported
+    // state only lags. A child could not be cancelled anyway (HTTP 409).
     await backend.reset();
-    assert.ok(seen.some((l) => l.startsWith("POST /process-instances/12/cancellation")));
+    assert.ok(!seen.some((l) => l.includes("/cancellation")));
   } finally {
     server.closeAllConnections();
     server.close();
@@ -1579,4 +1581,290 @@ test("CamundaBackend message start: a written object matches its exported value 
     server.close();
     await once(server, "close");
   }
+});
+
+// --- the runner continues past a failing scenario (#4815) -------------------
+
+/** A backend whose deploy throws `failures[xml]`; everything else completes. */
+function stubBackend(failures = {}) {
+  const played = [];
+  return {
+    played,
+    provides: new Set(["completed", "variables"]),
+    async reset() {},
+    async deploy(xml) {
+      played.push(xml);
+      if (failures[xml]) throw failures[xml];
+    },
+    async start() {
+      return {};
+    },
+    async observe() {
+      return { ...emptyObservation(), completed: true };
+    },
+    async close() {},
+  };
+}
+
+const stubScenario = (name) => ({ name, xml: name, processId: name, expect: { completed: true } });
+const quiet = { log() {}, error() {} };
+
+test("runScenarios plays every scenario and lists every failure (#4815)", async () => {
+  const scenarios = ["a", "b", "c", "d"].map(stubScenario);
+  const nano = stubBackend({ c: new Error("nano refuses c") });
+  const camunda = stubBackend({
+    a: new Error("deploy failed: HTTP 400"),
+    c: new Error("camunda refuses c"),
+  });
+  const { failures, notRun } = await runScenarios(scenarios, { nano, camunda }, quiet);
+  assert.deepEqual(nano.played, ["a", "b", "c", "d"]);
+  assert.deepEqual(camunda.played, ["a", "b", "c", "d"]);
+  assert.deepEqual(notRun, []);
+  assert.deepEqual(failures, [
+    { scenario: "a", phase: "camunda", summary: "deploy failed: HTTP 400" },
+    { scenario: "c", phase: "nano", summary: "nano refuses c" },
+    { scenario: "c", phase: "camunda", summary: "camunda refuses c" },
+  ]);
+});
+
+test("runScenarios stops when a backend cannot clean up, and says what it skipped (#4815)", async () => {
+  const camunda = stubBackend({ b: new BackendCleanupError("reset clock failed") });
+  const { failures, notRun } = await runScenarios(
+    ["a", "b", "c", "d"].map(stubScenario),
+    { camunda },
+    quiet,
+  );
+  assert.deepEqual(camunda.played, ["a", "b"]);
+  assert.deepEqual(failures, [{ scenario: "b", phase: "camunda", summary: "reset clock failed" }]);
+  assert.deepEqual(notRun, ["c", "d"]);
+});
+
+test("the CLI exits non-zero and lists a scenario that failed to deploy (#4815)", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { cpSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "parity-corpus-"));
+  try {
+    // "a-…" sorts first, so the good scenario only runs if the runner continues.
+    for (const name of ["a-broken", "linear-service-task"]) {
+      cpSync(join(corpusDir, "linear-service-task"), join(dir, name), { recursive: true });
+    }
+    const file = join(dir, "a-broken", "scenario.json");
+    const scenario = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...scenario, name: "a-broken" }));
+    writeFileSync(join(dir, "a-broken", scenario.bpmn), "<not-bpmn/>");
+    const runner = fileURLToPath(new URL("./run.mjs", import.meta.url));
+    const run = spawnSync(process.execPath, [runner, "--corpus", dir], { encoding: "utf8" });
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stdout, /ok {3}linear-service-task \[nano\]/);
+    assert.match(run.stderr, /\n1 failure\(s\):\n {2}a-broken \[nano\]: /);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A fake Camunda for a run of scenario `bad` followed by `next`. `bad` creates
+ * (or message-starts) an instance and then fails in its only step; `routes`
+ * overrides the answers of single endpoints while `bad` is played. An answer is
+ * `[status, body]`, or null for a request that never gets one.
+ */
+async function runPastFailure(routes, bad = {}) {
+  const deployed = [];
+  const cancelled = [];
+  const paths = [];
+  const server = createServer((req, res) => {
+    const path = req.url.replace(/^\/v2/, "");
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      paths.push(path);
+      if (path === "/deployments") deployed.push(/<(bad|next)\/>/.exec(body)[1]);
+      const cancel = /^\/process-instances\/(\d+)\/cancellation$/.exec(path);
+      if (cancel) cancelled.push(cancel[1]);
+      const route = cancel ? "cancel" : path;
+      const answer =
+        deployed.at(-1) !== "next" && Object.hasOwn(routes, route)
+          ? routes[route]
+          : [200, { variables: {} }];
+      if (answer == null) return;
+      res.writeHead(answer[0], { "content-type": "application/json" });
+      res.end(JSON.stringify(answer[1]));
+    });
+  });
+  server.listen(0);
+  await once(server, "listening");
+  try {
+    const camunda = new CamundaBackend({ address: `http://127.0.0.1:${server.address().port}` });
+    const steps = [{ op: "activateAndComplete", jobType: "shared" }];
+    const scenarios = [
+      { name: "bad", xml: "<bad/>", processId: "bad-process", steps, ...bad },
+      { name: "next", xml: "<next/>", processId: "next-process", steps: [] },
+    ];
+    const result = await runScenarios(scenarios, { camunda }, quiet);
+    return { ...result, deployed, cancelled, paths };
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, "close");
+  }
+}
+
+const job = (jobKey, processInstanceKey) => ({ jobKey, processInstanceKey });
+const messageStart = { start: { op: "publishMessage", name: "M", correlationKey: "k" } };
+
+// A failed scenario whose instance may still be running: `next` must not play,
+// because it could activate that instance's jobs.
+for (const [what, routes, bad] of [
+  [
+    "the first activation failed, so no instance key was learned",
+    { "/process-instances": null, "/jobs/activation": [500, {}] },
+  ],
+  [
+    "the create failed without saying whether the instance exists",
+    { "/process-instances": [503, {}], "/jobs/activation": [500, {}] },
+  ],
+  [
+    "the only known instance is a finished child of the unfinished one",
+    {
+      "/process-instances": null,
+      "/jobs/activation": [200, { jobs: [job("1", "11")] }],
+      "/jobs/1/completion": [500, {}],
+      cancel: [404, {}],
+    },
+  ],
+  [
+    "a message start may have started further instances",
+    { "/jobs/activation": [200, { jobs: [job("1", "11")] }], "/jobs/1/completion": [500, {}] },
+    messageStart,
+  ],
+]) {
+  test(`the run stops when ${what} (#4815)`, async () => {
+    const { failures, deployed, paths } = await runPastFailure(routes, bad);
+    assert.deepEqual(deployed, ["bad"], "the next scenario must not be played");
+    assert.equal(failures.length, 2);
+    assert.match(failures[1].summary, /'bad-process' may still be running/);
+    // The clock is cluster-global: it is released even when the cancel is not confirmed.
+    assert.equal(paths.at(-1), "/clock/reset");
+  });
+}
+
+// A failed scenario that leaves no instance behind does not end the run.
+for (const [what, routes, bad, keys = []] of [
+  ["the deploy was refused", { "/deployments": [400, {}] }],
+  ["the create was refused", { "/process-instances": [400, {}], "/jobs/activation": [500, {}] }],
+  ["the start publication was refused", { "/messages/publication": [400, {}] }, messageStart],
+  ["the instance completed", { "/jobs/activation": [500, {}] }],
+  [
+    "every instance was cancelled, also those whose jobs were not completed yet",
+    {
+      "/process-instances": null,
+      "/jobs/activation": [200, { jobs: [job("1", "11"), job("2", "22")] }],
+      "/jobs/1/completion": [500, {}],
+    },
+    {},
+    ["11", "22"],
+  ],
+]) {
+  test(`the run continues when ${what} (#4815)`, async () => {
+    const { failures, deployed, cancelled } = await runPastFailure(routes, bad);
+    assert.deepEqual(deployed, ["bad", "next"]);
+    assert.deepEqual(failures.map((f) => f.scenario), ["bad"]);
+    assert.deepEqual(cancelled, keys);
+  });
+}
+
+/**
+ * Observe and then reset a run on a fake Camunda holding `instances`
+ * (`{ key: { state, processDefinitionId, rootProcessInstanceKey? } }`). Like
+ * Camunda, it cancels only a running root: 404 if finished, 409 for a child.
+ */
+async function observeAndReset(instances, learned, byMessage) {
+  const cancelled = [];
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      const reply = (status, body) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(body));
+      };
+      const path = req.url.replace(/^\/v2/, "");
+      if (path === "/process-instances") return reply(504, { title: "DEADLINE_EXCEEDED", status: 504 });
+      if (path === "/variables/search") return reply(200, { items: [], page: {} });
+      const [, key, cancel] = /^\/process-instances\/(\d+)(\/cancellation)?$/.exec(path) ?? [];
+      if (key == null) return reply(200, {});
+      const instance = instances[key];
+      if (!cancel) return instance ? reply(200, instance) : reply(404, {});
+      if (instance?.state !== "ACTIVE") return reply(404, {});
+      if (instance.rootProcessInstanceKey) return reply(409, {});
+      cancelled.push(key);
+      return reply(200, {});
+    });
+  });
+  server.listen(0);
+  await once(server, "listening");
+  try {
+    const camunda = new CamundaBackend({
+      address: `http://127.0.0.1:${server.address().port}`,
+      querySettleTimeoutMs: 300,
+    });
+    const handle = byMessage
+      ? await camunda.startByMessage("P", { name: "M", correlationKey: "k" })
+      : await camunda.start("P", {});
+    for (const key of learned) handle.instanceKeys.add(key);
+    const settle = (promise) => promise.then((value) => ({ value }), (error) => ({ error }));
+    const observed = await settle(camunda.observe(handle));
+    const reset = await settle(camunda.reset());
+    return { observed, reset, cancelled };
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, "close");
+  }
+}
+
+const root = (state) => ({ state, processDefinitionId: "P" });
+const child = (rootProcessInstanceKey, state = "COMPLETED") => ({
+  state,
+  processDefinitionId: "Child",
+  rootProcessInstanceKey,
+});
+
+// A learned key can belong to a finished called child, which says nothing about
+// its root: both the observation and the cleanup must look at the root.
+for (const [what, instances, learned, byMessage, completed, cancelled] of [
+  ["a timed-out create, root still running", { 10: root("ACTIVE"), 11: child("10") }, ["11"], false, false, ["10"]],
+  ["a timed-out create, child still running", { 10: root("ACTIVE"), 11: child("10", "ACTIVE") }, ["11"], false, false, ["10"]],
+  ["a timed-out create, root finished", { 10: root("COMPLETED"), 11: child("10") }, ["11"], false, true, []],
+  [
+    "a message start whose second instance still runs",
+    { 10: root("COMPLETED"), 20: root("ACTIVE"), 21: child("20") },
+    ["10", "21"],
+    true,
+    true,
+    ["20"],
+  ],
+  [
+    "a message start still running after its second instance finished",
+    { 10: root("ACTIVE"), 20: root("COMPLETED"), 21: child("20") },
+    ["10", "21"],
+    true,
+    false,
+    ["10"],
+  ],
+]) {
+  test(`a called child does not hide its root: ${what} (#4815)`, async () => {
+    const run = await observeAndReset(instances, learned, byMessage);
+    assert.equal(run.observed.value?.completed, completed, String(run.observed.error));
+    assert.equal(run.reset.error, undefined);
+    assert.deepEqual(run.cancelled, cancelled);
+  });
+}
+
+test("a finished child whose root cannot be read fails the observation and the cleanup (#4815)", async () => {
+  const run = await observeAndReset({ 11: child("10") }, ["11"], false);
+  assert.match(String(run.observed.error), /inconclusive/);
+  assert.ok(run.reset.error instanceof BackendCleanupError);
 });

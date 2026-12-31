@@ -23,6 +23,7 @@
 //! * `gateway_conditions` — gateway condition-or-default (#854).
 //! * `start_events`      — start-event count parity (#855).
 //! * `cheap_rules`       — end-event outgoing / duplicate starts / taskDef (#856).
+//! * `job_priority`      — `zeebe:jobPriorityDefinition` values (#4663).
 //! * `attributes`        — unmodelled / invalid BPMN attributes (#2710).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +37,7 @@ mod cheap_rules;
 pub(crate) mod error;
 mod gateway_conditions;
 mod incoming_outgoing;
+mod job_priority;
 mod references;
 mod start_events;
 pub(crate) mod unsupported_elements;
@@ -77,6 +79,18 @@ pub(crate) struct TaskDefCapture {
     pub task_id: String,
     pub job_type: Option<String>,
     pub retries: Option<String>,
+}
+
+/// A captured `zeebe:jobPriorityDefinition` (#4663).
+pub(crate) struct JobPriorityCapture {
+    /// Local name and id of the element directly owning the definition.
+    pub owner_tag: std::sync::Arc<str>,
+    pub owner_id: std::sync::Arc<str>,
+    /// Parser node the priority applies to; `None` for the process default and
+    /// for an element whose job takes no priority definition.
+    pub node: Option<usize>,
+    /// The raw value; `"0"` when the attribute is absent or empty.
+    pub priority: String,
 }
 
 /// Everything the streaming parser recorded for one `<process>` that a
@@ -121,6 +135,10 @@ pub(crate) struct ProcessCapture {
     pub declared_escalations: BTreeSet<String>,
     /// `zeebe:taskDefinition`s on job-based tasks, with raw attribute strings.
     pub task_definitions: Vec<TaskDefCapture>,
+    /// Every `zeebe:jobPriorityDefinition` in the process, in document order.
+    pub job_priorities: Vec<JobPriorityCapture>,
+    /// Job tasks declaring a priority with the legacy `zeebe:priorityDefinition`.
+    pub legacy_job_priorities: Vec<String>,
     /// Unprefixed (BPMN-namespace) attributes of every element in the process,
     /// outside `<extensionElements>`, judged by the `attributes` validator.
     pub attributes: Vec<AttributeSite>,
@@ -168,6 +186,7 @@ const VALIDATORS: &[Validator] = &[
     gateway_conditions::validate,
     start_events::validate,
     cheap_rules::validate,
+    job_priority::validate,
     attributes::validate,
 ];
 

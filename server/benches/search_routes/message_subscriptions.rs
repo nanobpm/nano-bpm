@@ -39,14 +39,15 @@ pub const ROUTES: &[SearchRoute] = &[
         budget_ms: SEARCH_BUDGET_MS,
         expected_over_budget: false,
         probe: |s| {
-            let rows = s
+            let open = s
                 .with_read_conn(|c| layer::open_subscriptions(c, Vec::new(), CANDIDATE_BUDGET))
                 .expect("message subscriptions read");
-            let joined = rows
+            let joined = open
+                .rows
                 .iter()
-                .filter(|r| s.process_instance(r.instance_key).is_some())
+                .filter(|r| open.instances.contains_key(&r.instance_key))
                 .count();
-            outcome(rows.len() + joined, joined)
+            outcome(open.rows.len() + joined, joined)
         },
     },
 ];

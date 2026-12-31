@@ -7,7 +7,8 @@
 //! read API evaluates them in memory over the pushed-down candidate set.
 
 use super::ReadModelError;
-use super::field::{ColumnType, FieldDecl, Op, ResourceDecl, Value};
+use super::field::{ColumnType, FieldDecl, LiteralGuard, MixedArms, Op, ResourceDecl, Value};
+use super::negation::Driver;
 
 /// One filter predicate: `field op values`.
 ///
@@ -38,10 +39,16 @@ pub struct Sort {
     pub descending: bool,
 }
 
-/// A keyset position: the sort value and key of a row on a page boundary.
+/// A keyset position: the sort values and key of a row on a page boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {
-    pub sort_value: Value,
+    /// One value per ordering criterion, in [`order_criteria`] order: the
+    /// requested [`QuerySpec::sort`] followed by every identity field of the
+    /// resource not already sorted on. E.g. with identity `(a, b)` and sort
+    /// `[n]` it holds `(n, a, b)`; with no sort it holds `(a, b)`. Only for a
+    /// resource without an identity and with no sort does it hold the key
+    /// itself (as the selected sort value), which is not compared.
+    pub sort_values: Vec<Value>,
     pub key: i64,
 }
 
@@ -58,8 +65,9 @@ pub enum PageDirection {
 pub struct QuerySpec {
     /// Conjunction of predicates.
     pub predicates: Vec<Predicate>,
-    /// `None` sorts by the key column ascending.
-    pub sort: Option<Sort>,
+    /// Ordered sort criteria, compared lexicographically (#3759). Empty
+    /// sorts by the key column ascending.
+    pub sort: Vec<Sort>,
     pub cursor: Option<Cursor>,
     pub direction: PageDirection,
     /// Page size (`n`); the layer fetches `n + 1` to learn whether more exist.
@@ -150,6 +158,11 @@ const SORT_ALIAS: &str = "nano_sort_v";
 /// The key column alias inside a multi-arm cursor query (see [`compile`]).
 const KEY_ALIAS: &str = "nano_key_v";
 
+/// `c IN (?, …)` over `n` bound values.
+fn in_term(c: &str, n: usize) -> String {
+    format!("{c} IN ({})", placeholders(n))
+}
+
 fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
@@ -173,11 +186,24 @@ pub struct WhereClauses {
 
 /// Compiles `predicates` into [`WhereClauses`]: the one predicate compiler
 /// behind [`compile`] and the layer's count and membership reads, so they
-/// can never disagree on what a predicate selects.
+/// can never disagree on what a predicate selects. For rows only counted or
+/// read in key order; [`compile`] tells [`ordered_clauses`] its own order.
 pub fn predicate_clauses(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<WhereClauses, ReadModelError> {
+    ordered_clauses(resource, predicates, true)
+}
+
+/// [`predicate_clauses`] of rows read in key order (or only counted) when
+/// `key_ordered`. The order only decides whether a `sole` [`LiteralGuard`]'s
+/// planner term is emitted, never which rows match.
+fn ordered_clauses(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    key_ordered: bool,
+) -> Result<WhereClauses, ReadModelError> {
+    let sole = key_ordered && predicates.len() == 1;
     let mut clauses: Vec<String> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
     let mut residual = Vec::new();
@@ -223,7 +249,7 @@ pub fn predicate_clauses(
             Op::Lt => range("<"),
             Op::Lte => range("<="),
             Op::In if n == 0 => "0".to_owned(),
-            Op::In => format!("{c} IN ({})", placeholders(n)),
+            Op::In => in_term(c, n),
             Op::NotIn if n == 0 => format!("{c} IS NOT NULL"),
             Op::NotIn => format!("({c} IS NOT NULL AND {c} NOT IN ({}))", placeholders(n)),
             // SQLite `GLOB` stops at an embedded NUL, so it disagrees with
@@ -241,7 +267,7 @@ pub fn predicate_clauses(
         // index on the same predicate is usable (#3978; see `LiteralGuard`).
         if matches!(p.op, Op::Eq | Op::In) {
             for g in resource.guards.iter().filter(|g| g.field == f.name) {
-                if g.implied_by(&p.values) {
+                if g.implied_by(&p.values) && (sole || !g.sole) {
                     clauses.push(g.sql(c));
                 }
             }
@@ -254,6 +280,19 @@ pub fn predicate_clauses(
             }
             _ => params.extend(p.values.iter().cloned()),
         }
+        // A redundant prefix term so an expression index on the prefix
+        // serves the equality (#4363; see `PrefixGuard`).
+        if matches!(p.op, Op::Eq | Op::In) && n > 0 {
+            for g in resource
+                .prefix_guards
+                .iter()
+                .filter(|g| g.field == f.name && g.applies(resource, predicates))
+            {
+                let (term, param) = g.term(c, &p.values);
+                clauses.push(term);
+                params.push(param);
+            }
+        }
     }
     Ok(WhereClauses {
         clauses,
@@ -262,41 +301,227 @@ pub fn predicate_clauses(
     })
 }
 
+/// How a conjunction whose `IN` mixes the values of several [`LiteralGuard`]s
+/// is read (#4190): once per arm, each arm on its guard's partial index.
+struct MixedSplit {
+    /// The bound `IN` term, as [`predicate_clauses`] writes it.
+    term: String,
+    /// Disjoint literal terms. ANDed one at a time to the `WHERE`, they select
+    /// each matching row exactly once, and each implies its guard.
+    arms: Vec<String>,
+}
+
+impl MixedSplit {
+    /// `clauses` with the bound `IN` made inert to the planner (unary `+`).
+    /// It still filters, but next to an arm's literal term SQLite could weigh
+    /// it instead, and miss the arm's partial index.
+    fn inert_clauses(&self, clauses: &[String]) -> Vec<String> {
+        clauses
+            .iter()
+            .map(|c| {
+                if *c == self.term {
+                    format!("+{c}")
+                } else {
+                    c.clone()
+                }
+            })
+            .collect()
+    }
+}
+
+/// The [`MixedSplit`] of `predicates`, `None` when they need none. Only an
+/// `IN` whose every value belongs to a guard that allows splitting
+/// ([`MixedArms`]) qualifies; the first such predicate is split.
+fn mixed_split(resource: &ResourceDecl, predicates: &[Predicate]) -> Option<MixedSplit> {
+    predicates.iter().find_map(|p| predicate_split(resource, p))
+}
+
+/// [`mixed_split`] of one predicate.
+fn predicate_split(resource: &ResourceDecl, p: &Predicate) -> Option<MixedSplit> {
+    let f = resource.field(&p.field)?;
+    if p.op != Op::In || !f.ops.contains(&p.op) {
+        return None;
+    }
+    // The distinct bound values under each guard they belong to.
+    let mut groups: Vec<(&LiteralGuard, Vec<i64>)> = Vec::new();
+    for v in &p.values {
+        let Value::Int(v) = v else { return None };
+        let g = resource
+            .guards
+            .iter()
+            .find(|g| g.field == f.name && g.mixed != MixedArms::Whole && g.values.contains(v))?;
+        match groups.iter_mut().find(|(h, _)| std::ptr::eq(*h, g)) {
+            Some((_, vs)) if vs.contains(v) => {}
+            Some((_, vs)) => vs.push(*v),
+            None => groups.push((g, vec![*v])),
+        }
+    }
+    if groups.len() < 2 {
+        return None;
+    }
+    let c = operand(f.column);
+    let mut arms = Vec::new();
+    for (g, values) in groups {
+        let guard = g.sql(&c);
+        match g.mixed {
+            // The bound `IN` still narrows the guard's set to `values`.
+            MixedArms::Whole | MixedArms::Together => arms.push(guard),
+            MixedArms::PerValue => {
+                arms.extend(values.iter().map(|v| format!("{c} = {v} AND {guard}")));
+            }
+        }
+    }
+    Some(MixedSplit {
+        term: in_term(&c, p.values.len()),
+        arms,
+    })
+}
+
+/// The SQL a count of a mixed filter reads: one row per match, as the `UNION
+/// ALL` of the [`MixedSplit`] arms sharing `w.params`, with no trailing
+/// `LIMIT`. `None` when `predicates` need no split. `w` is their compiled form;
+/// the caller must have checked that it left nothing residual.
+pub(crate) fn matching_rows_sql(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    w: &WhereClauses,
+) -> Option<String> {
+    let split = mixed_split(resource, predicates)?;
+    let clauses = split.inert_clauses(&w.clauses).join(" AND ");
+    let base = format!("SELECT 1 FROM \"{}\" WHERE {clauses}", resource.table);
+    let mut next = w.params.len().saturating_add(1);
+    let base = number_placeholders(&base, w.params.len(), &mut next);
+    let arms: Vec<String> = split
+        .arms
+        .iter()
+        .map(|arm| format!("{base} AND {arm}"))
+        .collect();
+    Some(arms.join(" UNION ALL "))
+}
+
+/// The `FROM` source of a read of `resource`, through `driver` when there is
+/// one: its join term leads `clauses` and its values lead `params`, as the
+/// source precedes the `WHERE` in the statement.
+pub(crate) fn drive(
+    resource: &ResourceDecl,
+    driver: Option<&Driver>,
+    clauses: &mut Vec<String>,
+    params: &mut Vec<Value>,
+) -> String {
+    match driver {
+        None => resource.table.to_owned(),
+        Some(d) => {
+            clauses.insert(0, d.join_sql(resource));
+            params.splice(0..0, d.params.iter().cloned());
+            d.source_sql(resource)
+        }
+    }
+}
+
+/// Result-column alias of the `i`-th selected sort value (the first is
+/// [`SORT_ALIAS`], so a single-field sort compiles exactly as before).
+fn sort_alias(i: usize) -> String {
+    if i == 0 {
+        SORT_ALIAS.to_owned()
+    } else {
+        format!("{SORT_ALIAS}{i}")
+    }
+}
+
+/// The full ordering criteria of a search: the requested `sort`, then each
+/// of `resource`'s [identity](ResourceDecl::identity) fields not already
+/// sorted on, ascending. With no identity the key alone breaks ties. The one
+/// definition the compiler, the read API, the shard merge and the reference
+/// harness order and position cursors by.
+pub fn order_criteria(resource: &ResourceDecl, sort: &[Sort]) -> Vec<Sort> {
+    let mut out = sort.to_vec();
+    for id in resource.identity {
+        if !out.iter().any(|s| s.field == *id) {
+            out.push(Sort {
+                field: (*id).to_owned(),
+                descending: false,
+            });
+        }
+    }
+    out
+}
+
+/// Resolves `spec`'s ordering criteria ([`order_criteria`]) to their
+/// declared fields and directions: every field must exist and appear at most
+/// once, and a requested sort field must be sortable (identity fields are
+/// tie-breakers, not API sorts).
+fn sort_fields(
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+) -> Result<Vec<(&'static FieldDecl, bool)>, ReadModelError> {
+    let criteria = order_criteria(resource, &spec.sort);
+    let mut out: Vec<(&'static FieldDecl, bool)> = Vec::with_capacity(criteria.len());
+    for (i, s) in criteria.iter().enumerate() {
+        let f = resource
+            .field(&s.field)
+            .ok_or_else(|| ReadModelError::UnknownField {
+                resource: resource.name,
+                field: s.field.clone(),
+            })?;
+        if i < spec.sort.len() && !f.sortable {
+            return Err(ReadModelError::UnsortableField {
+                resource: resource.name,
+                field: s.field.clone(),
+            });
+        }
+        if out.iter().any(|(g, _)| g.name == f.name) {
+            return Err(ReadModelError::InvalidValue {
+                field: s.field.clone(),
+                reason: "a field may appear in the sort only once",
+            });
+        }
+        out.push((f, s.descending));
+    }
+    Ok(out)
+}
+
 /// Compiles `spec` into the phase-1 key query, positioned at `cursor` (which
 /// overrides `spec.cursor`, so the read API can advance through candidate
 /// chunks) and fetching at most `fetch` rows.
+///
+/// A multi-field sort orders lexicographically by its criteria, each in its
+/// own direction, then by the ascending unsigned key. Its cursor compiles to
+/// one disjoint arm per criterion (`s1 = v1 AND … AND s(i-1) = v(i-1) AND si
+/// beyond vi`) plus the all-ties arm (`every si = vi AND key beyond`), so
+/// every arm stays a seekable range (#3759).
 pub fn compile(
     resource: &ResourceDecl,
     spec: &QuerySpec,
     cursor: Option<&Cursor>,
     fetch: usize,
 ) -> Result<CompiledQuery, ReadModelError> {
+    compile_driven(resource, spec, cursor, fetch, None)
+}
+
+/// [`compile`], reading the table through `driver`'s keys when there is one
+/// (#4180). The rows and their order are exactly [`compile`]'s.
+pub(crate) fn compile_driven(
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    cursor: Option<&Cursor>,
+    fetch: usize,
+    driver: Option<&Driver>,
+) -> Result<CompiledQuery, ReadModelError> {
     let key = resource.key_column;
+    let key_ordered = match order_criteria(resource, &spec.sort).as_slice() {
+        [] => true,
+        [s] => resource.field(&s.field).is_some_and(|f| f.column == key),
+        _ => false,
+    };
     let WhereClauses {
-        clauses,
+        mut clauses,
         mut params,
         residual,
-    } = predicate_clauses(resource, &spec.predicates)?;
+    } = ordered_clauses(resource, &spec.predicates, key_ordered)?;
+    let from = drive(resource, driver, &mut clauses, &mut params);
 
-    let sort_field = match &spec.sort {
-        None => None,
-        Some(s) => {
-            let f = resource
-                .field(&s.field)
-                .ok_or_else(|| ReadModelError::UnknownField {
-                    resource: resource.name,
-                    field: s.field.clone(),
-                })?;
-            if !f.sortable {
-                return Err(ReadModelError::UnsortableField {
-                    resource: resource.name,
-                    field: s.field.clone(),
-                });
-            }
-            Some(f)
-        }
-    };
-    let descending = spec.sort.as_ref().is_some_and(|s| s.descending);
+    let criteria = sort_fields(resource, spec)?;
+    let fields: Vec<&'static FieldDecl> = criteria.iter().map(|(f, _)| *f).collect();
     // A `rowid` key is never negative (SQLite assigns rowids from 1 and no
     // writer sets one explicitly), so its unsigned order is its signed
     // order: ordering by the bare `rowid` lets any index, which ends in the
@@ -305,32 +530,44 @@ pub fn compile(
     let rowid_key = key == ROWID;
     // A `searchBefore` walks backwards: flip the scan, the caller reverses.
     let backwards = spec.direction == PageDirection::Before;
-    let ascending = descending == backwards;
-    let cmp = if ascending { ">" } else { "<" };
-    let dir = if ascending { "ASC" } else { "DESC" };
-    // Ties on the sort value always break by ascending key (the reference
+    // Each criterion's scan direction.
+    let ascending: Vec<bool> = criteria.iter().map(|(_, d)| *d == backwards).collect();
+    let dir_of = |asc: bool| if asc { "ASC" } else { "DESC" };
+    // Ties on the sort values always break by ascending key (the reference
     // `sort_items` contract), whatever the sort direction.
     let key_dir = if backwards { "DESC" } else { "ASC" };
 
-    let select_sort = match sort_field {
-        Some(f) => f.column,
-        None => key,
-    };
     // Engine keys are `u64` stored as `i64`: unsigned order puts the
     // non-negative half first, then the (high-partition) negative half.
-    let order_by = |k: &str, s: &str| {
-        let key_order = if rowid_key {
+    let key_order = |k: &str| {
+        if rowid_key {
             format!("{k} {key_dir}")
         } else {
             format!("({k} < 0) {key_dir}, {k} {key_dir}")
-        };
-        match sort_field {
-            Some(f) if f.ty == ColumnType::Key => {
-                format!(" ORDER BY ({s} < 0) {dir}, {s} {dir}, {key_order}")
-            }
-            Some(_) => format!(" ORDER BY {s} {dir}, {key_order}"),
-            None => format!(" ORDER BY {key_order}"),
         }
+    };
+    // `ORDER BY` terms of the criteria from `from` on, by their aliases.
+    let sort_terms = |from: usize| -> Vec<String> {
+        fields
+            .iter()
+            .zip(&ascending)
+            .enumerate()
+            .skip(from)
+            .map(|(i, (f, asc))| {
+                let a = sort_alias(i);
+                let d = dir_of(*asc);
+                if f.ty == ColumnType::Key {
+                    format!("({a} < 0) {d}, {a} {d}")
+                } else {
+                    format!("{a} {d}")
+                }
+            })
+            .collect()
+    };
+    let order_by = |k: &str| {
+        let mut terms = sort_terms(0);
+        terms.push(key_order(k));
+        format!(" ORDER BY {}", terms.join(", "))
     };
     let limit = Value::Int(i64::try_from(fetch).unwrap_or(i64::MAX));
 
@@ -340,10 +577,10 @@ pub fn compile(
     // so a deep page would cost work proportional to the preceding history.
     //
     // Each arm also carries its own `ORDER BY`: within a key arm the key's
-    // unsigned half is fixed, and within a tie arm the sort value is too, so
-    // those arms order by the bare key. Ordering them by the full tuple would
-    // make SQLite sort the whole arm range before `LIMIT` whenever the index
-    // cannot prove the fixed terms constant (#3987 review).
+    // unsigned half is fixed, and within a tie arm the sort values are too,
+    // so those arms order by the bare key. Ordering them by the full tuple
+    // would make SQLite sort the whole arm range before `LIMIT` whenever the
+    // index cannot prove the fixed terms constant (#3987 review).
     let key_only = format!(" ORDER BY {KEY_ALIAS} {key_dir}");
     let arms: Vec<(String, Vec<Value>, Option<String>)> = match cursor.or(spec.cursor.as_ref()) {
         None => vec![(String::new(), Vec::new(), None)],
@@ -353,69 +590,160 @@ pub fn compile(
             } else {
                 unsigned_beyond_arms(key, cur.key, backwards)
             };
-            match sort_field {
-                None => key_arms
+            if fields.is_empty() {
+                key_arms
                     .into_iter()
                     .map(|a| (a, Vec::new(), Some(key_only.clone())))
-                    .collect(),
-                Some(f) => {
-                    check_cursor_value(f, &cur.sort_value)?;
-                    let s = &operand(f.column);
-                    // A key sort orders by `({s} < 0), {s}`, so its ordering
-                    // indexes lead with the sign term: the tie arm states the
-                    // (constant) sign too, so it seeks through the equality
-                    // prefix instead of filtering a scope row by row (#3884).
-                    let tie = match (f.ty, &cur.sort_value) {
-                        (ColumnType::Key, Value::Int(v)) => {
-                            format!("({s} < 0) = {} AND {s} = ?", i32::from(*v < 0))
-                        }
-                        _ => format!("{s} = ?"),
-                    };
-                    let mut arms: Vec<(String, Vec<Value>, Option<String>)> = key_arms
-                        .into_iter()
-                        .map(|a| {
-                            (
-                                format!("{tie} AND {a}"),
-                                vec![cur.sort_value.clone()],
-                                Some(key_only.clone()),
-                            )
-                        })
-                        .collect();
-                    match (f.ty, &cur.sort_value) {
-                        (ColumnType::Key, Value::Int(v)) => {
+                    .collect()
+            } else {
+                if cur.sort_values.len() != fields.len() {
+                    return Err(ReadModelError::InvalidValue {
+                        field: fields
+                            .first()
+                            .map(|f| f.name.to_owned())
+                            .unwrap_or_default(),
+                        reason: "the cursor must carry one sort value per sort field",
+                    });
+                }
+                for (f, v) in fields.iter().zip(&cur.sort_values) {
+                    check_cursor_value(f, v)?;
+                }
+                // The equality terms fixing the first `n` criteria at the
+                // cursor. A key sort orders by `({s} < 0), {s}`, so its
+                // ordering indexes lead with the sign term: the tie states
+                // the (constant) sign too, so it seeks through the equality
+                // prefix instead of filtering a scope row by row (#3884).
+                let ties = |n: usize| -> (Vec<String>, Vec<Value>) {
+                    let mut terms = Vec::new();
+                    let mut vals = Vec::new();
+                    for (f, v) in fields.iter().zip(&cur.sort_values).take(n) {
+                        let s = operand(f.column);
+                        terms.push(match (f.ty, v) {
+                            (ColumnType::Key, Value::Int(x)) => {
+                                format!("({s} < 0) = {} AND {s} = ?", i32::from(*x < 0))
+                            }
+                            _ => format!("{s} = ?"),
+                        });
+                        vals.push(v.clone());
+                    }
+                    (terms, vals)
+                };
+                let with = |mut terms: Vec<String>, arm: String| {
+                    terms.push(arm);
+                    terms.join(" AND ")
+                };
+                let (all_ties, all_vals) = ties(fields.len());
+                // With a unique identity among the criteria, "every
+                // criterion ties" is the cursor row itself: there is no key
+                // tie arm, so a cursor whose row changed key (or vanished)
+                // still resumes right after its identity.
+                let tie_arms = if resource.identity.is_empty() {
+                    key_arms
+                } else {
+                    Vec::new()
+                };
+                let mut arms: Vec<(String, Vec<Value>, Option<String>)> = tie_arms
+                    .into_iter()
+                    .map(|a| {
+                        (
+                            with(all_ties.clone(), a),
+                            all_vals.clone(),
+                            Some(key_only.clone()),
+                        )
+                    })
+                    .collect();
+                // Then each criterion's "beyond" arm, innermost first.
+                let criteria = fields.iter().zip(&ascending).zip(&cur.sort_values);
+                for (i, ((f, asc), v)) in criteria.enumerate().rev() {
+                    let (pre, pre_vals) = ties(i);
+                    let s = operand(f.column);
+                    match (f.ty, v) {
+                        (ColumnType::Key, Value::Int(x)) => {
                             // Each beyond arm fixes the sort value's unsigned
                             // half, so it orders without the (constant) sign
                             // term: SQLite cannot prove it constant through
                             // the alias and would sort the whole arm range
                             // before `LIMIT` (#3884 review).
-                            let key_order = if rowid_key {
-                                format!("{KEY_ALIAS} {key_dir}")
-                            } else {
-                                format!("({KEY_ALIAS} < 0) {key_dir}, {KEY_ALIAS} {key_dir}")
-                            };
-                            let beyond_order = format!(" ORDER BY {SORT_ALIAS} {dir}, {key_order}");
-                            arms.extend(
-                                unsigned_beyond_arms(s, *v, !ascending)
-                                    .into_iter()
-                                    .map(|a| (a, Vec::new(), Some(beyond_order.clone()))),
-                            )
+                            let mut terms = vec![format!("{} {}", sort_alias(i), dir_of(*asc))];
+                            terms.extend(sort_terms(i.saturating_add(1)));
+                            terms.push(key_order(KEY_ALIAS));
+                            let beyond_order = format!(" ORDER BY {}", terms.join(", "));
+                            arms.extend(unsigned_beyond_arms(&s, *x, !*asc).into_iter().map(|a| {
+                                (
+                                    with(pre.clone(), a),
+                                    pre_vals.clone(),
+                                    Some(beyond_order.clone()),
+                                )
+                            }));
                         }
                         _ => {
-                            arms.push((format!("{s} {cmp} ?"), vec![cur.sort_value.clone()], None))
+                            let cmp = if *asc { ">" } else { "<" };
+                            let mut vals = pre_vals;
+                            vals.push(v.clone());
+                            // Order from criterion `i` on: the fixed prefix
+                            // is constant in this arm, and keeping it in the
+                            // `ORDER BY` can force a temporary sort (#3759 review).
+                            let mut terms = sort_terms(i);
+                            terms.push(key_order(KEY_ALIAS));
+                            let beyond_order = format!(" ORDER BY {}", terms.join(", "));
+                            arms.push((
+                                with(pre, format!("{s} {cmp} ?")),
+                                vals,
+                                Some(beyond_order),
+                            ));
                         }
                     }
-                    arms
                 }
+                arms
             }
         }
     };
 
+    // A mixed guarded `IN` in key order reads one arm per partial index
+    // (#4190), crossed with the cursor's arms. Under another sort it stays
+    // whole: that sort's own index gives the page order, which the guards'
+    // partial indexes do not, so an arm could sort all its matches. A driven
+    // read already has few rows, which each arm would only read again.
+    let split = if key_ordered && driver.is_none() {
+        mixed_split(resource, &spec.predicates)
+    } else {
+        None
+    };
+    let (clauses, arms) = match split {
+        None => (clauses, arms),
+        Some(split) => {
+            let mut crossed = Vec::new();
+            for s in &split.arms {
+                for (arm, vals, order) in &arms {
+                    let term = if arm.is_empty() {
+                        s.clone()
+                    } else {
+                        format!("{s} AND {arm}")
+                    };
+                    crossed.push((term, vals.clone(), order.clone()));
+                }
+            }
+            (split.inert_clauses(&clauses), crossed)
+        }
+    };
+
+    // The sort values are selected under aliases and ordered by them:
+    // SQLite reads a bare integer-literal `ORDER BY` term as a result-column
+    // position, so ordering by a constant-expression column (`"0"`, `"1"`)
+    // directly would fail or silently sort by the wrong column. With no sort
+    // the key itself is the (single) selected sort value.
+    let select_sorts = if fields.is_empty() {
+        format!("{} AS {SORT_ALIAS}", operand(key))
+    } else {
+        fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| format!("{} AS {}", operand(f.column), sort_alias(i)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let arm_sql = |arm: &str, key_alias: &str| {
-        let mut sql = format!(
-            "SELECT {key}{key_alias}, {} AS {SORT_ALIAS} FROM {}",
-            operand(select_sort),
-            resource.table
-        );
+        let mut sql = format!("SELECT {key}{key_alias}, {select_sorts} FROM {from}");
         let mut all: Vec<&str> = clauses.iter().map(String::as_str).collect();
         if !arm.is_empty() {
             all.push(arm);
@@ -426,13 +754,23 @@ pub fn compile(
         }
         sql
     };
-    let sql = if let [(arm, arm_params, _)] = arms.as_slice() {
-        // The sort value is selected under an alias and ordered by that alias:
-        // SQLite reads a bare integer-literal `ORDER BY` term as a result-column
-        // position, so ordering by a constant-expression column (`"0"`, `"1"`)
-        // directly would fail or silently sort by the wrong column.
-        let mut sql = arm_sql(arm, "");
-        sql.push_str(&order_by(key, SORT_ALIAS));
+    let sql = if let [(arm, arm_params, arm_order)] = arms.as_slice() {
+        // A lone cursor arm keeps its own `ORDER BY` too: a key arm fixes the
+        // key's unsigned half, and ordering it by the full `(key < 0), key`
+        // tuple would sort the whole range before the cursor ahead of `LIMIT`
+        // (a `searchBefore` deep page, #3922).
+        let mut sql = match arm_order {
+            Some(o) => {
+                let mut sql = arm_sql(arm, &format!(" AS {KEY_ALIAS}"));
+                sql.push_str(o);
+                sql
+            }
+            None => {
+                let mut sql = arm_sql(arm, "");
+                sql.push_str(&order_by(key));
+                sql
+            }
+        };
         sql.push_str(" LIMIT ?");
         params.extend(arm_params.iter().cloned());
         params.push(limit);
@@ -459,7 +797,7 @@ pub fn compile(
             let mut sql = number_placeholders(&raw, pred_count, &mut next);
             match arm_order {
                 Some(o) => sql.push_str(o),
-                None => sql.push_str(&order_by(KEY_ALIAS, SORT_ALIAS)),
+                None => sql.push_str(&order_by(KEY_ALIAS)),
             }
             sql.push_str(&format!(" LIMIT ?{limit_no}"));
             parts.push(format!("SELECT * FROM ({sql})"));
@@ -468,7 +806,7 @@ pub fn compile(
         format!(
             "SELECT * FROM ({}){} LIMIT ?{limit_no}",
             parts.join(" UNION ALL "),
-            order_by(KEY_ALIAS, SORT_ALIAS)
+            order_by(KEY_ALIAS)
         )
     };
     Ok(CompiledQuery {
@@ -557,27 +895,56 @@ pub fn key_cmp(a: i64, b: i64) -> std::cmp::Ordering {
     (a as u64).cmp(&(b as u64))
 }
 
-/// The canonical display order of two `(sort value, key)` rows under `spec`
-/// (ignoring the page direction): sort value in the sort's direction, ties by
-/// ascending unsigned key. The SQL `ORDER BY`, the shard merge and the
-/// reference harness all follow this one definition.
+/// The canonical display order of two `(sort values, key)` rows under
+/// `spec` (ignoring the page direction): the values of its
+/// [`order_criteria`] lexicographically, each in its criterion's direction, ties by ascending unsigned key. The SQL
+/// `ORDER BY`, the shard merge and the reference harness all follow this one
+/// definition.
 pub fn row_order(
     resource: &ResourceDecl,
     spec: &QuerySpec,
-    a: (&Value, i64),
-    b: (&Value, i64),
+    a: (&[Value], i64),
+    b: (&[Value], i64),
 ) -> std::cmp::Ordering {
-    let by_sort = match &spec.sort {
-        None => std::cmp::Ordering::Equal,
-        Some(s) => {
-            let ty = resource
-                .field(&s.field)
-                .map_or(ColumnType::Integer, |f| f.ty);
-            let o = value_cmp(ty, a.0, b.0);
-            if s.descending { o.reverse() } else { o }
+    row_order_resolved(&resolved_order(resource, spec), a, b)
+}
+
+/// `spec`'s ordering criteria ([`order_criteria`]) resolved once to each
+/// column's type and direction, so a sort comparator ([`row_order_resolved`])
+/// does no allocation or field lookup per comparison.
+pub fn resolved_order(resource: &ResourceDecl, spec: &QuerySpec) -> Vec<(ColumnType, bool)> {
+    order_criteria(resource, &spec.sort)
+        .iter()
+        .map(|s| {
+            (
+                resource
+                    .field(&s.field)
+                    .map_or(ColumnType::Integer, |f| f.ty),
+                s.descending,
+            )
+        })
+        .collect()
+}
+
+/// [`row_order`] over criteria already resolved by [`resolved_order`].
+pub fn row_order_resolved(
+    order: &[(ColumnType, bool)],
+    a: (&[Value], i64),
+    b: (&[Value], i64),
+) -> std::cmp::Ordering {
+    const ABSENT: Value = Value::Null;
+    for (i, (ty, descending)) in order.iter().enumerate() {
+        let o = value_cmp(
+            *ty,
+            a.0.get(i).unwrap_or(&ABSENT),
+            b.0.get(i).unwrap_or(&ABSENT),
+        );
+        let o = if *descending { o.reverse() } else { o };
+        if o.is_ne() {
+            return o;
         }
-    };
-    by_sort.then_with(|| key_cmp(a.1, b.1))
+    }
+    key_cmp(a.1, b.1)
 }
 
 /// The one ordering of two values of a field of type `ty`: unsigned for
@@ -717,7 +1084,7 @@ mod tests {
         use crate::query::resources::message_subscriptions::CORRELATED_MESSAGE_SUBSCRIPTIONS;
         let spec = QuerySpec {
             predicates: Vec::new(),
-            sort: None,
+            sort: Vec::new(),
             cursor: None,
             direction: PageDirection::After,
             limit: 10,

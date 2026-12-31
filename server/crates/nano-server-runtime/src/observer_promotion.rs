@@ -10,6 +10,8 @@
 //! recover on its own (failover, or an operator restoring the lost voters),
 //! and a second single-voter lineage next to it would be a split brain.
 
+use crate::takeover::{TakeoverRefusal, TakeoverTrigger, decide_takeover};
+
 /// Why an observer promotion request was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromotionRefusal {
@@ -29,6 +31,10 @@ pub enum PromotionRefusal {
     /// its engine is dead or journal-fenced, or it was rebuilt empty and no
     /// leader has reseeded it. Leading it would lose its applied data.
     PartitionUnseeded(u64),
+    /// Another configured observer answered but did not report the lineages
+    /// it knows (#3782): it may have adopted a promoted observer's lineage
+    /// this node missed, so the witnesses cannot be selected safely.
+    LineageDiscoveryInconclusive(u32),
 }
 
 impl std::fmt::Display for PromotionRefusal {
@@ -60,38 +66,85 @@ impl std::fmt::Display for PromotionRefusal {
                  is dead or fenced, or it was rebuilt empty and not yet resynchronized); nothing \
                  was promoted"
             ),
+            Self::LineageDiscoveryInconclusive(n) => write!(
+                f,
+                "observer node {n} answers but did not report the lineages it knows; it may \
+                 follow a promoted observer this node has not seen, so nothing was promoted \
+                 (retry once it responds)"
+            ),
         }
     }
+}
+
+/// Folds the lineage discovery of the other configured observers (#3782)
+/// into the incumbents that gate a promotion. `answered[i]` is whether
+/// observer `i` answers at all, `reported[i]` the incumbents it reported
+/// (`None` when it answered but its report failed). An observer that does
+/// not answer is lost like a voter and adds nothing; one that answers
+/// without a report fails closed. A missing `answered` flag counts as
+/// answered, a missing report as failed. Every reporting observer is itself
+/// an incumbent witness candidate only through what it reports.
+pub fn discovered_incumbents(
+    observer_ids: &[u32],
+    answered: &[bool],
+    reported: &[Option<Vec<u32>>],
+) -> Result<Vec<u32>, PromotionRefusal> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < observer_ids.len() {
+        if let Some(&id) = observer_ids.get(i) {
+            let ans = match answered.get(i) {
+                Some(a) => *a,
+                None => true,
+            };
+            if ans {
+                match reported.get(i) {
+                    Some(Some(list)) => {
+                        let mut j = 0usize;
+                        while j < list.len() {
+                            if let Some(&n) = list.get(j) {
+                                out.push(n);
+                            }
+                            j += 1;
+                        }
+                    }
+                    _ => return Err(PromotionRefusal::LineageDiscoveryInconclusive(id)),
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
 }
 
 /// Decides an observer promotion. `voter_ids[i]` is a voting node and
 /// `voter_reachable[i]` whether it currently answers (a missing flag counts as
 /// reachable, failing closed). Returns the number of partitions to promote
 /// (every partition `0..num_partitions`), or why the request is refused.
+///
+/// This is the `Disaster` input of the shared takeover kernel
+/// [`crate::takeover::decide_takeover`] (ADR 0074 section 7, #4328).
 pub fn decide_promotion(
     is_observer: bool,
     voter_ids: &[u32],
     voter_reachable: &[bool],
     num_partitions: u64,
 ) -> Result<u64, PromotionRefusal> {
-    if !is_observer {
-        return Err(PromotionRefusal::NotAnObserver);
-    }
-    let mut i = 0usize;
-    while i < voter_ids.len() {
-        let reachable = match voter_reachable.get(i) {
-            Some(r) => *r,
-            None => true,
-        };
-        if reachable {
-            return Err(PromotionRefusal::VoterReachable(voter_ids[i]));
+    let trigger = TakeoverTrigger::Disaster {
+        is_observer,
+        witness_ids: voter_ids,
+        witness_reachable: voter_reachable,
+        num_partitions,
+    };
+    match decide_takeover(trigger) {
+        Ok(n) => Ok(n),
+        Err(TakeoverRefusal::Promotion(r)) => Err(r),
+        // A disaster decision only refuses with a promotion refusal; fail
+        // closed if that ever changes.
+        Err(TakeoverRefusal::NoFenceProof | TakeoverRefusal::NotAppliedThroughFence) => {
+            Err(PromotionRefusal::NotAnObserver)
         }
-        i += 1;
     }
-    if num_partitions == 0 {
-        return Err(PromotionRefusal::NoPartitions);
-    }
-    Ok(num_partitions)
 }
 
 /// The nodes whose reachability gates a promotion (#3590): the configured
@@ -162,9 +215,33 @@ pub fn preflight_partitions(
     Ok(())
 }
 
+/// Whether an empty-rebuilt replica of a partition has been reseeded, so its
+/// unseeded mark may clear (#3774). `bound_is_current` is whether the raft
+/// member registered now is the one the empty rebuild installed;
+/// `awaiting_leader_state` is whether that member has not yet applied
+/// through a leader-confirmed commit position. Having applied *something*
+/// is deliberately not an input: Blank and Membership entries advance
+/// `last_applied` without restoring workflow state, so only an
+/// authoritative baseline (a confirmed catch-up boundary) reseeds.
+pub fn replica_reseeded(bound_is_current: bool, awaiting_leader_state: bool) -> bool {
+    bound_is_current && !awaiting_leader_state
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reseed_requires_the_bound_member_past_a_confirmed_catch_up() {
+        // Membership-only (or Blank) catch-up: the member applied entries
+        // but has not reached a leader-confirmed commit; stays unseeded.
+        assert!(!replica_reseeded(true, true));
+        // A predecessor or other member never carries reseeding evidence.
+        assert!(!replica_reseeded(false, false));
+        assert!(!replica_reseeded(false, true));
+        // Caught up with the leader: authoritative baseline installed.
+        assert!(replica_reseeded(true, false));
+    }
 
     #[test]
     fn preflight_refuses_an_unhosted_or_diverged_partition() {
@@ -231,6 +308,26 @@ mod tests {
             decide_promotion(true, &w, &[false, false, false, true], 3),
             Err(PromotionRefusal::VoterReachable(3))
         );
+    }
+
+    #[test]
+    fn discovery_adds_reported_incumbents_and_fails_closed() {
+        // An unreachable observer adds nothing; a reporting one adds its view.
+        assert_eq!(
+            discovered_incumbents(&[3, 5], &[false, true], &[None, Some(vec![3, 0])]),
+            Ok(vec![3, 0])
+        );
+        // Answered without a report: inconclusive.
+        assert_eq!(
+            discovered_incumbents(&[3, 5], &[true, true], &[Some(vec![]), None]),
+            Err(PromotionRefusal::LineageDiscoveryInconclusive(5))
+        );
+        // Missing flags fail closed.
+        assert_eq!(
+            discovered_incumbents(&[3], &[], &[]),
+            Err(PromotionRefusal::LineageDiscoveryInconclusive(3))
+        );
+        assert_eq!(discovered_incumbents(&[], &[], &[]), Ok(vec![]));
     }
 
     #[test]

@@ -45,6 +45,12 @@ use std::sync::Arc;
 use nano_server_storage::journal::ExportBatch;
 use nano_server_storage::readstore::{ExportSignals, ProjectionSink};
 use nanobpmn_engine_core::{Event, ExportingPhase};
+use nanobpmn_read_model::{EvictionSummary, RetentionSweep};
+
+/// How long the exporter's channel must stay empty before queued archiving
+/// runs for whatever is pending (#4534). Long enough that a steady stream of
+/// small batches does not pay for an archive commit after each one.
+const CAPTURE_IDLE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The last exporting-phase change carried by `events`, if any, with the
 /// request revision that set it (#3971).
@@ -148,7 +154,7 @@ enum Ready {
 fn plain_events(batch: &ExportBatch) -> bool {
     batch.fence.is_none()
         && batch.adopted_state.is_none()
-        && !batch.disable_correlation_gc
+        && !batch.skipped_entries
         && batch.reseed_pending.is_none()
         && !batch.events.is_empty()
 }
@@ -365,6 +371,16 @@ impl ExportingGate {
         }
         let mut now = Vec::new();
         let mut next = 0usize;
+        // As for a live batch, a change takes effect behind the Raft entry
+        // that carries it: the entry's last record dates its events (#4603),
+        // so the entry is never split between "now" and "held".
+        let mut entry_ends: VecDeque<usize> = tail
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e, Event::RaftEntryApplied { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        let mut changes: Vec<(ExportingPhase, u64)> = Vec::new();
         for (i, event) in tail.into_iter().enumerate() {
             while let Some(&(at, phase, revision)) = phases.get(next) {
                 if at > i {
@@ -373,10 +389,13 @@ impl ExportingGate {
                 self.boot_phase(phase, revision, &mut now, sink);
                 next += 1;
             }
-            let change = match &event {
-                Event::ExportingPhaseSet { phase, revision } => Some((*phase, *revision)),
-                _ => None,
-            };
+            if let Event::ExportingPhaseSet { phase, revision } = &event {
+                changes.push((*phase, *revision));
+            }
+            while entry_ends.front().is_some_and(|end| *end < i) {
+                entry_ends.pop_front();
+            }
+            let inside_entry = entry_ends.front().is_some_and(|end| *end > i);
             if self.paused {
                 let bytes = events_bytes(std::slice::from_ref(&event));
                 self.held_boot.push(event);
@@ -385,7 +404,10 @@ impl ExportingGate {
             } else {
                 now.push(event);
             }
-            if let Some((phase, revision)) = change {
+            if inside_entry {
+                continue;
+            }
+            for (phase, revision) in changes.drain(..) {
                 if phase == ExportingPhase::Paused {
                     self.pause_revision = revision;
                 }
@@ -549,6 +571,9 @@ impl ExportingGate {
         run.bytes -= u64::from(charge);
         let mut batch = ExportBatch::events(Arc::new(events), charge);
         batch.position = Some(run.from);
+        // Its original queue time is gone, and a deliberate pause is not
+        // projection lag (#4571).
+        batch.queued_at = None;
         if run.from >= run.to && run.bytes == 0 {
             self.ready.pop_front();
             self.popped = self.popped.saturating_add(1);
@@ -578,23 +603,112 @@ impl ExportingGate {
         rx: &std::sync::mpsc::Receiver<ExportBatch>,
         sink: &dyn ProjectionSink,
     ) -> Option<GateItem> {
+        // #4534: archiving waits until the channel has been quiet for a
+        // while, then runs step by step, with a look at the channel between
+        // steps, until none is left.
+        let mut quiet_since = std::time::Instant::now();
+        let mut captures_left = true;
         loop {
             // Between exports (#3448): everything popped before was delivered.
             let draining = self.publish(sink);
             if let Some(item) = self.pop() {
                 return Some(item);
             }
-            let batch = if draining {
-                match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            let batch = if draining || captures_left {
+                let wait = if draining {
+                    std::time::Duration::from_millis(20)
+                } else {
+                    CAPTURE_IDLE.saturating_sub(quiet_since.elapsed())
+                };
+                match rx.recv_timeout(wait) {
                     Ok(b) => b,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if captures_left && quiet_since.elapsed() >= CAPTURE_IDLE {
+                            captures_left = sink.capture_when_idle();
+                        }
+                        continue;
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
                 }
             } else {
                 rx.recv().ok()?
             };
             self.intake(batch, sink);
+            quiet_since = std::time::Instant::now();
         }
+    }
+
+    /// Whether more work is released and waiting (#4534), admitting what the
+    /// channel already holds until something is. Takes nothing out.
+    pub(crate) fn has_waiting(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<ExportBatch>,
+        sink: &dyn ProjectionSink,
+    ) -> bool {
+        while self.ready.is_empty() {
+            match rx.try_recv() {
+                Ok(batch) => self.intake(batch, sink),
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Runs the archiving an export left queued (#4534): steps while the sink
+    /// has one worth running, looking for new work before each, so a step
+    /// never delays a batch by more than its own bounded hold. `carried` says
+    /// the exporter already holds the next batch.
+    pub(crate) fn pace_capture(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<ExportBatch>,
+        sink: &dyn ProjectionSink,
+        carried: bool,
+    ) {
+        loop {
+            let behind = carried || self.has_waiting(rx, sink);
+            if !sink.pace_capture(behind) || behind {
+                return;
+            }
+        }
+    }
+
+    /// Runs `sweep` (fixed-count retention) step by step while nothing waits to
+    /// be projected (#4618). With work waiting it runs one step and returns;
+    /// the sweep continues after that work was projected, so it makes progress
+    /// under load and holds back a batch for at most one step. `carried` is as
+    /// in [`Self::pace_capture`]. Leaves `None` once the sweep is over. Returns
+    /// what was evicted.
+    pub(crate) fn pace_prune(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<ExportBatch>,
+        sink: &dyn ProjectionSink,
+        carried: bool,
+        max_keep: usize,
+        sweep: &mut Option<RetentionSweep>,
+    ) -> EvictionSummary {
+        let mut total = EvictionSummary::default();
+        while let Some(running) = sweep.as_mut() {
+            let over = match sink.prune_terminal_step(max_keep, running) {
+                Ok(Some(evicted)) => {
+                    total.merge(evicted);
+                    running.is_done()
+                }
+                Ok(None) => true,
+                Err(e) => {
+                    tracing::warn!("history retention prune failed: {e}");
+                    true
+                }
+            };
+            if over {
+                *sweep = None;
+            }
+            // Looked at after the step, so a batch that arrived during it is
+            // next, as one that waited before it is.
+            if carried || self.has_waiting(rx, sink) {
+                break;
+            }
+        }
+        total
     }
 
     /// Non-blocking: the next released live batch, admitting whatever the
@@ -718,6 +832,122 @@ mod tests {
                 _ => "?".into(),
             },
         }
+    }
+
+    /// A sink with queued archiving (#4534): `left` steps of it, recording
+    /// how each was asked for, and sending `arrives` during its first step.
+    #[derive(Default)]
+    struct Archiving {
+        left: Mutex<usize>,
+        paced: Mutex<Vec<bool>>,
+        idle: Mutex<usize>,
+        arrives: Mutex<Option<(std::sync::mpsc::Sender<ExportBatch>, ExportBatch)>>,
+    }
+
+    impl Archiving {
+        fn step(&self) -> bool {
+            if let Some((tx, batch)) = self.arrives.lock().unwrap().take() {
+                tx.send(batch).unwrap();
+            }
+            let mut left = self.left.lock().unwrap();
+            *left = left.saturating_sub(1);
+            *left > 0
+        }
+    }
+
+    impl ProjectionSink for Archiving {
+        fn export_at(
+            &self,
+            _base: Option<u64>,
+            _events: &[&Event],
+        ) -> anyhow::Result<ExportOutcome> {
+            Ok(ExportOutcome {
+                terminal_keys: Vec::new(),
+                inflight_delta: 0,
+            })
+        }
+        fn pace_capture(&self, behind: bool) -> bool {
+            self.paced.lock().unwrap().push(behind);
+            self.step()
+        }
+        fn capture_when_idle(&self) -> bool {
+            *self.idle.lock().unwrap() += 1;
+            self.step()
+        }
+        fn prune_terminal_step(
+            &self,
+            _max_keep: usize,
+            _sweep: &mut RetentionSweep,
+        ) -> anyhow::Result<Option<EvictionSummary>> {
+            Ok(self.step().then(EvictionSummary::default))
+        }
+    }
+
+    /// #4618: a batch waits for at most one retention step, whether it was
+    /// there before the step or arrived during it, and the sweep stays open.
+    /// With nothing waiting the sweep runs to its end.
+    #[test]
+    fn a_retention_sweep_yields_after_the_step_a_batch_arrives_in() {
+        let sink = Archiving::default();
+        *sink.left.lock().unwrap() = 9;
+        let mut gate = ExportingGate::new(&sink);
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        let mut sweep = Some(RetentionSweep::new(100));
+        gate.pace_prune(&rx, &sink, true, 1, &mut sweep);
+        assert_eq!(*sink.left.lock().unwrap(), 8, "a carried batch waits");
+        *sink.arrives.lock().unwrap() = Some((tx, plain(1)));
+        gate.pace_prune(&rx, &sink, false, 1, &mut sweep);
+        assert_eq!(*sink.left.lock().unwrap(), 7, "a batch arrived meanwhile");
+        gate.pace_prune(&rx, &sink, false, 1, &mut sweep);
+        assert_eq!(*sink.left.lock().unwrap(), 6, "that batch still waits");
+        assert!(sweep.is_some());
+        assert_eq!(gate.recv(&rx, &sink).map(label).as_deref(), Some("e1"));
+        gate.pace_prune(&rx, &sink, false, 1, &mut sweep);
+        assert_eq!(*sink.left.lock().unwrap(), 0);
+        assert!(sweep.is_none());
+    }
+
+    /// #4534: after an export, archiving steps run only while nothing waits;
+    /// with a batch waiting the sink is told so, once, and the batch is next.
+    #[test]
+    fn archiving_yields_to_waiting_batches() {
+        let sink = Archiving::default();
+        *sink.left.lock().unwrap() = 9;
+        let mut gate = ExportingGate::new(&sink);
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        gate.pace_capture(&rx, &sink, true);
+        assert_eq!(*sink.paced.lock().unwrap(), [true], "a carried batch waits");
+        // A batch arriving during a step ends the steps.
+        sink.paced.lock().unwrap().clear();
+        *sink.arrives.lock().unwrap() = Some((tx, plain(1)));
+        gate.pace_capture(&rx, &sink, false);
+        assert_eq!(*sink.paced.lock().unwrap(), [false, true]);
+        assert_eq!(gate.recv(&rx, &sink).map(label).as_deref(), Some("e1"));
+        assert_eq!(*sink.idle.lock().unwrap(), 0);
+    }
+
+    /// #4534: an idle exporter archives everything still queued, however
+    /// little, but takes a batch that arrives in between first.
+    #[test]
+    fn an_idle_exporter_drains_the_queued_archiving_between_batches() {
+        let sink = Archiving::default();
+        *sink.left.lock().unwrap() = 3;
+        let mut gate = ExportingGate::new(&sink);
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        *sink.arrives.lock().unwrap() = Some((tx.clone(), plain(1)));
+        assert_eq!(gate.recv(&rx, &sink).map(label).as_deref(), Some("e1"));
+        assert_eq!(*sink.idle.lock().unwrap(), 1, "the batch waited for more");
+        // The two steps left run before the idle exporter blocks for good.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while *sink.left.lock().unwrap() > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                tx.send(plain(2)).unwrap();
+            });
+            assert_eq!(gate.recv(&rx, &sink).map(label).as_deref(), Some("e2"));
+        });
+        assert_eq!(*sink.idle.lock().unwrap(), 3);
     }
 
     /// A sink whose phase read fails `failures` times before returning `phase`.
@@ -1082,7 +1312,7 @@ mod tests {
             exporting_phase: p,
             ..Default::default()
         };
-        ExportBatch::snapshot_adopted(Arc::new(state), None)
+        ExportBatch::snapshot_adopted(Arc::new(state), true, None)
     }
 
     /// #3430: a snapshot-adoption marker carries no events; the phase in its
@@ -1289,6 +1519,36 @@ mod tests {
         }
         assert_eq!(sizes, vec![2, 2, 2]);
         assert_eq!(charges, vec![0, 0, 60]);
+    }
+
+    /// #4603: the last record of a Raft entry dates its events, so a phase
+    /// change inside an entry must not separate them from it.
+    #[test]
+    fn a_boot_tail_phase_change_never_splits_a_raft_entry() {
+        let end = |index| Event::RaftEntryApplied {
+            index,
+            raft_state: String::new(),
+            start_dispatch_rr: 0,
+            at_ms: 1_000 * index,
+        };
+        let phase = |phase, revision| Event::ExportingPhaseSet { phase, revision };
+        let first = vec![
+            marker(1),
+            phase(ExportingPhase::Paused, 1),
+            marker(2),
+            end(1),
+        ];
+        let second = vec![marker(3), end(2)];
+        let third = vec![phase(ExportingPhase::Exporting, 2), marker(4), end(3)];
+        let sink = Recorder::default();
+        let tail = [first.clone(), second.clone()].concat();
+        let mut gate = ExportingGate::new(&sink);
+        assert_eq!(gate.boot(tail.clone(), &sink), first);
+        assert_eq!(gate.held_boot, second);
+        let tail = [tail, third].concat();
+        let mut gate = ExportingGate::new(&sink);
+        assert_eq!(gate.boot(tail.clone(), &sink), tail);
+        assert!(gate.held_boot.is_empty());
     }
 
     /// A journal of `n` events `e1..=en` (position `i` holds `e{i+1}`) and a

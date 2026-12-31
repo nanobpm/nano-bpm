@@ -156,14 +156,17 @@ async fn unit_view(node: &ServerImpl) -> (Vec<Event>, u64, bool, bool) {
 }
 
 /// The serialized engine snapshot of every partition `node` hosts: the bytes
-/// a Raft or journal snapshot would persist.
+/// a Raft or journal snapshot would persist, less the replica-local part.
 async fn snapshot_bytes(node: &ServerImpl) -> Vec<String> {
     let mut out = Vec::new();
     for p in 0..3u64 {
         let json = node
             .engine_handle_for(p)
             .expect("replica engine exists")
-            .with(|j| serde_json::to_string(&j.engine().snapshot()).expect("snapshot serializes"))
+            .with(|j| {
+                serde_json::to_string(&replicated_part(j.engine().snapshot()))
+                    .expect("snapshot serializes")
+            })
             .await;
         out.push(json);
     }
@@ -450,7 +453,7 @@ async fn rf3_mid_stage_snapshot_restores_and_replays_byte_identically() {
         let engine = recovered
             .remove(&p)
             .unwrap_or_else(|| panic!("node {node} p{p} recovers"));
-        let mut recovered = engine.snapshot();
+        let mut recovered = replicated_part(engine.snapshot());
         let live = &live[node as usize][p as usize];
         // `now` is the engine clock's high-water mark, not journaled state: a
         // command that journals no timestamped record (an install batch's
@@ -521,7 +524,7 @@ async fn rf3_mid_stage_restart_recovers_staging_and_finishes_the_unit() {
     let mut engine = recover(&root, target_node, &[TARGET])
         .remove(&TARGET)
         .expect("the target partition recovers");
-    let mut recovered = engine.snapshot();
+    let mut recovered = replicated_part(engine.snapshot());
     let live_now = serde_json::from_str::<nanobpmn_engine_core::EngineSnapshot>(&live)
         .expect("live snapshot")
         .now;
@@ -599,7 +602,7 @@ async fn rf3_partition_zero_only_restart_keeps_the_staging_latch() {
         engine.deployment_install_staging_ever_used(),
         "the replicated latch survives the restart"
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -608,7 +611,7 @@ async fn rf3_partition_zero_only_restart_keeps_the_staging_latch() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let mut journal = Journal::in_memory_partition(0);
     journal
         .restore_engine_from_snapshot(engine.snapshot())

@@ -35,6 +35,7 @@ fn server() -> ServerImpl {
             instance_key,
             element_instance_key,
             element_id: id.into(),
+            ended_at: 0,
         };
     let server = ServerImpl::default();
     let shard = &server.store.shards()[0].1;
@@ -57,7 +58,22 @@ fn server() -> ServerImpl {
     server
 }
 
+fn state(
+    s: models::ElementInstanceStateEnum,
+) -> Option<models::ElementInstanceStateFilterProperty> {
+    Some(models::ElementInstanceStateFilterProperty::ElementInstanceStateEnum(s))
+}
+
+fn state_in(
+    states: Vec<models::ElementInstanceStateEnum>,
+) -> Option<models::ElementInstanceStateFilterProperty> {
+    let mut any = models::AdvancedElementInstanceStateFilter::new();
+    any.dollar_in = Some(states);
+    Some(models::ElementInstanceStateFilterProperty::AdvancedElementInstanceStateFilter(any))
+}
+
 fn filters() -> Vec<Option<models::ElementInstanceFilter>> {
+    use models::ElementInstanceStateEnum::{Active, Completed, Terminated};
     let base = models::ElementInstanceFilter::new;
     let s = |v: &str| models::StringFilterProperty::String(v.to_string());
     vec![
@@ -101,11 +117,45 @@ fn filters() -> Vec<Option<models::ElementInstanceFilter>> {
             ..base()
         }),
         Some(models::ElementInstanceFilter {
-            state: Some(
-                models::ElementInstanceStateFilterProperty::ElementInstanceStateEnum(
-                    models::ElementInstanceStateEnum::Active,
-                ),
-            ),
+            state: state(Active),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state(Completed),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state(Terminated),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state_in(vec![Active, Terminated]),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state_in(vec![Active]),
+            has_incident: Some(false),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state(Active),
+            has_incident: Some(true),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state(Active),
+            process_definition_id: Some("p".into()),
+            tenant_id: Some("<default>".into()),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state(Completed),
+            process_definition_id: Some("p".into()),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state(Active),
+            process_instance_key: Some(models::ProcessInstanceKey("1".into())),
             ..base()
         }),
     ]
@@ -159,7 +209,11 @@ async fn layer_matches_the_in_memory_reference_for_every_filter_sort_and_page() 
                     )),
                 });
                 let layer = result_json(&server.search_element_instances_impl(&q).await.unwrap());
-                let reference = result_json(&server.search_element_instances_fallback(&q).unwrap());
+                let reference = result_json(
+                    &server
+                        .search_element_instances_fallback(&q, &ReadScope::All)
+                        .unwrap(),
+                );
                 assert_eq!(
                     layer, reference,
                     "filter {filter:?} sort {sort:?} after {after:?}"
@@ -177,7 +231,11 @@ async fn layer_matches_the_in_memory_reference_for_every_filter_sort_and_page() 
                 });
                 assert_eq!(
                     result_json(&server.search_element_instances_impl(&back).await.unwrap()),
-                    result_json(&server.search_element_instances_fallback(&back).unwrap()),
+                    result_json(
+                        &server
+                            .search_element_instances_fallback(&back, &ReadScope::All)
+                            .unwrap()
+                    ),
                     "filter {filter:?} sort {sort:?} before {before:?}"
                 );
                 after = cursor(&layer, "endCursor");
@@ -207,7 +265,11 @@ async fn unknown_cursor_is_rejected_like_the_reference() {
         serde_json::json!("400")
     );
     assert_eq!(
-        result_json(&server.search_element_instances_fallback(&q).unwrap()),
+        result_json(
+            &server
+                .search_element_instances_fallback(&q, &ReadScope::All)
+                .unwrap()
+        ),
         serde_json::json!("400")
     );
 }
@@ -294,4 +356,348 @@ async fn an_exhausted_first_page_reports_an_exact_total_above_the_count_cap() {
         Some(&serde_json::json!(false)),
         "{r}"
     );
+}
+
+/// #4485: a few active elements in a large completed history. Through the
+/// handler, page and count together read about the active rows only, on the
+/// layer and on the fallback, and the slow line reports that real cost.
+#[tokio::test]
+async fn an_active_search_reads_the_active_rows_and_reports_its_cost() {
+    const HISTORY: u64 = 3_000;
+    const ACTIVE: u64 = 5;
+    let server = ServerImpl::default();
+    let mut events = vec![Event::ProcessInstanceCreated {
+        instance_key: 1,
+        process_id: "p".to_string(),
+        variables: std::collections::BTreeMap::new(),
+        created_at: 0,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 0,
+        version: 0,
+        parent_process_instance_key: None,
+        parent_element_instance_key: None,
+    }];
+    for k in 0..HISTORY + ACTIVE {
+        events.push(Event::ElementActivated {
+            instance_key: 1,
+            element_instance_key: 100 + k,
+            element_id: "task".into(),
+            scope: 0,
+        });
+        if k < HISTORY {
+            events.push(Event::ElementCompleted {
+                instance_key: 1,
+                element_instance_key: 100 + k,
+                element_id: "task".into(),
+                ended_at: 0,
+            });
+        }
+    }
+    server.store.shards()[0]
+        .1
+        .export(&events.iter().collect::<Vec<_>>())
+        .unwrap();
+
+    let active = || models::ElementInstanceFilter {
+        state: state(models::ElementInstanceStateEnum::Active),
+        ..models::ElementInstanceFilter::new()
+    };
+    let filters = [
+        active(),
+        models::ElementInstanceFilter {
+            has_incident: Some(false),
+            ..active()
+        },
+        models::ElementInstanceFilter {
+            process_definition_id: Some("p".into()),
+            ..active()
+        },
+    ];
+    for filter in filters {
+        for fallback in [false, true] {
+            let q = Some(models::ElementInstanceSearchQuery {
+                filter: Some(filter.clone()),
+                sort: None,
+                page: Some(models::SearchQueryPageRequest::CursorForwardPagination(
+                    models::CursorForwardPagination {
+                        after: None,
+                        limit: Some(1),
+                    },
+                )),
+            });
+            let recorder = hold::WaitRecorder::new("searchElementInstances");
+            let response = super::super::recorded(&recorder, async {
+                if fallback {
+                    server.search_element_instances_fallback(&q, &ReadScope::All)
+                } else {
+                    server.search_element_instances_impl(&q).await
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                result_json(&response).pointer("/page/totalItems"),
+                Some(&serde_json::json!(ACTIVE))
+            );
+            let case = format!("fallback {fallback}, filter {filter:?}");
+            let stats = recorder.stats().expect("the search reports its cost");
+            assert!(
+                (ACTIVE..=ACTIVE * 3).contains(&stats.rows_scanned),
+                "{case}: {stats:?}"
+            );
+            assert!((1..HISTORY).contains(&stats.vm_steps), "{case}: {stats:?}");
+            let second = std::time::Duration::from_secs(1);
+            let line = super::super::route_warning(
+                "searchElementInstances",
+                &recorder,
+                recorder.waited() + second,
+                second,
+            )
+            .unwrap();
+            let want = format!(
+                "rows_scanned={} vm_steps={} ",
+                stats.rows_scanned, stats.vm_steps
+            );
+            assert!(line.contains(&want), "missing {want:?} in {line}");
+        }
+    }
+}
+
+/// An `ACTIVE` search filtered by `incidentKey` still narrows the fallback to
+/// the state index: the fallback has no incident-key pushdown, so suppressing
+/// the state there would read the whole completed history. A pinned instance
+/// narrows it too (#4182): one instance can have a long history.
+#[test]
+fn fallback_pushes_state_with_an_incident_key() {
+    let f: models::ElementInstanceFilter =
+        serde_json::from_value(serde_json::json!({"state": "ACTIVE", "incidentKey": "7"})).unwrap();
+    assert_eq!(
+        fallback_pushdown(Some(&f)).element_states,
+        Some(vec![nanobpmn_read_model::ElementInstanceState::Active])
+    );
+    let pinned: models::ElementInstanceFilter =
+        serde_json::from_value(serde_json::json!({"state": "ACTIVE", "processInstanceKey": "7"}))
+            .unwrap();
+    assert_eq!(
+        fallback_pushdown(Some(&pinned)).element_states,
+        Some(vec![nanobpmn_read_model::ElementInstanceState::Active])
+    );
+}
+
+/// One instance with `history` completed elements and one active one.
+fn instance_with_history(history: u64) -> ServerImpl {
+    let server = ServerImpl::default();
+    let mut events = vec![Event::ProcessInstanceCreated {
+        instance_key: 7,
+        process_id: "p".to_string(),
+        variables: std::collections::BTreeMap::new(),
+        created_at: 0,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 0,
+        version: 0,
+        parent_process_instance_key: None,
+        parent_element_instance_key: None,
+    }];
+    for k in 0..=history {
+        let element_id = if k == history { "last" } else { "loop" };
+        events.push(Event::ElementActivated {
+            instance_key: 7,
+            element_instance_key: 100 + k,
+            element_id: element_id.into(),
+            scope: 0,
+        });
+        if k < history {
+            events.push(Event::ElementCompleted {
+                instance_key: 7,
+                element_instance_key: 100 + k,
+                element_id: element_id.into(),
+                ended_at: 0,
+            });
+        }
+    }
+    server.store.shards()[0]
+        .1
+        .export(&events.iter().collect::<Vec<_>>())
+        .unwrap();
+    server
+}
+
+/// #4182: `processInstanceKey` with an `elementId` equality or a `state` costs
+/// its matches, not the instance's history, on the predicates the REST request
+/// itself compiles to, on the layer and on the in-memory fallback alike.
+#[tokio::test]
+async fn instance_pair_searches_do_not_scale_with_the_instance_history() {
+    let cases = [
+        (serde_json::json!({"elementId": "none"}), 0),
+        (serde_json::json!({"elementId": {"$eq": "none"}}), 0),
+        (serde_json::json!({"elementId": {"$eq": "last"}}), 1),
+        (
+            serde_json::json!({"elementId": {"$in": ["last", "none"]}}),
+            1,
+        ),
+        (serde_json::json!({"elementId": {"$in": []}}), 0),
+        // The part SQL does not take still filters.
+        (
+            serde_json::json!({"elementId": {"$eq": "last", "$like": "x*"}}),
+            0,
+        ),
+        (
+            serde_json::json!({"elementId": "last", "state": "COMPLETED"}),
+            0,
+        ),
+        (serde_json::json!({"state": "ACTIVE"}), 1),
+        (serde_json::json!({"state": "TERMINATED"}), 0),
+        (
+            serde_json::json!({"state": "ACTIVE", "hasIncident": false}),
+            1,
+        ),
+        (
+            serde_json::json!({"state": "ACTIVE", "elementId": "none"}),
+            0,
+        ),
+        // The running element is no `loop`, whose history is long.
+        (
+            serde_json::json!({"state": "ACTIVE", "elementId": "loop"}),
+            0,
+        ),
+    ];
+    let small = instance_with_history(500);
+    let large = instance_with_history(2_000);
+    let mut grows = Vec::new();
+    for (mut filter, matches) in cases {
+        filter["processInstanceKey"] = "7".into();
+        let q: Option<models::ElementInstanceSearchQuery> = Some(
+            serde_json::from_value(serde_json::json!({
+                "filter": filter, "page": {"limit": 50}
+            }))
+            .unwrap(),
+        );
+        for fallback in [false, true] {
+            let mut steps = Vec::new();
+            for server in [&small, &large] {
+                let recorder = hold::WaitRecorder::new("searchElementInstances");
+                let response = super::super::recorded(&recorder, async {
+                    if fallback {
+                        server.search_element_instances_fallback(&q, &ReadScope::All)
+                    } else {
+                        server.search_element_instances_impl(&q).await
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    result_json(&response).pointer("/page/totalItems"),
+                    Some(&serde_json::json!(matches)),
+                    "{filter}"
+                );
+                steps.push(recorder.stats().unwrap().vm_steps);
+            }
+            if steps[1] > steps[0] + steps[0] / 10 {
+                grows.push(format!("fallback {fallback} {filter}: {steps:?}"));
+            }
+        }
+    }
+    assert!(grows.is_empty(), "{grows:#?}");
+}
+
+/// #4906: `startDate` and `endDate` on search and get, against the Camunda
+/// response contract: the recorded instants as RFC 3339, `endDate` null while
+/// the element runs and set once it completed or was terminated, and
+/// `startDate` sortable both ways.
+#[tokio::test]
+async fn start_and_end_dates_are_the_recorded_instants() {
+    let server = ServerImpl::default();
+    let activating = |key: u64, id: &str, started_at| Event::ElementActivating {
+        instance_key: 1,
+        element_instance_key: key,
+        element_id: id.into(),
+        scope: 0,
+        started_at,
+        race: None,
+    };
+    server.store.shards()[0]
+        .1
+        .export(&[
+            &Event::ProcessInstanceCreated {
+                instance_key: 1,
+                process_id: "p".to_string(),
+                variables: std::collections::BTreeMap::new(),
+                created_at: 1_000,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: 1,
+                version: 1,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+            },
+            // Keys and start dates run in opposite directions.
+            &activating(11, "open", 1_700_000_003_000),
+            &activating(12, "completed", 1_700_000_002_000),
+            &activating(13, "terminated", 1_700_000_001_000),
+            &Event::ElementCompleted {
+                instance_key: 1,
+                element_instance_key: 12,
+                element_id: "completed".into(),
+                ended_at: 1_700_000_004_000,
+            },
+            &Event::ElementTerminated {
+                instance_key: 1,
+                element_instance_key: 13,
+                element_id: "terminated".into(),
+                ended_at: 1_700_000_005_500,
+            },
+        ])
+        .unwrap();
+    let want = serde_json::json!([
+        [
+            "terminated",
+            "2023-11-14T22:13:21Z",
+            "2023-11-14T22:13:25.500Z"
+        ],
+        ["completed", "2023-11-14T22:13:22Z", "2023-11-14T22:13:24Z"],
+        ["open", "2023-11-14T22:13:23Z", null],
+    ]);
+    let summary = |item: &serde_json::Value| {
+        serde_json::json!([item["elementId"], item["startDate"], item["endDate"]])
+    };
+    for order in ["ASC", "DESC"] {
+        let q: Option<models::ElementInstanceSearchQuery> = Some(
+            serde_json::from_value(
+                serde_json::json!({"sort": [{"field": "startDate", "order": order}]}),
+            )
+            .unwrap(),
+        );
+        let body = result_json(&server.search_element_instances_impl(&q).await.unwrap());
+        let violations =
+            crate::response_contract::validate_operation("searchElementInstances", 200, &body);
+        assert!(violations.is_empty(), "{violations:?}");
+        let mut got: Vec<_> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(summary)
+            .collect();
+        if order == "DESC" {
+            got.reverse();
+        }
+        assert_eq!(serde_json::Value::Array(got), want, "{order}");
+    }
+    for (key, want) in [(13, &want[0]), (12, &want[1]), (11, &want[2])] {
+        use apis::element_instance::GetElementInstanceResponse as Resp;
+        let path = models::GetElementInstancePathParams {
+            element_instance_key: key.to_string(),
+        };
+        let Resp::Status200_TheElementInstanceIsSuccessfullyReturned(found) =
+            server.get_element_instance_impl(&path).await.unwrap()
+        else {
+            panic!("element instance {key} is found");
+        };
+        let body = serde_json::to_value(found).unwrap();
+        let violations =
+            crate::response_contract::validate_operation("getElementInstance", 200, &body);
+        assert!(violations.is_empty(), "{violations:?}");
+        assert_eq!(&summary(&body), want);
+    }
 }

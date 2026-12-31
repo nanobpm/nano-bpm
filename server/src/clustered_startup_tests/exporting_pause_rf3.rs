@@ -6,7 +6,7 @@
 //!   leads; so leadership moves AWAY from the owner mid-pause, and the
 //!   owner's exporter must keep holding what the new leader commits;
 //! - nothing committed during the pause projects;
-//! - the compaction watermark (`exported_watermarks`, what `compact_multi`
+//! - the compaction watermark (`sync_compaction_watermarks`, what `compact_multi`
 //!   gates segment deletion on) never moves past the hold while paused, so
 //!   compaction cannot outrun it;
 //! - after resume every held instance projects, the hold is lifted, and
@@ -65,7 +65,7 @@ async fn create_on(nodes: &[&ServerImpl], p: u64) -> Key {
 
 /// `node`'s compaction watermark for partition `p`.
 fn watermark(node: &ServerImpl, p: u64) -> u64 {
-    node.store.exported_watermarks(3)[p as usize]
+    node.store.sync_compaction_watermarks(3).expect("sync")[p as usize]
 }
 
 /// `node`'s partition-`p` shard.

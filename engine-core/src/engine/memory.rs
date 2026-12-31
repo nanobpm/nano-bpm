@@ -1,5 +1,7 @@
 //! `impl Engine` methods: memory concern (extracted from the monolithic engine module).
 
+use std::ops::Bound;
+
 use super::*;
 use crate::shared_map::SharedMap;
 
@@ -138,6 +140,13 @@ impl Engine {
         snapshot.state.deferred_job_deadlines =
             deferred.iter().map(|&(until, key)| (key, until)).collect();
         snapshot.state.deferred_jobs = deferred.into_iter().collect();
+        // The records of a snapshot belong to the entries it covers (#4957).
+        if let Some((index, raft_state)) = &snapshot.raft_applied {
+            snapshot
+                .state
+                .ended_elements
+                .applied(crate::state::RaftEntryId::new(*index, raft_state));
+        }
         // The parent -> children index (#1827) is serde-skipped too.
         snapshot.state.rebuild_children_index();
         // And the retained-release parent index (#2118).
@@ -180,6 +189,8 @@ impl Engine {
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
             track_dirty_vars: false,
+            track_ended_vars: false,
+            ended_vars: Vec::new(),
             retire_cursor: 0,
             dirty_vars: std::collections::BTreeSet::new(),
             forgotten_vars: std::collections::BTreeSet::new(),
@@ -221,12 +232,23 @@ impl Engine {
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
+            scope_teardown_stage_cleanup: true,
+            adhoc_completion_waits: true,
+            adhoc_terminated_tool_release: true,
+            event_subprocess_enclosing_compensation: true,
+            listener_job_error_rejection: true,
+            adhoc_cancelled_end_listeners: true,
+            element_lifecycle_instants: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            adhoc_container_outputs: true,
+            adhoc_container_outputs_envelope: false,
+            capability_activation_envelope: Vec::new(),
             legacy_config_distribution: false,
             usage_assigned_at: true,
+            camunda_job_priority: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             subscription_process_id_envelope: false,
@@ -236,6 +258,9 @@ impl Engine {
             buffer_candidates: std::collections::BTreeMap::new(),
             sweep_from: 0,
             drain_watch: Default::default(),
+            scope_plans: Default::default(),
+            #[cfg(test)]
+            scope_plans_disabled: false,
             raft_applied: snapshot.raft_applied,
         }
     }
@@ -259,6 +284,18 @@ impl Engine {
     /// Whether dirty-variable tracking is on.
     pub fn tracks_dirty_vars(&self) -> bool {
         self.track_dirty_vars
+    }
+
+    /// Enables/disables recording of instance ends with their final root
+    /// variables (#4716). Turning it off drops what was recorded.
+    pub fn set_track_ended_vars(&mut self, on: bool) {
+        self.track_ended_vars = on;
+        self.ended_vars.clear();
+    }
+
+    /// Drains the instance ends recorded since the last call, in order.
+    pub fn take_ended_vars(&mut self) -> Vec<super::EndedInstance> {
+        std::mem::take(&mut self.ended_vars)
     }
 
     /// Marks every live instance's variables dirty, so the next
@@ -294,6 +331,14 @@ impl Engine {
             .into_iter()
             .collect();
         (upserts, forgets)
+    }
+
+    /// Marks a drained delta dirty again after the host failed to store it, so
+    /// the next [`drain_dirty_vars`](Engine::drain_dirty_vars) returns it with the
+    /// then-current maps.
+    pub fn requeue_dirty_vars(&mut self, upserts: impl IntoIterator<Item = Key>, forgets: &[Key]) {
+        self.dirty_vars.extend(upserts);
+        self.forgotten_vars.extend(forgets);
     }
 
     /// A control-only clone of this engine's state for a lean snapshot: identical
@@ -355,6 +400,7 @@ impl Engine {
     where
         I: IntoIterator<Item = Event>,
     {
+        self.forget_scope_plans();
         for event in events {
             // A Raft applied-entry record (#1405) only reseeds `raft_applied`;
             // it carries no keys and mutates no state.
@@ -362,9 +408,12 @@ impl Engine {
                 index,
                 raft_state,
                 start_dispatch_rr,
+                ..
             } = event
             {
+                let entry = crate::state::RaftEntryId::new(index, &raft_state);
                 self.raft_applied = Some((index, raft_state));
+                self.state.ended_elements.applied(entry);
                 self.start_dispatch_rr = start_dispatch_rr;
                 continue;
             }
@@ -462,7 +511,7 @@ impl Engine {
     /// fail-stops the follower (#1908). So the digest is a pure garbage
     /// collector of state no command can address any more — it never changes
     /// what a later log entry does. An instance still live here is reaped by
-    /// the apply-time terminal eviction once its terminating entry applies.
+    /// a later retirement mark once its terminating entry applied (#4517).
     pub fn retire_instances(&mut self, keys: &[Key]) -> Vec<Key> {
         self.retire_instances_with(keys, &|_| false)
     }
@@ -482,6 +531,85 @@ impl Engine {
         self.remove_instance_set(&terminal, parent_is_cold)
             .into_iter()
             .collect()
+    }
+
+    /// Bounded, leaf-first [`Engine::retire_instances_with`] (#4517): removes at
+    /// most `max_remove` terminal instances from the trees rooted at `keys`,
+    /// only ones with no resident child, so a wide ended call-activity tree
+    /// drains across calls (like [`Engine::retire_below_with`]) instead of
+    /// being purged whole for one selected parent. Returns the removed keys and
+    /// the terminal `keys` still resident, which a later call retires once
+    /// their descendants are gone.
+    pub fn retire_instances_leaf_first_with(
+        &mut self,
+        keys: &[Key],
+        max_remove: usize,
+        parent_is_cold: &dyn Fn(Key) -> bool,
+    ) -> (Vec<Key>, Vec<Key>) {
+        // The floor admits one full root-to-leaf descent of the deepest call
+        // chain the engine creates, so even `max_remove == 1` always reaches a
+        // leaf and makes progress instead of restarting at the same root.
+        let visit_budget = max_remove
+            .saturating_mul(RETIRE_BELOW_SCAN_FACTOR)
+            .max(RETIRE_BELOW_MIN_SCAN)
+            .max(super::call_activity::MAX_CALL_ACTIVITY_DEPTH.saturating_add(2));
+        let mut victims: BTreeSet<Key> = BTreeSet::new();
+        let mut visited = 0usize;
+        // Lazy depth-first frames: (instance, last child visited). Children are
+        // read one at a time through a range cursor, so a wide tree costs one
+        // visit per child actually examined, never a copy of its child set.
+        let mut stack: Vec<(Key, Option<Key>)> = Vec::new();
+        'roots: for &root in keys {
+            if victims.len() >= max_remove || visited >= visit_budget {
+                break;
+            }
+            if !self.is_terminal_instance(root, parent_is_cold) {
+                continue;
+            }
+            stack.clear();
+            stack.push((root, None));
+            visited = visited.saturating_add(1);
+            while let Some(&(k, cursor)) = stack.last() {
+                if victims.len() >= max_remove || visited >= visit_budget {
+                    break 'roots;
+                }
+                let children = self.state.children_by_parent.get(&k);
+                let next = children.and_then(|c| match cursor {
+                    None => c.iter().next().copied(),
+                    Some(last) => c
+                        .range((Bound::Excluded(last), Bound::Unbounded))
+                        .next()
+                        .copied(),
+                });
+                match next {
+                    Some(child) => {
+                        if let Some(top) = stack.last_mut() {
+                            top.1 = Some(child);
+                        }
+                        visited = visited.saturating_add(1);
+                        if self.is_terminal_instance(child, parent_is_cold) {
+                            stack.push((child, None));
+                        }
+                    }
+                    None => {
+                        stack.pop();
+                        if cursor.is_none() {
+                            victims.insert(k);
+                        }
+                    }
+                }
+            }
+        }
+        let removed: Vec<Key> = self
+            .remove_instance_set(&victims, parent_is_cold)
+            .into_iter()
+            .collect();
+        let deferred = keys
+            .iter()
+            .copied()
+            .filter(|&k| self.is_terminal_instance(k, parent_is_cold))
+            .collect();
+        (removed, deferred)
     }
 
     /// Whether `key` is a resident instance that is terminal (completed or
@@ -510,6 +638,19 @@ impl Engine {
             ProcessInstanceState::Completed | ProcessInstanceState::Terminated
         ) && !self.child_awaits_release(key)
             && !cold_parent
+    }
+
+    /// Every resident instance an out-of-band reap may remove (see
+    /// [`Engine::retire_instances_with`]).
+    pub fn reapable_instances_with<'a>(
+        &'a self,
+        parent_is_cold: &'a dyn Fn(Key) -> bool,
+    ) -> impl Iterator<Item = Key> + 'a {
+        self.state
+            .instances
+            .keys()
+            .copied()
+            .filter(move |&k| self.is_terminal_instance(k, parent_is_cold))
     }
 
     /// The retirement low-water mark this partition's **owner** broadcasts to its
@@ -668,6 +809,7 @@ impl Engine {
         }
         for key in &closed {
             self.forget_stranded(*key);
+            self.forget_scope_plans_on(*key);
         }
         self.state.purge_instance_tree(&closed);
         for key in &closed {
@@ -690,13 +832,7 @@ impl Engine {
     /// cold (legacy-spilled) instance is retained, because the post-adoption
     /// sweep runs BEFORE the recovery scan can rehydrate that parent (#2145).
     pub fn evict_completed_with(&mut self, parent_is_cold: &dyn Fn(Key) -> bool) -> usize {
-        let done: BTreeSet<Key> = self
-            .state
-            .instances
-            .keys()
-            .copied()
-            .filter(|k| self.is_terminal_instance(*k, parent_is_cold))
-            .collect();
+        let done: BTreeSet<Key> = self.reapable_instances_with(parent_is_cold).collect();
         let done = self.remove_instance_set(&done, parent_is_cold);
         if !done.is_empty() {
             self.shrink();
@@ -1384,6 +1520,7 @@ impl Engine {
 
     fn lift_instance(&mut self, key: Key) -> Option<state::InstanceSnapshot> {
         self.spill_index.forget(key);
+        self.forget_scope_plans_on(key);
         let mut jobs = Vec::new();
         if let Some(job_keys) = self.state.jobs_by_instance.remove(&key) {
             for job_key in job_keys {
@@ -1467,7 +1604,10 @@ impl Engine {
         // index so the next evaluation rebuilds it from the full state.
         self.conditional_index = None;
         let key = snapshot.instance.key;
+        // Before too: the snapshot may overwrite a resident instance.
+        self.forget_scope_plans_on(key);
         state::restore_instance_snapshot(&mut self.state, snapshot);
+        self.forget_scope_plans_on(key);
         // #3237: rehydration records tokens without an event; bound them.
         self.spill_index.bound_pending(self.state.instances.len());
         self.stranded_watch.touch(key, &self.state.instances);
@@ -1715,7 +1855,41 @@ impl Engine {
 /// silently drop. Writing v16 makes such a build refuse the snapshot as
 /// `FormatMismatch` and fall back to replay, which rejects the journaled
 /// [`crate::Event::SignalOutputStaged`] as `UnknownVariant` (fail closed).
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 16;
+/// A partition that also recorded the ad-hoc container outputs latch writes
+/// version `17`: see [`PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `17` is written once the partition recorded the one-way
+/// `adhoc-container-outputs-v1` activation latch
+/// (`State::adhoc_container_outputs_latched`, #4222), whatever other latch is
+/// set. A pre-#4222 build would silently drop the latch and complete a later
+/// ad-hoc sub-process without its output mappings. Writing v17 makes such a
+/// build refuse the snapshot as `FormatMismatch` and fall back to replay,
+/// which rejects the journaled
+/// [`crate::Event::AdhocContainerOutputsActivated`] as `UnknownVariant`
+/// (fail closed). A partition that also activated a capability through the
+/// generic latch writes version `18`: see
+/// [`PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `18` is written once the partition activated any capability
+/// through the generic one-way latch (`State::activated_capabilities`,
+/// #4237), whatever other latch is set. A pre-#4237 build would silently
+/// drop the set and switch the activated features back off while a member is
+/// down. Writing v18 makes such a build refuse the snapshot as
+/// `FormatMismatch` and fall back to replay, which rejects the journaled
+/// [`crate::Event::CapabilitiesActivated`] as `UnknownVariant` (fail closed).
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 18;
+
+/// The snapshot format version written once the ad-hoc container outputs
+/// latch was recorded (#4222), whatever older latch is set, but no
+/// capability was activated through the generic latch (#4237): the newest
+/// format a pre-#4237 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION: u32 = 17;
+
+/// The snapshot format version written once a signal recipient output was
+/// staged (#3611, #4052), whatever older latch is set, but the ad-hoc
+/// container outputs latch was never recorded (#4222): the newest format a
+/// pre-#4222 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION: u32 = 16;
 
 /// The snapshot format version written once a scope teardown was staged
 /// (#3698), whatever older latch is set, but no signal recipient output was
@@ -1801,8 +1975,12 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a signal recipient
-/// output was ever staged (#3611, #4052), else
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once any capability is
+/// activated through the generic latch (#4237), else
+/// [`PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION`] once the ad-hoc
+/// container outputs latch is recorded (#4222), else
+/// [`PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION`] once a signal
+/// recipient output was ever staged (#3611, #4052), else
 /// [`PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION`] once a scope teardown
 /// was ever staged (#3698), else
 /// [`PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION`] once a revisioned
@@ -1842,9 +2020,15 @@ pub const fn snapshot_format_version(
     config_distribution_latched: bool,
     scope_teardown_staged: bool,
     signal_output_staging_latched: bool,
+    adhoc_container_outputs_latched: bool,
+    capabilities_activated: bool,
 ) -> u32 {
-    if signal_output_staging_latched {
+    if capabilities_activated {
         SNAPSHOT_FORMAT_VERSION
+    } else if adhoc_container_outputs_latched {
+        PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION
+    } else if signal_output_staging_latched {
+        PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION
     } else if scope_teardown_staged {
         PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION
     } else if config_distribution_latched {
@@ -1887,6 +2071,8 @@ impl State {
             self.config_distribution_required(),
             self.scope_teardown_staged,
             self.signal_output_staging_required(),
+            self.adhoc_container_outputs_latched,
+            !self.activated_capabilities.is_empty(),
         )
     }
 
@@ -2189,6 +2375,7 @@ mod decompose_scaling {
                 gateway_subscriptions: BTreeMap::new(),
                 gateway_triggers: BTreeMap::new(),
                 latched_activations: Default::default(),
+                element_started_at: Default::default(),
                 incidents: Vec::new(),
                 variables_spilled: false,
                 multi_instances: BTreeMap::new(),
