@@ -188,7 +188,6 @@ impl LayoutStore {
             let reason = match layout.start_decision() {
                 StartDecision::Run => None,
                 StartDecision::RefuseGeneration => Some("it was made by a forced recovery"),
-                StartDecision::RefuseChangedLayout => Some("it was changed"),
                 StartDecision::RefuseExclusion => Some("it excludes a member"),
             };
             if let Some(reason) = reason {
@@ -459,44 +458,53 @@ impl RaftStateMachine<LayoutConfig> for LayoutStore {
     }
 
     #[allow(clippy::result_large_err, reason = "openraft's own error type")]
-    async fn apply<I>(&mut self, entries: I) -> StoreResult<Vec<()>>
+    async fn apply<I>(&mut self, entries: I) -> StoreResult<Vec<Option<String>>>
     where
         I: IntoIterator<Item = Entry<LayoutConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        // Every member computes the same layout. One that is impossible stops the
-        // group on this member before anything is applied.
-        let entries = entries
-            .into_iter()
-            .map(|entry| {
-                let layout = match &entry.payload {
-                    EntryPayload::Normal(LayoutEntry::Genesis(genesis)) => {
-                        Some(genesis.layout().ok_or_else(|| {
-                            StorageError::from_io_error(
-                                ErrorSubject::Apply(entry.log_id),
-                                ErrorVerb::Write,
-                                std::io::Error::other("the entry describes no cluster layout"),
-                            )
-                        })?)
-                    }
-                    EntryPayload::Blank | EntryPayload::Membership(_) => None,
-                };
-                Ok((entry, layout))
-            })
-            .collect::<StoreResult<Vec<_>>>()?;
-        let results = vec![(); entries.len()];
+        // Every member computes the same layout. A first one that is impossible
+        // stops the group on this member before anything is applied.
+        let entries: Vec<_> = entries.into_iter().collect();
+        let mut layout = self.layout();
+        let mut results = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let EntryPayload::Normal(change) = &entry.payload else {
+                results.push(None);
+                continue;
+            };
+            let next = match (&layout, change) {
+                (None, LayoutEntry::Genesis(genesis)) => genesis
+                    .layout()
+                    .ok_or_else(|| {
+                        StorageError::from_io_error(
+                            ErrorSubject::Apply(entry.log_id),
+                            ErrorVerb::Write,
+                            std::io::Error::other("the entry describes no cluster layout"),
+                        )
+                    })
+                    .map(Ok)?,
+                (None, _) => Err("the cluster has no layout yet".into()),
+                // Also a second genesis: a new leader may commit it again when it
+                // cannot know that the last one did.
+                (Some(layout), change) => layout.after(change),
+            };
+            match next {
+                Ok(next) => {
+                    layout = Some(next);
+                    results.push(None);
+                }
+                Err(refusal) => results.push(Some(refusal)),
+            }
+        }
         self.write(ErrorSubject::StateMachine, move |doc| {
-            for (entry, layout) in entries {
+            for entry in entries {
                 doc.applied = Some(entry.log_id);
                 if let EntryPayload::Membership(m) = entry.payload {
                     doc.membership = StoredMembership::new(Some(entry.log_id), m);
                 }
-                // Only the first one counts: a new leader may commit it again
-                // when it cannot know that the last one did.
-                if doc.layout.is_none() {
-                    doc.layout = layout;
-                }
             }
+            doc.layout = layout;
             true
         })
         .await?;

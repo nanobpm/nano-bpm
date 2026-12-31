@@ -62,6 +62,7 @@ use nano_server_runtime::cluster_layout::{
     Layout, LayoutMember, LayoutStance, MAX_LAYOUT_VOTERS, MemberRole, MemberState,
     PartitionPlacement, StartDecision, first_layout_voters, genesis_placement, is_majority,
 };
+use nano_server_runtime::layout_change::GrowStep;
 use openraft::error::{InstallSnapshotError, PayloadTooLarge, RPCError, RaftError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
@@ -80,17 +81,20 @@ use crate::raft_net::{
     append_entries_split_hint, snapshot_chunk_bytes_for_cap,
 };
 
+mod change;
 mod store;
 
+pub use change::{Copies, LayoutChange, StartedStep};
 pub use store::{
     DEBUG_LAYOUT_PARKED_LINE, DEBUG_PARK_LAYOUT_ENV, LAYOUT_FILE, LAYOUT_MILESTONES, LayoutStore,
 };
 
 openraft::declare_raft_types!(
-    /// The Raft type configuration of the layout group.
+    /// The Raft type configuration of the layout group. The answer to an entry is
+    /// why it changed nothing, if so.
     pub LayoutConfig:
         D = LayoutEntry,
-        R = (),
+        R = Option<String>,
         SnapshotData = Cursor<Vec<u8>>,
 );
 
@@ -113,6 +117,27 @@ const MAX_MESSAGE_BYTES: usize = MIN_CLUSTER_WS_MESSAGE_BYTES - 1024;
 pub enum LayoutEntry {
     /// Version 1.
     Genesis(Genesis),
+    /// Adds the members and stores the change that makes them voters, at once.
+    #[serde(rename_all = "camelCase")]
+    StartGrow {
+        base_version: u64,
+        members: Vec<GenesisMember>,
+    },
+    /// Committed before a step sends anything.
+    StepStarted {
+        change: u64,
+        started: StartedStep,
+    },
+    /// The result of the step is committed or durable where it happened (C4).
+    StepFinished {
+        change: u64,
+        step: GrowStep,
+        /// The copies of the step's partition now, if it changes them.
+        copies: Option<Copies>,
+    },
+    Cancel {
+        change: u64,
+    },
 }
 
 /// All that version 1 is computed from. Its size does not depend on the number of
@@ -167,6 +192,7 @@ impl Genesis {
                 .collect(),
             partitions: layout.partitions,
             layout_voters: self.layout_voters.clone(),
+            change: None,
         })
     }
 
@@ -261,7 +287,7 @@ pub struct ClusterMember {
     pub directory_id: String,
 }
 
-/// The stored layout (ADR 0076 section 1), as far as version 1 needs it.
+/// The stored layout (ADR 0076 section 1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusterLayout {
@@ -274,9 +300,12 @@ pub struct ClusterLayout {
     pub members: Vec<ClusterMember>,
     /// Indexed by partition id.
     pub partitions: Vec<PartitionPlacement>,
-    /// The first voters of the layout group. Its Raft membership says who votes
-    /// now.
+    /// The voters of the layout group after the last finished step. Its Raft
+    /// membership says who votes now.
     pub layout_voters: Vec<u32>,
+    /// The change in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<LayoutChange>,
 }
 
 impl ClusterLayout {

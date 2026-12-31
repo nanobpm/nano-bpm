@@ -531,10 +531,9 @@ mod tests {
         }
     }
 
-    /// The version-1 refusal of #4712: this release cannot run on a layout a
-    /// later one changed.
+    /// #4337: this release runs on every version, but not on a forced recovery.
     #[tokio::test]
-    async fn a_changed_layout_refuses_the_start() {
+    async fn a_changed_layout_starts_and_a_later_generation_does_not() {
         let dir = with_layout().await;
         let path = dir.path().join(LAYOUT_FILE);
         let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -543,7 +542,7 @@ mod tests {
         let layout = serde_json::to_value(layout.unwrap()).unwrap();
         for (field, value, reason) in [
             ("version", json!(1), None),
-            ("version", json!(2), Some("it was changed")),
+            ("version", json!(2), None),
             ("generation", json!(2), Some("forced recovery")),
         ] {
             doc["layout"] = layout.clone();
