@@ -44,6 +44,11 @@
 #                                                     # (empty: it has no standby source side yet)
 #   scripts/upgrade-harness.sh standby-run OUTDIR     # build it + upgrade through a standby
 #                                                     # (server/tests/standby_go_live/move_node.rs, #4335)
+#   scripts/upgrade-harness.sh history-split-ref      # newest v* tag whose history files lack the rowid mark
+#   scripts/upgrade-harness.sh history-split-run OUTDIR [REF]
+#                                                     # its history files under HEAD and back
+#                                                     # (server/tests/history_split/cross_release.rs, #5141);
+#                                                     # a release tag runs its published binary, as above
 #
 # REF is a release tag or a commit. With NANO_UPGRADE_ALLOW_UNRELEASED=1,
 # `old-ref` falls back to the newest base-branch commit in HEAD lacking
@@ -644,21 +649,40 @@ cmd_go_live_ref() {
   echo "$added"
 }
 
-# The ignored tests of standby_go_live_e2e whose function name starts with $1,
+# The ignored tests of the test target $1 whose function name starts with $2,
 # whatever module holds them. None is an error: cargo passes a filter that
 # matches nothing.
-go_live_tests() {
+ignored_tests() {
   local listed
-  listed=$(cargo test --test standby_go_live_e2e -- --ignored --list "$1") || return 1
-  if ! sed -n 's/: test$//p' <<<"$listed" | grep -E "^(.*::)?$1[^:]*\$"; then
-    echo "::error::standby_go_live_e2e has no $1 tests" >&2
+  listed=$(cargo test --test "$1" -- --ignored --list "$2") || return 1
+  if ! sed -n 's/: test$//p' <<<"$listed" | grep -E "^(.*::)?$2[^:]*\$"; then
+    echo "::error::$1 has no $2 tests" >&2
     return 1
   fi
 }
 
-# A release tag runs the binary that release published (#5033), any other REF a
-# build of its source. The handover crash points are in every build, switched on
-# by an environment variable, so both run every scenario.
+# Runs the ignored `cross_release_` tests of the test target $1 with REF $3 as
+# the older build, for which OUTDIR is $2. A release tag runs the binary that
+# release published (#5033), any other REF a build of its source.
+run_cross_release() {
+  local target="$1" out="$2" tag="$3" old listed kind
+  if is_release_tag "$tag"; then
+    kind="the published binary of $tag"
+    old=$(published_binary "$out" "$tag")
+  else
+    kind="a source build of $tag"
+    old=$(build_ref "$out" "$tag")
+  fi
+  cd "$ROOT/server"
+  listed=$(ignored_tests "$target" cross_release_)
+  echo "these scenarios all run with $kind as the older source:" >&2
+  sed 's/^/  /' <<<"$listed" >&2
+  NANO_UPGRADE_OLD_BIN="$old" \
+    cargo test --test "$target" -- --ignored --test-threads=1 --nocapture cross_release_
+}
+
+# The handover crash points are in every build, switched on by an environment
+# variable, so a published binary and a source build both run every scenario.
 cmd_go_live_run() {
   local out="$1" tag="${2:-}" has
   [ -n "$tag" ] || tag=$(cmd_go_live_ref)
@@ -669,20 +693,7 @@ cmd_go_live_run() {
     exit 1
   fi
   echo "older source for the cross-release go-live: $tag" >&2
-  local old listed kind
-  if is_release_tag "$tag"; then
-    kind="the published binary of $tag"
-    old=$(published_binary "$out" "$tag")
-  else
-    kind="a source build of $tag"
-    old=$(build_ref "$out" "$tag")
-  fi
-  cd "$ROOT/server"
-  listed=$(go_live_tests cross_release_)
-  echo "these scenarios all run with $kind as the older source:" >&2
-  sed 's/^/  /' <<<"$listed" >&2
-  NANO_UPGRADE_OLD_BIN="$old" \
-    cargo test --test standby_go_live_e2e -- --ignored --test-threads=1 --nocapture cross_release_
+  run_cross_release standby_go_live_e2e "$out" "$tag"
 }
 
 # The source of an upgrade through a standby (#4335): the newest v* release tag
@@ -721,12 +732,30 @@ cmd_standby_run() {
   echo "source release for the upgrade through a standby: $tag" >&2
   old=$(build_ref "$out" "$tag")
   cd "$ROOT/server"
-  test=$(go_live_tests a_loaded_node_upgrades_through_a_standby)
+  test=$(ignored_tests standby_go_live_e2e a_loaded_node_upgrades_through_a_standby)
   NANOBPMN_PREVIOUS_RELEASE_BIN="$old" \
     cargo test --test standby_go_live_e2e "$test" -- --exact --ignored --nocapture
 }
 
+# The previous release for the split history files (#5141): the newest v*
+# release tag in HEAD's history whose history files do not say that their
+# message correlations kept their rowids. A single node is restarted on another
+# binary, so the upgrade-boundary ledger does not apply.
+HISTORY_SPLIT_SRC=read-model/src/store/history/sqlite.rs
+HISTORY_SPLIT_MARK='const SEGMENT_WITH_ROWIDS'
+cmd_history_split_ref() { newest_release_without "$HISTORY_SPLIT_SRC" "$HISTORY_SPLIT_MARK"; }
+
+cmd_history_split_run() {
+  local out="$1" tag="${2:-}"
+  [ -n "$tag" ] || tag=$(cmd_history_split_ref)
+  tag="${tag#refs/tags/}"
+  echo "previous release for the split history files: $tag" >&2
+  run_cross_release history_split_e2e "$out" "$tag"
+}
+
 case "${1:-}" in
+  history-split-ref) cmd_history_split_ref ;;
+  history-split-run) shift; cmd_history_split_run "$@" ;;
   go-live-ref) cmd_go_live_ref ;;
   go-live-run) shift; cmd_go_live_run "$@" ;;
   standby-ref) cmd_standby_ref ;;
@@ -740,5 +769,5 @@ case "${1:-}" in
   old-ref) shift; cmd_old_ref "${1:-$FEATURE}" ;;
   build-old) shift; cmd_build_old "$@" ;;
   run) shift; cmd_run "$@" ;;
-  *) sed -n '2,62p' "$0"; exit 2 ;;
+  *) sed -n '2,67p' "$0"; exit 2 ;;
 esac
