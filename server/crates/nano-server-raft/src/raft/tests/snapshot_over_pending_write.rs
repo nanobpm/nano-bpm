@@ -6,11 +6,14 @@
 //!
 //! #4969: every write the snapshot does not cover keeps its waiter, and is
 //! answered by its own commit or truncation.
+//!
+//! #4989: a write the snapshot covers is answered the same way when the install
+//! then fails, which ends the Raft core.
 
 use std::time::Duration;
 
 use openraft::CommittedLeaderId;
-use openraft::error::ClientWriteError;
+use openraft::error::{ClientWriteError, Fatal, RaftError};
 use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest};
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
@@ -155,9 +158,20 @@ impl DeposedLeader {
 
     /// Receives a snapshot up to `upto`, without installing it.
     async fn receive_snapshot(&self, upto: LogId<NodeId>) -> Snapshot<RaftConfig> {
+        self.receive_edited_snapshot(upto, |_| {}).await
+    }
+
+    /// Like [`receive_snapshot`](Self::receive_snapshot), with the body changed
+    /// by `edit` on its way.
+    async fn receive_edited_snapshot(
+        &self,
+        upto: LogId<NodeId>,
+        edit: impl FnOnce(&mut Vec<u8>),
+    ) -> Snapshot<RaftConfig> {
         let donor_dir = unique_log_dir("4969-donor");
         let donor = build_snapshot(&donor_dir, upto).await;
-        let body = std::fs::read(donor.path()).expect("snapshot body");
+        let mut body = std::fs::read(donor.path()).expect("snapshot body");
+        edit(&mut body);
         let meta = donor.meta().clone();
         let _ = std::fs::remove_dir_all(&donor_dir);
         let receiving = self.part.raft.begin_receiving_snapshot().await;
@@ -374,5 +388,59 @@ async fn a_snapshot_matching_the_log_leaves_the_writes_above_it_pending() {
     };
     leader.append(kept, vec![conflicting], kept).await;
     assert_eq!(answer(truncated).await, Answer::NotApplied);
+    leader.stop().await;
+}
+
+/// The snapshot is accepted, but its body is cut short and the state machine
+/// cannot install it. The covered writes were answered at the acceptance, and
+/// "unknown" stays correct: another member may have applied them. "Not applied"
+/// would be wrong although the snapshot also truncates the second one. The core
+/// then stops with the storage error, and refuses later proposals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_install_answers_covered_writes_as_unknown_and_stops_the_core() {
+    let leader = boot("4989-failed-install").await;
+    let first = leader.write(1).await;
+    let second = leader.write(2).await;
+
+    let upto = new_log_id(leader.last + 2);
+    let snapshot = leader
+        .receive_edited_snapshot(upto, |body| body.truncate(body.len() / 2))
+        .await;
+    let install = leader.part.raft.install_full_snapshot(new_vote(), snapshot);
+    let installed = tokio::time::timeout(ANSWER_BOUND, install)
+        .await
+        .expect("the install is answered");
+    assert!(
+        matches!(installed, Err(Fatal::StorageError(_))),
+        "{installed:?}"
+    );
+
+    // An answer lost with the core would fail in the client task.
+    assert_eq!(answer(first).await, Answer::Unknown);
+    assert_eq!(answer(second).await, Answer::Unknown);
+
+    let running = leader.part.raft.metrics().borrow().running_state.clone();
+    assert!(
+        matches!(running, Err(Fatal::StorageError(_))),
+        "{running:?}"
+    );
+
+    let item = ReplicatedCommand::new(deploy_command(), 3_000);
+    let write = leader
+        .part
+        .raft
+        .client_write(ReplicatedBatch::new(vec![item]));
+    let refused = tokio::time::timeout(ANSWER_BOUND, write)
+        .await
+        .expect("a later write is answered");
+    assert!(
+        matches!(refused, Err(RaftError::Fatal(Fatal::StorageError(_)))),
+        "{refused:?}"
+    );
+    let next = leader.part.propose(deploy_command(), 3_000);
+    let next = tokio::time::timeout(ANSWER_BOUND, next)
+        .await
+        .expect("a later proposal is answered");
+    assert!(next.is_err(), "the core is stopped");
     leader.stop().await;
 }
