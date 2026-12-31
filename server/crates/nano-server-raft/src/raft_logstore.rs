@@ -1162,12 +1162,12 @@ impl RaftLogStore {
         I: IntoIterator<Item = Entry>,
     {
         #[cfg(test)]
-        {
-            append_thread_probe::note_append_on_this_thread();
-            append_gate::wait(&self.gate_dir);
-        }
+        append_thread_probe::note_append_on_this_thread();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.active()?;
+        // Under the lock, where a slow disk stalls a real append.
+        #[cfg(test)]
+        append_gate::wait(&self.gate_dir);
         let mut added = 0i64;
         let mut new_bytes = 0usize;
         let mut new_ram = 0usize;
