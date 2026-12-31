@@ -41,7 +41,8 @@ const OWNED_POLL: Duration = Duration::from_millis(5);
 #[cfg(test)]
 tokio::task_local! {
     /// Runs in [`ServerImpl::voter_read_is_current`] after the wait, with the
-    /// partition that waited: the proofs of a read run side by side.
+    /// partition being proven. The proofs of one read run concurrently, so a
+    /// hook that changes another partition races that partition's fence.
     pub(crate) static VOTER_READ_BEFORE_RECHECK: Arc<dyn Fn(&ServerImpl, u64) + Send + Sync>;
 }
 
