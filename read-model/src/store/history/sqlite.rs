@@ -282,7 +282,10 @@ impl SqliteHistory {
         }
         let check = || -> rusqlite::Result<(Connection, i64, i64)> {
             let conn = open_existing(&path)?;
-            let found = get(&conn, "split_meta", "segment")?;
+            let found = match get(&conn, "split_meta", SEGMENT)? {
+                0 => get(&conn, "split_meta", SEGMENT_WITH_ROWIDS)?,
+                id => id,
+            };
             let owner = get(&conn, "split_meta", "store_id")?;
             Ok((conn, found, owner))
         };
@@ -339,7 +342,10 @@ impl SqliteHistory {
             .iter()
             .any(|u| u.rows.iter().any(|t| t.table == codec::CORRELATIONS))
         {
-            put(&tx, "split_meta", CORRELATION_ROWIDS, 1)?;
+            tx.execute(
+                "UPDATE split_meta SET k = ?2 WHERE k = ?1",
+                [SEGMENT, SEGMENT_WITH_ROWIDS],
+            )?;
         }
         for u in &batch.units {
             let (kind, key, sub) = u.id.parts();
@@ -388,15 +394,20 @@ impl SqliteHistory {
     }
 }
 
-/// In `split_meta`: the correlations of this segment kept the rowids they had in
-/// the hot store. Written with the first of them.
-const CORRELATION_ROWIDS: &str = "correlation_rowids";
+/// In `split_meta`: which segment the file is. No segment is 0.
+const SEGMENT: &str = "segment";
+
+/// Takes the place of [`SEGMENT`] with the first correlation, and says that all
+/// correlations of the file kept the rowids they had in the hot store. A build
+/// that would not keep them (v0.31.0) looks only for the other name, so it
+/// cannot open the file and add some of its own.
+const SEGMENT_WITH_ROWIDS: &str = "segment_with_rowids";
 
 /// Refuses a segment whose correlations lost their rowids: an earlier build let
 /// each file count its own. Searches take two rows with one rowid for one, and
 /// nothing says in which order the rows were.
 fn check_correlation_rowids(conn: &Connection, id: u64) -> Result<(), HistoryError> {
-    if get(conn, "split_meta", CORRELATION_ROWIDS)? != 0 {
+    if get(conn, "split_meta", SEGMENT_WITH_ROWIDS)? != 0 {
         return Ok(());
     }
     let mut found: bool = conn.query_row(
@@ -532,7 +543,7 @@ impl HistoryStore for SqliteHistory {
         // is synced as a whole below, before it gets its name.
         conn.pragma_update(None, "synchronous", "OFF")?;
         create_segment_schema(&conn)?;
-        put(&conn, "split_meta", "segment", id as i64)?;
+        put(&conn, "split_meta", SEGMENT, id as i64)?;
         put(&conn, "split_meta", "store_id", store_id)?;
         put(&conn, "split_meta", "opened_ms", now_ms)?;
         drop(conn);

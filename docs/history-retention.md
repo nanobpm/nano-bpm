@@ -172,6 +172,10 @@ https://github.com/nanobpm/nano-bpm/issues/4678.
   the build that wrote them, or take a backup and remove the read model, its
   history files and its ownership record together: the node then builds the read
   model from the journal again, without the history the journal no longer has.
+- The way back is closed too: once this build has moved a message correlation to
+  a history file, v0.31.0 refuses that file (`it is segment 0`) and does not
+  start. Go forward to this build again, or restore a backup from before the
+  upgrade.
 - Neither the source nor the standby of a go-live can have the split on. The two
   nodes could not compare their history, so the standby refuses to take over and
   the source keeps serving.

@@ -1,7 +1,9 @@
 //! Q1 to Q5 of ADR 0075: a search over the hot store and the history answers
 //! what one store would. The one store is `plain`, which projected the same log.
 
-use rusqlite::Connection;
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension};
 
 use super::*;
 use crate::query::conn::ReadPool;
@@ -767,7 +769,7 @@ fn as_written_before_rowids_moved(rig: &Rig) {
     for file in rig.files("segment") {
         let conn = Connection::open(file).unwrap();
         conn.execute_batch(
-            "DELETE FROM split_meta WHERE k = 'correlation_rowids';
+            "UPDATE split_meta SET k = 'segment' WHERE k = 'segment_with_rowids';
              CREATE TEMP TABLE old AS SELECT * FROM correlated_message_subscriptions ORDER BY rowid;
              DELETE FROM correlated_message_subscriptions;
              INSERT INTO correlated_message_subscriptions SELECT * FROM old ORDER BY rowid;",
@@ -830,6 +832,57 @@ fn files_whose_correlations_lost_their_rowids_are_refused() {
             assert_eq!(rig.files("segment"), files, "{lost}: nothing is deleted");
         }
     }
+}
+
+/// The check with which v0.31.0 opens each segment at startup and before each
+/// batch: it stops unless the file says under this key which segment it is.
+fn v0_31_opens(file: &Path) -> bool {
+    let conn = Connection::open(file).unwrap();
+    let id: Option<i64> = conn
+        .query_row("SELECT v FROM split_meta WHERE k = 'segment'", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .unwrap();
+    id.is_some_and(|id| file.to_string_lossy().ends_with(&format!(".{id}.sqlite")))
+}
+
+/// Q2: v0.31.0 would add correlations with rowids of its own to files whose
+/// correlations kept theirs, and nothing could tell afterwards. It cannot open
+/// those files. It can open files without correlations, and one it then adds
+/// is found on the way back.
+#[test]
+fn a_downgrade_cannot_mix_correlations_with_and_without_their_rowids() {
+    let mut with = only_correlations(SplitConfig::default(), 2);
+    with.store = None;
+    let files = with.files("segment");
+    assert_eq!(files.len(), 2);
+    for f in &files {
+        assert!(!v0_31_opens(f), "{} takes its rows", f.display());
+    }
+    with.open().unwrap();
+    agree(&with, "opened again by this build");
+
+    let mut without = Rig::with(SplitConfig {
+        batch_units: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut without, 1..=1);
+    without.drain();
+    without.store = None;
+    let file = without.files("segment").remove(0);
+    assert!(v0_31_opens(&file));
+    let conn = Connection::open(&file).unwrap();
+    conn.execute("ATTACH ?1 AS other", [files[0].to_string_lossy()])
+        .unwrap();
+    conn.execute_batch(
+        "INSERT INTO main.correlated_message_subscriptions \
+         SELECT * FROM other.correlated_message_subscriptions;",
+    )
+    .unwrap();
+    drop(conn);
+    let err = without.open().err().unwrap();
+    assert!(matches!(err, HistoryError::Blocked(_)), "{err}");
 }
 
 /// The same for a copy that a newer one replaced in its own file.
