@@ -265,6 +265,23 @@ pub struct Coverage {
 }
 
 impl Coverage {
+    /// Reports partition `p`'s archive as not served by this node, once. A
+    /// caller that needs a partition whose archive another node holds must
+    /// call it itself: a read sees only the partitions the archive lists.
+    pub fn mark_not_owned(&mut self, p: u64) {
+        let file = format!("manifest-p{p}.ndjson");
+        if self.unavailable.iter().any(|u| u.file == file) {
+            return;
+        }
+        self.unavailable.push(Unavailable {
+            file,
+            reason: format!(
+                "partition {p} is not owned by this node, so its archived history is not \
+                 served here"
+            ),
+        });
+    }
+
     /// True only when a point lookup that found nothing proves the record
     /// is not archived: coverage is [`Self::complete`] and starts at the
     /// beginning of history.
@@ -1045,13 +1062,7 @@ fn restrict_to_owned(
         })
         .collect();
     for p in foreign {
-        coverage.unavailable.push(Unavailable {
-            file: format!("manifest-p{p}.ndjson"),
-            reason: format!(
-                "partition {p} is not owned by this node: its deletion state is unknown \
-                 here, so its archived history is not served"
-            ),
-        });
+        coverage.mark_not_owned(p);
     }
     kept
 }
