@@ -120,8 +120,9 @@ Two other views are easy to misread:
 - A process-instance search counts only the partitions of the node you ask. In
   one drill the three nodes reported 33, 30 and 27 of 90 instances. Add them up.
   With fewer partitions than nodes, a node that is the preferred leader of none
-  reports 0, although it holds a full copy and can take over
-  ([#4603](https://github.com/nanobpm/nano-bpm/issues/4603)).
+  reports 0, although it holds a full copy and can take over.
+  With `NANOBPMN_READ_MODEL_REPLICAS=voters` every node counts all of them (see
+  [below](#keep-searches-working-when-a-node-is-lost)).
 - When a client reconnects to such a node to await an instance, the node asks the
   preferred leader first, and again at least every 2 s, because its own copy may
   have stopped following the partition. While the preferred leader does not
@@ -152,7 +153,9 @@ confirmed instances were kept, and the node caught up within 2 seconds. A longer
 outage or a busier cluster takes longer.
 
 While a node is down, **completed** instances of the partition it owns cannot be
-read (HTTP 503). They come back with the node. The returned node does not take
+read (HTTP 503), unless
+[every voter keeps the searchable data](#keep-searches-working-when-a-node-is-lost).
+They come back with the node. The returned node does not take
 its partition's leadership back, which is normal.
 
 ## Rolling upgrade
@@ -230,6 +233,82 @@ Downgrades are [not supported](upgrading.md#downgrades-are-not-supported). Stop
 all three nodes and restore the backup with the old release. One downgraded node
 may appear to work (0.30.1 to 0.30.0 started) or refuse to start (0.30.1 to
 0.29.0 did).
+
+## Keep searches working when a node is lost
+
+By default only a partition's owner keeps its searchable data: finished
+instances, element instances, variables and so on. While the owner is down, that
+data cannot be found. Set this on **every** node to keep it on every voter:
+
+```bash
+NANOBPMN_READ_MODEL_REPLICAS=voters
+```
+
+A node refuses to start with it unless the cluster uses quorum replication, every
+node holds every partition (`NANOBPMN_RF` equal to the number of nodes), history
+retention and `NANOBPMN_HISTORY_SPLIT` are off, history is in the local SQLite read model, and a data directory
+(`NANOBPMN_DATA_DIR`) is set. It costs CPU and
+disk on every node: see [the measurement](perf/voter-read-model-cost.md).
+
+**What changes.** Any node answers a `/v2` search, statistic or read by key for
+all partitions, from its own stores or through another node whose stores are
+complete. Before each read the node checks with the leaders that its stores
+have caught up. Every such read needs the stores of all partitions on one node:
+parent instances can be on any partition, and a definition is in every store. If no reachable node can
+answer completely, the read gets HTTP 503, never a shorter result. Audit log
+reads work as without the setting, because a refused command is recorded only
+on the node that refused it. Job statistics (`/v2/jobs/statistics/...`) also work
+as without the setting: each node counts only the completed and failed jobs and the
+errors it handled itself, in memory. The console and the MCP tools still read the owner
+only (https://github.com/nanobpm/nano-bpm/issues/4808).
+
+**Turn it on** one node at a time, as in a [rolling upgrade](#rolling-upgrade).
+The stores fill in the background, each from a node that is already switched and
+complete. Until its own are complete, a switched node answers searches through
+another one, or with 503. So during the change, send searches to nodes that are
+not switched yet, and expect 503 for a short time around the last restart.
+Until `nanobpm_read_model_voter_complete` is `1` for every partition on every
+node, also on a new cluster, some data may still be on its owner only: do not
+rely on losing a node before that.
+
+**A node that was away** longer than the Raft log is kept, or that got a snapshot,
+copies the missing stores from a complete node before it answers from them. The
+log says `voter read model filled from node N`.
+
+**A node whose own store was rebuilt** below the journal's compaction floor may
+miss finished history. So may one that caught up through a Raft snapshot, also
+when that was before you turned the setting on. One rebuilt from a journal of an
+earlier release has new dates, because that journal has none. Such a node
+answers nothing from that store and copies a complete one. If no node has a
+complete store, for example because this happened on an owner before you turned
+the setting on, reads stay at 503 and do not recover by themselves. This is so when
+`nanobpm_read_model_voter_complete` stays `0` for the same partition on **every**
+node; while a copy is only in progress, at least one node reports `1`. The owner
+keeps the rows it had, but what happened while it was behind is missing from
+them. To accept the loss, restart that owner once
+with `NANOBPMN_READ_MODEL_LOSSY_REBUILD=1`. Its store then counts as complete,
+and the other nodes copy it. A copy that already replaced it is kept.
+
+**While exporting is [paused](exporting-pause.md)** the stores of all nodes stop
+at the pause, and searches answer as of the pause. The exporting status
+shows `PAUSED` once every node has stopped. After a long pause a node may need a copy.
+
+**Watch these metrics**, one value per partition:
+
+| Metric | Meaning |
+|---|---|
+| `nanobpm_read_model_voter_current` | `1` when this node's store was recently proven complete and caught up. Alert when it stays `0`. |
+| `nanobpm_read_model_voter_complete` | `0` when entries are missing and a copy from another node is needed. |
+| `nanobpm_read_model_voter_log_overruns_total` | Log cleanup went ahead of a slow projection, after `NANOBPMN_READ_MODEL_LOG_HOLD_MS`. **Alert on any increase**: the disk of this node is too slow for the load. |
+| `nanobpm_read_model_voter_queued_events` | Events waiting for the projection. |
+| `nanobpm_read_model_voter_queued_bytes` | Their estimated size. Past 500,000 events or 256 MiB per partition the oldest are dropped, and the store needs a copy from another node. |
+| `nanobpm_read_model_voter_raft_index` | The last log entry in the store. |
+
+**Do not delete `read-model.voter.*` files by hand.** For a partition whose owner
+once needed a copy, that file is its only complete store. Do not turn the setting
+off on such a node either (its log says `a snapshot skipped entries this node's
+own read model needs`): it would go back to its own, incomplete store. On other
+nodes, unset the setting to turn it off.
 
 ## Replace a node that lost its data
 

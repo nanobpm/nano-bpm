@@ -408,6 +408,7 @@ impl Engine {
                 index,
                 raft_state,
                 start_dispatch_rr,
+                ..
             } = event
             {
                 let entry = crate::state::RaftEntryId::new(index, &raft_state);

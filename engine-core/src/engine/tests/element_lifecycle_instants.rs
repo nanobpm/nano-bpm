@@ -168,6 +168,7 @@ fn a_replicated_partition_keeps_ended_elements_until_they_are_projected() {
         index,
         raft_state: String::new(),
         start_dispatch_rr: 0,
+        at_ms: 0,
     };
     let mut engine = Engine::new();
     engine.set_raft_applied(1, String::new());
@@ -266,6 +267,7 @@ fn deleted_history_leaves_no_ended_elements() {
             index: 1,
             raft_state: String::new(),
             start_dispatch_rr: 0,
+            at_ms: 0,
         }];
         let mut apply = |engine: &mut Engine, command| {
             let events = engine.apply_command_at(command, START).expect("applies");
