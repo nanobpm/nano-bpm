@@ -1193,10 +1193,44 @@ pub(super) fn pid_is_alive(pid: u32) -> bool {
 /// a soak node, tripping the deploy disk preflight). Swept once at raft bootstrap:
 /// a dir is removed only when its embedded pid is neither this process nor a live
 /// one, so a co-located nano instance is never disturbed.
+///
+/// Logs one line for the whole sweep, whatever the number of dirs: a line for
+/// each pushed everything else out of a log's tail (#5134).
 pub fn sweep_orphaned_snapshot_dirs() {
+    let swept = sweep_orphaned_snapshot_dirs_in(&std::env::temp_dir());
+    if swept.removed > 0 {
+        tracing::info!(
+            target: super::LOG_TARGET,
+            removed = swept.removed,
+            "reclaimed orphaned raft snapshot staging dirs"
+        );
+    }
+    if let Some((path, error)) = &swept.first_failure {
+        tracing::warn!(
+            target: super::LOG_TARGET,
+            failed = swept.failed,
+            ?path,
+            %error,
+            "could not reclaim every orphaned raft snapshot staging dir; \
+             path and error are those of the first"
+        );
+    }
+}
+
+/// What one [`sweep_orphaned_snapshot_dirs_in`] did.
+#[derive(Debug, Default)]
+pub(super) struct SnapshotDirSweep {
+    pub(super) removed: usize,
+    pub(super) failed: usize,
+    pub(super) first_failure: Option<(PathBuf, std::io::Error)>,
+}
+
+/// [`sweep_orphaned_snapshot_dirs`] over the directory `temp`, without logging.
+pub(super) fn sweep_orphaned_snapshot_dirs_in(temp: &Path) -> SnapshotDirSweep {
+    let mut swept = SnapshotDirSweep::default();
     let me = std::process::id();
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-        return;
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return swept;
     };
     for entry in entries.flatten() {
         if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -1215,14 +1249,17 @@ pub fn sweep_orphaned_snapshot_dirs() {
             continue;
         }
         let path = entry.path();
-        tracing::info!(
-            target: super::LOG_TARGET,
-            ?path,
-            orphaned_pid = pid,
-            "reclaiming orphaned raft snapshot staging dir"
-        );
-        let _ = std::fs::remove_dir_all(&path);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => swept.removed += 1,
+            // Another process on this host swept it first.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                swept.failed += 1;
+                swept.first_failure.get_or_insert((path, e));
+            }
+        }
     }
+    swept
 }
 
 /// A point-in-time snapshot builder: holds an [`EngineSnapshot`] and metadata

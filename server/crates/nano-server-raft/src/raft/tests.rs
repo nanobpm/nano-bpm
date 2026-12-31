@@ -9415,6 +9415,40 @@ async fn a_build_in_flight_during_retire_never_publishes() {
     let _ = std::fs::remove_dir_all(&snap_dir);
 }
 
+/// #5134: the boot sweep removes the staging dirs of dead processes only, and
+/// counts them for its one log line.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_orphan_sweep_counts_what_it_removes_and_spares_live_processes() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let make = |name: String| {
+        let path = temp.path().join(name);
+        std::fs::create_dir(&path).expect("create dir");
+        path
+    };
+    // Above Linux's largest pid (2^22): no live process has these.
+    for pid in 4_000_000_000_u32..4_000_000_070 {
+        let dir = make(format!("{RAFT_SNAPSHOT_DIR_PREFIX}{pid}-p0-1-0"));
+        std::fs::write(dir.join("snap.tmp"), b"partial").expect("write partial");
+    }
+    let me = std::process::id();
+    let kept = [
+        make(format!("{RAFT_SNAPSHOT_DIR_PREFIX}{me}-p0-1-0")),
+        make(format!("{RAFT_SNAPSHOT_DIR_PREFIX}1-p0-1-0")),
+        make("unrelated-4000000000-p0".to_string()),
+    ];
+
+    let swept = sweep_orphaned_snapshot_dirs_in(temp.path());
+    assert_eq!((swept.removed, swept.failed), (70, 0), "{swept:?}");
+    assert!(swept.first_failure.is_none(), "{swept:?}");
+    assert!(kept.iter().all(|p| p.is_dir()), "a live dir was removed");
+    let left = std::fs::read_dir(temp.path()).expect("list").count();
+    assert_eq!(left, kept.len());
+
+    let again = sweep_orphaned_snapshot_dirs_in(temp.path());
+    assert_eq!((again.removed, again.failed), (0, 0), "{again:?}");
+}
+
 /// #1473 (defect 3): retiring a volatile member reclaims its temp snapshot
 /// staging dir; a durable member's snapshot dir is never touched.
 #[tokio::test]
