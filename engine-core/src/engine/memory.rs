@@ -140,6 +140,13 @@ impl Engine {
         snapshot.state.deferred_job_deadlines =
             deferred.iter().map(|&(until, key)| (key, until)).collect();
         snapshot.state.deferred_jobs = deferred.into_iter().collect();
+        // The records of a snapshot belong to the entries it covers (#4957).
+        if let Some((index, raft_state)) = &snapshot.raft_applied {
+            snapshot
+                .state
+                .ended_elements
+                .applied(crate::state::RaftEntryId::new(*index, raft_state));
+        }
         // The parent -> children index (#1827) is serde-skipped too.
         snapshot.state.rebuild_children_index();
         // And the retained-release parent index (#2118).
@@ -404,7 +411,9 @@ impl Engine {
                 ..
             } = event
             {
+                let entry = crate::state::RaftEntryId::new(index, &raft_state);
                 self.raft_applied = Some((index, raft_state));
+                self.state.ended_elements.applied(entry);
                 self.start_dispatch_rr = start_dispatch_rr;
                 continue;
             }

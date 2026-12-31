@@ -177,12 +177,17 @@ impl ServerImpl {
 
     /// Every active incident of an active process instance on EVERY owner
     /// (#3282): the facts both incident statistics endpoints (#3206)
-    /// aggregate. Fails closed, never a partial total.
+    /// aggregate, of the processes the caller may read (#4136). Fails
+    /// closed, never a partial total.
     pub(crate) async fn active_incident_errors(
         &self,
     ) -> Result<Vec<instance_collection::IncidentErrorFact>, (u16, String)> {
-        self.statistics_instance_facts(instance_collection::InstanceFactQuery::ActiveIncidentErrors)
-            .await
+        let visible = self.statistics_read_scope().await?;
+        let mut facts: Vec<instance_collection::IncidentErrorFact> = self
+            .statistics_instance_facts(instance_collection::InstanceFactQuery::ActiveIncidentErrors)
+            .await?;
+        facts.retain(|f| visible.admits(&f.instance.process_definition_id));
+        Ok(facts)
     }
 
     /// `POST /v2/incidents/statistics/process-instances-by-error` (#3206): the

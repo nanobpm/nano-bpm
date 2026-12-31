@@ -479,6 +479,25 @@ struct AckState {
     early: std::collections::BTreeMap<u64, (u64, usize)>,
     /// Events acknowledged contiguously but not yet committed (a commit failed).
     uncommitted: usize,
+    /// Callbacks to run once every batch below their sequence number is
+    /// committed, in issue order: at most [`WAITING_CAP`].
+    waiting: std::collections::VecDeque<(u64, Box<dyn FnOnce() + Send>)>,
+}
+
+/// Most callbacks waiting behind an unacknowledged batch. Past it the newest
+/// replaces the one before it, which it covers; the older ones stay, so a batch
+/// stream that never drains still runs some.
+const WAITING_CAP: usize = 64;
+
+impl AckState {
+    /// Takes the callbacks whose batches are all committed.
+    fn take_due(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
+        if self.uncommitted > 0 {
+            return Vec::new();
+        }
+        let due = self.waiting.partition_point(|(seq, _)| *seq <= self.floor);
+        self.waiting.drain(..due).map(|(_, then)| then).collect()
+    }
 }
 
 impl AckTracker {
@@ -507,8 +526,34 @@ impl AckTracker {
         st.next.saturating_sub(st.floor)
     }
 
+    /// Runs `then` once every batch issued so far is acknowledged and
+    /// committed, on the thread that commits the last one. Behind a stalled
+    /// batch, a later callback may replace `then` (see
+    /// [`ProjectionSink::once_acknowledged`]).
+    fn once_committed(&self, then: Box<dyn FnOnce() + Send>) {
+        let due = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let next = st.next;
+            if st.waiting.len() >= WAITING_CAP {
+                st.waiting.pop_back();
+            }
+            st.waiting.push_back((next, then));
+            st.take_due()
+        };
+        due.into_iter().for_each(|then| then());
+    }
+
     fn acknowledge(&self, seq: u64, events: usize) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let due = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.commit_acknowledged(&mut st, seq, events);
+            st.take_due()
+        };
+        // Outside the lock: a callback may use the tracker.
+        due.into_iter().for_each(|then| then());
+    }
+
+    fn commit_acknowledged(&self, st: &mut AckState, seq: u64, events: usize) {
         if seq >= st.floor {
             let mut start = seq;
             let mut end = seq.saturating_add(1);
@@ -962,6 +1007,10 @@ impl ProjectionSink for RemoteSink {
         Some(self.watermark.exported_position() as u64)
     }
 
+    fn once_acknowledged(&self, then: Box<dyn FnOnce() + Send>) {
+        self.acks.once_committed(then);
+    }
+
     fn boot_redelivered(&self) {
         self.index.finish_boot();
     }
@@ -1055,12 +1104,16 @@ impl ProjectionSink for TeeSink {
         Ok(outcome)
     }
 
-    fn pace_capture(&self, behind: bool) -> bool {
-        self.local.pace_capture(behind)
+    fn set_projection_behind(&self, behind: bool) {
+        self.local.set_projection_behind(behind);
     }
 
-    fn capture_when_idle(&self) -> bool {
-        self.local.capture_when_idle()
+    fn captures_pending(&self) -> bool {
+        self.local.captures_pending()
+    }
+
+    fn captures_finished(&self) -> u64 {
+        self.local.captures_finished()
     }
 
     fn splits_history(&self) -> bool {
@@ -1078,6 +1131,10 @@ impl ProjectionSink for TeeSink {
     fn acknowledged_watermark(&self) -> Option<u64> {
         // The local sink owns the watermark; the mirror never moves it.
         self.local.acknowledged_watermark()
+    }
+
+    fn once_acknowledged(&self, then: Box<dyn FnOnce() + Send>) {
+        self.local.once_acknowledged(then)
     }
 
     fn outcome_published(&self) {
@@ -1840,6 +1897,58 @@ mod tests {
         assert_eq!(tracker.outstanding(), 2);
     }
 
+    /// #5018 review: with one batch stuck and later ones delivered, a callback
+    /// per batch does not pile up. The oldest and the newest still run.
+    #[test]
+    fn callbacks_behind_a_stalled_batch_are_bounded() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let tracker = AckTracker::new(|_| Ok(()));
+        let stalled = tracker.issue(1);
+        for n in 0..10_000 {
+            let ran = ran.clone();
+            tracker.issue(1).ack();
+            tracker.once_committed(Box::new(move || ran.lock().unwrap().push(n)));
+        }
+        assert_eq!(tracker.state.lock().unwrap().waiting.len(), WAITING_CAP);
+        assert!(ran.lock().unwrap().is_empty());
+        stalled.ack();
+        let ran = ran.lock().unwrap();
+        assert_eq!((ran.first(), ran.last()), (Some(&0), Some(&9_999)));
+        assert_eq!(ran.len(), WAITING_CAP);
+    }
+
+    /// #5018 review: what waits for durable delivery runs once every batch
+    /// issued before it is acknowledged and committed, and not earlier.
+    #[test]
+    fn callbacks_wait_for_every_earlier_batch() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let fail = Arc::new(AtomicBool::new(false));
+        let f = fail.clone();
+        let tracker = AckTracker::new(move |_| {
+            anyhow::ensure!(!f.load(SeqCst), "injected");
+            Ok(())
+        });
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let wait = |name: &'static str| {
+            let ran = ran.clone();
+            tracker.once_committed(Box::new(move || ran.lock().unwrap().push(name)));
+        };
+        wait("idle");
+        assert_eq!(*ran.lock().unwrap(), ["idle"]);
+        let (first, second) = (tracker.issue(1), tracker.issue(1));
+        wait("both");
+        let third = tracker.issue(1);
+        wait("all");
+        second.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle"]);
+        fail.store(true, SeqCst);
+        first.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle"], "not committed");
+        fail.store(false, SeqCst);
+        third.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle", "both", "all"]);
+    }
+
     #[test]
     fn failed_commit_is_retried_on_the_next_ack() {
         let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1911,11 +2020,11 @@ mod tests {
         assert_ne!(name.as_deref(), Some("nanobpmn-exporter-http"));
     }
 
-    /// #4534: exporting through a sink over a local store only queues the
-    /// archive capture. The pacing step leaves a lone one queued while the
-    /// exporter is busy, and the idle step archives it, also through a tee.
+    /// #4495: exporting through a sink over a local store only queues the
+    /// archive capture, whatever its size. The store's capture worker archives
+    /// it once the sink says that no more batches wait, also through a tee.
     #[test]
-    fn local_sinks_archive_when_paced_not_with_each_export() {
+    fn local_sinks_leave_archiving_to_the_capture_worker() {
         for teed in [false, true] {
             let dir = std::env::temp_dir().join(format!(
                 "nano-4534-paced-sink-{}-{teed}",
@@ -1939,23 +2048,31 @@ mod tests {
             } else {
                 local
             };
-            let evs = [created(5), completed(5)];
-            sink.export_at(None, &evs.iter().collect::<Vec<_>>())
-                .expect("export");
-            assert!(!sink.pace_capture(false));
-            assert_eq!(archived(), 0, "teed={teed}: archived with the export");
-            while sink.capture_when_idle() {}
-            assert_eq!(archived(), 1, "teed={teed}: not archived when idle");
-            // A full hold is worth its cost: the pacing step runs it.
             let evs: Vec<Event> = (100..200)
                 .flat_map(|k| [created(k), completed(k)])
                 .collect();
             sink.export_at(None, &evs.iter().collect::<Vec<_>>())
                 .expect("export");
-            assert!(!sink.pace_capture(true), "teed={teed}: ran while behind");
-            assert_eq!(archived(), 1);
-            assert!(sink.pace_capture(false), "teed={teed}: no hold ran");
-            assert!(archived() > 1);
+            assert_eq!(archived(), 0, "teed={teed}: archived with the export");
+            assert!(!sink.captures_pending(), "teed={teed}: no worker runs");
+
+            // The worker leaves so few to it while more batches wait.
+            sink.set_projection_behind(true);
+            let worker = store
+                .start_capture_worker(Box::new(|_| {}))
+                .unwrap()
+                .expect("the store has an archive");
+            assert!(sink.captures_pending(), "teed={teed}");
+            assert_eq!(sink.captures_finished(), 0, "teed={teed}");
+            sink.set_projection_behind(false);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while sink.captures_pending() {
+                assert!(std::time::Instant::now() < deadline, "teed={teed}: stuck");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(archived(), 100, "teed={teed}");
+            assert!(sink.captures_finished() > 0, "teed={teed}");
+            drop(worker);
             drop(sink);
             drop(store);
             let _ = std::fs::remove_dir_all(&dir);

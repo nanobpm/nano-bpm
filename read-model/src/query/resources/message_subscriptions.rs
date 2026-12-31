@@ -501,6 +501,59 @@ pub const MAX_CANDIDATE_PARAMS: usize = 999;
 /// [`MAX_CANDIDATE_PARAMS`]: callers map exactly this to a 400.
 pub const TOO_MANY_VALUES: &str = "filter lists exceed the bound on values per search";
 
+/// The `WHERE` terms of `predicates` for a statement that binds `reserved`
+/// parameters of its own (a cursor seek, a key batch, the `LIMIT`). A filter
+/// [`candidate_sql`] accepts must never fail such a read just because it binds
+/// more than a candidate read does (#4136 review), so when one parameter per
+/// value would not fit, each `$in` list is bound as a single JSON array
+/// instead. Filters over the bound on their own stay [`TOO_MANY_VALUES`].
+fn bounded_clauses(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    reserved: usize,
+) -> Result<crate::query::compiler::WhereClauses, ReadModelError> {
+    let where_ = crate::query::predicate_clauses(resource, predicates)?;
+    let fits = |n: usize, reserved: usize| n.saturating_add(reserved) <= MAX_CANDIDATE_PARAMS;
+    if !where_.residual.is_empty() || fits(where_.params.len(), reserved) {
+        return Ok(where_);
+    }
+    let too_many = || ReadModelError::InvalidValue {
+        field: predicates
+            .iter()
+            .max_by_key(|p| p.values.len())
+            .map(|p| p.field.clone())
+            .unwrap_or_default(),
+        reason: TOO_MANY_VALUES,
+    };
+    if !fits(where_.params.len(), 1) {
+        return Err(too_many());
+    }
+    let (lists, single): (Vec<Predicate>, Vec<Predicate>) = predicates
+        .iter()
+        .cloned()
+        .partition(|p| p.op == Op::In && p.values.len() > 1);
+    let mut folded = crate::query::predicate_clauses(resource, &single)?;
+    for p in &lists {
+        let f = resource
+            .field(&p.field)
+            .ok_or_else(|| ReadModelError::UnknownField {
+                resource: resource.name,
+                field: p.field.clone(),
+            })?;
+        folded.clauses.push(format!(
+            "{} IN (SELECT value FROM json_each(?))",
+            crate::query::compiler::operand(f.column)
+        ));
+        folded
+            .params
+            .push(crate::query::field::json_list(&p.values));
+    }
+    if !fits(folded.params.len(), reserved) {
+        return Err(too_many());
+    }
+    Ok(folded)
+}
+
 /// The `history` correlations of instance-scoped subscriptions only: a
 /// message-start correlation carries `element_instance_key = 0`.
 const INSTANCE_SCOPED: &str = "element_instance_key <> 0";
@@ -569,7 +622,18 @@ fn candidate_keys(
     extra: Option<&str>,
 ) -> Result<Vec<i64>, ReadModelError> {
     let (sql, params) = candidate_sql(resource, predicates, budget, extra)?;
-    let mut stmt = conn.prepare_cached(&sql)?;
+    budgeted_keys(conn, &sql, &params, budget)
+}
+
+/// Runs a [`candidate_sql`] read: up to `budget` keys, sorted; one more
+/// fails with [`ReadModelError::RowBudgetExceeded`].
+fn budgeted_keys(
+    conn: &Connection,
+    sql: &str,
+    params: &[Value],
+    budget: usize,
+) -> Result<Vec<i64>, ReadModelError> {
+    let mut stmt = conn.prepare_cached(sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     let mut keys = Vec::new();
     while let Some(r) = rows.next()? {
@@ -624,9 +688,42 @@ fn col_count(cols: &str) -> usize {
     cols.split(',').count()
 }
 
+/// Open subscription rows with their owning instances, all read in ONE
+/// snapshot (#4136 review). A migration rewrites a subscription's `element_id`
+/// and its instance's process together, so a caller may only authorize and
+/// label a row by the instance held here; never re-read it by key.
+pub struct OpenSubscriptions {
+    pub rows: Vec<MessageSubscriptionRow>,
+    /// The instances projected on this shard, by key. A subscription routed
+    /// to the message partition has its instance on another shard: absent.
+    pub instances: std::collections::HashMap<u64, ProcessInstanceRow>,
+}
+
+/// Attaches the owning instances of `rows` from `conn`'s snapshot.
+fn with_instances(
+    conn: &Connection,
+    rows: Vec<MessageSubscriptionRow>,
+) -> Result<OpenSubscriptions, ReadModelError> {
+    let keys: Vec<u64> = rows.iter().map(|r| r.instance_key).collect();
+    let instances = process_instances_by_keys(conn, &keys)?
+        .into_iter()
+        .map(|i| (i.key, i))
+        .collect();
+    Ok(OpenSubscriptions { rows, instances })
+}
+
 /// The open subscriptions matching `predicates`, in storage (signed
 /// subscription-key) order, under `budget` (see [`candidate_keys`]).
 pub fn open_subscriptions(
+    conn: &Connection,
+    predicates: Vec<Predicate>,
+    budget: usize,
+) -> Result<OpenSubscriptions, ReadModelError> {
+    with_instances(conn, open_subscription_rows(conn, predicates, budget)?)
+}
+
+/// The rows of [`open_subscriptions`].
+fn open_subscription_rows(
     conn: &Connection,
     predicates: Vec<Predicate>,
     budget: usize,
@@ -652,14 +749,89 @@ pub fn correlations(
     budget: usize,
     instance_scoped_only: bool,
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
-    let extra = instance_scoped_only.then_some(INSTANCE_SCOPED);
-    let keys = candidate_keys(
-        conn,
-        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
-        predicates,
-        budget,
-        extra,
-    )?;
+    correlations_visible(conn, predicates, budget, instance_scoped_only, None)
+}
+
+/// The SQL condition admitting a correlation row whose attributed process id
+/// (#4136) is one of a JSON array bound as its single parameter. The process
+/// id is resolved in the same query, exactly as the search attributes it
+/// (#2045): the consumption-time definition snapshot's `process_id` when the
+/// snapshot and its definition are known, else the owning instance's current
+/// `process_definition_id`. A row whose instance is not projected on this
+/// shard resolves to no process and is hidden: only a caller that may read
+/// every process (who passes no visibility) sees it. Bound by
+/// [`correlations_visible`] and [`correlations_in_order_visible`], so hidden
+/// rows are never read and never count against a candidate or group budget.
+///
+/// The snapshot stores the definition key as unsigned decimal text while
+/// `process_definitions.key` holds its signed (`as i64`) bit pattern, so a key
+/// at or above 2^63 is converted losslessly (text - 2^64, split into a high and
+/// a low ten-digit half so no intermediate overflows) rather than `CAST`, which
+/// saturates to `i64::MAX` and would miss the definition.
+pub const CORRELATION_VISIBLE_SQL: &str = "COALESCE(\
+     (SELECT d.process_id FROM message_correlation_definitions s \
+      JOIN process_definitions d ON d.key = (CASE \
+        WHEN length(s.process_definition_key) = 20 \
+          OR (length(s.process_definition_key) = 19 \
+              AND s.process_definition_key > '9223372036854775807') \
+        THEN (CAST(substr(s.process_definition_key, 1, length(s.process_definition_key) - 10) AS INTEGER) \
+              - 1844674406) * 10000000000 \
+             + (CAST(substr(s.process_definition_key, -10) AS INTEGER) - 13709551616) \
+        ELSE CAST(s.process_definition_key AS INTEGER) END) \
+      WHERE s.message_key = correlated_message_subscriptions.message_key \
+        AND s.subscription_key = correlated_message_subscriptions.subscription_key \
+        AND EXISTS (SELECT 1 FROM process_instances i \
+                    WHERE i.key = correlated_message_subscriptions.instance_key)), \
+     (SELECT i.process_definition_id FROM process_instances i \
+      WHERE i.key = correlated_message_subscriptions.instance_key)) \
+     IN (SELECT value FROM json_each(?))";
+
+/// The JSON array parameter of [`CORRELATION_VISIBLE_SQL`].
+fn visible_param(process_ids: &[String]) -> Result<Value, ReadModelError> {
+    serde_json::to_string(process_ids)
+        .map(Value::Text)
+        .map_err(|_| ReadModelError::InvalidValue {
+            field: "processDefinitionId".to_owned(),
+            reason: "visible process ids are not encodable",
+        })
+}
+
+/// [`correlations`] restricted to the rows whose attributed process id is in
+/// `visible` (`None`: every row). The restriction is part of the SQL, so a
+/// hidden row is never read and never charged against `budget` (#4136).
+pub fn correlations_visible(
+    conn: &Connection,
+    predicates: Vec<Predicate>,
+    budget: usize,
+    instance_scoped_only: bool,
+    visible: Option<&[String]>,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let keys = match visible {
+        None => candidate_keys(
+            conn,
+            &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+            predicates,
+            budget,
+            instance_scoped_only.then_some(INSTANCE_SCOPED),
+        )?,
+        Some(ids) => {
+            let extra = if instance_scoped_only {
+                format!("{INSTANCE_SCOPED} AND {CORRELATION_VISIBLE_SQL}")
+            } else {
+                CORRELATION_VISIBLE_SQL.to_owned()
+            };
+            let (sql, mut params) = candidate_sql(
+                &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+                predicates,
+                budget,
+                Some(&extra),
+            )?;
+            // The visibility clause sits before the trailing `LIMIT ?`.
+            let at = params.len().saturating_sub(1);
+            params.insert(at, visible_param(ids)?);
+            budgeted_keys(conn, &sql, &params, budget)?
+        }
+    };
     fetch_by_keys(
         conn,
         &format!("SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS}, rowid FROM {HIST}"),
@@ -892,14 +1064,42 @@ pub fn correlations_in_order(
     descending: bool,
     backwards: bool,
     from: Option<&CorrelationPos>,
-    (limit, group_budget): (usize, usize),
+    window: (usize, usize),
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
-    let where_ = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
+    correlations_in_order_visible(
+        conn,
+        predicates,
+        (order, descending, backwards),
+        from,
+        window,
+        None,
+    )
+}
+
+/// [`correlations_in_order`] restricted to the rows whose attributed process
+/// id is in `visible` (`None`: every row), in SQL ([`CORRELATION_VISIBLE_SQL`]):
+/// hidden rows are never read, so they never fill a chunk or count against
+/// `group_budget`, and a visible tie group is bounded exactly as for a caller
+/// that sees every row (#4136).
+pub fn correlations_in_order_visible(
+    conn: &Connection,
+    predicates: &[Predicate],
+    (order, descending, backwards): (CorrelationOrder, bool, bool),
+    from: Option<&CorrelationPos>,
+    (limit, group_budget): (usize, usize),
+    visible: Option<&[String]>,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let mut where_ =
+        crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
     if let Some(p) = where_.residual.first() {
         return Err(ReadModelError::InvalidValue {
             field: p.field.clone(),
             reason: "ordered correlation reads push every predicate into SQL",
         });
+    }
+    if let Some(ids) = visible {
+        where_.clauses.push(CORRELATION_VISIBLE_SQL.to_owned());
+        where_.params.push(visible_param(ids)?);
     }
     if order.index_served() {
         return walk_index_served(
@@ -1278,27 +1478,12 @@ fn subscriptions_in_order<T>(
     walk: SubscriptionWalk<'_>,
     map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>, ReadModelError> {
-    let where_ = crate::query::predicate_clauses(resource, predicates)?;
+    let reserved = walk.order.seek_params().saturating_add(1);
+    let where_ = bounded_clauses(resource, predicates, reserved)?;
     if let Some(p) = where_.residual.first() {
         return Err(ReadModelError::InvalidValue {
             field: p.field.clone(),
             reason: "ordered subscription reads push every predicate into SQL",
-        });
-    }
-    if where_
-        .params
-        .len()
-        .saturating_add(walk.order.seek_params())
-        .saturating_add(1)
-        > MAX_CANDIDATE_PARAMS
-    {
-        return Err(ReadModelError::InvalidValue {
-            field: predicates
-                .iter()
-                .max_by_key(|p| p.values.len())
-                .map(|p| p.field.clone())
-                .unwrap_or_default(),
-            reason: TOO_MANY_VALUES,
         });
     }
     let mut clauses = where_.clauses;
@@ -1531,14 +1716,15 @@ pub fn open_subscriptions_in_order(
     conn: &Connection,
     predicates: &[Predicate],
     walk: SubscriptionWalk<'_>,
-) -> Result<Vec<MessageSubscriptionRow>, ReadModelError> {
-    subscriptions_in_order(
+) -> Result<OpenSubscriptions, ReadModelError> {
+    let rows = subscriptions_in_order(
         conn,
         (&MESSAGE_SUBSCRIPTIONS, MESSAGE_SUBSCRIPTION_COLS, None),
         predicates,
         walk,
         map_message_subscription,
-    )
+    )?;
+    with_instances(conn, rows)
 }
 
 /// The instance-scoped correlations matching `predicates`, in `walk` order
@@ -1586,9 +1772,9 @@ pub fn latest_settled_correlation(
 /// matching `predicates` of each of `subscription_keys` on this shard, in one
 /// statement (#4142 review: one query per chunk, not per subscription). A key
 /// with no matching correlation yields no row; the rows come in no
-/// particular order. Fails with [`TOO_MANY_VALUES`] when the predicates and
-/// keys bind more than [`MAX_CANDIDATE_PARAMS`] parameters: callers bound
-/// their key batches.
+/// particular order. Any filter a candidate read accepts fits next to a key
+/// batch (see [`bounded_clauses`]); the keys themselves bind one parameter
+/// each, so callers bound their key batches.
 pub fn latest_settled_correlations(
     conn: &Connection,
     predicates: &[Predicate],
@@ -1605,8 +1791,18 @@ pub fn latest_settled_correlations(
         .iter()
         .cloned()
         .partition(|p| p.field == "subscriptionKey");
-    let key_where = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &on_key)?;
-    let row_where = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &on_row)?;
+    let keys = subscription_keys.len();
+    // The key filter folds to one parameter per predicate when it must.
+    let row_where = bounded_clauses(
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        &on_row,
+        keys.saturating_add(on_key.len()),
+    )?;
+    let key_where = bounded_clauses(
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        &on_key,
+        keys.saturating_add(row_where.params.len()),
+    )?;
     if let Some(p) = key_where.residual.first().or(row_where.residual.first()) {
         return Err(ReadModelError::InvalidValue {
             field: p.field.clone(),
@@ -1643,16 +1839,18 @@ pub fn latest_settled_correlations(
 }
 
 /// The open subscription `subscription_key` on this shard, by primary key
-/// (the row a `searchMessageSubscriptions` cursor may name).
+/// (the row a `searchMessageSubscriptions` cursor may name): at most one row.
 pub fn open_subscription_by_key(
     conn: &Connection,
     subscription_key: u64,
-) -> Result<Option<MessageSubscriptionRow>, ReadModelError> {
+) -> Result<OpenSubscriptions, ReadModelError> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {MESSAGE_SUBSCRIPTION_COLS} FROM {OPEN} WHERE subscription_key = ?"
     ))?;
-    let mut rows = stmt.query_map([subscription_key as i64], map_message_subscription)?;
-    Ok(rows.next().transpose()?)
+    let rows = stmt
+        .query_map([subscription_key as i64], map_message_subscription)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    with_instances(conn, rows)
 }
 
 /// The correlation `(message_key, subscription_key)` on this shard, by
@@ -1757,7 +1955,37 @@ pub fn message_start_subscriptions(
     message_names: Option<&[String]>,
     budget: usize,
 ) -> Result<Vec<MessageStartSubscriptionRow>, ReadModelError> {
-    let head = format!("SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions");
+    message_start_subscriptions_visible(conn, message_names, budget, None)
+}
+
+/// [`message_start_subscriptions`] restricted to the subscriptions whose
+/// `process_id` is in `visible` (`None`: every row). The restriction is part
+/// of the SQL, so a hidden subscription is never read and never charged
+/// against `budget` (#4136).
+pub fn message_start_subscriptions_visible(
+    conn: &Connection,
+    message_names: Option<&[String]>,
+    budget: usize,
+    visible: Option<&[String]>,
+) -> Result<Vec<MessageStartSubscriptionRow>, ReadModelError> {
+    let base = format!("SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions");
+    let (head, and) = match visible {
+        None => (base, " WHERE"),
+        Some(_) => (
+            format!("{base} WHERE process_id IN (SELECT value FROM json_each(?))"),
+            " AND",
+        ),
+    };
+    let vis: Option<rusqlite::types::Value> = visible
+        .map(|ids| {
+            serde_json::to_string(ids)
+                .map(rusqlite::types::Value::Text)
+                .map_err(|_| ReadModelError::InvalidValue {
+                    field: "processDefinitionId".to_owned(),
+                    reason: "visible process ids are not encodable",
+                })
+        })
+        .transpose()?;
     let limit = i64::try_from(budget.saturating_add(1)).unwrap_or(i64::MAX);
     let mut out = Vec::new();
     let mut push = |row: MessageStartSubscriptionRow| {
@@ -1770,7 +1998,12 @@ pub fn message_start_subscriptions(
     match message_names {
         None => {
             let mut stmt = conn.prepare_cached(&format!("{head} LIMIT ?"))?;
-            for row in stmt.query_map([limit], map_message_start_subscription)? {
+            let mut params: Vec<rusqlite::types::Value> = vis.iter().cloned().collect();
+            params.push(rusqlite::types::Value::Integer(limit));
+            for row in stmt.query_map(
+                rusqlite::params_from_iter(params.iter()),
+                map_message_start_subscription,
+            )? {
                 push(row?)?;
             }
         }
@@ -1778,11 +2011,13 @@ pub fn message_start_subscriptions(
             for chunk in distinct(names).chunks(FETCH_CHUNK) {
                 let marks = vec!["?"; chunk.len()].join(", ");
                 let mut stmt =
-                    conn.prepare(&format!("{head} WHERE message_name IN ({marks}) LIMIT ?"))?;
-                let mut params: Vec<rusqlite::types::Value> = chunk
-                    .iter()
-                    .map(|n| rusqlite::types::Value::Text(n.clone()))
-                    .collect();
+                    conn.prepare(&format!("{head}{and} message_name IN ({marks}) LIMIT ?"))?;
+                let mut params: Vec<rusqlite::types::Value> = vis.iter().cloned().collect();
+                params.extend(
+                    chunk
+                        .iter()
+                        .map(|n| rusqlite::types::Value::Text(n.clone())),
+                );
                 params.push(rusqlite::types::Value::Integer(limit));
                 for row in stmt.query_map(
                     rusqlite::params_from_iter(params.iter()),

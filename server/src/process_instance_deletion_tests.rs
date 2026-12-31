@@ -392,6 +392,8 @@ async fn batch_deletion_selects_instances_pruned_into_the_archive() {
         })
     })
     .await;
+    // Only archived instances are pruned, and the capture worker archives (#4495).
+    eventually("both instances are archived", || !shard.captures_pending()).await;
     shard.prune_terminal_instances(1, 0).unwrap();
     assert!(
         server.store.process_instance(pruned).is_none(),
@@ -489,6 +491,8 @@ async fn batch_deletion_negated_variable_filter_never_selects_archived_instances
         })
     })
     .await;
+    // Only archived instances are pruned, and the capture worker archives (#4495).
+    eventually("both instances are archived", || !shard.captures_pending()).await;
     shard.prune_terminal_instances(1, 0).unwrap();
     assert!(
         server.store.process_instance(pruned).is_none(),

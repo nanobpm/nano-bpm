@@ -1902,6 +1902,11 @@ fn follow_blocking(
     drop(recovery);
     let mut seg = standby_tail::open_durable(Arc::clone(&shared)).map_err(|e| other(&e))?;
     let store = Arc::new(read_model.map_err(|e| other(&e))?);
+    // #4495: archives completed instances, so following never waits for it.
+    // Declared after the store: it has stopped before the files are handed on.
+    let _capture_worker = store
+        .start_capture_worker(Box::new(|_| {}))
+        .map_err(|e| other(&e))?;
     // Recovery replays terminal instances back into memory. When the read
     // model has projected the whole journal they are all projected, so reap
     // them now (#4455 review); otherwise the first round projects the rest
@@ -1974,6 +1979,8 @@ fn follow_blocking(
             // (#4455 review).
             engine.evict_instances(&outcome.terminal_keys);
         }
+        // A standby serves no Raft snapshot, so nobody needs these (#4957).
+        engine.ended_elements_projected();
         if !swept && store.exported_position() as u64 >= recovered_to {
             engine.evict_completed();
             swept = true;

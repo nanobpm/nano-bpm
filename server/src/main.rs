@@ -51,6 +51,8 @@ mod journal_compaction;
 mod json_size;
 mod keep_alive;
 mod layout_group;
+mod lease_digest;
+use lease_digest::{ReceivedDigest, ReleasedLeases, recover_digest_leases};
 mod live_topology;
 #[cfg(any(test, feature = "console"))]
 mod owner_incident_lookup;
@@ -87,6 +89,8 @@ mod deploy_leader_probe;
 mod document_tail;
 mod documents;
 mod engine_forbidden;
+mod granted_job;
+use granted_job::GrantedJob;
 mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;
@@ -108,10 +112,13 @@ mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
 mod promotion_lineage_discovery;
+#[cfg(test)]
+mod promotion_stall_probe;
 mod self_promotion_server;
 use mark_origin::{PromotionRegister, promotion_lineage};
 use promoted_projection::{
-    PromotedGauge, PromotedProjections, apply_inflight, retire_terminal_keys,
+    PromotedGauge, PromotedProjections, acknowledge_projected_entry, apply_inflight,
+    last_raft_entry, retire_terminal_keys,
 };
 #[cfg(feature = "console")]
 mod provisioning;
@@ -180,6 +187,7 @@ use axum::body::Body;
 use axum::extract::Multipart;
 use axum::response::Response;
 use http::StatusCode;
+use nano_server_raft::job_error::JobErrorMeta;
 // The runtime/engine-glue and raft/consensus layers were extracted into the
 // `nano-server-runtime` and `nano-server-raft` library crates (ADR 0064,
 // Phase 2). Re-export their modules at this crate's root so every existing
@@ -1453,8 +1461,7 @@ struct JobMetricEntry {
 #[derive(Clone)]
 struct JobErrorEntry {
     at_ms: u64,
-    job_type: String,
-    worker: Option<String>,
+    meta: JobErrorMeta,
     error_code: String,
     error_message: String,
 }
@@ -1580,8 +1587,7 @@ impl JobStatisticsState {
 
     fn record_error(
         &self,
-        job_type: String,
-        worker: Option<String>,
+        meta: JobErrorMeta,
         error_code: String,
         error_message: String,
         at_ms: u64,
@@ -1589,8 +1595,7 @@ impl JobStatisticsState {
         let mut g = self.lock_errors();
         g.push_back(JobErrorEntry {
             at_ms,
-            job_type,
-            worker,
+            meta,
             error_code,
             error_message,
         });
@@ -1620,7 +1625,7 @@ impl JobStatisticsState {
     fn errors_in_window(&self, from_ms: u64, to_ms: u64, job_type: &str) -> Vec<JobErrorEntry> {
         let g = self.lock_errors();
         g.iter()
-            .filter(|e| e.at_ms >= from_ms && e.at_ms <= to_ms && e.job_type == job_type)
+            .filter(|e| e.at_ms >= from_ms && e.at_ms <= to_ms && e.meta.job_type == job_type)
             .cloned()
             .collect()
     }
@@ -2291,7 +2296,11 @@ pub struct ServerImpl {
     /// in-flight leases (see the tick driver). Soft state, never journaled; bounded
     /// by the number of partitions this node replicates. Empty unless `lease_digest`
     /// is on.
-    lease_digests: Arc<std::sync::Mutex<std::collections::HashMap<u64, ReceivedDigest>>>,
+    lease_digests: Arc<std::sync::Mutex<std::collections::HashMap<u64, Arc<ReceivedDigest>>>>,
+    /// The activations this node released, by partition (#4902): a lease digest
+    /// must not bring one back. Pruned by the digest tick; empty unless
+    /// `lease_digest` is on.
+    released_leases: Arc<std::sync::Mutex<std::collections::HashMap<u64, ReleasedLeases>>>,
     /// Per-owned-partition buffer of instance keys this node has completed and
     /// exporter-evicted, pending broadcast to the partition's followers as a
     /// retirement digest (see [`Self::run_retirement_digest`]). The exporter appends
@@ -3316,6 +3325,7 @@ impl ServerImpl {
             activation_guards,
             lease_digest,
             lease_digests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            released_leases: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_retirements: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             history_cold: nano_server_storage::history_cold::ColdSource::Off,
             replication_mode,
@@ -4618,6 +4628,7 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
             base_p,
             &p_events,
             route,
+            reseed_state,
         ) {
             Ok(phases) => read_model.stage_boot_phases(*pid, phases),
             Err(e) => {
@@ -5350,6 +5361,10 @@ fn build_server(
         let signals = server.store.export_signals(pid).unwrap_or_default();
         let boot_pause_revision = boot_pause_revisions.get(&pid).copied().unwrap_or(0);
         let suffix_reader = suffix_readers.remove(&pid);
+        let capture_worker = match start_capture_worker(pid, &shard) {
+            Ok(worker) => worker,
+            Err(e) => refuse_to_start(&format!("cannot start the archive capture thread: {e}")),
+        };
         let (sink, remote_index) = exporter_mode.build_sink(pid, shard, active_seed);
         if let Some(index) = remote_index {
             server
@@ -5390,6 +5405,7 @@ fn build_server(
             boot_pause_revision,
             suffix_reader,
             None,
+            capture_worker,
             #[cfg(feature = "console")]
             server.trace_store.clone(),
         );
@@ -5690,6 +5706,19 @@ fn suffix_reader(journal: &Journal) -> Option<exporting_gate::ChunkReader> {
     }))
 }
 
+/// Starts the thread that copies the shard's completed instances into its
+/// terminal archive (#4495), so the exporter never waits for that. `None` for a
+/// shard without an archive. Give it to [`spawn_exporter`], which stops it.
+fn start_capture_worker(
+    partition: u64,
+    shard: &Arc<ReadStore>,
+) -> std::io::Result<Option<nanobpmn_read_model::CaptureWorker>> {
+    shard.start_capture_worker(Box::new(move |took| {
+        use crate::metrics::ProjectionStage;
+        crate::metrics::record_projection_stage(partition, ProjectionStage::Capture, took);
+    }))
+}
+
 /// Spawns one read-model exporter thread for a single partition's shard. It
 /// drains the shard's channel (batching queued commands' events), projects the
 /// batch into the shard's [`ReadStore`], then evicts any now-completed instances
@@ -5723,6 +5752,7 @@ fn spawn_exporter(
     boot_pause_revision: u64,
     suffix_reader: Option<exporting_gate::ChunkReader>,
     promoted_engine: Option<(u64, DeepthiHandle)>,
+    capture_worker: Option<nanobpmn_read_model::CaptureWorker>,
     #[cfg(feature = "console")] trace_store: Arc<nano_trace_store::TraceStore>,
 ) {
     // Read-model history retention (per shard): how many terminal
@@ -5740,6 +5770,8 @@ fn spawn_exporter(
     std::thread::Builder::new()
         .name("nanobpmn-exporter".into())
         .spawn(move || {
+            // Stopped with this thread, before the sink's store goes (#4495).
+            let _capture_worker = capture_worker;
             let mut since_prune = 0usize;
             // #3276: the exporting-phase gate holds every batch after a hard
             // pause (boot tail included) until the matching resume.
@@ -5754,6 +5786,7 @@ fn spawn_exporter(
                 // #3611: the gate may split the boot tail around a held
                 // suffix, so its journal position is not carried here; the
                 // tail continues the sink's cursor.
+                let projected = last_raft_entry(tail.iter());
                 let boot = boot_redelivery::redeliver_boot_tail(partition, None, tail, store.as_ref());
                 let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
                 if delta != 0 {
@@ -5770,6 +5803,13 @@ fn spawn_exporter(
                         promoted_engine.as_ref(),
                     );
                 }
+                acknowledge_projected_entry(
+                    projected,
+                    store.as_ref(),
+                    partition,
+                    &engine,
+                    promoted_engine.as_ref(),
+                );
             };
             // #3430 review: a pending adoption's phase applies at its fence
             // inside the tail, after the pre-fence phase events.
@@ -5853,6 +5893,11 @@ fn spawn_exporter(
                             fixed_retention(&mut gate, false, &mut since_prune);
                             continue;
                         }
+                        Some(exporting_gate::GateItem::Sweep) => {
+                            since_prune = since_prune.max(prune_threshold);
+                            fixed_retention(&mut gate, false, &mut since_prune);
+                            continue;
+                        }
                         None => break,
                     },
                 };
@@ -5911,6 +5956,16 @@ fn spawn_exporter(
                     if reseed_delta != 0 {
                         apply_inflight(&inflight, inflight_fence.as_deref(), reseed_delta);
                     }
+                    // A remote target gets events only, never this state: its
+                    // elements stay until a later entry is delivered (#4957).
+                    acknowledge_projected_entry(
+                        (state.ended_elements.applied_entry())
+                            .filter(|_| projects_synchronously),
+                        store.as_ref(),
+                        partition,
+                        &engine,
+                        promoted_engine.as_ref(),
+                    );
                     // The reconcile committed: its durable restart marker is
                     // no longer needed once the sink acknowledged its fence
                     // (#3430 review: a remote sink's watermark may still lag,
@@ -6094,11 +6149,18 @@ fn spawn_exporter(
                     &engine,
                     promoted_engine.as_ref(),
                 );
-                // #4534: archive what the export queued, but only when that is
-                // worth its fixed cost and never ahead of waiting batches.
-                let before_capture = std::time::Instant::now();
-                gate.pace_capture(&rx, store.as_ref(), carried.is_some());
-                record_stage(ProjectionStage::Capture, before_capture.elapsed());
+                acknowledge_projected_entry(
+                    last_raft_entry(refs.iter().copied()),
+                    store.as_ref(),
+                    partition,
+                    &engine,
+                    promoted_engine.as_ref(),
+                );
+                // #4534: archiving lets waiting batches go first. #4495: it
+                // runs in the shard's capture worker, never here.
+                store.set_projection_behind(
+                    carried.is_some() || gate.has_waiting(&rx, store.as_ref()),
+                );
                 // History retention: the count-capped `Fixed` policy runs here,
                 // in bounded steps with projection between them (#4618): a
                 // sweep that finds batches waiting continues after the next
@@ -6829,9 +6891,19 @@ const JOB_COMMAND_ROUND_TRIP_FAILED: &str = "The job command's apply did not com
 
 /// The post-durability effects of a REST job command (#3270): settlement
 /// accounting and activation / long-poll notifications, given the command's
-/// events. They run on a continuation of the writer's ack, never on the
+/// events and, for a thrown error under Raft, the job it settled as read by
+/// the apply itself (#4136). They run on a continuation of the writer's ack, never on the
 /// request future.
-type JobEffects = Box<dyn FnOnce(&[Event]) + Send + 'static>;
+type JobEffects = Box<dyn FnOnce(&[Event], Option<JobErrorMeta>) + Send + 'static>;
+
+/// What the state machine read in the engine turn that applied a proposed
+/// command, returned next to the command's events.
+struct ApplyReads {
+    /// A deployment's requested resources (#2244).
+    deployment: Option<nano_server_raft::deploy_resolution::DeploymentResolution>,
+    /// The job a thrown error settled (#4136).
+    job_error: Option<JobErrorMeta>,
+}
 
 /// Attaches `effects` to the writer's ack (#3270): they run exactly once, on a
 /// detached task, when — and only when — the write behind `commit` becomes
@@ -6859,6 +6931,7 @@ fn run_after_durable(commit: Commit, effects: impl FnOnce() + Send + 'static) ->
 /// strand its effects, so the output must never carry one.
 async fn settle_job_proposal(
     outcome: JobStreamOutcome,
+    job_error: Option<JobErrorMeta>,
     on_durable: Option<JobEffects>,
 ) -> JobStreamOutcome {
     let (events, commit) = outcome?;
@@ -6866,7 +6939,7 @@ async fn settle_job_proposal(
         return Err((503, crate::falcon::JOB_COMMAND_NOT_DURABLE.to_string()));
     }
     if let Some(effects) = on_durable {
-        effects(&events);
+        effects(&events, job_error);
     }
     Ok((events, Commit::ready()))
 }
@@ -7308,6 +7381,14 @@ const LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS: u64 = 3000;
 /// fresh lineage's log up to it (#3689), before it adds learners.
 const LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS: u64 = 5000;
 
+/// How long a manual observer promotion waits for each partition's election,
+/// and for each seed snapshot, before it fails and rolls back (#5061). The two
+/// budgets above suit callers that a recovery tick retries. An observer
+/// promotion is one operator command, and one late partition undoes all of
+/// them, so on a starved host or a slow disk it waits longer. A Raft core that
+/// stopped fails the election wait at once.
+const OBSERVER_PROMOTION_WAIT_MS: u64 = 30_000;
+
 /// Learner-admission gate for a promoted lineage (#3689): admit only once the
 /// log has been purged up to a seed snapshot (`purged`), or the compaction
 /// attempted just now succeeded. An attempt that failed or timed out, or no
@@ -7506,6 +7587,20 @@ pub(crate) struct RebuildDepthProbe {
     /// `(reached, release)` pause point of a self-promotion that retired its
     /// predecessor and has no new member yet (#4684).
     pub(crate) pause_promotion: ReplicaSeedGate,
+    /// Stalls the Raft core of the partition's next promoted member before it
+    /// counts its own vote, until its leadership wait has started and then for
+    /// the duration (#5061).
+    pub(crate) stall_election: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
+    /// Starts the duration of the partition's stalled election (#5061).
+    election_stall_start: promotion_stall_probe::PartitionSignal,
+    /// How long the leadership wait of the stalled election took (#5061).
+    pub(crate) stalled_election_wait: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
+    /// Stalls the Raft core of the partition's member until its seed-snapshot
+    /// wait has started and then for the duration (#5061).
+    pub(crate) stall_seed_snapshot: Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
+    /// How long the stalled seed-snapshot wait took (#5061).
+    pub(crate) stalled_seed_snapshot_wait:
+        Arc<std::sync::Mutex<Option<(u64, std::time::Duration)>>>,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
@@ -7983,17 +8078,6 @@ struct RecoveryState {
     established: std::collections::HashSet<u64>,
     /// Per-partition post-promote hold-down countdown (Option C damping).
     holddown: std::collections::HashMap<u64, u32>,
-}
-
-/// The latest lease digest received from a partition's leader: the leases it held
-/// `(job_key, deadline)`. Held in the soft lease table and consumed by a
-/// newly-promoted leader to recover in-flight leases.
-#[derive(Clone, Debug)]
-struct ReceivedDigest {
-    leases: Vec<(u64, u64)>,
-    /// `(job_key, worker)` attribution for the leases (#963); empty from an
-    /// older sender.
-    workers: std::collections::HashMap<u64, String>,
 }
 
 /// The resolved active-backlog admission policy (see
@@ -15281,7 +15365,7 @@ impl ServerImpl {
         timeout: u64,
         fetch_variable: Option<&[String]>,
         with_lease: bool,
-    ) -> Vec<models::ActivatedJobResult> {
+    ) -> Vec<GrantedJob> {
         let link = match self.peer_link(node).await {
             Ok(l) => l,
             Err(_) => return Vec::new(),
@@ -15308,8 +15392,7 @@ impl ServerImpl {
                 if let Some(backlog) = body.get("backlog").and_then(|v| v.as_i64()) {
                     crate::falcon::record_peer_backlog(node, backlog);
                 }
-                let jobs_val = body.get("jobs").cloned().unwrap_or(body);
-                decode_peer_vec::<models::ActivatedJobResult>(jobs_val).unwrap_or_default()
+                GrantedJob::from_peer_body(body)
             }
             _ => Vec::new(),
         }
@@ -16002,17 +16085,14 @@ impl ServerImpl {
         }
         // Scoped to this instance through the `instance_key` indexes; the
         // filter below is a belt-and-braces guard on the scoped read.
-        let states = self.collect_wait_states(&|_| true, Some(key));
-        // #2704: re-authorize after the read: the waits were collected
-        // before this check, so they belong to the process judged here even
-        // if the instance migrated since the preflight.
+        let states = self.collect_wait_states(&|_| true, Some(key))?;
+        // #2704: re-authorize after the read, on the process each wait was
+        // read under: the instance may have migrated since the preflight. A
+        // wait no process is known for refuses nothing; it is not counted.
         let visible = self.read_scope(ReadFamily::ProcessInstance).await;
-        if !visible.is_all()
-            && !self
-                .store
-                .process_instance(key)
-                .is_some_and(|i| visible.admits(&i.process_definition_id))
-            && !states.is_empty()
+        if states
+            .iter()
+            .any(|w| w.process_id.as_deref().is_some_and(|p| !visible.admits(p)))
         {
             return Ok(Resp::Status403_Forbidden(
                 ReadFamily::ProcessInstance.forbidden(),
@@ -16021,7 +16101,7 @@ impl ServerImpl {
         let items = wait_state_statistics(
             states
                 .iter()
-                .filter(|w| w.process_instance_key == key)
+                .filter(|w| w.process_instance_key == key && w.visible_in(&visible))
                 .map(|w| (w.element_instance_key, w.element_id.as_str())),
         );
         Ok(Resp::Status200_TheProcessInstanceWaitStateStatisticsResult(
@@ -16036,9 +16116,14 @@ impl ServerImpl {
         use apis::form::GetFormByKeyResponse as Resp;
         use nanobpmn_search::get::Lookup;
 
+        // #4136: a form the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::Form).await;
         Ok(
             match nanobpmn_search::get::get_form_by_key(&self.read_source(), &path_params.form_key)
             {
+                Lookup::Found(r) if !visible.admits(&r.form_id) => {
+                    Resp::Status403_Forbidden(ReadFamily::Form.forbidden())
+                }
                 Lookup::Found(r) => Resp::Status200_TheFormIsSuccessfullyReturned(r),
                 Lookup::NotFound { title, detail } | Lookup::Invalid { title, detail } => {
                     Resp::Status404_TheFormWithTheGivenKeyWasNotFound(problem(title, 404, detail))
@@ -16158,9 +16243,19 @@ impl ServerImpl {
     > {
         use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as Resp;
 
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let matched = match self.matched_message_subscriptions(filter, SubscriptionHistory::Exclude)
-        {
+        // #4136: the scope is part of the filter, before any count.
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
+        let mut filter = body.as_ref().and_then(|q| q.filter.clone());
+        if !visible.is_all() {
+            let f = filter.get_or_insert_with(models::MessageSubscriptionFilter::new);
+            crate::read_authz::restrict_string_filter(&mut f.process_definition_id, &visible);
+        }
+        let filter = filter.as_ref();
+        let matched = match self.matched_message_subscriptions(
+            filter,
+            SubscriptionHistory::Exclude,
+            !visible.is_all(),
+        ) {
             Ok(m) => m,
             Err(n) => return Ok(search::message_subscriptions::narrow_response!(n, Resp)),
         };
@@ -17241,6 +17336,29 @@ impl ServerImpl {
                 )));
             }
         };
+
+        // #4136: the start form (or its absence) of a definition the caller
+        // cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::ProcessDefinition).await;
+        // A restricted caller whose lookup finds no definition gets the 404
+        // now: a definition deployed before the form lookup below must not
+        // bypass this check (fail closed).
+        if !visible.is_all() {
+            match self.store.process_definition_by_key(key) {
+                None => {
+                    return Ok(Resp::Status404_NotFound(rejection(
+                        ProblemKind::NotFound,
+                        format!("No process definition with key {key}."),
+                    )));
+                }
+                Some(definition) if !visible.admits(&definition.process_id) => {
+                    return Ok(Resp::Status403_Forbidden(
+                        ReadFamily::ProcessDefinition.forbidden(),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
 
         // Process definitions are replicated to every node, so a local lookup is
         // authoritative. `None` => no such definition; `Some(None)` => the
@@ -24107,7 +24225,11 @@ impl ServerImpl {
             me,
             openraft::BasicNode::new(topology.peer_addr(me as u32).unwrap_or("").to_string()),
         );
-        if let Err(e) = part.initialize(members).await {
+        #[cfg(not(test))]
+        let initialize = part.initialize(members);
+        #[cfg(test)]
+        let initialize = self.initialize_with_stalled_election(p, &part, members);
+        if let Err(e) = initialize.await {
             tracing::error!("leader-durable: promote partition {p} failed to initialize: {e}");
             self_promotion_server::retire_uninstalled_member(&part).await;
             return None;
@@ -24134,20 +24256,32 @@ impl ServerImpl {
         // is already established it never re-promotes `p` at a climbing epoch
         // while the metric merely lags. The budget comfortably exceeds the raft
         // election ceiling (`NANOBPMN_RAFT_ELECTION_MAX_MS`, default 1s).
-        if let Err(e) = part
-            .wait_for_self_leadership(std::time::Duration::from_millis(
-                LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS,
-            ))
-            .await
-        {
-            tracing::warn!(
-                "leader-durable: node {me} could not promote itself leader of partition {p} (epoch {epoch}): {e}"
-            );
-            return None;
+        // No tick retries an observer promotion, so it waits longer (#5061).
+        let wait = std::time::Duration::from_millis(if require_seeded {
+            OBSERVER_PROMOTION_WAIT_MS
+        } else {
+            LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS
+        });
+        let leading = part.wait_for_self_leadership(wait);
+        #[cfg(test)]
+        let leading = self.start_election_stall_once_waiting(p, leading);
+        match leading.await {
+            Ok(true) => tracing::info!(
+                "leader-durable: node {me} promoted itself leader of partition {p} (epoch {epoch})"
+            ),
+            // Still electing: the caller checks the leadership again.
+            Ok(false) => tracing::warn!(
+                "leader-durable: node {me} does not lead partition {p} (epoch {epoch}) yet: its \
+                 election did not finish within {wait:?}"
+            ),
+            Err(e) => {
+                tracing::warn!(
+                    "leader-durable: node {me} could not promote itself leader of partition {p} \
+                     (epoch {epoch}): {e}"
+                );
+                return None;
+            }
         }
-        tracing::info!(
-            "leader-durable: node {me} promoted itself leader of partition {p} (epoch {epoch})"
-        );
         Some(part)
     }
 
@@ -24525,14 +24659,25 @@ impl ServerImpl {
         part: &crate::raft::RaftPartition,
         p: u64,
     ) -> bool {
+        self.ensure_promotion_seed_snapshot_within(part, p, LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS)
+            .await
+    }
+
+    /// [`Self::ensure_promotion_seed_snapshot`] with an explicit bound.
+    async fn ensure_promotion_seed_snapshot_within(
+        &self,
+        part: &crate::raft::RaftPartition,
+        p: u64,
+        wait_ms: u64,
+    ) -> bool {
         let purged = part.raft.metrics().borrow().purged.is_some();
         let compaction = if purged {
             None
         } else {
-            Some(
-                part.compact_to_applied(LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS)
-                    .await,
-            )
+            let compacting = part.compact_to_applied(wait_ms);
+            #[cfg(test)]
+            let compacting = self.stall_seed_snapshot_once_waiting(part, p, compacting);
+            Some(compacting.await)
         };
         if let Some(Err(e)) = &compaction {
             tracing::warn!(
@@ -27656,6 +27801,7 @@ impl ServerImpl {
         partition: u64,
         leases: Vec<(u64, u64)>,
         workers: Vec<(u64, String)>,
+        activated_at: Vec<(u64, u64)>,
         _sent_at: u64,
     ) {
         if !self.lease_digest {
@@ -27666,10 +27812,11 @@ impl ServerImpl {
             .unwrap_or_else(|e| e.into_inner())
             .insert(
                 partition,
-                ReceivedDigest {
-                    leases,
+                Arc::new(ReceivedDigest {
+                    leases: leases.into_iter().collect(),
                     workers: workers.into_iter().collect(),
-                },
+                    activated_at: activated_at.into_iter().collect(),
+                }),
             );
     }
 
@@ -27690,6 +27837,13 @@ impl ServerImpl {
     /// redelivery window slightly; it never affects correctness (at-least-once is
     /// preserved by the leases themselves and lenient completion).
     async fn run_lease_digest(&self, now: u64) {
+        self.released_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, released| {
+                released.prune(now);
+                !released.0.is_empty()
+            });
         let led = self.led_partitions();
         let node_id = self.engine.topology().node_id;
         for p in led {
@@ -27698,40 +27852,44 @@ impl ServerImpl {
                 None => continue,
             };
             // 1. Recover a received digest (only present just after a promotion).
-            let stored = self
+            let digest = self
                 .lease_digests
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&p)
                 .cloned();
-            if let Some(digest) = stored {
-                let leases = digest.leases.clone();
-                let workers = digest.workers.clone();
-                let recover_handle = handle.clone();
-                recover_handle
+            if let Some(digest) = digest {
+                let released = self.released_leases.clone();
+                let recovered = digest.clone();
+                handle
                     .with(move |journal| {
-                        for (job_key, deadline) in &leases {
-                            let worker = workers.get(job_key).map(String::as_str);
-                            journal.recover_lease(*job_key, *deadline, worker, now);
-                        }
+                        recover_digest_leases(
+                            &released,
+                            p,
+                            &recovered,
+                            |job_key, deadline, worker, activated_at| {
+                                journal.recover_lease(job_key, deadline, worker, activated_at, now);
+                            },
+                        );
                     })
                     .await;
                 // Drop the digest once every lease in it has expired: there is
-                // nothing left to recover and we must not pin stale state.
-                let max_deadline = digest.leases.iter().map(|(_, d)| *d).max().unwrap_or(0);
-                if max_deadline <= now {
-                    self.lease_digests
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&p);
+                // nothing left to recover and we must not pin stale state. A
+                // newer one may have come in meanwhile; the next tick has it.
+                if digest.leases.values().all(|deadline| *deadline <= now) {
+                    let mut digests = self.lease_digests.lock().unwrap_or_else(|e| e.into_inner());
+                    if digests.get(&p).is_some_and(|d| Arc::ptr_eq(d, &digest)) {
+                        digests.remove(&p);
+                    }
                 }
             }
             // 2. Broadcast our current leases to this partition's followers.
-            let (leases, workers) = handle
+            let (leases, workers, activated_at) = handle
                 .with(|journal| {
                     (
                         journal.activated_leases(),
                         journal.activated_lease_workers(),
+                        journal.activated_lease_instants(),
                     )
                 })
                 .await;
@@ -27748,7 +27906,13 @@ impl ServerImpl {
                 if let Ok(link) = self.peers.link(follower).await {
                     // Fire-and-forget: a failed send just skips this round.
                     let _ = link
-                        .send_lease_digest(p, leases.clone(), workers.clone(), now)
+                        .send_lease_digest(
+                            p,
+                            leases.clone(),
+                            workers.clone(),
+                            activated_at.clone(),
+                            now,
+                        )
                         .await;
                 }
             }
@@ -30717,17 +30881,12 @@ impl ServerImpl {
     ) -> Result<(Arc<Vec<Event>>, Commit), (u16, String)> {
         let server = self.clone();
         let proposal = nano_server_storage::caller_scope::spawn(async move {
-            let outcome = server
-                .propose_partition_command_ref(
-                    key,
-                    command,
-                    record_stream_outcome,
-                    operation_reference,
-                )
-                .await;
+            let (events, reads) = server
+                .propose_partition_outcome(key, command, record_stream_outcome, operation_reference)
+                .await?;
             // The effects ride on the detached proposal, so they still run when
             // the caller's bounded wait gave up first (#3270).
-            settle_job_proposal(outcome, on_durable).await
+            settle_job_proposal(Ok((events, Commit::ready())), reads.job_error, on_durable).await
         });
         bound_job_proposal(proposal, crate::falcon::job_ack_timeout()).await
     }
@@ -30781,25 +30940,20 @@ impl ServerImpl {
     > {
         self.propose_partition_outcome(0, command, false, None)
             .await
+            .map(|(events, reads)| (events, reads.deployment))
     }
 
     /// The shared Raft propose funnel behind
     /// [`propose_partition_command_ref`](Self::propose_partition_command_ref)
     /// and [`propose_deployment`](Self::propose_deployment): the committed
-    /// events plus any apply-time deployment resolution.
+    /// events plus what the apply's own engine turn read.
     async fn propose_partition_outcome(
         &self,
         key: Key,
         command: Command,
         record_stream_outcome: bool,
         operation_reference: Option<i64>,
-    ) -> Result<
-        (
-            Arc<Vec<Event>>,
-            Option<nano_server_raft::deploy_resolution::DeploymentResolution>,
-        ),
-        (u16, String),
-    > {
+    ) -> Result<(Arc<Vec<Event>>, ApplyReads), (u16, String)> {
         self.propose_partition_outcome_kinded(
             key,
             command,
@@ -30818,13 +30972,7 @@ impl ServerImpl {
         command: Command,
         record_stream_outcome: bool,
         operation_reference: Option<i64>,
-    ) -> Result<
-        (
-            Arc<Vec<Event>>,
-            Option<nano_server_raft::deploy_resolution::DeploymentResolution>,
-        ),
-        Refusal,
-    > {
+    ) -> Result<(Arc<Vec<Event>>, ApplyReads), Refusal> {
         let p = partition_of(key);
         // Bounded completion write-pause (ADR 0019): while this node is handing
         // `p` back to its returning owner, pause job-mutation writes so the raft
@@ -30899,7 +31047,13 @@ impl ServerImpl {
         self.spawn_routing_if_needed(&response.events, operation_reference);
         self.observe_job_sojourn(&response.events, now_millis());
         self.record_adhoc_events(&response.events);
-        Ok((response.events, response.deployment))
+        Ok((
+            response.events,
+            ApplyReads {
+                deployment: response.deployment,
+                job_error: response.job_error,
+            },
+        ))
     }
 
     async fn job_worker_metadata(&self, job_key: Key) -> Option<(String, Option<String>)> {
@@ -31001,7 +31155,7 @@ impl ServerImpl {
     /// durable after a 503 timeout still settles; [`crate::falcon`] runs none.
     fn stream_job_effects(&self) -> JobEffects {
         let server = self.clone();
-        Box::new(move |events: &[Event]| {
+        Box::new(move |events: &[Event], _| {
             if settles_a_job(events) {
                 server.note_job_completion("stream");
             }
@@ -31035,7 +31189,7 @@ impl ServerImpl {
                     }
                     let effects = server.stream_job_effects();
                     let applied = Arc::clone(&events);
-                    let commit = run_after_durable(commit, move || effects(&applied));
+                    let commit = run_after_durable(commit, move || effects(&applied, None));
                     (events, commit)
                 })
             })
@@ -31162,10 +31316,7 @@ impl ServerImpl {
         .await
     }
 
-    /// Activates up to `max_jobs` of `job_type` for `worker` and returns the
-    /// projected REST job results. Thin wrapper over [`Self::try_activate`] so the
-    /// stream dispatcher reuses the exact activation + off-thread variable
-    /// encoding path as the REST `activateJobs`.
+    /// The jobs of [`Self::try_activate`], as their worker sees them.
     #[cfg(test)]
     pub(crate) async fn activate_for_stream(
         &self,
@@ -31186,6 +31337,8 @@ impl ServerImpl {
         .await
     }
 
+    /// [`Self::activate_for_stream`] with the choice of a lease token.
+    #[cfg(test)]
     pub(crate) async fn activate_for_stream_with_lease(
         &self,
         job_type: &str,
@@ -31204,6 +31357,9 @@ impl ServerImpl {
             with_lease,
         )
         .await
+        .into_iter()
+        .map(|granted| granted.job)
+        .collect()
     }
 
     /// The SLA mode currently in effect. Read live from the shared handle, so it
@@ -32255,12 +32411,7 @@ impl ServerImpl {
         body: &Option<models::ProcessDefinitionInstanceStatisticsQuery>,
     ) -> Result<apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse, ()> {
         use apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse as Resp;
-        let instances = match self
-            .statistics_instance_facts::<instance_collection::InstanceFact>(
-                instance_collection::InstanceFactQuery::ActiveInstances,
-            )
-            .await
-        {
+        let instances = match self.active_instance_facts().await {
             Ok(facts) => facts,
             Err((_, detail)) => {
                 return Ok(
@@ -32363,12 +32514,7 @@ impl ServerImpl {
         let id = &body.filter.process_definition_id;
         let mut groups: std::collections::BTreeMap<String, (i32, i64, i64)> =
             std::collections::BTreeMap::new();
-        let instances = match self
-            .statistics_instance_facts::<instance_collection::InstanceFact>(
-                instance_collection::InstanceFactQuery::ActiveInstances,
-            )
-            .await
-        {
+        let instances = match self.active_instance_facts().await {
             Ok(facts) => facts,
             Err((_, detail)) => {
                 return Ok(
@@ -38703,6 +38849,7 @@ async fn main() {
                         recovery.first_index,
                         &surviving,
                         ReadExporterCfg::from_env().tail_route(),
+                        Some(journal.engine_state()),
                     ) {
                         Ok(phases) => read_model.stage_boot_phases(0, phases),
                         Err(e) => {
@@ -42900,26 +43047,6 @@ enum DecisionHistoryListing {
 /// `deleteHistory` (#2478 review) or a filtered decision-deletion batch.
 type DecisionHistoryHolders =
     std::collections::BTreeMap<u64, std::collections::BTreeSet<Option<u32>>>;
-
-/// One element-instance wait state (job, message, user task, timer, signal
-/// or condition), as `searchElementInstanceWaitStates` and
-/// `getProcessInstanceWaitStateStatistics` (#3206) both read it.
-struct WaitState {
-    element_instance_key: u64,
-    /// The key of the wait's own source (job / subscription / user task /
-    /// timer), all from one engine key space. An element instance can
-    /// hold several waits (a job plus its boundary timer), so the
-    /// tiebreak and the pagination cursor are `(element_instance_key,
-    /// source_key)` — unique per row, as `query::paginate` requires.
-    source_key: u64,
-    process_instance_key: u64,
-    element_id: String,
-    element_type: String,
-    tenant_id: String,
-    /// The discriminated wait-state details; the wait-state type is
-    /// derived from it (`wait_state_type_of`), never stored alongside.
-    details: models::WaitStateDetails,
-}
 
 /// The 400 detail when a process-instance filter carries both the deprecated
 /// `batchOperationId` and `batchOperationKey` (spec/process-instances.yaml:

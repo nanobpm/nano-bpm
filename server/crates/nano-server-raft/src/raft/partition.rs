@@ -149,6 +149,10 @@ pub struct RaftPartition {
     /// wait for a fresh capture, not just a snapshot index an older (possibly
     /// stale) snapshot already covers.
     published_builds: Arc<AtomicU64>,
+    /// Test probe: the snapshot builds [`compact_to_applied`](Self::compact_to_applied)
+    /// has asked for, each counted once the core has the request.
+    #[cfg(test)]
+    compaction_triggers: AtomicU64,
     /// The halt seam shared with this member's state machine (#4497).
     sm_halt: Arc<super::halt::SmHalt>,
     /// The capped read-index checks of this group (#4706 review).
@@ -302,6 +306,20 @@ impl RaftPartition {
         self.published_builds.load(Ordering::SeqCst)
     }
 
+    /// Test hook: parks this member's next snapshot build once it is published,
+    /// before the core hears that it finished.
+    #[cfg(test)]
+    pub(super) fn arm_build_publish_barrier(&self, barrier: super::halt::BuildPublishBarrier) {
+        self.sm_halt.arm_build_publish_barrier(barrier);
+    }
+
+    /// Test hook: how many builds compactions have asked for. Once it moves, the
+    /// running compaction has read the published count it compares against.
+    #[cfg(test)]
+    pub(crate) fn compaction_trigger_count(&self) -> u64 {
+        self.compaction_triggers.load(Ordering::SeqCst)
+    }
+
     /// Boots a single-voter (RF=1) Raft group for `partition_id` on `node_id`,
     /// backed by `engine`, and initializes it so it elects itself leader. The
     /// returned partition is ready to accept [`propose`](Self::propose).
@@ -393,6 +411,8 @@ impl RaftPartition {
             outbound_open,
             suspended: std::sync::Mutex::new(false),
             published_builds,
+            #[cfg(test)]
+            compaction_triggers: AtomicU64::new(0),
             sm_halt,
             read_index,
             inbound: super::inbound::InboundRpcGate::default(),
@@ -507,6 +527,8 @@ impl RaftPartition {
             outbound_open,
             suspended: std::sync::Mutex::new(false),
             published_builds,
+            #[cfg(test)]
+            compaction_triggers: AtomicU64::new(0),
             sm_halt,
             read_index,
             inbound: super::inbound::InboundRpcGate::default(),
@@ -854,6 +876,8 @@ impl RaftPartition {
             outbound_open,
             suspended: std::sync::Mutex::new(false),
             published_builds,
+            #[cfg(test)]
+            compaction_triggers: AtomicU64::new(0),
             sm_halt,
             read_index,
             inbound: super::inbound::InboundRpcGate::default(),
@@ -1163,6 +1187,21 @@ impl RaftPartition {
                     .collect()
             })
             .await?)
+    }
+
+    /// Whether this member is the only voter by an old membership from the part
+    /// of a leader's log it was sent so far (#5040). Such a member is still
+    /// copying: it does not lead, and follows the leader. An error means its
+    /// core did not answer within `budget`.
+    pub async fn replays_old_membership(
+        &self,
+        budget: std::time::Duration,
+    ) -> anyhow::Result<bool> {
+        let me = self.node_id;
+        let read = self
+            .raft
+            .with_raft_state(move |s| s.is_replaying_own_sole_vote(&me));
+        Ok(tokio::time::timeout(budget, read).await??)
     }
 
     /// The last entry this member holds of its group's log, applied or not
@@ -1594,7 +1633,22 @@ impl RaftPartition {
         caller: Option<nanobpmn_engine_core::CallerClaims>,
     ) -> Result<ReplicatedItem, ProposeError> {
         self.batcher
-            .submit(command, now, operation_reference, caller)
+            .submit(command, now, operation_reference, caller, None)
+            .await
+    }
+
+    /// [`propose_result`](Self::propose_result) for a command decided on state
+    /// read in leadership term `term` (#4902). Refused with the retryable
+    /// [`ProposeError::Leader`] once that term ended, even when this node leads
+    /// again: another leader may have changed the state in between.
+    pub async fn propose_result_in_term(
+        &self,
+        command: Command,
+        now: u64,
+        term: u64,
+    ) -> Result<ReplicatedItem, ProposeError> {
+        self.batcher
+            .submit(command, now, None, crate::caller::current(), Some(term))
             .await
     }
 
@@ -1894,12 +1948,14 @@ impl RaftPartition {
         // pre-#2229 deployments), and `trigger().snapshot()` only queues the
         // build. Purging before the new capture is current would let a
         // replica install the stale one.
+        //
+        // Trigger again on every pass (#5061): the core ignores a trigger while
+        // it is building, and a build counts as published before the core hears
+        // that it finished. A single trigger sent in between is lost, and the
+        // build waited for here would never start. Nor is a new build enough to
+        // stop: one that was already running can have captured an index below
+        // `applied`.
         let builds_before = self.published_builds.load(Ordering::SeqCst);
-        self.raft
-            .trigger()
-            .snapshot()
-            .await
-            .map_err(|e| format!("trigger snapshot: {e}"))?;
         while self.published_builds.load(Ordering::SeqCst) <= builds_before
             || self.compaction_indices().1 < applied
         {
@@ -1908,6 +1964,13 @@ impl RaftPartition {
                     "a fresh snapshot at index {applied} was not published in time"
                 ));
             }
+            self.raft
+                .trigger()
+                .snapshot()
+                .await
+                .map_err(|e| format!("trigger snapshot: {e}"))?;
+            #[cfg(test)]
+            self.compaction_triggers.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         self.raft
