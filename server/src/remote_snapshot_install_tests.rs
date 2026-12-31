@@ -92,6 +92,7 @@ fn spawn_live_exporter(
         0,
         None,
         None,
+        None,
         #[cfg(feature = "console")]
         server.trace_store.clone(),
     );

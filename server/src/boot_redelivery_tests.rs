@@ -296,7 +296,7 @@ fn export_batch_base_derives_the_run_start() {
     assert_eq!(export_batch_base([(5, Some(2))]), None);
 }
 
-/// A sink recording the order of exports and archiving steps.
+/// A sink recording the order of exports and what it is told after them.
 struct StepSink {
     steps: mpsc::Sender<&'static str>,
 }
@@ -309,22 +309,17 @@ impl ProjectionSink for StepSink {
             inflight_delta: 0,
         })
     }
-    fn pace_capture(&self, behind: bool) -> bool {
+    fn set_projection_behind(&self, behind: bool) {
         self.steps
-            .send(if behind { "pace behind" } else { "pace" })
+            .send(if behind { "behind" } else { "idle" })
             .unwrap();
-        false
-    }
-    fn capture_when_idle(&self) -> bool {
-        self.steps.send("idle").unwrap();
-        false
     }
 }
 
-/// #4534: the exporter thread offers its sink an archiving step after each
-/// exported batch, and drains the archiving once it goes idle.
+/// #4495: the exporter thread tells its sink after each exported batch, and
+/// when it goes idle, that nothing waits, so the sink's own thread may archive.
 #[tokio::test]
-async fn the_exporter_paces_archiving_after_exports_and_when_idle() {
+async fn the_exporter_tells_the_sink_whether_batches_wait() {
     let server = ServerImpl::default();
     let (steps, seen) = mpsc::channel();
     let (tx, rx) = mpsc::channel::<ExportBatch>();
@@ -348,6 +343,7 @@ async fn the_exporter_paces_archiving_after_exports_and_when_idle() {
         0,
         None,
         None,
+        None,
         #[cfg(feature = "console")]
         server.trace_store.clone(),
     );
@@ -355,7 +351,7 @@ async fn the_exporter_paces_archiving_after_exports_and_when_idle() {
         seen.recv_timeout(std::time::Duration::from_secs(60))
             .expect("the exporter takes a step")
     };
-    assert_eq!([next(), next(), next()], ["export", "pace", "idle"]);
+    assert_eq!([next(), next(), next()], ["export", "idle", "idle"]);
     drop(tx);
 }
 
@@ -392,15 +388,19 @@ fn metrics_after_exporting(
         0,
         None,
         None,
+        None,
         #[cfg(feature = "console")]
         server.trace_store.clone(),
     );
-    // The first idle step comes after every queued batch was projected.
-    while seen
-        .recv_timeout(std::time::Duration::from_secs(60))
-        .expect("the exporter takes a step")
-        != "idle"
-    {}
+    // Idle once after the last queued batch, then when it waits for the next:
+    // by then everything about the last one is recorded.
+    let mut idle = 0;
+    while idle < 2 {
+        let step = seen
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the exporter takes a step");
+        idle += usize::from(step == "idle");
+    }
     crate::metrics::gather()
 }
 
@@ -450,8 +450,8 @@ impl ProjectionSink for UnacknowledgedSink {
     fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
         self.steps.export_at(base, events)
     }
-    fn capture_when_idle(&self) -> bool {
-        self.steps.capture_when_idle()
+    fn set_projection_behind(&self, behind: bool) {
+        self.steps.set_projection_behind(behind);
     }
     fn acknowledged_watermark(&self) -> Option<u64> {
         Some(0)
@@ -486,8 +486,8 @@ impl ProjectionSink for StagedSink {
     fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
         self.steps.export_at(base, events)
     }
-    fn capture_when_idle(&self) -> bool {
-        self.steps.capture_when_idle()
+    fn set_projection_behind(&self, behind: bool) {
+        self.steps.set_projection_behind(behind);
     }
     fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
         Some(nanobpmn_read_model::ExportStages {
@@ -528,8 +528,9 @@ async fn the_exporter_reports_projection_stages_per_partition() {
         ))
     };
     for s in crate::metrics::ProjectionStage::ALL {
-        if s == crate::metrics::ProjectionStage::Prune {
-            // Retention is off: nothing was pruned.
+        use crate::metrics::ProjectionStage::{Capture, Prune};
+        if matches!(s, Capture | Prune) {
+            // Retention is off, and archiving is not the exporter's (#4495).
             continue;
         }
         assert_eq!(stage(s.label(), "count"), 1.0, "stage {}", s.label());
@@ -630,6 +631,7 @@ async fn a_fixed_count_sweep_projects_between_its_chunks() {
         0,
         None,
         None,
+        None,
         #[cfg(feature = "console")]
         server.trace_store.clone(),
     );
@@ -647,6 +649,87 @@ async fn a_fixed_count_sweep_projects_between_its_chunks() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     drop(tx);
+}
+
+/// #4495: a fixed-count sweep never archives. It keeps the instances the
+/// capture worker has not archived yet, and the idle exporter evicts them once
+/// they are, without another batch. The capture stage reports the worker's
+/// holds.
+#[tokio::test]
+async fn an_idle_exporter_prunes_again_once_the_worker_archived() {
+    const INSTANCES: usize = 5 * nanobpmn_read_model::EVICT_HOLD_INSTANCES;
+    const KEEP: usize = 10;
+    let dir = std::env::temp_dir().join(format!("nanobpm-4495-sweep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let history: Vec<Event> = (1..=INSTANCES as u64)
+        .flat_map(|instance_key| {
+            [
+                Event::ProcessInstanceCreated {
+                    instance_key,
+                    process_id: "p".to_string(),
+                    variables: std::collections::BTreeMap::new(),
+                    created_at: 1,
+                    tags: Vec::new(),
+                    business_id: None,
+                    process_definition_key: 1,
+                    version: 1,
+                    parent_process_instance_key: None,
+                    parent_element_instance_key: None,
+                },
+                Event::ProcessInstanceCompleted { instance_key },
+            ]
+        })
+        .collect();
+    let server = ServerImpl::default();
+    let store = Arc::new(ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap());
+    let worker = crate::start_capture_worker(4495, &store).unwrap();
+    assert!(worker.is_some());
+    let (tx, rx) = mpsc::channel::<ExportBatch>();
+    tx.send(ExportBatch::events(Arc::new(history), 0)).unwrap();
+    spawn_exporter(
+        4495,
+        Vec::new(),
+        Default::default(),
+        false,
+        rx,
+        store.clone(),
+        Arc::new(AtomicU64::new(0)),
+        ShardRetention::Fixed(KEEP),
+        server.engine.clone(),
+        server.instances_changed.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        None,
+        server.activity.clone(),
+        None,
+        Default::default(),
+        0,
+        None,
+        None,
+        worker,
+        #[cfg(feature = "console")]
+        server.trace_store.clone(),
+    );
+    let started = std::time::Instant::now();
+    while store.exported_position() == 0 || store.instance_count() != KEEP {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "{} instances stay without another batch",
+            store.instance_count()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // The exporter thread stops its worker and releases the store.
+    drop(tx);
+    while Arc::strong_count(&store) > 1 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Every hold is reported once the worker has stopped.
+    let holds = "nanobpm_projection_stage_seconds_count{partition=\"4495\",stage=\"capture\"}";
+    assert!(metric(&crate::metrics::gather(), holds).is_some_and(|n| n >= 1.0));
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #4603: the record that closes a Raft entry dates its events, so a window

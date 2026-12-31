@@ -289,6 +289,33 @@ async fn run_cold_in<T: Send + 'static>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveLookupIncomplete(pub String);
 
+/// Whether this node can tell what partition `p`'s archive holds: it has the
+/// deletion tombstones (#2717), and the segments are where it reads them
+/// ([`ConsoleServer::archive_partitions`]).
+fn owns_archive(
+    store: &nano_server_storage::readstore::ReadModel,
+    readable: Option<&std::collections::BTreeSet<u64>>,
+    p: u64,
+) -> bool {
+    store.owns_partition(p) && readable.is_none_or(|r| r.contains(&p))
+}
+
+/// Reports in `coverage` every partition of `partitions` that `store` covers
+/// and whose archive this node cannot read (#4808). The archive itself does
+/// not tell: a directory without another owner's files just lists none.
+fn mark_unreadable(
+    store: &nano_server_storage::readstore::ReadModel,
+    readable: Option<&std::collections::BTreeSet<u64>>,
+    partitions: impl IntoIterator<Item = u64>,
+    coverage: &mut Coverage,
+) {
+    for p in partitions {
+        if store.owns_partition(p) && !owns_archive(store, readable, p) {
+            coverage.mark_not_owned(p);
+        }
+    }
+}
+
 /// Get-by-key fallback: `key` is not in the hot read model, so look it up in
 /// the archive. `Ok(None)` (404) when there is no archive or a complete read
 /// shows it does not hold the key; `Err` (503) when the read was incomplete,
@@ -316,12 +343,15 @@ pub(crate) async fn archived_instance_detail(
         return Ok(None);
     }
     let store = server.store().clone();
+    let readable = server.archive_partitions();
     // Decoding the archived child rows (per-row binding) runs on the admitted
     // blocking task under the read's deadline too, not on the async worker
     // after it (#2734).
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
-        let (found, coverage) =
-            history_cold::find_instance_in(&archive, &|p| store.owns_partition(p), key, b);
+        let owned = |p| owns_archive(&store, readable.as_ref(), p);
+        let (found, mut coverage) = history_cold::find_instance_in(&archive, &owned, key, b);
+        let partition = nanobpmn_engine_core::partition_of(key);
+        mark_unreadable(&store, readable.as_ref(), [partition], &mut coverage);
         store.record_instance_history_deletion_boundaries(&coverage.manifest_entries);
         (
             found.map(|(rec, at)| (decode_archived(key, &rec, &at), at)),
@@ -691,12 +721,13 @@ pub async fn instances_with_archive<E>(
             ),
             Some(dir) => {
                 let store = server.store().clone();
+                let readable = server.archive_partitions();
                 let gen_dir = dir.clone();
                 let read = run_cold(ColdBudget::default(), move |b| {
                     let mut rows = Vec::new();
                     let mut deferred = Vec::new();
                     let mut undecodable = 0u64;
-                    let owned = |p| store.owns_partition(p);
+                    let owned = |p| owns_archive(&store, readable.as_ref(), p);
                     // The generation is taken before the scan, under the scan's
                     // own deadline (one listing for an exporter): compared after
                     // the hot fetch below.
@@ -733,6 +764,8 @@ pub async fn instances_with_archive<E>(
                             }
                             ControlFlow::Continue(())
                         });
+                    let partitions = store.shards().into_iter().map(|(p, _)| p);
+                    mark_unreadable(&store, readable.as_ref(), partitions, &mut coverage);
                     coverage.corrupt_records = coverage.corrupt_records.saturating_add(undecodable);
                     store.record_instance_history_deletion_boundaries(&coverage.manifest_entries);
                     (rows, deferred, coverage, generation)
@@ -867,6 +900,17 @@ mod tests {
             suspended_date_ms: None,
             end_date_ms: None,
         }
+    }
+
+    /// A read of every partition's store must not call an archive complete for
+    /// partitions whose segments another node holds (#4808).
+    #[test]
+    fn an_archive_is_owned_only_where_its_segments_are_readable() {
+        let store = nano_server_storage::readstore::ReadModel::in_memory_partitions(&[0, 1]);
+        let own = std::collections::BTreeSet::from([1, 2]);
+        let owned = |readable| [0, 1, 2].map(|p| owns_archive(&store, readable, p));
+        assert_eq!(owned(None), [true, true, false]);
+        assert_eq!(owned(Some(&own)), [false, true, false]);
     }
 
     fn at(ms: u64) -> ArchivedAt {

@@ -217,6 +217,14 @@ where C: RaftTypeConfig
     /// Start to elect this node as leader
     #[tracing::instrument(level = "debug", skip(self))]
     pub(crate) fn elect(&mut self) {
+        // nanobpmn patch (nano-bpm#5040): every election starts here, on a timer or by an explicit
+        // command. A node that is sent the log from its start passes through old memberships. It must
+        // not lead beside the leader that sends them, and its own vote would hide that they are old.
+        if self.state.is_replaying_own_sole_vote(&self.config.id) {
+            tracing::debug!("the only voter by an old membership, do not elect");
+            return;
+        }
+
         let new_term = self.state.vote.leader_id().term + 1;
         let new_vote = Vote::new(new_term, self.config.id.clone());
 
@@ -489,6 +497,11 @@ where C: RaftTypeConfig
             "{}",
             func_name!()
         );
+
+        // nanobpmn patch (nano-bpm#5040): see `RaftState::is_replaying_own_sole_vote()`.
+        if leader_committed > self.state.leader_committed {
+            self.state.leader_committed = leader_committed.clone();
+        }
 
         let mut fh = self.following_handler();
         fh.commit_entries(leader_committed);
