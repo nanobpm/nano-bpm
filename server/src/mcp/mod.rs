@@ -39,6 +39,7 @@ pub(crate) mod processes_tools;
 use serde_json::{Value, json};
 
 use crate::ServerImpl;
+use crate::voter_route::{self, ReadRouted};
 
 /// The JSON-RPC 2.0 version string echoed on every response.
 const JSONRPC: &str = "2.0";
@@ -69,11 +70,22 @@ pub(crate) fn mcp_enabled() -> bool {
 /// registered [`ToolServer`]s so the banner/docs can never drift from what
 /// [`mcp_router`] actually mounts.
 pub(crate) fn mcp_endpoint_paths() -> Vec<&'static str> {
+    tool_servers().map(|s| s.path).collect()
+}
+
+/// Every registered [`ToolServer`], in mount order.
+fn tool_servers() -> impl Iterator<Item = ToolServer> {
     cluster_tools::cluster_tool_servers()
         .into_iter()
         .chain(processes_tools::processes_tool_servers())
-        .map(|s| s.path)
-        .collect()
+}
+
+/// Whether `body`, posted to `path`, is one MCP frame that only reads projected
+/// data. A peer answers no other MCP request (#4808).
+pub(crate) fn is_projected_read(path: &str, body: &[u8]) -> bool {
+    tool_servers().find(|s| s.path == path).is_some_and(|srv| {
+        serde_json::from_slice(body).is_ok_and(|frame| srv.reads_projected_data(&frame))
+    })
 }
 
 /// The startup-banner lines advertising the MCP endpoints under `base` (e.g.
@@ -113,6 +125,17 @@ pub(crate) struct Tool {
     pub(crate) dispatch: for<'a> fn(&'a ServerImpl, Value) -> DispatchFuture<'a>,
 }
 
+/// Read tools that read no projected data: the topology, and two operations
+/// that are not implemented.
+const NOT_PROJECTED_TOOLS: [&str; 3] =
+    ["getClusterStatus", "getTopology", "searchUserTaskVariables"];
+
+impl Tool {
+    fn reads_projected_data(&self) -> bool {
+        self.read_only && !NOT_PROJECTED_TOOLS.contains(&self.name)
+    }
+}
+
 /// The boxed future a tool dispatch returns (the `*_impl` handlers are async).
 pub(crate) type DispatchFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>>;
@@ -144,6 +167,22 @@ pub(crate) struct DynamicTools {
 impl ToolServer {
     fn find(&self, name: &str) -> Option<&Tool> {
         self.tools.iter().find(|t| t.name == name)
+    }
+
+    /// Whether `frame` only reads projected data, so any complete voter can
+    /// answer it (#4808). A notification (no `id`) is never answered.
+    fn reads_projected_data(&self, frame: &Value) -> bool {
+        frame.get("id").is_some()
+            && match frame.get("method").and_then(Value::as_str) {
+                // The per-process tools come from the deployed definitions.
+                Some("tools/list") => self.dynamic.is_some(),
+                Some("tools/call") => frame
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .and_then(|name| self.find(name))
+                    .is_some_and(Tool::reads_projected_data),
+                _ => false,
+            }
     }
 
     /// Build the `tools/list` result payload: dynamic tools (resolved now)
@@ -209,20 +248,18 @@ impl ToolServer {
 /// `every_mcp_route_sits_behind_auth` test guards that invariant.
 pub(crate) fn mcp_router(server: ServerImpl) -> axum::Router {
     let mut app = axum::Router::new();
-    let servers = cluster_tools::cluster_tool_servers()
-        .into_iter()
-        .chain(processes_tools::processes_tool_servers());
-    for srv in servers {
+    let routed = std::sync::Arc::new(ReadRouted::new(server.clone()));
+    for srv in tool_servers() {
         // Each tool server is shared by every request to its path.
         let srv = std::sync::Arc::new(srv);
-        let server = server.clone();
+        let routed = std::sync::Arc::clone(&routed);
         app = app.route(
             srv.path,
             axum::routing::post(
                 move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
-                    let server = server.clone();
+                    let routed = std::sync::Arc::clone(&routed);
                     let srv = srv.clone();
-                    async move { handle_http(&server, &srv, &headers, &body).await }
+                    async move { handle_http(&routed, &srv, &headers, &body).await }
                 },
             ),
         );
@@ -344,7 +381,7 @@ fn origin_allowed(origin: &str) -> bool {
 /// dispatch, serialize the response. A stateless POST → single JSON-RPC
 /// response (no SSE stream); a notification → HTTP 202 with no body.
 async fn handle_http(
-    server: &ServerImpl,
+    routed: &ReadRouted,
     srv: &ToolServer,
     headers: &axum::http::HeaderMap,
     body: &[u8],
@@ -364,7 +401,7 @@ async fn handle_http(
                 .into_response();
         }
     };
-    match handle_message(server, srv, frame).await {
+    match handle_message(routed, srv, frame).await {
         Some(resp) => (StatusCode::OK, axum::Json(resp)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -379,9 +416,9 @@ const MAX_BATCH: usize = 100;
 /// responses are aggregated into an array, and a batch of only notifications
 /// yields `None` (HTTP 202). An empty or oversized batch is a single
 /// `-32600`.
-async fn handle_message(server: &ServerImpl, srv: &ToolServer, frame: Value) -> Option<Value> {
+async fn handle_message(routed: &ReadRouted, srv: &ToolServer, frame: Value) -> Option<Value> {
     let Value::Array(entries) = frame else {
-        return handle_frame(server, srv, frame).await;
+        return answer_frame(routed, srv, frame).await;
     };
     if entries.is_empty() {
         return Some(rpc_error(
@@ -399,11 +436,61 @@ async fn handle_message(server: &ServerImpl, srv: &ToolServer, frame: Value) -> 
     }
     let mut out = Vec::new();
     for entry in entries {
-        if let Some(resp) = handle_frame(server, srv, entry).await {
+        if let Some(resp) = answer_frame(routed, srv, entry).await {
             out.push(resp);
         }
     }
     (!out.is_empty()).then_some(Value::Array(out))
+}
+
+/// Dispatches one frame, a read of projected data on a voter that can answer it
+/// completely (`voter_route`, #4808).
+async fn answer_frame(routed: &ReadRouted, srv: &ToolServer, frame: Value) -> Option<Value> {
+    if !srv.reads_projected_data(&frame) {
+        return handle_frame(routed.base(), srv, frame).await;
+    }
+    let local = async { handle_frame(routed.as_ref(), srv, frame.clone()).await };
+    match Box::pin(voter_route::route_frame(
+        routed.base(),
+        srv.path,
+        &frame,
+        local,
+    ))
+    .await
+    {
+        Ok(answer) => answer,
+        Err(response) => Some(peer_answer(&frame, *response).await),
+    }
+}
+
+/// A peer's HTTP response to `frame` as the answer to it. An HTTP error is a
+/// failed tool call, or a JSON-RPC internal error when no tool was called.
+async fn peer_answer(frame: &Value, response: axum::response::Response) -> Value {
+    let status = response.status();
+    // Bounded where the peer's answer was read (`voter_route`).
+    let body: Value = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null);
+    if status == axum::http::StatusCode::OK && body.is_object() {
+        return body;
+    }
+    let detail = body
+        .get("detail")
+        .and_then(Value::as_str)
+        .unwrap_or("another node sent an answer that is not an MCP response");
+    let status = if status.is_success() {
+        502
+    } else {
+        status.as_u16()
+    };
+    let id = frame.get("id").cloned().unwrap_or(Value::Null);
+    if frame.get("method").and_then(Value::as_str) == Some("tools/call") {
+        rpc_result(id, tool_error_result(detail, status))
+    } else {
+        rpc_error(id, -32603, detail)
+    }
 }
 
 /// A validated JSON-RPC 2.0 envelope. `id` is `None` for a notification.
@@ -633,6 +720,66 @@ mod tests {
 
     /// The vendored Camunda snapshot the parity guard compares against.
     const SNAPSHOT: &str = include_str!("../../tests/mcp/tools-schema-snapshot.json");
+
+    /// Every tool is classified, so a new one is not served from a store that
+    /// may miss rows (#4808).
+    #[test]
+    fn reads_of_projected_data_are_the_read_tools_except_the_listed_ones() {
+        let call = |name: &str| json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name } });
+        let routed: Vec<_> = cluster_server()
+            .tools
+            .iter()
+            .map(|t| t.name)
+            .filter(|n| is_projected_read("/mcp/cluster", call(n).to_string().as_bytes()))
+            .collect();
+        assert_eq!(
+            routed,
+            [
+                "getIncident",
+                "searchIncidents",
+                "getProcessDefinition",
+                "getProcessDefinitionXml",
+                "searchProcessDefinitions",
+                "getProcessInstance",
+                "searchProcessInstances",
+                "getUserTask",
+                "searchUserTasks",
+                "getVariable",
+                "searchVariables",
+            ]
+        );
+        let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string();
+        assert!(is_projected_read("/mcp/processes", list.as_bytes()));
+        assert!(!is_projected_read("/mcp/cluster", list.as_bytes()));
+    }
+
+    /// A voter that cannot be reached is a failed call with the request's id,
+    /// never an empty result.
+    #[tokio::test]
+    async fn a_refused_read_is_an_error_that_answers_the_frame() {
+        let refused = || {
+            crate::error_parity::problem_response(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "no voter",
+                "/mcp/cluster",
+                None,
+            )
+        };
+        let call = peer_answer(&json!({ "id": 7, "method": "tools/call" }), refused()).await;
+        assert_eq!(call["id"], 7);
+        assert_eq!(call["result"]["isError"], true);
+        let text = call["result"]["content"][0]["text"].as_str().unwrap();
+        let problem: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            (&problem["status"], &problem["detail"]),
+            (&json!(503), &json!("no voter"))
+        );
+        let list = peer_answer(&json!({ "id": 8, "method": "tools/list" }), refused()).await;
+        assert_eq!(
+            (&list["id"], &list["error"]["message"]),
+            (&json!(8), &json!("no voter"))
+        );
+    }
 
     fn cluster_server() -> ToolServer {
         cluster_tool_servers().remove(0)

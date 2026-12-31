@@ -2115,6 +2115,22 @@ impl nano_server_console::ConsoleServer for ServerImpl {
         &self.store
     }
 
+    fn change_signal(&self) -> &std::sync::Arc<crate::readstore::ReadModel> {
+        // The reads cover every partition then (`voter_route`, #4808).
+        self.voter_reads.as_ref().map_or(&self.store, |v| v.view())
+    }
+
+    fn archive_partitions(&self) -> Option<std::collections::BTreeSet<u64>> {
+        use nano_server_storage::history_cold::ColdSource;
+        // Only a partition's owner writes its segments to a directory, but a
+        // read of the voter stores covers every partition.
+        (self.local_reads && matches!(self.history_cold, ColdSource::Dir(_))).then(|| {
+            (0..self.engine.topology().num_partitions)
+                .filter(|p| self.engine.local_for_partition(*p).is_some())
+                .collect()
+        })
+    }
+
     fn trace_store(&self) -> &nano_trace_store::TraceStore {
         self.trace_store.as_ref()
     }

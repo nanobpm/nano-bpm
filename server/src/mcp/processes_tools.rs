@@ -733,6 +733,17 @@ fn list_tools(server: &ServerImpl) -> Result<Vec<Value>, String> {
     Ok(open_tools(server, None)?.iter().map(descriptor).collect())
 }
 
+/// The open tool of that full name. It reads the whole-table subscriptions:
+/// scan admission on a blocking worker, never a Tokio worker (#4392).
+async fn resolve_tool(server: &ServerImpl, name: &str) -> Result<Option<ProcessTool>, String> {
+    let server = server.clone();
+    let only = name.to_string();
+    crate::search::scan_blocking(move || open_tools(&server, Some(&only)))
+        .await
+        .map_err(|()| "the tool could not be resolved".to_string())?
+        .map(|tools| tools.into_iter().next())
+}
+
 /// `tools/call` for a dynamic tool name.
 async fn call_tool(server: &ServerImpl, name: String, args: Value) -> Value {
     // The subscription key is encoded after the last delimiter.
@@ -742,25 +753,25 @@ async fn call_tool(server: &ServerImpl, name: String, args: Value) -> Value {
     if !well_formed {
         return tool_error_result(&format!("Tool not found: {name}"), 404);
     }
-    // The open tools read the whole-table subscriptions: scan admission on a
-    // blocking worker, never a Tokio worker (#4392).
-    let resolved = {
-        let server = server.clone();
-        let only = name.clone();
-        crate::search::scan_blocking(move || open_tools(&server, Some(&only))).await
+    let resolved = match resolve_tool(server, &name).await {
+        // A store that lags or misses entries may not know the tool yet: only
+        // a complete one proves that it is gone (#4808).
+        Ok(None) => match crate::voter_route::current_view(server).await {
+            None => Ok(None),
+            Some(Ok(view)) => resolve_tool(&view, &name).await,
+            Some(Err(why)) => return tool_error_result(&why, 503),
+        },
+        resolved => resolved,
     };
-    let Ok(resolved) = resolved else {
-        return tool_error_result("the tool could not be resolved", 500);
-    };
-    let tools = match resolved {
-        Ok(tools) => tools,
+    let tool = match resolved {
+        Ok(Some(tool)) => tool,
+        Ok(None) => {
+            return tool_error_result(
+                &format!("Tool {name} has been removed. Please refresh the tool list."),
+                404,
+            );
+        }
         Err(msg) => return tool_error_result(&msg, 500),
-    };
-    let Some(tool) = tools.into_iter().next() else {
-        return tool_error_result(
-            &format!("Tool {name} has been removed. Please refresh the tool list."),
-            404,
-        );
     };
     let mut arguments = match args {
         Value::Object(m) => m,
