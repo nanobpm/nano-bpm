@@ -203,6 +203,9 @@ async fn running_instances_survive_restart_delayed_recovery_and_rebuild_and_comp
 /// connection to read its suspects and then for the write lock to retire them,
 /// the runtime's only worker keeps running other tasks. In both phases the
 /// blocking pool has no thread left to take that worker over.
+///
+/// The server has no exporter or maintenance thread, so the only caller that
+/// can wait for the shard's locks is the sweep.
 #[test]
 fn a_sweep_waiting_for_the_read_model_stops_no_other_task() {
     use std::sync::mpsc::channel;
@@ -216,7 +219,12 @@ fn a_sweep_waiting_for_the_read_model_stops_no_other_task() {
         .unwrap();
     let server = rt
         .block_on(rt.spawn(async {
-            let server = crate::subscription_placement_tests::single_node_multi_partition();
+            // Not `build_server`, which starts those threads.
+            let server = ServerImpl::new(
+                vec![Journal::in_memory()],
+                Arc::new(ReadModel::in_memory_partitions(&[0])),
+                cluster::Topology::single(1),
+            );
             assert_eq!(server.reconcile_orphans_once().await, 0);
             server
         }))
