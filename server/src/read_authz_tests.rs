@@ -2150,7 +2150,21 @@ async fn hidden_message_subscriptions_never_exhaust_a_restricted_search() {
         PermissionType::ReadProcessInstance,
     )
     .await;
-    for body in [serde_json::json!({}), sorted_by("messageName")] {
+    // `messageName` lists up to the widest the first read accepts: the retry
+    // binds more parameters than that read, and must accept the same filter.
+    let wide = |n: usize, mut body: serde_json::Value| {
+        let mut names: Vec<String> = (1..n).map(|i| format!("other-{i}")).collect();
+        names.push("m".into());
+        body["filter"] = serde_json::json!({ "messageName": { "$in": names } });
+        body
+    };
+    for body in [
+        serde_json::json!({}),
+        sorted_by("messageName"),
+        wide(997, serde_json::json!({})),
+        wide(998, serde_json::json!({})),
+        wide(998, sorted_by("messageName")),
+    ] {
         let q = Some(serde_json::from_value(body.clone()).expect("a query"));
         let open = as_alice(async {
             ok!(

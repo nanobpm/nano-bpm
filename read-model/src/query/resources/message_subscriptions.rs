@@ -501,6 +501,59 @@ pub const MAX_CANDIDATE_PARAMS: usize = 999;
 /// [`MAX_CANDIDATE_PARAMS`]: callers map exactly this to a 400.
 pub const TOO_MANY_VALUES: &str = "filter lists exceed the bound on values per search";
 
+/// The `WHERE` terms of `predicates` for a statement that binds `reserved`
+/// parameters of its own (a cursor seek, a key batch, the `LIMIT`). A filter
+/// [`candidate_sql`] accepts must never fail such a read just because it binds
+/// more than a candidate read does (#4136 review), so when one parameter per
+/// value would not fit, each `$in` list is bound as a single JSON array
+/// instead. Filters over the bound on their own stay [`TOO_MANY_VALUES`].
+fn bounded_clauses(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    reserved: usize,
+) -> Result<crate::query::compiler::WhereClauses, ReadModelError> {
+    let where_ = crate::query::predicate_clauses(resource, predicates)?;
+    let fits = |n: usize, reserved: usize| n.saturating_add(reserved) <= MAX_CANDIDATE_PARAMS;
+    if !where_.residual.is_empty() || fits(where_.params.len(), reserved) {
+        return Ok(where_);
+    }
+    let too_many = || ReadModelError::InvalidValue {
+        field: predicates
+            .iter()
+            .max_by_key(|p| p.values.len())
+            .map(|p| p.field.clone())
+            .unwrap_or_default(),
+        reason: TOO_MANY_VALUES,
+    };
+    if !fits(where_.params.len(), 1) {
+        return Err(too_many());
+    }
+    let (lists, single): (Vec<Predicate>, Vec<Predicate>) = predicates
+        .iter()
+        .cloned()
+        .partition(|p| p.op == Op::In && p.values.len() > 1);
+    let mut folded = crate::query::predicate_clauses(resource, &single)?;
+    for p in &lists {
+        let f = resource
+            .field(&p.field)
+            .ok_or_else(|| ReadModelError::UnknownField {
+                resource: resource.name,
+                field: p.field.clone(),
+            })?;
+        folded.clauses.push(format!(
+            "{} IN (SELECT value FROM json_each(?))",
+            crate::query::compiler::operand(f.column)
+        ));
+        folded
+            .params
+            .push(crate::query::field::json_list(&p.values));
+    }
+    if !fits(folded.params.len(), reserved) {
+        return Err(too_many());
+    }
+    Ok(folded)
+}
+
 /// The `history` correlations of instance-scoped subscriptions only: a
 /// message-start correlation carries `element_instance_key = 0`.
 const INSTANCE_SCOPED: &str = "element_instance_key <> 0";
@@ -1425,27 +1478,12 @@ fn subscriptions_in_order<T>(
     walk: SubscriptionWalk<'_>,
     map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>, ReadModelError> {
-    let where_ = crate::query::predicate_clauses(resource, predicates)?;
+    let reserved = walk.order.seek_params().saturating_add(1);
+    let where_ = bounded_clauses(resource, predicates, reserved)?;
     if let Some(p) = where_.residual.first() {
         return Err(ReadModelError::InvalidValue {
             field: p.field.clone(),
             reason: "ordered subscription reads push every predicate into SQL",
-        });
-    }
-    if where_
-        .params
-        .len()
-        .saturating_add(walk.order.seek_params())
-        .saturating_add(1)
-        > MAX_CANDIDATE_PARAMS
-    {
-        return Err(ReadModelError::InvalidValue {
-            field: predicates
-                .iter()
-                .max_by_key(|p| p.values.len())
-                .map(|p| p.field.clone())
-                .unwrap_or_default(),
-            reason: TOO_MANY_VALUES,
         });
     }
     let mut clauses = where_.clauses;
@@ -1734,9 +1772,9 @@ pub fn latest_settled_correlation(
 /// matching `predicates` of each of `subscription_keys` on this shard, in one
 /// statement (#4142 review: one query per chunk, not per subscription). A key
 /// with no matching correlation yields no row; the rows come in no
-/// particular order. Fails with [`TOO_MANY_VALUES`] when the predicates and
-/// keys bind more than [`MAX_CANDIDATE_PARAMS`] parameters: callers bound
-/// their key batches.
+/// particular order. Any filter a candidate read accepts fits next to a key
+/// batch (see [`bounded_clauses`]); the keys themselves bind one parameter
+/// each, so callers bound their key batches.
 pub fn latest_settled_correlations(
     conn: &Connection,
     predicates: &[Predicate],
@@ -1753,8 +1791,18 @@ pub fn latest_settled_correlations(
         .iter()
         .cloned()
         .partition(|p| p.field == "subscriptionKey");
-    let key_where = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &on_key)?;
-    let row_where = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &on_row)?;
+    let keys = subscription_keys.len();
+    // The key filter folds to one parameter per predicate when it must.
+    let row_where = bounded_clauses(
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        &on_row,
+        keys.saturating_add(on_key.len()),
+    )?;
+    let key_where = bounded_clauses(
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        &on_key,
+        keys.saturating_add(row_where.params.len()),
+    )?;
     if let Some(p) = key_where.residual.first().or(row_where.residual.first()) {
         return Err(ReadModelError::InvalidValue {
             field: p.field.clone(),

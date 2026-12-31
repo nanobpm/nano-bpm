@@ -242,19 +242,24 @@ impl PrefixGuard {
         if let [v] = values {
             return (format!("{lhs} = {}", self.expr("?")), v.clone());
         }
-        let list: Vec<serde_json::Value> = values
-            .iter()
-            .map(|v| match v {
-                Value::Null => serde_json::Value::Null,
-                Value::Int(i) => serde_json::Value::from(*i),
-                Value::Text(t) => serde_json::Value::from(t.as_str()),
-            })
-            .collect();
         (
             format!("{lhs} IN (SELECT {} FROM json_each(?))", self.expr("value")),
-            Value::Text(serde_json::Value::Array(list).to_string()),
+            json_list(values),
         )
     }
+}
+
+/// `values` as the one JSON array parameter of a `json_each(?)` list term.
+pub(crate) fn json_list(values: &[Value]) -> Value {
+    let list: Vec<serde_json::Value> = values
+        .iter()
+        .map(|v| match v {
+            Value::Null => serde_json::Value::Null,
+            Value::Int(i) => serde_json::Value::from(*i),
+            Value::Text(t) => serde_json::Value::from(t.as_str()),
+        })
+        .collect();
+    Value::Text(serde_json::Value::Array(list).to_string())
 }
 
 impl ResourceDecl {

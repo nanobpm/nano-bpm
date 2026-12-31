@@ -1973,8 +1973,8 @@ enum SubSource {
 }
 
 /// Subscription keys per batched latest-correlation read of a settled chunk
-/// (#4142 review), kept under the statement's parameter limit together with
-/// the pushed predicates' own values.
+/// (#4142 review). The read itself fits any accepted filter's values next to
+/// a batch, so a wide filter never shrinks it (#4136 review).
 const SETTLED_KEY_BATCH: usize = 500;
 
 /// One ordered walk over one source of one shard.
@@ -2219,15 +2219,10 @@ impl ServerImpl {
                 }
                 let open = open_subscription_keys(&self.store, &keys)?;
                 keys.retain(|k| !open.contains(k));
-                // One latest-correlation read per bounded key batch (the
-                // predicates' own parameters share the statement's limit),
-                // then restored to walk order.
-                let bound: usize = walk.predicates.iter().map(|p| p.values.len()).sum();
-                let batch = SETTLED_KEY_BATCH
-                    .min(layer::MAX_CANDIDATE_PARAMS.saturating_sub(bound))
-                    .max(1);
+                // One latest-correlation read per bounded key batch, then
+                // restored to walk order.
                 let mut by_key = std::collections::HashMap::with_capacity(keys.len());
-                for part in keys.chunks(batch) {
+                for part in keys.chunks(SETTLED_KEY_BATCH) {
                     let got = shard
                         .with_read_conn(|c| {
                             layer::latest_settled_correlations(c, walk.predicates, part)

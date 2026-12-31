@@ -1572,3 +1572,126 @@ fn high_bit_snapshot_definition_key_is_attributed() {
         });
     }
 }
+
+/// #4136 review: a filter at the candidate read's own bound is accepted by
+/// every ordered subscription read, which binds a seek or a key batch on top
+/// of it, and selects the same rows as the same filter without its padding.
+#[test]
+fn ordered_subscription_reads_accept_every_candidate_filter() {
+    const FULL: usize = MAX_CANDIDATE_PARAMS - 1;
+    let text = |values: &[&str], n: usize| -> Vec<Value> {
+        (values.len()..n)
+            .map(|i| Value::Text(format!("absent{i}")))
+            .chain(values.iter().map(|v| Value::Text((*v).to_owned())))
+            .collect()
+    };
+    let ints = |values: &[i64], n: usize| -> Vec<Value> {
+        (values.len()..n)
+            .map(|i| Value::Int(-1 - i as i64))
+            .chain(values.iter().copied().map(Value::Int))
+            .collect()
+    };
+    let filters = |key: &str, n: usize| -> Vec<Vec<Predicate>> {
+        let names = ["msg1", "msg2"];
+        let keys = [1003, 1004, 1013, 1026];
+        let n = n.max(8);
+        vec![
+            vec![Predicate::new("messageName", Op::In, text(&names, n))],
+            vec![Predicate::new(key, Op::In, ints(&keys, n))],
+            vec![
+                Predicate::new("elementId", Op::Eq, vec![Value::Text("el1".into())]),
+                Predicate::new("messageName", Op::In, text(&names, n - 1)),
+            ],
+            vec![
+                Predicate::new(key, Op::In, ints(&keys, n / 2)),
+                Predicate::new("messageName", Op::In, text(&names, n - n / 2)),
+            ],
+        ]
+    };
+    with_seeded(|c| {
+        let from = SubscriptionPos {
+            at: Value::Int(1002),
+            subscription_key: 1002,
+        };
+        let walk = SubscriptionWalk {
+            order: SubscriptionOrder::SubscriptionKey,
+            descending: false,
+            backwards: false,
+            from: Some(&from),
+            limit: 1000,
+        };
+        let batch: Vec<u64> = (1000..1500).collect();
+        let open = |p: &[Predicate]| -> Result<Vec<u64>, ReadModelError> {
+            let read = open_subscriptions_in_order(c, p, walk)?;
+            Ok(read.rows.iter().map(|r| r.subscription_key).collect())
+        };
+        let settled = |p: &[Predicate]| -> Result<Vec<(u64, u64)>, ReadModelError> {
+            let mut rows: Vec<_> = settled_correlations_in_order(c, p, walk)?
+                .iter()
+                .map(|r| (r.subscription_key, r.message_key))
+                .collect();
+            rows.sort_unstable();
+            Ok(rows)
+        };
+        let latest = |p: &[Predicate]| -> Result<Vec<(u64, u64)>, ReadModelError> {
+            let mut rows: Vec<_> = latest_settled_correlations(c, p, &batch)?
+                .iter()
+                .map(|r| (r.subscription_key, r.message_key))
+                .collect();
+            rows.sort_unstable();
+            Ok(rows)
+        };
+        let key = "messageSubscriptionKey";
+        for (wide, narrow) in filters(key, FULL).iter().zip(filters(key, 0)) {
+            let got = open(wide)?;
+            assert!(!got.is_empty(), "vacuous: {narrow:?}");
+            assert_eq!(got, open(&narrow)?, "{narrow:?}");
+        }
+        let key = "subscriptionKey";
+        for (wide, narrow) in filters(key, FULL).iter().zip(filters(key, 0)) {
+            let got = settled(wide)?;
+            assert!(!got.is_empty(), "vacuous: {narrow:?}");
+            assert_eq!(got, settled(&narrow)?, "{narrow:?}");
+            let got = latest(wide)?;
+            assert!(!got.is_empty(), "vacuous: {narrow:?}");
+            assert_eq!(got, latest(&narrow)?, "{narrow:?}");
+        }
+        // One value more than a candidate read accepts stays rejected.
+        let over = [Predicate::new("messageName", Op::In, text(&[], FULL + 1))];
+        for err in [open(&over).err(), settled(&over).err(), latest(&over).err()] {
+            assert!(
+                matches!(&err, Some(ReadModelError::InvalidValue { reason, .. }) if *reason == TOO_MANY_VALUES),
+                "{err:?}"
+            );
+        }
+        Ok(())
+    });
+}
+
+/// The folded list keeps the per-key seek of the batched latest read.
+#[test]
+fn a_folded_list_keeps_the_latest_correlation_seek() {
+    with_seeded(|c| {
+        let names = (0..MAX_CANDIDATE_PARAMS - 1)
+            .map(|i| Value::Text(format!("msg{i}")))
+            .collect();
+        let preds = [Predicate::new("messageName", Op::In, names)];
+        let where_ = bounded_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &preds, 2)?;
+        assert_eq!(where_.params.len(), 1, "one parameter for the whole list");
+        let mut clauses = where_.clauses;
+        clauses.push(INSTANCE_SCOPED.to_owned());
+        clauses.push("subscription_key = wanted.subscription_key".to_owned());
+        let mut params = vec![Value::Int(1000), Value::Int(1001)];
+        params.extend(where_.params);
+        let sql = latest_settled_sql(2, &clauses, &[]);
+        let plan = crate::query::explain(c, &sql, &params)?;
+        assert!(
+            crate::query::testing::plan_uses_index(
+                &plan,
+                "qx_correlated_message_subscriptions_scoped_subscription"
+            ) && !plan.iter().any(|l| l.contains("ORDER BY")),
+            "{plan:?}"
+        );
+        Ok(())
+    });
+}
