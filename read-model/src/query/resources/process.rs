@@ -14,7 +14,8 @@
 
 use crate::query::testing::QueryShape;
 use crate::query::{
-    ColumnType, ExprSeed, FieldDecl, FieldSeed, IndexDecl, LiteralGuard, Op, ResourceDecl,
+    ColumnType, ExprSeed, FieldDecl, FieldSeed, IndexDecl, LiteralGuard, MixedArms, Op,
+    ResourceDecl,
 };
 
 /// Equality and membership: the operators the process searches push down.
@@ -41,18 +42,21 @@ const fn field(
 pub const LIVE_GUARD: LiteralGuard = LiteralGuard {
     field: "state",
     values: &[0],
+    mixed: MixedArms::Whole,
 };
 
 /// REST `COMPLETED`: the filter reads [`COMPLETED_WHERE`]'s index.
 pub const COMPLETED_GUARD: LiteralGuard = LiteralGuard {
     field: "state",
     values: &[1],
+    mixed: MixedArms::Whole,
 };
 
 /// REST `TERMINATED` (terminated and terminating): [`TERMINATED_WHERE`].
 pub const TERMINATED_GUARD: LiteralGuard = LiteralGuard {
     field: "state",
     values: &[2, 3],
+    mixed: MixedArms::Whole,
 };
 
 /// Exactly `LIVE_GUARD.sql("state")` (pinned by a test).
