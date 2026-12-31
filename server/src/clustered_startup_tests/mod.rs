@@ -21818,19 +21818,9 @@ async fn wait_new_leader<'a>(n1: &'a ServerImpl, n2: &'a ServerImpl, p: u64) -> 
 }
 
 /// Blocks until `node` has *observed* a peer as the leader of at least one
-/// partition (`leader_node_for_create()` is `Some`).
-///
-/// The "leads nothing" forward tests make `node0` lead nothing by shutting
-/// down its Raft groups. Once shut down those groups stop receiving
-/// AppendEntries, so `node0` can no longer learn who leads a partition — the
-/// forward path then relies entirely on the peer-leader view `node0` *already*
-/// held when it was still a live follower. `boot_rf3_intake_cluster` only
-/// guarantees "node `p` leads partition `p`"; it does NOT guarantee `node0`
-/// (a voter/follower for the partitions it doesn't lead) has yet recorded
-/// their leaders. On a contended CI runner that record can lag, leaving
-/// `node0` blind after the shutdown and shedding a spurious 503. Waiting for
-/// the view here — while the groups are still up, so heartbeats keep it
-/// converging — makes the forward deterministic without touching production.
+/// partition (`leader_node_for_create()` is `Some`). `boot_rf3_intake_cluster`
+/// only guarantees that node `p` leads partition `p`, not that `node` has
+/// recorded it yet.
 async fn wait_until_observes_peer_leader(node: &ServerImpl) {
     for _ in 0..LEADER_SHIP_POLL_ITERS {
         if node.leader_node_for_create().is_some() {
@@ -21839,6 +21829,19 @@ async fn wait_until_observes_peer_leader(node: &ServerImpl) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("node must observe a peer partition leader before it leads nothing");
+}
+
+/// Moves every partition's leadership off `node0` (which stays a live voter)
+/// and asserts it leads nothing.
+async fn make_node0_lead_nothing(node0: &ServerImpl, node1: &ServerImpl, node2: &ServerImpl) {
+    wait_until_observes_peer_leader(node0).await;
+    for p in 0..3u64 {
+        rf3_transfer_leadership([node0, node1, node2], p, 1 + (p as usize % 2)).await;
+    }
+    assert!(
+        node0.led_partitions().is_empty(),
+        "node 0 must lead no partition before the request"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -22229,29 +22232,15 @@ async fn history_deletion_follows_leadership_to_a_non_owning_replica() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_create_on_a_node_that_leads_nothing_forwards_to_a_peer_leader() {
-    // s3-create-forward: when a node leads NO partition (here because its Raft
-    // groups were shut down while its gateway/peer links stay up), a stream
-    // create must FORWARD to a peer that leads a partition and commit there,
-    // instead of shedding a retryable 503. Exercises both the leads-nothing
+    // s3-create-forward: when a node leads NO partition (here because
+    // leadership moved to its peers), a stream create must FORWARD to a peer that
+    // leads a partition and commit there, instead of shedding a retryable 503. Exercises both the leads-nothing
     // forward and the Raft-aware peer-side create_forwarded path.
     let (node0, node1, node2) = boot_rf3_intake_cluster().await;
 
-    // Shut down node 0's Raft groups: node 0 now leads nothing, but its
-    // ServerImpl and peer uplinks remain alive. Survivors re-elect.
-    //
-    // First wait until node 0 has observed a peer leader while its groups are
-    // still up: once shut down it can no longer learn one, and the forward
-    // relies on the view it already holds (see `wait_until_observes_peer_leader`).
-    wait_until_observes_peer_leader(&node0).await;
-    for p in 0..3u64 {
-        if let Some(part) = node0.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
-    }
-    // Every partition must have a survivor leader before node 0 forwards.
-    for p in 0..3u64 {
-        let _ = wait_new_leader(&node1, &node2, p).await;
-    }
+    // Node 0 stays a live voter, so it knows who leads. A node whose Raft groups
+    // stopped knows no leader and sheds a retryable 503.
+    make_node0_lead_nothing(&node0, &node1, &node2).await;
 
     // The create on node 0 (which leads nothing) must succeed by forwarding to
     // a peer leader rather than returning 503/500.
@@ -22381,24 +22370,15 @@ async fn a_rest_create_replicates_through_raft_and_awaits_completion() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rest_create_on_a_node_that_leads_nothing_forwards_to_a_peer_leader() {
-    // s3-rest-create: a REST create on a node that leads NO partition (its Raft
-    // groups shut down while its gateway stays up) must FORWARD to a peer
+    // s3-rest-create: a REST create on a node that leads NO partition (leadership
+    // moved to its peers) must FORWARD to a peer
     // leader and commit there, returning 200 — not shed a 503.
     use apis::process_instance::CreateProcessInstanceResponse as Resp;
     let (node0, node1, node2) = boot_rf3_intake_cluster().await;
 
-    // Wait until node 0 has observed a peer leader before its groups go down,
-    // so the leads-nothing forward has a target it can no longer learn once
-    // shut down (see `wait_until_observes_peer_leader`).
-    wait_until_observes_peer_leader(&node0).await;
-    for p in 0..3u64 {
-        if let Some(part) = node0.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
-    }
-    for p in 0..3u64 {
-        let _ = wait_new_leader(&node1, &node2, p).await;
-    }
+    // Node 0 stays a live voter, so it knows who leads. A node whose Raft groups
+    // stopped knows no leader and sheds a retryable 503.
+    make_node0_lead_nothing(&node0, &node1, &node2).await;
 
     let body = models::ProcessInstanceCreationInstruction::from(
         models::ProcessInstanceCreationInstructionById::new("intake".to_string()),
