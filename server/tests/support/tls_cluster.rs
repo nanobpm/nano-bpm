@@ -13,8 +13,10 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::time::{Duration, Instant};
+
+use crate::server_guard::ServerGuard;
 
 /// The cluster secret every node of these tests shares.
 pub const SECRET: &str = "cluster-tls-e2e-secret";
@@ -52,7 +54,7 @@ pub fn node_command(mut cmd: Command, log: &Path) -> Command {
 
 /// One running node; its whole process group is killed and reaped on drop.
 pub struct Node {
-    child: Child,
+    _server: ServerGuard,
     pub port: u16,
     pub log: PathBuf,
 }
@@ -79,8 +81,11 @@ impl Node {
             .env("NANOBPMN_METRICS", "on")
             .env("PORT", port.to_string())
             .env("RUST_LOG", "info");
-        let child = cmd.spawn().expect("spawn server binary");
-        let node = Self { child, port, log };
+        let node = Self {
+            _server: ServerGuard::new(cmd.spawn().expect("spawn server binary")),
+            port,
+            log,
+        };
         node.wait_until_ready();
         node
     }
@@ -163,19 +168,6 @@ impl Node {
             );
             std::thread::sleep(Duration::from_millis(200));
         }
-    }
-}
-
-impl Drop for Node {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        // SAFETY: the node was spawned as a process-group leader.
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        #[cfg(not(unix))]
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

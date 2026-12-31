@@ -51,6 +51,7 @@ features = [
 ]
 
 [features]
+abort-on-core-panic = []
 bench = []
 bt = [
     "anyerror/backtrace",
