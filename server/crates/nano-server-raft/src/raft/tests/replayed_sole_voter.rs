@@ -88,6 +88,18 @@ async fn copies_past_its_old_membership(
     );
     assert!(replays(&part).await);
 
+    // An explicit election, unlike the timer's, is asked for by the caller. Its
+    // own vote would also end the replay state and refuse the leader for good.
+    part.raft.trigger().elect().await.expect("the core runs");
+    assert!(
+        !part
+            .wait_for_self_leadership(QUIET)
+            .await
+            .expect("the core runs"),
+        "it does not lead beside its leader when told to elect"
+    );
+    assert!(replays(&part).await, "the election did not start");
+
     // Another candidate of the group is not refused either.
     let next = vote.leader_id().term + 1;
     let ask = RaftRpcRequest::Vote(VoteRequest::new(Vote::new(next, 2), commit));
